@@ -524,15 +524,50 @@ deadline (24 hours): attempts while the device is offline keep it, a
 restart keeps it, and the first attempt after the device is back
 delivers it. Follow it with `GET /direct/receipts/{logical_id}?agent_id=<device>`.
 The receiving device gets it as a plain direct message from this agent
-whose payload is the JSON copy (`schema: "x0x-report-bundle"`). Nothing on
-the receiving side recognises or shows a report yet. The call itself sends nothing,
+whose payload is the JSON copy (`schema: "x0x-report-bundle"`,
+`profile: "sent"`, `audience: "owner"`). A receiving daemon recognises
+verified report DMs and exposes them separately from ordinary DMs (below).
+The call itself sends nothing,
 so `sent` stays `false`. Errors: `400 invalid_agent_id`,
-`400 deliver_to_self`, `400 invalid_request` (a malformed body or an
-unknown field; a request needs `Content-Type: application/json` to carry
+`400 deliver_to_self`, `400 invalid_request` (a malformed body, an
+unknown field, or passing both `deliver_to` and `deliver_to_maintainer`;
+a request needs `Content-Type: application/json` to carry
 a body), `403 not_an_owner_device`, `403 certificate_expired`,
-`403 recipient_revoked`, `403 recipient_blocked` and
-`409 no_owner_identity` are answered before the one-per-minute slot is
-taken, and nothing is stored or queued. `413 report_too_large_to_send`
+`403 recipient_revoked`, `403 recipient_blocked`,
+`403 maintainer_delivery_disabled`, `409 no_owner_identity`,
+`409 maintainer_agent_not_configured`, and `409 maintainer_agent_invalid`
+are answered before the one-per-minute slot is
+taken, and nothing is stored or queued.
+
+Opt-in maintainer delivery and receiver-side report display (#2157).
+Maintainer delivery is **off by default** and has no hardcoded third-party
+recipient. To opt in, set `[report] maintainer_delivery_enabled = true`
+and `maintainer_agent_id = "<64-hex>"` in daemon config, then call
+`POST /report` with `{"deliver_to_maintainer": true}` (CLI
+`x0x report --deliver-to-maintainer`, durable owner token only). It
+queues the same redacted sent copy (`withheld: ["data_dir", "log_tail"]`,
+compact JSON ≤ 32 KiB, `audience: "maintainer"`) under
+`logical_id` `x0x-report-maintainer-<created_unix>`. On the receiving
+side, verified inbound DMs carrying `schema: "x0x-report-bundle"`
+(`version: 1`, depth ≤ 16, compact envelope ≤ 64 KiB) from the owner's
+own devices (on user-key owner devices: the issued-certificate roster
+excluding riders; on certificate-only owner devices, which have no local
+certificate journal: any verified, non-expired certificate issued by the
+same owner while the receiver's own certificate is valid; or from
+verified non-blocked, non-revoked third-party peers when
+`[report] accept_third_party_reports = true`) are deduplicated by
+deterministic 32-hex `report_id`, rate-limited per sender (1 per 30 s,
+bounded to 1024 active senders), stored under `<data_dir>/reports/received/`
+(mode `0600` in `0700` dirs, max 10 per sender / 50 total), and announced
+via `system.report_received` on `GET /events` and `/ws`. Only enable
+`accept_third_party_reports = true` on dedicated maintainer nodes: multiple
+distinct verified identities can still fill the 50-report inbox or the
+1024-sender 30 s rate-limit window. `GET /reports` (CLI `x0x report list`) lists
+received report summaries (`received_at_ms` in Unix ms, `created_unix` in
+Unix seconds) newest first, and `GET /reports/:id` (CLI
+`x0x report get <id>`) returns the full stored envelope and bundle. Both
+read routes accept the durable owner token or a GUI session bearer and
+refuse riders (`403 rider_not_allowed`). `413 report_too_large_to_send`
 stores and queues nothing and gives the slot back. A queue refusal keeps
 the stored bundle (its `path` is in the body). `429 outbox_full`,
 `409 idempotency_conflict` and `500 outbox_write_failed` give the slot

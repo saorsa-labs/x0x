@@ -52,6 +52,8 @@ const COVERED: &[CoveredEndpoint] = &[
         "/report",
         post_report_route_writes_a_redacted_local_bundle
     ),
+    covered!(Get, "/reports", received_report_routes_list_and_get),
+    covered!(Get, "/reports/:id", received_report_routes_list_and_get),
     covered!(Post, "/auth/session", daemon_api_auth_session_exchange),
     covered!(
         Post,

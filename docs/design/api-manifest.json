@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 234,
+  "endpoint_count": 236,
   "endpoints": [
     {
       "category": "status",
@@ -52,7 +52,7 @@
     {
       "category": "status",
       "cli_name": "report",
-      "description": "Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354); one per minute; with deliver_to (an owner device), also queue a sent copy without log lines or file names on the durable direct-send outbox",
+      "description": "Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354, #2157); one per minute; with deliver_to (an owner device) or opt-in deliver_to_maintainer, also queue a sent copy without log lines or file names on the durable direct-send outbox",
       "method": "POST",
       "path": "/report",
       "request": {
@@ -62,9 +62,35 @@
             "in": "body",
             "name": "deliver_to",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "deliver_to_maintainer",
+            "required": false
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "status",
+      "cli_name": "report list",
+      "description": "List verified problem reports received over direct messaging (#2157)",
+      "method": "GET",
+      "path": "/reports",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "status",
+      "cli_name": "report get",
+      "description": "Inspect a single received problem report by report_id (#2157)",
+      "method": "GET",
+      "path": "/reports/:id",
+      "request": {
+        "kind": "none"
       }
     },
     {

@@ -136,7 +136,8 @@ use routes::{
 use sse::{direct_events_sse, events_sse, peer_events_handler, presence_events, SseEvent};
 pub use state::{
     default_api_address, default_bind_address, default_data_dir, validate_instance_name,
-    DaemonConfig, DaemonGroupsConfig, InstanceName, ServeOptions, ServerHandle, DEFAULT_QUIC_PORT,
+    DaemonConfig, DaemonGroupsConfig, DaemonReportConfig, InstanceName, ServeOptions, ServerHandle,
+    DEFAULT_QUIC_PORT,
 };
 use state::{effective_self_update_enabled, AppState};
 
@@ -1238,6 +1239,7 @@ async fn serve_with_options_inner(
         history_record_topics: config.history.record_topics.clone(),
         history_config: config.history.clone(),
         groups_config: config.groups.clone(),
+        report_config: config.report.clone(),
         subscriptions: RwLock::new(HashMap::new()),
         task_lists: RwLock::new(HashMap::new()),
         kv_stores: RwLock::new(HashMap::new()),
@@ -2374,6 +2376,10 @@ async fn serve_with_options_inner(
     bg_tasks.push(tokio::spawn(run_join_result_listener(
         Arc::clone(&state),
         state.agent.subscribe_direct(),
+    )));
+
+    bg_tasks.push(tokio::spawn(report::run_received_report_listener(
+        Arc::clone(&state),
     )));
 
     {
@@ -3540,6 +3546,8 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/ws/sessions", get(ws_sessions))
         .route("/shutdown", post(shutdown_handler))
         .route("/report", post(report::create_report))
+        .route("/reports", get(report::list_reports))
+        .route("/reports/:id", get(report::get_report))
         .route("/files/send", post(file_send_handler))
         .route("/files/transfers", get(file_transfers_handler))
         .route("/files/transfers/:id", get(file_transfer_status_handler))

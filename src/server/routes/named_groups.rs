@@ -58432,6 +58432,7 @@ pub(in crate::server) mod tests {
             history_record_topics: Vec::new(),
             history_config: x0x::history::HistoryConfig::default(),
             groups_config: crate::server::DaemonGroupsConfig::default(),
+            report_config: crate::server::DaemonReportConfig::default(),
             subscriptions: RwLock::new(HashMap::new()),
             task_lists: RwLock::new(HashMap::new()),
             kv_stores: RwLock::new(HashMap::new()),
