@@ -599,16 +599,16 @@ impl X0xLinkTransport {
             our_nonce: our_nonce.clone(),
         });
 
-        // Inbound reader — the SOLE consumer of read_datagram on this
-        // connection. Each datagram must decode as one AudioDatagram
-        // frame (the lane's payload contract — identical to the reliable
-        // Audio lane's, so the mandatory jitter buffer consumes both);
-        // anything else is foreign traffic and is dropped, never
-        // surfaced. The task ends when the connection closes, exactly
-        // like a peer-closed stream lane — and on ANY exit it clears the
-        // capability flag, so connection churn/replacement falls audio
-        // back to the reliable lane instead of wedging sends on a dead
-        // connection (Codex review P1-3).
+        // Inbound reader — consumes application datagrams via
+        // `LinkConn::recv_datagrams` on this connection. Each datagram must
+        // decode as one AudioDatagram frame (the lane's payload contract —
+        // identical to the reliable Audio lane's, so the mandatory jitter
+        // buffer consumes both); anything else is foreign traffic and is
+        // dropped, never surfaced. Because ant-quic 0.31's `recv_datagrams`
+        // subscription sender stays registered until dropped, the loop selects
+        // against `conn.inner().closed()` so connection close exits promptly,
+        // drops the subscription, and clears `capable_flag` — keeping the
+        // Codex P1-3 reliable fallback live.
         //
         // Session binding (ADR-0042 addendum): datagrams are consumed
         // ONLY while this gate-cleared session is open — the reader is
@@ -652,65 +652,16 @@ impl X0xLinkTransport {
         let conn = Arc::new(conn);
         let link_conn = Arc::clone(&conn);
         let reader = tokio::spawn(async move {
-            let mut bucket = DATAGRAM_BYTE_BURST;
-            let mut invalid = 0u64;
-            let mut over_rate = 0u64;
-            let mut last_refill = std::time::Instant::now();
-            let mut datagrams = link_conn.recv_datagrams();
-            while let Some(bytes) = datagrams.next().await {
-                {
-                    // Token bucket by bytes: refill at the sustained
-                    // ceiling, capped at the burst allowance.
-                    let now = std::time::Instant::now();
-                    let elapsed_ms = u64::try_from(now.duration_since(last_refill).as_millis())
-                        .unwrap_or(u64::MAX);
-                    last_refill = now;
-                    bucket =
-                        (bucket + elapsed_ms * DATAGRAM_BYTE_RATE / 1000).min(DATAGRAM_BYTE_BURST);
-                    let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-                    if len_u64 > bucket {
-                        rate_dropped.fetch_add(1, Ordering::Relaxed);
-                        over_rate += 1;
-                        if over_rate == 1 || over_rate.is_multiple_of(100) {
-                            tracing::warn!(
-                                target: "voice",
-                                len = bytes.len(),
-                                total_over_rate = over_rate,
-                                "datagram exceeded per-connection byte ceiling; dropped (log throttled)"
-                            );
-                        }
-                        continue;
-                    }
-                    bucket -= len_u64;
-                    if AudioDatagram::decode(bytes.clone()).is_err() {
-                        invalid += 1;
-                        if invalid == 1 || invalid.is_multiple_of(100) {
-                            tracing::warn!(
-                                target: "voice",
-                                len = bytes.len(),
-                                total_invalid = invalid,
-                                "non-AudioDatagram datagram dropped on voice lane (log throttled)"
-                            );
-                        }
-                        continue;
-                    }
-                    frames_received.fetch_add(1, Ordering::Relaxed);
-                    if inbound_tx
-                        .send((peer_conn.clone(), StreamType::Audio, bytes.to_vec()))
-                        .await
-                        .is_err()
-                    {
-                        break; // transport dropped
-                    }
-                }
-            }
-            // P1-3: the connection is gone (closed or replaced); sends
-            // must not keep targeting it.
-            capable_flag.store(false, Ordering::SeqCst);
-            tracing::info!(
-                target: "voice",
-                "datagram reader exited (connection closed); audio falls back to the reliable lane"
-            );
+            drive_datagram_reader(
+                link_conn.recv_datagrams(),
+                link_conn.inner().closed(),
+                inbound_tx,
+                peer_conn,
+                frames_received,
+                rate_dropped,
+                capable_flag,
+            )
+            .await;
         });
 
         // Advert listener — watches the DM fan-out for the peer's
@@ -1269,6 +1220,84 @@ impl LinkTransport for X0xLinkTransport {
     }
 }
 
+/// Drain inbound application datagrams until the stream ends or `closed`
+/// resolves, then drop the stream (deregistering the `DatagramMux` subscriber)
+/// and clear `capable_flag` so audio falls back to the reliable lane.
+async fn drive_datagram_reader<S, C>(
+    mut datagrams: S,
+    closed: C,
+    inbound_tx: mpsc::Sender<(PeerConnection, StreamType, Vec<u8>)>,
+    peer_conn: PeerConnection,
+    frames_received: Arc<AtomicU64>,
+    rate_dropped: Arc<AtomicU64>,
+    capable_flag: Arc<AtomicBool>,
+) where
+    S: futures::Stream<Item = Bytes> + Unpin,
+    C: std::future::Future,
+{
+    let mut bucket = DATAGRAM_BYTE_BURST;
+    let mut invalid = 0u64;
+    let mut over_rate = 0u64;
+    let mut last_refill = std::time::Instant::now();
+    tokio::pin!(closed);
+    loop {
+        let bytes = tokio::select! {
+            biased;
+            _ = &mut closed => break,
+            item = datagrams.next() => match item {
+                Some(bytes) => bytes,
+                None => break,
+            },
+        };
+        let now = std::time::Instant::now();
+        let elapsed_ms =
+            u64::try_from(now.duration_since(last_refill).as_millis()).unwrap_or(u64::MAX);
+        last_refill = now;
+        bucket = (bucket + elapsed_ms * DATAGRAM_BYTE_RATE / 1000).min(DATAGRAM_BYTE_BURST);
+        let len_u64 = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        if len_u64 > bucket {
+            rate_dropped.fetch_add(1, Ordering::Relaxed);
+            over_rate += 1;
+            if over_rate == 1 || over_rate.is_multiple_of(100) {
+                tracing::warn!(
+                    target: "voice",
+                    len = bytes.len(),
+                    total_over_rate = over_rate,
+                    "datagram exceeded per-connection byte ceiling; dropped (log throttled)"
+                );
+            }
+            continue;
+        }
+        bucket -= len_u64;
+        if AudioDatagram::decode(bytes.clone()).is_err() {
+            invalid += 1;
+            if invalid == 1 || invalid.is_multiple_of(100) {
+                tracing::warn!(
+                    target: "voice",
+                    len = bytes.len(),
+                    total_invalid = invalid,
+                    "non-AudioDatagram datagram dropped on voice lane (log throttled)"
+                );
+            }
+            continue;
+        }
+        frames_received.fetch_add(1, Ordering::Relaxed);
+        if inbound_tx
+            .send((peer_conn.clone(), StreamType::Audio, bytes.to_vec()))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+    drop(datagrams);
+    capable_flag.store(false, Ordering::SeqCst);
+    tracing::info!(
+        target: "voice",
+        "datagram reader exited (connection closed); audio falls back to the reliable lane"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1571,6 +1600,76 @@ mod tests {
         assert!(
             jb.counters().duplicates_dropped >= 1,
             "the duplicate must be dropped by the jitter buffer's seq dedup"
+        );
+    }
+
+    #[tokio::test]
+    async fn datagram_reader_exits_and_clears_capable_flag_when_connection_closes() {
+        // ant-quic 0.31's `LinkConn::recv_datagrams` keeps its mux sender alive
+        // on connection close until the stream is dropped; simulate that with a
+        // pending stream whose Drop sets a flag, and verify `closed` exits the
+        // loop, drops the stream, and clears `capable_flag`.
+        struct DropTracker {
+            dropped: Arc<AtomicBool>,
+        }
+        impl Drop for DropTracker {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        impl futures::Stream for DropTracker {
+            type Item = Bytes;
+            fn poll_next(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<Option<Self::Item>> {
+                std::task::Poll::Pending
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let stream = DropTracker {
+            dropped: Arc::clone(&dropped),
+        };
+        let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+        let (inbound_tx, _inbound_rx) = mpsc::channel(8);
+        let peer_conn = PeerConnection {
+            peer_id: "11".repeat(32),
+            remote_addr: "127.0.0.1:0".parse().unwrap(),
+        };
+        let frames_received = Arc::new(AtomicU64::new(0));
+        let rate_dropped = Arc::new(AtomicU64::new(0));
+        let capable_flag = Arc::new(AtomicBool::new(true));
+
+        let handle = tokio::spawn(drive_datagram_reader(
+            stream,
+            async move {
+                let _ = close_rx.await;
+            },
+            inbound_tx,
+            peer_conn,
+            frames_received,
+            rate_dropped,
+            Arc::clone(&capable_flag),
+        ));
+
+        tokio::task::yield_now().await;
+        assert!(capable_flag.load(Ordering::SeqCst));
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let _ = close_tx.send(());
+        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("reader must exit promptly on connection close")
+            .expect("reader task must not panic");
+
+        assert!(
+            !capable_flag.load(Ordering::SeqCst),
+            "capable_flag must be cleared on connection close"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "datagram stream must be dropped on exit to deregister mux subscriber"
         );
     }
 }
