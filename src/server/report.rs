@@ -2095,10 +2095,14 @@ pub(crate) fn load_received_report(
     Ok(Some(env))
 }
 
-/// Returns `true` when `sender` is an authorized owner device for this daemon
-/// (on the owner's issued-certificate roster, or holding a verified non-expired
-/// certificate from the same owner on a certificate-only device #1860; not a
-/// rider, not expired, not this daemon's own agent).
+/// Returns `true` when `sender` is an authorized owner device for this daemon:
+/// - On a user-key owner device, `sender` must be on the owner's
+///   issued-certificate roster, not a rider, not expired, and not self.
+/// - On a certificate-only owner device (#1860), where no local certificate
+///   journal is written, this daemon's own certificate must be valid and
+///   `sender` must hold a verified, non-expired certificate issued by the same
+///   owner (rider mode is not distinguishable without the owner's journal;
+///   revoked/blocked checks and per-sender rate/quota bounds still apply).
 async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity::AgentId) -> bool {
     let own_agent = state.agent.agent_id();
     if *sender == own_agent {
@@ -2126,23 +2130,10 @@ async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity:
     if !own_cert_valid {
         return false;
     }
-    if !state
+    state
         .agent
         .has_valid_owner_device_certificate(&owner, sender, now_secs)
         .await
-    {
-        return false;
-    }
-    let journal_path = state
-        .agent
-        .cert_journal_path()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| state.data_dir.join(crate::profile::CERT_JOURNAL_FILE));
-    let journal = crate::profile::IssuedCertRecord::load(&journal_path).await;
-    let riders = journal_riders(&journal, &hex::encode(owner.as_bytes()));
-    !riders
-        .iter()
-        .any(|rider| rider.eq_ignore_ascii_case(&sender_hex))
 }
 
 /// Inspect one inbound direct message; if it is a verified problem report from

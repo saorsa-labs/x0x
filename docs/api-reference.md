@@ -550,7 +550,10 @@ compact JSON ≤ 32 KiB, `audience: "maintainer"`) under
 `logical_id` `x0x-report-maintainer-<created_unix>`. On the receiving
 side, verified inbound DMs carrying `schema: "x0x-report-bundle"`
 (`version: 1`, depth ≤ 16, compact envelope ≤ 64 KiB) from the owner's
-own devices (both user-key and certificate-only owner devices; or from
+own devices (on user-key owner devices: the issued-certificate roster
+excluding riders; on certificate-only owner devices, which have no local
+certificate journal: any verified, non-expired certificate issued by the
+same owner while the receiver's own certificate is valid; or from
 verified non-blocked, non-revoked third-party peers when
 `[report] accept_third_party_reports = true`) are deduplicated by
 deterministic 32-hex `report_id`, rate-limited per sender (1 per 30 s,

@@ -4627,7 +4627,6 @@ mod tests {
                 _ => anyhow::bail!("expected Commands::Report"),
             }
         }
-        // Valid invocations pass.
         assert!(validate_report_subcommand_flags(None, Some("abc"), false).is_ok());
         assert!(validate_report_subcommand_flags(None, None, true).is_ok());
         assert!(validate_report_subcommand_flags(Some(&ReportSub::List), None, false).is_ok());

@@ -1629,8 +1629,8 @@ async fn received_report_hardening_per_sender_quota_and_validation() {
 /// #2157 + #1860: a certificate-only owner device (no local `user.key`, bound
 /// by an owner-issued `AgentCertificate`) accepts inbound reports from another
 /// verified device certified by the same owner, while rejecting expired sender
-/// certificates, foreign-owner certificates, riders recorded in the local cert
-/// journal, its own agent, and strangers.
+/// certificates, foreign-owner certificates, its own agent, strangers, and any
+/// report when the receiver's own certificate has expired.
 #[tokio::test]
 async fn received_report_certificate_only_owner_device_gate() {
     let dir = tempfile::tempdir().unwrap();
@@ -1644,7 +1644,6 @@ async fn received_report_certificate_only_owner_device_gate() {
         .await
         .unwrap();
 
-    // Build certificate-only agent: NO `with_user_key`, explicit `agent.cert`.
     let agent = Arc::new(
         crate::Agent::builder()
             .with_identity_dir(&data_dir)
@@ -1671,7 +1670,10 @@ async fn received_report_certificate_only_owner_device_gate() {
         crate::identity::AgentCertificate::issue(&owner_kp, &good_sender_kp).unwrap();
     state
         .agent
-        .record_discovered_agent_cert_for_testing(good_sender_kp.agent_id(), good_sender_cert)
+        .record_discovered_agent_cert_for_testing(
+            good_sender_kp.agent_id(),
+            good_sender_cert.clone(),
+        )
         .await;
 
     let expired_sender_kp = crate::identity::AgentKeypair::generate().unwrap();
@@ -1694,26 +1696,6 @@ async fn received_report_certificate_only_owner_device_gate() {
         .record_discovered_agent_cert_for_testing(foreign_sender_kp.agent_id(), foreign_cert)
         .await;
 
-    let rider_kp = crate::identity::AgentKeypair::generate().unwrap();
-    let rider_cert = crate::identity::AgentCertificate::issue(&owner_kp, &rider_kp).unwrap();
-    state
-        .agent
-        .record_discovered_agent_cert_for_testing(rider_kp.agent_id(), rider_cert.clone())
-        .await;
-    let rider_record = crate::profile::IssuedCertRecord::from_cert_with_mode(
-        &owner_kp.user_id(),
-        &rider_cert,
-        crate::profile::CertMode::Rider,
-        Some("sub-agent".to_string()),
-    )
-    .unwrap();
-    crate::profile::IssuedCertRecord::append(
-        &data_dir.join(crate::profile::CERT_JOURNAL_FILE),
-        &rider_record,
-    )
-    .await
-    .unwrap();
-
     let stranger_id = crate::identity::AgentKeypair::generate()
         .unwrap()
         .agent_id();
@@ -1732,7 +1714,6 @@ async fn received_report_certificate_only_owner_device_gate() {
         .unwrap()
     };
 
-    // Valid same-owner device is accepted on certificate-only receiver.
     let ok_dm = crate::direct::DirectMessage::new_verified(
         good_sender_kp.agent_id(),
         machine_id,
@@ -1742,11 +1723,9 @@ async fn received_report_certificate_only_owner_device_gate() {
     );
     assert!(handle_inbound_report_dm(&state, &ok_dm).await);
 
-    // Expired sender cert, foreign-owner cert, rider, own agent, and stranger are all refused.
     for (label, sender, secs) in [
         ("expired", expired_sender_kp.agent_id(), 501),
         ("foreign", foreign_sender_kp.agent_id(), 502),
-        ("rider", rider_kp.agent_id(), 503),
         ("self", state.agent.agent_id(), 504),
         ("stranger", stranger_id, 505),
     ] {
@@ -1769,24 +1748,66 @@ async fn received_report_certificate_only_owner_device_gate() {
         listed[0].sender,
         hex::encode(good_sender_kp.agent_id().as_bytes())
     );
+
+    let exp_dir = tempfile::tempdir().unwrap();
+    let exp_data_dir = exp_dir.path().to_path_buf();
+    let exp_receiver_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let exp_receiver_cert =
+        crate::identity::AgentCertificate::issue_with_expiry(&owner_kp, &exp_receiver_kp, Some(1))
+            .unwrap();
+    let exp_cert_path = exp_data_dir.join("agent.cert");
+    crate::storage::save_agent_certificate_to(&exp_receiver_cert, &exp_cert_path)
+        .await
+        .unwrap();
+    let exp_agent = Arc::new(
+        crate::Agent::builder()
+            .with_identity_dir(&exp_data_dir)
+            .with_machine_key(exp_data_dir.join("machine.key"))
+            .with_agent_key(exp_receiver_kp)
+            .with_agent_cert_path(exp_cert_path)
+            .with_contact_store_path(exp_data_dir.join("contacts.json"))
+            .build()
+            .await
+            .unwrap(),
+    );
+    let exp_state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+        &exp_data_dir,
+        exp_agent,
+    )
+    .await
+    .unwrap();
+    exp_state
+        .agent
+        .record_discovered_agent_cert_for_testing(good_sender_kp.agent_id(), good_sender_cert)
+        .await;
+    let dm_to_expired = crate::direct::DirectMessage::new_verified(
+        good_sender_kp.agent_id(),
+        machine_id,
+        bundle(506),
+        true,
+        None,
+    );
+    assert!(
+        !handle_inbound_report_dm(&exp_state, &dm_to_expired).await,
+        "certificate-only receiver with an expired own certificate must reject inbound reports"
+    );
 }
 
-/// #2157 hardening boundary tests: 64 KiB compact envelope write/read parity,
-/// global 50-report cap across distinct senders, 1024-sender rate-limit table
-/// bound, and `ensure_private_dir` existing-dir / regular-file checks.
+/// #2157 hardening boundary tests: 64 KiB compact envelope write/read parity
+/// (both exact-limit acceptance and limit+1 refusal), global 50-report cap
+/// across distinct senders, 1024-sender rate-limit table bound, and
+/// `ensure_private_dir` existing-dir / regular-file checks.
 #[test]
 fn received_report_envelope_limits_global_cap_rate_table_and_private_dir() {
     let dir = tempfile::tempdir().unwrap();
     let machine_id = crate::identity::MachineId([0x99; 32]);
 
-    // 64 KiB write boundary: compact envelope > MAX_RECEIVED_ENVELOPE_BYTES is refused.
     let sender = crate::identity::AgentKeypair::generate()
         .unwrap()
         .agent_id();
-    let big_str = "x".repeat(MAX_RECEIVED_ENVELOPE_BYTES);
-    let oversized_env = ReceivedReportEnvelope {
+    let make_env = |report_id: &str, blob_len: usize| ReceivedReportEnvelope {
         summary: ReceivedReportSummary {
-            report_id: "a".repeat(32),
+            report_id: report_id.to_string(),
             sender: hex::encode(sender.as_bytes()),
             machine_id: hex::encode(machine_id.as_bytes()),
             received_at_ms: 1_000,
@@ -1801,16 +1822,43 @@ fn received_report_envelope_limits_global_cap_rate_table_and_private_dir() {
             uptime_secs: Some(1),
             agent_id_prefix: None,
             health_status: Some("ok".to_string()),
-            size_bytes: big_str.len(),
+            size_bytes: 100,
         },
-        bundle: serde_json::json!({ "blob": big_str }),
+        bundle: serde_json::json!({ "blob": "x".repeat(blob_len) }),
     };
-    assert!(store_received_report(dir.path(), &oversized_env).is_err());
 
-    // 64 KiB read boundary: a hand-crafted >64 KiB file on disk is refused on read.
+    let base_len = serde_json::to_vec(&make_env(&"a".repeat(32), 0))
+        .unwrap()
+        .len();
+    let exact_env = make_env(&"a".repeat(32), MAX_RECEIVED_ENVELOPE_BYTES - base_len);
+    assert_eq!(
+        serde_json::to_vec(&exact_env).unwrap().len(),
+        MAX_RECEIVED_ENVELOPE_BYTES
+    );
+    assert_eq!(
+        store_received_report(dir.path(), &exact_env).unwrap(),
+        StoreReceivedOutcome::Stored
+    );
+    let loaded = load_received_report(dir.path(), &"a".repeat(32))
+        .unwrap()
+        .expect("exact 64 KiB envelope must read back");
+    assert_eq!(loaded.summary.report_id, "a".repeat(32));
+
+    let over_env = make_env(&"b".repeat(32), MAX_RECEIVED_ENVELOPE_BYTES - base_len + 1);
+    let over_bytes = serde_json::to_vec(&over_env).unwrap();
+    assert_eq!(over_bytes.len(), MAX_RECEIVED_ENVELOPE_BYTES + 1);
+    let write_err = store_received_report(dir.path(), &over_env).unwrap_err();
+    assert!(
+        write_err.to_string().contains("limit"),
+        "expected size-limit error on write, got: {write_err}"
+    );
     let oversized_path = dir.path().join("oversized.json");
-    std::fs::write(&oversized_path, vec![b' '; MAX_RECEIVED_ENVELOPE_BYTES + 1]).unwrap();
-    assert!(read_received_envelope(&oversized_path).is_err());
+    std::fs::write(&oversized_path, &over_bytes).unwrap();
+    let read_err = read_received_envelope(&oversized_path).unwrap_err();
+    assert!(
+        read_err.to_string().contains("limit"),
+        "expected size-limit error on read, got: {read_err}"
+    );
 
     // ensure_private_dir succeeds on an existing plain dir and refuses a regular file.
     let existing_dir = dir.path().join("existing_private");
