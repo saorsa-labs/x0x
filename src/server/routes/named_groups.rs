@@ -1141,6 +1141,20 @@ pub(in crate::server) struct PendingWelcomeReceive {
     received_bytes: u64,
 }
 
+impl PendingWelcomeReceive {
+    /// Lowest chunk sequence `0..=total_chunks` not yet received (#2189).
+    /// Returns `0` when no contiguous prefix is held (including after a fresh
+    /// start, restart, or ADR 0107 re-arm), `k` when contiguous chunks `0..k`
+    /// are already held, and `total_chunks` when all chunks are present.
+    fn next_missing_sequence(&self) -> u64 {
+        let mut next = 0u64;
+        while next < self.total_chunks && self.chunks.contains_key(&next) {
+            next += 1;
+        }
+        next
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(in crate::server) struct PendingTreeKemMetadataEvent {
     event: NamedGroupMetadataEvent,
@@ -2421,6 +2435,12 @@ pub(in crate::server) enum WelcomeBlobMessage {
     FetchRequest {
         group_id: String,
         welcome_id: String,
+        /// #2189: lowest contiguous missing chunk sequence (`0..=total_chunks`)
+        /// currently held by the joiner. `None` (older joiners) or `Some(0)`
+        /// streams from chunk 0; `Some(k)` resumes from chunk `k` (or sends
+        /// `Complete` immediately when `k >= total_chunks`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_from_sequence: Option<u64>,
     },
     Offer {
         group_id: String,
@@ -55321,8 +55341,32 @@ async fn handle_join_result_message_bound(
                 }
                 _ => false,
             };
-            // #458 r3/r5: expose the carried chain AND head attestation
-            // to the joiner's adoption path for exactly this apply.
+            // #458 r3/r5 + #2213: expose the carried chain AND head attestation
+            // to the joiner's adoption path for exactly this apply, with an
+            // RAII drop guard so a panicking or cancelled apply never leaves
+            // pending entries behind.
+            struct PendingJoinContextGuard {
+                state: Arc<AppState>,
+                key: String,
+            }
+            impl Drop for PendingJoinContextGuard {
+                fn drop(&mut self) {
+                    self.state
+                        .pending_adoption_chains
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&self.key);
+                    self.state
+                        .pending_head_attestations
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&self.key);
+                }
+            }
+            let _join_context_guard = PendingJoinContextGuard {
+                state: Arc::clone(state),
+                key: expected_key.clone(),
+            };
             {
                 let mut chains = state
                     .pending_adoption_chains
@@ -55352,16 +55396,7 @@ async fn handle_join_result_message_bound(
             )
             .await
             .accepted;
-            state
-                .pending_adoption_chains
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&expected_key);
-            state
-                .pending_head_attestations
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&expected_key);
+            drop(_join_context_guard);
             // R19: hydrate digest-only seats from the authority's
             // certificate sidecar. This runs whether or not THIS apply
             // was accepted: the gossip copy of the same MemberAdded may
@@ -56297,9 +56332,16 @@ where
             );
         }
         if should_send_fetch || attempt > 0 {
+            let resume_from_sequence = state
+                .pending_welcome_receives
+                .read()
+                .await
+                .get(&welcome_ref.welcome_id)
+                .map(PendingWelcomeReceive::next_missing_sequence);
             let request = WelcomeBlobMessage::FetchRequest {
                 group_id: group_id.to_string(),
                 welcome_id: welcome_ref.welcome_id.clone(),
+                resume_from_sequence,
             };
             // #1269 r3: the request send itself can wait about 24 s on a
             // missing receipt (attempt, backoff, attempt). Shutdown ends it
@@ -56393,6 +56435,7 @@ pub(in crate::server) async fn dispatch_welcome_blob_message(
         WelcomeBlobMessage::FetchRequest {
             group_id,
             welcome_id,
+            resume_from_sequence,
         } => {
             // ADR 0107 (r5, G6): provisional validation without any group
             // lock — a Welcome staged for this group and this sender — then
@@ -56441,7 +56484,13 @@ pub(in crate::server) async fn dispatch_welcome_blob_message(
                 let _ticket = ticket;
                 let handler = tokio::time::timeout(
                     WELCOME_FETCH_HANDLER_TIMEOUT,
-                    handle_welcome_fetch_request(&task_state, &requester, group_id, welcome_id),
+                    handle_welcome_fetch_request(
+                        &task_state,
+                        &requester,
+                        group_id,
+                        welcome_id,
+                        resume_from_sequence,
+                    ),
                 );
                 match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(handler)).await
                 {
@@ -56470,7 +56519,11 @@ pub(in crate::server) async fn handle_welcome_blob_message(
         WelcomeBlobMessage::FetchRequest {
             group_id,
             welcome_id,
-        } => handle_welcome_fetch_request(state, sender, group_id, welcome_id).await,
+            resume_from_sequence,
+        } => {
+            handle_welcome_fetch_request(state, sender, group_id, welcome_id, resume_from_sequence)
+                .await
+        }
         WelcomeBlobMessage::Offer {
             group_id,
             welcome_id,
@@ -56539,6 +56592,7 @@ async fn handle_welcome_fetch_request(
     sender: &AgentId,
     group_id: String,
     welcome_id: String,
+    resume_from_sequence: Option<u64>,
 ) {
     let send_state = Arc::clone(state);
     let send_recipient = *sender;
@@ -56548,6 +56602,7 @@ async fn handle_welcome_fetch_request(
         sender,
         group_id,
         welcome_id,
+        resume_from_sequence,
         move |msg: WelcomeBlobMessage| {
             let state = Arc::clone(&send_state);
             let group_id = send_group.clone();
@@ -56637,6 +56692,7 @@ async fn handle_welcome_fetch_request_via<S, F>(
     sender: &AgentId,
     group_id: String,
     welcome_id: String,
+    resume_from_sequence: Option<u64>,
     transport: S,
 ) where
     S: FnMut(WelcomeBlobMessage) -> F + Send + 'static,
@@ -56716,7 +56772,14 @@ async fn handle_welcome_fetch_request_via<S, F>(
     replace_welcome_stream(state, &welcome_id, async move {
         let _ = tokio::time::timeout_at(
             tokio_deadline(stream_deadline),
-            stream_welcome_blob_guarded(&stream_state, &recipient, &stream_id, pending, transport),
+            stream_welcome_blob_guarded(
+                &stream_state,
+                &recipient,
+                &stream_id,
+                pending,
+                resume_from_sequence,
+                transport,
+            ),
         )
         .await;
     })
@@ -56778,6 +56841,7 @@ async fn stream_welcome_blob_guarded<S, F>(
     recipient: &AgentId,
     welcome_id: &str,
     pending: PendingWelcome,
+    resume_from_sequence: Option<u64>,
     mut transport: S,
 ) where
     S: FnMut(WelcomeBlobMessage) -> F + Send + 'static,
@@ -56788,25 +56852,32 @@ async fn stream_welcome_blob_guarded<S, F>(
     let staged_at = pending.created_at;
     let check_welcome = welcome_id.to_string();
     let recipient_hex = hex::encode(recipient.as_bytes());
-    stream_welcome_blob_via(state, recipient, welcome_id, pending, move |msg| {
-        let state = Arc::clone(&check_state);
-        let group_id = check_group.clone();
-        let welcome_id = check_welcome.clone();
-        let recipient_hex = recipient_hex.clone();
-        let send = transport(msg);
-        async move {
-            // ADR 0107: the stream holds a COPY of the staged Welcome, so
-            // before EVERY frame it re-checks, under the group's membership
-            // lock, that the recipient is still eligible and the staged
-            // Welcome still stands (a purge withdraws it). A certificate
-            // revoked or expiring mid-transfer stops the stream at its next
-            // frame; a removal or ban cancels the stream before it commits.
-            // The frame's receipt wait runs outside the lock.
-            welcome_frame_servable(&state, &group_id, &recipient_hex, &welcome_id, staged_at)
-                .await?;
-            send.await
-        }
-    })
+    stream_welcome_blob_via(
+        state,
+        recipient,
+        welcome_id,
+        pending,
+        resume_from_sequence,
+        move |msg| {
+            let state = Arc::clone(&check_state);
+            let group_id = check_group.clone();
+            let welcome_id = check_welcome.clone();
+            let recipient_hex = recipient_hex.clone();
+            let send = transport(msg);
+            async move {
+                // ADR 0107: the stream holds a COPY of the staged Welcome, so
+                // before EVERY frame it re-checks, under the group's membership
+                // lock, that the recipient is still eligible and the staged
+                // Welcome still stands (a purge withdraws it). A certificate
+                // revoked or expiring mid-transfer stops the stream at its next
+                // frame; a removal or ban cancels the stream before it commits.
+                // The frame's receipt wait runs outside the lock.
+                welcome_frame_servable(&state, &group_id, &recipient_hex, &welcome_id, staged_at)
+                    .await?;
+                send.await
+            }
+        },
+    )
     .await;
 }
 
@@ -56823,6 +56894,7 @@ async fn stream_welcome_blob_via<S, F>(
     recipient: &AgentId,
     welcome_id: &str,
     pending: PendingWelcome,
+    resume_from_sequence: Option<u64>,
     mut send: S,
 ) where
     S: FnMut(WelcomeBlobMessage) -> F,
@@ -56830,7 +56902,14 @@ async fn stream_welcome_blob_via<S, F>(
 {
     let chunk_size = x0x::files::DEFAULT_CHUNK_SIZE;
     let total_chunks = x0x::files::total_chunks_for_size(pending.bytes.len() as u64, chunk_size);
+    let start_sequence = resume_from_sequence.unwrap_or(0).min(total_chunks);
     let ack_slot = Arc::new(FileChunkAckSlot::new());
+    if start_sequence > 0 {
+        // #2189: joiner already holds contiguous chunks `0..start_sequence`;
+        // seed the window so resumed chunks stream immediately without
+        // waiting for ACKs on skipped chunks.
+        ack_slot.record_ack(start_sequence - 1);
+    }
     {
         let mut acks = state.pending_welcome_acks.write().await;
         if acks.contains_key(welcome_id) {
@@ -56861,39 +56940,55 @@ async fn stream_welcome_blob_via<S, F>(
         gate.notified().await;
     }
 
-    let offer = WelcomeBlobMessage::Offer {
-        group_id: pending.group_id.clone(),
-        welcome_id: welcome_id.to_string(),
-        byte_len: pending.bytes.len() as u64,
-        chunk_size,
-        total_chunks,
-        blake3_hex: welcome_id.to_string(),
-    };
-    // #825: the Offer is advisory. The joiner registered its receive state
-    // (source, byte_len, total_chunks) from the signed WelcomeRef BEFORE it
-    // sent the FetchRequest, accepts chunks without an Offer, dedupes them
-    // by sequence and verifies length + blake3 on Complete. A lost Offer
-    // receipt (the gossip-inbox ACK timing out under load while the Offer
-    // itself may well have landed) therefore must not abort the stream:
-    // doing so left the joiner stuck pending although the owner had already
-    // committed MemberAdded. Chunk sends keep their own bounded failure
-    // handling below, so an unreachable joiner still ends the stream.
-    if let Err(e) = send(offer).await {
-        tracing::warn!(
+    if start_sequence == 0 {
+        let offer = WelcomeBlobMessage::Offer {
+            group_id: pending.group_id.clone(),
+            welcome_id: welcome_id.to_string(),
+            byte_len: pending.bytes.len() as u64,
+            chunk_size,
+            total_chunks,
+            blake3_hex: welcome_id.to_string(),
+        };
+        // #825: the Offer is advisory. The joiner registered its receive state
+        // (source, byte_len, total_chunks) from the signed WelcomeRef BEFORE it
+        // sent the FetchRequest, accepts chunks without an Offer, dedupes them
+        // by sequence and verifies length + blake3 on Complete. A lost Offer
+        // receipt (the gossip-inbox ACK timing out under load while the Offer
+        // itself may well have landed) therefore must not abort the stream:
+        // doing so left the joiner stuck pending although the owner had already
+        // committed MemberAdded. Chunk sends keep their own bounded failure
+        // handling below, so an unreachable joiner still ends the stream.
+        if let Err(e) = send(offer).await {
+            tracing::warn!(
+                welcome_id,
+                "Welcome blob offer not delivered, streaming chunks anyway: {e}"
+            );
+        }
+        tracing::debug!(
+            target: "welcome.trace",
+            stage = "offer_sent",
             welcome_id,
-            "Welcome blob offer not delivered, streaming chunks anyway: {e}"
+            recipient = %hex::encode(recipient.as_bytes()),
+            total_chunks,
+            byte_len = pending.bytes.len() as u64,
+        );
+    } else {
+        tracing::debug!(
+            target: "welcome.trace",
+            stage = "stream_resumed",
+            welcome_id,
+            recipient = %hex::encode(recipient.as_bytes()),
+            start_sequence,
+            total_chunks,
         );
     }
-    tracing::debug!(
-        target: "welcome.trace",
-        stage = "offer_sent",
-        welcome_id,
-        recipient = %hex::encode(recipient.as_bytes()),
-        total_chunks,
-        byte_len = pending.bytes.len() as u64,
-    );
 
-    for (sequence, chunk) in pending.bytes.chunks(chunk_size).enumerate() {
+    for (sequence, chunk) in pending
+        .bytes
+        .chunks(chunk_size)
+        .enumerate()
+        .skip(start_sequence as usize)
+    {
         let sequence = sequence as u64;
         if let Err(e) = wait_for_chunk_window(&ack_slot, sequence).await {
             tracing::warn!(welcome_id, "Welcome blob chunk window failed: {e}");
@@ -56915,7 +57010,7 @@ async fn stream_welcome_blob_via<S, F>(
         tracing::debug!(target: "welcome.trace", stage = "chunk_sent", welcome_id, seq = sequence);
     }
 
-    if total_chunks > 0 {
+    if total_chunks > 0 && start_sequence < total_chunks {
         let last_seq = total_chunks - 1;
         if let Err(e) = wait_for_final_acks(&ack_slot, last_seq).await {
             tracing::warn!(welcome_id, "Welcome blob final ack wait failed: {e}");
@@ -72689,7 +72784,7 @@ pub(in crate::server) mod tests {
         };
         tokio::time::timeout(
             Duration::from_secs(30),
-            stream_welcome_blob_via(&owner, &joiner_id, &welcome_id, pending, transport),
+            stream_welcome_blob_via(&owner, &joiner_id, &welcome_id, pending, None, transport),
         )
         .await?;
 
@@ -72705,6 +72800,135 @@ pub(in crate::server) mod tests {
             owner.pending_welcome_acks.read().await.is_empty(),
             "the finished stream must release its ack slot so a later FetchRequest can restart it"
         );
+        Ok(())
+    }
+
+    /// WHY (#2189): when a joiner already holds contiguous chunks `0..k` and
+    /// re-fetches, the owner resumes from chunk `k` instead of restarting from
+    /// chunk 0, and if the joiner lost its partial receive (`resume_from = 0`)
+    /// the owner restarts from chunk 0 so the transfer never ends incomplete.
+    #[tokio::test]
+    async fn welcome_stream_resumes_from_joiner_reported_sequence() -> anyhow::Result<()> {
+        let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+        let (joiner, _joiner_dir) = secure_endpoint_test_state().await?;
+        let owner_id = owner.agent.agent_id();
+        let joiner_id = joiner.agent.agent_id();
+        let group_id = "ab".repeat(32);
+        // 4 chunks at DEFAULT_CHUNK_SIZE.
+        let chunk_size = x0x::files::DEFAULT_CHUNK_SIZE;
+        let bytes: Vec<u8> = (0..(chunk_size * 3 + 123))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let welcome_id = welcome_id_for_bytes(&bytes);
+        let total_chunks = x0x::files::total_chunks_for_size(bytes.len() as u64, chunk_size);
+        assert_eq!(total_chunks, 4);
+
+        // Pre-seed the joiner with chunks 0 and 1 as if the first stream stalled
+        // after delivering them.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        joiner
+            .pending_welcome_waiters
+            .write()
+            .await
+            .insert(welcome_id.clone(), vec![tx]);
+        let mut partial = PendingWelcomeReceive {
+            group_id: group_id.clone(),
+            source: hex::encode(owner_id.as_bytes()),
+            byte_len: bytes.len() as u64,
+            total_chunks,
+            chunks: BTreeMap::new(),
+            received_bytes: 0,
+        };
+        for seq in 0..2u64 {
+            let start = (seq as usize) * chunk_size;
+            let end = (start + chunk_size).min(bytes.len());
+            partial.received_bytes += (end - start) as u64;
+            partial.chunks.insert(seq, bytes[start..end].to_vec());
+        }
+        assert_eq!(partial.next_missing_sequence(), 2);
+        joiner
+            .pending_welcome_receives
+            .write()
+            .await
+            .insert(welcome_id.clone(), partial);
+
+        let sent_seqs = Arc::new(StdMutex::new(Vec::<u64>::new()));
+        let offers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transport = {
+            let owner = Arc::clone(&owner);
+            let joiner = Arc::clone(&joiner);
+            let sent_seqs = Arc::clone(&sent_seqs);
+            let offers = Arc::clone(&offers);
+            move |msg: WelcomeBlobMessage| {
+                let owner = Arc::clone(&owner);
+                let joiner = Arc::clone(&joiner);
+                let sent_seqs = Arc::clone(&sent_seqs);
+                let offers = Arc::clone(&offers);
+                async move {
+                    match msg {
+                        WelcomeBlobMessage::Offer { .. } => {
+                            offers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            Ok(())
+                        }
+                        WelcomeBlobMessage::Chunk {
+                            welcome_id,
+                            sequence,
+                            data,
+                        } => {
+                            sent_seqs.lock().unwrap().push(sequence);
+                            handle_welcome_blob_message(
+                                &joiner,
+                                &owner_id,
+                                WelcomeBlobMessage::Chunk {
+                                    welcome_id: welcome_id.clone(),
+                                    sequence,
+                                    data,
+                                },
+                            )
+                            .await;
+                            handle_welcome_blob_message(
+                                &owner,
+                                &joiner_id,
+                                WelcomeBlobMessage::ChunkAck {
+                                    welcome_id,
+                                    sequence,
+                                },
+                            )
+                            .await;
+                            Ok(())
+                        }
+                        other => {
+                            handle_welcome_blob_message(&joiner, &owner_id, other).await;
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        };
+
+        let pending = PendingWelcome {
+            group_id: group_id.clone(),
+            joiner_agent: hex::encode(joiner_id.as_bytes()),
+            bytes: bytes.clone(),
+            created_at: Instant::now(),
+        };
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            stream_welcome_blob_via(&owner, &joiner_id, &welcome_id, pending, Some(2), transport),
+        )
+        .await?;
+
+        assert_eq!(offers.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            *sent_seqs.lock().unwrap(),
+            vec![2, 3],
+            "resumed stream must only transmit missing chunks 2 and 3"
+        );
+        let received = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .map_err(|_| anyhow::anyhow!("joiner never completed resumed Welcome"))??
+            .map_err(|e| anyhow::anyhow!("resumed Welcome failed: {e}"))?;
+        assert_eq!(received, bytes);
         Ok(())
     }
 
@@ -72865,6 +73089,7 @@ pub(in crate::server) mod tests {
         let request = |group_id: String| WelcomeBlobMessage::FetchRequest {
             group_id,
             welcome_id: welcome_id.clone(),
+            resume_from_sequence: None,
         };
         handle_welcome_blob_message(&owner, &joiner_id, request(group_id.clone())).await;
         let first_slot = tokio::time::timeout(Duration::from_secs(2), async {
@@ -72990,6 +73215,7 @@ pub(in crate::server) mod tests {
             WelcomeBlobMessage::FetchRequest {
                 group_id,
                 welcome_id: welcome_id.clone(),
+                resume_from_sequence: None,
             },
         )
         .await;
@@ -73233,6 +73459,7 @@ pub(in crate::server) mod tests {
         let fetch = WelcomeBlobMessage::FetchRequest {
             group_id: "aa".repeat(32),
             welcome_id: "bb".repeat(32),
+            resume_from_sequence: None,
         };
         let fetch_config = welcome_blob_send_config(&fetch);
         assert!(!fetch_config.prefer_raw_quic_if_connected);
