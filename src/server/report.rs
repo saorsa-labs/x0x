@@ -51,8 +51,19 @@ pub(crate) const RECEIVED_REPORTS_DIR: &str = "received";
 /// Event type emitted on `/events` and `/ws` when a verified problem report
 /// arrives over direct messaging (#2157).
 pub(super) const REPORT_RECEIVED_EVENT: &str = "system.report_received";
-/// Maximum received problem reports retained on disk; oldest are pruned.
+/// Maximum received problem reports retained on disk globally; oldest are pruned.
 pub(crate) const MAX_RECEIVED_REPORTS: usize = 50;
+/// Maximum received problem reports retained per sender; a sender's oldest
+/// reports are evicted before any other sender's reports are touched (#2157).
+pub(crate) const MAX_RECEIVED_REPORTS_PER_SENDER: usize = 10;
+/// Minimum interval between newly stored inbound reports from the same sender
+/// per data directory (#2157), preventing event and disk-prune floods.
+pub(crate) const RECEIVED_REPORT_MIN_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum persisted compact-JSON envelope bytes for a received report (#2157).
+/// Enforced identically on write and read (`<= MAX_BUNDLE_BYTES`).
+pub(crate) const MAX_RECEIVED_ENVELOPE_BYTES: usize = 64 * 1024;
+/// Maximum JSON nesting depth accepted in a received problem-report bundle.
+pub(crate) const MAX_REPORT_JSON_DEPTH: usize = 16;
 /// Maximum raw direct-message payload accepted for an inbound problem report.
 pub(crate) const MAX_RECEIVED_REPORT_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
 /// The serialized bundle never exceeds this many bytes.
@@ -1176,17 +1187,17 @@ async fn maintainer_delivery_target(
     };
     let bytes = hex::decode(raw_id).map_err(|e| {
         (
-            StatusCode::BAD_REQUEST,
-            "invalid_agent_id",
-            format!("maintainer_agent_id is not hex: {e}"),
+            StatusCode::CONFLICT,
+            "maintainer_agent_invalid",
+            format!("[report] maintainer_agent_id is not hex: {e}"),
         )
     })?;
     let id: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
         (
-            StatusCode::BAD_REQUEST,
-            "invalid_agent_id",
+            StatusCode::CONFLICT,
+            "maintainer_agent_invalid",
             format!(
-                "maintainer_agent_id must be 32 bytes (64 hex chars), got {}",
+                "[report] maintainer_agent_id must be 32 bytes (64 hex chars), got {}",
                 b.len()
             ),
         )
@@ -1580,8 +1591,9 @@ pub(crate) struct ReceivedReportSummary {
     pub(crate) sender: String,
     /// Sender `MachineId` (64-character lowercase hex).
     pub(crate) machine_id: String,
-    /// Unix timestamp (seconds) when this daemon received the direct message.
-    pub(crate) received_at: u64,
+    /// Unix timestamp (milliseconds) when this daemon received the direct
+    /// message (matches [`crate::direct::DirectMessage::received_at`]).
+    pub(crate) received_at_ms: u64,
     /// Creation timestamp (seconds) declared inside the report bundle.
     pub(crate) created_unix: u64,
     /// Bundle schema (`"x0x-report-bundle"`).
@@ -1685,9 +1697,31 @@ fn bounded_str(value: Option<&serde_json::Value>, max_chars: usize) -> Option<St
     Some(s.chars().take(max_chars).collect())
 }
 
+/// Returns `true` when `value` has JSON nesting depth at most `max_depth`.
+fn json_depth_within(value: &serde_json::Value, max_depth: usize) -> bool {
+    match value {
+        serde_json::Value::Array(items) => {
+            max_depth > 0
+                && items
+                    .iter()
+                    .all(|item| json_depth_within(item, max_depth - 1))
+        }
+        serde_json::Value::Object(map) => {
+            max_depth > 0
+                && map
+                    .values()
+                    .all(|item| json_depth_within(item, max_depth - 1))
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => true,
+    }
+}
+
 /// Classify a verified inbound [`crate::direct::DirectMessage`] as a received
-/// problem report bundle (#2157). Unverified messages, oversized payloads, and
-/// non-report DMs return `None`.
+/// problem report bundle (#2157). Unverified messages, oversized payloads,
+/// deeply nested JSON, and non-report DMs return `None`.
 pub(crate) fn parse_received_report(
     msg: &crate::direct::DirectMessage,
 ) -> Option<ReceivedReportEnvelope> {
@@ -1695,6 +1729,9 @@ pub(crate) fn parse_received_report(
         return None;
     }
     let bundle: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
+    if !json_depth_within(&bundle, MAX_REPORT_JSON_DEPTH) {
+        return None;
+    }
     let obj = bundle.as_object()?;
     if obj.get("schema").and_then(serde_json::Value::as_str) != Some(REPORT_SCHEMA) {
         return None;
@@ -1723,7 +1760,7 @@ pub(crate) fn parse_received_report(
         report_id,
         sender: hex::encode(msg.sender.as_bytes()),
         machine_id: hex::encode(msg.machine_id.as_bytes()),
-        received_at: msg.received_at,
+        received_at_ms: msg.received_at,
         created_unix,
         schema: REPORT_SCHEMA.to_string(),
         version,
@@ -1754,9 +1791,22 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
                 use std::os::unix::fs::DirBuilderExt;
                 builder.mode(0o700);
             }
-            builder
-                .create(dir)
-                .with_context(|| format!("create {}", dir.display()))?;
+            match builder.create(dir) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(dir)
+                        .with_context(|| format!("inspect {}", dir.display()))?;
+                    if !meta.file_type().is_dir() {
+                        anyhow::bail!(
+                            "{} exists and is not a plain directory (a symlink is refused)",
+                            dir.display()
+                        );
+                    }
+                }
+                Err(create_err) => {
+                    return Err(create_err).with_context(|| format!("create {}", dir.display()));
+                }
+            }
         }
         Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
     }
@@ -1777,23 +1827,67 @@ fn received_report_id_from_name(name: &str) -> Option<&str> {
 fn read_received_envelope(path: &Path) -> Result<ReceivedReportEnvelope> {
     let file = open_regular_file(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_BUNDLE_BYTES as u64)
+    file.take((MAX_RECEIVED_ENVELOPE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .with_context(|| format!("read received report {}", path.display()))?;
+    if bytes.len() > MAX_RECEIVED_ENVELOPE_BYTES {
+        anyhow::bail!(
+            "received report {} exceeds {MAX_RECEIVED_ENVELOPE_BYTES}-byte limit",
+            path.display()
+        );
+    }
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse received report {}", path.display()))
 }
 
+/// Last accepted inbound report per `(data_dir, sender_hex)`.
+fn received_report_slots() -> &'static Mutex<HashMap<(PathBuf, String), Instant>> {
+    static SLOTS: OnceLock<Mutex<HashMap<(PathBuf, String), Instant>>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Per-sender inbound report rate limit (#2157). Bounded map size so distinct
+/// strangers cannot exhaust memory.
+fn check_received_report_rate_limit(data_dir: &Path, sender: &str, now: Instant) -> bool {
+    const MAX_TRACKED_SENDERS: usize = 1024;
+    let mut slots = received_report_slots()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (data_dir.to_path_buf(), sender.to_string());
+    if let Some(last) = slots.get(&key) {
+        if now.saturating_duration_since(*last) < RECEIVED_REPORT_MIN_INTERVAL {
+            return false;
+        }
+    }
+    if slots.len() >= MAX_TRACKED_SENDERS && !slots.contains_key(&key) {
+        slots.retain(|_, ts| now.saturating_duration_since(*ts) < RECEIVED_REPORT_MIN_INTERVAL);
+        if slots.len() >= MAX_TRACKED_SENDERS {
+            return false;
+        }
+    }
+    slots.insert(key, now);
+    true
+}
+
 /// Persist a verified received problem report under
-/// `<data_dir>/reports/received/<report_id>.json` (mode 0600 inside 0700 dirs,
-/// refusing symlinks), deduplicating by `report_id` and pruning oldest files
-/// beyond [`MAX_RECEIVED_REPORTS`].
+/// `<data_dir>/reports/received/<report_id>.json` (compact JSON, `<=`
+/// [`MAX_RECEIVED_ENVELOPE_BYTES`], mode 0600 inside 0700 dirs, refusing
+/// symlinks), deduplicating by `report_id` and enforcing per-sender
+/// ([`MAX_RECEIVED_REPORTS_PER_SENDER`]) before global
+/// ([`MAX_RECEIVED_REPORTS`]) pruning.
 pub(crate) fn store_received_report(
     data_dir: &Path,
     envelope: &ReceivedReportEnvelope,
 ) -> Result<StoreReceivedOutcome> {
     if !is_valid_report_id(&envelope.summary.report_id) {
         anyhow::bail!("invalid received report_id");
+    }
+    let bytes = serde_json::to_vec(envelope).context("serialize received report")?;
+    if bytes.len() > MAX_RECEIVED_ENVELOPE_BYTES {
+        anyhow::bail!(
+            "received report envelope is {} bytes, over the {MAX_RECEIVED_ENVELOPE_BYTES}-byte limit",
+            bytes.len()
+        );
     }
     let reports_root = data_dir.join(REPORTS_DIR);
     ensure_private_dir(&reports_root)?;
@@ -1808,7 +1902,6 @@ pub(crate) fn store_received_report(
         Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
     }
 
-    let bytes = serde_json::to_vec_pretty(envelope).context("serialize received report")?;
     let mut options = std::fs::File::options();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -1829,16 +1922,29 @@ pub(crate) fn store_received_report(
         .with_context(|| format!("write received report {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("sync received report {}", path.display()))?;
-    let _ = prune_received_reports(&received_dir, MAX_RECEIVED_REPORTS);
+    let _ = prune_received_reports_with_sender_cap(
+        &received_dir,
+        &envelope.summary.sender,
+        MAX_RECEIVED_REPORTS_PER_SENDER,
+        MAX_RECEIVED_REPORTS,
+    );
     Ok(StoreReceivedOutcome::Stored)
 }
 
-/// Delete the oldest received reports so at most `keep` remain.
-pub(crate) fn prune_received_reports(received_dir: &Path, keep: usize) -> usize {
+/// Evict oldest received reports for `sender` above `per_sender_keep` first,
+/// then evict oldest globally above `global_keep`. This ensures one prolific
+/// sender evicts only its own older reports rather than flushing other
+/// senders' reports (#2157).
+pub(crate) fn prune_received_reports_with_sender_cap(
+    received_dir: &Path,
+    sender: &str,
+    per_sender_keep: usize,
+    global_keep: usize,
+) -> usize {
     let Ok(entries) = std::fs::read_dir(received_dir) else {
         return 0;
     };
-    let mut items: Vec<(u64, u64, String, PathBuf)> = entries
+    let mut items: Vec<(String, u64, u64, String, PathBuf)> = entries
         .take(MAX_INVENTORY_SCAN)
         .filter_map(|entry| entry.ok())
         .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
@@ -1846,26 +1952,57 @@ pub(crate) fn prune_received_reports(received_dir: &Path, keep: usize) -> usize 
             let name = entry.file_name().to_string_lossy().into_owned();
             let id = received_report_id_from_name(&name)?.to_string();
             let path = entry.path();
-            let (received_at, created_unix) = read_received_envelope(&path)
-                .map(|env| (env.summary.received_at, env.summary.created_unix))
-                .unwrap_or((0, 0));
-            Some((received_at, created_unix, id, path))
+            let (item_sender, received_at_ms, created_unix) = read_received_envelope(&path)
+                .map(|env| {
+                    (
+                        env.summary.sender,
+                        env.summary.received_at_ms,
+                        env.summary.created_unix,
+                    )
+                })
+                .unwrap_or_else(|_| (String::new(), 0, 0));
+            Some((item_sender, received_at_ms, created_unix, id, path))
         })
         .collect();
-    if items.len() <= keep {
-        return 0;
-    }
     items.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.cmp(&b.1))
+        a.1.cmp(&b.1)
             .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
-    let excess = items.len() - keep;
-    items
-        .into_iter()
-        .take(excess)
-        .filter(|(_, _, _, path)| std::fs::remove_file(path).is_ok())
-        .count()
+
+    let mut removed = 0usize;
+    let sender_indices: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.0 == sender)
+        .map(|(idx, _)| idx)
+        .collect();
+    if sender_indices.len() > per_sender_keep {
+        let excess = sender_indices.len() - per_sender_keep;
+        let to_remove: std::collections::HashSet<usize> =
+            sender_indices.into_iter().take(excess).collect();
+        let mut kept = Vec::with_capacity(items.len() - excess);
+        for (idx, item) in items.into_iter().enumerate() {
+            if to_remove.contains(&idx) {
+                if std::fs::remove_file(&item.4).is_ok() {
+                    removed += 1;
+                }
+            } else {
+                kept.push(item);
+            }
+        }
+        items = kept;
+    }
+
+    if items.len() > global_keep {
+        let excess = items.len() - global_keep;
+        removed += items
+            .into_iter()
+            .take(excess)
+            .filter(|item| std::fs::remove_file(&item.4).is_ok())
+            .count();
+    }
+    removed
 }
 
 /// List all persisted received reports, newest first.
@@ -1902,8 +2039,8 @@ pub(crate) fn list_received_reports(data_dir: &Path) -> Result<Vec<ReceivedRepor
         }
     }
     summaries.sort_by(|a, b| {
-        b.received_at
-            .cmp(&a.received_at)
+        b.received_at_ms
+            .cmp(&a.received_at_ms)
             .then_with(|| b.created_unix.cmp(&a.created_unix))
             .then_with(|| a.report_id.cmp(&b.report_id))
     });
@@ -1947,10 +2084,29 @@ pub(crate) fn load_received_report(
     Ok(Some(env))
 }
 
+/// Returns `true` when `sender` is an authorized owner device for this daemon
+/// (on the owner's issued-certificate roster, not a rider, not expired, not
+/// this daemon's own agent).
+async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity::AgentId) -> bool {
+    let Some(owner) = state.agent.identity().user_id() else {
+        return false;
+    };
+    let own_agent = state.agent.agent_id();
+    let roster = state.agent.owner_issued_certificates().await;
+    let journal = match state.agent.cert_journal_path() {
+        Some(path) => crate::profile::IssuedCertRecord::load(path).await,
+        None => Vec::new(),
+    };
+    let riders = journal_riders(&journal, &hex::encode(owner.as_bytes()));
+    let now_secs = super::routes::direct_outbox::now_unix_ms() / 1000;
+    let sender_hex = hex::encode(sender.as_bytes());
+    check_owner_recipient(&sender_hex, &own_agent, &roster, &riders, now_secs).is_ok()
+}
+
 /// Inspect one inbound direct message; if it is a verified problem report from
-/// a non-blocked, non-revoked sender, persist it and emit
-/// [`REPORT_RECEIVED_EVENT`]. Returns `true` when recognized and stored (or
-/// already stored as a duplicate).
+/// an authorized, non-blocked, non-revoked sender (within per-sender rate and
+/// quota bounds), persist it and emit [`REPORT_RECEIVED_EVENT`]. Returns `true`
+/// when recognized and stored (or already stored as a duplicate).
 pub(crate) async fn handle_inbound_report_dm(
     state: &Arc<AppState>,
     msg: &crate::direct::DirectMessage,
@@ -1983,8 +2139,48 @@ pub(crate) async fn handle_inbound_report_dm(
             return false;
         }
     }
+    // #2157: by default, only the owner's own devices may populate this
+    // daemon's received-reports inbox. Maintainer nodes opt in explicitly via
+    // `[report] accept_third_party_reports = true`.
+    if !state.report_config.accept_third_party_reports
+        && !is_owner_report_sender(state, &msg.sender).await
+    {
+        tracing::debug!(
+            sender = %envelope.summary.sender,
+            "ignoring received problem report from non-owner sender (accept_third_party_reports is false)"
+        );
+        return false;
+    }
     let data_dir = state.data_dir.clone();
     let summary = envelope.summary.clone();
+    // Check whether this exact report_id is already stored before applying the
+    // per-sender rate limit so idempotent retries succeed silently without
+    // consuming a rate-limit slot.
+    let already_exists = {
+        let check_dir = data_dir.clone();
+        let check_id = summary.report_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let path = check_dir
+                .join(REPORTS_DIR)
+                .join(RECEIVED_REPORTS_DIR)
+                .join(format!("{check_id}.json"));
+            std::fs::symlink_metadata(&path)
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    };
+    if already_exists {
+        return true;
+    }
+    if !check_received_report_rate_limit(&data_dir, &summary.sender, Instant::now()) {
+        tracing::debug!(
+            sender = %summary.sender,
+            "rate-limiting inbound problem report from sender"
+        );
+        return false;
+    }
     let stored =
         tokio::task::spawn_blocking(move || store_received_report(&data_dir, &envelope)).await;
     match stored {

@@ -3729,8 +3729,22 @@ async fn run(
                 commands::report::create(&client, deliver_to.as_deref(), deliver_to_maintainer)
                     .await
             }
-            Some(ReportSub::List) => commands::report::list(&client).await,
-            Some(ReportSub::Get { id }) => commands::report::get(&client, &id).await,
+            Some(ReportSub::List) => {
+                if deliver_to.is_some() || deliver_to_maintainer {
+                    anyhow::bail!(
+                        "--deliver-to and --deliver-to-maintainer cannot be used with `x0x report list`"
+                    );
+                }
+                commands::report::list(&client).await
+            }
+            Some(ReportSub::Get { id }) => {
+                if deliver_to.is_some() || deliver_to_maintainer {
+                    anyhow::bail!(
+                        "--deliver-to and --deliver-to-maintainer cannot be used with `x0x report get`"
+                    );
+                }
+                commands::report::get(&client, &id).await
+            }
         },
         Commands::Doctor { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")

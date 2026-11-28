@@ -578,6 +578,13 @@ pub struct DaemonReportConfig {
     /// third-party address is hardcoded or contacted without explicit opt-in.
     #[serde(default)]
     pub maintainer_agent_id: Option<String>,
+
+    /// Explicit opt-in to accept verified inbound problem reports from peers
+    /// outside the owner's issued-certificate roster (for maintainer inbox
+    /// nodes). Default `false`: only reports from the owner's own devices are
+    /// accepted into `GET /reports`.
+    #[serde(default)]
+    pub accept_third_party_reports: bool,
 }
 
 /// WebSocket session tuning (`[ws]` in the daemon TOML).

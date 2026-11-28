@@ -1158,15 +1158,16 @@ async fn route_test_state_with_report_config(
     (state, dir)
 }
 
-/// #2157: maintainer report delivery MUST be off by default; requesting
-/// `deliver_to_maintainer: true` without explicit owner opt-in is refused
-/// (`403 maintainer_delivery_disabled`) before claiming the rate slot,
-/// storing nothing and queuing nothing.
+/// #2157: maintainer report delivery and third-party report acceptance MUST
+/// both be off by default; requesting `deliver_to_maintainer: true` without
+/// explicit owner opt-in is refused (`403 maintainer_delivery_disabled`)
+/// before claiming the rate slot, storing nothing and queuing nothing.
 #[tokio::test]
 async fn maintainer_delivery_is_off_by_default() {
     let cfg = super::super::DaemonReportConfig::default();
     assert!(!cfg.maintainer_delivery_enabled);
     assert!(cfg.maintainer_agent_id.is_none());
+    assert!(!cfg.accept_third_party_reports);
 
     let (state, _dir) = route_test_state().await;
     let body = serde_json::json!({ "deliver_to_maintainer": true }).to_string();
@@ -1180,7 +1181,7 @@ async fn maintainer_delivery_is_off_by_default() {
 
 /// #2157: opting into maintainer delivery via `[report]` queues a redacted
 /// sent copy (`audience: "maintainer"`, `x0x-report-maintainer-<secs>`) with
-/// no log lines or data-dir names; misconfigured/self/blocked/conflicting
+/// no log lines or data-dir names; misconfigured/invalid/self/blocked/conflicting
 /// targets are refused before claiming the rate slot.
 #[tokio::test]
 async fn maintainer_delivery_opt_in_queues_redacted_sent_copy() {
@@ -1192,6 +1193,7 @@ async fn maintainer_delivery_opt_in_queues_redacted_sent_copy() {
         route_test_state_with_report_config(super::super::DaemonReportConfig {
             maintainer_delivery_enabled: true,
             maintainer_agent_id: None,
+            accept_third_party_reports: false,
         })
         .await;
     let body = serde_json::json!({ "deliver_to_maintainer": true }).to_string();
@@ -1201,10 +1203,24 @@ async fn maintainer_delivery_opt_in_queues_redacted_sent_copy() {
     assert!(state_missing.direct_send_outbox.snapshot().await.is_empty());
     assert!(claim_report_slot(report_slots(), &state_missing.data_dir, Instant::now()).is_ok());
 
+    // Malformed maintainer_agent_id in daemon config -> 409 server config error.
+    let (state_bad_cfg, _d_bad) =
+        route_test_state_with_report_config(super::super::DaemonReportConfig {
+            maintainer_delivery_enabled: true,
+            maintainer_agent_id: Some("not-hex".to_string()),
+            accept_third_party_reports: false,
+        })
+        .await;
+    let (status, reply) = post_report_http(&state_bad_cfg, Some(&body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"], "maintainer_agent_invalid");
+    assert!(claim_report_slot(report_slots(), &state_bad_cfg.data_dir, Instant::now()).is_ok());
+
     // Enabled with valid maintainer_agent_id.
     let (state, _d2) = route_test_state_with_report_config(super::super::DaemonReportConfig {
         maintainer_delivery_enabled: true,
         maintainer_agent_id: Some(maintainer_hex.clone()),
+        accept_third_party_reports: false,
     })
     .await;
 
@@ -1242,16 +1258,18 @@ async fn maintainer_delivery_opt_in_queues_redacted_sent_copy() {
     assert!(!sent_text.contains(&state.api_token));
 }
 
-/// #2157: receiver-side recognition, persistence, deduplication, event
-/// emission, and `GET /reports` + `GET /reports/:id` routes (distinct from
-/// ordinary DMs; riders refused; session bearer + owner allowed).
+/// #2157: receiver-side recognition, owner-device default gate, stranger
+/// rejection, persistence, deduplication, event emission (`received_at_ms`),
+/// and `GET /reports` + `GET /reports/:id` routes (distinct from ordinary
+/// DMs; riders refused; session bearer + owner allowed).
 #[tokio::test]
 async fn received_report_routes_list_and_get() {
-    let (state, _dir) = route_test_state().await;
+    let (state, _dir, device) = owner_route_state().await;
     let mut events_rx = state.broadcast_tx.subscribe();
 
-    let sender_kp = crate::identity::AgentKeypair::generate().unwrap();
-    let sender_id = sender_kp.agent_id();
+    let owner_device_id = device.agent_id();
+    let stranger_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let stranger_id = stranger_kp.agent_id();
     let machine_id = crate::identity::MachineId([0x42; 32]);
 
     // Build a realistic sent-copy payload.
@@ -1266,9 +1284,9 @@ async fn received_report_routes_list_and_get() {
     )
     .unwrap();
 
-    // Ordinary non-report DM is NOT recognized as a report.
+    // Ordinary non-report DM from an owner device is NOT recognized as a report.
     let plain_dm = crate::direct::DirectMessage::new_verified(
-        sender_id,
+        owner_device_id,
         machine_id,
         br#"{"hello":"world"}"#.to_vec(),
         true,
@@ -1277,18 +1295,30 @@ async fn received_report_routes_list_and_get() {
     assert!(!handle_inbound_report_dm(&state, &plain_dm).await);
 
     // Unverified report DM is refused.
-    let unverified_dm = crate::direct::DirectMessage::new(sender_id, machine_id, payload.clone());
+    let unverified_dm =
+        crate::direct::DirectMessage::new(owner_device_id, machine_id, payload.clone());
     assert!(!handle_inbound_report_dm(&state, &unverified_dm).await);
 
-    // Verified report DM is recognized, persisted, and emits system.report_received.
-    let mut verified_dm = crate::direct::DirectMessage::new_verified(
-        sender_id,
+    // Stranger report DM is refused by default (accept_third_party_reports = false).
+    let stranger_dm = crate::direct::DirectMessage::new_verified(
+        stranger_id,
         machine_id,
         payload.clone(),
         true,
         None,
     );
-    verified_dm.received_at = 1_774_900_000;
+    assert!(!handle_inbound_report_dm(&state, &stranger_dm).await);
+
+    // Verified report DM from an owner device is recognized, persisted, and
+    // emits system.report_received with received_at_ms in Unix milliseconds.
+    let mut verified_dm = crate::direct::DirectMessage::new_verified(
+        owner_device_id,
+        machine_id,
+        payload.clone(),
+        true,
+        None,
+    );
+    verified_dm.received_at = 1_774_900_000_123;
     assert!(handle_inbound_report_dm(&state, &verified_dm).await);
 
     let ev = events_rx
@@ -1297,14 +1327,38 @@ async fn received_report_routes_list_and_get() {
     assert_eq!(ev.event_type, REPORT_RECEIVED_EVENT);
     let report_id = ev.data["report_id"].as_str().unwrap().to_string();
     assert!(is_valid_report_id(&report_id));
-    assert_eq!(ev.data["sender"], hex::encode(sender_id.as_bytes()));
+    assert_eq!(ev.data["sender"], hex::encode(owner_device_id.as_bytes()));
+    assert_eq!(ev.data["received_at_ms"], 1_774_900_000_123u64);
     assert_eq!(ev.data["audience"], "owner");
 
-    // Duplicate delivery is idempotent and does NOT emit a second event.
+    // Duplicate delivery is idempotent and does NOT emit a second event or trip
+    // the per-sender rate limit.
     assert!(handle_inbound_report_dm(&state, &verified_dm).await);
     assert!(
         events_rx.try_recv().is_err(),
         "duplicate report must not re-emit event"
+    );
+
+    // Rapid second DISTINCT report from the same sender is rate-limited.
+    let mut second_inputs = inputs.clone();
+    second_inputs.created_unix += 1;
+    let second_payload = build_sent_report_for_audience(
+        &second_inputs,
+        &redactor_for(&p, &f),
+        MAX_SENT_REPORT_BYTES,
+        ReportAudience::Owner,
+    )
+    .unwrap();
+    let second_dm = crate::direct::DirectMessage::new_verified(
+        owner_device_id,
+        machine_id,
+        second_payload,
+        true,
+        None,
+    );
+    assert!(
+        !handle_inbound_report_dm(&state, &second_dm).await,
+        "rapid second report from same sender must be rate-limited"
     );
 
     // GET /reports lists the received report (allowed for GUI session bearer too).
@@ -1321,8 +1375,12 @@ async fn received_report_routes_list_and_get() {
     assert_eq!(list_body["count"], 1);
     assert_eq!(list_body["reports"][0]["report_id"], report_id);
     assert_eq!(
+        list_body["reports"][0]["received_at_ms"],
+        1_774_900_000_123u64
+    );
+    assert_eq!(
         list_body["reports"][0]["sender"],
-        hex::encode(sender_id.as_bytes())
+        hex::encode(owner_device_id.as_bytes())
     );
 
     // GET /reports/:id returns the full envelope and bundle.
@@ -1367,7 +1425,7 @@ async fn received_report_routes_list_and_get() {
 
     // Riders are refused on both GET /reports and GET /reports/:id.
     let rider = ActorContext::Rider {
-        sub_agent_id: hex::encode(sender_id.as_bytes()),
+        sub_agent_id: hex::encode(owner_device_id.as_bytes()),
         token_id: 1,
         token_hash: "0".repeat(64),
         groups: Vec::new(),
@@ -1395,4 +1453,175 @@ async fn received_report_routes_list_and_get() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{rider_get}");
     assert_eq!(rider_get["error"], "rider_not_allowed");
+}
+
+/// #2157 hardening: maintainer inbox (`accept_third_party_reports = true`),
+/// blocked/revoked sender filtering, deep JSON nesting & oversize rejection,
+/// wrong schema version rejection, per-sender eviction cap (one noisy sender
+/// cannot flush another sender's reports), and symlink refusal.
+#[tokio::test]
+async fn received_report_hardening_per_sender_quota_and_validation() {
+    let (state, _dir) = route_test_state_with_report_config(super::super::DaemonReportConfig {
+        maintainer_delivery_enabled: false,
+        maintainer_agent_id: None,
+        accept_third_party_reports: true,
+    })
+    .await;
+
+    let sender_a = crate::identity::AgentKeypair::generate()
+        .unwrap()
+        .agent_id();
+    let sender_b = crate::identity::AgentKeypair::generate()
+        .unwrap()
+        .agent_id();
+    let blocked_sender = crate::identity::AgentKeypair::generate()
+        .unwrap()
+        .agent_id();
+    let machine_id = crate::identity::MachineId([0x77; 32]);
+
+    // Block blocked_sender in contact store.
+    state
+        .contacts
+        .write()
+        .await
+        .set_trust(&blocked_sender, crate::contacts::TrustLevel::Blocked);
+
+    let valid_bundle = |secs: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": REPORT_SCHEMA,
+            "version": 1,
+            "created_unix": secs,
+            "profile": "sent",
+            "audience": "maintainer",
+            "generator": { "name": "x0xd", "version": "0.52.0" },
+            "host": { "os": "linux", "arch": "x86_64", "uptime_secs": 10 },
+            "health": { "status": "ok" },
+        }))
+        .unwrap()
+    };
+
+    // Blocked sender is ignored even with accept_third_party_reports = true.
+    let blocked_dm = crate::direct::DirectMessage::new_verified(
+        blocked_sender,
+        machine_id,
+        valid_bundle(100),
+        true,
+        None,
+    );
+    assert!(!handle_inbound_report_dm(&state, &blocked_dm).await);
+
+    // Wrong version is rejected.
+    let bad_ver = serde_json::to_vec(&serde_json::json!({
+        "schema": REPORT_SCHEMA,
+        "version": 2,
+        "created_unix": 100,
+        "generator": {},
+        "host": {},
+        "health": {},
+    }))
+    .unwrap();
+    assert!(
+        parse_received_report(&crate::direct::DirectMessage::new_verified(
+            sender_a, machine_id, bad_ver, true, None,
+        ))
+        .is_none()
+    );
+
+    // Deeply nested JSON (> MAX_REPORT_JSON_DEPTH) is rejected.
+    let mut nested = serde_json::json!("leaf");
+    for _ in 0..24 {
+        nested = serde_json::json!([nested]);
+    }
+    let deep_payload = serde_json::to_vec(&serde_json::json!({
+        "schema": REPORT_SCHEMA,
+        "version": 1,
+        "created_unix": 100,
+        "generator": {},
+        "host": {},
+        "health": { "nested": nested },
+    }))
+    .unwrap();
+    assert!(
+        parse_received_report(&crate::direct::DirectMessage::new_verified(
+            sender_a,
+            machine_id,
+            deep_payload,
+            true,
+            None,
+        ))
+        .is_none()
+    );
+
+    // Oversize payload (> MAX_RECEIVED_REPORT_BYTES) is rejected.
+    let mut huge = valid_bundle(100);
+    huge.resize(MAX_RECEIVED_REPORT_BYTES + 1, b' ');
+    assert!(
+        parse_received_report(&crate::direct::DirectMessage::new_verified(
+            sender_a, machine_id, huge, true, None,
+        ))
+        .is_none()
+    );
+
+    // Per-sender eviction: store 1 report for sender_b, then 15 for sender_a.
+    // sender_a is capped at MAX_RECEIVED_REPORTS_PER_SENDER (10) and sender_b's
+    // older report MUST NOT be evicted!
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dm_b = crate::direct::DirectMessage::new_verified(
+        sender_b,
+        machine_id,
+        valid_bundle(1),
+        true,
+        None,
+    );
+    dm_b.received_at = 1_000;
+    let env_b = parse_received_report(&dm_b).unwrap();
+    assert_eq!(
+        store_received_report(tmp.path(), &env_b).unwrap(),
+        StoreReceivedOutcome::Stored
+    );
+
+    for i in 0..15u64 {
+        let mut dm_a = crate::direct::DirectMessage::new_verified(
+            sender_a,
+            machine_id,
+            valid_bundle(100 + i),
+            true,
+            None,
+        );
+        dm_a.received_at = 2_000 + i * 1_000;
+        let env_a = parse_received_report(&dm_a).unwrap();
+        assert_eq!(
+            store_received_report(tmp.path(), &env_a).unwrap(),
+            StoreReceivedOutcome::Stored
+        );
+    }
+
+    let listed = list_received_reports(tmp.path()).unwrap();
+    assert_eq!(listed.len(), MAX_RECEIVED_REPORTS_PER_SENDER + 1);
+    let sender_b_hex = hex::encode(sender_b.as_bytes());
+    let sender_a_hex = hex::encode(sender_a.as_bytes());
+    assert!(
+        listed.iter().any(|s| s.sender == sender_b_hex),
+        "noisy sender_a must never evict sender_b's report"
+    );
+    assert_eq!(
+        listed.iter().filter(|s| s.sender == sender_a_hex).count(),
+        MAX_RECEIVED_REPORTS_PER_SENDER
+    );
+
+    // Symlinked reports/received/ is refused.
+    #[cfg(unix)]
+    {
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::create_dir(sym_dir.path().join(REPORTS_DIR)).unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            sym_dir.path().join(REPORTS_DIR).join(RECEIVED_REPORTS_DIR),
+        )
+        .unwrap();
+        assert!(store_received_report(sym_dir.path(), &env_b).is_err());
+        assert!(list_received_reports(sym_dir.path()).is_err());
+    }
 }
