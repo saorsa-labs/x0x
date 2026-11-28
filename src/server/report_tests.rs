@@ -556,6 +556,7 @@ fn deliver_to(
 ) -> std::result::Result<Json<ReportRequest>, axum::extract::rejection::JsonRejection> {
     Ok(Json(ReportRequest {
         deliver_to: Some(hex_id.to_string()),
+        deliver_to_maintainer: false,
     }))
 }
 
@@ -1141,4 +1142,257 @@ fn queue_refusals_keep_the_slot_only_when_the_copy_may_still_be_sent() {
         queue_outcome(EnqueueOutcome::Queued, delivery()).unwrap()["outcome"],
         "queued"
     );
+}
+
+// ---------------------------------------------------------------------------
+// #2157: opt-in maintainer delivery & receiver-side report recognition/display
+// ---------------------------------------------------------------------------
+
+async fn route_test_state_with_report_config(
+    report_config: super::super::DaemonReportConfig,
+) -> (Arc<AppState>, tempfile::TempDir) {
+    let (mut state, dir) = route_test_state().await;
+    Arc::get_mut(&mut state)
+        .expect("fresh test state has unique Arc")
+        .report_config = report_config;
+    (state, dir)
+}
+
+/// #2157: maintainer report delivery MUST be off by default; requesting
+/// `deliver_to_maintainer: true` without explicit owner opt-in is refused
+/// (`403 maintainer_delivery_disabled`) before claiming the rate slot,
+/// storing nothing and queuing nothing.
+#[tokio::test]
+async fn maintainer_delivery_is_off_by_default() {
+    let cfg = super::super::DaemonReportConfig::default();
+    assert!(!cfg.maintainer_delivery_enabled);
+    assert!(cfg.maintainer_agent_id.is_none());
+
+    let (state, _dir) = route_test_state().await;
+    let body = serde_json::json!({ "deliver_to_maintainer": true }).to_string();
+    let (status, reply) = post_report_http(&state, Some(&body)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_eq!(reply["error"], "maintainer_delivery_disabled");
+    assert!(!state.data_dir.join(REPORTS_DIR).exists());
+    assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    assert!(claim_report_slot(report_slots(), &state.data_dir, Instant::now()).is_ok());
+}
+
+/// #2157: opting into maintainer delivery via `[report]` queues a redacted
+/// sent copy (`audience: "maintainer"`, `x0x-report-maintainer-<secs>`) with
+/// no log lines or data-dir names; misconfigured/self/blocked/conflicting
+/// targets are refused before claiming the rate slot.
+#[tokio::test]
+async fn maintainer_delivery_opt_in_queues_redacted_sent_copy() {
+    let maintainer_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let maintainer_hex = hex::encode(maintainer_kp.agent_id().as_bytes());
+
+    // Enabled without a configured maintainer_agent_id -> 409 before slot.
+    let (state_missing, _d1) =
+        route_test_state_with_report_config(super::super::DaemonReportConfig {
+            maintainer_delivery_enabled: true,
+            maintainer_agent_id: None,
+        })
+        .await;
+    let body = serde_json::json!({ "deliver_to_maintainer": true }).to_string();
+    let (status, reply) = post_report_http(&state_missing, Some(&body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"], "maintainer_agent_not_configured");
+    assert!(state_missing.direct_send_outbox.snapshot().await.is_empty());
+    assert!(claim_report_slot(report_slots(), &state_missing.data_dir, Instant::now()).is_ok());
+
+    // Enabled with valid maintainer_agent_id.
+    let (state, _d2) = route_test_state_with_report_config(super::super::DaemonReportConfig {
+        maintainer_delivery_enabled: true,
+        maintainer_agent_id: Some(maintainer_hex.clone()),
+    })
+    .await;
+
+    // Specifying both deliver_to and deliver_to_maintainer -> 400 before slot.
+    let both = serde_json::json!({
+        "deliver_to": maintainer_hex,
+        "deliver_to_maintainer": true,
+    })
+    .to_string();
+    let (status, reply) = post_report_http(&state, Some(&both)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    assert_eq!(reply["error"], "invalid_request");
+
+    // Opted-in request queues a redacted sent copy under maintainer prefix.
+    let (status, reply) = post_report_http(&state, Some(&body)).await;
+    assert_eq!(status, StatusCode::CREATED, "{reply}");
+    assert_eq!(reply["sent"], false);
+    assert_eq!(reply["delivery"]["outcome"], "queued");
+    assert_eq!(reply["delivery"]["audience"], "maintainer");
+    assert_eq!(reply["delivery"]["agent_id"], maintainer_hex);
+    assert!(reply["delivery"]["logical_id"]
+        .as_str()
+        .unwrap()
+        .starts_with(REPORT_MAINTAINER_LOGICAL_ID_PREFIX));
+
+    let queued = state.direct_send_outbox.snapshot().await;
+    assert_eq!(queued.len(), 1);
+    let sent_value: serde_json::Value = serde_json::from_slice(&queued[0].payload).unwrap();
+    assert_eq!(sent_value["schema"], REPORT_SCHEMA);
+    assert_eq!(sent_value["profile"], "sent");
+    assert_eq!(sent_value["audience"], "maintainer");
+    assert!(sent_value.get("log_tail").is_none());
+    assert!(sent_value.get("data_dir").is_none());
+    let sent_text = String::from_utf8_lossy(&queued[0].payload);
+    assert!(!sent_text.contains(&state.api_token));
+}
+
+/// #2157: receiver-side recognition, persistence, deduplication, event
+/// emission, and `GET /reports` + `GET /reports/:id` routes (distinct from
+/// ordinary DMs; riders refused; session bearer + owner allowed).
+#[tokio::test]
+async fn received_report_routes_list_and_get() {
+    let (state, _dir) = route_test_state().await;
+    let mut events_rx = state.broadcast_tx.subscribe();
+
+    let sender_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let sender_id = sender_kp.agent_id();
+    let machine_id = crate::identity::MachineId([0x42; 32]);
+
+    // Build a realistic sent-copy payload.
+    let p = Planted::new();
+    let f = plant(&p);
+    let inputs = inputs_for(&p, &f);
+    let payload = build_sent_report_for_audience(
+        &inputs,
+        &redactor_for(&p, &f),
+        MAX_SENT_REPORT_BYTES,
+        ReportAudience::Owner,
+    )
+    .unwrap();
+
+    // Ordinary non-report DM is NOT recognized as a report.
+    let plain_dm = crate::direct::DirectMessage::new_verified(
+        sender_id,
+        machine_id,
+        br#"{"hello":"world"}"#.to_vec(),
+        true,
+        None,
+    );
+    assert!(!handle_inbound_report_dm(&state, &plain_dm).await);
+
+    // Unverified report DM is refused.
+    let unverified_dm = crate::direct::DirectMessage::new(sender_id, machine_id, payload.clone());
+    assert!(!handle_inbound_report_dm(&state, &unverified_dm).await);
+
+    // Verified report DM is recognized, persisted, and emits system.report_received.
+    let mut verified_dm = crate::direct::DirectMessage::new_verified(
+        sender_id,
+        machine_id,
+        payload.clone(),
+        true,
+        None,
+    );
+    verified_dm.received_at = 1_774_900_000;
+    assert!(handle_inbound_report_dm(&state, &verified_dm).await);
+
+    let ev = events_rx
+        .try_recv()
+        .expect("system.report_received event emitted");
+    assert_eq!(ev.event_type, REPORT_RECEIVED_EVENT);
+    let report_id = ev.data["report_id"].as_str().unwrap().to_string();
+    assert!(is_valid_report_id(&report_id));
+    assert_eq!(ev.data["sender"], hex::encode(sender_id.as_bytes()));
+    assert_eq!(ev.data["audience"], "owner");
+
+    // Duplicate delivery is idempotent and does NOT emit a second event.
+    assert!(handle_inbound_report_dm(&state, &verified_dm).await);
+    assert!(
+        events_rx.try_recv().is_err(),
+        "duplicate report must not re-emit event"
+    );
+
+    // GET /reports lists the received report (allowed for GUI session bearer too).
+    let (status, list_body) = body_json(
+        list_reports(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: false }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{list_body}");
+    assert_eq!(list_body["ok"], true);
+    assert_eq!(list_body["count"], 1);
+    assert_eq!(list_body["reports"][0]["report_id"], report_id);
+    assert_eq!(
+        list_body["reports"][0]["sender"],
+        hex::encode(sender_id.as_bytes())
+    );
+
+    // GET /reports/:id returns the full envelope and bundle.
+    let (status, get_body) = body_json(
+        get_report(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath(report_id.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{get_body}");
+    assert_eq!(get_body["ok"], true);
+    assert_eq!(get_body["report"]["summary"]["report_id"], report_id);
+    assert_eq!(get_body["report"]["bundle"]["schema"], REPORT_SCHEMA);
+
+    // Invalid / traversal id -> 400; unknown valid hex id -> 404.
+    let (status, bad_body) = body_json(
+        get_report(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath("../secret".to_string()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_body}");
+    assert_eq!(bad_body["error"], "invalid_report_id");
+
+    let (status, missing_body) = body_json(
+        get_report(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath("0".repeat(32)),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{missing_body}");
+    assert_eq!(missing_body["error"], "report_not_found");
+
+    // Riders are refused on both GET /reports and GET /reports/:id.
+    let rider = ActorContext::Rider {
+        sub_agent_id: hex::encode(sender_id.as_bytes()),
+        token_id: 1,
+        token_hash: "0".repeat(64),
+        groups: Vec::new(),
+        scopes: Vec::new(),
+    };
+    let (status, rider_body) = body_json(
+        list_reports(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider.clone()),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rider_body}");
+    assert_eq!(rider_body["error"], "rider_not_allowed");
+
+    let (status, rider_get) = body_json(
+        get_report(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider),
+            AxumPath(report_id),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{rider_get}");
+    assert_eq!(rider_get["error"], "rider_not_allowed");
 }

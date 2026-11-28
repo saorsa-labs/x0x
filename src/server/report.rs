@@ -31,18 +31,30 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::State;
+use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use sha2::{Digest, Sha256};
 
 use super::rider_auth::ActorContext;
+use super::sse::SseEvent;
 use super::state::AppState;
 
 /// Schema name written into every report bundle.
 pub(crate) const REPORT_SCHEMA: &str = "x0x-report-bundle";
 /// Directory under the data directory that holds report bundles.
 pub(crate) const REPORTS_DIR: &str = "reports";
+/// Subdirectory under `<data_dir>/reports/` that holds verified inbound
+/// problem reports received over direct messaging (#2157).
+pub(crate) const RECEIVED_REPORTS_DIR: &str = "received";
+/// Event type emitted on `/events` and `/ws` when a verified problem report
+/// arrives over direct messaging (#2157).
+pub(super) const REPORT_RECEIVED_EVENT: &str = "system.report_received";
+/// Maximum received problem reports retained on disk; oldest are pruned.
+pub(crate) const MAX_RECEIVED_REPORTS: usize = 50;
+/// Maximum raw direct-message payload accepted for an inbound problem report.
+pub(crate) const MAX_RECEIVED_REPORT_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
 /// The serialized bundle never exceeds this many bytes.
 pub(crate) const MAX_BUNDLE_BYTES: usize = 256 * 1024;
 /// At most this many bytes are read from the end of the log file.
@@ -73,9 +85,12 @@ const API_TOKEN_READ_BYTES: u64 = 4096;
 /// The sent copy of a bundle never exceeds this many bytes. It is below
 /// the DM payload limit ([`crate::dm::MAX_PAYLOAD_BYTES`], 48 KiB).
 pub(crate) const MAX_SENT_REPORT_BYTES: usize = 32 * 1024;
-/// Prefix of the `logical_id` a sent report is queued under; the creation
-/// second follows it.
+/// Prefix of the `logical_id` a sent report to an owner device is queued
+/// under; the creation second follows it.
 pub(crate) const REPORT_LOGICAL_ID_PREFIX: &str = "x0x-report-";
+/// Prefix of the `logical_id` an opt-in maintainer report is queued under;
+/// the creation second follows it (#2157).
+pub(crate) const REPORT_MAINTAINER_LOGICAL_ID_PREFIX: &str = "x0x-report-maintainer-";
 /// Sections the sent copy leaves out: they stay on this machine.
 pub(crate) const SENT_REPORT_WITHHELD: [&str; 2] = ["data_dir", "log_tail"];
 
@@ -595,18 +610,51 @@ pub(crate) enum SentReportError {
     Serialize(String),
 }
 
+/// Delivery audience for a sent problem-report copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportAudience {
+    /// One of the owner's own devices (`deliver_to`).
+    Owner,
+    /// Opt-in third-party maintainer recipient (`deliver_to_maintainer`, #2157).
+    Maintainer,
+}
+
+impl ReportAudience {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Maintainer => "maintainer",
+        }
+    }
+
+    pub(crate) fn logical_id_prefix(self) -> &'static str {
+        match self {
+            Self::Owner => REPORT_LOGICAL_ID_PREFIX,
+            Self::Maintainer => REPORT_MAINTAINER_LOGICAL_ID_PREFIX,
+        }
+    }
+}
+
 /// Build the copy of a bundle that is sent to an owner device (#1354
-/// slice 3). It is the local bundle without the sections in
-/// [`SENT_REPORT_WITHHELD`]: the log tail and the data-directory listing
-/// are not read at all, because the redactor keeps peer addresses,
-/// four-word addresses and free text in log lines, and file names. The
-/// rest (generator, host, id prefixes, the redacted `/health` body that
-/// any caller may read) passes the same [`Redactor`]. Compact JSON, at
-/// most `limit` bytes ([`sent_report_limit`]).
+/// slice 3). Convenience wrapper around [`build_sent_report_for_audience`]
+/// with [`ReportAudience::Owner`].
+#[cfg(test)]
 pub(crate) fn build_sent_report(
     inputs: &ReportInputs,
     redactor: &Redactor,
     limit: usize,
+) -> std::result::Result<Vec<u8>, SentReportError> {
+    build_sent_report_for_audience(inputs, redactor, limit, ReportAudience::Owner)
+}
+
+/// Build a redacted sent-copy bundle for `audience` (`"owner"` or
+/// `"maintainer"`). Both audiences withhold [`SENT_REPORT_WITHHELD`] and
+/// pass every string through [`Redactor`].
+pub(crate) fn build_sent_report_for_audience(
+    inputs: &ReportInputs,
+    redactor: &Redactor,
+    limit: usize,
+    audience: ReportAudience,
 ) -> std::result::Result<Vec<u8>, SentReportError> {
     let mut value = bundle_value(inputs, &[], "", &[], 0);
     if let Some(map) = value.as_object_mut() {
@@ -614,6 +662,7 @@ pub(crate) fn build_sent_report(
             map.remove(section);
         }
         map.insert("profile".to_string(), serde_json::json!("sent"));
+        map.insert("audience".to_string(), serde_json::json!(audience.as_str()));
         map.insert(
             "withheld".to_string(),
             serde_json::json!(SENT_REPORT_WITHHELD),
@@ -738,14 +787,19 @@ pub(crate) fn check_owner_recipient(
 }
 
 /// The `logical_id` a report created at `secs` is queued under.
+#[cfg(test)]
 pub(crate) fn report_logical_id(secs: u64) -> String {
-    format!("{REPORT_LOGICAL_ID_PREFIX}{secs}")
+    report_logical_id_for_audience(secs, ReportAudience::Owner)
+}
+
+/// The `logical_id` a report created at `secs` for `audience` is queued under.
+pub(crate) fn report_logical_id_for_audience(secs: u64, audience: ReportAudience) -> String {
+    format!("{}{secs}", audience.logical_id_prefix())
 }
 
 /// The durable direct-send obligation that carries a sent copy to
-/// `recipient` (#1354 slice 3): the `logical_id` from the creation second,
-/// the request id derived from it as `POST /direct/send` derives it, and
-/// the outbox's longest deadline.
+/// `recipient` (#1354 slice 3): convenience wrapper for [`ReportAudience::Owner`].
+#[cfg(test)]
 pub(crate) fn report_obligation(
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
@@ -753,7 +807,27 @@ pub(crate) fn report_obligation(
     payload: Vec<u8>,
     now_ms: u64,
 ) -> std::result::Result<super::routes::direct_outbox::DirectSendObligation, String> {
-    let logical_id = report_logical_id(created_unix);
+    report_obligation_for_audience(
+        sender,
+        recipient,
+        created_unix,
+        payload,
+        now_ms,
+        ReportAudience::Owner,
+    )
+}
+
+/// Audience-aware durable direct-send obligation for owner or opt-in
+/// maintainer report delivery (#2157).
+pub(crate) fn report_obligation_for_audience(
+    sender: crate::identity::AgentId,
+    recipient: crate::identity::AgentId,
+    created_unix: u64,
+    payload: Vec<u8>,
+    now_ms: u64,
+    audience: ReportAudience,
+) -> std::result::Result<super::routes::direct_outbox::DirectSendObligation, String> {
+    let logical_id = report_logical_id_for_audience(created_unix, audience);
     let request_id = crate::dm::DmLogicalId::parse(&logical_id)?.request_id(sender, recipient);
     Ok(super::routes::direct_outbox::DirectSendObligation {
         recipient: hex::encode(recipient.as_bytes()),
@@ -977,8 +1051,8 @@ enum BuiltLocalAndSent {
     },
 }
 
-/// Body of `POST /report` (#1354 slice 3). An empty body (no JSON content
-/// type) is the default: store the bundle, send nothing.
+/// Body of `POST /report` (#1354 slice 3, #2157). An empty body (no JSON
+/// content type) is the default: store the bundle, send nothing.
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ReportRequest {
@@ -986,13 +1060,20 @@ pub(super) struct ReportRequest {
     /// of the bundle is queued to it on the durable direct-send outbox.
     #[serde(default)]
     pub(super) deliver_to: Option<String>,
+    /// Opt-in delivery of the redacted sent copy to the configured
+    /// maintainer agent (`[report] maintainer_delivery_enabled = true` and
+    /// `maintainer_agent_id`). Off by default (#2157).
+    #[serde(default)]
+    pub(super) deliver_to_maintainer: bool,
 }
 
-/// The checked delivery target of one request: the recipient and this
-/// daemon's own agent (the sender the request id is derived for).
+/// The checked delivery target of one request: the recipient, this
+/// daemon's own agent (the sender the request id is derived for), and the
+/// target audience.
 struct DeliveryTarget {
     sender: crate::identity::AgentId,
     recipient: crate::identity::AgentId,
+    audience: ReportAudience,
 }
 
 /// The agents (hex) that any line of this owner's certificate journal
@@ -1056,7 +1137,100 @@ async fn delivery_target(
             ));
         }
     }
-    Ok(DeliveryTarget { sender, recipient })
+    Ok(DeliveryTarget {
+        sender,
+        recipient,
+        audience: ReportAudience::Owner,
+    })
+}
+
+/// Resolve opt-in maintainer delivery (#2157). Maintainer delivery is off by
+/// default: it succeeds only when `[report] maintainer_delivery_enabled = true`
+/// and `maintainer_agent_id` names a valid, non-self, non-revoked, non-blocked
+/// 32-byte hex `AgentId`.
+async fn maintainer_delivery_target(
+    state: &Arc<AppState>,
+) -> std::result::Result<DeliveryTarget, RecipientRefusal> {
+    if !state.report_config.maintainer_delivery_enabled {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "maintainer_delivery_disabled",
+            "maintainer report delivery is off by default; set [report] \
+             maintainer_delivery_enabled = true and maintainer_agent_id to opt in"
+                .to_string(),
+        ));
+    }
+    let Some(raw_id) = state
+        .report_config
+        .maintainer_agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err((
+            StatusCode::CONFLICT,
+            "maintainer_agent_not_configured",
+            "maintainer_delivery_enabled is true but [report] maintainer_agent_id is not set"
+                .to_string(),
+        ));
+    };
+    let bytes = hex::decode(raw_id).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_agent_id",
+            format!("maintainer_agent_id is not hex: {e}"),
+        )
+    })?;
+    let id: [u8; 32] = bytes.try_into().map_err(|b: Vec<u8>| {
+        (
+            StatusCode::BAD_REQUEST,
+            "invalid_agent_id",
+            format!(
+                "maintainer_agent_id must be 32 bytes (64 hex chars), got {}",
+                b.len()
+            ),
+        )
+    })?;
+    let sender = state.agent.agent_id();
+    let recipient = crate::identity::AgentId(id);
+    if recipient == sender {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "deliver_to_self",
+            "maintainer_agent_id names this daemon's own agent; the report is already stored here"
+                .to_string(),
+        ));
+    }
+    if state
+        .agent
+        .revocation_set()
+        .read()
+        .await
+        .is_agent_revoked(&recipient)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "recipient_revoked",
+            "maintainer_agent_id is revoked".to_string(),
+        ));
+    }
+    {
+        let contacts = state.contacts.read().await;
+        if contacts.trust_level(&recipient) == crate::contacts::TrustLevel::Blocked
+            || contacts.is_revoked(&recipient)
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                super::routes::direct_outbox::RECIPIENT_BLOCKED,
+                "maintainer_agent_id is blocked or revoked in the contact store".to_string(),
+            ));
+        }
+    }
+    Ok(DeliveryTarget {
+        sender,
+        recipient,
+        audience: ReportAudience::Maintainer,
+    })
 }
 
 /// A queue refusal: status, code, detail, the delivery description when
@@ -1129,6 +1303,7 @@ pub(crate) fn queue_outcome(
 async fn queue_report(
     state: &Arc<AppState>,
     obligation: super::routes::direct_outbox::DirectSendObligation,
+    audience: ReportAudience,
 ) -> std::result::Result<serde_json::Value, QueueRefusal> {
     use super::routes::direct_outbox::LedgerReceipt;
     let Some(rid) = obligation.request_id_bytes() else {
@@ -1143,6 +1318,7 @@ async fn queue_report(
     let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &rid);
     let delivery = serde_json::json!({
         "outcome": "queued",
+        "audience": audience.as_str(),
         "agent_id": obligation.recipient,
         "logical_id": obligation.logical_id,
         "request_id": obligation.request_id,
@@ -1195,13 +1371,26 @@ pub(super) async fn create_report(
         Ok(request) => request,
         Err(response) => return *response,
     };
+    if request.deliver_to.is_some() && request.deliver_to_maintainer {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "specify either deliver_to or deliver_to_maintainer, not both".to_string(),
+        );
+    }
     // A refused target is answered before the rate slot is claimed.
-    let target = match request.deliver_to.as_deref() {
-        Some(hex_id) => match delivery_target(&state, hex_id).await {
+    let target = if let Some(hex_id) = request.deliver_to.as_deref() {
+        match delivery_target(&state, hex_id).await {
             Ok(target) => Some(target),
             Err((status, code, detail)) => return error_response(status, code, detail),
-        },
-        None => None,
+        }
+    } else if request.deliver_to_maintainer {
+        match maintainer_delivery_target(&state).await {
+            Ok(target) => Some(target),
+            Err((status, code, detail)) => return error_response(status, code, detail),
+        }
+    } else {
+        None
     };
     let slots = report_slots();
     let claimed = Instant::now();
@@ -1249,7 +1438,7 @@ pub(super) async fn create_report(
         created_unix,
     };
     let data_dir = state.data_dir.clone();
-    let send = target.is_some();
+    let send_audience = target.as_ref().map(|t| t.audience);
     let sent_limit = sent_report_limit(&state.data_dir);
     let built = tokio::task::spawn_blocking(move || -> Result<BuiltLocalAndSent> {
         let home = dirs::home_dir();
@@ -1264,8 +1453,8 @@ pub(super) async fn create_report(
         let report = build_report(&inputs, &redactor)?;
         // The sent copy is built before anything is stored, so a copy
         // over its bound refuses the whole request.
-        let sent = if send {
-            match build_sent_report(&inputs, &redactor, sent_limit) {
+        let sent = if let Some(audience) = send_audience {
+            match build_sent_report_for_audience(&inputs, &redactor, sent_limit, audience) {
                 Ok(bytes) => Some(bytes),
                 Err(e) => return Ok(BuiltLocalAndSent::SentRefused(e)),
             }
@@ -1321,14 +1510,15 @@ pub(super) async fn create_report(
                 "delivery": null,
             });
             if let (Some(target), Some(payload)) = (target, sent) {
-                let queued = match report_obligation(
+                let queued = match report_obligation_for_audience(
                     target.sender,
                     target.recipient,
                     created_unix,
                     payload,
                     super::routes::direct_outbox::now_unix_ms(),
+                    target.audience,
                 ) {
-                    Ok(obligation) => queue_report(&state, obligation).await,
+                    Ok(obligation) => queue_report(&state, obligation, target.audience).await,
                     Err(detail) => Err(QueueRefusal {
                         status: StatusCode::INTERNAL_SERVER_ERROR,
                         code: "report_failed",
@@ -1373,6 +1563,560 @@ pub(super) async fn create_report(
                 e.to_string(),
             )
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Receiver-side recognition, storage, listener and read routes (#2157)
+// ---------------------------------------------------------------------------
+
+/// Compact metadata summary of a received problem report (#2157).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(crate) struct ReceivedReportSummary {
+    /// Deterministic 32-character lowercase hex identifier for this received
+    /// report (used for deduplication and `GET /reports/:id`).
+    pub(crate) report_id: String,
+    /// Verified sender `AgentId` (64-character lowercase hex).
+    pub(crate) sender: String,
+    /// Sender `MachineId` (64-character lowercase hex).
+    pub(crate) machine_id: String,
+    /// Unix timestamp (seconds) when this daemon received the direct message.
+    pub(crate) received_at: u64,
+    /// Creation timestamp (seconds) declared inside the report bundle.
+    pub(crate) created_unix: u64,
+    /// Bundle schema (`"x0x-report-bundle"`).
+    pub(crate) schema: String,
+    /// Bundle schema version (`1`).
+    pub(crate) version: u64,
+    /// Bundle profile (typically `"sent"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) profile: Option<String>,
+    /// Intended audience (e.g. `"owner"` or `"maintainer"`), when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) audience: Option<String>,
+    /// Generator version string from `generator.version`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) generator_version: Option<String>,
+    /// Sender host OS from `host.os`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_os: Option<String>,
+    /// Sender host architecture from `host.arch`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) host_arch: Option<String>,
+    /// Sender daemon uptime from `host.uptime_secs`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) uptime_secs: Option<u64>,
+    /// Short agent id prefix from `identity.agent_id_prefix`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) agent_id_prefix: Option<String>,
+    /// Overall health status/verdict from `health`, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) health_status: Option<String>,
+    /// Raw payload byte length of the received bundle.
+    pub(crate) size_bytes: usize,
+}
+
+/// Persisted envelope for one received problem report (#2157).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReceivedReportEnvelope {
+    pub(crate) summary: ReceivedReportSummary,
+    pub(crate) bundle: serde_json::Value,
+}
+
+/// Outcome of persisting one received problem report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreReceivedOutcome {
+    /// Newly stored on disk.
+    Stored,
+    /// Identical report already stored; no duplicate written.
+    Duplicate,
+}
+
+/// Strictly validate a `report_id` (32 lowercase hex characters) so it is safe
+/// as a file stem and path segment.
+pub(crate) fn is_valid_report_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Compute the deterministic 32-character hex `report_id` for a received
+/// problem report.
+fn compute_received_report_id(
+    sender: &crate::identity::AgentId,
+    created_unix: u64,
+    payload: &[u8],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"x0x-received-report-v1\0");
+    hasher.update(sender.as_bytes());
+    hasher.update(created_unix.to_be_bytes());
+    hasher.update(payload);
+    let digest = hasher.finalize();
+    hex::encode(&digest[..16])
+}
+
+/// Fast byte-level pre-check before JSON parsing so ordinary DMs pay no JSON
+/// parse cost.
+fn looks_like_report_payload(payload: &[u8]) -> bool {
+    if payload.is_empty() || payload.len() > MAX_RECEIVED_REPORT_BYTES {
+        return false;
+    }
+    let trimmed = payload
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &payload[i..])
+        .unwrap_or(&[]);
+    if !trimmed.starts_with(b"{") {
+        return false;
+    }
+    let needle = REPORT_SCHEMA.as_bytes();
+    trimmed.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Extract a short string field from a nested JSON object, capped so a
+/// malformed remote bundle cannot bloat summary listings or SSE events.
+fn bounded_str(value: Option<&serde_json::Value>, max_chars: usize) -> Option<String> {
+    let s = value?.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.chars().take(max_chars).collect())
+}
+
+/// Classify a verified inbound [`crate::direct::DirectMessage`] as a received
+/// problem report bundle (#2157). Unverified messages, oversized payloads, and
+/// non-report DMs return `None`.
+pub(crate) fn parse_received_report(
+    msg: &crate::direct::DirectMessage,
+) -> Option<ReceivedReportEnvelope> {
+    if !msg.verified || !looks_like_report_payload(&msg.payload) {
+        return None;
+    }
+    let bundle: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
+    let obj = bundle.as_object()?;
+    if obj.get("schema").and_then(serde_json::Value::as_str) != Some(REPORT_SCHEMA) {
+        return None;
+    }
+    let version = obj.get("version").and_then(serde_json::Value::as_u64)?;
+    if version != 1 {
+        return None;
+    }
+    let created_unix = obj
+        .get("created_unix")
+        .and_then(serde_json::Value::as_u64)?;
+    let generator = obj.get("generator")?.as_object()?;
+    let host = obj.get("host")?.as_object()?;
+    let health = obj.get("health")?.as_object()?;
+    let identity = obj.get("identity").and_then(serde_json::Value::as_object);
+
+    let health_status = bounded_str(
+        health
+            .get("verdict")
+            .and_then(|v| v.get("verdict"))
+            .or_else(|| health.get("status")),
+        32,
+    );
+    let report_id = compute_received_report_id(&msg.sender, created_unix, &msg.payload);
+    let summary = ReceivedReportSummary {
+        report_id,
+        sender: hex::encode(msg.sender.as_bytes()),
+        machine_id: hex::encode(msg.machine_id.as_bytes()),
+        received_at: msg.received_at,
+        created_unix,
+        schema: REPORT_SCHEMA.to_string(),
+        version,
+        profile: bounded_str(obj.get("profile"), 32),
+        audience: bounded_str(obj.get("audience"), 32),
+        generator_version: bounded_str(generator.get("version"), 64),
+        host_os: bounded_str(host.get("os"), 32),
+        host_arch: bounded_str(host.get("arch"), 32),
+        uptime_secs: host.get("uptime_secs").and_then(serde_json::Value::as_u64),
+        agent_id_prefix: identity.and_then(|id| bounded_str(id.get("agent_id_prefix"), 16)),
+        health_status,
+        size_bytes: msg.payload.len(),
+    };
+    Some(ReceivedReportEnvelope { summary, bundle })
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => anyhow::bail!(
+            "{} exists and is not a plain directory (a symlink is refused)",
+            dir.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(dir)
+                .with_context(|| format!("create {}", dir.display()))?;
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("set permissions on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn received_report_id_from_name(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".json")?;
+    is_valid_report_id(stem).then_some(stem)
+}
+
+fn read_received_envelope(path: &Path) -> Result<ReceivedReportEnvelope> {
+    let file = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_BUNDLE_BYTES as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("read received report {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse received report {}", path.display()))
+}
+
+/// Persist a verified received problem report under
+/// `<data_dir>/reports/received/<report_id>.json` (mode 0600 inside 0700 dirs,
+/// refusing symlinks), deduplicating by `report_id` and pruning oldest files
+/// beyond [`MAX_RECEIVED_REPORTS`].
+pub(crate) fn store_received_report(
+    data_dir: &Path,
+    envelope: &ReceivedReportEnvelope,
+) -> Result<StoreReceivedOutcome> {
+    if !is_valid_report_id(&envelope.summary.report_id) {
+        anyhow::bail!("invalid received report_id");
+    }
+    let reports_root = data_dir.join(REPORTS_DIR);
+    ensure_private_dir(&reports_root)?;
+    let received_dir = reports_root.join(RECEIVED_REPORTS_DIR);
+    ensure_private_dir(&received_dir)?;
+
+    let path = received_dir.join(format!("{}.json", envelope.summary.report_id));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => return Ok(StoreReceivedOutcome::Duplicate),
+        Ok(_) => anyhow::bail!("{} exists and is not a regular file", path.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+    }
+
+    let bytes = serde_json::to_vec_pretty(envelope).context("serialize received report")?;
+    let mut options = std::fs::File::options();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(StoreReceivedOutcome::Duplicate);
+        }
+        Err(e) => {
+            return Err(e).with_context(|| format!("create received report {}", path.display()));
+        }
+    };
+    file.write_all(&bytes)
+        .with_context(|| format!("write received report {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("sync received report {}", path.display()))?;
+    let _ = prune_received_reports(&received_dir, MAX_RECEIVED_REPORTS);
+    Ok(StoreReceivedOutcome::Stored)
+}
+
+/// Delete the oldest received reports so at most `keep` remain.
+pub(crate) fn prune_received_reports(received_dir: &Path, keep: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(received_dir) else {
+        return 0;
+    };
+    let mut items: Vec<(u64, u64, String, PathBuf)> = entries
+        .take(MAX_INVENTORY_SCAN)
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let id = received_report_id_from_name(&name)?.to_string();
+            let path = entry.path();
+            let (received_at, created_unix) = read_received_envelope(&path)
+                .map(|env| (env.summary.received_at, env.summary.created_unix))
+                .unwrap_or((0, 0));
+            Some((received_at, created_unix, id, path))
+        })
+        .collect();
+    if items.len() <= keep {
+        return 0;
+    }
+    items.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let excess = items.len() - keep;
+    items
+        .into_iter()
+        .take(excess)
+        .filter(|(_, _, _, path)| std::fs::remove_file(path).is_ok())
+        .count()
+}
+
+/// List all persisted received reports, newest first.
+pub(crate) fn list_received_reports(data_dir: &Path) -> Result<Vec<ReceivedReportSummary>> {
+    let reports_root = data_dir.join(REPORTS_DIR);
+    match std::fs::symlink_metadata(&reports_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => anyhow::bail!("reports directory is not a plain directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("inspect reports directory"),
+    }
+    let received_dir = reports_root.join(RECEIVED_REPORTS_DIR);
+    match std::fs::symlink_metadata(&received_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => anyhow::bail!("received reports directory is not a plain directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).context("inspect received reports directory"),
+    }
+    let entries = std::fs::read_dir(&received_dir)
+        .with_context(|| format!("read {}", received_dir.display()))?;
+    let mut summaries = Vec::new();
+    for entry in entries.take(MAX_INVENTORY_SCAN).flatten() {
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = received_report_id_from_name(&name) else {
+            continue;
+        };
+        if let Ok(env) = read_received_envelope(&entry.path()) {
+            if env.summary.report_id == id {
+                summaries.push(env.summary);
+            }
+        }
+    }
+    summaries.sort_by(|a, b| {
+        b.received_at
+            .cmp(&a.received_at)
+            .then_with(|| b.created_unix.cmp(&a.created_unix))
+            .then_with(|| a.report_id.cmp(&b.report_id))
+    });
+    summaries.truncate(MAX_RECEIVED_REPORTS);
+    Ok(summaries)
+}
+
+/// Load a single received report envelope by `report_id`.
+pub(crate) fn load_received_report(
+    data_dir: &Path,
+    report_id: &str,
+) -> Result<Option<ReceivedReportEnvelope>> {
+    if !is_valid_report_id(report_id) {
+        anyhow::bail!("invalid_report_id");
+    }
+    let reports_root = data_dir.join(REPORTS_DIR);
+    match std::fs::symlink_metadata(&reports_root) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => anyhow::bail!("reports directory is not a plain directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("inspect reports directory"),
+    }
+    let received_dir = reports_root.join(RECEIVED_REPORTS_DIR);
+    match std::fs::symlink_metadata(&received_dir) {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => anyhow::bail!("received reports directory is not a plain directory"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("inspect received reports directory"),
+    }
+    let path = received_dir.join(format!("{report_id}.json"));
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => anyhow::bail!("received report path is not a regular file"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("inspect received report"),
+    }
+    let env = read_received_envelope(&path)?;
+    if env.summary.report_id != report_id {
+        anyhow::bail!("received report id mismatch");
+    }
+    Ok(Some(env))
+}
+
+/// Inspect one inbound direct message; if it is a verified problem report from
+/// a non-blocked, non-revoked sender, persist it and emit
+/// [`REPORT_RECEIVED_EVENT`]. Returns `true` when recognized and stored (or
+/// already stored as a duplicate).
+pub(crate) async fn handle_inbound_report_dm(
+    state: &Arc<AppState>,
+    msg: &crate::direct::DirectMessage,
+) -> bool {
+    let Some(envelope) = parse_received_report(msg) else {
+        return false;
+    };
+    if state
+        .agent
+        .revocation_set()
+        .read()
+        .await
+        .is_agent_revoked(&msg.sender)
+    {
+        tracing::debug!(
+            sender = %envelope.summary.sender,
+            "ignoring received problem report from revoked sender"
+        );
+        return false;
+    }
+    {
+        let contacts = state.contacts.read().await;
+        if contacts.trust_level(&msg.sender) == crate::contacts::TrustLevel::Blocked
+            || contacts.is_revoked(&msg.sender)
+        {
+            tracing::debug!(
+                sender = %envelope.summary.sender,
+                "ignoring received problem report from blocked/revoked contact"
+            );
+            return false;
+        }
+    }
+    let data_dir = state.data_dir.clone();
+    let summary = envelope.summary.clone();
+    let stored =
+        tokio::task::spawn_blocking(move || store_received_report(&data_dir, &envelope)).await;
+    match stored {
+        Ok(Ok(StoreReceivedOutcome::Stored)) => {
+            if let Ok(data) = serde_json::to_value(&summary) {
+                let _ = state.broadcast_tx.send(SseEvent {
+                    event_type: REPORT_RECEIVED_EVENT.to_string(),
+                    data,
+                });
+            }
+            true
+        }
+        Ok(Ok(StoreReceivedOutcome::Duplicate)) => true,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                report_id = %summary.report_id,
+                error = %e,
+                "failed to persist received problem report"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(
+                report_id = %summary.report_id,
+                error = %e,
+                "received problem report storage task panicked"
+            );
+            false
+        }
+    }
+}
+
+/// Background listener that watches `subscribe_direct()` for verified inbound
+/// problem-report bundles, stores them under `<data_dir>/reports/received/`,
+/// and emits `system.report_received` events (#2157).
+pub(super) async fn run_received_report_listener(state: Arc<AppState>) {
+    let mut rx = state.agent.subscribe_direct();
+    loop {
+        let msg = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => break,
+            msg = rx.recv() => msg,
+        };
+        let Some(msg) = msg else { break };
+        let _ = handle_inbound_report_dm(&state, &msg).await;
+    }
+}
+
+/// `GET /reports` (#2157): list verified problem reports received over direct
+/// messaging, distinct from ordinary DMs. Available to the owner (durable API
+/// token or GUI session bearer); refused to riders.
+pub(super) async fn list_reports(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
+) -> Response {
+    if matches!(actor, ActorContext::Rider { .. }) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "rider_not_allowed",
+            "riders may not read received problem reports".to_string(),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || list_received_reports(&data_dir)).await {
+        Ok(Ok(reports)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "count": reports.len(),
+                "reports": reports,
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reports_list_failed",
+            format!("{e:#}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "reports_list_failed",
+            e.to_string(),
+        ),
+    }
+}
+
+/// `GET /reports/:id` (#2157): inspect one received problem report bundle by
+/// its 32-character hex `report_id`.
+pub(super) async fn get_report(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    if matches!(actor, ActorContext::Rider { .. }) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "rider_not_allowed",
+            "riders may not read received problem reports".to_string(),
+        );
+    }
+    if !is_valid_report_id(&id) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_report_id",
+            "report_id must be 32 lowercase hex characters".to_string(),
+        );
+    }
+    let data_dir = state.data_dir.clone();
+    match tokio::task::spawn_blocking(move || load_received_report(&data_dir, &id)).await {
+        Ok(Ok(Some(report))) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "report": report,
+            })),
+        )
+            .into_response(),
+        Ok(Ok(None)) => error_response(
+            StatusCode::NOT_FOUND,
+            "report_not_found",
+            "no received problem report with that report_id".to_string(),
+        ),
+        Ok(Err(e)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "report_load_failed",
+            format!("{e:#}"),
+        ),
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "report_load_failed",
+            e.to_string(),
+        ),
     }
 }
 

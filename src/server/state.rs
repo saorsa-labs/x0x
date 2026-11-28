@@ -552,6 +552,32 @@ pub struct DaemonConfig {
     /// Opt-in outbound notification sinks (`[[notify.webhook]]`).
     #[serde(default)]
     pub notify: super::webhook::NotifyConfig,
+
+    /// Problem-report delivery settings (`[report]`, #2157).
+    /// Maintainer delivery is off by default and requires explicit owner opt-in.
+    #[serde(default)]
+    pub report: DaemonReportConfig,
+}
+
+/// Problem-report configuration (`[report]` in the daemon TOML, #2157).
+///
+/// Maintainer delivery is off by default: nothing is ever sent to a third
+/// party unless the owner explicitly sets `maintainer_delivery_enabled = true`,
+/// configures `maintainer_agent_id`, and passes `deliver_to_maintainer: true`
+/// on `POST /report`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DaemonReportConfig {
+    /// Explicit owner opt-in to permit `POST /report` with
+    /// `deliver_to_maintainer: true` to queue redacted sent copies to
+    /// `maintainer_agent_id`. Default `false`.
+    #[serde(default)]
+    pub maintainer_delivery_enabled: bool,
+
+    /// 64-char hex `AgentId` of the maintainer recipient when
+    /// `maintainer_delivery_enabled = true`. Unset by default so no
+    /// third-party address is hardcoded or contacted without explicit opt-in.
+    #[serde(default)]
+    pub maintainer_agent_id: Option<String>,
 }
 
 /// WebSocket session tuning (`[ws]` in the daemon TOML).
@@ -873,6 +899,7 @@ impl Default for DaemonConfig {
             gui_show: x0x::gui::GuiShowConfig::default(),
             gui_idle_timeout_minutes: default_gui_idle_timeout_minutes(),
             notify: super::webhook::NotifyConfig::default(),
+            report: DaemonReportConfig::default(),
         }
     }
 }
@@ -898,6 +925,8 @@ pub(super) struct AppState {
     /// window consulted by the MemberAdded enforcement arm and surfaced
     /// (derived) in `/diagnostics/groups` capability phases.
     pub(super) groups_config: DaemonGroupsConfig,
+    /// Problem-report delivery settings (`[report]`, #2157).
+    pub(super) report_config: DaemonReportConfig,
     /// Live REST `/subscribe` forwarders, keyed by subscription id.
     ///
     /// #1288 row 2: the shutdown drain takes this map after cancelling

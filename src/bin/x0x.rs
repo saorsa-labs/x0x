@@ -73,14 +73,23 @@ enum Commands {
     /// Stop a running daemon.
     Stop,
     /// Create a redacted problem-report bundle in the daemon's data
-    /// directory (`reports/`). One report per minute. Nothing is sent
-    /// unless `--deliver-to` names one of the owner's devices.
+    /// directory (`reports/`), or list/inspect received problem reports.
+    /// One report per minute. Nothing is sent unless `--deliver-to` names
+    /// one of the owner's devices or `--deliver-to-maintainer` is used
+    /// after explicit owner opt-in in `[report]` config.
     Report {
+        #[command(subcommand)]
+        sub: Option<ReportSub>,
         /// Agent id (hex) of one of the owner's devices: also queue a
         /// smaller sent copy (no log lines, no file names) to it on the
         /// durable direct-send outbox, retried while it is offline (24 h).
         #[arg(long)]
         deliver_to: Option<String>,
+        /// Also queue the redacted sent copy to the maintainer agent
+        /// configured under `[report]` (off by default; requires
+        /// `maintainer_delivery_enabled = true` and `maintainer_agent_id`).
+        #[arg(long)]
+        deliver_to_maintainer: bool,
     },
     /// List running daemon instances. [dev]
     #[command(hide = true)]
@@ -2397,6 +2406,17 @@ enum WsSub {
     },
 }
 
+#[derive(Subcommand)]
+enum ReportSub {
+    /// List verified problem reports received over direct messaging (#2157).
+    List,
+    /// Inspect one received problem report by its `report_id` (#2157).
+    Get {
+        /// 32-character hex report_id returned by `x0x report list`.
+        id: String,
+    },
+}
+
 // ── Main ────────────────────────────────────────────────────────────────
 
 /// #478: the Rust runtime starts with SIGPIPE ignored, so once an early-
@@ -3700,9 +3720,18 @@ async fn run(
             Some(WsSub::Direct { backfill }) => commands::ws::direct(&client, backfill).await,
         },
         Commands::Stop => commands::daemon::stop(&client).await,
-        Commands::Report { deliver_to } => {
-            commands::report::create(&client, deliver_to.as_deref()).await
-        }
+        Commands::Report {
+            sub,
+            deliver_to,
+            deliver_to_maintainer,
+        } => match sub {
+            None => {
+                commands::report::create(&client, deliver_to.as_deref(), deliver_to_maintainer)
+                    .await
+            }
+            Some(ReportSub::List) => commands::report::list(&client).await,
+            Some(ReportSub::Get { id }) => commands::report::get(&client, &id).await,
+        },
         Commands::Doctor { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
         }
