@@ -14856,6 +14856,82 @@ impl Agent {
             .cloned()
     }
 
+    /// Check whether `sender` holds a verified, non-expired `AgentCertificate`
+    /// issued by `owner` in this daemon's identity or user discovery caches.
+    /// Used by certificate-only owner devices (#1860, #2157) that do not hold
+    /// `user.key` locally.
+    pub(crate) async fn has_valid_owner_device_certificate(
+        &self,
+        owner: &identity::UserId,
+        sender: &identity::AgentId,
+        now_secs: u64,
+    ) -> bool {
+        let mut candidates: Vec<identity::AgentCertificate> = Vec::new();
+        if let Some(entry) = self.identity_discovery_cache.read().await.get(sender) {
+            if let Some(cert) = &entry.agent_certificate {
+                candidates.push(cert.clone());
+            }
+        }
+        if let Some(user) = self.user_discovery_cache.read().await.get(owner) {
+            for cert in &user.agent_certificates {
+                if cert.agent_id().ok() == Some(*sender) {
+                    candidates.push(cert.clone());
+                }
+            }
+        }
+        let best = candidates
+            .into_iter()
+            .filter(|cert| {
+                cert.verify().is_ok()
+                    && cert.user_id().ok() == Some(*owner)
+                    && cert.agent_id().ok() == Some(*sender)
+            })
+            .max_by_key(|cert| {
+                (
+                    cert.issued_at(),
+                    cert.not_after().is_none(),
+                    cert.not_after().unwrap_or(0),
+                )
+            });
+        best.is_some_and(|cert| cert.not_after().is_none_or(|na| na > now_secs))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn record_discovered_agent_cert_for_testing(
+        &self,
+        agent: identity::AgentId,
+        cert: identity::AgentCertificate,
+    ) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let entry = crate::DiscoveredAgent {
+            agent_id: agent,
+            machine_id: identity::MachineId([0u8; 32]),
+            user_id: cert.user_id().ok(),
+            addresses: Vec::new(),
+            announced_at: now_secs,
+            last_seen: now_secs,
+            machine_public_key: Vec::new(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: cert.not_after(),
+            agent_certificate: Some(cert),
+            cert_digest: None,
+            agent_public_key: Vec::new(),
+            self_name: None,
+        };
+        self.identity_discovery_cache
+            .write()
+            .await
+            .insert(agent, entry);
+    }
+
     /// Receive the next direct message with its trust annotations.
     ///
     /// Each message carries `verified` and `trust_decision` fields. The

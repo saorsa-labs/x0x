@@ -1625,3 +1625,261 @@ async fn received_report_hardening_per_sender_quota_and_validation() {
         assert!(list_received_reports(sym_dir.path()).is_err());
     }
 }
+
+/// #2157 + #1860: a certificate-only owner device (no local `user.key`, bound
+/// by an owner-issued `AgentCertificate`) accepts inbound reports from another
+/// verified device certified by the same owner, while rejecting expired sender
+/// certificates, foreign-owner certificates, riders recorded in the local cert
+/// journal, its own agent, and strangers.
+#[tokio::test]
+async fn received_report_certificate_only_owner_device_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().to_path_buf();
+    let owner_kp = crate::identity::UserKeypair::from_seed(&[0x6B; 32]).unwrap();
+    let foreign_owner_kp = crate::identity::UserKeypair::from_seed(&[0x6C; 32]).unwrap();
+    let receiver_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let receiver_cert = crate::identity::AgentCertificate::issue(&owner_kp, &receiver_kp).unwrap();
+    let cert_path = data_dir.join("agent.cert");
+    crate::storage::save_agent_certificate_to(&receiver_cert, &cert_path)
+        .await
+        .unwrap();
+
+    // Build certificate-only agent: NO `with_user_key`, explicit `agent.cert`.
+    let agent = Arc::new(
+        crate::Agent::builder()
+            .with_identity_dir(&data_dir)
+            .with_machine_key(data_dir.join("machine.key"))
+            .with_agent_key(receiver_kp)
+            .with_agent_cert_path(cert_path)
+            .with_contact_store_path(data_dir.join("contacts.json"))
+            .build()
+            .await
+            .unwrap(),
+    );
+    assert!(agent.identity().user_id().is_none());
+    assert_eq!(
+        agent.identity().disclosed_user_id(),
+        Some(owner_kp.user_id())
+    );
+    let state =
+        crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(&data_dir, agent)
+            .await
+            .unwrap();
+
+    let good_sender_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let good_sender_cert =
+        crate::identity::AgentCertificate::issue(&owner_kp, &good_sender_kp).unwrap();
+    state
+        .agent
+        .record_discovered_agent_cert_for_testing(good_sender_kp.agent_id(), good_sender_cert)
+        .await;
+
+    let expired_sender_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let expired_cert = crate::identity::AgentCertificate::issue_with_expiry(
+        &owner_kp,
+        &expired_sender_kp,
+        Some(1),
+    )
+    .unwrap();
+    state
+        .agent
+        .record_discovered_agent_cert_for_testing(expired_sender_kp.agent_id(), expired_cert)
+        .await;
+
+    let foreign_sender_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let foreign_cert =
+        crate::identity::AgentCertificate::issue(&foreign_owner_kp, &foreign_sender_kp).unwrap();
+    state
+        .agent
+        .record_discovered_agent_cert_for_testing(foreign_sender_kp.agent_id(), foreign_cert)
+        .await;
+
+    let rider_kp = crate::identity::AgentKeypair::generate().unwrap();
+    let rider_cert = crate::identity::AgentCertificate::issue(&owner_kp, &rider_kp).unwrap();
+    state
+        .agent
+        .record_discovered_agent_cert_for_testing(rider_kp.agent_id(), rider_cert.clone())
+        .await;
+    let rider_record = crate::profile::IssuedCertRecord::from_cert_with_mode(
+        &owner_kp.user_id(),
+        &rider_cert,
+        crate::profile::CertMode::Rider,
+        Some("sub-agent".to_string()),
+    )
+    .unwrap();
+    crate::profile::IssuedCertRecord::append(
+        &data_dir.join(crate::profile::CERT_JOURNAL_FILE),
+        &rider_record,
+    )
+    .await
+    .unwrap();
+
+    let stranger_id = crate::identity::AgentKeypair::generate()
+        .unwrap()
+        .agent_id();
+    let machine_id = crate::identity::MachineId([0x88; 32]);
+    let bundle = |secs: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "schema": REPORT_SCHEMA,
+            "version": 1,
+            "created_unix": secs,
+            "profile": "sent",
+            "audience": "owner",
+            "generator": { "name": "x0xd", "version": "0.52.0" },
+            "host": { "os": "macos", "arch": "aarch64", "uptime_secs": 42 },
+            "health": { "status": "ok" },
+        }))
+        .unwrap()
+    };
+
+    // Valid same-owner device is accepted on certificate-only receiver.
+    let ok_dm = crate::direct::DirectMessage::new_verified(
+        good_sender_kp.agent_id(),
+        machine_id,
+        bundle(500),
+        true,
+        None,
+    );
+    assert!(handle_inbound_report_dm(&state, &ok_dm).await);
+
+    // Expired sender cert, foreign-owner cert, rider, own agent, and stranger are all refused.
+    for (label, sender, secs) in [
+        ("expired", expired_sender_kp.agent_id(), 501),
+        ("foreign", foreign_sender_kp.agent_id(), 502),
+        ("rider", rider_kp.agent_id(), 503),
+        ("self", state.agent.agent_id(), 504),
+        ("stranger", stranger_id, 505),
+    ] {
+        let dm = crate::direct::DirectMessage::new_verified(
+            sender,
+            machine_id,
+            bundle(secs),
+            true,
+            None,
+        );
+        assert!(
+            !handle_inbound_report_dm(&state, &dm).await,
+            "certificate-only receiver must reject {label} sender"
+        );
+    }
+
+    let listed = list_received_reports(&data_dir).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].sender,
+        hex::encode(good_sender_kp.agent_id().as_bytes())
+    );
+}
+
+/// #2157 hardening boundary tests: 64 KiB compact envelope write/read parity,
+/// global 50-report cap across distinct senders, 1024-sender rate-limit table
+/// bound, and `ensure_private_dir` existing-dir / regular-file checks.
+#[test]
+fn received_report_envelope_limits_global_cap_rate_table_and_private_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let machine_id = crate::identity::MachineId([0x99; 32]);
+
+    // 64 KiB write boundary: compact envelope > MAX_RECEIVED_ENVELOPE_BYTES is refused.
+    let sender = crate::identity::AgentKeypair::generate()
+        .unwrap()
+        .agent_id();
+    let big_str = "x".repeat(MAX_RECEIVED_ENVELOPE_BYTES);
+    let oversized_env = ReceivedReportEnvelope {
+        summary: ReceivedReportSummary {
+            report_id: "a".repeat(32),
+            sender: hex::encode(sender.as_bytes()),
+            machine_id: hex::encode(machine_id.as_bytes()),
+            received_at_ms: 1_000,
+            created_unix: 100,
+            schema: REPORT_SCHEMA.to_string(),
+            version: 1,
+            profile: Some("sent".to_string()),
+            audience: Some("maintainer".to_string()),
+            generator_version: Some("0.52.0".to_string()),
+            host_os: Some("linux".to_string()),
+            host_arch: Some("x86_64".to_string()),
+            uptime_secs: Some(1),
+            agent_id_prefix: None,
+            health_status: Some("ok".to_string()),
+            size_bytes: big_str.len(),
+        },
+        bundle: serde_json::json!({ "blob": big_str }),
+    };
+    assert!(store_received_report(dir.path(), &oversized_env).is_err());
+
+    // 64 KiB read boundary: a hand-crafted >64 KiB file on disk is refused on read.
+    let oversized_path = dir.path().join("oversized.json");
+    std::fs::write(&oversized_path, vec![b' '; MAX_RECEIVED_ENVELOPE_BYTES + 1]).unwrap();
+    assert!(read_received_envelope(&oversized_path).is_err());
+
+    // ensure_private_dir succeeds on an existing plain dir and refuses a regular file.
+    let existing_dir = dir.path().join("existing_private");
+    std::fs::create_dir(&existing_dir).unwrap();
+    ensure_private_dir(&existing_dir).unwrap();
+    let plain_file = dir.path().join("not_a_dir");
+    std::fs::write(&plain_file, b"hello").unwrap();
+    assert!(ensure_private_dir(&plain_file).is_err());
+
+    // Global cap of MAX_RECEIVED_REPORTS (50): 6 distinct senders x 10 reports = 60 stored,
+    // keeping only the newest 50.
+    let cap_dir = tempfile::tempdir().unwrap();
+    let mut seq = 0u64;
+    for s in 0..6u64 {
+        let sender_id = crate::identity::AgentKeypair::generate()
+            .unwrap()
+            .agent_id();
+        for i in 0..10u64 {
+            seq += 1;
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "schema": REPORT_SCHEMA,
+                "version": 1,
+                "created_unix": 1_000 + seq,
+                "generator": { "name": "x0xd", "version": "0.52.0" },
+                "host": { "os": "linux", "arch": "x86_64", "uptime_secs": s * 10 + i },
+                "health": { "status": "ok" },
+            }))
+            .unwrap();
+            let mut dm = crate::direct::DirectMessage::new_verified(
+                sender_id, machine_id, payload, true, None,
+            );
+            dm.received_at = 10_000 + seq * 100;
+            let env = parse_received_report(&dm).unwrap();
+            assert_eq!(
+                store_received_report(cap_dir.path(), &env).unwrap(),
+                StoreReceivedOutcome::Stored
+            );
+        }
+    }
+    let listed = list_received_reports(cap_dir.path()).unwrap();
+    assert_eq!(listed.len(), MAX_RECEIVED_REPORTS);
+    assert_eq!(listed[0].received_at_ms, 10_000 + 60 * 100);
+    assert_eq!(
+        listed[MAX_RECEIVED_REPORTS - 1].received_at_ms,
+        10_000 + 11 * 100
+    );
+
+    // Rate-limit tracked-sender table bound (1024 active senders within 30 s).
+    let rl_dir = tempfile::tempdir().unwrap();
+    let slots = Mutex::new(HashMap::new());
+    let t0 = Instant::now();
+    for i in 0..1024usize {
+        assert!(
+            check_received_report_rate_limit_in(
+                &slots,
+                rl_dir.path(),
+                &format!("sender-{i:04}"),
+                t0
+            ),
+            "sender {i} should be admitted up to table capacity"
+        );
+    }
+    assert!(
+        !check_received_report_rate_limit_in(&slots, rl_dir.path(), "sender-overflow", t0),
+        "1025th distinct sender within 30 s must be refused when table is full"
+    );
+    let t1 = t0 + RECEIVED_REPORT_MIN_INTERVAL + Duration::from_secs(1);
+    assert!(
+        check_received_report_rate_limit_in(&slots, rl_dir.path(), "sender-after-window", t1),
+        "expired entries must be evicted once the 30 s window elapses"
+    );
+}

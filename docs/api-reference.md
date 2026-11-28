@@ -550,12 +550,16 @@ compact JSON ≤ 32 KiB, `audience: "maintainer"`) under
 `logical_id` `x0x-report-maintainer-<created_unix>`. On the receiving
 side, verified inbound DMs carrying `schema: "x0x-report-bundle"`
 (`version: 1`, depth ≤ 16, compact envelope ≤ 64 KiB) from the owner's
-own devices (or from verified non-blocked, non-revoked third-party peers
-when `[report] accept_third_party_reports = true`) are deduplicated by
-deterministic 32-hex `report_id`, rate-limited per sender (1 per 30 s),
-stored under `<data_dir>/reports/received/` (mode `0600` in `0700` dirs,
-max 10 per sender / 50 total), and announced via `system.report_received`
-on `GET /events` and `/ws`. `GET /reports` (CLI `x0x report list`) lists
+own devices (both user-key and certificate-only owner devices; or from
+verified non-blocked, non-revoked third-party peers when
+`[report] accept_third_party_reports = true`) are deduplicated by
+deterministic 32-hex `report_id`, rate-limited per sender (1 per 30 s,
+bounded to 1024 active senders), stored under `<data_dir>/reports/received/`
+(mode `0600` in `0700` dirs, max 10 per sender / 50 total), and announced
+via `system.report_received` on `GET /events` and `/ws`. Only enable
+`accept_third_party_reports = true` on dedicated maintainer nodes: multiple
+distinct verified identities can still fill the 50-report inbox or the
+1024-sender 30 s rate-limit window. `GET /reports` (CLI `x0x report list`) lists
 received report summaries (`received_at_ms` in Unix ms, `created_unix` in
 Unix seconds) newest first, and `GET /reports/:id` (CLI
 `x0x report get <id>`) returns the full stored envelope and bundle. Both

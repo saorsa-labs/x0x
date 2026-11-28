@@ -9,8 +9,10 @@
 //! not complete (the log tail and the data-directory names), so nothing
 //! the redactor keeps leaves the machine. It travels as the payload of an
 //! ordinary durable direct message: the outbox retries it while the
-//! device is offline, up to the outbox's 24-hour deadline. Nothing is
-//! sent to the maintainers.
+//! device is offline, up to the outbox's 24-hour deadline. Maintainer
+//! delivery (#2157) is off by default and requires explicit daemon opt-in
+//! (`[report] maintainer_delivery_enabled = true` and `maintainer_agent_id`)
+//! plus `deliver_to_maintainer: true` on `POST /report`.
 //!
 //! Redaction is the core rule. The bundle is built from an allow-list of
 //! sections (generator, host, short identity prefixes, the redacted
@@ -60,7 +62,7 @@ pub(crate) const MAX_RECEIVED_REPORTS_PER_SENDER: usize = 10;
 /// per data directory (#2157), preventing event and disk-prune floods.
 pub(crate) const RECEIVED_REPORT_MIN_INTERVAL: Duration = Duration::from_secs(30);
 /// Maximum persisted compact-JSON envelope bytes for a received report (#2157).
-/// Enforced identically on write and read (`<= MAX_BUNDLE_BYTES`).
+/// Enforced identically on write and read (`<= MAX_RECEIVED_ENVELOPE_BYTES`).
 pub(crate) const MAX_RECEIVED_ENVELOPE_BYTES: usize = 64 * 1024;
 /// Maximum JSON nesting depth accepted in a received problem-report bundle.
 pub(crate) const MAX_REPORT_JSON_DEPTH: usize = 16;
@@ -1849,8 +1851,17 @@ fn received_report_slots() -> &'static Mutex<HashMap<(PathBuf, String), Instant>
 /// Per-sender inbound report rate limit (#2157). Bounded map size so distinct
 /// strangers cannot exhaust memory.
 fn check_received_report_rate_limit(data_dir: &Path, sender: &str, now: Instant) -> bool {
+    check_received_report_rate_limit_in(received_report_slots(), data_dir, sender, now)
+}
+
+fn check_received_report_rate_limit_in(
+    slots: &Mutex<HashMap<(PathBuf, String), Instant>>,
+    data_dir: &Path,
+    sender: &str,
+    now: Instant,
+) -> bool {
     const MAX_TRACKED_SENDERS: usize = 1024;
-    let mut slots = received_report_slots()
+    let mut slots = slots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let key = (data_dir.to_path_buf(), sender.to_string());
@@ -2085,22 +2096,53 @@ pub(crate) fn load_received_report(
 }
 
 /// Returns `true` when `sender` is an authorized owner device for this daemon
-/// (on the owner's issued-certificate roster, not a rider, not expired, not
-/// this daemon's own agent).
+/// (on the owner's issued-certificate roster, or holding a verified non-expired
+/// certificate from the same owner on a certificate-only device #1860; not a
+/// rider, not expired, not this daemon's own agent).
 async fn is_owner_report_sender(state: &Arc<AppState>, sender: &crate::identity::AgentId) -> bool {
-    let Some(owner) = state.agent.identity().user_id() else {
-        return false;
-    };
     let own_agent = state.agent.agent_id();
-    let roster = state.agent.owner_issued_certificates().await;
-    let journal = match state.agent.cert_journal_path() {
-        Some(path) => crate::profile::IssuedCertRecord::load(path).await,
-        None => Vec::new(),
-    };
-    let riders = journal_riders(&journal, &hex::encode(owner.as_bytes()));
+    if *sender == own_agent {
+        return false;
+    }
     let now_secs = super::routes::direct_outbox::now_unix_ms() / 1000;
     let sender_hex = hex::encode(sender.as_bytes());
-    check_owner_recipient(&sender_hex, &own_agent, &roster, &riders, now_secs).is_ok()
+    if let Some(owner) = state.agent.identity().user_id() {
+        let roster = state.agent.owner_issued_certificates().await;
+        let journal = match state.agent.cert_journal_path() {
+            Some(path) => crate::profile::IssuedCertRecord::load(path).await,
+            None => Vec::new(),
+        };
+        let riders = journal_riders(&journal, &hex::encode(owner.as_bytes()));
+        return check_owner_recipient(&sender_hex, &own_agent, &roster, &riders, now_secs).is_ok();
+    }
+    let Some(owner) = state.agent.identity().disclosed_user_id() else {
+        return false;
+    };
+    let own_cert_valid = state
+        .agent
+        .identity()
+        .agent_certificate()
+        .is_some_and(|cert| cert.not_after().is_none_or(|na| na > now_secs));
+    if !own_cert_valid {
+        return false;
+    }
+    if !state
+        .agent
+        .has_valid_owner_device_certificate(&owner, sender, now_secs)
+        .await
+    {
+        return false;
+    }
+    let journal_path = state
+        .agent
+        .cert_journal_path()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| state.data_dir.join(crate::profile::CERT_JOURNAL_FILE));
+    let journal = crate::profile::IssuedCertRecord::load(&journal_path).await;
+    let riders = journal_riders(&journal, &hex::encode(owner.as_bytes()));
+    !riders
+        .iter()
+        .any(|rider| rider.eq_ignore_ascii_case(&sender_hex))
 }
 
 /// Inspect one inbound direct message; if it is a verified problem report from
