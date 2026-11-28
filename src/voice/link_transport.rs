@@ -33,8 +33,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
+use ant_quic::LinkConn as _;
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt as _;
 use saorsa_webrtc_core::datagram_lane::{AudioDatagram, AudioLaneMode, MAX_DATAGRAM_PAYLOAD};
 use saorsa_webrtc_core::link_transport::{
     LinkTransport, LinkTransportError, PeerConnection, StreamType,
@@ -239,11 +241,10 @@ fn push_bounded(
 /// local mode is [`AudioLaneMode::Datagram`] and the gated lane opened
 /// successfully in [`X0xLinkTransport::start`].
 struct DatagramLane {
-    /// Send seam for the peer connection (`send_datagram` on the inner
-    /// high-level connection; opened through
-    /// [`Agent::open_peer_datagram_lane`], never raw).
-    conn: ant_quic::P2pLinkConn,
-    /// Sole consumer of `read_datagram` on the connection: forwards
+    /// Send seam for the peer connection (`ant_quic::LinkConn::send_datagram`;
+    /// opened through [`Agent::open_peer_datagram_lane`], never raw).
+    conn: Arc<ant_quic::P2pLinkConn>,
+    /// Consumer of `ant_quic::LinkConn::recv_datagrams` on the connection: forwards
     /// `AudioDatagram`-encoded frames into the shared inbound queue.
     reader: tokio::task::JoinHandle<()>,
     /// Listens on the DM fan-out for the peer's capability advert; exits
@@ -648,13 +649,15 @@ impl X0xLinkTransport {
         let frames_received = Arc::clone(&self.datagram_frames_received);
         let rate_dropped = Arc::clone(&self.datagram_rate_limited);
         let capable_flag = Arc::clone(&self.peer_datagram_capable);
-        let hl_conn = conn.inner().clone();
+        let conn = Arc::new(conn);
+        let link_conn = Arc::clone(&conn);
         let reader = tokio::spawn(async move {
             let mut bucket = DATAGRAM_BYTE_BURST;
             let mut invalid = 0u64;
             let mut over_rate = 0u64;
             let mut last_refill = std::time::Instant::now();
-            while let Ok(bytes) = hl_conn.read_datagram().await {
+            let mut datagrams = link_conn.recv_datagrams();
+            while let Some(bytes) = datagrams.next().await {
                 {
                     // Token bucket by bytes: refill at the sustained
                     // ceiling, capped at the burst allowance.
@@ -1054,11 +1057,9 @@ impl X0xLinkTransport {
         // before any fallback await (a held tokio guard across the
         // reliable path would serialize the two lanes needlessly).
         let guard = self.datagram.lock().await;
-        let outcome = guard.as_ref().map(|lane| {
-            lane.conn
-                .inner()
-                .send_datagram(Bytes::copy_from_slice(data))
-        });
+        let outcome = guard
+            .as_ref()
+            .map(|lane| lane.conn.send_datagram(Bytes::copy_from_slice(data)));
         drop(guard);
         match outcome {
             Some(Ok(())) => {
