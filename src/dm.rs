@@ -243,10 +243,19 @@ impl CapabilityRegistry {
     /// envelopes (`X0XV4B`). Bit 25, the next free bit.
     pub const WIRE_V4_ENVELOPE: u64 = 1 << 25;
 
+    /// #2188 (Wave 4 Slice 6): handles multiplexed Negentropy `O(d log N)`
+    /// range reconciliation sessions (`X0XNS1`). Bit 26, route-gated.
+    pub const NEGENTROPY_SYNC_V1: u64 = 1 << 26;
+
+    /// #2188 (Wave 4 Slice 6): handles Waku-style Leaf Filter (`X0XFLT`) and
+    /// LightPush (`X0XLTP`) protocols. Bit 27, route-gated.
+    pub const LEAF_FILTER_LIGHTPUSH_V1: u64 = 1 << 27;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
-    /// `data_write_v1`, `wire_v4_envelope`) are NOT here: they are added per
+    /// `data_write_v1`, `wire_v4_envelope`, `negentropy_sync_v1`,
+    /// `leaf_filter_lightpush_v1`) are NOT here: they are added per
     /// daemon by [`Self::advertised`] from the typed routes the DM inbox
     /// actually registered, so a library embedder that never wires the route
     /// never advertises the bit.
@@ -288,6 +297,8 @@ impl CapabilityRegistry {
         let mut registry = Self::current();
         let mut has_v4_envelope = false;
         let mut has_v4_batch = false;
+        let mut has_leaf_filter = false;
+        let mut has_leaf_lightpush = false;
         for prefix in route_prefixes {
             let prefix = prefix.as_ref();
             if prefix == crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX {
@@ -302,10 +313,19 @@ impl CapabilityRegistry {
                 has_v4_envelope = true;
             } else if prefix == crate::wire_v4::WIRE_V4_BATCH_PREFIX {
                 has_v4_batch = true;
+            } else if prefix == crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX {
+                registry.bits |= Self::NEGENTROPY_SYNC_V1;
+            } else if prefix == crate::leaf_protocol::LEAF_FILTER_PREFIX {
+                has_leaf_filter = true;
+            } else if prefix == crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX {
+                has_leaf_lightpush = true;
             }
         }
         if has_v4_envelope && has_v4_batch {
             registry.bits |= Self::WIRE_V4_ENVELOPE;
+        }
+        if has_leaf_filter && has_leaf_lightpush {
+            registry.bits |= Self::LEAF_FILTER_LIGHTPUSH_V1;
         }
         registry
     }
@@ -337,6 +357,12 @@ impl CapabilityRegistry {
             || payload.starts_with(crate::wire_v4::WIRE_V4_BATCH_PREFIX)
         {
             Some((Self::WIRE_V4_ENVELOPE, "wire_v4_envelope"))
+        } else if payload.starts_with(crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX) {
+            Some((Self::NEGENTROPY_SYNC_V1, "negentropy_sync_v1"))
+        } else if payload.starts_with(crate::leaf_protocol::LEAF_FILTER_PREFIX)
+            || payload.starts_with(crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX)
+        {
+            Some((Self::LEAF_FILTER_LIGHTPUSH_V1, "leaf_filter_lightpush_v1"))
         } else if payload.starts_with(crate::groups::recovery::GROUP_RECOVERY_PREFIX) {
             Some((Self::GROUP_TERMINAL_ATTEST_V1, "group_terminal_attest_v1"))
         } else if payload.starts_with(crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX) {

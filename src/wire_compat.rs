@@ -500,7 +500,7 @@ pub(crate) fn decode_machine_announcement_v4_wire(
 }
 
 /// Read one postcard varint (LEB128, at most 10 bytes).
-fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+pub(crate) fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let mut value = 0u64;
     for shift in (0..70).step_by(7) {
         let byte = *bytes.get(*pos)?;
