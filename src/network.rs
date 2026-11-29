@@ -9234,18 +9234,7 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         let upload_class = match stream_type {
             GossipStreamType::Membership => UploadClass::NeverWait,
             GossipStreamType::Bulk => UploadClass::HoldBack,
-            GossipStreamType::PubSub => {
-                let protected =
-                    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&data)
-                        .is_ok_and(|(header, _)| {
-                            self.upload_cap.is_never_wait_topic(&header.topic)
-                        });
-                if protected {
-                    UploadClass::NeverWait
-                } else {
-                    UploadClass::ForwardedGossip
-                }
-            }
+            GossipStreamType::PubSub => self.upload_cap.classify_pubsub_frame(&data),
         };
         let framed_len = u64::try_from(1 + data.len()).unwrap_or(u64::MAX);
         // Acquire outside `self.node` read lock so holding back Bulk/presence
@@ -9443,7 +9432,12 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         // metered after the write succeeds (a refused admission or a failed
         // write counts nothing).
         let admitted_len = AtomicU64::new(0);
-        let admitted_never_wait = AtomicBool::new(stream_type == GossipStreamType::Membership);
+        let default_class = match stream_type {
+            GossipStreamType::Membership => UploadClass::NeverWait,
+            GossipStreamType::Bulk => UploadClass::HoldBack,
+            GossipStreamType::PubSub => UploadClass::ForwardedGossip,
+        };
+        let admitted_class = std::sync::atomic::AtomicU8::new(default_class as u8);
         {
             let node = self.require_node().await?;
             node.send_on_generation_with_admission(&ant_peer, ant_generation, |actual| {
@@ -9465,12 +9459,9 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
                     self.guarded_send_policy_allows(&node, &ant_peer),
                     &admit,
                 )?;
-                if stream_type == GossipStreamType::PubSub
-                    && framed.len() > 1
-                    && postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&framed[1..])
-                        .is_ok_and(|(header, _)| self.upload_cap.is_never_wait_topic(&header.topic))
-                {
-                    admitted_never_wait.store(true, Ordering::Relaxed);
+                if stream_type == GossipStreamType::PubSub && framed.len() > 1 {
+                    let class = self.upload_cap.classify_pubsub_frame(&framed[1..]);
+                    admitted_class.store(class as u8, Ordering::Relaxed);
                 }
                 admitted_len.store(
                     u64::try_from(framed.len()).unwrap_or(u64::MAX),
@@ -9483,13 +9474,7 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         }
         let written = admitted_len.load(Ordering::Relaxed);
         self.bandwidth.record_sent(BandwidthKind::Gossip, written);
-        let upload_class = if admitted_never_wait.load(Ordering::Relaxed) {
-            UploadClass::NeverWait
-        } else if stream_type == GossipStreamType::Bulk {
-            UploadClass::HoldBack
-        } else {
-            UploadClass::ForwardedGossip
-        };
+        let upload_class = UploadClass::from_u8(admitted_class.load(Ordering::Relaxed));
         self.upload_cap.record_sent(upload_class, written);
         // Match the ordinary send path's pool bookkeeping on success.
         self.note_connection_pool_activity(ant_peer).await;

@@ -673,18 +673,20 @@ same object as `egress_budget.sustained_hard_exceeded`.
 `upload_cap` and `upload_cap_fault` (#2152) report the outbound byte cap
 configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
 daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
-any mode). Outbound frames are divided into four classes: `never_wait`
-(membership, revocation carriers, and group-control commits — never waits,
-still counted), `brief_wait` (own direct messages and own publishes —
-bounded pacing wait up to 250 ms, never dropped), `forwarded_gossip`
-(forwarded non-protected gossip — degrades to announce-only `LazyForward`
-under cap pressure), and `hold_back` (presence beacons, file transfer
-chunks, and peer-relay forwards — held back until tokens refill, never
-dropped). When `never_wait` classes alone exceed `max_upload_mbps` on
-every 1 s sample for at least 60 s (a gap over 5 s restarts the run),
-`upload_cap_fault` and `upload_cap.fault` become non-null, its `message`
-is added to `warnings`, and `status` transitions to `"degraded"`.
-`GET /diagnostics/gossip` reports the same `upload_cap` object.
+any mode, and positive values must be within `0.01..=100000.0` Mbps).
+Outbound frames are divided into four classes: `never_wait` (membership,
+revocation carriers, and group-control commits — never waits, still
+counted), `brief_wait` (own direct messages and own publishes — bounded
+pacing wait up to 250 ms, never dropped), `forwarded_gossip` (forwarded
+non-protected gossip — degrades to announce-only `LazyForward` under cap
+pressure), and `hold_back` (presence beacons, file transfer chunks, and
+peer-relay forwards — held back until tokens refill, never dropped). A
+dedicated 1 s sampler tracks a 5 s rolling never-wait byte rate; when
+`never_wait` classes alone exceed `max_upload_mbps` continuously for at
+least 60 s (a gap over 5 s restarts the run), `upload_cap_fault` and
+`upload_cap.fault` become non-null, its `message` is added to `warnings`,
+and `status` transitions to `"degraded"`. `GET /diagnostics/gossip`
+reports the same `upload_cap` object.
 
 `status` is `connected` when a send-ready peer exists. It is `degraded` when
 `GET /health` would be degraded. That includes a one-sided link: one

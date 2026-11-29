@@ -366,6 +366,16 @@ pub(crate) async fn send_via_gossip_with_provenance(
         }
 
         tracker.switch(StageTracker::PUBLISH);
+        let hold_back_pre_paced =
+            config.upload_class == crate::network::upload_cap::UploadClass::HoldBack;
+        if hold_back_pre_paced {
+            pubsub
+                .pace_upload(
+                    crate::network::upload_cap::UploadClass::HoldBack,
+                    u64::try_from(wire.len()).unwrap_or(u64::MAX),
+                )
+                .await;
+        }
         // The per-attempt budget covers both the local PlumTree publish and
         // the remote ACK wait.  Under PubSub back-pressure, `publish()` can be
         // the slow leg; bounding only the ACK wait let HTTP handlers exceed
@@ -379,6 +389,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
                     topic_id,
                     Bytes::from(wire.clone()),
                     config.upload_class,
+                    hold_back_pre_paced,
                 )
                 .await;
             let primary_publish_ok = match primary_publish {
@@ -437,6 +448,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
                     bus_topic_id,
                     Bytes::from(wire.clone()),
                     config.upload_class,
+                    hold_back_pre_paced,
                 )
                 .await
             {

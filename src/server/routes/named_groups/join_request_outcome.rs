@@ -47,7 +47,7 @@ use super::join_sequence::JoinTurn;
 use super::requester_offer::{
     find_requester_offer, mark_requester_offer_refused, offer_still_live, RequesterOfferRefusal,
 };
-use super::{named_group_direct_delivery_config, now_millis_u64};
+use super::{named_group_control_delivery_config, now_millis_u64};
 use crate::identity::AgentId;
 use crate::server::state::AppState;
 
@@ -150,7 +150,7 @@ pub(in crate::server) async fn send_join_request_refusal(
     let agent = Arc::clone(&state.agent);
     let group = group_id.to_string();
     state.spawn_detached(async move {
-        let mut config = named_group_direct_delivery_config();
+        let mut config = named_group_control_delivery_config();
         config.require_gossip = true;
         config.max_retries = 0;
         if let Err(error) = agent

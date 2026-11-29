@@ -274,6 +274,7 @@ pub struct GossipRuntime {
     presence: std::sync::Mutex<Option<Arc<PresenceWrapper>>>,
     dispatcher_handles: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
     peer_sync_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    upload_cap_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     keepalive_handle: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     dispatch_stats: Arc<GossipDispatchStats>,
 }
@@ -866,6 +867,7 @@ impl GossipRuntime {
             presence: std::sync::Mutex::new(None),
             dispatcher_handles: std::sync::Mutex::new(Vec::new()),
             peer_sync_handle: std::sync::Mutex::new(None),
+            upload_cap_handle: std::sync::Mutex::new(None),
             keepalive_handle: std::sync::Mutex::new(None),
             dispatch_stats: Arc::new(GossipDispatchStats::new(dispatch_workers)),
         })
@@ -993,6 +995,19 @@ impl GossipRuntime {
             *guard = Some(peer_sync_handle);
         }
 
+        let pubsub_upload_cap = Arc::clone(&self.pubsub);
+        let upload_cap_handle = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                pubsub_upload_cap.sample_upload_cap();
+            }
+        });
+        if let Ok(mut guard) = self.upload_cap_handle.lock() {
+            *guard = Some(upload_cap_handle);
+        }
+
         let keepalive_membership = Arc::clone(&self.membership);
         let keepalive_network = Arc::clone(&self.network);
         let keepalive_handle = tokio::spawn(async move {
@@ -1066,7 +1081,11 @@ impl GossipRuntime {
     /// Returns an error if shutdown fails.
     pub async fn shutdown(&self) -> NetworkResult<()> {
         let mut handles = Vec::new();
-        for slot in [&self.keepalive_handle, &self.peer_sync_handle] {
+        for slot in [
+            &self.keepalive_handle,
+            &self.peer_sync_handle,
+            &self.upload_cap_handle,
+        ] {
             if let Some(handle) = slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

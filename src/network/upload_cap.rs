@@ -12,7 +12,7 @@
 //! - [`UploadClass::HoldBack`]: presence beacons, file transfer chunks, and
 //!   peer-relay forwards. Held back until tokens replenish; never dropped.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -25,9 +25,21 @@ use crate::gossip::ParticipationMode;
 /// Default upload cap on Leaf nodes, in megabits per second.
 pub const DEFAULT_LEAF_MAX_UPLOAD_MBPS: f64 = 3.0;
 
+/// Minimum positive value for `[network] max_upload_mbps` (10 kbps) so a
+/// single frame never wedges `HoldBack` for hours; `0.0` disables the cap.
+pub const MIN_CONFIGURABLE_UPLOAD_MBPS: f64 = 0.01;
+
 /// Upper sanity bound for `[network] max_upload_mbps` (100 Gbps) so byte-rate
 /// conversion never overflows `u64`.
 pub const MAX_CONFIGURABLE_UPLOAD_MBPS: f64 = 100_000.0;
+
+/// Maximum local-publish payload-hash entries retained for per-class
+/// gossip attribution at the transport edge.
+const LOCAL_PUBLISH_CLASS_CAP: usize = 4096;
+
+/// Retention window for local-publish payload-hash attribution (matches
+/// saorsa-gossip's 60 s message-cache age so IWANT serves keep their class).
+const LOCAL_PUBLISH_CLASS_TTL: Duration = Duration::from_secs(60);
 
 /// Decimal megabits/sec to bytes/sec factor (`1 Mbps = 1_000_000 bits/s = 125_000 B/s`).
 pub const BYTES_PER_MBPS: f64 = 125_000.0;
@@ -84,6 +96,18 @@ pub enum UploadClass {
     HoldBack,
 }
 
+impl UploadClass {
+    #[must_use]
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            0 => Self::NeverWait,
+            1 => Self::BriefWait,
+            3 => Self::HoldBack,
+            _ => Self::ForwardedGossip,
+        }
+    }
+}
+
 const CLASS_COUNT: usize = 4;
 
 /// Validate an explicit `[network] max_upload_mbps` value.
@@ -98,6 +122,11 @@ pub fn validate_max_upload_mbps(explicit: Option<f64>) -> Result<(), String> {
     if !mbps.is_finite() || mbps < 0.0 {
         return Err(format!(
             "config key `max_upload_mbps` under `[network]` must be a finite number >= 0.0 (got {mbps})"
+        ));
+    }
+    if mbps > 0.0 && mbps < MIN_CONFIGURABLE_UPLOAD_MBPS {
+        return Err(format!(
+            "config key `max_upload_mbps` under `[network]` must be 0.0 (off) or >= {MIN_CONFIGURABLE_UPLOAD_MBPS} (got {mbps})"
         ));
     }
     if mbps > MAX_CONFIGURABLE_UPLOAD_MBPS {
@@ -437,6 +466,7 @@ pub struct UploadCap {
     hold_back_events: AtomicU64,
     hold_back_ms_total: AtomicU64,
     never_wait_topics: RwLock<HashSet<TopicId>>,
+    local_publish_classes: Mutex<HashMap<[u8; 32], (UploadClass, Instant)>>,
     tracker: Mutex<RateTracker>,
 }
 
@@ -472,6 +502,7 @@ impl UploadCap {
             hold_back_events: AtomicU64::new(0),
             hold_back_ms_total: AtomicU64::new(0),
             never_wait_topics: RwLock::new(never_wait_topics),
+            local_publish_classes: Mutex::new(HashMap::new()),
             tracker: Mutex::new(RateTracker::default()),
         })
     }
@@ -517,6 +548,95 @@ impl UploadCap {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(topic_id)
+    }
+
+    /// Record the [`UploadClass`] of a locally published gossip payload keyed
+    /// by its BLAKE3 hash (`MessageHeader.payload_hash`) so transport-edge
+    /// metering attributes gossip-path control commits, own publishes, and
+    /// gossip-fallback file chunks to their true class rather than
+    /// `ForwardedGossip`.
+    pub fn record_local_publish_class(&self, payload_hash: [u8; 32], class: UploadClass) {
+        self.record_local_publish_class_at(payload_hash, class, Instant::now());
+    }
+
+    fn record_local_publish_class_at(
+        &self,
+        payload_hash: [u8; 32],
+        class: UploadClass,
+        now: Instant,
+    ) {
+        let mut map = self
+            .local_publish_classes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map.len() >= LOCAL_PUBLISH_CLASS_CAP && !map.contains_key(&payload_hash) {
+            map.retain(|_, (_, at)| now.saturating_duration_since(*at) < LOCAL_PUBLISH_CLASS_TTL);
+            if map.len() >= LOCAL_PUBLISH_CLASS_CAP {
+                if let Some(oldest_key) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+        map.insert(payload_hash, (class, now));
+    }
+
+    /// Resolve the [`UploadClass`] of a gossip frame by its `payload_hash` if
+    /// it was published locally within the 60 s retention window.
+    #[must_use]
+    pub fn lookup_local_publish_class(&self, payload_hash: &[u8; 32]) -> Option<UploadClass> {
+        self.lookup_local_publish_class_at(payload_hash, Instant::now())
+    }
+
+    fn lookup_local_publish_class_at(
+        &self,
+        payload_hash: &[u8; 32],
+        now: Instant,
+    ) -> Option<UploadClass> {
+        let map = self
+            .local_publish_classes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(payload_hash).and_then(|(class, at)| {
+            (now.saturating_duration_since(*at) < LOCAL_PUBLISH_CLASS_TTL).then_some(*class)
+        })
+    }
+
+    /// Classify an outbound PubSub wire frame (legacy, key-cache v3, or
+    /// priority-hint prefixed) by inspecting its `MessageHeader`.
+    #[must_use]
+    pub fn classify_pubsub_frame(&self, frame: &[u8]) -> UploadClass {
+        let without_hint = frame
+            .strip_prefix(b"\xffSGPH\x01")
+            .and_then(|rest| rest.get(1..))
+            .unwrap_or(frame);
+        if without_hint.starts_with(b"\xffSGCB\x01") {
+            return UploadClass::ForwardedGossip;
+        }
+        let header_bytes = without_hint
+            .strip_prefix(b"\xffSGKC\x03")
+            .unwrap_or(without_hint);
+        match postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(header_bytes) {
+            Ok((header, _)) => self.classify_pubsub_header(&header),
+            Err(_) => UploadClass::ForwardedGossip,
+        }
+    }
+
+    /// Classify an outbound PubSub frame from its `MessageHeader`.
+    #[must_use]
+    pub fn classify_pubsub_header(
+        &self,
+        header: &saorsa_gossip_types::MessageHeader,
+    ) -> UploadClass {
+        if self.is_never_wait_topic(&header.topic) {
+            return UploadClass::NeverWait;
+        }
+        if let Some(hash) = header.payload_hash.as_ref() {
+            if let Some(class) = self.lookup_local_publish_class(hash) {
+                return class;
+            }
+        }
+        UploadClass::ForwardedGossip
     }
 
     /// Acquire upload permission for a single transport write of `bytes`.
@@ -858,13 +978,61 @@ mod tests {
     fn validation_rejects_invalid_values() {
         assert!(validate_max_upload_mbps(None).is_ok());
         assert!(validate_max_upload_mbps(Some(0.0)).is_ok());
+        assert!(validate_max_upload_mbps(Some(MIN_CONFIGURABLE_UPLOAD_MBPS)).is_ok());
         assert!(validate_max_upload_mbps(Some(3.0)).is_ok());
         assert!(validate_max_upload_mbps(Some(MAX_CONFIGURABLE_UPLOAD_MBPS)).is_ok());
+        assert!(validate_max_upload_mbps(Some(0.0001)).is_err());
         assert!(validate_max_upload_mbps(Some(-0.1)).is_err());
         assert!(validate_max_upload_mbps(Some(f64::NAN)).is_err());
         assert!(validate_max_upload_mbps(Some(f64::INFINITY)).is_err());
         assert!(validate_max_upload_mbps(Some(f64::NEG_INFINITY)).is_err());
         assert!(validate_max_upload_mbps(Some(MAX_CONFIGURABLE_UPLOAD_MBPS + 1.0)).is_err());
+    }
+
+    #[test]
+    fn local_publish_class_attribution_tracks_gossip_path_classes_and_expires() {
+        let cap = UploadCap::new(Some(3.0));
+        let t0 = Instant::now();
+        let ctrl_hash = *blake3::hash(b"group-control-dm").as_bytes();
+        let dm_hash = *blake3::hash(b"own-dm").as_bytes();
+        let chunk_hash = *blake3::hash(b"file-chunk-fallback").as_bytes();
+        let foreign_hash = *blake3::hash(b"relayed-from-peer").as_bytes();
+
+        cap.record_local_publish_class_at(ctrl_hash, UploadClass::NeverWait, t0);
+        cap.record_local_publish_class_at(dm_hash, UploadClass::BriefWait, t0);
+        cap.record_local_publish_class_at(chunk_hash, UploadClass::HoldBack, t0);
+
+        assert_eq!(
+            cap.lookup_local_publish_class_at(&ctrl_hash, t0),
+            Some(UploadClass::NeverWait)
+        );
+        assert_eq!(
+            cap.lookup_local_publish_class_at(&dm_hash, t0),
+            Some(UploadClass::BriefWait)
+        );
+        assert_eq!(
+            cap.lookup_local_publish_class_at(&chunk_hash, t0),
+            Some(UploadClass::HoldBack)
+        );
+        assert_eq!(cap.lookup_local_publish_class_at(&foreign_hash, t0), None);
+        assert_eq!(
+            cap.lookup_local_publish_class_at(&ctrl_hash, t0 + LOCAL_PUBLISH_CLASS_TTL),
+            None
+        );
+
+        let inbox_topic = TopicId::from_entity(b"x0x/dm/v1/inbox/peer");
+        let mut header = saorsa_gossip_types::MessageHeader::new(
+            inbox_topic,
+            saorsa_gossip_types::MessageKind::Eager,
+            10,
+        );
+        header.payload_hash = Some(ctrl_hash);
+        assert_eq!(cap.classify_pubsub_header(&header), UploadClass::NeverWait);
+        header.payload_hash = Some(foreign_hash);
+        assert_eq!(
+            cap.classify_pubsub_header(&header),
+            UploadClass::ForwardedGossip
+        );
     }
 
     #[test]
@@ -892,22 +1060,19 @@ mod tests {
         let leaf = UploadCap::new(Some(3.0));
         assert!(!leaf.should_degrade_forwarded_gossip());
 
-        // Drain below 25% of 375_000 B burst -> enters degraded mode.
         leaf.record_sent(UploadClass::NeverWait, 300_000);
         assert!(leaf.should_degrade_forwarded_gossip());
 
-        // Partial refund to ~35% (between 25% and 50%) -> stays degraded (hysteresis).
         leaf.refund_tokens(56_250);
         assert!(leaf.should_degrade_forwarded_gossip());
 
-        // Refund above 50% -> exits degraded mode.
         leaf.refund_tokens(100_000);
         assert!(!leaf.should_degrade_forwarded_gossip());
     }
 
     #[tokio::test]
     async fn never_wait_never_blocks_and_still_debits_cap() {
-        let cap = UploadCap::new(Some(0.5)); // 62_500 B/s, burst 65_536 B
+        let cap = UploadCap::new(Some(0.5));
         let start = Instant::now();
         for _ in 0..10 {
             let res = cap.acquire(UploadClass::NeverWait, 50_000).await;
@@ -926,8 +1091,7 @@ mod tests {
 
     #[tokio::test]
     async fn brief_wait_bounds_delay_and_uncommitted_reservation_refunds() {
-        let cap = UploadCap::new(Some(0.5)); // 62_500 B/s, burst 65_536 B
-                                             // Drain bucket completely via NeverWait debt.
+        let cap = UploadCap::new(Some(0.5));
         cap.record_sent(UploadClass::NeverWait, 200_000);
 
         let start = Instant::now();
@@ -935,7 +1099,6 @@ mod tests {
         let elapsed = start.elapsed();
         assert!(elapsed >= Duration::from_millis(10));
         assert!(elapsed <= BRIEF_WAIT_MAX + Duration::from_millis(150));
-        // Drop without commit -> refunds tokens and counts zero bytes.
         drop(res);
         let status = cap.status();
         assert_eq!(status.sent_bytes.brief_wait, 0);
@@ -944,8 +1107,7 @@ mod tests {
 
     #[tokio::test]
     async fn hold_back_waits_for_refill_without_dropping() {
-        let cap = UploadCap::new(Some(4.0)); // 500_000 B/s, burst 500_000 B
-                                             // Consume full burst so next HoldBack must wait ~40 ms for 20_000 B.
+        let cap = UploadCap::new(Some(4.0));
         cap.record_sent(UploadClass::ForwardedGossip, 500_000);
 
         let start = Instant::now();
@@ -964,17 +1126,15 @@ mod tests {
 
     #[test]
     fn never_wait_fault_trips_at_60s_clears_under_cap_and_restarts_on_gap() {
-        let cap = UploadCap::new(Some(3.0)); // 375_000 B/s
+        let cap = UploadCap::new(Some(3.0));
         let t0 = Instant::now();
 
-        // Feed 59 s of 400_000 B/s never-wait traffic (over 375_000 B/s): no fault yet.
         for sec in 0..=59 {
             cap.record_sent(UploadClass::NeverWait, 400_000);
             cap.sample(t0 + Duration::from_secs(sec));
         }
         assert!(cap.fault().is_none(), "must not fault before 60 s");
 
-        // At 60 s unbroken over cap -> fault fires.
         cap.record_sent(UploadClass::NeverWait, 400_000);
         cap.sample(t0 + Duration::from_secs(60));
         let fault = cap.fault().expect("fault must fire at 60 s");
@@ -983,12 +1143,10 @@ mod tests {
         assert_eq!(fault.cap_bytes_per_sec, 375_000);
         assert!(fault.never_wait_bytes_per_sec > 375_000.0);
 
-        // Stalled ticker (>5 s gap) restarts the run instead of extending it.
         cap.record_sent(UploadClass::NeverWait, 400_000);
         cap.sample(t0 + Duration::from_secs(70));
         assert!(cap.fault().is_none(), "gap > 5 s must restart fault run");
 
-        // Drop below cap for the recent window -> stays clear.
         for sec in 71..=77 {
             cap.sample(t0 + Duration::from_secs(sec));
         }
@@ -1002,13 +1160,11 @@ mod tests {
         let t0 = Instant::now();
 
         for sec in 0..=65 {
-            // Leaf has huge ForwardedGossip + HoldBack, tiny NeverWait -> no fault.
             leaf.record_sent(UploadClass::ForwardedGossip, 600_000);
             leaf.record_sent(UploadClass::HoldBack, 600_000);
             leaf.record_sent(UploadClass::NeverWait, 10_000);
             leaf.sample(t0 + Duration::from_secs(sec));
 
-            // Full has huge NeverWait, cap off -> no fault.
             full.record_sent(UploadClass::NeverWait, 1_000_000);
             full.sample(t0 + Duration::from_secs(sec));
         }
