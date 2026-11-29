@@ -93,9 +93,7 @@ pub fn classify_dm_payload(payload: &[u8]) -> DmPayloadClass {
     // surfaces (group ingest, KV store, exec audit log, card import).
     if payload
         .strip_prefix(GROUP_PUBLIC_MESSAGE_DM_PREFIX)
-        .is_some_and(|bytes| {
-            serde_json::from_slice::<crate::groups::GroupPublicMessage>(bytes).is_ok()
-        })
+        .is_some_and(|bytes| crate::groups::GroupPublicMessage::decode_wire(bytes).is_ok())
         || payload
             .strip_prefix(KV_STORE_DELTA_DM_PREFIX)
             .is_some_and(|bytes| {

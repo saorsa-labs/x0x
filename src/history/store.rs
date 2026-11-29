@@ -4051,8 +4051,7 @@ fn canonical_group_msg_id(
     if scope_kind != 1 {
         return None;
     }
-    let message =
-        serde_json::from_slice::<crate::groups::GroupPublicMessage>(signed_artifact?).ok()?;
+    let message = crate::groups::GroupPublicMessage::decode_wire(signed_artifact?).ok()?;
     if message.group_id != scope_id || message.body.as_bytes() != payload {
         return None;
     }

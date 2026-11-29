@@ -2604,11 +2604,27 @@ async fn serve_with_options_inner(
                     continue;
                 };
 
-                let Ok(msg) = crate::wire_compat::decode_json::<x0x::groups::GroupPublicMessage>(
-                    "GroupPublicMessage",
-                    "",
-                    payload,
-                ) else {
+                let msg_result = if payload.starts_with(x0x::groups::GROUP_PUBLIC_MESSAGE_V4_PREFIX)
+                {
+                    x0x::groups::GroupPublicMessage::decode_v4(payload).map_err(|e| match e {
+                        x0x::groups::GroupWireV4Error::UnsupportedMessageKind(tag) => {
+                            crate::wire_compat::note_unknown(
+                                "GroupPublicMessage",
+                                format!("v4 kind tag {tag}"),
+                            )
+                            .to_string()
+                        }
+                        other => other.to_string(),
+                    })
+                } else {
+                    crate::wire_compat::decode_json::<x0x::groups::GroupPublicMessage>(
+                        "GroupPublicMessage",
+                        "",
+                        payload,
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                let Ok(msg) = msg_result else {
                     tracing::debug!(
                         sender = %hex::encode(typed.sender.as_bytes()),
                         "typed group-public DM payload was not a GroupPublicMessage"
@@ -3911,9 +3927,7 @@ pub(crate) fn valid_exec_typed_dm(payload: &[u8]) -> bool {
 pub(crate) fn valid_group_public_typed_dm(payload: &[u8]) -> bool {
     payload
         .strip_prefix(GROUP_PUBLIC_MESSAGE_DM_PREFIX)
-        .is_some_and(|bytes| {
-            serde_json::from_slice::<x0x::groups::GroupPublicMessage>(bytes).is_ok()
-        })
+        .is_some_and(|bytes| x0x::groups::GroupPublicMessage::decode_wire(bytes).is_ok())
 }
 
 pub(crate) fn valid_public_group_bootstrap_typed_dm(payload: &[u8]) -> bool {

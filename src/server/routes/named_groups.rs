@@ -4377,13 +4377,28 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
     {
         return;
     }
-    let json = &payload[LTC_CARD_FRAME_PREFIX.len()..];
-    let card: x0x::groups::GroupCard = match crate::wire_compat::decode_json("GroupCard", "", json)
+    let card_bytes = &payload[LTC_CARD_FRAME_PREFIX.len()..];
+    let card: x0x::groups::GroupCard = if card_bytes.starts_with(x0x::groups::GROUP_CARD_V4_PREFIX)
     {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::debug!("C.2/LTC: malformed card JSON: {e}");
-            return;
+        match x0x::groups::GroupCard::decode_v4(card_bytes) {
+            Ok(c) => c,
+            Err(x0x::groups::GroupWireV4Error::UnknownPolicyVariant) => {
+                let e = crate::wire_compat::note_unknown("GroupCard", "v4 unknown policy variant");
+                tracing::debug!("C.2/LTC: refused V4 card with unknown policy: {e}");
+                return;
+            }
+            Err(e) => {
+                tracing::debug!("C.2/LTC: malformed V4 card: {e}");
+                return;
+            }
+        }
+    } else {
+        match crate::wire_compat::decode_json("GroupCard", "", card_bytes) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!("C.2/LTC: malformed card JSON: {e}");
+                return;
+            }
         }
     };
     // #1224: an unsigned or unverifiable contact card is dropped before the
@@ -26256,12 +26271,31 @@ pub(in crate::server) async fn spawn_global_public_message_listener(
                 _ = shutdown_rx.changed() => break,
                 maybe = sub.recv() => {
                     let Some(gossip_msg) = maybe else { break; };
-                    let msg: x0x::groups::GroupPublicMessage =
-                        match crate::wire_compat::decode_json(
+                    let msg_result = if gossip_msg
+                        .payload
+                        .starts_with(x0x::groups::GROUP_PUBLIC_MESSAGE_V4_PREFIX)
+                    {
+                        x0x::groups::GroupPublicMessage::decode_v4(&gossip_msg.payload).map_err(
+                            |e| match e {
+                                x0x::groups::GroupWireV4Error::UnsupportedMessageKind(tag) => {
+                                    crate::wire_compat::note_unknown(
+                                        "GroupPublicMessage",
+                                        format!("v4 kind tag {tag}"),
+                                    )
+                                    .to_string()
+                                }
+                                other => other.to_string(),
+                            },
+                        )
+                    } else {
+                        crate::wire_compat::decode_json::<x0x::groups::GroupPublicMessage>(
                             "GroupPublicMessage",
                             "",
                             &gossip_msg.payload,
-                        ) {
+                        )
+                        .map_err(|e| e.to_string())
+                    };
+                    let msg: x0x::groups::GroupPublicMessage = match msg_result {
                             Ok(m) => m,
                             Err(e) => {
                                 tracing::debug!("E: dropped malformed global public msg: {e}");
@@ -26334,12 +26368,31 @@ async fn spawn_public_message_listener(state: Arc<AppState>, group_id: String) {
                 _ = shutdown_rx.changed() => break,
                 maybe = sub.recv() => {
                     let Some(gossip_msg) = maybe else { break; };
-                    let msg: x0x::groups::GroupPublicMessage =
-                        match crate::wire_compat::decode_json(
+                    let msg_result = if gossip_msg
+                        .payload
+                        .starts_with(x0x::groups::GROUP_PUBLIC_MESSAGE_V4_PREFIX)
+                    {
+                        x0x::groups::GroupPublicMessage::decode_v4(&gossip_msg.payload).map_err(
+                            |e| match e {
+                                x0x::groups::GroupWireV4Error::UnsupportedMessageKind(tag) => {
+                                    crate::wire_compat::note_unknown(
+                                        "GroupPublicMessage",
+                                        format!("v4 kind tag {tag}"),
+                                    )
+                                    .to_string()
+                                }
+                                other => other.to_string(),
+                            },
+                        )
+                    } else {
+                        crate::wire_compat::decode_json::<x0x::groups::GroupPublicMessage>(
                             "GroupPublicMessage",
                             "",
                             &gossip_msg.payload,
-                        ) {
+                        )
+                        .map_err(|e| e.to_string())
+                    };
+                    let msg: x0x::groups::GroupPublicMessage = match msg_result {
                             Ok(m) => m,
                             Err(e) => {
                                 tracing::debug!("E: dropped malformed public msg: {e}");

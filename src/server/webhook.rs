@@ -2519,9 +2519,7 @@ async fn run_group_source(
                         let mut seen: HashSet<String> = HashSet::new();
                         for r in &rows {
                             if let Some(artifact) = r.record.signed_artifact.as_deref() {
-                                if let Ok(pm) =
-                                    serde_json::from_slice::<GroupPublicMessage>(artifact)
-                                {
+                                if let Ok(pm) = GroupPublicMessage::decode_wire(artifact) {
                                     if seen.insert(pm.signature.clone()) {
                                         merged.push((pm, r.record.seen_at_ms));
                                     }

@@ -663,7 +663,7 @@ fn group_history_message(
         return None;
     };
     let artifact = record.signed_artifact.as_deref()?;
-    let message = serde_json::from_slice::<x0x::groups::GroupPublicMessage>(artifact).ok()?;
+    let message = x0x::groups::GroupPublicMessage::decode_wire(artifact).ok()?;
     if message.group_id != *scope_group_id || message.body.as_bytes() != record.payload {
         return None;
     }
