@@ -46,7 +46,7 @@ pub const GROUP_PREDECESSOR_RELAY_DM_PREFIX: &[u8] = b"X0X-GROUP-PREDECESSOR-REL
 ///
 /// `PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX` is defined in the server layer; its
 /// literal is repeated here and pinned equal by a server-side test.
-pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 15] = [
+pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 17] = [
     crate::exec::EXEC_DM_PREFIX,
     GROUP_PREDECESSOR_RELAY_DM_PREFIX,
     crate::share_grant::SHARE_GRANT_DM_PREFIX,
@@ -62,6 +62,8 @@ pub(crate) const PRODUCTION_TYPED_DM_PREFIXES: [&[u8]; 15] = [
     crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX,
     crate::share_grant::data_read::DATA_READ_REPLY_DM_PREFIX,
     crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX,
+    crate::wire_v4::WIRE_V4_ENVELOPE_PREFIX,
+    crate::wire_v4::WIRE_V4_BATCH_PREFIX,
 ];
 
 /// Whether these bytes claim one of the production typed-DM protocols

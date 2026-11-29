@@ -576,6 +576,20 @@ pub struct PubSubMessage {
     pub raw_envelope: Option<Bytes>,
 }
 
+/// Outcome of attempting terminal-only local delivery to subscribers of one topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalLocalDelivery {
+    /// Delivered to `n` (`n > 0`) live local subscriber channels.
+    Delivered(usize),
+    /// Topic has no active local subscriber (or all subscribers were closed/full).
+    NoSubscribers,
+    /// Sender was revoked or blocked by local trust/revocation policy.
+    Refused,
+    /// Delivery withheld because the authoritative revocation set requires
+    /// resync and this topic is not a revocation recovery topic.
+    WithheldResync,
+}
+
 const SG_KEY_CACHE_V3_MARKER: &[u8] = b"\xffSGKC\x03";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,9 +1138,10 @@ fn deliver_copied_notification(
     sub_topic: &str,
     notification: &PubSubNotification,
     recipients: &[u64],
-) {
+) -> usize {
     let mut senders = lock_std(&slot.senders);
     let mut index = 0;
+    let mut delivered = 0usize;
     while index < senders.len() {
         if !recipients.contains(&senders[index].id) {
             index += 1;
@@ -1145,6 +1160,7 @@ fn deliver_copied_notification(
                     .delivered_to_subscriber
                     .fetch_add(1, Ordering::Relaxed);
                 crate::gossip::per_kind::per_kind_counters().record_delivered(MessageKind::Eager);
+                delivered += 1;
                 index += 1;
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1169,6 +1185,7 @@ fn deliver_copied_notification(
             }
         }
     }
+    delivered
 }
 
 /// Subscription to a topic.
@@ -2618,6 +2635,119 @@ impl PubSubManager {
         set: Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>,
     ) {
         let _ = self.revocation_set.set(set);
+    }
+
+    /// Whether `sender` is revoked in the authoritative revocation set or
+    /// revoked/blocked in the local contact store.
+    pub async fn is_sender_revoked_or_blocked(&self, sender: &AgentId) -> bool {
+        let revocation = self
+            .revocation_set
+            .get()
+            .or_else(|| self.group_identity.get().map(|ctx| &ctx.revoked));
+        if let Some(rev_set) = revocation {
+            if rev_set.read().await.is_agent_revoked(sender) {
+                return true;
+            }
+        }
+        if let Some(store) = self.contacts.get() {
+            let guard = store.read().await;
+            if guard.is_revoked(sender) || guard.trust_level(sender) == TrustLevel::Blocked {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Deliver one already-verified V4 payload strictly to local subscribers of
+    /// `topic_id`, never forwarding or re-emitting onto the gossip mesh.
+    ///
+    /// Applies the same revocation-set, revocation-resync, and contact-store
+    /// trust checks as the PlumTree subscribe path, and stamps
+    /// `raw_envelope = None` so terminal batch items cannot be re-emitted.
+    pub async fn deliver_terminal_local(
+        &self,
+        topic_id: TopicId,
+        sender: AgentId,
+        sender_public_key: Vec<u8>,
+        payload: Bytes,
+        msg_id: [u8; 32],
+    ) -> TerminalLocalDelivery {
+        let Some(slot) = self.live_topic_delivery(topic_id) else {
+            return TerminalLocalDelivery::NoSubscribers;
+        };
+        let sub_topic = self
+            .topic_id_by_name
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find_map(|(name, id)| (*id == topic_id).then(|| name.clone()));
+        let Some(sub_topic) = sub_topic else {
+            return TerminalLocalDelivery::NoSubscribers;
+        };
+        let recipients = established_recipient_ids(&slot);
+        if recipients.is_empty() {
+            return TerminalLocalDelivery::NoSubscribers;
+        }
+        let revocation = self
+            .revocation_set
+            .get()
+            .or_else(|| self.group_identity.get().map(|ctx| &ctx.revoked));
+        if let Some(rev_set) = revocation {
+            let set = rev_set.read().await;
+            if set.is_agent_revoked(&sender) {
+                count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
+                return TerminalLocalDelivery::Refused;
+            }
+            if set.revocation_resync_required()
+                && !crate::revocation::is_revocation_recovery_topic(&sub_topic)
+            {
+                count_withheld_deliveries(&self.stats, &sub_topic, recipients.len() as u64);
+                return TerminalLocalDelivery::WithheldResync;
+            }
+        }
+        let mut trust_level = None;
+        if let Some(store) = self.contacts.get() {
+            let guard = store.read().await;
+            if guard.is_revoked(&sender) {
+                count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
+                return TerminalLocalDelivery::Refused;
+            }
+            let trust = guard.trust_level(&sender);
+            drop(guard);
+            if trust == TrustLevel::Blocked {
+                count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
+                return TerminalLocalDelivery::Refused;
+            }
+            trust_level = Some(trust);
+        }
+        if let Some(set) = revocation {
+            crate::revocation::arm_incoming_revocation_snapshot(
+                set,
+                &sub_topic,
+                &payload,
+                Some(&sender),
+                Some(&self.signing.agent_id),
+            )
+            .await;
+        }
+        let message = PubSubMessage {
+            topic: sub_topic.clone(),
+            payload,
+            sender: Some(sender),
+            sender_public_key: Some(sender_public_key),
+            verified: true,
+            trust_level,
+            raw_envelope: None,
+        };
+        let notification =
+            PubSubNotification::with_transport_id(message, Some(TransportMsgId(msg_id)));
+        let sent =
+            deliver_copied_notification(&slot, &self.stats, &sub_topic, &notification, &recipients);
+        if sent > 0 {
+            TerminalLocalDelivery::Delivered(sent)
+        } else {
+            TerminalLocalDelivery::NoSubscribers
+        }
     }
 
     /// Subscribe to a topic.
@@ -8653,6 +8783,66 @@ mod tests {
             .expect("subscription remains open");
         assert_eq!(received.topic, topic);
         assert_eq!(received.payload, payload);
+    }
+
+    #[tokio::test]
+    async fn deliver_terminal_local_delivers_verified_without_raw_envelope_and_enforces_revocation()
+    {
+        let manager = PubSubManager::new(test_node().await, test_signing()).expect("manager");
+        let topic = "v4-terminal-local-topic";
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let mut sub = manager.subscribe(topic.to_string()).await;
+
+        let sender_kp = crate::identity::AgentKeypair::generate().expect("sender kp");
+        let sender = sender_kp.agent_id();
+        let sender_pk = sender_kp.public_key().as_bytes().to_vec();
+        let payload = Bytes::from_static(b"terminal-batch-item");
+        let msg_id = crate::wire_v4::v4_content_msg_id(topic_id.as_bytes(), &payload);
+
+        let delivered = manager
+            .deliver_terminal_local(topic_id, sender, sender_pk.clone(), payload.clone(), msg_id)
+            .await;
+        assert_eq!(delivered, TerminalLocalDelivery::Delivered(1));
+
+        let received = tokio::time::timeout(Duration::from_secs(1), sub.recv())
+            .await
+            .expect("terminal delivery")
+            .expect("message");
+        assert_eq!(received.topic, topic);
+        assert_eq!(received.payload, payload);
+        assert_eq!(received.sender, Some(sender));
+        assert_eq!(
+            received.sender_public_key.as_deref(),
+            Some(sender_pk.as_slice())
+        );
+        assert!(received.verified);
+        assert!(received.raw_envelope.is_none());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let contacts = Arc::new(RwLock::new(ContactStore::new(
+            tmp.path().join("contacts.json"),
+        )));
+        contacts
+            .write()
+            .await
+            .set_trust(&sender, TrustLevel::Blocked);
+        manager.set_contacts(contacts);
+        assert!(manager.is_sender_revoked_or_blocked(&sender).await);
+        let refused = manager
+            .deliver_terminal_local(topic_id, sender, sender_pk.clone(), payload.clone(), msg_id)
+            .await;
+        assert_eq!(refused, TerminalLocalDelivery::Refused);
+
+        let missing = manager
+            .deliver_terminal_local(
+                TopicId::from_entity(b"unsubscribed-v4-topic"),
+                sender,
+                sender_pk,
+                payload,
+                msg_id,
+            )
+            .await;
+        assert_eq!(missing, TerminalLocalDelivery::NoSubscribers);
     }
 
     #[tokio::test]
