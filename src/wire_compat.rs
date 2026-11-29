@@ -460,6 +460,45 @@ pub(crate) fn decode_group_public_message_wire(
     decode_json("GroupPublicMessage", "", bytes)
 }
 
+/// Decode a binary V4 (`X0XCF4`) group certificate fetch response, routing
+/// forward-incompatible versions and encodings through [`note_unknown`].
+pub(crate) fn decode_group_cert_fetch_response_v4_wire(
+    bytes: &[u8],
+) -> Result<crate::groups::GroupCertFetchResponseV4, WireDecodeError> {
+    crate::groups::GroupCertFetchResponseV4::decode_v4(bytes).map_err(|err| match err {
+        crate::groups::GroupWireV4Error::UnsupportedVersion(v) => {
+            note_unknown("GroupCertFetchResponseV4", format!("v4 wire version {v}"))
+        }
+        crate::groups::GroupWireV4Error::UnsupportedEncoding(e) => note_unknown(
+            "GroupCertFetchResponseV4",
+            format!("v4 payload encoding {e}"),
+        ),
+        other => WireDecodeError::Malformed {
+            wire_type: "GroupCertFetchResponseV4",
+            detail: other.to_string(),
+        },
+    })
+}
+
+/// Decode a binary V4 (`X0XMA4`) machine announcement, routing
+/// forward-incompatible versions and encodings through [`note_unknown`].
+pub(crate) fn decode_machine_announcement_v4_wire(
+    bytes: &[u8],
+) -> Result<crate::MachineAnnouncementV4, WireDecodeError> {
+    crate::MachineAnnouncementV4::decode_v4(bytes).map_err(|err| match err {
+        crate::groups::GroupWireV4Error::UnsupportedVersion(v) => {
+            note_unknown("MachineAnnouncementV4", format!("v4 wire version {v}"))
+        }
+        crate::groups::GroupWireV4Error::UnsupportedEncoding(e) => {
+            note_unknown("MachineAnnouncementV4", format!("v4 payload encoding {e}"))
+        }
+        other => WireDecodeError::Malformed {
+            wire_type: "MachineAnnouncementV4",
+            detail: other.to_string(),
+        },
+    })
+}
+
 /// Read one postcard varint (LEB128, at most 10 bytes).
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let mut value = 0u64;

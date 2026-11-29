@@ -40,7 +40,7 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "cdcf81fb4633fbab5b1414de5616f1dd663ef91f52f8fc754d546dae2ef69a47"
+      "sha256": "956bc38a3468522d4abb7cd42b1b68e3936d0f68ff436217a25e845757689038"
     },
     {
       "id": "A06",
@@ -54,7 +54,7 @@
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "2ebd99b9dfda36b0676a7c63ce434102877a27b2ecc3c5e7798ca7982ebf9178"
+      "sha256": "a0a18433f2a42611afbc454af11f6da1540e719181af32072a368ef205f035bd"
     },
     {
       "id": "A08",
