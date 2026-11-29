@@ -15386,4 +15386,139 @@ mod sibling_tests {
         survivor.agent.shutdown().await;
         Ok(())
     }
+
+    #[tokio::test]
+    async fn v2_behind_evidence_gss_refusal_and_restart_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let mut fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+
+        // Build a valid V2 frame at revision N+2 (ahead of the receiver's head at N).
+        let mut ahead_parent = fx.info.clone();
+        ahead_parent.roster_revision += 1;
+        ahead_parent.seal_commit(&fx.admin, super::super::super::now_millis_u64() + 5)?;
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+        ])?;
+        let now_ms = super::super::super::now_millis_u64() + 10;
+        let (expected_next, ahead_admin_payload) = sign_v2_frame_for(
+            &ahead_parent,
+            &fx.admin,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes.clone(),
+            start_epoch + 1,
+            now_ms,
+        )?;
+        let (_, ahead_bystander_payload) = sign_v2_frame_for(
+            &ahead_parent,
+            &fx.bystander,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes,
+            start_epoch + 1,
+            now_ms + 1,
+        )?;
+
+        install_treekem_fixture(&survivor, &fx.info, fx.survivor_tree).await?;
+
+        // Behind frame by Active admin is verified head evidence; by non-admin is unverified.
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &ahead_admin_payload).await,
+            ReceiveOutcome::Behind { verified: true }
+        );
+        assert_eq!(
+            receive(&survivor, fx.bystander.agent_id(), &ahead_bystander_payload).await,
+            ReceiveOutcome::Behind { verified: false }
+        );
+
+        // GSS group (no TreeKEM tree) refuses a V2 frame at its head as CryptoPlaneUnsupported.
+        let mut gss_info = ahead_parent.clone();
+        gss_info.secure_plane = x0x::mls::SecureGroupPlane::Gss;
+        {
+            let mut groups = survivor.named_groups.write().await;
+            groups.insert(stable.clone(), gss_info);
+            survivor.treekem_groups.write().await.remove(&stable);
+        }
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &ahead_admin_payload).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::CryptoPlaneUnsupported)
+        );
+
+        // Restart restore: write V2 frame to durable .celog, restart daemon, verify ensure_restored
+        // restores it into the stash with actor/group/revision intact.
+        let frame_arc = Arc::new(ahead_admin_payload.clone());
+        let written = replay_log::write_received(
+            &survivor,
+            replay_log::CE_EXTENSION,
+            held,
+            &stable,
+            (expected_next.state_revision, &expected_next.state_hash),
+            &frame_arc,
+        )
+        .await;
+        assert!(written);
+        survivor.agent.shutdown().await;
+        drop(survivor);
+
+        let restarted = offline_daemon(dir.path(), None).await?;
+        ensure_restored(&restarted).await;
+        let ahead = restarted
+            .revocation_evictions
+            .inner
+            .lock()
+            .await
+            .ce
+            .stash
+            .ahead(&stable, fx.info.state_revision);
+        assert!(
+            ahead,
+            "restored V2 frame must re-enter stash as head evidence"
+        );
+
+        // rebuild_catchup_log handles a shared V2 frame across two completed target rows.
+        let mut store = ObligationStore::new();
+        for target_id in [fx.target_a.agent_id(), fx.target_b.agent_id()] {
+            let key = EvictionKey {
+                stable_group_id: stable.clone(),
+                target: *target_id.as_bytes(),
+            };
+            store.intake(
+                &key,
+                x0x::groups::eviction::EvictionTrigger::SelfLeave {
+                    commit_hash: ahead_parent.state_hash.clone(),
+                },
+                Some("inc"),
+                1,
+                [0xBB; 16],
+            );
+            if let Some(row) = store.get_mut(&key) {
+                row.phase = Phase::Complete;
+                row.outgoing_event = Some(ahead_admin_payload.clone());
+            }
+        }
+        let mut ce_state = CeState::default();
+        rebuild_catchup_log(
+            &[(stable.clone(), expected_next.clone())],
+            &store,
+            &mut ce_state,
+        );
+        let frames = ce_state.catchup_frames(std::slice::from_ref(&stable), fx.info.state_revision);
+        assert_eq!(
+            frames.len(),
+            1,
+            "shared V2 frame across two rows must deduplicate in catch-up log"
+        );
+
+        restarted.agent.shutdown().await;
+        Ok(())
+    }
 }

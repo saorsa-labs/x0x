@@ -107,11 +107,12 @@ pub fn classify_dm_payload(payload: &[u8]) -> DmPayloadClass {
         || crate::exec::protocol::decode_frame_payload(payload).is_ok()
         || payload.starts_with(LTC_CARD_FRAME_PREFIX)
         || payload.starts_with(VOICE_SIGNALING_DM_PREFIX)
-        // ADR 0110 §4: S4 hand-off and crypto-only exclusion frames are
-        // protocol traffic. Only a frame that decodes is claimed, so a
-        // user message that starts with the prefix stays history.
+        // ADR 0110 §4: S4 hand-off and crypto-only exclusion frames (`X0XCE1`
+        // and `X0XCE2`, #2196) are protocol traffic. Only a frame that decodes
+        // is claimed, so a user message that starts with the prefix stays
+        // history.
         || crate::groups::eviction::decode_handoff(payload).is_ok()
-        || crate::groups::crypto_exclusion::decode_frame(payload).is_ok()
+        || crate::groups::crypto_exclusion::decode_any_frame(payload).is_ok()
         // ADR 0109 §5: S3 attestation requests and responses, likewise.
         || crate::groups::recovery::decode_message(payload).is_ok()
         || crate::groups::cert_rebind::decode_frame(payload).is_ok()
@@ -290,6 +291,56 @@ mod tests {
             payload.extend_from_slice(&[1, 2, 3, 4]);
             assert_eq!(classify_dm_payload(&payload), DmPayloadClass::Ephemeral);
         }
+    }
+
+    #[test]
+    fn crypto_exclusion_v2_frames_are_ephemeral_and_prefix_text_is_durable() {
+        let admin = crate::identity::AgentKeypair::generate().expect("admin");
+        let commit = crate::groups::GroupStateCommit {
+            group_id: "g".to_string(),
+            revision: 2,
+            prev_state_hash: Some("prev".to_string()),
+            roster_root: "r".to_string(),
+            policy_hash: "p".to_string(),
+            public_meta_hash: "m".to_string(),
+            security_binding: Some("treekem:epoch=2:commit=deadbeef".to_string()),
+            state_hash: "next".to_string(),
+            withdrawn: false,
+            committed_by: hex::encode(admin.agent_id().as_bytes()),
+            committed_at: 1,
+            signer_public_key: hex::encode(admin.public_key().as_bytes()),
+            signature: String::new(),
+        };
+        let body = crate::groups::crypto_exclusion::CryptoExclusionBodyV2 {
+            stable_group_id: "g".to_string(),
+            actor: *admin.agent_id().as_bytes(),
+            targets: vec![
+                crate::groups::crypto_exclusion::CryptoExclusionTargetV2 {
+                    target: [1u8; 32],
+                    removal_proof_hash: [1u8; 32],
+                    leaf_key_package_hash: "kp1".to_string(),
+                },
+                crate::groups::crypto_exclusion::CryptoExclusionTargetV2 {
+                    target: [2u8; 32],
+                    removal_proof_hash: [2u8; 32],
+                    leaf_key_package_hash: "kp2".to_string(),
+                },
+            ],
+            prior_head: "prev".to_string(),
+            prior_revision: 1,
+            next_revision: 2,
+            roster_revision: 2,
+            treekem_commit: b"commit".to_vec(),
+            next_epoch: 2,
+            commit: crate::groups::crypto_exclusion::CommitHeaderV1::from(&commit),
+        };
+        let signed = crate::groups::crypto_exclusion::sign_v2(body, &admin).expect("sign v2");
+        let bytes = crate::groups::crypto_exclusion::encode_frame_v2(&signed).expect("encode v2");
+        assert_eq!(classify_dm_payload(&bytes), DmPayloadClass::Ephemeral);
+        assert_eq!(
+            classify_dm_payload(b"X0XCE2 hello"),
+            DmPayloadClass::Durable("text/plain")
+        );
     }
 
     #[test]
