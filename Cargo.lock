@@ -5358,7 +5358,7 @@ dependencies = [
 
 [[package]]
 name = "x0x"
-version = "0.54.0"
+version = "0.55.0"
 dependencies = [
  "ant-quic 0.32.0",
  "anyhow",

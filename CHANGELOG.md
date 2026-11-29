@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-11-29
+
+### Added
+
+- **Pure-PQC Wire V4 envelope, terminal `BatchEnvelope`, and capability bit 25 (#2258, #2259, refs #2188, A07/A15 amendments).**
+  - Adds `src/wire_v4.rs` implementing single-origin Pure-PQC V4 envelopes (`X0XV4E`) with 32-byte `AgentId` key-by-reference, selective pre-signing Deflate compression, and ADR 0085 exact-body-consumption decoding.
+  - Adds self-contained terminal Merkle-batched `V4BatchEnvelope` (`X0XV4B`, FIPS 204 ML-DSA-65, max 64 items) with content-bound `msg_id` cross-deduplication against single-signed twins.
+  - Wires `WireV4Receiver` with sender-scoped dedupe cache `(AgentId, [u8; 32])`, two-phase DM delivery with post-delivery durable v2 ACK release, `PubSubManager::deliver_terminal_local` (local apply only, zero PlumTree re-broadcast, per-topic revocation resync exemption), fail-closed capability bit 25 gating in `CapabilityStore`, and `x0xd` dual-prefix durable route registration activating capability bit 25.
+- **P6 Negentropy `O(d log N)` range reconciliation primitive and P8 per-topic byte relay budgets (#2260, refs #2188, A06 amendment).**
+  - Adds `src/negentropy.rs` implementing BLAKE3 range fingerprints over modulo-`2^256` additive ID prefix sums, canonical minimal bound prefixes, `X0XNEG` v1 ADR 0085 framing, strict frame/range/ID/round DoS caps, and livelock-free small-frame reconciliation (`MIN_NEGENTROPY_FRAME_BYTES = 320`).
+  - Adds `[gossip] relay_fanout_budget_bytes_per_sec` (`GossipConfig.relay_fanout_budget_bytes_per_sec`, default `262_144` B/s, clamped at `128 MiB/s`, `0` disables) with atomic message+byte token buckets in `RelayFanout` that degrade over-budget non-protected subscribed topics to `LazyForward` while exempting `A06` never-wait control topics.
+  - Adds additive `relay_fanout.budget_bytes_per_sec` and `relay_fanout.byte_budget_lazy_msgs` fields to `GET /diagnostics/gossip`.
+
+### Changed
+
+- **Adopt `ant-quic 0.32.0` (`InConnectionMigrationV1`) and `saorsa-gossip 0.7.2` (#2261, A06 amendment).**
+  - Pins `ant-quic = "=0.32.0"` (bringing ADR-021 Phase 4A-3 `InConnectionMigrationV1` `0x50C6` non-disruptive in-connection relay-to-direct migration; `x0x` keeps relay forward mode at `Stream` and `auto_migrate` at `false`) and all eleven `saorsa-gossip-*` crates at `=0.7.2`.
+  - Advances the `#501` controlled-load producer allowlist to crates.io `saorsa-gossip-pubsub 0.7.2` (`9c5f177b48374bccecde0b46eda5f7350fcca2d7dad6a1b9f2828c051de8c215`) and refuses superseded `0.7.1`.
+
 ## [0.54.0] - 2026-11-29
 
 ### Added
