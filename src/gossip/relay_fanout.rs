@@ -6,10 +6,14 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const TOKEN_UNITS_PER_MSG: u128 = 1_000_000_000;
+const TOKEN_UNITS_PER_BYTE: u128 = 1_000_000_000;
 
 /// Upper bound on the configurable budget; guards against operator typos.
 /// 100k/s per topic is far above any measured fleet rate (busiest observed: ~19/s).
 pub const MAX_BUDGET_MSGS_PER_SEC: u64 = 100_000;
+
+/// Upper bound on the configurable per-topic byte budget (128 MiB/s).
+pub const MAX_BUDGET_BYTES_PER_SEC: u64 = 128 * 1024 * 1024;
 
 /// #697: nothing reclaimed idle relay topics — measured ~7/hour, linear, no
 /// plateau over 6 h on the bootstraps (tag shards alone allow 65,536).
@@ -55,7 +59,7 @@ impl TokenBucket {
         }
     }
 
-    fn try_acquire(&mut self, rate_per_sec: u64, now: Instant) -> bool {
+    fn refill_and_has_token(&mut self, rate_per_sec: u64, now: Instant) -> bool {
         let capacity = u128::from(rate_per_sec) * TOKEN_UNITS_PER_MSG;
         let elapsed_ns = now.saturating_duration_since(self.last_refill).as_nanos();
         self.tokens = self
@@ -63,8 +67,17 @@ impl TokenBucket {
             .saturating_add(refill_units(elapsed_ns, rate_per_sec))
             .min(capacity);
         self.last_refill = now;
-        if self.tokens >= TOKEN_UNITS_PER_MSG {
-            self.tokens -= TOKEN_UNITS_PER_MSG;
+        self.tokens >= TOKEN_UNITS_PER_MSG
+    }
+
+    fn deduct_one(&mut self) {
+        self.tokens = self.tokens.saturating_sub(TOKEN_UNITS_PER_MSG);
+    }
+
+    #[cfg(test)]
+    fn try_acquire(&mut self, rate_per_sec: u64, now: Instant) -> bool {
+        if self.refill_and_has_token(rate_per_sec, now) {
+            self.deduct_one();
             true
         } else {
             false
@@ -76,19 +89,56 @@ fn refill_units(elapsed_ns: u128, rate_per_sec: u64) -> u128 {
     elapsed_ns.saturating_mul(u128::from(rate_per_sec))
 }
 
+#[derive(Debug)]
+struct ByteTokenBucket {
+    tokens: u128,
+    last_refill: Instant,
+}
+
+impl ByteTokenBucket {
+    fn full() -> Self {
+        Self {
+            tokens: u128::MAX,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_acquire(&mut self, bytes: usize, rate_bytes_per_sec: u64, now: Instant) -> bool {
+        let capacity = u128::from(rate_bytes_per_sec).saturating_mul(TOKEN_UNITS_PER_BYTE);
+        let cost = u128::try_from(bytes.max(1))
+            .unwrap_or(u128::MAX)
+            .saturating_mul(TOKEN_UNITS_PER_BYTE);
+        let elapsed_ns = now.saturating_duration_since(self.last_refill).as_nanos();
+        self.tokens = self
+            .tokens
+            .saturating_add(refill_units(elapsed_ns, rate_bytes_per_sec))
+            .min(capacity);
+        self.last_refill = now;
+        if cost <= self.tokens {
+            self.tokens -= cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub(crate) struct RelayFanout {
     base: RwLock<HashMap<TopicId, TopicValidator>>,
     /// sg keeps validators in a separate map from topic state, so they
     /// survive sg `unsubscribe`.
     registered: RwLock<HashMap<TopicId, AtomicU64>>,
     buckets: RwLock<HashMap<TopicId, TokenBucket>>,
+    byte_buckets: RwLock<HashMap<TopicId, ByteTokenBucket>>,
     budget: RwLock<u64>,
+    byte_budget: RwLock<u64>,
     subscribed_topic_ids: Arc<RwLock<HashSet<TopicId>>>,
     upload_cap: Arc<crate::network::upload_cap::UploadCap>,
     /// `ForwardAndDeliver` verdicts returned by composites. sg meters only
     /// non-default verdicts (`validator.lazy_forward` / `dropped` /
     /// `deliver_only`), so the eager side of the split lives here.
     forward_msgs: AtomicU64,
+    byte_budget_lazy_msgs: AtomicU64,
     unsigned_inner_v1_dropped: AtomicU64,
 }
 
@@ -126,10 +176,13 @@ impl RelayFanout {
             base: RwLock::new(HashMap::new()),
             registered: RwLock::new(HashMap::new()),
             buckets: RwLock::new(HashMap::new()),
+            byte_buckets: RwLock::new(HashMap::new()),
             budget: RwLock::new(super::config::default_relay_fanout_budget()),
+            byte_budget: RwLock::new(super::config::default_relay_fanout_byte_budget()),
             subscribed_topic_ids,
             upload_cap,
             forward_msgs: AtomicU64::new(0),
+            byte_budget_lazy_msgs: AtomicU64::new(0),
             unsigned_inner_v1_dropped: AtomicU64::new(0),
         })
     }
@@ -140,6 +193,18 @@ impl RelayFanout {
 
     pub(crate) fn effective_budget(&self) -> u64 {
         *read_unpoisoned(&self.budget)
+    }
+
+    pub(crate) fn set_byte_budget(&self, bytes_per_sec: u64) {
+        *write_unpoisoned(&self.byte_budget) = bytes_per_sec.min(MAX_BUDGET_BYTES_PER_SEC);
+    }
+
+    pub(crate) fn effective_byte_budget(&self) -> u64 {
+        *read_unpoisoned(&self.byte_budget)
+    }
+
+    pub(crate) fn byte_budget_lazy_msgs(&self) -> u64 {
+        self.byte_budget_lazy_msgs.load(Ordering::Relaxed)
     }
 
     pub(crate) fn register_base(&self, topic: TopicId, validator: TopicValidator) {
@@ -210,6 +275,11 @@ impl RelayFanout {
             for topic in &evicted {
                 buckets.remove(topic);
             }
+            drop(buckets);
+            let mut byte_buckets = write_unpoisoned(&self.byte_buckets);
+            for topic in &evicted {
+                byte_buckets.remove(topic);
+            }
         }
         evicted
     }
@@ -255,31 +325,60 @@ impl RelayFanout {
         if !read_unpoisoned(&self.subscribed_topic_ids).contains(topic) {
             return ValidationAction::LazyForward;
         }
-        if !self.upload_cap.is_never_wait_topic(topic)
-            && self.upload_cap.should_degrade_forwarded_gossip()
-        {
+        let is_protected = self.upload_cap.is_never_wait_topic(topic);
+        if !is_protected && self.upload_cap.should_degrade_forwarded_gossip() {
             self.upload_cap.record_forwarded_gossip_degraded();
             return ValidationAction::LazyForward;
         }
-        if self.spend_budget_token(topic) {
-            self.forward_msgs.fetch_add(1, Ordering::Relaxed);
-            ValidationAction::ForwardAndDeliver
-        } else {
-            ValidationAction::LazyForward
+        if !self.spend_budgets(topic, payload.len(), is_protected) {
+            return ValidationAction::LazyForward;
         }
+        self.forward_msgs.fetch_add(1, Ordering::Relaxed);
+        ValidationAction::ForwardAndDeliver
     }
 
-    fn spend_budget_token(&self, topic: &TopicId) -> bool {
-        let rate = *read_unpoisoned(&self.budget);
-        if rate == 0 {
+    fn spend_budgets(&self, topic: &TopicId, payload_bytes: usize, is_protected: bool) -> bool {
+        let now = Instant::now();
+        let msg_rate = *read_unpoisoned(&self.budget);
+        let byte_rate = if is_protected {
+            0
+        } else {
+            *read_unpoisoned(&self.byte_budget)
+        };
+
+        if msg_rate == 0 && byte_rate == 0 {
             return true;
         }
-        let mut buckets = write_unpoisoned(&self.buckets);
-        let now = Instant::now();
-        buckets
-            .entry(*topic)
-            .or_insert_with(TokenBucket::full)
-            .try_acquire(rate, now)
+
+        let mut msg_buckets = write_unpoisoned(&self.buckets);
+        let mut byte_buckets = write_unpoisoned(&self.byte_buckets);
+
+        if msg_rate != 0
+            && !msg_buckets
+                .entry(*topic)
+                .or_insert_with(TokenBucket::full)
+                .refill_and_has_token(msg_rate, now)
+        {
+            return false;
+        }
+
+        if byte_rate != 0
+            && !byte_buckets
+                .entry(*topic)
+                .or_insert_with(ByteTokenBucket::full)
+                .try_acquire(payload_bytes, byte_rate, now)
+        {
+            self.byte_budget_lazy_msgs.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        if msg_rate != 0 {
+            if let Some(bucket) = msg_buckets.get_mut(topic) {
+                bucket.deduct_one();
+            }
+        }
+
+        true
     }
 }
 
@@ -676,6 +775,122 @@ mod tests {
             fanout.verdict(&group_meta_topic, &payload),
             ValidationAction::ForwardAndDeliver,
             "group-control metadata topic must never degrade under upload cap pressure"
+        );
+    }
+
+    #[test]
+    fn p8_per_topic_byte_budget_degrades_large_bursts_and_protects_never_wait_topics() {
+        let subscribed = subscriber_set();
+        let normal_topic = TopicId::from_entity(b"x0x.groups.public.v1");
+        let revocation_topic = TopicId::from_entity(crate::REVOCATION_TOPIC.as_bytes());
+        {
+            let mut guard = write_unpoisoned(&subscribed);
+            guard.insert(normal_topic);
+            guard.insert(revocation_topic);
+        }
+
+        let cap = crate::network::upload_cap::UploadCap::measure_only();
+        let fanout = RelayFanout::new_with_upload_cap(subscribed, cap);
+        fanout.set_budget(0);
+        fanout.set_byte_budget(10_000);
+        assert_eq!(fanout.effective_byte_budget(), 10_000);
+
+        let chunk = vec![0xABu8; 4_500];
+        assert_eq!(
+            fanout.verdict(&normal_topic, &chunk),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&normal_topic, &chunk),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&normal_topic, &chunk),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(fanout.byte_budget_lazy_msgs(), 1);
+
+        let oversized = vec![0xCDu8; 12_000];
+        assert_eq!(
+            fanout.verdict(&normal_topic, &oversized),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(fanout.byte_budget_lazy_msgs(), 2);
+
+        for _ in 0..5 {
+            assert_eq!(
+                fanout.verdict(&revocation_topic, &oversized),
+                ValidationAction::ForwardAndDeliver
+            );
+        }
+
+        fanout.set_byte_budget(u64::MAX);
+        assert_eq!(fanout.effective_byte_budget(), MAX_BUDGET_BYTES_PER_SEC);
+        fanout.set_byte_budget(0);
+        assert_eq!(fanout.effective_byte_budget(), 0);
+        assert_eq!(
+            fanout.verdict(&normal_topic, &oversized),
+            ValidationAction::ForwardAndDeliver
+        );
+    }
+
+    #[test]
+    fn p8_byte_token_bucket_refills_and_eviction_reclaims_idle_byte_buckets() {
+        let t0 = Instant::now();
+        let mut bucket = ByteTokenBucket {
+            tokens: 1_000 * TOKEN_UNITS_PER_BYTE,
+            last_refill: t0,
+        };
+        assert!(bucket.try_acquire(1_000, 1_000, t0));
+        assert!(!bucket.try_acquire(500, 1_000, t0));
+        assert!(bucket.try_acquire(500, 1_000, t0 + std::time::Duration::from_millis(500)));
+
+        let fanout = RelayFanout::new(subscriber_set());
+        let idle = TopicId::new([77; 32]);
+        let now = 20_000u64;
+        write_unpoisoned(&fanout.registered)
+            .insert(idle, AtomicU64::new(now - 2 * RELAY_TOPIC_IDLE_SECS));
+        write_unpoisoned(&fanout.byte_buckets).insert(idle, ByteTokenBucket::full());
+
+        let evicted = fanout.evict_idle(now, RELAY_TOPIC_IDLE_SECS, &NoopRegistry);
+        assert_eq!(evicted, vec![idle]);
+        assert!(!read_unpoisoned(&fanout.byte_buckets).contains_key(&idle));
+    }
+
+    #[test]
+    fn p8_msg_and_byte_budgets_are_atomic_on_denial() {
+        let subscribed = subscriber_set();
+        let topic = TopicId::from_entity(b"x0x.groups.public.v1");
+        write_unpoisoned(&subscribed).insert(topic);
+
+        let fanout = RelayFanout::new(subscribed);
+        fanout.set_budget(2);
+        fanout.set_byte_budget(1_000);
+
+        let oversized = vec![0xEEu8; 1_500];
+        assert_eq!(
+            fanout.verdict(&topic, &oversized),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(fanout.byte_budget_lazy_msgs(), 1);
+
+        let small = vec![0x11u8; 400];
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(
+            fanout.byte_budget_lazy_msgs(),
+            1,
+            "message-budget denial must not increment byte-budget lazy counter"
         );
     }
 }

@@ -150,6 +150,15 @@ pub struct GossipConfig {
     #[serde(default = "default_relay_fanout_budget_msgs_per_sec")]
     pub relay_fanout_budget_msgs_per_sec: u64,
 
+    /// Per-topic byte budget (bytes/sec, 1-second burst) for *eager*
+    /// re-forwarding of relayed messages on subscribed non-protected topics
+    /// (Wave 4 P8, `#2188`). Beyond budget, the topic degrades to
+    /// `LazyForward` (IHAVE/IWANT) without dropping delivery. Protected
+    /// never-wait control topics (`A06`) bypass this byte gate. `0` disables
+    /// the per-topic byte gate.
+    #[serde(default = "default_relay_fanout_budget_bytes_per_sec")]
+    pub relay_fanout_budget_bytes_per_sec: u64,
+
     /// Operator opt-in to Full (pass-through relay) participation.
     ///
     /// TOML: `gossip.relay = true`. The `--relay` CLI flag sets the same
@@ -200,6 +209,12 @@ pub(crate) const fn default_relay_fanout_budget() -> u64 {
 const fn default_relay_fanout_budget_msgs_per_sec() -> u64 {
     50
 }
+pub(crate) const fn default_relay_fanout_byte_budget() -> u64 {
+    default_relay_fanout_budget_bytes_per_sec()
+}
+const fn default_relay_fanout_budget_bytes_per_sec() -> u64 {
+    262_144
+}
 
 impl Default for GossipConfig {
     fn default() -> Self {
@@ -216,6 +231,7 @@ impl Default for GossipConfig {
             byte_policy: LeafBytePolicy::ObserveOnly,
             content_bound_msg_id_policy: ContentBoundMsgIdPolicy::AcceptOnly,
             relay_fanout_budget_msgs_per_sec: default_relay_fanout_budget_msgs_per_sec(),
+            relay_fanout_budget_bytes_per_sec: default_relay_fanout_budget_bytes_per_sec(),
             relay: false,
             participation: ParticipationMode::Leaf,
             participation_reason: String::new(),
@@ -462,12 +478,19 @@ mod tests {
     fn relay_fanout_budget_parses_partial_toml_and_defaults_to_50() {
         let cfg: GossipConfig = toml::from_str("dispatch_workers = 2").expect("partial TOML");
         assert_eq!(cfg.relay_fanout_budget_msgs_per_sec, 50);
+        assert_eq!(cfg.relay_fanout_budget_bytes_per_sec, 262_144);
         let cfg: GossipConfig =
             toml::from_str("relay_fanout_budget_msgs_per_sec = 0").expect("explicit zero");
         assert_eq!(cfg.relay_fanout_budget_msgs_per_sec, 0);
         let cfg: GossipConfig =
             toml::from_str("relay_fanout_budget_msgs_per_sec = 7").expect("explicit value");
         assert_eq!(cfg.relay_fanout_budget_msgs_per_sec, 7);
+        let cfg: GossipConfig =
+            toml::from_str("relay_fanout_budget_bytes_per_sec = 0").expect("explicit zero bytes");
+        assert_eq!(cfg.relay_fanout_budget_bytes_per_sec, 0);
+        let cfg: GossipConfig = toml::from_str("relay_fanout_budget_bytes_per_sec = 65536")
+            .expect("explicit byte value");
+        assert_eq!(cfg.relay_fanout_budget_bytes_per_sec, 65_536);
     }
 
     #[test]
