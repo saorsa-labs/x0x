@@ -451,6 +451,61 @@ impl Drop for UploadReservation {
     }
 }
 
+#[derive(Debug, Default)]
+struct LocalPublishClasses {
+    entries: HashMap<[u8; 32], (UploadClass, Instant)>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl LocalPublishClasses {
+    fn insert(&mut self, payload_hash: [u8; 32], class: UploadClass, now: Instant) {
+        self.prune_expired(now);
+        while self.entries.len() >= LOCAL_PUBLISH_CLASS_CAP
+            && !self.entries.contains_key(&payload_hash)
+        {
+            let Some((oldest_hash, oldest_at)) = self.order.pop_front() else {
+                self.entries.clear();
+                break;
+            };
+            if self
+                .entries
+                .get(&oldest_hash)
+                .is_some_and(|(_, at)| *at == oldest_at)
+            {
+                self.entries.remove(&oldest_hash);
+            }
+        }
+        self.entries.insert(payload_hash, (class, now));
+        self.order.push_back((payload_hash, now));
+        if self.order.len() > LOCAL_PUBLISH_CLASS_CAP.saturating_mul(2) {
+            self.order
+                .retain(|(hash, at)| self.entries.get(hash).is_some_and(|(_, cur)| cur == at));
+        }
+    }
+
+    fn lookup(&self, payload_hash: &[u8; 32], now: Instant) -> Option<UploadClass> {
+        self.entries.get(payload_hash).and_then(|(class, at)| {
+            (now.saturating_duration_since(*at) < LOCAL_PUBLISH_CLASS_TTL).then_some(*class)
+        })
+    }
+
+    fn prune_expired(&mut self, now: Instant) {
+        while let Some((oldest_hash, oldest_at)) = self.order.front().copied() {
+            if now.saturating_duration_since(oldest_at) < LOCAL_PUBLISH_CLASS_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self
+                .entries
+                .get(&oldest_hash)
+                .is_some_and(|(_, at)| *at == oldest_at)
+            {
+                self.entries.remove(&oldest_hash);
+            }
+        }
+    }
+}
+
 /// Shared upload-cap governor owned by [`crate::network::NetworkNode`].
 #[derive(Debug)]
 pub struct UploadCap {
@@ -466,7 +521,8 @@ pub struct UploadCap {
     hold_back_events: AtomicU64,
     hold_back_ms_total: AtomicU64,
     never_wait_topics: RwLock<HashSet<TopicId>>,
-    local_publish_classes: Mutex<HashMap<[u8; 32], (UploadClass, Instant)>>,
+    group_metadata_topics: RwLock<HashSet<TopicId>>,
+    local_publish_classes: Mutex<LocalPublishClasses>,
     tracker: Mutex<RateTracker>,
 }
 
@@ -502,7 +558,8 @@ impl UploadCap {
             hold_back_events: AtomicU64::new(0),
             hold_back_ms_total: AtomicU64::new(0),
             never_wait_topics: RwLock::new(never_wait_topics),
-            local_publish_classes: Mutex::new(HashMap::new()),
+            group_metadata_topics: RwLock::new(HashSet::new()),
+            local_publish_classes: Mutex::new(LocalPublishClasses::default()),
             tracker: Mutex::new(RateTracker::default()),
         })
     }
@@ -541,6 +598,16 @@ impl UploadCap {
             .insert(topic_id);
     }
 
+    /// Replace the active set of registered group-control metadata topics so
+    /// removed groups do not remain protected indefinitely.
+    pub fn replace_group_metadata_topics(&self, topics: impl IntoIterator<Item = TopicId>) {
+        let next: HashSet<TopicId> = topics.into_iter().collect();
+        *self
+            .group_metadata_topics
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
     /// Whether `topic_id` belongs to a protected never-wait control topic.
     #[must_use]
     pub fn is_never_wait_topic(&self, topic_id: &TopicId) -> bool {
@@ -548,6 +615,11 @@ impl UploadCap {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(topic_id)
+            || self
+                .group_metadata_topics
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(topic_id)
     }
 
     /// Record the [`UploadClass`] of a locally published gossip payload keyed
@@ -565,20 +637,10 @@ impl UploadCap {
         class: UploadClass,
         now: Instant,
     ) {
-        let mut map = self
-            .local_publish_classes
+        self.local_publish_classes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if map.len() >= LOCAL_PUBLISH_CLASS_CAP && !map.contains_key(&payload_hash) {
-            map.retain(|_, (_, at)| now.saturating_duration_since(*at) < LOCAL_PUBLISH_CLASS_TTL);
-            if map.len() >= LOCAL_PUBLISH_CLASS_CAP {
-                if let Some(oldest_key) = map.iter().min_by_key(|(_, (_, at))| *at).map(|(k, _)| *k)
-                {
-                    map.remove(&oldest_key);
-                }
-            }
-        }
-        map.insert(payload_hash, (class, now));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(payload_hash, class, now);
     }
 
     /// Resolve the [`UploadClass`] of a gossip frame by its `payload_hash` if
@@ -593,13 +655,10 @@ impl UploadCap {
         payload_hash: &[u8; 32],
         now: Instant,
     ) -> Option<UploadClass> {
-        let map = self
-            .local_publish_classes
+        self.local_publish_classes
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(payload_hash).and_then(|(class, at)| {
-            (now.saturating_duration_since(*at) < LOCAL_PUBLISH_CLASS_TTL).then_some(*class)
-        })
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup(payload_hash, now)
     }
 
     /// Classify an outbound PubSub wire frame (legacy, key-cache v3, or

@@ -1728,9 +1728,6 @@ impl PubSubManager {
         let next = rosters
             .into_iter()
             .map(|(id, metadata_topic, active_agents)| {
-                self.network
-                    .upload_cap()
-                    .register_never_wait_topic(TopicId::from_entity(metadata_topic.as_bytes()));
                 (
                     id,
                     GroupEagerRoster {
@@ -1740,6 +1737,10 @@ impl PubSubManager {
                 )
             })
             .collect::<HashMap<_, _>>();
+        self.network.upload_cap().replace_group_metadata_topics(
+            next.values()
+                .map(|r| TopicId::from_entity(r.metadata_topic.as_bytes())),
+        );
         let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
         let mut current = self.group_rosters.write().await;
         if *current == next {

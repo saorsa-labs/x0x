@@ -9238,8 +9238,10 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         };
         let framed_len = u64::try_from(1 + data.len()).unwrap_or(u64::MAX);
         // Acquire outside `self.node` read lock so holding back Bulk/presence
-        // sends never blocks `try_shutdown`'s write lock.
-        let reservation = if upload_class == UploadClass::HoldBack {
+        // sends never blocks `try_shutdown`'s write lock. PubSub frames
+        // attributed to `HoldBack` are pre-paced before the PubSub send timeout
+        // and must not block inside `send_to_peer`.
+        let reservation = if stream_type == GossipStreamType::Bulk {
             if self.is_reconnect_suppressed(ant_peer.0) || !self.plane_gate_allows(&ant_peer) {
                 return Ok(());
             }
@@ -10193,6 +10195,84 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    #[tokio::test]
+    async fn upload_cap_pubsub_holdback_frame_does_not_await_in_send_to_peer() {
+        use saorsa_gossip_transport::GossipTransport;
+
+        let plane = "issue2152-pubsub-holdback-no-await";
+        let fabric = sim::SimFabric::new(2152);
+        sim::register(plane, &fabric);
+        let config = |host: u8, cap: Option<f64>| NetworkConfig {
+            bind_addr: Some(SocketAddr::from(([198, 18, 2, host], 5483))),
+            network_id: Some(plane.to_string()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            max_upload_mbps: cap,
+            ..NetworkConfig::default()
+        };
+        let a = NetworkNode::new(config(1, Some(0.5)), None, None)
+            .await
+            .unwrap();
+        let _b = NetworkNode::new(config(2, None), None, None).await.unwrap();
+        let peer_b = a
+            .connect_addr(SocketAddr::from(([198, 18, 2, 2], 5483)))
+            .await
+            .unwrap();
+        let gossip_b = ant_to_gossip_peer_id(&peer_b);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !a.plane_gate_allows(&peer_b) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "plane gate never cleared for sim peer"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        a.upload_cap().record_sent(UploadClass::NeverWait, 200_000);
+        let payload = vec![0x42u8; 256];
+        let payload_hash = *blake3::hash(&payload).as_bytes();
+        a.upload_cap()
+            .record_local_publish_class(payload_hash, UploadClass::HoldBack);
+
+        let mut header = saorsa_gossip_types::MessageHeader::new(
+            saorsa_gossip_types::TopicId::from_entity(b"x0x/dm/v1/inbox/peer"),
+            saorsa_gossip_types::MessageKind::Eager,
+            10,
+        );
+        header.seal_payload_hash(Some(&payload));
+        let msg = saorsa_gossip_pubsub::GossipMessage {
+            header,
+            payload: Some(bytes::Bytes::from(payload)),
+            signature: Vec::new(),
+            public_key: Vec::new(),
+        };
+        let frame = bytes::Bytes::from(postcard::to_stdvec(&msg).expect("encode"));
+        assert_eq!(
+            a.upload_cap().classify_pubsub_frame(&frame),
+            UploadClass::HoldBack,
+            "encoded PubSub frame must classify as HoldBack"
+        );
+        let expected_bytes = u64::try_from(1 + frame.len()).unwrap_or(u64::MAX);
+        let gossip_before = a.bandwidth_usage().sent_bytes.gossip;
+
+        let started = Instant::now();
+        a.send_to_peer(gossip_b, GossipStreamType::PubSub, frame)
+            .await
+            .expect("pubsub send succeeds");
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "PubSub frame attributed to HoldBack must not await inside send_to_peer"
+        );
+        assert_eq!(
+            a.bandwidth_usage().sent_bytes.gossip - gossip_before,
+            expected_bytes,
+            "send_to_peer must actually write the PubSub frame (status={:?})",
+            a.upload_cap_status().sent_bytes
+        );
+        assert_eq!(a.upload_cap_status().sent_bytes.hold_back, expected_bytes);
     }
 
     /// #1964 request 5 (#2000 review): a guarded gossip send is metered

@@ -654,14 +654,12 @@ mod tests {
         cap.register_never_wait_topic(group_meta_topic);
         let fanout = RelayFanout::new_with_upload_cap(subscribed, Arc::clone(&cap));
 
-        // Signed V2 payload prefix (version byte 0x02) bypasses unsigned V1 drop.
         let payload = [0x02u8, 0x00, 0x01, 0x02];
         assert_eq!(
             fanout.verdict(&normal_topic, &payload),
             ValidationAction::ForwardAndDeliver
         );
 
-        // Drain the bucket below the degrade threshold.
         cap.record_sent(crate::network::upload_cap::UploadClass::NeverWait, 350_000);
         assert_eq!(
             fanout.verdict(&normal_topic, &payload),
