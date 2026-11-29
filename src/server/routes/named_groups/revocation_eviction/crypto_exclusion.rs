@@ -316,15 +316,14 @@ async fn ensure_restored(state: &AppState) {
     for bytes in restored.received {
         // The frame is self-authenticating; its actor is the sender. It
         // passed every receiver check before it was written.
-        let Ok(frame) = ce::decode_frame(&bytes) else {
+        let Ok(frame) = ce::decode_any_frame(&bytes) else {
             continue;
         };
-        let body = &frame.body;
         let _kept = inner.ce.stash.push(StashedFrame::new(
-            AgentId(body.actor),
+            AgentId(frame.actor()),
             bytes.to_vec(),
-            &body.stable_group_id,
-            body.next_revision,
+            frame.stable_group_id(),
+            frame.next_revision(),
             true,
         ));
     }
@@ -345,13 +344,13 @@ pub(super) fn rebuild_catchup_log(
         let Some(bytes) = row.outgoing_event.as_deref() else {
             continue;
         };
-        let Ok(frame) = ce::decode_frame(bytes) else {
+        let Ok(frame) = ce::decode_any_frame(bytes) else {
             continue;
         };
-        if frame.body.stable_group_id != row.stable_group_id || frame.body.target != row.target {
+        if frame.stable_group_id() != row.stable_group_id || !frame.contains_target(&row.target) {
             continue;
         }
-        let result_head = frame.body.commit.state_hash.clone();
+        let result_head = frame.commit().state_hash.clone();
         let keep = match row.phase {
             Phase::Complete => true,
             Phase::Terminated => false,
@@ -360,7 +359,7 @@ pub(super) fn rebuild_catchup_log(
                 .find(|(_, info)| info.stable_group_id() == row.stable_group_id)
                 .is_some_and(|(_, info)| {
                     matches!(
-                        classify_saved_frame(info, &frame.body.prior_head, &result_head),
+                        classify_saved_frame(info, frame.prior_head(), &result_head),
                         SavedFrameState::CurrentHead | SavedFrameState::Superseded
                     )
                 }),
@@ -368,7 +367,7 @@ pub(super) fn rebuild_catchup_log(
         if keep {
             frames.push((
                 row.stable_group_id.clone(),
-                frame.body.next_revision,
+                frame.next_revision(),
                 result_head,
                 bytes.to_vec(),
             ));
@@ -1812,25 +1811,38 @@ pub(super) fn classify_saved_frame(
 }
 
 /// Decode the parent head, the result head and the next revision of a
-/// saved frame.
+/// saved frame (`X0XCE1` or `X0XCE2`).
 pub(super) fn saved_frame_heads(bytes: &[u8]) -> Option<(String, String, u64)> {
-    let frame = ce::decode_frame(bytes).ok()?;
+    let frame = ce::decode_any_frame(bytes).ok()?;
     Some((
-        frame.body.prior_head,
-        frame.body.commit.state_hash,
-        frame.body.next_revision,
+        frame.prior_head().to_string(),
+        frame.commit().state_hash.clone(),
+        frame.next_revision(),
     ))
 }
 
 /// The rotated secret epoch a saved GSS frame commits to (`None` for a
-/// TreeKEM frame, which carries its own key material).
+/// TreeKEM V1 or V2 frame, which carries its own key material).
 pub(super) fn frame_gss_epoch(bytes: &[u8]) -> Option<u64> {
-    ce::decode_frame(bytes)
+    ce::decode_any_frame(bytes)
         .ok()
-        .and_then(|frame| match frame.body.crypto {
-            ce::CryptoExclusionCryptoV1::Gss { next_secret_epoch } => Some(next_secret_epoch),
-            ce::CryptoExclusionCryptoV1::TreeKem { .. } => None,
-        })
+        .and_then(|frame| frame.gss_epoch())
+}
+
+/// The required receiver capability bit and name for a crypto-exclusion
+/// frame (`X0XCE2` -> `crypto_exclusion_v2`, else `crypto_exclusion_v1`).
+pub(super) fn frame_capability(bytes: &[u8]) -> (u64, &'static str) {
+    if bytes.starts_with(ce::CRYPTO_EXCLUSION_V2_PREFIX) {
+        (
+            x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+            "crypto_exclusion_v2",
+        )
+    } else {
+        (
+            x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V1,
+            "crypto_exclusion_v1",
+        )
+    }
 }
 
 /// #1574 item 3: whether a saved GSS frame the chain superseded still
@@ -2286,13 +2298,21 @@ pub(in crate::server) async fn serve_catchup(
     }
     let mut gss_groups = BTreeSet::new();
     for (group_id, result_head, bytes) in frames {
-        if ce::decode_frame(&bytes)
-            .is_ok_and(|frame| matches!(frame.body.crypto, ce::CryptoExclusionCryptoV1::Gss { .. }))
+        if ce::decode_any_frame(&bytes)
+            .ok()
+            .and_then(|frame| frame.gss_epoch())
+            .is_some()
         {
             gss_groups.insert(group_id.clone());
         }
-        let admission =
-            guarded_admission(state, &group_id, requester, HeadRule::OnChain(result_head));
+        let (cap_bit, _) = frame_capability(&bytes);
+        let admission = guarded_admission_for(
+            state,
+            &group_id,
+            requester,
+            HeadRule::OnChain(result_head),
+            cap_bit,
+        );
         let resolve_within =
             std::cmp::min(x0x::dm::PINNED_RESOLUTION_WAIT, CE_EXCHANGE_TIMEOUT / 2);
         let exchange = state.agent.send_direct_pinned_admitted(
@@ -2514,20 +2534,22 @@ impl ReceiveOutcome {
     }
 }
 
-/// The stash entry of an exclusion frame, or `None` when it does not
-/// decode.
+/// The stash entry of an exclusion frame (`X0XCE1` or `X0XCE2`), or `None`
+/// when it does not decode.
 fn stashed(sender: AgentId, bytes: Vec<u8>, evidence: bool) -> Option<StashedFrame> {
-    let body = ce::decode_frame(&bytes).ok()?.body;
+    let frame = ce::decode_any_frame(&bytes).ok()?;
+    let stable_group_id = frame.stable_group_id().to_string();
+    let next_revision = frame.next_revision();
     Some(StashedFrame::new(
         sender,
         bytes,
-        &body.stable_group_id,
-        body.next_revision,
+        &stable_group_id,
+        next_revision,
         evidence,
     ))
 }
 
-/// The direct-message listener hands every `X0XCE1` payload here.
+/// The direct-message listener hands every `X0XCE1` or `X0XCE2` payload here.
 pub(in crate::server) fn spawn_receipt(
     state: &Arc<AppState>,
     sender: AgentId,
@@ -2587,15 +2609,18 @@ pub(super) async fn retry_stash(state: &Arc<AppState>) {
         .settle(results);
 }
 
-/// Verify and install one frame.
+/// Verify and install one frame (`X0XCE1` or `X0XCE2`).
 pub(in crate::server) async fn receive(
     state: &Arc<AppState>,
     sender: AgentId,
     payload: &[u8],
 ) -> ReceiveOutcome {
     use super::super as ng;
-    let frame = match ce::decode_frame(payload) {
-        Ok(frame) => frame,
+    let frame = match ce::decode_any_frame(payload) {
+        Ok(ce::CryptoExclusionFrame::V1(frame)) => frame,
+        Ok(ce::CryptoExclusionFrame::V2(frame)) => {
+            return receive_v2(state, sender, payload, frame).await;
+        }
         Err(refusal) => return ReceiveOutcome::Refused(refusal),
     };
     if let Err(refusal) = ce::verify_signatures(&frame) {
@@ -3199,13 +3224,460 @@ async fn remember_installed(
     body: &ce::CryptoExclusionBodyV1,
     frame_bytes: Arc<Vec<u8>>,
 ) {
-    state.revocation_evictions.inner.lock().await.ce.remember(
+    remember_installed_meta(
+        state,
         &body.stable_group_id,
         body.next_revision,
         &body.commit.state_hash,
         frame_bytes,
+    )
+    .await;
+}
+
+async fn remember_installed_meta(
+    state: &AppState,
+    stable_group_id: &str,
+    next_revision: u64,
+    state_hash: &str,
+    frame_bytes: Arc<Vec<u8>>,
+) {
+    state.revocation_evictions.inner.lock().await.ce.remember(
+        stable_group_id,
+        next_revision,
+        state_hash,
+        frame_bytes,
         false,
     );
+}
+
+/// #2196: the result of [`v2_removal_proof`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum V2RemovalProof {
+    /// The commit removes exactly these targets' leaves (hex agent IDs).
+    Exact(BTreeSet<String>),
+    /// These targets' committed KeyPackages are not held here yet: keep the
+    /// frame and ask for them.
+    Unproven(Vec<String>),
+    /// The removal list does not match; reason for the log.
+    Refused(String),
+}
+
+/// #2196: decide on `tree`, before the commit applies, whether a
+/// `CryptoExclusionV2` commit removes exactly the leaves of `v2.targets`
+/// (mirroring `OwnerRecoveryV2`'s `v2_removal_proof`). The commit adds no
+/// leaf; saorsa-mls `check_commit_removals` accepts its list (no duplicate,
+/// no out-of-range or blank leaf, not the committer's leaf); each target's
+/// committed KeyPackage names a live leaf; and the commit's removed leaves,
+/// as a set, are those leaves.
+fn v2_removal_proof(
+    tree: &x0x::mls::TreeKemMlsGroup,
+    info: &GroupInfo,
+    v2: &ce::CryptoExclusionBodyV2,
+) -> V2RemovalProof {
+    use base64::Engine as _;
+    let Ok(shape) = x0x::mls::treekem::commit_removals(&v2.treekem_commit) else {
+        return V2RemovalProof::Refused("commit_undecodable".to_string());
+    };
+    if shape.added != 0 {
+        return V2RemovalProof::Refused("commit_adds_a_leaf".to_string());
+    }
+    match tree.check_commit_removals(&v2.treekem_commit) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => return V2RemovalProof::Refused(format!("removal_list: {error}")),
+        Err(_) => return V2RemovalProof::Refused("commit_undecodable".to_string()),
+    }
+    let targets: BTreeSet<String> = v2
+        .targets
+        .iter()
+        .map(|entry| hex::encode(entry.target))
+        .collect();
+    let mut leaves = BTreeSet::new();
+    let mut unproven = Vec::new();
+    for seat in &targets {
+        let package = info
+            .members_v2
+            .get(seat)
+            .and_then(super::super::current_member_treekem_key_package)
+            .and_then(|b64| super::super::BASE64.decode(b64).ok());
+        match package {
+            None => unproven.push(seat.clone()),
+            Some(package) => match tree.leaf_of_key_package(&package) {
+                Some(leaf) => {
+                    leaves.insert(leaf);
+                }
+                None => return V2RemovalProof::Refused("target_has_no_leaf".to_string()),
+            },
+        }
+    }
+    if !unproven.is_empty() {
+        return V2RemovalProof::Unproven(unproven);
+    }
+    let removed: BTreeSet<u32> = shape.removed_leaves.iter().copied().collect();
+    if removed.len() != shape.removed_leaves.len() || removed != leaves {
+        return V2RemovalProof::Refused("removed_set_mismatch".to_string());
+    }
+    V2RemovalProof::Exact(targets)
+}
+
+/// #2196: after a V2 commit applied, every excluded target's leaf is gone,
+/// the active leaf count fell by exactly `targets.len()`, and every other
+/// seat whose leaf was present before is still present.
+fn exclusion_v2_kept_every_other_leaf(
+    leaves_before: u32,
+    leaves_after: u32,
+    presence_before: &BTreeMap<String, Option<bool>>,
+    presence_after: &BTreeMap<String, Option<bool>>,
+    targets: &BTreeSet<String>,
+) -> bool {
+    let count_matches = leaves_before
+        .checked_sub(leaves_after)
+        .is_some_and(|dropped| dropped as usize == targets.len());
+    let targets_removed = targets
+        .iter()
+        .all(|seat| presence_after.get(seat) == Some(&Some(false)));
+    count_matches
+        && targets_removed
+        && presence_before
+            .iter()
+            .filter(|(seat, present)| **present == Some(true) && !targets.contains(*seat))
+            .all(|(seat, _)| presence_after.get(seat) == Some(&Some(true)))
+}
+
+/// Verify and install one multi-target `CryptoExclusionV2` (`X0XCE2`) frame
+/// (#2196). TreeKEM-only; mirrors `OwnerRecoveryV2`'s exact pre-apply and
+/// post-apply cryptographic removal proofs.
+async fn receive_v2(
+    state: &Arc<AppState>,
+    sender: AgentId,
+    payload: &[u8],
+    frame: ce::SignedCryptoExclusionV2,
+) -> ReceiveOutcome {
+    use super::super as ng;
+    if let Err(refusal) = ce::verify_signatures_v2(&frame) {
+        tracing::debug!(
+            reason = refusal.as_str(),
+            "ADR 0110 S4: crypto-only exclusion v2 refused"
+        );
+        return ReceiveOutcome::Refused(refusal);
+    }
+    let body = frame.body;
+    {
+        let revocation_set = state.agent.revocation_set();
+        let set = revocation_set.read().await;
+        if set.is_agent_revoked(&AgentId(body.actor)) || set.is_agent_revoked(&sender) {
+            return ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::ActorIneligible);
+        }
+    }
+    let Some(group_key) = ng::resolve_named_group_storage_key(state, &body.stable_group_id).await
+    else {
+        return ReceiveOutcome::NotApplicable;
+    };
+    let membership_lock = ng::group_membership_lock(state, &group_key).await;
+    let membership_guard = membership_lock.lock().await;
+    let Some(info) = state.named_groups.read().await.get(&group_key).cloned() else {
+        return ReceiveOutcome::NotApplicable;
+    };
+    let sender_hex = hex::encode(sender.as_bytes());
+    if sender.as_bytes() != &body.actor && !info.has_active_member(&sender_hex) {
+        return ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::ActorIneligible);
+    }
+    if info.state_hash == body.commit.state_hash {
+        return ReceiveOutcome::Duplicate;
+    }
+    if info.state_hash != body.prior_head && info.state_revision < body.prior_revision {
+        let verified = ce::check_ahead_v2(&body, &info).is_ok();
+        return ReceiveOutcome::Behind { verified };
+    }
+    ensure_restored(state).await;
+    let tree = {
+        let map = state.treekem_groups.read().await;
+        map.get(&group_key)
+            .or_else(|| map.get(info.stable_group_id()))
+            .cloned()
+    };
+    let Some(tree) = tree else {
+        // Non-TreeKEM planes must still return CryptoPlaneUnsupported rather
+        // than silently ignoring a V2 frame.
+        if info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
+            return ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::CryptoPlaneUnsupported);
+        }
+        return ReceiveOutcome::NotApplicable;
+    };
+    let commit = body.commit.to_commit();
+    let mut guard = tree.lock().await;
+    let current_epoch = guard.epoch();
+    let mut sibling = false;
+    let validated = {
+        let revocation_set = state.agent.revocation_set();
+        let set = revocation_set.read().await;
+        let is_revoked = |actor: &[u8; 32]| set.is_agent_revoked(&AgentId(*actor));
+        if set.is_agent_revoked(&sender) {
+            Err(ce::CryptoExclusionRefusal::ActorIneligible)
+        } else {
+            match ce::validate_against_parent_v2(&body, &info, current_epoch, is_revoked) {
+                Err(ce::CryptoExclusionRefusal::HeadMismatch) => {
+                    match validate_sibling_v2(&body, &info, is_revoked) {
+                        Ok(()) => {
+                            sibling = true;
+                            Err(ce::CryptoExclusionRefusal::HeadMismatch)
+                        }
+                        Err(refusal) => Err(refusal),
+                    }
+                }
+                other => other,
+            }
+        }
+    };
+    if let Err(refusal) = validated {
+        drop(guard);
+        if sibling {
+            super::rebind::install_sibling_evidence(state, &group_key, &info, &commit).await;
+        }
+        tracing::info!(
+            group_id = %LogHexId::group(&group_key),
+            reason = refusal.as_str(),
+            "ADR 0110 S4: crypto-only exclusion v2 refused"
+        );
+        return ReceiveOutcome::Refused(refusal);
+    }
+    if !ng::group_recovery::conflict_admits_commit(state, &info, &commit).await {
+        tracing::warn!(
+            group_id = %LogHexId::group(&group_key),
+            revision = commit.revision,
+            "ADR 0109 S3: crypto-only exclusion v2 past attestation conflict common prefix refused"
+        );
+        return ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::GroupContained);
+    }
+    let frame_bytes = Arc::new(payload.to_vec());
+    let stable = body.stable_group_id.as_str();
+    let at = (body.next_revision, body.commit.state_hash.as_str());
+    let ext = replay_log::CE_EXTENSION;
+    if !replay_log::write_received(state, ext, held, stable, at, &frame_bytes).await {
+        return ReceiveOutcome::LocalFailure;
+    }
+    let next_epoch = body.next_epoch;
+    let signed_binding = commit.security_binding.clone();
+    let roster_revision = body.roster_revision;
+    let next = match ng::apply_stateful_event_with_evidence(
+        state,
+        &group_key,
+        &info,
+        &commit,
+        None,
+        false,
+        None,
+        x0x::groups::ActionKind::AdminOrHigher,
+        |next| {
+            next.roster_revision = ng::adopt_roster_revision(next.roster_revision, roster_revision);
+            next.secret_epoch = next_epoch;
+            next.security_binding = signed_binding;
+        },
+    )
+    .await
+    {
+        Ok(next) => next,
+        Err(error) => {
+            tracing::info!(
+                group_id = %LogHexId::group(&group_key),
+                "ADR 0110 S4: crypto-only exclusion v2 commit refused: {error}"
+            );
+            let refused = ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::BadSignature);
+            return unhold_unless_kept(state, stable, refused).await;
+        }
+    };
+    let targets = match v2_removal_proof(&guard, &info, &body) {
+        V2RemovalProof::Exact(targets) => targets,
+        V2RemovalProof::Unproven(seats) => {
+            for seat in seats {
+                ng::request_missing_leaf_evidence(state, &group_key, &seat);
+            }
+            return ReceiveOutcome::LocalFailure;
+        }
+        V2RemovalProof::Refused(reason) => {
+            tracing::info!(
+                group_id = %LogHexId::group(&group_key),
+                reason = %reason,
+                "ADR 0110 S4: crypto-only exclusion v2 removal proof failed"
+            );
+            let refused = ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::LeafMismatch);
+            return unhold_unless_kept(state, stable, refused).await;
+        }
+    };
+    let Ok(rollback_snapshot) = guard.to_snapshot_bytes() else {
+        return unhold_unless_kept(state, stable, ReceiveOutcome::NotApplicable).await;
+    };
+    let leaves_before = guard.member_count();
+    let presence_before = ng::roster_treekem_leaf_presence(&guard, &info);
+    let refuse = |guard: &mut x0x::mls::TreeKemMlsGroup, reason: &str| {
+        ng::rollback_treekem_group_after_failed_install(
+            state,
+            &group_key,
+            &next,
+            &rollback_snapshot,
+            guard,
+            reason,
+        );
+    };
+    if guard.process_commit(&body.treekem_commit).is_err() || guard.epoch() != next_epoch {
+        refuse(&mut guard, "crypto_exclusion_v2_process_failed");
+        let refused = ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::EpochMismatch);
+        return unhold_unless_kept(state, stable, refused).await;
+    }
+    let leaves_after = guard.member_count();
+    let presence_after = ng::roster_treekem_leaf_presence(&guard, &info);
+    if !exclusion_v2_kept_every_other_leaf(
+        leaves_before,
+        leaves_after,
+        &presence_before,
+        &presence_after,
+        &targets,
+    ) {
+        refuse(&mut guard, "crypto_exclusion_v2_leaf_proof_failed");
+        let refused = ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::LeafMismatch);
+        return unhold_unless_kept(state, stable, refused).await;
+    }
+    if let Err(error) = ng::persist_treekem_and_named_groups_atomic_with_info(
+        state,
+        &group_key,
+        next.clone(),
+        &guard,
+    )
+    .await
+    {
+        if !ng::self_leave_persist_left_epoch_installed(&error) {
+            refuse(&mut guard, "crypto_exclusion_v2_persist_failed");
+            tracing::warn!(
+                group_id = %LogHexId::group(&group_key),
+                "ADR 0110 S4: crypto-only exclusion v2 not installed: {error}"
+            );
+            return ReceiveOutcome::LocalFailure;
+        }
+    }
+    drop(guard);
+    ng::refresh_group_card_cache_from_info(state, &group_key, &next).await;
+    remember_installed_meta(
+        state,
+        &body.stable_group_id,
+        body.next_revision,
+        &body.commit.state_hash,
+        frame_bytes,
+    )
+    .await;
+    drop(membership_guard);
+    tracing::info!(
+        group_id = %LogHexId::group(&group_key),
+        epoch = next_epoch,
+        targets = body.targets.len(),
+        "ADR 0110 S4: crypto-only exclusion v2 installed"
+    );
+    ng::replay_pending_treekem_events(state, &group_key, None).await;
+    state.agent.s4_revocation_intake().request_reconcile();
+    ReceiveOutcome::Applied
+}
+
+/// #2196: sibling-branch validation for `CryptoExclusionV2` (mirroring
+/// [`validate_sibling`]). Only a valid competing V2 child of a retained parent
+/// is fork evidence.
+fn validate_sibling_v2(
+    body: &ce::CryptoExclusionBodyV2,
+    current: &GroupInfo,
+    is_actor_revoked: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(), ce::CryptoExclusionRefusal> {
+    use ce::CryptoExclusionRefusal as Refusal;
+    use x0x::groups::{GroupMemberState, GroupRole};
+    if body.stable_group_id != current.stable_group_id()
+        || body.commit.group_id != current.stable_group_id()
+    {
+        return Err(Refusal::GroupMismatch);
+    }
+    if current.withdrawn || current.fork_quarantine.is_some() || body.commit.withdrawn {
+        return Err(Refusal::GroupContained);
+    }
+    ce::check_targets_v2(&body.targets)?;
+    if body.treekem_commit.is_empty() {
+        return Err(Refusal::Malformed);
+    }
+    if body.commit.prev_state_hash.as_deref() != Some(body.prior_head.as_str()) {
+        return Err(Refusal::HeadMismatch);
+    }
+    let Some(parent) = current
+        .commit_log
+        .iter()
+        .find(|retained| retained.commit.state_hash == body.prior_head)
+    else {
+        return Err(Refusal::HeadMismatch);
+    };
+    if body.prior_revision != parent.commit.revision
+        || body.next_revision != parent.commit.revision.saturating_add(1)
+        || body.commit.revision != body.next_revision
+    {
+        return Err(Refusal::RevisionMismatch);
+    }
+    let sibling = current.commit_log.iter().any(|retained| {
+        retained.commit.prev_state_hash.as_deref() == Some(body.prior_head.as_str())
+            && retained.commit.revision == body.next_revision
+            && retained.commit.state_hash != body.commit.state_hash
+    });
+    if !sibling {
+        return Err(Refusal::HeadMismatch);
+    }
+    let actor_hex = hex::encode(body.actor);
+    if body.targets.iter().any(|entry| entry.target == body.actor)
+        || is_actor_revoked(&body.actor)
+        || !parent.roster.get(&actor_hex).is_some_and(|snapshot| {
+            snapshot.state == GroupMemberState::Active && snapshot.role.at_least(GroupRole::Admin)
+        })
+    {
+        return Err(Refusal::ActorIneligible);
+    }
+    if current.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
+        return Err(Refusal::CryptoPlaneUnsupported);
+    }
+    for entry in &body.targets {
+        let target_hex = hex::encode(entry.target);
+        if parent
+            .roster
+            .get(&target_hex)
+            .is_some_and(|snapshot| snapshot.state == GroupMemberState::Active)
+        {
+            return Err(Refusal::TargetNotRemoved);
+        }
+        let Some(proof) = ce::removal_proof_for(current, &target_hex) else {
+            return Err(Refusal::TargetNotRemoved);
+        };
+        if proof != entry.removal_proof_hash {
+            return Err(Refusal::RemovalProofMismatch);
+        }
+        let leaf = current
+            .members_v2
+            .get(&target_hex)
+            .and_then(|member| member.treekem_key_package_hash.as_deref());
+        if leaf != Some(entry.leaf_key_package_hash.as_str()) {
+            return Err(Refusal::LeafMismatch);
+        }
+    }
+    if body.commit.roster_root != parent.commit.roster_root
+        || body.commit.policy_hash != parent.commit.policy_hash
+        || body.commit.public_meta_hash != parent.commit.public_meta_hash
+    {
+        return Err(Refusal::Malformed);
+    }
+    let parent_binding = parent
+        .commit
+        .security_binding
+        .as_deref()
+        .unwrap_or_default();
+    let parent_epoch = parent_binding
+        .strip_prefix("treekem:epoch=")
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|epoch| epoch.parse::<u64>().ok());
+    let binding = ce::treekem_binding(body.next_epoch, &body.treekem_commit);
+    if parent_epoch.map(|epoch| epoch.saturating_add(1)) != Some(body.next_epoch)
+        || body.commit.security_binding.as_deref() != Some(binding.as_str())
+    {
+        return Err(Refusal::EpochMismatch);
+    }
+    Ok(())
 }
 
 /// After the frame write: a frame that this node refused or cannot
@@ -14410,6 +14882,642 @@ mod sibling_tests {
             Some(sibling.state_hash),
             "the containment survives a restart"
         );
+        restarted.agent.shutdown().await;
+        Ok(())
+    }
+
+    // ─── #2196: CryptoExclusionV2 real-TreeKEM receiver tests ───────────
+
+    struct V2TreeFixture {
+        info: GroupInfo,
+        admin: AgentKeypair,
+        admin_tree: x0x::mls::TreeKemMlsGroup,
+        survivor_tree: x0x::mls::TreeKemMlsGroup,
+        bystander: AgentKeypair,
+        bystander_kp: Vec<u8>,
+        target_a: AgentKeypair,
+        target_a_tree: x0x::mls::TreeKemMlsGroup,
+        target_a_kp: Vec<u8>,
+        target_b: AgentKeypair,
+        target_b_tree: x0x::mls::TreeKemMlsGroup,
+        target_b_kp: Vec<u8>,
+    }
+
+    fn build_v2_tree_fixture(receiver_kp: &AgentKeypair) -> Result<V2TreeFixture> {
+        use base64::Engine as _;
+        use x0x::mls::TreeKemMlsGroup;
+
+        let admin = AgentKeypair::generate()?;
+        let bystander = AgentKeypair::generate()?;
+        let target_a = AgentKeypair::generate()?;
+        let target_b = AgentKeypair::generate()?;
+        let stable = "ce2-treekem-test-group";
+
+        let mut admin_tree =
+            TreeKemMlsGroup::create(stable.as_bytes().to_vec(), admin.agent_id(), &[0x11; 32])?;
+        let prep_surv = TreeKemMlsGroup::prepare_member(receiver_kp.agent_id(), &[0x22; 32])?;
+        let surv_kp = prep_surv.key_package_bytes().to_vec();
+        let add_surv = admin_tree.add_member(receiver_kp.agent_id(), &surv_kp)?;
+        let mut survivor_tree = TreeKemMlsGroup::join_from_welcome(prep_surv, &add_surv.welcome)?;
+
+        let prep_by = TreeKemMlsGroup::prepare_member(bystander.agent_id(), &[0x33; 32])?;
+        let bystander_kp = prep_by.key_package_bytes().to_vec();
+        let add_by = admin_tree.add_member(bystander.agent_id(), &bystander_kp)?;
+        survivor_tree.process_commit(&add_by.commit)?;
+
+        let prep_a = TreeKemMlsGroup::prepare_member(target_a.agent_id(), &[0x44; 32])?;
+        let target_a_kp = prep_a.key_package_bytes().to_vec();
+        let add_a = admin_tree.add_member(target_a.agent_id(), &target_a_kp)?;
+        survivor_tree.process_commit(&add_a.commit)?;
+        let mut target_a_tree = TreeKemMlsGroup::join_from_welcome(prep_a, &add_a.welcome)?;
+
+        let prep_b = TreeKemMlsGroup::prepare_member(target_b.agent_id(), &[0x55; 32])?;
+        let target_b_kp = prep_b.key_package_bytes().to_vec();
+        let add_b = admin_tree.add_member(target_b.agent_id(), &target_b_kp)?;
+        survivor_tree.process_commit(&add_b.commit)?;
+        target_a_tree.process_commit(&add_b.commit)?;
+        let target_b_tree = TreeKemMlsGroup::join_from_welcome(prep_b, &add_b.welcome)?;
+
+        let epoch = admin_tree.epoch();
+        let admin_hex = hex::encode(admin.agent_id().as_bytes());
+        let mut info = GroupInfo::new(
+            "ce2-group".to_string(),
+            String::new(),
+            admin.agent_id(),
+            stable.to_string(),
+        );
+        info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+        info.secret_epoch = epoch;
+        info.security_binding = Some(format!("treekem:epoch={epoch}"));
+
+        let attach_kp = |info: &mut GroupInfo, kp_agent: &AgentKeypair, kp_bytes: &[u8]| {
+            let hex_id = hex::encode(kp_agent.agent_id().as_bytes());
+            info.add_member(
+                hex_id.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(admin_hex.clone()),
+                None,
+            );
+            let kp_b64 = super::super::super::BASE64.encode(kp_bytes);
+            let kp_hash = blake3::hash(kp_b64.as_bytes()).to_hex().to_string();
+            if let Some(m) = info.members_v2.get_mut(&hex_id) {
+                m.treekem_key_package_hash = Some(kp_hash);
+                m.treekem_key_package_b64 = Some(kp_b64);
+            }
+        };
+        attach_kp(&mut info, receiver_kp, &surv_kp);
+        attach_kp(&mut info, &bystander, &bystander_kp);
+        attach_kp(&mut info, &target_a, &target_a_kp);
+        attach_kp(&mut info, &target_b, &target_b_kp);
+
+        let now_ms = super::super::super::now_millis_u64();
+        info.seal_commit(&admin, now_ms)?;
+
+        // Both targets self-leave on the roster (leaving their TreeKEM leaves retained).
+        let a_hex = hex::encode(target_a.agent_id().as_bytes());
+        let b_hex = hex::encode(target_b.agent_id().as_bytes());
+        info.roster_revision += 1;
+        info.remove_member(&a_hex, Some(a_hex.clone()));
+        info.seal_commit(&target_a, now_ms + 1)?;
+        info.roster_revision += 1;
+        info.remove_member(&b_hex, Some(b_hex.clone()));
+        info.seal_commit(&target_b, now_ms + 2)?;
+
+        Ok(V2TreeFixture {
+            info,
+            admin,
+            admin_tree,
+            survivor_tree,
+            bystander,
+            bystander_kp,
+            target_a,
+            target_a_tree,
+            target_a_kp,
+            target_b,
+            target_b_tree,
+            target_b_kp,
+        })
+    }
+
+    fn sign_v2_frame_for(
+        parent: &GroupInfo,
+        actor: &AgentKeypair,
+        targets: &[(&AgentKeypair, &[u8])],
+        treekem_commit: Vec<u8>,
+        next_epoch: u64,
+        now_ms: u64,
+    ) -> Result<(GroupInfo, Vec<u8>)> {
+        let mut next = parent.clone();
+        next.roster_revision = next.roster_revision.saturating_add(1);
+        next.secret_epoch = next_epoch;
+        next.security_binding = Some(ce::treekem_binding(next_epoch, &treekem_commit));
+        let commit = next.seal_commit_evicting(actor, now_ms)?;
+
+        let mut target_entries: Vec<ce::CryptoExclusionTargetV2> = targets
+            .iter()
+            .map(|(kp, kp_bytes)| {
+                use base64::Engine as _;
+                let target_hex = hex::encode(kp.agent_id().as_bytes());
+                let kp_b64 = super::super::super::BASE64.encode(kp_bytes);
+                ce::CryptoExclusionTargetV2 {
+                    target: *kp.agent_id().as_bytes(),
+                    removal_proof_hash: ce::removal_proof_for(parent, &target_hex)
+                        .unwrap_or([0u8; 32]),
+                    leaf_key_package_hash: blake3::hash(kp_b64.as_bytes()).to_hex().to_string(),
+                }
+            })
+            .collect();
+        target_entries.sort_by_key(|entry| entry.target);
+
+        let body = ce::CryptoExclusionBodyV2 {
+            stable_group_id: parent.stable_group_id().to_string(),
+            actor: *actor.agent_id().as_bytes(),
+            targets: target_entries,
+            prior_head: parent.state_hash.clone(),
+            prior_revision: parent.state_revision,
+            next_revision: commit.revision,
+            roster_revision: next.roster_revision,
+            treekem_commit,
+            next_epoch,
+            commit: ce::CommitHeaderV1::from(&commit),
+        };
+        let frame = ce::sign_v2(body, actor).map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok((next, ce::encode_frame_v2(&frame)?))
+    }
+
+    async fn install_treekem_fixture(
+        daemon: &Arc<AppState>,
+        info: &GroupInfo,
+        tree: x0x::mls::TreeKemMlsGroup,
+    ) -> Result<()> {
+        hold_persisted(daemon, info).await?;
+        daemon.treekem_groups.write().await.insert(
+            info.stable_group_id().to_string(),
+            Arc::new(tokio::sync::Mutex::new(tree)),
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_receiver_installs_two_target_commit_and_excludes_both_from_new_epoch() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let mut fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+        install_treekem_fixture(&survivor, &fx.info, fx.survivor_tree).await?;
+
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+        ])?;
+        assert_eq!(fx.admin_tree.epoch(), start_epoch + 1);
+        let now_ms = super::super::super::now_millis_u64() + 10;
+        let (expected_next, payload) = sign_v2_frame_for(
+            &fx.info,
+            &fx.admin,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes.clone(),
+            start_epoch + 1,
+            now_ms,
+        )?;
+
+        let outcome = receive(&survivor, fx.admin.agent_id(), &payload).await;
+        assert_eq!(outcome, ReceiveOutcome::Applied);
+
+        // Duplicate replay returns Duplicate cleanly.
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &payload).await,
+            ReceiveOutcome::Duplicate
+        );
+
+        let installed = survivor
+            .named_groups
+            .read()
+            .await
+            .get(&stable)
+            .cloned()
+            .context("group present")?;
+        assert_eq!(installed.state_hash, expected_next.state_hash);
+        assert_eq!(installed.secret_epoch, start_epoch + 1);
+
+        // Survivor decrypts post-exclusion epoch traffic; neither excluded target can.
+        let ct = fx.admin_tree.encrypt_message(b"secret-after-v2")?;
+        let surv_tree = survivor
+            .treekem_groups
+            .read()
+            .await
+            .get(&stable)
+            .cloned()
+            .context("survivor tree")?;
+        let mut surv_guard = surv_tree.lock().await;
+        assert_eq!(surv_guard.epoch(), start_epoch + 1);
+        assert_eq!(surv_guard.decrypt_message(&ct)?, b"secret-after-v2");
+        let _ = fx.target_a_tree.process_commit(&commit_bytes);
+        let _ = fx.target_b_tree.process_commit(&commit_bytes);
+        assert!(fx.target_a_tree.decrypt_message(&ct).is_err());
+        assert!(fx.target_b_tree.decrypt_message(&ct).is_err());
+
+        // Catch-up bit-24 gating vs bit-5-only peer.
+        assert_eq!(
+            frame_capability(&payload),
+            (
+                x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+                "crypto_exclusion_v2"
+            )
+        );
+        let v1_only = x0x::dm::CapabilityRegistry {
+            version: 1,
+            bits: x0x::dm::CapabilityRegistry::current().bits
+                & !x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+        };
+        assert!(matches!(
+            v1_only.require_payload(&payload),
+            Err(x0x::dm::DmError::RecipientUpgradeRequired {
+                capability: "crypto_exclusion_v2"
+            })
+        ));
+        assert!(x0x::dm::CapabilityRegistry::current()
+            .require_payload(&payload)
+            .is_ok());
+
+        drop(surv_guard);
+        survivor.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_receiver_refuses_forged_commits_and_rolls_back_tree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+        install_treekem_fixture(&survivor, &fx.info, fx.survivor_tree).await?;
+
+        let now_ms = super::super::super::now_millis_u64() + 10;
+        let targets = [
+            (&fx.target_a, fx.target_a_kp.as_slice()),
+            (&fx.target_b, fx.target_b_kp.as_slice()),
+        ];
+
+        let snap = fx.admin_tree.to_snapshot_bytes()?;
+
+        // Case 1: commit removes only 1 of 2 listed targets -> LeafMismatch.
+        let mut t1 = x0x::mls::TreeKemMlsGroup::restore(&snap, fx.admin.agent_id(), &[0x11; 32])?;
+        let only_one = t1.remove_member_verified(fx.target_a.agent_id(), &fx.target_a_kp)?;
+        let (_, payload_one) = sign_v2_frame_for(
+            &fx.info,
+            &fx.admin,
+            &targets,
+            only_one,
+            start_epoch + 1,
+            now_ms,
+        )?;
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &payload_one).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::LeafMismatch)
+        );
+
+        // Case 2: commit removes both targets PLUS innocent bystander -> LeafMismatch.
+        let mut t2 = x0x::mls::TreeKemMlsGroup::restore(&snap, fx.admin.agent_id(), &[0x11; 32])?;
+        let with_bystander = t2.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+            (fx.bystander.agent_id(), fx.bystander_kp.as_slice()),
+        ])?;
+        let (_, payload_extra) = sign_v2_frame_for(
+            &fx.info,
+            &fx.admin,
+            &targets,
+            with_bystander,
+            start_epoch + 1,
+            now_ms + 1,
+        )?;
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &payload_extra).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::LeafMismatch)
+        );
+
+        // Case 3: commit adds a leaf instead of removing -> LeafMismatch.
+        let mut t3 = x0x::mls::TreeKemMlsGroup::restore(&snap, fx.admin.agent_id(), &[0x11; 32])?;
+        let intruder = AgentKeypair::generate()?;
+        let prep_int = x0x::mls::TreeKemMlsGroup::prepare_member(intruder.agent_id(), &[0x99; 32])?;
+        let added = t3.add_member(intruder.agent_id(), prep_int.key_package_bytes())?;
+        let (_, payload_add) = sign_v2_frame_for(
+            &fx.info,
+            &fx.admin,
+            &targets,
+            added.commit,
+            start_epoch + 1,
+            now_ms + 2,
+        )?;
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &payload_add).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::LeafMismatch)
+        );
+
+        // Tree and head remained untouched across all three forged attempts.
+        let installed = survivor
+            .named_groups
+            .read()
+            .await
+            .get(&stable)
+            .cloned()
+            .context("group present")?;
+        assert_eq!(installed.state_hash, fx.info.state_hash);
+        let surv_tree = survivor
+            .treekem_groups
+            .read()
+            .await
+            .get(&stable)
+            .cloned()
+            .context("survivor tree")?;
+        assert_eq!(surv_tree.lock().await.epoch(), start_epoch);
+
+        survivor.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_hash_only_receiver_retains_frame_until_missing_key_package_arrives() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let mut fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+
+        // Strip cached KeyPackage bytes for target_b (Welcome-joiner hash-only state).
+        let b_hex = hex::encode(fx.target_b.agent_id().as_bytes());
+        let saved_b_b64 = fx
+            .info
+            .members_v2
+            .get_mut(&b_hex)
+            .and_then(|m| m.treekem_key_package_b64.take())
+            .context("target_b kp b64")?;
+        install_treekem_fixture(&survivor, &fx.info, fx.survivor_tree).await?;
+
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+        ])?;
+        let now_ms = super::super::super::now_millis_u64() + 10;
+        let (_, payload) = sign_v2_frame_for(
+            &fx.info,
+            &fx.admin,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes,
+            start_epoch + 1,
+            now_ms,
+        )?;
+
+        // Missing KeyPackage -> LocalFailure (retained, not refused, epoch unchanged).
+        let outcome = receive(&survivor, fx.admin.agent_id(), &payload).await;
+        assert_eq!(outcome, ReceiveOutcome::LocalFailure);
+        assert!(outcome.is_retained());
+        {
+            let surv_tree = survivor
+                .treekem_groups
+                .read()
+                .await
+                .get(&stable)
+                .cloned()
+                .context("survivor tree")?;
+            assert_eq!(surv_tree.lock().await.epoch(), start_epoch);
+        }
+
+        // Once the committed KeyPackage bytes arrive, retry installs cleanly.
+        if let Some(group) = survivor.named_groups.write().await.get_mut(&stable) {
+            if let Some(m) = group.members_v2.get_mut(&b_hex) {
+                m.treekem_key_package_b64 = Some(saved_b_b64);
+            }
+        }
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &payload).await,
+            ReceiveOutcome::Applied
+        );
+        let surv_tree = survivor
+            .treekem_groups
+            .read()
+            .await
+            .get(&stable)
+            .cloned()
+            .context("survivor tree")?;
+        assert_eq!(surv_tree.lock().await.epoch(), start_epoch + 1);
+
+        survivor.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_valid_sibling_triggers_fork_quarantine_and_invalid_sibling_does_not() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let mut fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+        let parent = fx.info.clone();
+
+        // Advance receiver's local head to a sibling commit at parent.revision + 1.
+        let mut head = parent.clone();
+        head.roster_revision += 1;
+        head.secret_epoch = start_epoch + 1;
+        head.security_binding = Some(format!("treekem:epoch={}", start_epoch + 1));
+        head.seal_commit(&fx.admin, super::super::super::now_millis_u64() + 5)?;
+        install_treekem_fixture(&survivor, &head, fx.survivor_tree).await?;
+
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+        ])?;
+        let now_ms = super::super::super::now_millis_u64() + 10;
+
+        // Invalid sibling signed by non-admin bystander -> ActorIneligible, NO quarantine.
+        let (_, invalid_sibling) = sign_v2_frame_for(
+            &parent,
+            &fx.bystander,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes.clone(),
+            start_epoch + 1,
+            now_ms,
+        )?;
+        assert_eq!(
+            receive(&survivor, fx.bystander.agent_id(), &invalid_sibling).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::ActorIneligible)
+        );
+        assert!(quarantine_of(&survivor, &stable).await.is_none());
+
+        // Valid competing sibling signed by admin -> HeadMismatch AND fork quarantine installed.
+        let (sibling_next, valid_sibling) = sign_v2_frame_for(
+            &parent,
+            &fx.admin,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes,
+            start_epoch + 1,
+            now_ms + 1,
+        )?;
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &valid_sibling).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::HeadMismatch)
+        );
+        let marker = quarantine_of(&survivor, &stable)
+            .await
+            .context("fork quarantine installed")?;
+        assert_eq!(marker.state_hash, sibling_next.state_hash);
+
+        survivor.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_behind_evidence_gss_refusal_and_restart_restore() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let survivor = offline_daemon(dir.path(), None).await?;
+        let me = survivor.agent.identity().agent_keypair();
+        let mut fx = build_v2_tree_fixture(me)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_epoch = fx.admin_tree.epoch();
+
+        // Build a valid V2 frame at revision N+2 (ahead of the receiver's head at N).
+        let mut ahead_parent = fx.info.clone();
+        ahead_parent.roster_revision += 1;
+        ahead_parent.seal_commit(&fx.admin, super::super::super::now_millis_u64() + 5)?;
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), fx.target_a_kp.as_slice()),
+            (fx.target_b.agent_id(), fx.target_b_kp.as_slice()),
+        ])?;
+        let now_ms = super::super::super::now_millis_u64() + 10;
+        let (expected_next, ahead_admin_payload) = sign_v2_frame_for(
+            &ahead_parent,
+            &fx.admin,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes.clone(),
+            start_epoch + 1,
+            now_ms,
+        )?;
+        let (_, ahead_bystander_payload) = sign_v2_frame_for(
+            &ahead_parent,
+            &fx.bystander,
+            &[
+                (&fx.target_a, fx.target_a_kp.as_slice()),
+                (&fx.target_b, fx.target_b_kp.as_slice()),
+            ],
+            commit_bytes,
+            start_epoch + 1,
+            now_ms + 1,
+        )?;
+
+        install_treekem_fixture(&survivor, &fx.info, fx.survivor_tree).await?;
+
+        // Behind frame by Active admin is verified head evidence; by non-admin is unverified.
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &ahead_admin_payload).await,
+            ReceiveOutcome::Behind { verified: true }
+        );
+        assert_eq!(
+            receive(&survivor, fx.bystander.agent_id(), &ahead_bystander_payload).await,
+            ReceiveOutcome::Behind { verified: false }
+        );
+
+        // GSS group (no TreeKEM tree) refuses a V2 frame at its head as CryptoPlaneUnsupported.
+        let mut gss_info = ahead_parent.clone();
+        gss_info.secure_plane = x0x::mls::SecureGroupPlane::Gss;
+        {
+            let mut groups = survivor.named_groups.write().await;
+            groups.insert(stable.clone(), gss_info);
+            survivor.treekem_groups.write().await.remove(&stable);
+        }
+        assert_eq!(
+            receive(&survivor, fx.admin.agent_id(), &ahead_admin_payload).await,
+            ReceiveOutcome::Refused(ce::CryptoExclusionRefusal::CryptoPlaneUnsupported)
+        );
+
+        // Restart restore: write V2 frame to durable .celog, restart daemon, verify ensure_restored
+        // restores it into the stash with actor/group/revision intact.
+        let frame_arc = Arc::new(ahead_admin_payload.clone());
+        let written = replay_log::write_received(
+            &survivor,
+            replay_log::CE_EXTENSION,
+            held,
+            &stable,
+            (expected_next.state_revision, &expected_next.state_hash),
+            &frame_arc,
+        )
+        .await;
+        assert!(written);
+        survivor.agent.shutdown().await;
+        drop(survivor);
+
+        let restarted = offline_daemon(dir.path(), None).await?;
+        ensure_restored(&restarted).await;
+        let ahead = restarted
+            .revocation_evictions
+            .inner
+            .lock()
+            .await
+            .ce
+            .stash
+            .ahead(&stable, fx.info.state_revision);
+        assert!(
+            ahead,
+            "restored V2 frame must re-enter stash as head evidence"
+        );
+
+        // rebuild_catchup_log handles a shared V2 frame across two completed target rows.
+        let mut store = ObligationStore::new();
+        for target_id in [fx.target_a.agent_id(), fx.target_b.agent_id()] {
+            let key = EvictionKey {
+                stable_group_id: stable.clone(),
+                target: *target_id.as_bytes(),
+            };
+            store.intake(
+                &key,
+                x0x::groups::eviction::EvictionTrigger::SelfLeave {
+                    commit_hash: ahead_parent.state_hash.clone(),
+                },
+                Some("inc"),
+                1,
+                [0xBB; 16],
+            );
+            if let Some(row) = store.get_mut(&key) {
+                row.phase = Phase::Complete;
+                row.outgoing_event = Some(ahead_admin_payload.clone());
+            }
+        }
+        let mut ce_state = CeState::default();
+        rebuild_catchup_log(
+            &[(stable.clone(), expected_next.clone())],
+            &store,
+            &mut ce_state,
+        );
+        let frames = ce_state.catchup_frames(std::slice::from_ref(&stable), fx.info.state_revision);
+        assert_eq!(
+            frames.len(),
+            1,
+            "shared V2 frame across two rows must deduplicate in catch-up log"
+        );
+
         restarted.agent.shutdown().await;
         Ok(())
     }

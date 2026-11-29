@@ -35,12 +35,35 @@ use crate::identity::AgentKeypair;
 /// The typed direct-message prefix of a `CryptoExclusionV1` frame.
 pub const CRYPTO_EXCLUSION_PREFIX: &[u8] = b"X0XCE1";
 
-/// The outer agent-signature domain.
+/// The typed direct-message prefix of a multi-target `CryptoExclusionV2`
+/// frame (#2196). The carrier picks the required receiver capability bit from
+/// this prefix (`crypto_exclusion_v2`, bit 24), not `crypto_exclusion_v1`
+/// (bit 5).
+pub const CRYPTO_EXCLUSION_V2_PREFIX: &[u8] = b"X0XCE2";
+
+/// The outer agent-signature domain of a `CryptoExclusionV1` frame.
 pub const CRYPTO_EXCLUSION_SIGNATURE_DOMAIN: &[u8] = b"x0x.crypto-exclusion.v1";
+
+/// The outer agent-signature domain of a `CryptoExclusionV2` frame (#2196).
+pub const CRYPTO_EXCLUSION_V2_SIGNATURE_DOMAIN: &[u8] = b"x0x.crypto-exclusion.v2";
+
+/// Minimum number of targets in a `CryptoExclusionV2` batch (single targets
+/// stay on `CryptoExclusionV1`).
+pub const CRYPTO_EXCLUSION_V2_MIN_TARGETS: usize = 2;
+
+/// Maximum number of targets in a single `CryptoExclusionV2` batch (#2196).
+pub const CRYPTO_EXCLUSION_V2_MAX_TARGETS: usize = 16;
 
 /// The domain of the removal-proof hash (§4 "roster-removal/self-leave
 /// proof hash").
 pub const REMOVAL_PROOF_DOMAIN: &[u8] = b"x0x.crypto-exclusion.removal-proof.v1";
+
+/// Whether `payload` carries either a `CryptoExclusionV1` (`X0XCE1`) or
+/// `CryptoExclusionV2` (`X0XCE2`) frame.
+#[must_use]
+pub fn is_crypto_exclusion_payload(payload: &[u8]) -> bool {
+    payload.starts_with(CRYPTO_EXCLUSION_PREFIX) || payload.starts_with(CRYPTO_EXCLUSION_V2_PREFIX)
+}
 
 /// The frozen v1 mirror of the signed [`GroupStateCommit`] header. It is a
 /// separate type so that a later change to the commit's serde shape cannot
@@ -174,6 +197,156 @@ pub struct SignedCryptoExclusionV1 {
     pub body: CryptoExclusionBodyV1,
     /// ML-DSA-65 signature by `body.actor` over [`signable_bytes`].
     pub signature: Vec<u8>,
+}
+
+/// One already-Removed target in a multi-target `CryptoExclusionV2` batch
+/// (#2196).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CryptoExclusionTargetV2 {
+    /// The already-Removed target (raw agent ID).
+    pub target: [u8; 32],
+    /// [`removal_proof_hash`] of the target's committed Removed entry.
+    pub removal_proof_hash: [u8; 32],
+    /// The committed `treekem_key_package_hash` of the target's retained leaf.
+    pub leaf_key_package_hash: String,
+}
+
+/// The frozen v2 `CryptoExclusionV2` body (#2196): one TreeKEM `remove_members`
+/// commit excluding 2..=16 already-Removed targets together so no removed leaf
+/// receives key material from an intermediate commit. Field order is the
+/// postcard layout; a later layout needs a new prefix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CryptoExclusionBodyV2 {
+    /// The group's stable ID.
+    pub stable_group_id: String,
+    /// The signing admin (raw agent ID).
+    pub actor: [u8; 32],
+    /// The already-Removed targets, strictly ascending by `target` (2..=16
+    /// entries, distinct agent IDs, distinct non-empty leaf KeyPackage hashes).
+    pub targets: Vec<CryptoExclusionTargetV2>,
+    /// The parent head (`state_hash`) this exclusion extends.
+    pub prior_head: String,
+    /// The parent `state_revision`.
+    pub prior_revision: u64,
+    /// The `state_revision` after the exclusion (`prior_revision + 1`).
+    pub next_revision: u64,
+    /// The roster revision after the exclusion (adopted, never lowered).
+    pub roster_revision: u64,
+    /// The single TreeKEM commit bytes produced by `remove_members`.
+    pub treekem_commit: Vec<u8>,
+    /// The TreeKEM epoch after the commit (`parent_epoch + 1`).
+    pub next_epoch: u64,
+    /// The signed `GroupStateCommit` of the exclusion.
+    pub commit: CommitHeaderV1,
+}
+
+/// A signed `CryptoExclusionV2` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedCryptoExclusionV2 {
+    /// The body.
+    pub body: CryptoExclusionBodyV2,
+    /// ML-DSA-65 signature by `body.actor` over [`signable_bytes_v2`].
+    pub signature: Vec<u8>,
+}
+
+/// A signed crypto-only exclusion frame of either body version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CryptoExclusionFrame {
+    /// A single-target `CryptoExclusionV1` (`X0XCE1`).
+    V1(SignedCryptoExclusionV1),
+    /// A multi-target TreeKEM `CryptoExclusionV2` (`X0XCE2`).
+    V2(SignedCryptoExclusionV2),
+}
+
+impl CryptoExclusionFrame {
+    /// The group's stable ID.
+    #[must_use]
+    pub fn stable_group_id(&self) -> &str {
+        match self {
+            Self::V1(frame) => &frame.body.stable_group_id,
+            Self::V2(frame) => &frame.body.stable_group_id,
+        }
+    }
+
+    /// The signing admin's raw agent ID.
+    #[must_use]
+    pub fn actor(&self) -> [u8; 32] {
+        match self {
+            Self::V1(frame) => frame.body.actor,
+            Self::V2(frame) => frame.body.actor,
+        }
+    }
+
+    /// The parent head (`state_hash`).
+    #[must_use]
+    pub fn prior_head(&self) -> &str {
+        match self {
+            Self::V1(frame) => &frame.body.prior_head,
+            Self::V2(frame) => &frame.body.prior_head,
+        }
+    }
+
+    /// The parent `state_revision`.
+    #[must_use]
+    pub fn prior_revision(&self) -> u64 {
+        match self {
+            Self::V1(frame) => frame.body.prior_revision,
+            Self::V2(frame) => frame.body.prior_revision,
+        }
+    }
+
+    /// The `state_revision` after the exclusion.
+    #[must_use]
+    pub fn next_revision(&self) -> u64 {
+        match self {
+            Self::V1(frame) => frame.body.next_revision,
+            Self::V2(frame) => frame.body.next_revision,
+        }
+    }
+
+    /// The roster revision after the exclusion.
+    #[must_use]
+    pub fn roster_revision(&self) -> u64 {
+        match self {
+            Self::V1(frame) => frame.body.roster_revision,
+            Self::V2(frame) => frame.body.roster_revision,
+        }
+    }
+
+    /// The embedded commit header.
+    #[must_use]
+    pub fn commit(&self) -> &CommitHeaderV1 {
+        match self {
+            Self::V1(frame) => &frame.body.commit,
+            Self::V2(frame) => &frame.body.commit,
+        }
+    }
+
+    /// Whether this frame names `target` as an excluded target.
+    #[must_use]
+    pub fn contains_target(&self, target: &[u8; 32]) -> bool {
+        match self {
+            Self::V1(frame) => frame.body.target == *target,
+            Self::V2(frame) => frame
+                .body
+                .targets
+                .iter()
+                .any(|entry| entry.target == *target),
+        }
+    }
+
+    /// The rotated GSS secret epoch when this is a GSS V1 frame; `None` for
+    /// TreeKEM V1 and all V2 frames.
+    #[must_use]
+    pub fn gss_epoch(&self) -> Option<u64> {
+        match self {
+            Self::V1(frame) => match frame.body.crypto {
+                CryptoExclusionCryptoV1::Gss { next_secret_epoch } => Some(next_secret_epoch),
+                CryptoExclusionCryptoV1::TreeKem { .. } => None,
+            },
+            Self::V2(_) => None,
+        }
+    }
 }
 
 /// Why a frame or an exclusion is refused. The `snake_case` names are the
@@ -674,6 +847,273 @@ pub fn validate_against_parent(
     }
 }
 
+/// The bytes the outer signature covers for a `CryptoExclusionV2` frame:
+/// [`CRYPTO_EXCLUSION_V2_SIGNATURE_DOMAIN`], then the length-prefixed
+/// canonical postcard body.
+///
+/// # Errors
+///
+/// Returns the postcard error when encoding fails.
+pub fn signable_bytes_v2(body: &CryptoExclusionBodyV2) -> Result<Vec<u8>, postcard::Error> {
+    let encoded = postcard::to_stdvec(body)?;
+    let mut out = Vec::with_capacity(
+        CRYPTO_EXCLUSION_V2_SIGNATURE_DOMAIN
+            .len()
+            .saturating_add(8)
+            .saturating_add(encoded.len()),
+    );
+    out.extend_from_slice(CRYPTO_EXCLUSION_V2_SIGNATURE_DOMAIN);
+    out.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+    out.extend_from_slice(&encoded);
+    Ok(out)
+}
+
+/// Sign a `CryptoExclusionBodyV2` with the actor's agent key.
+///
+/// # Errors
+///
+/// Returns [`CryptoExclusionRefusal::ActorIneligible`] when the keypair is
+/// not the body's actor, [`CryptoExclusionRefusal::Malformed`] when the
+/// body does not encode and [`CryptoExclusionRefusal::BadSignature`] when
+/// signing fails.
+pub fn sign_v2(
+    body: CryptoExclusionBodyV2,
+    keypair: &AgentKeypair,
+) -> Result<SignedCryptoExclusionV2, CryptoExclusionRefusal> {
+    if keypair.agent_id().as_bytes() != &body.actor {
+        return Err(CryptoExclusionRefusal::ActorIneligible);
+    }
+    let bytes = signable_bytes_v2(&body).map_err(|_| CryptoExclusionRefusal::Malformed)?;
+    let signature = sign_with_ml_dsa(keypair.secret_key(), &bytes)
+        .map_err(|_| CryptoExclusionRefusal::BadSignature)?;
+    Ok(SignedCryptoExclusionV2 {
+        body,
+        signature: signature.as_bytes().to_vec(),
+    })
+}
+
+/// Encode a signed `CryptoExclusionV2` frame as a direct-message payload
+/// prefixed with [`CRYPTO_EXCLUSION_V2_PREFIX`] (`X0XCE2`).
+///
+/// # Errors
+///
+/// Returns the postcard error when encoding fails.
+pub fn encode_frame_v2(frame: &SignedCryptoExclusionV2) -> Result<Vec<u8>, postcard::Error> {
+    let mut out = CRYPTO_EXCLUSION_V2_PREFIX.to_vec();
+    out.extend(postcard::to_stdvec(frame)?);
+    Ok(out)
+}
+
+/// Decode a `CryptoExclusionV2` frame with exact consumption. Checks shape
+/// only; call [`verify_signatures_v2`] and [`validate_against_parent_v2`]
+/// before any use.
+///
+/// # Errors
+///
+/// Returns [`CryptoExclusionRefusal::WrongPrefix`] or
+/// [`CryptoExclusionRefusal::Malformed`].
+pub fn decode_frame_v2(payload: &[u8]) -> Result<SignedCryptoExclusionV2, CryptoExclusionRefusal> {
+    let body = payload
+        .strip_prefix(CRYPTO_EXCLUSION_V2_PREFIX)
+        .ok_or(CryptoExclusionRefusal::WrongPrefix)?;
+    let (frame, rest) = postcard::take_from_bytes::<SignedCryptoExclusionV2>(body)
+        .map_err(|_| CryptoExclusionRefusal::Malformed)?;
+    if !rest.is_empty() {
+        return Err(CryptoExclusionRefusal::Malformed);
+    }
+    Ok(frame)
+}
+
+/// Decode either a `CryptoExclusionV1` (`X0XCE1`) or `CryptoExclusionV2`
+/// (`X0XCE2`) frame strictly by its wire prefix.
+///
+/// # Errors
+///
+/// Returns [`CryptoExclusionRefusal::WrongPrefix`] or
+/// [`CryptoExclusionRefusal::Malformed`].
+pub fn decode_any_frame(payload: &[u8]) -> Result<CryptoExclusionFrame, CryptoExclusionRefusal> {
+    if payload.starts_with(CRYPTO_EXCLUSION_PREFIX) {
+        decode_frame(payload).map(CryptoExclusionFrame::V1)
+    } else if payload.starts_with(CRYPTO_EXCLUSION_V2_PREFIX) {
+        decode_frame_v2(payload).map(CryptoExclusionFrame::V2)
+    } else {
+        Err(CryptoExclusionRefusal::WrongPrefix)
+    }
+}
+
+/// Verify the outer signature and the embedded commit's own signature and
+/// structure for a `CryptoExclusionV2` frame.
+///
+/// # Errors
+///
+/// Returns [`CryptoExclusionRefusal::BadSignature`] or
+/// [`CryptoExclusionRefusal::Malformed`].
+pub fn verify_signatures_v2(frame: &SignedCryptoExclusionV2) -> Result<(), CryptoExclusionRefusal> {
+    let body = &frame.body;
+    let commit = body.commit.to_commit();
+    commit
+        .verify_structure()
+        .map_err(|_| CryptoExclusionRefusal::BadSignature)?;
+    if commit.committed_by != hex::encode(body.actor) {
+        return Err(CryptoExclusionRefusal::BadSignature);
+    }
+    let key_bytes =
+        hex::decode(&commit.signer_public_key).map_err(|_| CryptoExclusionRefusal::BadSignature)?;
+    let key =
+        MlDsaPublicKey::from_bytes(&key_bytes).map_err(|_| CryptoExclusionRefusal::BadSignature)?;
+    let signature = MlDsaSignature::from_bytes(&frame.signature)
+        .map_err(|_| CryptoExclusionRefusal::BadSignature)?;
+    let bytes = signable_bytes_v2(body).map_err(|_| CryptoExclusionRefusal::Malformed)?;
+    verify_with_ml_dsa(&key, &bytes, &signature).map_err(|_| CryptoExclusionRefusal::BadSignature)
+}
+
+/// Validate the structural invariants of a `CryptoExclusionV2` target list:
+/// count within `2..=16`, strictly ascending by raw `target` agent ID (no
+/// duplicates), non-empty and pairwise distinct `leaf_key_package_hash` values.
+///
+/// # Errors
+///
+/// Returns [`CryptoExclusionRefusal::Malformed`] or
+/// [`CryptoExclusionRefusal::LeafMismatch`].
+pub fn check_targets_v2(targets: &[CryptoExclusionTargetV2]) -> Result<(), CryptoExclusionRefusal> {
+    if !(CRYPTO_EXCLUSION_V2_MIN_TARGETS..=CRYPTO_EXCLUSION_V2_MAX_TARGETS).contains(&targets.len())
+    {
+        return Err(CryptoExclusionRefusal::Malformed);
+    }
+    for pair in targets.windows(2) {
+        if pair[0].target >= pair[1].target {
+            return Err(CryptoExclusionRefusal::Malformed);
+        }
+    }
+    let mut seen_leaves = std::collections::BTreeSet::new();
+    for entry in targets {
+        if entry.leaf_key_package_hash.is_empty() {
+            return Err(CryptoExclusionRefusal::Malformed);
+        }
+        if !seen_leaves.insert(entry.leaf_key_package_hash.as_str()) {
+            return Err(CryptoExclusionRefusal::LeafMismatch);
+        }
+    }
+    Ok(())
+}
+
+/// ADR 0110 §2 head-evidence checks for a `CryptoExclusionV2` frame that does
+/// not chain on `latest` yet.
+///
+/// # Errors
+///
+/// Returns the [`CryptoExclusionRefusal`] of the first check that fails.
+pub fn check_ahead_v2(
+    body: &CryptoExclusionBodyV2,
+    latest: &GroupInfo,
+) -> Result<(), CryptoExclusionRefusal> {
+    if body.stable_group_id != latest.stable_group_id()
+        || body.commit.group_id != latest.stable_group_id()
+    {
+        return Err(CryptoExclusionRefusal::GroupMismatch);
+    }
+    if latest.secure_plane != crate::mls::SecureGroupPlane::TreeKem {
+        return Err(CryptoExclusionRefusal::CryptoPlaneUnsupported);
+    }
+    check_targets_v2(&body.targets)?;
+    if body.targets.iter().any(|entry| entry.target == body.actor)
+        || !latest
+            .members_v2
+            .get(&hex::encode(body.actor))
+            .is_some_and(|member| {
+                member.state == GroupMemberState::Active && member.role.at_least(GroupRole::Admin)
+            })
+    {
+        return Err(CryptoExclusionRefusal::ActorIneligible);
+    }
+    for entry in &body.targets {
+        let target_hex = hex::encode(entry.target);
+        if !latest.members_v2.contains_key(&target_hex)
+            || latest.join_seat_key_marker_only(&target_hex)
+        {
+            return Err(CryptoExclusionRefusal::TargetNotRemoved);
+        }
+    }
+    Ok(())
+}
+
+/// The receiver's L4 checks for a `CryptoExclusionV2` frame against its
+/// current verified parent state (#2196). TreeKEM-only; checks all 2..=16
+/// targets, removal proofs, leaf hashes, commit-bound security binding, and
+/// actor/group invariants. The caller still validates the TreeKEM commit's
+/// removal set against its tree before applying it.
+///
+/// # Errors
+///
+/// Returns the first failed check.
+pub fn validate_against_parent_v2(
+    body: &CryptoExclusionBodyV2,
+    parent: &GroupInfo,
+    current_epoch: u64,
+    is_actor_revoked: impl Fn(&[u8; 32]) -> bool,
+) -> Result<(), CryptoExclusionRefusal> {
+    if body.stable_group_id != parent.stable_group_id()
+        || body.commit.group_id != parent.stable_group_id()
+    {
+        return Err(CryptoExclusionRefusal::GroupMismatch);
+    }
+    if parent.withdrawn || parent.fork_quarantine.is_some() || body.commit.withdrawn {
+        return Err(CryptoExclusionRefusal::GroupContained);
+    }
+    check_targets_v2(&body.targets)?;
+    if body.treekem_commit.is_empty() {
+        return Err(CryptoExclusionRefusal::Malformed);
+    }
+    if body.prior_head != parent.state_hash
+        || body.prior_revision != parent.state_revision
+        || body.commit.prev_state_hash.as_deref() != Some(parent.state_hash.as_str())
+    {
+        return Err(CryptoExclusionRefusal::HeadMismatch);
+    }
+    if body.next_revision != parent.state_revision.saturating_add(1)
+        || body.commit.revision != body.next_revision
+    {
+        return Err(CryptoExclusionRefusal::RevisionMismatch);
+    }
+    let actor_hex = hex::encode(body.actor);
+    if body.targets.iter().any(|entry| entry.target == body.actor)
+        || is_actor_revoked(&body.actor)
+        || !parent.members_v2.get(&actor_hex).is_some_and(|member| {
+            member.state == GroupMemberState::Active && member.role.at_least(GroupRole::Admin)
+        })
+    {
+        return Err(CryptoExclusionRefusal::ActorIneligible);
+    }
+    if parent.secure_plane != crate::mls::SecureGroupPlane::TreeKem {
+        return Err(CryptoExclusionRefusal::CryptoPlaneUnsupported);
+    }
+    for entry in &body.targets {
+        let target_hex = hex::encode(entry.target);
+        let Some(target) = parent.members_v2.get(&target_hex) else {
+            return Err(CryptoExclusionRefusal::TargetNotRemoved);
+        };
+        if target.state != GroupMemberState::Removed {
+            return Err(CryptoExclusionRefusal::TargetNotRemoved);
+        }
+        if removal_proof_for(parent, &target_hex) != Some(entry.removal_proof_hash) {
+            return Err(CryptoExclusionRefusal::RemovalProofMismatch);
+        }
+        if target.treekem_key_package_hash.as_deref() != Some(entry.leaf_key_package_hash.as_str())
+        {
+            return Err(CryptoExclusionRefusal::LeafMismatch);
+        }
+    }
+    crate::groups::state_commit::enforce_last_admin_invariant(&parent.members_v2, false)
+        .map_err(|_| CryptoExclusionRefusal::LastAdminInvariant)?;
+    if body.next_epoch != current_epoch.saturating_add(1)
+        || body.commit.security_binding.as_deref()
+            != Some(treekem_binding(body.next_epoch, &body.treekem_commit).as_str())
+    {
+        return Err(CryptoExclusionRefusal::EpochMismatch);
+    }
+    Ok(())
+}
+
 /// The D76 hold rule (§4 L253, §6 "Hold"): the survivors whose current
 /// verified advert lacks `crypto_exclusion_v1` (`Some(false)`). Unknown or
 /// expired support (`None`) and offline survivors do not hold the commit;
@@ -1072,5 +1512,257 @@ mod tests {
         assert_ne!(base, removal_proof_hash("g", "t", Some("a"), Some("kp")));
         assert_ne!(base, removal_proof_hash("g", "t", Some("t"), Some("kp2")));
         assert_eq!(base, removal_proof_hash("g", "t", Some("t"), Some("kp")));
+    }
+
+    // ─── #2196: CryptoExclusionV2 pure unit tests ──────────────────────
+
+    fn treekem_group_multi(admin: &AgentKeypair, targets: &[([u8; 32], &str)]) -> GroupInfo {
+        let mut info = GroupInfo::new(
+            "g-v2".to_string(),
+            "d".to_string(),
+            admin.agent_id(),
+            "cd".repeat(16),
+        );
+        info.secure_plane = crate::mls::SecureGroupPlane::TreeKem;
+        for (target, kp_hash) in targets {
+            let target_hex = hex::encode(target);
+            let mut member = GroupMember::new_member(
+                target_hex.clone(),
+                None,
+                Some(hex::encode(admin.agent_id().as_bytes())),
+                1,
+            );
+            member.treekem_key_package_hash = Some((*kp_hash).to_string());
+            info.members_v2.insert(target_hex.clone(), member);
+            info.remove_member(&target_hex, Some(target_hex.clone()));
+        }
+        info.seal_commit(admin, 1).expect("seal parent");
+        info
+    }
+
+    fn body_v2_for(
+        info: &GroupInfo,
+        admin: &AgentKeypair,
+        targets: &[([u8; 32], &str)],
+        current_epoch: u64,
+    ) -> CryptoExclusionBodyV2 {
+        let commit_bytes = b"treekem-multi-remove-commit".to_vec();
+        let next_epoch = current_epoch + 1;
+        let mut next = info.clone();
+        next.secret_epoch = next_epoch;
+        next.security_binding = Some(treekem_binding(next_epoch, &commit_bytes));
+        let commit = next.seal_commit(admin, 2).expect("seal v2");
+        let mut target_entries: Vec<CryptoExclusionTargetV2> = targets
+            .iter()
+            .map(|(target, kp_hash)| CryptoExclusionTargetV2 {
+                target: *target,
+                removal_proof_hash: removal_proof_for(info, &hex::encode(target))
+                    .expect("removed target"),
+                leaf_key_package_hash: (*kp_hash).to_string(),
+            })
+            .collect();
+        target_entries.sort_by_key(|entry| entry.target);
+        CryptoExclusionBodyV2 {
+            stable_group_id: info.stable_group_id().to_string(),
+            actor: *admin.agent_id().as_bytes(),
+            targets: target_entries,
+            prior_head: info.state_hash.clone(),
+            prior_revision: info.state_revision,
+            next_revision: commit.revision,
+            roster_revision: next.roster_revision,
+            treekem_commit: commit_bytes,
+            next_epoch,
+            commit: CommitHeaderV1::from(&commit),
+        }
+    }
+
+    #[test]
+    fn v2_round_trips_and_separates_prefixes_and_capabilities() {
+        let admin = keypair();
+        let targets = [([1u8; 32], "kp-1"), ([2u8; 32], "kp-2")];
+        let info = treekem_group_multi(&admin, &targets);
+        let body = body_v2_for(&info, &admin, &targets, 3);
+        let frame = sign_v2(body, &admin).expect("sign v2");
+        let bytes = encode_frame_v2(&frame).expect("encode v2");
+
+        assert!(bytes.starts_with(CRYPTO_EXCLUSION_V2_PREFIX));
+        assert!(is_crypto_exclusion_payload(&bytes));
+        assert_eq!(
+            crate::dm::CapabilityRegistry::required_for_payload(&bytes),
+            Some((
+                crate::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+                "crypto_exclusion_v2"
+            ))
+        );
+        assert_eq!(crate::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2, 1 << 24);
+        assert!(crate::dm::CapabilityRegistry::current()
+            .supports(crate::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2));
+
+        let decoded = decode_frame_v2(&bytes).expect("decode v2");
+        assert_eq!(decoded, frame);
+        assert_eq!(
+            decode_any_frame(&bytes).expect("decode any"),
+            CryptoExclusionFrame::V2(frame.clone())
+        );
+        verify_signatures_v2(&decoded).expect("verify v2");
+        validate_against_parent_v2(&decoded.body, &info, 3, |_| false).expect("valid v2");
+
+        // Cross-prefix isolation: V1 decoder rejects V2 bytes and vice versa.
+        assert_eq!(
+            decode_frame(&bytes),
+            Err(CryptoExclusionRefusal::WrongPrefix)
+        );
+        let mut swapped = CRYPTO_EXCLUSION_PREFIX.to_vec();
+        swapped.extend_from_slice(&bytes[CRYPTO_EXCLUSION_V2_PREFIX.len()..]);
+        assert_eq!(
+            decode_frame(&swapped),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+        assert_eq!(
+            decode_any_frame(&swapped),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // Trailing bytes rejected.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_frame_v2(&trailing),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+    }
+
+    #[test]
+    fn v2_enforces_target_bounds_ordering_uniqueness_and_signature_binding() {
+        let admin = keypair();
+        let targets = [([1u8; 32], "kp-1"), ([2u8; 32], "kp-2")];
+        let info = treekem_group_multi(&admin, &targets);
+        let good = body_v2_for(&info, &admin, &targets, 4);
+
+        // Fewer than 2 targets rejected (single targets stay on V1).
+        let mut one = good.clone();
+        one.targets.truncate(1);
+        assert_eq!(
+            validate_against_parent_v2(&one, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // More than 16 targets rejected.
+        let mut seventeen = Vec::new();
+        for i in 1u8..=17 {
+            seventeen.push(CryptoExclusionTargetV2 {
+                target: [i; 32],
+                removal_proof_hash: [i; 32],
+                leaf_key_package_hash: format!("kp-{i}"),
+            });
+        }
+        assert_eq!(
+            check_targets_v2(&seventeen),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+        assert!(check_targets_v2(&seventeen[..16]).is_ok());
+
+        // Unsorted targets rejected.
+        let mut unsorted = good.clone();
+        unsorted.targets.reverse();
+        assert_eq!(
+            validate_against_parent_v2(&unsorted, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // Duplicate target agent rejected.
+        let mut dup = good.clone();
+        dup.targets[1].target = dup.targets[0].target;
+        assert_eq!(
+            validate_against_parent_v2(&dup, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // Duplicate leaf hash across distinct targets rejected.
+        let mut dup_leaf = good.clone();
+        dup_leaf.targets[1].leaf_key_package_hash =
+            dup_leaf.targets[0].leaf_key_package_hash.clone();
+        assert_eq!(
+            validate_against_parent_v2(&dup_leaf, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::LeafMismatch)
+        );
+
+        // Empty leaf hash rejected.
+        let mut empty_leaf = good.clone();
+        empty_leaf.targets[0].leaf_key_package_hash.clear();
+        assert_eq!(
+            validate_against_parent_v2(&empty_leaf, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // Empty TreeKEM commit rejected.
+        let mut empty_commit = good.clone();
+        empty_commit.treekem_commit.clear();
+        assert_eq!(
+            validate_against_parent_v2(&empty_commit, &info, 4, |_| false),
+            Err(CryptoExclusionRefusal::Malformed)
+        );
+
+        // Tampered signed body fails outer signature verification.
+        let mut signed = sign_v2(good, &admin).expect("sign v2");
+        signed.body.next_epoch += 1;
+        assert_eq!(
+            verify_signatures_v2(&signed),
+            Err(CryptoExclusionRefusal::BadSignature)
+        );
+    }
+
+    #[test]
+    fn v2_rejects_non_treekem_revoked_actor_active_target_bad_proof_and_wrong_epoch() {
+        let admin = keypair();
+        let targets = [([3u8; 32], "kp-3"), ([4u8; 32], "kp-4")];
+        let info = treekem_group_multi(&admin, &targets);
+        let good = body_v2_for(&info, &admin, &targets, 2);
+
+        // Non-TreeKEM plane refused (both validate_against_parent_v2 and check_ahead_v2).
+        let mut gss_info = info.clone();
+        gss_info.secure_plane = crate::mls::SecureGroupPlane::Gss;
+        assert_eq!(
+            validate_against_parent_v2(&good, &gss_info, 2, |_| false),
+            Err(CryptoExclusionRefusal::CryptoPlaneUnsupported)
+        );
+        assert_eq!(
+            check_ahead_v2(&good, &gss_info),
+            Err(CryptoExclusionRefusal::CryptoPlaneUnsupported)
+        );
+
+        // Revoked actor refused.
+        let actor = good.actor;
+        assert_eq!(
+            validate_against_parent_v2(&good, &info, 2, |id| *id == actor),
+            Err(CryptoExclusionRefusal::ActorIneligible)
+        );
+
+        // Active target refused.
+        let mut active_info = info.clone();
+        if let Some(m) = active_info.members_v2.get_mut(&hex::encode([4u8; 32])) {
+            m.state = GroupMemberState::Active;
+        }
+        assert_eq!(
+            validate_against_parent_v2(&good, &active_info, 2, |_| false),
+            Err(CryptoExclusionRefusal::TargetNotRemoved)
+        );
+
+        // Bad removal proof refused.
+        let mut bad_proof = good.clone();
+        bad_proof.targets[1].removal_proof_hash[0] ^= 0xff;
+        assert_eq!(
+            validate_against_parent_v2(&bad_proof, &info, 2, |_| false),
+            Err(CryptoExclusionRefusal::RemovalProofMismatch)
+        );
+
+        // Wrong epoch refused.
+        assert_eq!(
+            validate_against_parent_v2(&good, &info, 5, |_| false),
+            Err(CryptoExclusionRefusal::EpochMismatch)
+        );
+
+        // check_ahead_v2 accepts valid TreeKEM future frame with standing actor & known targets.
+        assert!(check_ahead_v2(&good, &info).is_ok());
     }
 }

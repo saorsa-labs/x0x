@@ -38,10 +38,10 @@ pub const MAX_COMPACT_RECORDS_PER_GROUP: usize = 4096;
 /// catch-up after a restart, newest first. Older rows drop the frame.
 pub const MAX_REPLAY_FRAMES_PER_GROUP: usize = 16;
 
-/// Whether `bytes` is a crypto-only exclusion frame (`X0XCE1`): the one
-/// saved event a completed row keeps as replay evidence.
+/// Whether `bytes` is a crypto-only exclusion frame (`X0XCE1` or `X0XCE2`):
+/// the one saved event a completed row keeps as replay evidence.
 fn is_replay_frame(bytes: &[u8]) -> bool {
-    bytes.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX)
+    crate::groups::crypto_exclusion::is_crypto_exclusion_payload(bytes)
 }
 
 // ─── Timing (D69, D73) ─────────────────────────────────────────────────────

@@ -229,6 +229,15 @@ impl CapabilityRegistry {
     /// place of a needed V2.
     pub const OWNER_RECOVERY_V2: u64 = 1 << 23;
 
+    /// #2196 (ADR 0110 §2/§5, David's approval of 29 Nov 2026): verifies and
+    /// applies the multi-target `CryptoExclusionV2` frame (`X0XCE2`), whose
+    /// single TreeKEM `remove_members` commit removes 2..=16 already-Removed
+    /// leaves together so no removed leaf receives intermediate epoch keys.
+    /// Bit 24, the next free bit. Follows ADR 0110 D76 rollout: a survivor
+    /// whose current verified advert lacks bit 24 holds a V2 batch; single-
+    /// target exclusions stay on `CRYPTO_EXCLUSION_V1` (bit 5).
+    pub const CRYPTO_EXCLUSION_V2: u64 = 1 << 24;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -255,7 +264,8 @@ impl CapabilityRegistry {
                 | Self::SHARE_GRANT_NAMES_V1
                 | Self::ROSTER_ONLY_BAN_V1
                 | Self::REMOVAL_COMMIT_BINDING_V1
-                | Self::OWNER_RECOVERY_V2,
+                | Self::OWNER_RECOVERY_V2
+                | Self::CRYPTO_EXCLUSION_V2,
         }
     }
 
@@ -304,6 +314,8 @@ impl CapabilityRegistry {
             Some((Self::EVICTION_HANDOFF_V1, "eviction_handoff_v1"))
         } else if payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX) {
             Some((Self::CRYPTO_EXCLUSION_V1, "crypto_exclusion_v1"))
+        } else if payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_PREFIX) {
+            Some((Self::CRYPTO_EXCLUSION_V2, "crypto_exclusion_v2"))
         } else if payload.starts_with(crate::groups::recovery::GROUP_RECOVERY_PREFIX) {
             Some((Self::GROUP_TERMINAL_ATTEST_V1, "group_terminal_attest_v1"))
         } else if payload.starts_with(crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX) {

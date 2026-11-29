@@ -68,7 +68,7 @@
       "revision": 1,
       "path": "A09-r01-group-encryption-and-key-changes.md",
       "title": "Group Encryption and Key Changes",
-      "sha256": "1b4553cad75cba14641e61630c69299d442ba22c37861c372f38f1a459d13c5a"
+      "sha256": "4888a9f21febcea16913b03ce72c6d7e9eb4fd219c7b3c9f9862b6768d4afef4"
     },
     {
       "id": "A10",
@@ -110,7 +110,7 @@
       "revision": 1,
       "path": "A15-r01-compatibility-validation-and-decision-rules.md",
       "title": "Compatibility Validation and Decision Rules",
-      "sha256": "de794573f5d7ef81674feb999254d92d5e01dc29cc00da0bff857e343b3a3853"
+      "sha256": "dbec85a5bc8671fcc802ddf5bcafb22bda36e66d427d63b55e1c1a47027d853e"
     }
   ]
 }
