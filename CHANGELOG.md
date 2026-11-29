@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-11-29
+
+### Added
+
+- **Pure-PQC binary V4 `GroupCard`, `GroupPublicMessage`, `GroupCertFetchResponseV4`, and single-signature `MachineAnnouncementV4` (#2263, #2264, Closes #2188, A05/A07 amendments).**
+  - Adds `src/groups/wire_v4.rs` implementing binary `postcard` + selective Deflate V4 codecs for `GroupCard` (`X0XGC4`), `GroupPublicMessage` (`X0XPM4`), and `GroupCertFetchResponseV4` (`X0XCF4`, 7,322 B vs 34,583 B legacy hex-in-JSON — a 78.8% reduction, ~1% above the 7,213 raw ML-DSA-65 bytes), with ADR 0085 exact-body consumption and transparent V4 ingress across daemon history, delegation, webhook, named-group, and seat-cert-fetch routes.
+  - Adds single-signature `MachineAnnouncementV4` (`X0XMA4`), eliminating the redundant 3,309 B V2 base signature carried inside `MachineAnnouncementV3` while sharing unified V3/V4 storm-control deduplication digests and wiring `wire_compat::note_unknown` observability for unknown V4 versions/variants.
+- **Multiplexed Negentropy sync carrier (`X0XNS1`, capability bit 26) and Waku-style Leaf `Filter`/`LightPush` (`X0XFLT`/`X0XLTP`, capability bit 27) (#2265, Closes #2188, A05/A06/A07/A15 amendments).**
+  - Adds `src/negentropy_carrier.rs` wrapping `X0XNEG` range reconciliation in `X0XNS1` `Request`/`Response`/`Close` sessions with isolated initiator (32) and responder (64) pools, per-peer responder caps (4/peer with oldest-idle eviction), fallible `build_storage` (`NamespaceDenied`), ADR 0085 framing, and `wire_compat` unknown-variant detection.
+  - Adds `src/leaf_protocol.rs` implementing Waku-style Leaf `Filter` (`X0XFLT`) and `LightPush` (`X0XLTP`) protocols with Full-role enforcement, bounded subscriber/topic/lease quotas (256 subscribers, 64 topics/leaf, 10–600 s leases), fail-closed 512-peer LightPush rate-limiting (120/min/peer, 2,048/min relay-wide), and request-correlated `LeafRelayClient` requiring at least 2 live Full relays.
+  - Registers `X0XNS1`, `X0XFLT`, and `X0XLTP` in `PRODUCTION_TYPED_DM_PREFIXES`, adds route-gated capability bits 26 (`negentropy_sync_v1`) and 27 (`leaf_filter_lightpush_v1`) with fail-closed `require_payload_capability_at` checks (remaining unadvertised until live daemon routes are enabled).
+
+### Changed
+
+- **Adopt `ant-quic 0.33.0` (`PathStandbyRelayV1` + `PREF64`/NAT64) and `saorsa-gossip 0.7.3` (#2266, A06 amendment).**
+  - Pins `ant-quic = "=0.33.0"` (bringing ADR-021 Phase 4B `PathStandbyRelayV1` `0x50C7`, Phase 4C-1 `PREF64`/NAT64 synthesis, and removing unused direct `x25519-dalek` / `curve25519-dalek` from the default dependency graph) and all eleven `saorsa-gossip-*` crates at `=0.7.3`.
+  - Advances the `#501` controlled-load producer allowlist to crates.io `saorsa-gossip-pubsub 0.7.3` (`dad46f7b2191b48abda97e89011d7a1f20368ec6956192b8b6bfe29bfdce3264`) and refuses superseded `0.7.2`.
+  - Documents `.cargo/audit.toml` policy ignore for `RUSTSEC-2026-0620` (`curve25519-dalek 4.1.3` AVX-512 advisory), which is absent from default features and only present in `Cargo.lock` via the optional `voice` feature (`saorsa-webrtc-core 0.6.1` -> `ant-quic 0.28.0` -> unused `x25519-dalek 2.0.1`).
+
 ## [0.55.0] - 2026-11-29
 
 ### Added
