@@ -35,6 +35,9 @@ pub const GROUP_CARD_V4_PREFIX: &[u8] = b"X0XGC4";
 /// Wire prefix for a binary V4 [`GroupPublicMessage`] frame.
 pub const GROUP_PUBLIC_MESSAGE_V4_PREFIX: &[u8] = b"X0XPM4";
 
+/// Wire prefix for a binary V4 [`GroupCertFetchResponseV4`] frame.
+pub const GROUP_CERT_FETCH_RESPONSE_V4_PREFIX: &[u8] = b"X0XCF4";
+
 /// Current binary V4 group codec version byte.
 pub const GROUP_WIRE_V4_VERSION: u8 = 4;
 
@@ -49,6 +52,12 @@ pub const MAX_GROUP_PUBLIC_MSG_V4_WIRE_BYTES: usize = 256 * 1024;
 
 /// Maximum decompressed size of a V4 [`GroupPublicMessage`] payload (512 KiB).
 pub const MAX_GROUP_PUBLIC_MSG_V4_DECOMPRESSED_BYTES: usize = 512 * 1024;
+
+/// Maximum serialized wire size of a V4 [`GroupCertFetchResponseV4`] frame (32 KiB).
+pub const MAX_GROUP_CERT_FETCH_V4_WIRE_BYTES: usize = 32 * 1024;
+
+/// Maximum decompressed size of a V4 [`GroupCertFetchResponseV4`] payload (64 KiB).
+pub const MAX_GROUP_CERT_FETCH_V4_DECOMPRESSED_BYTES: usize = 64 * 1024;
 
 const ENCODING_RAW: u8 = 0;
 const ENCODING_DEFLATE: u8 = 1;
@@ -462,7 +471,7 @@ impl WireGroupPublicMessageV4 {
     }
 }
 
-fn encode_framed<T: Serialize>(
+pub(crate) fn encode_framed<T: Serialize>(
     prefix: &[u8],
     value: &T,
     max_wire_bytes: usize,
@@ -496,7 +505,7 @@ fn encode_framed<T: Serialize>(
     Ok(out)
 }
 
-fn decode_framed<T: for<'de> Deserialize<'de>>(
+pub(crate) fn decode_framed<T: for<'de> Deserialize<'de>>(
     prefix: &[u8],
     bytes: &[u8],
     max_wire_bytes: usize,
@@ -627,6 +636,60 @@ impl GroupPublicMessage {
             return Self::decode_v4(bytes);
         }
         serde_json::from_slice(bytes).map_err(|e| GroupWireV4Error::Json(e.to_string()))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WireGroupCertFetchResponseV4 {
+    group_id: CompactHex,
+    cert_digest: [u8; 32],
+    cert_bincode: Vec<u8>,
+}
+
+/// Pure-PQC binary V4 (`X0XCF4`) group-scoped roster certificate fetch response.
+///
+/// Replaces the legacy ~34 KiB double-encoded (`base64(json(AgentCertificate))`)
+/// response with a compact ~7.3 KiB `postcard` frame (~79% smaller) carrying the canonical
+/// `bincode(AgentCertificate)` bytes directly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCertFetchResponseV4 {
+    /// Stable group identifier.
+    pub group_id: String,
+    /// `blake3(bincode(cert))` roster-seat certificate digest.
+    pub cert_digest: [u8; 32],
+    /// Canonical `bincode` serialization of the verified [`crate::identity::AgentCertificate`].
+    pub cert_bincode: Vec<u8>,
+}
+
+impl GroupCertFetchResponseV4 {
+    /// Encode into a Pure-PQC binary V4 (`X0XCF4`) frame.
+    pub fn encode_v4(&self) -> Result<Vec<u8>, GroupWireV4Error> {
+        let wire = WireGroupCertFetchResponseV4 {
+            group_id: CompactHex::from_string(&self.group_id),
+            cert_digest: self.cert_digest,
+            cert_bincode: self.cert_bincode.clone(),
+        };
+        encode_framed(
+            GROUP_CERT_FETCH_RESPONSE_V4_PREFIX,
+            &wire,
+            MAX_GROUP_CERT_FETCH_V4_WIRE_BYTES,
+            MAX_GROUP_CERT_FETCH_V4_DECOMPRESSED_BYTES,
+        )
+    }
+
+    /// Strictly decode a binary V4 (`X0XCF4`) certificate fetch response (ADR 0085).
+    pub fn decode_v4(bytes: &[u8]) -> Result<Self, GroupWireV4Error> {
+        let wire: WireGroupCertFetchResponseV4 = decode_framed(
+            GROUP_CERT_FETCH_RESPONSE_V4_PREFIX,
+            bytes,
+            MAX_GROUP_CERT_FETCH_V4_WIRE_BYTES,
+            MAX_GROUP_CERT_FETCH_V4_DECOMPRESSED_BYTES,
+        )?;
+        Ok(Self {
+            group_id: wire.group_id.into_string(),
+            cert_digest: wire.cert_digest,
+            cert_bincode: wire.cert_bincode,
+        })
     }
 }
 
@@ -926,5 +989,123 @@ mod tests {
             huge_card.encode_v4(),
             Err(GroupWireV4Error::DecompressedTooLarge)
         );
+    }
+
+    #[test]
+    fn group_cert_fetch_response_v4_cuts_wire_size_over_75_percent_and_preserves_digest() {
+        let user_kp = crate::identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = AgentKeypair::generate().expect("agent keypair");
+        let cert =
+            crate::identity::AgentCertificate::issue(&user_kp, &agent_kp).expect("issue cert");
+        let cert_bincode = bincode::serialize(&cert).expect("bincode cert");
+        let digest = *blake3::hash(&cert_bincode).as_bytes();
+        let group_id = hex::encode([0x55u8; 32]);
+
+        let legacy_json = serde_json::to_vec(&serde_json::json!({
+            "group_id": group_id,
+            "cert_digest": hex::encode(digest),
+            "cert_json_b64": BASE64_STANDARD.encode(serde_json::to_vec(&cert).expect("cert json")),
+        }))
+        .expect("legacy json");
+
+        let v4 = GroupCertFetchResponseV4 {
+            group_id: group_id.clone(),
+            cert_digest: digest,
+            cert_bincode: cert_bincode.clone(),
+        };
+        let encoded = v4.encode_v4().expect("encode v4 cert fetch");
+        assert!(
+            encoded.len() * 4 < legacy_json.len(),
+            "expected X0XCF4 ({}) < 25% of legacy double-encoded JSON ({})",
+            encoded.len(),
+            legacy_json.len()
+        );
+
+        let decoded = GroupCertFetchResponseV4::decode_v4(&encoded).expect("decode v4");
+        assert_eq!(decoded, v4);
+        assert_eq!(*blake3::hash(&decoded.cert_bincode).as_bytes(), digest);
+
+        let mut trailing = encoded.clone();
+        trailing.push(0x01);
+        assert!(matches!(
+            GroupCertFetchResponseV4::decode_v4(&trailing),
+            Err(GroupWireV4Error::TrailingBytes(_))
+        ));
+    }
+
+    #[test]
+    fn machine_announcement_v4_single_sig_cuts_size_verifies_and_matches_v3_storm_digest() {
+        let machine_kp = crate::identity::MachineKeypair::generate().expect("machine kp");
+        let kem_pk = vec![0x42u8; crate::groups::kem_envelope::KEM_VARIANT.public_key_size()];
+        let addr: std::net::SocketAddr = "203.0.113.42:5483".parse().expect("addr");
+        let placement = vec![(crate::identity::AgentId([0x77u8; 32]), [0x88u8; 32])];
+
+        let mut v4 = crate::MachineAnnouncementV4 {
+            machine_id: machine_kp.machine_id(),
+            machine_public_key: Vec::new(),
+            addresses: vec![addr],
+            announced_at: 1_700_000_123,
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            is_relay: Some(false),
+            is_coordinator: Some(false),
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            machine_kem_public_key: kem_pk.clone(),
+            placement_digests: placement.clone(),
+            move_protocol: 1,
+            machine_signature: Vec::new(),
+        };
+        v4.sign(&machine_kp).expect("sign v4");
+        v4.verify().expect("verify v4");
+
+        let v4_wire = v4.encode_v4().expect("encode v4");
+        let decoded = crate::MachineAnnouncementV4::decode_v4(&v4_wire).expect("decode v4");
+        assert_eq!(decoded, v4);
+        decoded.verify().expect("decoded v4 verifies");
+
+        // Compare against double-signed V3 bincode size: V4 eliminates the 3,309 B base sig.
+        let v3 = crate::MachineAnnouncementV3 {
+            base: crate::MachineAnnouncement {
+                machine_id: v4.machine_id,
+                machine_public_key: v4.machine_public_key.clone(),
+                addresses: v4.addresses.clone(),
+                announced_at: v4.announced_at,
+                machine_signature: vec![0xAAu8; 3_309],
+                nat_type: v4.nat_type.clone(),
+                can_receive_direct: v4.can_receive_direct,
+                is_relay: v4.is_relay,
+                is_coordinator: v4.is_coordinator,
+                reachable_via: v4.reachable_via.clone(),
+                relay_candidates: v4.relay_candidates.clone(),
+            },
+            machine_kem_public_key: kem_pk,
+            placement_digests: placement,
+            move_protocol: 1,
+            machine_signature_v3: v4.machine_signature.clone(),
+        };
+        let v3_wire = bincode::serialize(&v3).expect("bincode v3");
+        assert!(
+            v4_wire.len() + 3_000 < v3_wire.len(),
+            "expected X0XMA4 ({}) to save >3,000 B vs V3 ({})",
+            v4_wire.len(),
+            v3_wire.len()
+        );
+
+        // Tampered field and bad KEM key length must fail verification.
+        let mut tampered = decoded.clone();
+        tampered.announced_at += 1;
+        assert!(tampered.verify().is_err());
+
+        let mut bad_kem = decoded.clone();
+        bad_kem.machine_kem_public_key = vec![0x01; 17];
+        assert!(bad_kem.verify().is_err());
+
+        let mut trailing = v4_wire;
+        trailing.push(0x99);
+        assert!(matches!(
+            crate::MachineAnnouncementV4::decode_v4(&trailing),
+            Err(GroupWireV4Error::TrailingBytes(_))
+        ));
     }
 }

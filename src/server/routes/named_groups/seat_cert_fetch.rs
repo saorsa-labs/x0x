@@ -468,6 +468,30 @@ pub(in crate::server) async fn handle_group_cert_fetch_request(
     true
 }
 
+/// Verify the raw bincode digest, decode `AgentCertificate` with bounded
+/// fixint `reject_trailing_bytes()`, and re-check the canonical digest.
+fn verify_and_decode_v4_cert(
+    cert_bincode: &[u8],
+    expected_digest: &[u8; 32],
+) -> Option<crate::identity::AgentCertificate> {
+    if blake3::hash(cert_bincode).as_bytes() != expected_digest {
+        tracing::debug!("#946: V4 certificate bytes do not hash to claimed digest; dropped");
+        return None;
+    }
+    use bincode::Options as _;
+    let cert = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .with_limit(crate::groups::MAX_GROUP_CERT_FETCH_V4_DECOMPRESSED_BYTES as u64)
+        .reject_trailing_bytes()
+        .deserialize::<crate::identity::AgentCertificate>(cert_bincode)
+        .ok()?;
+    if cert_digest_bincode(&cert) != *expected_digest {
+        tracing::debug!("#946: V4 certificate canonical digest mismatch; dropped");
+        return None;
+    }
+    Some(cert)
+}
+
 /// The requester's response branch: verify the certificate against the
 /// live group's roster seat and OWNER user, then hydrate the seat
 /// DURABLY. A pair that fails any check is dropped — never cached.
@@ -485,37 +509,56 @@ pub(in crate::server) async fn handle_group_cert_fetch_response(
     if !verified {
         return false;
     }
-    let Ok(response) = serde_json::from_slice::<GroupCertFetchResponse>(raw) else {
-        return false;
-    };
-    if !cert_fetch_in_flight(state, &response.cert_digest) {
-        return false;
-    }
-    // Only answers to this node's own in-flight requests reach this line.
-    tracing::info!(
-        group_id = %LogHexId::group(&response.group_id),
-        cert_digest = %LogHexId::new("digest", &response.cert_digest),
-        "#946: group-scoped certificate answer received"
-    );
-    let Ok(cert_json) = base64::engine::general_purpose::STANDARD.decode(&response.cert_json_b64)
-    else {
-        return false;
-    };
-    let Ok(cert) = serde_json::from_slice::<crate::identity::AgentCertificate>(&cert_json) else {
-        return false;
-    };
-    // The certificate must hash to the response's own digest claim.
-    if hex::encode(cert_digest_bincode(&cert)) != response.cert_digest {
-        tracing::debug!("#946: certificate does not hash to the claimed digest; dropped");
-        return false;
-    }
+    let (group_id, cert_digest_hex, cert) =
+        if raw.starts_with(crate::groups::GROUP_CERT_FETCH_RESPONSE_V4_PREFIX) {
+            let Ok(v4) = crate::wire_compat::decode_group_cert_fetch_response_v4_wire(raw) else {
+                return false;
+            };
+            let digest_hex = hex::encode(v4.cert_digest);
+            if !cert_fetch_in_flight(state, &digest_hex) {
+                return false;
+            }
+            tracing::info!(
+                group_id = %LogHexId::group(&v4.group_id),
+                cert_digest = %LogHexId::new("digest", &digest_hex),
+                "#946: group-scoped V4 certificate answer received"
+            );
+            let Some(cert) = verify_and_decode_v4_cert(&v4.cert_bincode, &v4.cert_digest) else {
+                return false;
+            };
+            (v4.group_id, digest_hex, cert)
+        } else {
+            let Ok(response) = serde_json::from_slice::<GroupCertFetchResponse>(raw) else {
+                return false;
+            };
+            if !cert_fetch_in_flight(state, &response.cert_digest) {
+                return false;
+            }
+            tracing::info!(
+                group_id = %LogHexId::group(&response.group_id),
+                cert_digest = %LogHexId::new("digest", &response.cert_digest),
+                "#946: group-scoped certificate answer received"
+            );
+            let Ok(cert_json) =
+                base64::engine::general_purpose::STANDARD.decode(&response.cert_json_b64)
+            else {
+                return false;
+            };
+            let Ok(cert) = serde_json::from_slice::<crate::identity::AgentCertificate>(&cert_json)
+            else {
+                return false;
+            };
+            if hex::encode(cert_digest_bincode(&cert)) != response.cert_digest {
+                tracing::debug!("#946: certificate does not hash to the claimed digest; dropped");
+                return false;
+            }
+            (response.group_id, response.cert_digest, cert)
+        };
     // Read-lock pre-check: the named group is the topic's group and still
     // has a digest-only seat with this digest.
     let stable_group_id = {
         let groups = state.named_groups.read().await;
-        let Some((_, info)) =
-            crate::server::resolve_group_entry_locked(&groups, &response.group_id)
-        else {
+        let Some((_, info)) = crate::server::resolve_group_entry_locked(&groups, &group_id) else {
             return false;
         };
         let Some((_, topic_info)) =
@@ -528,7 +571,7 @@ pub(in crate::server) async fn handle_group_cert_fetch_response(
         }
         let pending = info.members_v2.values().any(|seat| {
             seat.certificate.is_none()
-                && seat.certificate_digest.as_deref() == Some(response.cert_digest.as_str())
+                && seat.certificate_digest.as_deref() == Some(cert_digest_hex.as_str())
         });
         if !pending {
             return false;
@@ -539,7 +582,7 @@ pub(in crate::server) async fn handle_group_cert_fetch_response(
     // digest-only with THIS digest, the certificate must bind the seat's
     // agent, and the pair's user must be the group's owner.
     let mutate_group_id = stable_group_id.clone();
-    let cert_digest = response.cert_digest.clone();
+    let cert_digest = cert_digest_hex.clone();
     let mutate =
         move |groups: &mut std::collections::HashMap<String, crate::groups::GroupInfo>| -> bool {
             let Some((key, info)) =
@@ -587,7 +630,7 @@ pub(in crate::server) async fn handle_group_cert_fetch_response(
                 .cert_fetch_requested
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&response.cert_digest);
+                .remove(&cert_digest_hex);
             tracing::info!(
                 group_id = %LogHexId::group(&stable_group_id),
                 "#946: group-scoped fetch hydrated a digest-only seat"
@@ -1187,6 +1230,50 @@ mod recovery_scope_tests {
             &mut requested,
             "digest",
             now + Duration::from_secs(60)
+        ));
+    }
+
+    #[test]
+    fn v4_cert_decode_verifies_canonical_bincode_and_rejects_trailing_bytes_and_tamper() {
+        let user_kp = crate::identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = crate::identity::AgentKeypair::generate().expect("agent keypair");
+        let cert =
+            crate::identity::AgentCertificate::issue(&user_kp, &agent_kp).expect("issue cert");
+        let cert_bincode = bincode::serialize(&cert).expect("bincode cert");
+        let digest = cert_digest_bincode(&cert);
+        assert_eq!(*blake3::hash(&cert_bincode).as_bytes(), digest);
+
+        let decoded =
+            verify_and_decode_v4_cert(&cert_bincode, &digest).expect("canonical bincode decodes");
+        assert_eq!(
+            decoded.agent_id().expect("decoded agent_id"),
+            cert.agent_id().expect("cert agent_id")
+        );
+        assert_eq!(
+            decoded.user_id().expect("decoded user_id"),
+            cert.user_id().expect("cert user_id")
+        );
+
+        let mut with_trailing = cert_bincode.clone();
+        with_trailing.push(0x00);
+        let trailing_digest = *blake3::hash(&with_trailing).as_bytes();
+        assert!(verify_and_decode_v4_cert(&with_trailing, &trailing_digest).is_none());
+
+        let mut wrong_digest = digest;
+        wrong_digest[0] ^= 0xFF;
+        assert!(verify_and_decode_v4_cert(&cert_bincode, &wrong_digest).is_none());
+
+        let mut future = crate::groups::GroupCertFetchResponseV4 {
+            group_id: hex::encode([0x44u8; 32]),
+            cert_digest: digest,
+            cert_bincode,
+        }
+        .encode_v4()
+        .expect("encode v4");
+        future[crate::groups::GROUP_CERT_FETCH_RESPONSE_V4_PREFIX.len()] = 9;
+        assert!(matches!(
+            crate::wire_compat::decode_group_cert_fetch_response_v4_wire(&future),
+            Err(crate::wire_compat::WireDecodeError::UnknownVariant { .. })
         ));
     }
 }

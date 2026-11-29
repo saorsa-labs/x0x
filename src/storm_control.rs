@@ -519,17 +519,22 @@ fn decode_machine_announce_v3(bare: &[u8]) -> Option<crate::MachineAnnouncementV
         .ok()
 }
 
-/// Digest of the signed content of a V3 machine announce without
-/// `announced_at` and the signatures: two publishes of the same machine
-/// state have the same digest.
-fn machine_v3_content_digest(announcement: &crate::MachineAnnouncementV3) -> Option<[u8; 32]> {
-    let mut unsigned = announcement.to_unsigned();
+fn machine_v3_unsigned_digest(
+    mut unsigned: crate::MachineAnnouncementV3Unsigned,
+) -> Option<[u8; 32]> {
     unsigned.base.announced_at = 0;
     let body = bincode::serialize(&unsigned).ok()?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(MACHINE_V3_CONTENT_TAG);
     hasher.update(&body);
     Some(*hasher.finalize().as_bytes())
+}
+
+/// Digest of the signed content of a V3 machine announce without
+/// `announced_at` and the signatures: two publishes of the same machine
+/// state have the same digest.
+fn machine_v3_content_digest(announcement: &crate::MachineAnnouncementV3) -> Option<[u8; 32]> {
+    machine_v3_unsigned_digest(announcement.to_unsigned())
 }
 
 /// Classify one wire payload of `x0x.machine.announce.v3` (#1964) and
@@ -563,6 +568,21 @@ fn machine_announce_v3_outcome(
         Ok(msg) => msg.payload.as_ref(),
         Err(_) => payload,
     };
+    if bare.starts_with(crate::MACHINE_ANNOUNCEMENT_V4_PREFIX) {
+        let Ok(announcement) = crate::MachineAnnouncementV4::decode_v4(bare) else {
+            return MachineV3Outcome::Undecodable;
+        };
+        let Some(content) = machine_v3_unsigned_digest(announcement.to_v3_unsigned()) else {
+            return MachineV3Outcome::Undecodable;
+        };
+        return guard.classify(
+            announcement.machine_id.0,
+            announcement.announced_at,
+            content,
+            now_unix,
+            || announcement.verify().is_ok(),
+        );
+    }
     let Some(announcement) = decode_machine_announce_v3(bare) else {
         return MachineV3Outcome::Undecodable;
     };
@@ -1845,6 +1865,68 @@ mod tests {
         assert_eq!(f.author, agent.agent_id().0);
         assert_eq!(f.announced_at, NOW);
         assert!(identity_announce_facts(&bytes[..10]).is_none());
+    }
+
+    #[test]
+    fn v4_machine_announce_shares_v3_dedup_window_and_drops_forged_without_taking_slot() {
+        let fx = V3Fixture1964::new();
+        let mut guard = MachineAnnounceV3Guard::default();
+        let stats = MachineAnnounceV3Stats::default();
+
+        let mut v4 = crate::MachineAnnouncementV4 {
+            machine_id: fx.machine.machine_id(),
+            machine_public_key: Vec::new(),
+            addresses: vec![std::net::SocketAddr::from(([192, 0, 2, 1], 4433))],
+            announced_at: NOW,
+            nat_type: None,
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: vec![],
+            relay_candidates: vec![],
+            machine_kem_public_key: Vec::new(),
+            placement_digests: Vec::new(),
+            move_protocol: 1,
+            machine_signature: Vec::new(),
+        };
+        v4.sign(&fx.machine).expect("sign v4");
+
+        let mut forged = v4.clone();
+        forged.machine_signature[0] ^= 0xFF;
+        let forged_wire = crate::gossip::pubsub::test_support::signed_inner_v2(
+            &fx.signer,
+            crate::MACHINE_ANNOUNCE_V3_TOPIC,
+            &bytes::Bytes::from(forged.encode_v4().expect("encode forged")),
+        )
+        .to_vec();
+        assert_eq!(
+            v3_verdict_1964(&mut guard, &stats, &forged_wire, NOW),
+            Verdict::Drop
+        );
+
+        let v4_wire = crate::gossip::pubsub::test_support::signed_inner_v2(
+            &fx.signer,
+            crate::MACHINE_ANNOUNCE_V3_TOPIC,
+            &bytes::Bytes::from(v4.encode_v4().expect("encode v4")),
+        )
+        .to_vec();
+        assert_eq!(
+            v3_verdict_1964(&mut guard, &stats, &v4_wire, NOW),
+            Verdict::Forward
+        );
+
+        let v3_same_state = fx.wire(4433, NOW + 5);
+        assert_eq!(
+            v3_verdict_1964(&mut guard, &stats, &v3_same_state, NOW + 5),
+            Verdict::DeliverOnly
+        );
+
+        let mut future = v4.encode_v4().expect("encode v4");
+        future[crate::MACHINE_ANNOUNCEMENT_V4_PREFIX.len()] = 9;
+        assert!(matches!(
+            crate::wire_compat::decode_machine_announcement_v4_wire(&future),
+            Err(crate::wire_compat::WireDecodeError::UnknownVariant { .. })
+        ));
     }
 }
 

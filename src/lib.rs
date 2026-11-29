@@ -2561,6 +2561,220 @@ impl MachineAnnouncementV3 {
     }
 }
 
+/// Wire prefix for a pure-PQC single-signature binary V4 [`MachineAnnouncementV4`] frame.
+pub const MACHINE_ANNOUNCEMENT_V4_PREFIX: &[u8] = b"X0XMA4";
+
+/// Signature domain prefix for [`MachineAnnouncementV4`].
+pub const MACHINE_ANNOUNCEMENT_V4_DOMAIN: &[u8] = b"x0x.machine.announce.v4\0";
+
+/// Maximum serialized wire size of a V4 [`MachineAnnouncementV4`] frame (16 KiB).
+pub const MAX_MACHINE_ANNOUNCEMENT_V4_WIRE_BYTES: usize = 16 * 1024;
+
+/// Maximum decompressed size of a V4 [`MachineAnnouncementV4`] payload (32 KiB).
+pub const MAX_MACHINE_ANNOUNCEMENT_V4_DECOMPRESSED_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct MachineAnnouncementV4Unsigned {
+    machine_id: identity::MachineId,
+    machine_public_key: Vec<u8>,
+    addresses: Vec<std::net::SocketAddr>,
+    announced_at: u64,
+    nat_type: Option<String>,
+    can_receive_direct: Option<bool>,
+    is_relay: Option<bool>,
+    is_coordinator: Option<bool>,
+    reachable_via: Vec<identity::MachineId>,
+    relay_candidates: Vec<identity::MachineId>,
+    machine_kem_public_key: Vec<u8>,
+    placement_digests: Vec<(identity::AgentId, [u8; 32])>,
+    move_protocol: u8,
+}
+
+/// Pure-PQC single-signature binary V4 machine announcement (`X0XMA4`, `#2188` Slice 5).
+///
+/// Carries the full V3 machine endpoint, NAT/relay hints, ML-KEM-768 enrollment
+/// public key, and per-agent placement digests under **one** FIPS 204 ML-DSA-65
+/// signature, eliminating the redundant 3,309-byte embedded V2 base signature
+/// inside [`MachineAnnouncementV3`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct MachineAnnouncementV4 {
+    /// Machine identity (SHA-256 of `machine_public_key`).
+    pub machine_id: identity::MachineId,
+    /// Machine's ML-DSA-65 public key bytes (1,952 B).
+    pub machine_public_key: Vec<u8>,
+    /// Reachable IPv4/IPv6 endpoint addresses.
+    pub addresses: Vec<std::net::SocketAddr>,
+    /// Unix timestamp in seconds when signed.
+    pub announced_at: u64,
+    /// NAT type string (e.g. "FullCone", "Symmetric", "Unknown").
+    pub nat_type: Option<String>,
+    /// Whether the machine can receive direct inbound connections.
+    pub can_receive_direct: Option<bool>,
+    /// Whether the machine advertises relay service capability.
+    pub is_relay: Option<bool>,
+    /// Whether the machine advertises coordinator capability.
+    pub is_coordinator: Option<bool>,
+    /// Coordinator machines through which this machine is reachable.
+    pub reachable_via: Vec<identity::MachineId>,
+    /// Relay machines proposed as fallback paths.
+    pub relay_candidates: Vec<identity::MachineId>,
+    /// ML-KEM-768 public key bytes (empty when not enrolled).
+    pub machine_kem_public_key: Vec<u8>,
+    /// Current owner-signed placement-record digest per resident agent.
+    pub placement_digests: Vec<(identity::AgentId, [u8; 32])>,
+    /// ADR-0043 move-protocol capability advert.
+    pub move_protocol: u8,
+    /// Single FIPS 204 ML-DSA-65 machine signature over
+    /// `MACHINE_ANNOUNCEMENT_V4_DOMAIN || postcard(unsigned)`.
+    pub machine_signature: Vec<u8>,
+}
+
+impl MachineAnnouncementV4 {
+    fn to_unsigned_v4(&self) -> MachineAnnouncementV4Unsigned {
+        MachineAnnouncementV4Unsigned {
+            machine_id: self.machine_id,
+            machine_public_key: self.machine_public_key.clone(),
+            addresses: self.addresses.clone(),
+            announced_at: self.announced_at,
+            nat_type: self.nat_type.clone(),
+            can_receive_direct: self.can_receive_direct,
+            is_relay: self.is_relay,
+            is_coordinator: self.is_coordinator,
+            reachable_via: self.reachable_via.clone(),
+            relay_candidates: self.relay_candidates.clone(),
+            machine_kem_public_key: self.machine_kem_public_key.clone(),
+            placement_digests: self.placement_digests.clone(),
+            move_protocol: self.move_protocol,
+        }
+    }
+
+    pub(crate) fn to_v3_unsigned(&self) -> MachineAnnouncementV3Unsigned {
+        MachineAnnouncementV3Unsigned {
+            base: MachineAnnouncementUnsigned {
+                machine_id: self.machine_id,
+                machine_public_key: self.machine_public_key.clone(),
+                addresses: self.addresses.clone(),
+                announced_at: self.announced_at,
+                nat_type: self.nat_type.clone(),
+                can_receive_direct: self.can_receive_direct,
+                is_relay: self.is_relay,
+                is_coordinator: self.is_coordinator,
+                reachable_via: self.reachable_via.clone(),
+                relay_candidates: self.relay_candidates.clone(),
+            },
+            machine_kem_public_key: self.machine_kem_public_key.clone(),
+            placement_digests: self.placement_digests.clone(),
+            move_protocol: self.move_protocol,
+        }
+    }
+
+    fn signing_bytes(unsigned: &MachineAnnouncementV4Unsigned) -> error::Result<Vec<u8>> {
+        let encoded = postcard::to_stdvec(unsigned).map_err(|e| {
+            error::IdentityError::Serialization(format!(
+                "failed to encode V4 machine announcement for signing: {e}"
+            ))
+        })?;
+        let mut out = Vec::with_capacity(MACHINE_ANNOUNCEMENT_V4_DOMAIN.len() + encoded.len());
+        out.extend_from_slice(MACHINE_ANNOUNCEMENT_V4_DOMAIN);
+        out.extend_from_slice(&encoded);
+        Ok(out)
+    }
+
+    /// Sign this announcement with `machine_kp`, populating `machine_id`,
+    /// `machine_public_key`, and `machine_signature`.
+    pub fn sign(&mut self, machine_kp: &identity::MachineKeypair) -> error::Result<()> {
+        if !self.machine_kem_public_key.is_empty()
+            && self.machine_kem_public_key.len()
+                != groups::kem_envelope::KEM_VARIANT.public_key_size()
+        {
+            return Err(error::IdentityError::CertificateVerification(format!(
+                "machine KEM public key has {} bytes, expected {}",
+                self.machine_kem_public_key.len(),
+                groups::kem_envelope::KEM_VARIANT.public_key_size()
+            )));
+        }
+        self.machine_id = machine_kp.machine_id();
+        self.machine_public_key = machine_kp.public_key().as_bytes().to_vec();
+        let signing_bytes = Self::signing_bytes(&self.to_unsigned_v4())?;
+        let sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            machine_kp.secret_key(),
+            &signing_bytes,
+        )
+        .map_err(|e| {
+            error::IdentityError::CertificateVerification(format!(
+                "failed to sign V4 machine announcement: {e:?}"
+            ))
+        })?;
+        self.machine_signature = sig.as_bytes().to_vec();
+        Ok(())
+    }
+
+    /// Verify key binding, KEM public key length, and the single FIPS 204
+    /// ML-DSA-65 signature over the V4 domain-separated body.
+    pub fn verify(&self) -> error::Result<()> {
+        let machine_pub =
+            ant_quic::MlDsaPublicKey::from_bytes(&self.machine_public_key).map_err(|_| {
+                error::IdentityError::CertificateVerification(
+                    "invalid machine public key in V4 machine announcement".to_string(),
+                )
+            })?;
+        if identity::MachineId::from_public_key(&machine_pub) != self.machine_id {
+            return Err(error::IdentityError::CertificateVerification(
+                "machine_id does not match machine public key in V4 announcement".to_string(),
+            ));
+        }
+        if !self.machine_kem_public_key.is_empty()
+            && self.machine_kem_public_key.len()
+                != groups::kem_envelope::KEM_VARIANT.public_key_size()
+        {
+            return Err(error::IdentityError::CertificateVerification(format!(
+                "machine KEM public key has {} bytes, expected {}",
+                self.machine_kem_public_key.len(),
+                groups::kem_envelope::KEM_VARIANT.public_key_size()
+            )));
+        }
+        let signing_bytes = Self::signing_bytes(&self.to_unsigned_v4())?;
+        let signature = ant_quic::crypto::raw_public_keys::pqc::MlDsaSignature::from_bytes(
+            &self.machine_signature,
+        )
+        .map_err(|e| {
+            error::IdentityError::CertificateVerification(format!(
+                "invalid V4 machine signature: {e:?}"
+            ))
+        })?;
+        ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(
+            &machine_pub,
+            &signing_bytes,
+            &signature,
+        )
+        .map_err(|e| {
+            error::IdentityError::CertificateVerification(format!(
+                "V4 machine announcement signature verification failed: {e:?}"
+            ))
+        })
+    }
+
+    /// Encode this [`MachineAnnouncementV4`] into a Pure-PQC binary V4 (`X0XMA4`) frame.
+    pub fn encode_v4(&self) -> std::result::Result<Vec<u8>, groups::GroupWireV4Error> {
+        groups::wire_v4::encode_framed(
+            MACHINE_ANNOUNCEMENT_V4_PREFIX,
+            self,
+            MAX_MACHINE_ANNOUNCEMENT_V4_WIRE_BYTES,
+            MAX_MACHINE_ANNOUNCEMENT_V4_DECOMPRESSED_BYTES,
+        )
+    }
+
+    /// Strictly decode a binary V4 (`X0XMA4`) [`MachineAnnouncementV4`] frame (ADR 0085).
+    pub fn decode_v4(bytes: &[u8]) -> std::result::Result<Self, groups::GroupWireV4Error> {
+        groups::wire_v4::decode_framed(
+            MACHINE_ANNOUNCEMENT_V4_PREFIX,
+            bytes,
+            MAX_MACHINE_ANNOUNCEMENT_V4_WIRE_BYTES,
+            MAX_MACHINE_ANNOUNCEMENT_V4_DECOMPRESSED_BYTES,
+        )
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct UserAnnouncementUnsigned {
     user_id: identity::UserId,
@@ -4932,6 +5146,30 @@ impl DiscoveredMachine {
             relay_candidates: announcement.relay_candidates.clone(),
             machine_kem_public_key: None,
             placement_digests: Vec::new(),
+            agent_ids: Vec::new(),
+            user_ids: Vec::new(),
+        }
+    }
+
+    fn from_machine_announcement_v4(announcement: &MachineAnnouncementV4, last_seen: u64) -> Self {
+        Self {
+            machine_id: announcement.machine_id,
+            addresses: announcement.addresses.clone(),
+            announced_at: announcement.announced_at,
+            last_seen,
+            machine_public_key: announcement.machine_public_key.clone(),
+            nat_type: announcement.nat_type.clone(),
+            can_receive_direct: announcement.can_receive_direct,
+            is_relay: announcement.is_relay,
+            is_coordinator: announcement.is_coordinator,
+            reachable_via: announcement.reachable_via.clone(),
+            relay_candidates: announcement.relay_candidates.clone(),
+            machine_kem_public_key: if announcement.machine_kem_public_key.is_empty() {
+                None
+            } else {
+                Some(announcement.machine_kem_public_key.clone())
+            },
+            placement_digests: announcement.placement_digests.clone(),
             agent_ids: Vec::new(),
             user_ids: Vec::new(),
         }
@@ -16430,6 +16668,39 @@ impl Agent {
                     // placement digests into the machine cache (the merge
                     // never erases a known KEM key with an absent one).
                     DiscoveryMessage::MachineV3(msg) => {
+                        if msg.payload.starts_with(MACHINE_ANNOUNCEMENT_V4_PREFIX) {
+                            let Ok(announcement) =
+                                wire_compat::decode_machine_announcement_v4_wire(&msg.payload)
+                            else {
+                                tracing::debug!(
+                                    "ignoring invalid V4 machine announcement payload"
+                                );
+                                continue;
+                            };
+                            if let Err(e) = announcement.verify() {
+                                tracing::debug!(
+                                    "ignoring unverifiable V4 machine announcement: {e}"
+                                );
+                                continue;
+                            }
+                            let now = Agent::unix_timestamp_secs();
+                            let incoming = DiscoveredMachine::from_machine_announcement_v4(
+                                &announcement,
+                                now,
+                            );
+                            upsert_discovered_machine(&machine_cache, incoming).await;
+                            tracing::debug!(
+                                target: "x0x::discovery",
+                                machine_prefix = %network::hex_prefix(
+                                    &announcement.machine_id.0,
+                                    4
+                                ),
+                                kem_enrolled = !announcement.machine_kem_public_key.is_empty(),
+                                placement_digests = announcement.placement_digests.len(),
+                                "cached verified V4 machine announcement"
+                            );
+                            continue;
+                        }
                         let Ok(announcement) =
                             bincode::deserialize::<MachineAnnouncementV3>(&msg.payload)
                         else {
