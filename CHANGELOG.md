@@ -4,6 +4,50 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-11-29
+
+### Added
+
+- **Configurable outbound upload cap (`[network] max_upload_mbps`) with protected control classes (#2256, Closes #2152, A06 amendment).**
+  - Adds `[network] max_upload_mbps` configuration (default `3.0` Mbps on Leaf
+    nodes, off/measure-only on Full nodes; `0.0` disables enforcement; valid
+    enforced range `0.01..=100_000.0` Mbps, validated on config load and daemon
+    startup).
+  - Enforces a four-class transport-edge governor (`src/network/upload_cap.rs`):
+    - `NeverWait` (SWIM/HyParView membership, revocation push and revocation
+      topics, group-control commits/metadata, plane hellos) never blocks and
+      still debits the shared token bucket.
+    - `BriefWait` (local PubSub publishes, direct DMs, public group chat/reads,
+      file transfer control) applies a bounded wait (up to 250 ms).
+    - `ForwardedGossip` degrades non-protected forwarded gossip to
+      `LazyForward` under cap pressure with hysteresis (`< 25%` enter,
+      `>= 50%` exit).
+    - `HoldBack` (Bulk streams and file transfer data chunks) paces outside
+      per-attempt DM/PubSub send timeouts without dropping.
+  - Adds a sustained never-wait fault detector (trips after 60 s unbroken
+    over-cap never-wait traffic, adding `upload_cap_fault` and a warning to
+    `GET /status` so runtime status reports `"degraded"`), plus additive
+    `upload_cap` telemetry on `GET /status` and `GET /diagnostics/gossip`.
+- **Multi-target MLS `CryptoExclusionV2` batching and `.evjournal` v2 (#2253, #2254, Closes #2196, ADR 0110 §2/§5, A09/A15 amendments).**
+  - Adds capability bit 24 (`crypto_exclusion_v2`), typed direct-message prefix
+    `X0XCE2`, signature domain `x0x.crypto-exclusion.v2`, and the
+    `CryptoExclusionV2` wire format covering `2..=16` sorted TreeKEM targets in
+    a single `remove_members` MLS commit (single-target exclusions and GSS
+    groups remain on `X0XCE1` / bit 5).
+  - Adds receiver verification, bit-24-gated catch-up serving, ADR 0110 D76
+    rollout gating when any verified survivor advert lacks bit 24, crash-safe
+    `.evjournal` v2 (`X0XEVJ2\0`) prepare journals for multi-target S4 batches,
+    and sender-side multi-target batching.
+
+### Fixed
+
+- **Wave 2 Leaf `inbound_topic_filter` isolation (#2255).**
+  - Wires `PlumtreePubSub::set_inbound_topic_filter` for Leaf nodes
+    (`subscribed_topic_ids || publisher_topics.allows_iwant`; `None` for Full
+    nodes) so multi-topic Wave 2 unsigned `ControlBatch` frames (`\xffSGCB\x01`)
+    cannot create unsubscribed topic state or emit `IWANT` relay bytes on
+    opt-out Leaf nodes while preserving #731 publisher `IWANT` serving.
+
 ## [0.53.0] - 2026-11-29
 
 ### Added
