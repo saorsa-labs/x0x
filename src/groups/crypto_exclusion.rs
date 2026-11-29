@@ -322,6 +322,15 @@ impl CryptoExclusionFrame {
         }
     }
 
+    /// All target agent IDs excluded by this frame (in wire order).
+    #[must_use]
+    pub fn target_ids(&self) -> Vec<[u8; 32]> {
+        match self {
+            Self::V1(frame) => vec![frame.body.target],
+            Self::V2(frame) => frame.body.targets.iter().map(|t| t.target).collect(),
+        }
+    }
+
     /// Whether this frame names `target` as an excluded target.
     #[must_use]
     pub fn contains_target(&self, target: &[u8; 32]) -> bool {
@@ -1764,5 +1773,97 @@ mod tests {
 
         // check_ahead_v2 accepts valid TreeKEM future frame with standing actor & known targets.
         assert!(check_ahead_v2(&good, &info).is_ok());
+    }
+
+    #[test]
+    fn v2_frozen_wire_and_signable_bytes_are_stable() {
+        let body = CryptoExclusionBodyV2 {
+            stable_group_id: "g".to_string(),
+            actor: [0x11; 32],
+            targets: vec![
+                CryptoExclusionTargetV2 {
+                    target: [0x22; 32],
+                    removal_proof_hash: [0x33; 32],
+                    leaf_key_package_hash: "a".to_string(),
+                },
+                CryptoExclusionTargetV2 {
+                    target: [0x44; 32],
+                    removal_proof_hash: [0x55; 32],
+                    leaf_key_package_hash: "b".to_string(),
+                },
+            ],
+            prior_head: "p".to_string(),
+            prior_revision: 1,
+            next_revision: 2,
+            roster_revision: 3,
+            treekem_commit: vec![0xaa, 0xbb],
+            next_epoch: 4,
+            commit: CommitHeaderV1 {
+                group_id: "g".to_string(),
+                revision: 2,
+                prev_state_hash: Some("p".to_string()),
+                roster_root: "r".to_string(),
+                policy_hash: "o".to_string(),
+                public_meta_hash: "m".to_string(),
+                security_binding: Some("b".to_string()),
+                state_hash: "s".to_string(),
+                withdrawn: false,
+                committed_by: "c".to_string(),
+                committed_at: 9,
+                signer_public_key: "k".to_string(),
+                signature: "z".to_string(),
+            },
+        };
+        let mut expected_body = Vec::new();
+        // stable_group_id = "g"
+        expected_body.extend_from_slice(&[1, b'g']);
+        // actor = [0x11; 32]
+        expected_body.extend_from_slice(&[0x11; 32]);
+        // targets len = 2
+        expected_body.push(2);
+        expected_body.extend_from_slice(&[0x22; 32]);
+        expected_body.extend_from_slice(&[0x33; 32]);
+        expected_body.extend_from_slice(&[1, b'a']);
+        expected_body.extend_from_slice(&[0x44; 32]);
+        expected_body.extend_from_slice(&[0x55; 32]);
+        expected_body.extend_from_slice(&[1, b'b']);
+        // prior_head, prior_revision, next_revision, roster_revision, treekem_commit, next_epoch
+        expected_body.extend_from_slice(&[1, b'p', 1, 2, 3, 2, 0xaa, 0xbb, 4]);
+        // CommitHeaderV1 fields in frozen wire order
+        expected_body.extend_from_slice(&[
+            1, b'g', 2, 1, 1, b'p', 1, b'r', 1, b'o', 1, b'm', 1, 1, b'b', 1, b's', 0, 1, b'c', 9,
+            1, b'k', 1, b'z',
+        ]);
+        let encoded_body = postcard::to_stdvec(&body).expect("encode body");
+        assert_eq!(encoded_body, expected_body);
+        let decoded_body: CryptoExclusionBodyV2 =
+            postcard::from_bytes(&expected_body).expect("decode frozen bytes");
+        assert_eq!(decoded_body, body);
+
+        let mut expected_signable = Vec::new();
+        expected_signable.extend_from_slice(b"x0x.crypto-exclusion.v2");
+        expected_signable.extend_from_slice(&(expected_body.len() as u64).to_le_bytes());
+        expected_signable.extend_from_slice(&expected_body);
+        assert_eq!(
+            signable_bytes_v2(&body).expect("signable"),
+            expected_signable
+        );
+
+        let frame = SignedCryptoExclusionV2 {
+            body: body.clone(),
+            signature: vec![0x99, 0xaa, 0xbb],
+        };
+        let mut expected_frame = Vec::new();
+        expected_frame.extend_from_slice(b"X0XCE2");
+        expected_frame.extend_from_slice(&expected_body);
+        expected_frame.extend_from_slice(&[3, 0x99, 0xaa, 0xbb]);
+        assert_eq!(
+            encode_frame_v2(&frame).expect("encode frame"),
+            expected_frame
+        );
+        assert_eq!(
+            decode_frame_v2(&expected_frame).expect("decode frame"),
+            frame
+        );
     }
 }

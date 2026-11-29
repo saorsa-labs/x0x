@@ -33,13 +33,16 @@
 //!   is delivered again, an unchanged parent returns the row to `pending`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::http::StatusCode;
 use axum::Json;
 
 use crate as x0x;
 use crate::server::state::AppState;
-use x0x::groups::eviction::{self as s4, EvJournalV1, EvictionKey, ObligationStore, Phase};
+use x0x::groups::eviction::{
+    self as s4, EvJournal, EvJournalV1, EvictionKey, ObligationStore, Phase,
+};
 use x0x::groups::GroupInfo;
 
 use super::super::NamedGroupMetadataEvent;
@@ -218,9 +221,15 @@ fn row_key(info: &GroupInfo, target_hex: &str) -> Option<EvictionKey> {
 /// Read the prepared journal of `key`, when the file holds one for it.
 async fn read_prepared_journal(path: &std::path::Path, key: &EvictionKey) -> Option<EvJournalV1> {
     let bytes = crate::w3h_inline::fs::read(path).await.ok()?;
-    let journal = s4::decode_evjournal(&bytes).ok()?;
-    (journal.stable_group_id == key.stable_group_id && journal.target == key.target)
-        .then_some(journal)
+    let journal = s4::decode_evjournal_any(&bytes).ok()?;
+    match journal {
+        EvJournal::V1(v1)
+            if v1.stable_group_id == key.stable_group_id && v1.target == key.target =>
+        {
+            Some(v1)
+        }
+        _ => None,
+    }
 }
 
 /// §5 step 1 of S4's removal of `target_hex`: save the exact outgoing
@@ -333,9 +342,12 @@ async fn abandon_prepared_removal(state: &AppState, info: &GroupInfo, target_hex
 /// can tell a landed commit from an unchanged parent.
 pub(super) fn adopt_journal_removals(
     store: &mut ObligationStore,
-    journals: &HashMap<EvictionKey, EvJournalV1>,
+    journals: &HashMap<EvictionKey, Arc<EvJournal>>,
 ) {
     for (key, journal) in journals {
+        let Some(journal) = journal.as_v1() else {
+            continue;
+        };
         let Some(saved) = decode_saved_removal(&journal.outgoing_event) else {
             continue;
         };
@@ -429,7 +441,10 @@ mod tests {
         let key = EvictionKey::new("g", [7; 32]);
         let mut store = prepared_store(&key);
         let bytes = removal_bytes("p", "r", &key.target);
-        let journals = HashMap::from([(key.clone(), journal(&key, bytes.clone()))]);
+        let journals = HashMap::from([(
+            key.clone(),
+            Arc::new(EvJournal::V1(journal(&key, bytes.clone()))),
+        )]);
         adopt_journal_removals(&mut store, &journals);
         let row = store.get(&key).expect("row");
         assert_eq!(row.outgoing_event.as_deref(), Some(bytes.as_slice()));
@@ -443,10 +458,13 @@ mod tests {
         let key = EvictionKey::new("g", [7; 32]);
         let mut store = prepared_store(&key);
         let journals = HashMap::from([
-            (key.clone(), journal(&key, Vec::new())),
+            (
+                key.clone(),
+                Arc::new(EvJournal::V1(journal(&key, Vec::new()))),
+            ),
             (
                 EvictionKey::new("g", [8; 32]),
-                journal(&key, b"X0XCE1\0frame".to_vec()),
+                Arc::new(EvJournal::V1(journal(&key, b"X0XCE1\0frame".to_vec()))),
             ),
         ]);
         adopt_journal_removals(&mut store, &journals);
@@ -463,7 +481,10 @@ mod tests {
         }
         let journals = HashMap::from([(
             key.clone(),
-            journal(&key, removal_bytes("p", "other", &key.target)),
+            Arc::new(EvJournal::V1(journal(
+                &key,
+                removal_bytes("p", "other", &key.target),
+            ))),
         )]);
         adopt_journal_removals(&mut store, &journals);
         assert_eq!(

@@ -40,9 +40,9 @@ use crate as x0x;
 use crate::server::state::AppState;
 use x0x::groups::crypto_exclusion as ce;
 use x0x::groups::eviction::{
-    self as s4, CommitPermission, EvJournalV1, EvictionKey, EvictionTrigger, EvsBodyV1,
-    IntakeOutcome, ObligationRow, ObligationStore, Phase, QueuedBanV1, RowAction, RowBudget,
-    RowContext, S4Timing, SidecarDecodeError, SidecarState, TerminationCause,
+    self as s4, CommitPermission, EvJournal, EvJournalV1, EvJournalV2, EvictionKey,
+    EvictionTrigger, EvsBodyV1, IntakeOutcome, ObligationRow, ObligationStore, Phase, QueuedBanV1,
+    RowAction, RowBudget, RowContext, S4Timing, SidecarDecodeError, SidecarState, TerminationCause,
     VerifiedAgentRevocation, WaitingCause, WaitingState,
 };
 use x0x::groups::{GroupInfo, GroupMemberState, GroupRole};
@@ -1564,6 +1564,33 @@ pub(in crate::server) async fn revocation_eviction_pass(state: &Arc<AppState>) {
         });
         group_synced.insert(stable.clone(), synced);
     }
+    let mut treekem_pending_unseated: HashMap<String, Vec<[u8; 32]>> = HashMap::new();
+    let mut treekem_pending_hashes: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for key in &open {
+        let Some((_, info)) = by_stable.get(key.stable_group_id.as_str()) else {
+            continue;
+        };
+        let target_hex = hex::encode(key.target);
+        let Some(leaf_hash) = batchable_treekem_leaf_hash(info, &target_hex) else {
+            continue;
+        };
+        if !seat_target(info, &target_hex)
+            && !leaves.undecided(&key.stable_group_id, &key.target)
+            && inner
+                .store
+                .get(key)
+                .is_some_and(|row| row.phase == Phase::Pending)
+            && treekem_pending_hashes
+                .entry(key.stable_group_id.clone())
+                .or_default()
+                .insert(leaf_hash)
+        {
+            treekem_pending_unseated
+                .entry(key.stable_group_id.clone())
+                .or_default()
+                .push(key.target);
+        }
+    }
     let intake = state.agent.s4_revocation_intake();
     for key in open {
         let Some((group_key, info)) = by_stable.get(key.stable_group_id.as_str()) else {
@@ -1688,7 +1715,27 @@ pub(in crate::server) async fn revocation_eviction_pass(state: &Arc<AppState>) {
             && (info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
                 || ce::is_gss_encrypted(info))
         {
-            let holders = crypto_exclusion::holders(state, info, &local, &key.target);
+            let batch_targets = treekem_pending_unseated
+                .get(key.stable_group_id.as_str())
+                .filter(|targets| {
+                    info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
+                        && targets.len() >= ce::CRYPTO_EXCLUSION_V2_MIN_TARGETS
+                        && targets.contains(&key.target)
+                        && !matches!(
+                            evaluation.permission,
+                            Some(CommitPermission::Fallback { .. })
+                        )
+                });
+            let holders = match batch_targets {
+                Some(targets) => crypto_exclusion::holders_for(
+                    state,
+                    info,
+                    &local,
+                    targets,
+                    x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+                ),
+                None => crypto_exclusion::holders(state, info, &local, &key.target),
+            };
             if holders.is_empty() {
                 inner.ce.holders.remove(&key);
             } else {
@@ -2691,6 +2738,57 @@ pub(in crate::server) async fn s4_has_row_for(
 pub(super) async fn s4_row_open(state: &AppState, key: &EvictionKey) -> bool {
     let inner = state.revocation_evictions.inner.lock().await;
     inner.store.get(key).is_some_and(|row| row.phase.is_open())
+}
+
+/// Whether `target_hex` in `info` satisfies the shared TreeKEM V2 batchability
+/// predicate (TreeKEM plane, Removed seat, local KeyPackage bytes present,
+/// committed KeyPackage hash, and removal proof). Returns the committed leaf
+/// hash when batchable so pass-side D76 holds and sender-side batch selection
+/// agree on the exact same rows.
+pub(in crate::server) fn batchable_treekem_leaf_hash(
+    info: &GroupInfo,
+    target_hex: &str,
+) -> Option<String> {
+    if info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
+        return None;
+    }
+    let member = info.members_v2.get(target_hex)?;
+    if member.state != GroupMemberState::Removed {
+        return None;
+    }
+    super::current_member_treekem_key_package(member)?;
+    ce::removal_proof_for(info, target_hex)?;
+    member.treekem_key_package_hash.clone()
+}
+
+/// Whether `key` is an open `Pending` S4 row whose current evaluation designates
+/// this node (never fallback-only, never wait/ineligible).
+pub(super) async fn s4_is_designated_pending_row(state: &AppState, key: &EvictionKey) -> bool {
+    let inner = state.revocation_evictions.inner.lock().await;
+    inner
+        .store
+        .get(key)
+        .is_some_and(|row| row.phase == Phase::Pending)
+        && inner.evaluations.get(key).is_some_and(|evaluation| {
+            matches!(evaluation.permission, Some(CommitPermission::Designated))
+        })
+}
+
+/// Whether `key` is an open `Pending` S4 crypto-exclusion row where this node
+/// is the designated admin (never fallback-only) and passes the locked seal
+/// re-check.
+pub(super) async fn s4_designated_crypto_exclusion_ready(
+    state: &Arc<AppState>,
+    group_key: &str,
+    key: &EvictionKey,
+    mode: SealMode,
+) -> bool {
+    if !s4_is_designated_pending_row(state, key).await {
+        return false;
+    }
+    s4_seal_recheck_locked(state, group_key, key, mode)
+        .await
+        .is_none()
 }
 
 /// Keep a refused seal's cause as the row's attempt state. A seal with no
@@ -4689,17 +4787,187 @@ async fn committed_crypto_exclusion(
     }
 }
 
+/// §5 step 1 of a multi-target `CryptoExclusionV2` batch: move every target row
+/// to `prepared` with the shared `X0XCE2` frame, fsync the v2 `.evjournal`
+/// (`X0XEVJ2\0`), then `.evs`. On failure all batch rows return to `pending`
+/// and the journal is retired.
+async fn prepare_crypto_exclusion_batch(
+    state: &AppState,
+    targets: &[(EvictionKey, Option<String>)],
+    journal: &EvJournalV2,
+) -> bool {
+    let Some((first_key, _)) = targets.first() else {
+        return false;
+    };
+    let now_ms = now_unix_ms();
+    {
+        let runtime = &state.revocation_evictions;
+        let mut inner = runtime.inner.lock().await;
+        for (key, incarnation) in targets {
+            let outcome = inner.store.intake(
+                key,
+                EvictionTrigger::SelfLeave {
+                    commit_hash: journal.parent_head.clone(),
+                },
+                incarnation.as_deref(),
+                now_ms,
+                runtime.boot_id,
+            );
+            if matches!(outcome, IntakeOutcome::Created | IntakeOutcome::Reopened) {
+                inner.budgets.insert(
+                    key.clone(),
+                    RowBudget::resume(Duration::ZERO, Instant::now()),
+                );
+            }
+        }
+        if !targets
+            .iter()
+            .all(|(key, _)| inner.store.get(key).is_some())
+        {
+            return false;
+        }
+        for (key, _) in targets {
+            if let Some(row) = inner.store.get_mut(key) {
+                row.phase = Phase::Prepared;
+                row.termination = None;
+                row.completed_at_unix_ms = None;
+                row.parent_head = Some(journal.parent_head.clone());
+                row.result_head = journal.result_head.clone();
+                row.result_epoch = journal.result_epoch;
+                row.outgoing_event = Some(journal.outgoing_event.clone());
+            }
+        }
+        inner.dirty = true;
+    }
+    let path = evjournal_path(state, &first_key.stable_group_id);
+    let written = write_evjournal_any(&path, &EvJournal::V2(journal.clone())).await;
+    let durable = written && persist_obligations(state).await;
+    if !durable {
+        let keys: Vec<EvictionKey> = targets.iter().map(|(key, _)| key.clone()).collect();
+        abandon_crypto_exclusion_batch(state, &keys).await;
+    }
+    durable
+}
+
+async fn abandon_crypto_exclusion_batch(state: &AppState, keys: &[EvictionKey]) {
+    let Some(first_key) = keys.first() else {
+        return;
+    };
+    {
+        let mut inner = state.revocation_evictions.inner.lock().await;
+        let retry_at = Instant::now() + S4_COMMIT_RETRY;
+        for key in keys {
+            if let Some(row) = inner.store.get_mut(key) {
+                row.phase = Phase::Pending;
+                row.parent_head = None;
+                row.result_head = None;
+                row.result_epoch = None;
+                row.outgoing_event = None;
+            }
+            inner.mark_not_durable(key);
+            inner.next_attempt.insert(key.clone(), retry_at);
+        }
+    }
+    if persist_obligations(state).await {
+        remove_file_durably(&evjournal_path(state, &first_key.stable_group_id)).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn committed_crypto_exclusion_batch(
+    state: &AppState,
+    keys: &[EvictionKey],
+    result_head: &str,
+    result_epoch: u64,
+    next_revision: u64,
+    bytes: Vec<u8>,
+    recipients: Vec<[u8; 32]>,
+) {
+    let Some(first_key) = keys.first() else {
+        return;
+    };
+    let shared_bytes = Arc::new(bytes);
+    {
+        let mut inner = state.revocation_evictions.inner.lock().await;
+        for key in keys {
+            if let Some(row) = inner.store.get_mut(key) {
+                row.phase = Phase::CommittedDeliveryPending;
+                row.result_head = Some(result_head.to_string());
+                row.result_epoch = Some(result_epoch);
+                row.waiting = None;
+            }
+            inner.ce.holders.remove(key);
+            inner.attempt_wait.remove(key);
+            inner.queued_manual.remove(key);
+            crypto_exclusion::new_delivery(
+                &mut inner.ce,
+                key,
+                result_head,
+                next_revision,
+                Arc::clone(&shared_bytes),
+                recipients.clone(),
+                false,
+            );
+        }
+        inner.dirty = true;
+    }
+    if persist_obligations(state).await {
+        remove_file_durably(&evjournal_path(state, &first_key.stable_group_id)).await;
+    }
+}
+
 /// §3 restart: reconcile every row that holds a saved crypto-only frame
 /// (from the `.evs` or a prepared `.evjournal`) against the loaded,
 /// verified chain. Never publish a saved frame over a competing branch.
 async fn resume_crypto_exclusions(
     state: &AppState,
     store: &mut ObligationStore,
-    journals: &HashMap<EvictionKey, EvJournalV1>,
+    journals: &HashMap<EvictionKey, Arc<EvJournal>>,
     ce_state: &mut crypto_exclusion::CeState,
 ) {
     let groups = snapshot_groups(state).await;
     let local = *state.agent.agent_id().as_bytes();
+    // Adopt landed journal frames whose rows were absent from `.evs` (e.g. crash
+    // after journal + legacy commit before `.evs` was rewritten, or rebuilt `.evs`).
+    let now_ms = now_unix_ms();
+    let boot_id = state.revocation_evictions.boot_id;
+    for (key, journal) in journals {
+        if store.get(key).is_some() {
+            continue;
+        }
+        let frame = journal.outgoing_event();
+        if frame.is_empty() {
+            continue;
+        }
+        let Some((parent_head, result_head, _)) = crypto_exclusion::saved_frame_heads(frame) else {
+            continue;
+        };
+        let Some((_, info)) = groups
+            .iter()
+            .find(|(_, info)| info.stable_group_id() == key.stable_group_id)
+        else {
+            continue;
+        };
+        if matches!(
+            crypto_exclusion::classify_saved_frame(info, &parent_head, &result_head),
+            crypto_exclusion::SavedFrameState::CurrentHead
+                | crypto_exclusion::SavedFrameState::Superseded
+        ) {
+            let incarnation = info
+                .members_v2
+                .get(&hex::encode(key.target))
+                .and_then(|member| member.treekem_key_package_hash.clone());
+            store.intake(
+                key,
+                EvictionTrigger::SelfLeave {
+                    commit_hash: parent_head,
+                },
+                incarnation.as_deref(),
+                now_ms,
+                boot_id,
+            );
+        }
+    }
     let saved: Vec<(EvictionKey, Vec<u8>)> = store
         .rows()
         .filter(|row| row.phase.is_open())
@@ -4707,7 +4975,7 @@ async fn resume_crypto_exclusions(
             let key = row.key();
             let journal_frame = journals
                 .get(&key)
-                .map(|journal| journal.outgoing_event.clone())
+                .map(|journal| journal.outgoing_event().to_vec())
                 .filter(|frame| !frame.is_empty());
             journal_frame
                 .or_else(|| row.outgoing_event.clone())
@@ -4721,6 +4989,10 @@ async fn resume_crypto_exclusions(
         else {
             continue;
         };
+        let frame_targets: BTreeSet<[u8; 32]> = ce::decode_any_frame(&frame)
+            .ok()
+            .map(|decoded| decoded.target_ids().into_iter().collect())
+            .unwrap_or_else(|| BTreeSet::from([key.target]));
         let Some(info) = groups
             .iter()
             .map(|(_, info)| info)
@@ -4733,12 +5005,12 @@ async fn resume_crypto_exclusions(
             continue;
         };
         // The recipients of a resumed delivery: the Active members other
-        // than this node and the excluded target.
+        // than this node and every target excluded by this frame.
         let recipients_of = |info: &GroupInfo| -> Vec<[u8; 32]> {
             info.active_members()
                 .filter_map(|member| super::parse_agent_id_hex(&member.agent_id).ok())
                 .map(|agent| *agent.as_bytes())
-                .filter(|id| *id != local && *id != key.target)
+                .filter(|id| *id != local && !frame_targets.contains(id))
                 .collect()
         };
         match classified {
@@ -5062,6 +5334,23 @@ pub(super) async fn sync_dir_of(path: &FsPath) -> std::io::Result<()> {
 
 async fn write_evjournal(path: &FsPath, journal: &EvJournalV1) -> bool {
     let bytes = match s4::encode_evjournal(journal) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            tracing::error!(%error, "ADR 0110 S4: cannot encode the prepare journal");
+            return false;
+        }
+    };
+    match write_bytes_durably(path, &bytes, None).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(%error, path = %path.display(), "ADR 0110 S4: prepare journal write failed");
+            false
+        }
+    }
+}
+
+async fn write_evjournal_any(path: &FsPath, journal: &EvJournal) -> bool {
+    let bytes = match s4::encode_evjournal_any(journal) {
         Ok(bytes) => bytes,
         Err(error) => {
             tracing::error!(%error, "ADR 0110 S4: cannot encode the prepare journal");
@@ -5410,7 +5699,10 @@ pub(in crate::server) async fn load_revocation_eviction_store(state: &AppState) 
 async fn reconcile_evjournals(
     state: &AppState,
     gate_open: bool,
-) -> (HashMap<EvictionKey, EvJournalV1>, Vec<std::path::PathBuf>) {
+) -> (
+    HashMap<EvictionKey, Arc<EvJournal>>,
+    Vec<std::path::PathBuf>,
+) {
     let mut keys = HashMap::new();
     let mut decoded = Vec::new();
     let Ok(mut entries) = crate::w3h_inline::fs::read_dir(&state.treekem_dir).await else {
@@ -5427,10 +5719,36 @@ async fn reconcile_evjournals(
         let Ok(bytes) = crate::w3h_inline::fs::read(&path).await else {
             continue;
         };
-        match s4::decode_evjournal(&bytes) {
+        let decoded_journal = match s4::decode_evjournal_any(&bytes) {
+            Ok(EvJournal::V2(v2)) if !v2.outgoing_event.is_empty() => {
+                match ce::decode_any_frame(&v2.outgoing_event) {
+                    Ok(ce::CryptoExclusionFrame::V2(ref frame))
+                        if frame.body.stable_group_id == v2.stable_group_id
+                            && frame
+                                .body
+                                .targets
+                                .iter()
+                                .map(|entry| entry.target)
+                                .eq(v2.targets.iter().copied()) =>
+                    {
+                        Ok(EvJournal::V2(v2))
+                    }
+                    _ => Err(SidecarDecodeError::Damaged("v2_journal_frame_mismatch")),
+                }
+            }
+            other => other,
+        };
+        match decoded_journal {
             Ok(journal) => {
-                let key = EvictionKey::new(journal.stable_group_id.clone(), journal.target);
-                keys.insert(key, journal);
+                let stable_group_id = journal.stable_group_id().to_string();
+                let targets = journal.target_list();
+                let shared = Arc::new(journal);
+                for target in targets {
+                    keys.insert(
+                        EvictionKey::new(stable_group_id.clone(), target),
+                        Arc::clone(&shared),
+                    );
+                }
                 decoded.push(path);
             }
             Err(SidecarDecodeError::NewerFormat(_)) => {}

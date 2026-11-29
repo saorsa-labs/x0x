@@ -1721,8 +1721,12 @@ pub const EVS_HEADER_V2: &[u8; 10] = b"X0XEVICT2\0";
 pub const EVS_HEADER_V3: &[u8; 10] = b"X0XEVICT3\0";
 /// The `.evjournal` v1 header (8 bytes).
 pub const EVJOURNAL_HEADER_V1: &[u8; 8] = b"X0XEVJ1\0";
+/// The `.evjournal` v2 header (8 bytes): a multi-target `CryptoExclusionV2`
+/// batch journal (2..=16 strictly sorted targets). Single-target transitions
+/// stay on v1 (`X0XEVJ1\0`).
+pub const EVJOURNAL_HEADER_V2: &[u8; 8] = b"X0XEVJ2\0";
 /// The highest `.evjournal` layout version this binary reads.
-pub const SIDECAR_MAX_SUPPORTED_VERSION: u8 = 1;
+pub const SIDECAR_MAX_SUPPORTED_VERSION: u8 = 2;
 /// The highest `.evs` layout version this binary reads.
 pub const EVS_MAX_SUPPORTED_VERSION: u8 = 3;
 
@@ -1828,6 +1832,122 @@ pub struct EvJournalV1 {
     /// legacy commit. A restart compares it with the verified chain to
     /// tell a committed result from a competing branch (§3).
     pub result_head: Option<String>,
+}
+
+/// The frozen v2 `.evjournal` body: one prepared multi-target
+/// `CryptoExclusionV2` batch transition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvJournalV2 {
+    /// Transaction ID.
+    pub txid: [u8; 16],
+    /// Stable group ID.
+    pub stable_group_id: String,
+    /// Target agent IDs (2..=16, strictly sorted ascending, distinct).
+    pub targets: Vec<[u8; 32]>,
+    /// The parent head the transition extends.
+    pub parent_head: String,
+    /// The roster revision after the transition.
+    pub next_revision: u64,
+    /// The TreeKEM epoch after the transition.
+    pub result_epoch: Option<u64>,
+    /// Trigger / removal proof hashes authorizing the batch (one per target).
+    pub evidence: Vec<[u8; 32]>,
+    /// The exact outgoing `X0XCE2` frame.
+    pub outgoing_event: Vec<u8>,
+    /// The head the transition produces.
+    pub result_head: Option<String>,
+}
+
+impl EvJournalV2 {
+    /// Validate the structural invariants of a v2 batch journal.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SidecarDecodeError::Damaged`] when the target list is out of
+    /// bounds (`2..=16`), not strictly ascending, or mismatched with `evidence`.
+    pub fn validate(&self) -> Result<(), SidecarDecodeError> {
+        use crate::groups::crypto_exclusion::{
+            CRYPTO_EXCLUSION_V2_MAX_TARGETS, CRYPTO_EXCLUSION_V2_MIN_TARGETS,
+        };
+        if self.targets.len() < CRYPTO_EXCLUSION_V2_MIN_TARGETS
+            || self.targets.len() > CRYPTO_EXCLUSION_V2_MAX_TARGETS
+        {
+            return Err(SidecarDecodeError::Damaged("invalid_v2_target_count"));
+        }
+        if !self.targets.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"));
+        }
+        if self.evidence.len() != self.targets.len() {
+            return Err(SidecarDecodeError::Damaged("invalid_v2_evidence_count"));
+        }
+        Ok(())
+    }
+}
+
+/// A decoded `.evjournal` of any supported version (v1 single-target or v2
+/// multi-target `CryptoExclusionV2` batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvJournal {
+    /// Single-target transition (`X0XEVJ1\0`).
+    V1(EvJournalV1),
+    /// Multi-target `CryptoExclusionV2` batch (`X0XEVJ2\0`).
+    V2(EvJournalV2),
+}
+
+impl EvJournal {
+    /// Transaction ID.
+    #[must_use]
+    pub fn txid(&self) -> [u8; 16] {
+        match self {
+            Self::V1(j) => j.txid,
+            Self::V2(j) => j.txid,
+        }
+    }
+
+    /// Stable group ID.
+    #[must_use]
+    pub fn stable_group_id(&self) -> &str {
+        match self {
+            Self::V1(j) => &j.stable_group_id,
+            Self::V2(j) => &j.stable_group_id,
+        }
+    }
+
+    /// All target agent IDs covered by this journal.
+    #[must_use]
+    pub fn target_list(&self) -> Vec<[u8; 32]> {
+        match self {
+            Self::V1(j) => vec![j.target],
+            Self::V2(j) => j.targets.clone(),
+        }
+    }
+
+    /// The parent head the transition extends.
+    #[must_use]
+    pub fn parent_head(&self) -> &str {
+        match self {
+            Self::V1(j) => &j.parent_head,
+            Self::V2(j) => &j.parent_head,
+        }
+    }
+
+    /// The exact outgoing event bytes.
+    #[must_use]
+    pub fn outgoing_event(&self) -> &[u8] {
+        match self {
+            Self::V1(j) => &j.outgoing_event,
+            Self::V2(j) => &j.outgoing_event,
+        }
+    }
+
+    /// Borrow as V1 when this is a single-target journal.
+    #[must_use]
+    pub fn as_v1(&self) -> Option<&EvJournalV1> {
+        match self {
+            Self::V1(j) => Some(j),
+            Self::V2(_) => None,
+        }
+    }
 }
 
 /// Split and check a `<prefix><digit>\0` header. Returns the version and
@@ -2030,7 +2150,7 @@ pub fn decode_evs_with_queued_bans(
     Ok((body, extension.queued_bans))
 }
 
-/// Encode one `.evjournal`.
+/// Encode one v1 `.evjournal`.
 ///
 /// # Errors
 ///
@@ -2041,14 +2161,61 @@ pub fn encode_evjournal(journal: &EvJournalV1) -> Result<Vec<u8>, postcard::Erro
     Ok(out)
 }
 
-/// Decode one `.evjournal`.
+/// Encode one v2 multi-target `.evjournal` (`X0XEVJ2\0`).
+///
+/// # Errors
+///
+/// Returns [`SidecarDecodeError::Damaged`] when the target list violates the
+/// v2 invariants (2..=16 strictly sorted distinct targets) or encoding fails.
+pub fn encode_evjournal_v2(journal: &EvJournalV2) -> Result<Vec<u8>, SidecarDecodeError> {
+    journal.validate()?;
+    let mut out = EVJOURNAL_HEADER_V2.to_vec();
+    let body =
+        postcard::to_stdvec(journal).map_err(|_| SidecarDecodeError::Damaged("body_encode"))?;
+    out.extend(body);
+    Ok(out)
+}
+
+/// Encode an [`EvJournal`] of either version.
+///
+/// # Errors
+///
+/// Returns [`SidecarDecodeError::Damaged`] when validation or encoding fails.
+pub fn encode_evjournal_any(journal: &EvJournal) -> Result<Vec<u8>, SidecarDecodeError> {
+    match journal {
+        EvJournal::V1(j) => {
+            encode_evjournal(j).map_err(|_| SidecarDecodeError::Damaged("body_encode"))
+        }
+        EvJournal::V2(j) => encode_evjournal_v2(j),
+    }
+}
+
+/// Decode one v1 `.evjournal` (classifies v2+ as [`SidecarDecodeError::NewerFormat`]).
 ///
 /// # Errors
 ///
 /// Returns the §5a classification of a file that cannot be used.
 pub fn decode_evjournal(bytes: &[u8]) -> Result<EvJournalV1, SidecarDecodeError> {
-    let (_, body) = split_header(bytes, EVJOURNAL_PREFIX, SIDECAR_MAX_SUPPORTED_VERSION)?;
+    let (_, body) = split_header(bytes, EVJOURNAL_PREFIX, 1)?;
     decode_exact(body)
+}
+
+/// Decode one `.evjournal` of any supported version (v1 or v2).
+///
+/// # Errors
+///
+/// Returns the §5a classification of a file that cannot be used.
+pub fn decode_evjournal_any(bytes: &[u8]) -> Result<EvJournal, SidecarDecodeError> {
+    let (version, body) = split_header(bytes, EVJOURNAL_PREFIX, SIDECAR_MAX_SUPPORTED_VERSION)?;
+    match version {
+        1 => Ok(EvJournal::V1(decode_exact(body)?)),
+        2 => {
+            let journal: EvJournalV2 = decode_exact(body)?;
+            journal.validate()?;
+            Ok(EvJournal::V2(journal))
+        }
+        other => Err(SidecarDecodeError::NewerFormat(other)),
+    }
 }
 
 // ─── §4 EvictionHandoffV1 wire ─────────────────────────────────────────────
@@ -2695,6 +2862,88 @@ mod tests {
         assert_eq!(
             decode_evjournal(&newer),
             Err(SidecarDecodeError::NewerFormat(2))
+        );
+    }
+
+    #[test]
+    fn evjournal_v2_round_trips_and_enforces_downgrade_and_target_invariants() {
+        let v2 = EvJournalV2 {
+            txid: [11; 16],
+            stable_group_id: "g".into(),
+            targets: vec![[2; 32], [5; 32], [9; 32]],
+            parent_head: "parent".into(),
+            next_revision: 8,
+            result_epoch: Some(4),
+            evidence: vec![[1; 32], [2; 32], [3; 32]],
+            outgoing_event: b"X0XCE2payload".to_vec(),
+            result_head: Some("child".into()),
+        };
+        let bytes = encode_evjournal_v2(&v2).expect("encode v2");
+        assert_eq!(&bytes[..8], EVJOURNAL_HEADER_V2);
+        assert_eq!(
+            decode_evjournal_any(&bytes).expect("decode any"),
+            EvJournal::V2(v2.clone())
+        );
+        // Simulated v1-only parser classifies X0XEVJ2 as NewerFormat(2).
+        assert_eq!(
+            decode_evjournal(&bytes),
+            Err(SidecarDecodeError::NewerFormat(2))
+        );
+        // Version 3 is classified as NewerFormat(3).
+        let mut v3 = bytes.clone();
+        v3[6] = b'3';
+        assert_eq!(
+            decode_evjournal_any(&v3),
+            Err(SidecarDecodeError::NewerFormat(3))
+        );
+        // Trailing bytes rejected.
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_evjournal_any(&trailing),
+            Err(SidecarDecodeError::Damaged("trailing_bytes"))
+        );
+        // Single target rejected on v2 (must stay v1).
+        let mut single = v2.clone();
+        single.targets = vec![[2; 32]];
+        assert_eq!(
+            encode_evjournal_v2(&single),
+            Err(SidecarDecodeError::Damaged("invalid_v2_target_count"))
+        );
+        // >16 targets rejected.
+        let mut too_many = v2.clone();
+        too_many.targets = (1u8..=17).map(|b| [b; 32]).collect();
+        assert_eq!(
+            encode_evjournal_v2(&too_many),
+            Err(SidecarDecodeError::Damaged("invalid_v2_target_count"))
+        );
+        // Unsorted targets rejected on both encode and raw wire decode.
+        let mut unsorted = v2.clone();
+        unsorted.targets = vec![[5; 32], [2; 32]];
+        assert_eq!(
+            encode_evjournal_v2(&unsorted),
+            Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"))
+        );
+        let mut raw_unsorted = EVJOURNAL_HEADER_V2.to_vec();
+        raw_unsorted.extend(postcard::to_stdvec(&unsorted).expect("raw postcard"));
+        assert_eq!(
+            decode_evjournal_any(&raw_unsorted),
+            Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"))
+        );
+        // Duplicate targets rejected.
+        let mut dup = v2.clone();
+        dup.targets = vec![[2; 32], [2; 32]];
+        dup.evidence = vec![[1; 32], [2; 32]];
+        assert_eq!(
+            encode_evjournal_v2(&dup),
+            Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"))
+        );
+        // Mismatched evidence count rejected.
+        let mut bad_ev = v2;
+        bad_ev.evidence = vec![[1; 32]];
+        assert_eq!(
+            encode_evjournal_v2(&bad_ev),
+            Err(SidecarDecodeError::Damaged("invalid_v2_evidence_count"))
         );
     }
 
