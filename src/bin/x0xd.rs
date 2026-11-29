@@ -801,6 +801,9 @@ async fn load_config(path: &Path) -> Result<(DaemonConfig, Vec<String>)> {
     if let Err(message) = config.groups.validate() {
         anyhow::bail!("invalid [groups] configuration: {message}");
     }
+    if let Err(message) = config.network.validate() {
+        anyhow::bail!("invalid [network] configuration: {message}");
+    }
     // ADR 0116 §1 (ruling Q9): the `[history]` recording and retention rules
     // are validated here whether or not history is enabled, so a bad rule
     // refuses startup. Unknown keys elsewhere stay warn-only; an unknown key

@@ -29,6 +29,9 @@ pub use self::churn::ChurnSnapshot;
 /// state exactly what is and is not metered).
 pub mod bandwidth;
 use self::bandwidth::{BandwidthCounters, BandwidthKind};
+/// Outbound upload cap with protected control classes (`[network] max_upload_mbps`).
+pub mod upload_cap;
+use self::upload_cap::{UploadCap, UploadClass};
 mod link;
 use self::link::LinkNode;
 mod stream;
@@ -1256,6 +1259,13 @@ pub struct NetworkConfig {
     /// [`resolve_relay_service_enabled`].
     #[serde(default = "default_relay_service_enabled")]
     pub relay_service_enabled: bool,
+
+    /// Maximum outbound upload rate in megabits per second (`[network] max_upload_mbps`).
+    ///
+    /// `None` (library default) runs measure-only. `x0xd` resolves an unset TOML
+    /// key via [`upload_cap::resolve_max_upload_mbps`] (`3.0` Mbps on Leaf, off on Full).
+    #[serde(default)]
+    pub max_upload_mbps: Option<f64>,
 }
 
 /// Effective relay-serving setting for a node (#1642).
@@ -1539,6 +1549,7 @@ impl Default for NetworkConfig {
             network_id: None,
             observed_prefix_enabled: false,
             relay_service_enabled: true,
+            max_upload_mbps: None,
         }
     }
 }
@@ -2879,6 +2890,7 @@ pub struct NetworkNode {
     /// rates. Arc so the Clone derive (and the spawned receive pump) shares
     /// one meter across every send funnel and the inbound demux.
     bandwidth: Arc<BandwidthCounters>,
+    upload_cap: Arc<UploadCap>,
     /// Receiver channel for direct messages (separate from gossip).
     direct_tx: mpsc::Sender<DirectEvent>,
     direct_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<DirectEvent>>>,
@@ -3405,6 +3417,7 @@ impl NetworkNode {
                 .map(|_| node.subscribe_all_peer_events()),
         ));
 
+        let upload_cap = UploadCap::new(config.max_upload_mbps);
         let network_node = Self {
             node: Arc::new(RwLock::new(Some(node))),
             config,
@@ -3421,6 +3434,7 @@ impl NetworkNode {
             receiver_captured_priority: Arc::new(OnceLock::new()),
             churn: Arc::new(ChurnCounters::default()),
             bandwidth: Arc::new(BandwidthCounters::new()),
+            upload_cap,
             direct_tx,
             direct_rx: Arc::new(tokio::sync::Mutex::new(direct_rx)),
             relayed_dm_tx,
@@ -3556,6 +3570,18 @@ impl NetworkNode {
     #[must_use]
     pub fn bandwidth_usage(&self) -> bandwidth::BandwidthUsage {
         self.bandwidth.snapshot()
+    }
+
+    /// Shared outbound upload-cap governor.
+    #[must_use]
+    pub fn upload_cap(&self) -> &Arc<UploadCap> {
+        &self.upload_cap
+    }
+
+    /// Snapshot of upload-cap status, per-class metrics, and sustained fault state.
+    #[must_use]
+    pub fn upload_cap_status(&self) -> upload_cap::UploadCapStatus {
+        self.upload_cap.status()
     }
 
     /// Get the configured bind address (may contain port 0 before binding).
@@ -4318,15 +4344,31 @@ impl NetworkNode {
         data: &[u8],
         timeout: std::time::Duration,
     ) -> Option<Result<(), ant_quic::NodeError>> {
+        self.send_with_receive_ack_with_class(peer_id, data, timeout, UploadClass::BriefWait)
+            .await
+    }
+
+    /// Like [`Self::send_with_receive_ack`], governed under an explicit [`UploadClass`].
+    pub(crate) async fn send_with_receive_ack_with_class(
+        &self,
+        peer_id: AntPeerId,
+        data: &[u8],
+        timeout: std::time::Duration,
+        upload_class: UploadClass,
+    ) -> Option<Result<(), ant_quic::NodeError>> {
+        let reservation = self
+            .upload_cap
+            .acquire(upload_class, u64::try_from(data.len()).unwrap_or(u64::MAX))
+            .await;
         if let Err(e) = self.get_or_connect_pooled_peer(&peer_id).await {
             return Some(Err(ant_quic::NodeError::Connection(e.to_string())));
         }
         let node = self.node.read().await.as_ref().cloned()?;
         let result = node.send_with_receive_ack(&peer_id, data, timeout).await;
         if result.is_ok() {
-            // #1964 request 5: raw-QUIC DM path (`send_direct_raw_quic`).
-            self.bandwidth
-                .record_sent(BandwidthKind::Direct, data.len() as u64);
+            let bytes = u64::try_from(data.len()).unwrap_or(u64::MAX);
+            self.bandwidth.record_sent(BandwidthKind::Direct, bytes);
+            reservation.commit(bytes);
             self.note_connection_pool_activity(peer_id).await;
         }
         Some(result)
@@ -6399,6 +6441,7 @@ impl NetworkNode {
         let plane_cleared_at = Arc::clone(&self.plane_cleared_at);
         let node = Arc::clone(&self.node);
         let bandwidth = Arc::clone(&self.bandwidth);
+        let upload_cap = Arc::clone(&self.upload_cap);
         let mut events = self.event_sender.subscribe();
 
         tokio::spawn(async move {
@@ -6433,10 +6476,9 @@ impl NetworkNode {
                             if let Some(node) = node {
                                 for peer in pending {
                                     if node.send(&peer, &frame).await.is_ok() {
-                                        bandwidth.record_sent(
-                                            BandwidthKind::Other,
-                                            frame.len() as u64,
-                                        );
+                                        let bytes = frame.len() as u64;
+                                        bandwidth.record_sent(BandwidthKind::Other, bytes);
+                                        upload_cap.record_sent(UploadClass::NeverWait, bytes);
                                     }
                                 }
                             }
@@ -6480,6 +6522,7 @@ impl NetworkNode {
                             &plane_cleared_at,
                             &node,
                             &bandwidth,
+                            &upload_cap,
                             peer_id,
                             false,
                         )
@@ -6498,6 +6541,7 @@ impl NetworkNode {
                             &plane_cleared_at,
                             &node,
                             &bandwidth,
+                            &upload_cap,
                             peer_id,
                             true,
                         )
@@ -7059,6 +7103,10 @@ impl NetworkNode {
         // #1964 request 5: the frame is moved into the admission closure, so
         // capture its length for the post-success metering below.
         let counted_bytes = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        let reservation = self
+            .upload_cap
+            .acquire(UploadClass::BriefWait, counted_bytes)
+            .await;
         let node = self.require_node().await?;
         let generation = node
             .current_connection_generation(peer_id)
@@ -7086,6 +7134,7 @@ impl NetworkNode {
         .map_err(|e| NetworkError::ConnectionFailed(format!("pinned send failed: {e}")))?;
         self.bandwidth
             .record_sent(BandwidthKind::Direct, counted_bytes);
+        reservation.commit(counted_bytes);
         self.note_connection_pool_activity(*peer_id).await;
         Ok(())
     }
@@ -7119,6 +7168,32 @@ impl NetworkNode {
         payload: &[u8],
         count_as: BandwidthKind,
     ) -> NetworkResult<()> {
+        let upload_class = match count_as {
+            BandwidthKind::Relay => UploadClass::HoldBack,
+            _ => UploadClass::BriefWait,
+        };
+        self.send_direct_typed_with_class(
+            peer_id,
+            sender_agent_id,
+            stream_type,
+            payload,
+            count_as,
+            upload_class,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_direct_typed_with_class(
+        &self,
+        peer_id: &AntPeerId,
+        sender_agent_id: &[u8; 32],
+        stream_type: u8,
+        payload: &[u8],
+        count_as: BandwidthKind,
+        upload_class: UploadClass,
+    ) -> NetworkResult<()> {
+        let framed_len = u64::try_from(1 + 32 + payload.len()).unwrap_or(u64::MAX);
+        let reservation = self.upload_cap.acquire(upload_class, framed_len).await;
         self.get_or_connect_pooled_peer(peer_id).await?;
 
         // Wire format: [stream_type][sender_agent_id: 32 bytes][payload]
@@ -7131,7 +7206,9 @@ impl NetworkNode {
         node.send(peer_id, &buf)
             .await
             .map_err(|e| NetworkError::ConnectionFailed(format!("send failed: {}", e)))?;
-        self.bandwidth.record_sent(count_as, buf.len() as u64);
+        let bytes = buf.len() as u64;
+        self.bandwidth.record_sent(count_as, bytes);
+        reservation.commit(bytes);
         self.note_connection_pool_activity(*peer_id).await;
 
         debug!(
@@ -8677,12 +8754,14 @@ fn send_ready_peer_ids(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn plane_note_connected(
     plane_id: &str,
     plane_peers: &Arc<Mutex<HashMap<AntPeerId, PlanePeerState>>>,
     plane_cleared_at: &Arc<Mutex<HashMap<AntPeerId, Instant>>>,
     node: &Arc<RwLock<Option<LinkNode>>>,
     bandwidth: &Arc<BandwidthCounters>,
+    upload_cap: &Arc<UploadCap>,
     peer_id: [u8; 32],
     reset: bool,
 ) {
@@ -8744,11 +8823,16 @@ async fn plane_note_connected(
     let frame = build_plane_hello_frame(plane_id);
     let node = Arc::clone(node);
     let bandwidth = Arc::clone(bandwidth);
+    let upload_cap = Arc::clone(upload_cap);
     tokio::spawn(async move {
         let node = node.read().await.as_ref().cloned();
         if let Some(node) = node {
             match node.send(&peer, &frame).await {
-                Ok(()) => bandwidth.record_sent(BandwidthKind::Other, frame.len() as u64),
+                Ok(()) => {
+                    let bytes = frame.len() as u64;
+                    bandwidth.record_sent(BandwidthKind::Other, bytes);
+                    upload_cap.record_sent(UploadClass::NeverWait, bytes);
+                }
                 Err(e) => tracing::debug!(
                     target: "x0x::connect",
                     peer_id_prefix = %hex_prefix(&peer.0, 4),
@@ -9147,6 +9231,38 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         // below — the peer is already excluded from `gossip_plane_peers`,
         // so there is no overlay view to protect, and a suppressed peer
         // must never receive gossip.
+        let upload_class = match stream_type {
+            GossipStreamType::Membership => UploadClass::NeverWait,
+            GossipStreamType::Bulk => UploadClass::HoldBack,
+            GossipStreamType::PubSub => {
+                let protected =
+                    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&data)
+                        .is_ok_and(|(header, _)| {
+                            self.upload_cap.is_never_wait_topic(&header.topic)
+                        });
+                if protected {
+                    UploadClass::NeverWait
+                } else {
+                    UploadClass::ForwardedGossip
+                }
+            }
+        };
+        let framed_len = u64::try_from(1 + data.len()).unwrap_or(u64::MAX);
+        // Acquire outside `self.node` read lock so holding back Bulk/presence
+        // sends never blocks `try_shutdown`'s write lock.
+        let reservation = if upload_class == UploadClass::HoldBack {
+            if self.is_reconnect_suppressed(ant_peer.0) || !self.plane_gate_allows(&ant_peer) {
+                return Ok(());
+            }
+            Some(
+                self.upload_cap
+                    .acquire(UploadClass::HoldBack, framed_len)
+                    .await,
+            )
+        } else {
+            None
+        };
+
         {
             let node = self.require_node().await?;
             // #1112 (round 11): bind the policy check to the session it
@@ -9241,10 +9357,13 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
                 send.await
             };
             send_result?;
-            // #1964 request 5: meter only frames actually written (the
-            // suppressed/plane-held early return above sends nothing).
-            self.bandwidth
-                .record_sent(BandwidthKind::Gossip, buf.len() as u64);
+            let bytes = buf.len() as u64;
+            self.bandwidth.record_sent(BandwidthKind::Gossip, bytes);
+            if let Some(reservation) = reservation {
+                reservation.commit(bytes);
+            } else {
+                self.upload_cap.record_sent(upload_class, bytes);
+            }
 
             debug!(
                 "[1/6 network] send: {} bytes ({:?}) to peer {:?}",
@@ -9324,6 +9443,7 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
         // metered after the write succeeds (a refused admission or a failed
         // write counts nothing).
         let admitted_len = AtomicU64::new(0);
+        let admitted_never_wait = AtomicBool::new(stream_type == GossipStreamType::Membership);
         {
             let node = self.require_node().await?;
             node.send_on_generation_with_admission(&ant_peer, ant_generation, |actual| {
@@ -9345,6 +9465,13 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
                     self.guarded_send_policy_allows(&node, &ant_peer),
                     &admit,
                 )?;
+                if stream_type == GossipStreamType::PubSub
+                    && framed.len() > 1
+                    && postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&framed[1..])
+                        .is_ok_and(|(header, _)| self.upload_cap.is_never_wait_topic(&header.topic))
+                {
+                    admitted_never_wait.store(true, Ordering::Relaxed);
+                }
                 admitted_len.store(
                     u64::try_from(framed.len()).unwrap_or(u64::MAX),
                     Ordering::Relaxed,
@@ -9354,8 +9481,16 @@ impl saorsa_gossip_transport::GossipTransport for NetworkNode {
             .await
             .map_err(|e| anyhow::anyhow!("guarded send failed: {}", e))?;
         }
-        self.bandwidth
-            .record_sent(BandwidthKind::Gossip, admitted_len.load(Ordering::Relaxed));
+        let written = admitted_len.load(Ordering::Relaxed);
+        self.bandwidth.record_sent(BandwidthKind::Gossip, written);
+        let upload_class = if admitted_never_wait.load(Ordering::Relaxed) {
+            UploadClass::NeverWait
+        } else if stream_type == GossipStreamType::Bulk {
+            UploadClass::HoldBack
+        } else {
+            UploadClass::ForwardedGossip
+        };
+        self.upload_cap.record_sent(upload_class, written);
         // Match the ordinary send path's pool bookkeeping on success.
         self.note_connection_pool_activity(ant_peer).await;
         Ok(())
@@ -10616,6 +10751,7 @@ mod tests {
             &a.plane_cleared_at,
             &a.node,
             &a.bandwidth,
+            &a.upload_cap,
             peer_b.0,
             false,
         )
@@ -15044,6 +15180,7 @@ async fn test_mesh_connections_are_bidirectional() {
             network_id: None,
             observed_prefix_enabled: false,
             relay_service_enabled: true,
+            max_upload_mbps: None,
         };
 
         let node = NetworkNode::new(config, None, None).await.unwrap();

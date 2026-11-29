@@ -84,6 +84,7 @@ pub(crate) struct RelayFanout {
     buckets: RwLock<HashMap<TopicId, TokenBucket>>,
     budget: RwLock<u64>,
     subscribed_topic_ids: Arc<RwLock<HashSet<TopicId>>>,
+    upload_cap: Arc<crate::network::upload_cap::UploadCap>,
     /// `ForwardAndDeliver` verdicts returned by composites. sg meters only
     /// non-default verdicts (`validator.lazy_forward` / `dropped` /
     /// `deliver_only`), so the eager side of the split lives here.
@@ -109,13 +110,25 @@ fn write_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
 }
 
 impl RelayFanout {
+    #[cfg(test)]
     pub(crate) fn new(subscribed_topic_ids: Arc<RwLock<HashSet<TopicId>>>) -> Arc<Self> {
+        Self::new_with_upload_cap(
+            subscribed_topic_ids,
+            crate::network::upload_cap::UploadCap::measure_only(),
+        )
+    }
+
+    pub(crate) fn new_with_upload_cap(
+        subscribed_topic_ids: Arc<RwLock<HashSet<TopicId>>>,
+        upload_cap: Arc<crate::network::upload_cap::UploadCap>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             base: RwLock::new(HashMap::new()),
             registered: RwLock::new(HashMap::new()),
             buckets: RwLock::new(HashMap::new()),
             budget: RwLock::new(super::config::default_relay_fanout_budget()),
             subscribed_topic_ids,
+            upload_cap,
             forward_msgs: AtomicU64::new(0),
             unsigned_inner_v1_dropped: AtomicU64::new(0),
         })
@@ -240,6 +253,12 @@ impl RelayFanout {
             }
         }
         if !read_unpoisoned(&self.subscribed_topic_ids).contains(topic) {
+            return ValidationAction::LazyForward;
+        }
+        if !self.upload_cap.is_never_wait_topic(topic)
+            && self.upload_cap.should_degrade_forwarded_gossip()
+        {
+            self.upload_cap.record_forwarded_gossip_degraded();
             return ValidationAction::LazyForward;
         }
         if self.spend_budget_token(topic) {
@@ -615,6 +634,50 @@ mod tests {
             *ops,
             vec![("install", topic), ("clear", topic), ("install", topic)],
             "exactly one coherent install/clear/install lifecycle"
+        );
+    }
+
+    #[test]
+    fn upload_cap_degrades_normal_forwarded_gossip_but_protects_control_topics() {
+        let subscribed = subscriber_set();
+        let normal_topic = TopicId::from_entity(b"x0x.groups.public.v1");
+        let revocation_topic = TopicId::from_entity(crate::REVOCATION_TOPIC.as_bytes());
+        let group_meta_topic = TopicId::from_entity(b"x0x.group.0123456789abcdef.meta");
+        {
+            let mut guard = write_unpoisoned(&subscribed);
+            guard.insert(normal_topic);
+            guard.insert(revocation_topic);
+            guard.insert(group_meta_topic);
+        }
+
+        let cap = crate::network::upload_cap::UploadCap::new(Some(3.0));
+        cap.register_never_wait_topic(group_meta_topic);
+        let fanout = RelayFanout::new_with_upload_cap(subscribed, Arc::clone(&cap));
+
+        // Signed V2 payload prefix (version byte 0x02) bypasses unsigned V1 drop.
+        let payload = [0x02u8, 0x00, 0x01, 0x02];
+        assert_eq!(
+            fanout.verdict(&normal_topic, &payload),
+            ValidationAction::ForwardAndDeliver
+        );
+
+        // Drain the bucket below the degrade threshold.
+        cap.record_sent(crate::network::upload_cap::UploadClass::NeverWait, 350_000);
+        assert_eq!(
+            fanout.verdict(&normal_topic, &payload),
+            ValidationAction::LazyForward,
+            "normal subscribed topic must degrade to announce-only under upload cap pressure"
+        );
+        assert_eq!(cap.status().forwarded_gossip_degraded_msgs, 1);
+        assert_eq!(
+            fanout.verdict(&revocation_topic, &payload),
+            ValidationAction::ForwardAndDeliver,
+            "revocation carrier must never degrade under upload cap pressure"
+        );
+        assert_eq!(
+            fanout.verdict(&group_meta_topic, &payload),
+            ValidationAction::ForwardAndDeliver,
+            "group-control metadata topic must never degrade under upload cap pressure"
         );
     }
 }

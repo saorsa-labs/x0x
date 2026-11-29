@@ -374,7 +374,12 @@ pub(crate) async fn send_via_gossip_with_provenance(
         let attempt_tracker = Arc::clone(&tracker);
         let attempt_result = tokio::time::timeout(config.timeout_per_attempt, async {
             let primary_publish = pubsub
-                .publish_topic_id(topic.clone(), topic_id, Bytes::from(wire.clone()))
+                .publish_topic_id_with_class(
+                    topic.clone(),
+                    topic_id,
+                    Bytes::from(wire.clone()),
+                    config.upload_class,
+                )
                 .await;
             let primary_publish_ok = match primary_publish {
                 Ok(()) => true,
@@ -425,8 +430,14 @@ pub(crate) async fn send_via_gossip_with_provenance(
                 });
             }
             attempt_tracker.switch(StageTracker::PUBLISH);
+            let bus_topic_id = saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes());
             if let Err(e) = pubsub
-                .publish(DM_BUS_TOPIC.to_string(), Bytes::from(wire.clone()))
+                .publish_topic_id_with_class(
+                    DM_BUS_TOPIC.to_string(),
+                    bus_topic_id,
+                    Bytes::from(wire.clone()),
+                    config.upload_class,
+                )
                 .await
             {
                 if primary_publish_ok {

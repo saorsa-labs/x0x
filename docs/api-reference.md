@@ -601,6 +601,21 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 #     "window_secs": 60.0
 #   },
 #   "egress_budget_warning": null,
+#   "upload_cap": {
+#     "enabled": true,
+#     "max_upload_mbps": 3.0,
+#     "cap_bytes_per_sec": 375000,
+#     "forwarded_gossip_degraded": false,
+#     "sent_bytes": { "total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0 },
+#     "rate_bytes_per_sec_60s": { "total": 0.0, "never_wait": 0.0, "brief_wait": 0.0, "forwarded_gossip": 0.0, "hold_back": 0.0 },
+#     "brief_wait_events": 0,
+#     "brief_wait_ms_total": 0,
+#     "forwarded_gossip_degraded_msgs": 0,
+#     "hold_back_events": 0,
+#     "hold_back_ms_total": 0,
+#     "fault": null
+#   },
+#   "upload_cap_fault": null,
 #   "allocator": { "name": "system", "jemalloc": null }
 # }
 ```
@@ -654,6 +669,22 @@ does not make it look longer. If sampling stops for good, the last
 result stays. The first sample back under the budget clears the field. Full nodes and a zero hard budget never set it. The
 warning does not change `status`. `GET /diagnostics/gossip` reports the
 same object as `egress_budget.sustained_hard_exceeded`.
+
+`upload_cap` and `upload_cap_fault` (#2152) report the outbound byte cap
+configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
+daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
+any mode). Outbound frames are divided into four classes: `never_wait`
+(membership, revocation carriers, and group-control commits — never waits,
+still counted), `brief_wait` (own direct messages and own publishes —
+bounded pacing wait up to 250 ms, never dropped), `forwarded_gossip`
+(forwarded non-protected gossip — degrades to announce-only `LazyForward`
+under cap pressure), and `hold_back` (presence beacons, file transfer
+chunks, and peer-relay forwards — held back until tokens refill, never
+dropped). When `never_wait` classes alone exceed `max_upload_mbps` on
+every 1 s sample for at least 60 s (a gap over 5 s restarts the run),
+`upload_cap_fault` and `upload_cap.fault` become non-null, its `message`
+is added to `warnings`, and `status` transitions to `"degraded"`.
+`GET /diagnostics/gossip` reports the same `upload_cap` object.
 
 `status` is `connected` when a send-ready peer exists. It is `degraded` when
 `GET /health` would be degraded. That includes a one-sided link: one

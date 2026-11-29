@@ -557,6 +557,31 @@ pub struct DaemonConfig {
     /// Maintainer delivery is off by default and requires explicit owner opt-in.
     #[serde(default)]
     pub report: DaemonReportConfig,
+
+    /// Network transport limits (`[network]`).
+    #[serde(default)]
+    pub network: DaemonNetworkConfig,
+}
+
+/// Network transport settings (`[network]` in the daemon TOML).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct DaemonNetworkConfig {
+    /// Maximum outbound upload rate in megabits per second (`[network] max_upload_mbps`).
+    ///
+    /// Unset defaults to `3.0` Mbps on Leaf daemons and off (measure only) on
+    /// Full daemons. Explicit `0.0` disables the cap on any mode.
+    #[serde(default)]
+    pub max_upload_mbps: Option<f64>,
+}
+
+impl DaemonNetworkConfig {
+    /// Validate `[network]` keys at startup.
+    ///
+    /// # Errors
+    /// Returns a human-readable message naming the key and the bound.
+    pub fn validate(&self) -> Result<(), String> {
+        x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)
+    }
 }
 
 /// Problem-report configuration (`[report]` in the daemon TOML, #2157).
@@ -907,6 +932,7 @@ impl Default for DaemonConfig {
             gui_idle_timeout_minutes: default_gui_idle_timeout_minutes(),
             notify: super::webhook::NotifyConfig::default(),
             report: DaemonReportConfig::default(),
+            network: DaemonNetworkConfig::default(),
         }
     }
 }
@@ -2404,5 +2430,28 @@ abort_on_stall = true
         .expect("section parses");
         assert_eq!(config.api_watchdog.probe_interval_secs, 5);
         assert_eq!(config.api_watchdog.abort_on_stall, Some(true));
+    }
+
+    #[test]
+    fn network_max_upload_mbps_defaults_unset_parses_and_validates() {
+        let config: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(config.network.max_upload_mbps, None);
+        assert!(config.network.validate().is_ok());
+
+        let (parsed, ignored) =
+            super::super::config::parse_with_ignored_keys("[network]\nmax_upload_mbps = 3.0\n")
+                .expect("parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert_eq!(parsed.network.max_upload_mbps, Some(3.0));
+        assert!(parsed.network.validate().is_ok());
+
+        let zero: DaemonConfig =
+            toml::from_str("[network]\nmax_upload_mbps = 0.0\n").expect("zero parses");
+        assert_eq!(zero.network.max_upload_mbps, Some(0.0));
+        assert!(zero.network.validate().is_ok());
+
+        let negative: DaemonConfig =
+            toml::from_str("[network]\nmax_upload_mbps = -1.5\n").expect("negative parses");
+        assert!(negative.network.validate().is_err());
     }
 }

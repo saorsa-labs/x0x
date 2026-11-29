@@ -553,6 +553,7 @@ pub(in crate::server) fn named_group_direct_delivery_config() -> x0x::dm::DmSend
     config.prefer_raw_quic_if_connected = false;
     config.raw_quic_receive_ack_timeout = Some(Duration::from_secs(8));
     config.require_gossip_ack = true;
+    config.upload_class = x0x::network::upload_cap::UploadClass::NeverWait;
     config
 }
 

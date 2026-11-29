@@ -529,6 +529,7 @@ fn revocation_push_send_config() -> crate::dm::DmSendConfig {
         prefer_raw_quic_if_connected: true,
         dial_for_raw_quic: true,
         raw_quic_receive_ack_timeout: None,
+        upload_class: crate::network::upload_cap::UploadClass::NeverWait,
         ..crate::dm::DmSendConfig::default()
     }
 }
