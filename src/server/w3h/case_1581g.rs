@@ -22,7 +22,7 @@
 //! - `red_sidecar_lifecycle_journal_and_pending_resume`: a `.evjournal`
 //!   header truncated to 7 bytes quarantines with no replacement (a
 //!   missing journal is the normal state); a newer-layout journal
-//!   (`X0XEVJ2\0`) is left untouched; a resume that finds a verified
+//!   (`X0XEVJ3\0`; v2 is readable since #2196) is left untouched; a resume that finds a verified
 //!   pending copy beside a damaged `.evs` writes one replacement listing
 //!   both transaction ids.
 //!
@@ -72,9 +72,9 @@ const JOURNAL_FILE: &str = "planted.evjournal";
 /// A newer-layout `.evs` body: `X0XEVICT4\0` plus bytes this binary
 /// never reads.
 const EVS_NEWER: &[u8] = b"X0XEVICT4\0newer-layout";
-/// A newer-layout `.evjournal` body (`X0XEVJ2\0`; v1 is the highest this
-/// binary reads).
-const JOURNAL_NEWER: &[u8] = b"X0XEVJ2\0newer-layout";
+/// A newer-layout `.evjournal` body (`X0XEVJ3\0`; v2 is the highest this
+/// binary reads since #2196).
+const JOURNAL_NEWER: &[u8] = b"X0XEVJ3\0newer-layout";
 
 const FINAL_CONTROL: &str =
     "every_damaged_evs_form_quarantines_with_history_and_an_empty_replacement";

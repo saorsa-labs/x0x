@@ -33520,6 +33520,7 @@ pub(in crate::server) async fn retry_startup_self_leave_catchup(state: &Arc<AppS
 /// looping. A later pass, including the next startup, continues the rest.
 const SELF_LEAVE_REKEY_PASS_LIMIT: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SelfLeaveRekeyStep {
     /// One leaf was removed and the new epoch was persisted.
     Committed,
@@ -33581,10 +33582,10 @@ fn self_leave_persist_left_epoch_installed(error: &anyhow::Error) -> bool {
         .any(|cause| cause.is::<EpochInstalledPersistError>())
 }
 
-fn outstanding_removed_treekem_leaf(
+fn outstanding_removed_treekem_leaves(
     info: &x0x::groups::GroupInfo,
     group: &x0x::mls::TreeKemMlsGroup,
-) -> Option<(String, Vec<u8>)> {
+) -> Vec<(String, AgentId, Vec<u8>)> {
     let mut rows = Vec::new();
     for member in info.members_v2.values() {
         if member.state != x0x::groups::GroupMemberState::Removed {
@@ -33602,11 +33603,17 @@ fn outstanding_removed_treekem_leaf(
         let Ok(agent_id) = parse_agent_id_hex(&member.agent_id) else {
             continue;
         };
-        rows.push((*agent_id.as_bytes(), member.agent_id.clone(), bytes));
+        rows.push((
+            *agent_id.as_bytes(),
+            member.agent_id.clone(),
+            agent_id,
+            bytes,
+        ));
     }
+    rows.sort_by_key(|row| row.0);
     rows.into_iter()
-        .min_by_key(|row| row.0)
-        .map(|(_, agent_hex, bytes)| (agent_hex, bytes))
+        .map(|(_, agent_hex, agent_id, bytes)| (agent_hex, agent_id, bytes))
+        .collect()
 }
 
 /// Commit one TreeKEM removal for a member who already self-left.
@@ -33722,7 +33729,8 @@ async fn commit_treekem_self_leave_rekey_from(
         };
     };
     let mut guard = group.lock().await;
-    let Some((leaver_hex, kp_bytes)) = outstanding_removed_treekem_leaf(&info, &guard) else {
+    let leaves = outstanding_removed_treekem_leaves(&info, &guard);
+    let Some((first_leaver_hex, _, _)) = leaves.first() else {
         let tracked = hash_only_removed_members(&info, Some(&*guard));
         let ask = if !tracked.is_empty() {
             tracked
@@ -33760,7 +33768,9 @@ async fn commit_treekem_self_leave_rekey_from(
         }
         return SelfLeaveRekeyStep::Deferred;
     };
-    match pending_self_leave_rekey_for_head(state, group_key, &leaver_hex, &info.state_hash).await {
+    match pending_self_leave_rekey_for_head(state, group_key, first_leaver_hex, &info.state_hash)
+        .await
+    {
         PendingSelfLeaveRekey::Saved(saved) => {
             return install_saved_self_leave_rekey(state, group_key, &info, &mut guard, *saved)
                 .await;
@@ -33768,7 +33778,7 @@ async fn commit_treekem_self_leave_rekey_from(
         PendingSelfLeaveRekey::Unreadable => {
             tracing::error!(
                 group_id = %LogHexId::group(group_key),
-                leaver = %LogHexId::agent(&leaver_hex),
+                leaver = %LogHexId::agent(first_leaver_hex),
                 "self-leave TreeKEM rekey deferred: the outbox could not be read"
             );
             return SelfLeaveRekeyStep::Deferred;
@@ -33777,26 +33787,74 @@ async fn commit_treekem_self_leave_rekey_from(
     }
     #[cfg(test)]
     note_fresh_self_leave_rekey_attempt();
-    let Ok(target_agent) = parse_agent_id_hex(&leaver_hex) else {
-        tracing::warn!(
-            group_id = %LogHexId::group(group_key),
-            leaver = %LogHexId::agent(&leaver_hex),
-            "self-leave TreeKEM rekey deferred: leaver agent id is not valid"
-        );
+    // ADR 0110 §2 (29 Nov 2026): when this node is the designated admin and
+    // 2..=16 open Pending S4 rows on the same parent head are designated to it,
+    // batch them into one CryptoExclusionV2 commit. Fallback-only rows are never
+    // included in a batch and wait for their own commit.
+    if designated == state.agent.agent_id()
+        && leaves.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MIN_TARGETS
+        && revocation_eviction::crypto_exclusion::authoring_enabled()
+    {
+        let mut batch = Vec::new();
+        let mut seen_leaf_hashes = std::collections::BTreeSet::new();
+        for (leaver_hex, target_agent, kp_bytes) in &leaves {
+            if batch.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MAX_TARGETS {
+                break;
+            }
+            let Some(leaf_hash) = info
+                .members_v2
+                .get(leaver_hex)
+                .and_then(|member| member.treekem_key_package_hash.as_deref())
+            else {
+                continue;
+            };
+            if x0x::groups::crypto_exclusion::removal_proof_for(&info, leaver_hex).is_none() {
+                continue;
+            }
+            let key = x0x::groups::eviction::EvictionKey::new(
+                info.stable_group_id(),
+                *target_agent.as_bytes(),
+            );
+            if !revocation_eviction::s4_is_designated_pending_row(state, &key).await {
+                continue;
+            }
+            if !seen_leaf_hashes.insert(leaf_hash.to_string()) {
+                continue;
+            }
+            batch.push(revocation_eviction::crypto_exclusion::BatchTarget {
+                leaver_hex: leaver_hex.clone(),
+                target: *target_agent,
+                kp_bytes: kp_bytes.clone(),
+            });
+        }
+        if batch.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MIN_TARGETS {
+            return revocation_eviction::crypto_exclusion::commit_locked_batch(
+                state, group_key, &info, &mut guard, &batch,
+            )
+            .await;
+        }
+    }
+    let selected = if designated == state.agent.agent_id() {
+        leaves.into_iter().next()
+    } else {
+        let mut chosen = None;
+        for entry in leaves {
+            if revocation_eviction::s4_self_leave_fallback_allowed(
+                state,
+                info.stable_group_id(),
+                Some(entry.1.as_bytes()),
+            )
+            .await
+            {
+                chosen = Some(entry);
+                break;
+            }
+        }
+        chosen
+    };
+    let Some((leaver_hex, target_agent, kp_bytes)) = selected else {
         return SelfLeaveRekeyStep::Deferred;
     };
-    // ADR 0110 §2 (#1508 review P1): a fallback admin seals only this
-    // leaver's own row, after that row's own fallback time.
-    if designated != state.agent.agent_id()
-        && !revocation_eviction::s4_self_leave_fallback_allowed(
-            state,
-            info.stable_group_id(),
-            Some(target_agent.as_bytes()),
-        )
-        .await
-    {
-        return SelfLeaveRekeyStep::Deferred;
-    }
     // ADR 0110 §3 and §4: the leaver is already Removed, so its retained
     // leaf is excluded by the signed crypto-only `CryptoExclusionV1`, gated
     // per receiver on `crypto_exclusion_v1` and held by the D76 rule. No
