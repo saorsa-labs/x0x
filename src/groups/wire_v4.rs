@@ -466,8 +466,12 @@ fn encode_framed<T: Serialize>(
     prefix: &[u8],
     value: &T,
     max_wire_bytes: usize,
+    max_decompressed_bytes: usize,
 ) -> Result<Vec<u8>, GroupWireV4Error> {
     let raw = postcard::to_stdvec(value).map_err(|e| GroupWireV4Error::Postcard(e.to_string()))?;
+    if raw.len() > max_decompressed_bytes {
+        return Err(GroupWireV4Error::DecompressedTooLarge);
+    }
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
     let (encoding_tag, body) = if encoder.write_all(&raw).is_ok() {
         match encoder.finish() {
@@ -553,7 +557,12 @@ impl GroupCard {
     /// Encode this [`GroupCard`] into a Pure-PQC binary V4 (`X0XGC4`) frame.
     pub fn encode_v4(&self) -> Result<Vec<u8>, GroupWireV4Error> {
         let wire = WireGroupCardV4::from_card(self)?;
-        encode_framed(GROUP_CARD_V4_PREFIX, &wire, MAX_GROUP_CARD_V4_WIRE_BYTES)
+        encode_framed(
+            GROUP_CARD_V4_PREFIX,
+            &wire,
+            MAX_GROUP_CARD_V4_WIRE_BYTES,
+            MAX_GROUP_CARD_V4_DECOMPRESSED_BYTES,
+        )
     }
 
     /// Strictly decode a binary V4 (`X0XGC4`) [`GroupCard`] frame (ADR 0085).
@@ -576,20 +585,14 @@ impl GroupCard {
         }
         let card: Self =
             serde_json::from_slice(bytes).map_err(|e| GroupWireV4Error::Json(e.to_string()))?;
-        if matches!(
-            card.policy_summary.discoverability,
-            GroupDiscoverability::Unknown
-        ) || matches!(card.policy_summary.admission, GroupAdmission::Unknown)
-            || matches!(
-                card.policy_summary.confidentiality,
-                GroupConfidentiality::Unknown
-            )
-            || matches!(card.policy_summary.read_access, GroupReadAccess::Unknown)
-            || matches!(card.policy_summary.write_access, GroupWriteAccess::Unknown)
-        {
-            return Err(GroupWireV4Error::UnknownPolicyVariant);
-        }
-        Ok(card)
+        crate::wire_compat::reject_unknown("GroupCard", card).map_err(|e| match e {
+            crate::wire_compat::WireDecodeError::UnknownVariant { .. } => {
+                GroupWireV4Error::UnknownPolicyVariant
+            }
+            crate::wire_compat::WireDecodeError::Malformed { detail, .. } => {
+                GroupWireV4Error::Json(detail)
+            }
+        })
     }
 }
 
@@ -601,6 +604,7 @@ impl GroupPublicMessage {
             GROUP_PUBLIC_MESSAGE_V4_PREFIX,
             &wire,
             MAX_GROUP_PUBLIC_MSG_V4_WIRE_BYTES,
+            MAX_GROUP_PUBLIC_MSG_V4_DECOMPRESSED_BYTES,
         )
     }
 
@@ -879,6 +883,7 @@ mod tests {
             GROUP_CARD_V4_PREFIX,
             &wire_card,
             MAX_GROUP_CARD_V4_WIRE_BYTES,
+            MAX_GROUP_CARD_V4_DECOMPRESSED_BYTES,
         )
         .expect("encode bad discoverability");
         assert_eq!(
@@ -892,6 +897,7 @@ mod tests {
             GROUP_CARD_V4_PREFIX,
             &wire_card2,
             MAX_GROUP_CARD_V4_WIRE_BYTES,
+            MAX_GROUP_CARD_V4_DECOMPRESSED_BYTES,
         )
         .expect("encode future admission");
         assert_eq!(
@@ -906,11 +912,19 @@ mod tests {
             GROUP_PUBLIC_MESSAGE_V4_PREFIX,
             &wire_msg,
             MAX_GROUP_PUBLIC_MSG_V4_WIRE_BYTES,
+            MAX_GROUP_PUBLIC_MSG_V4_DECOMPRESSED_BYTES,
         )
         .expect("encode unknown kind");
         assert_eq!(
             GroupPublicMessage::decode_v4(&msg_frame),
             Err(GroupWireV4Error::UnsupportedMessageKind(99))
+        );
+
+        let mut huge_card = sample_signed_card();
+        huge_card.description = "a".repeat(MAX_GROUP_CARD_V4_DECOMPRESSED_BYTES + 1024);
+        assert_eq!(
+            huge_card.encode_v4(),
+            Err(GroupWireV4Error::DecompressedTooLarge)
         );
     }
 }
