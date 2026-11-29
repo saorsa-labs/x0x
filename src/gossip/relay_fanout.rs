@@ -59,7 +59,7 @@ impl TokenBucket {
         }
     }
 
-    fn try_acquire(&mut self, rate_per_sec: u64, now: Instant) -> bool {
+    fn refill_and_has_token(&mut self, rate_per_sec: u64, now: Instant) -> bool {
         let capacity = u128::from(rate_per_sec) * TOKEN_UNITS_PER_MSG;
         let elapsed_ns = now.saturating_duration_since(self.last_refill).as_nanos();
         self.tokens = self
@@ -67,8 +67,17 @@ impl TokenBucket {
             .saturating_add(refill_units(elapsed_ns, rate_per_sec))
             .min(capacity);
         self.last_refill = now;
-        if self.tokens >= TOKEN_UNITS_PER_MSG {
-            self.tokens -= TOKEN_UNITS_PER_MSG;
+        self.tokens >= TOKEN_UNITS_PER_MSG
+    }
+
+    fn deduct_one(&mut self) {
+        self.tokens = self.tokens.saturating_sub(TOKEN_UNITS_PER_MSG);
+    }
+
+    #[cfg(test)]
+    fn try_acquire(&mut self, rate_per_sec: u64, now: Instant) -> bool {
+        if self.refill_and_has_token(rate_per_sec, now) {
+            self.deduct_one();
             true
         } else {
             false
@@ -321,42 +330,55 @@ impl RelayFanout {
             self.upload_cap.record_forwarded_gossip_degraded();
             return ValidationAction::LazyForward;
         }
-        if !is_protected && !self.spend_byte_budget(topic, payload.len()) {
-            self.byte_budget_lazy_msgs.fetch_add(1, Ordering::Relaxed);
+        if !self.spend_budgets(topic, payload.len(), is_protected) {
             return ValidationAction::LazyForward;
         }
-        if self.spend_budget_token(topic) {
-            self.forward_msgs.fetch_add(1, Ordering::Relaxed);
-            ValidationAction::ForwardAndDeliver
+        self.forward_msgs.fetch_add(1, Ordering::Relaxed);
+        ValidationAction::ForwardAndDeliver
+    }
+
+    fn spend_budgets(&self, topic: &TopicId, payload_bytes: usize, is_protected: bool) -> bool {
+        let now = Instant::now();
+        let msg_rate = *read_unpoisoned(&self.budget);
+        let byte_rate = if is_protected {
+            0
         } else {
-            ValidationAction::LazyForward
-        }
-    }
+            *read_unpoisoned(&self.byte_budget)
+        };
 
-    fn spend_byte_budget(&self, topic: &TopicId, payload_bytes: usize) -> bool {
-        let rate = *read_unpoisoned(&self.byte_budget);
-        if rate == 0 {
+        if msg_rate == 0 && byte_rate == 0 {
             return true;
         }
-        let mut buckets = write_unpoisoned(&self.byte_buckets);
-        let now = Instant::now();
-        buckets
-            .entry(*topic)
-            .or_insert_with(ByteTokenBucket::full)
-            .try_acquire(payload_bytes, rate, now)
-    }
 
-    fn spend_budget_token(&self, topic: &TopicId) -> bool {
-        let rate = *read_unpoisoned(&self.budget);
-        if rate == 0 {
-            return true;
+        let mut msg_buckets = write_unpoisoned(&self.buckets);
+        let mut byte_buckets = write_unpoisoned(&self.byte_buckets);
+
+        if msg_rate != 0
+            && !msg_buckets
+                .entry(*topic)
+                .or_insert_with(TokenBucket::full)
+                .refill_and_has_token(msg_rate, now)
+        {
+            return false;
         }
-        let mut buckets = write_unpoisoned(&self.buckets);
-        let now = Instant::now();
-        buckets
-            .entry(*topic)
-            .or_insert_with(TokenBucket::full)
-            .try_acquire(rate, now)
+
+        if byte_rate != 0
+            && !byte_buckets
+                .entry(*topic)
+                .or_insert_with(ByteTokenBucket::full)
+                .try_acquire(payload_bytes, byte_rate, now)
+        {
+            self.byte_budget_lazy_msgs.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+
+        if msg_rate != 0 {
+            if let Some(bucket) = msg_buckets.get_mut(topic) {
+                bucket.deduct_one();
+            }
+        }
+
+        true
     }
 }
 
