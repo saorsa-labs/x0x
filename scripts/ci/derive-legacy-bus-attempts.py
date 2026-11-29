@@ -27,6 +27,9 @@ KEY_CACHE_CONTROL_TOPIC = "saorsa-gossip/key-cache-control/v1"
 CONTROL = "87f4025bf2b9a4ad"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX16 = re.compile(r"[0-9a-f]{16}\Z")
+# crates.io 0.7.2 (ant-quic 0.32.0 Phase 4A-3 InConnectionMigrationV1, #392):
+# crates/pubsub/src/ is byte-identical to 0.7.1 (git diff v0.7.1..v0.7.2 = 0);
+# its manifest moves only the workspace and ant-quic pins.
 # crates.io 0.7.1 (ant-quic 0.31.1 loopback probe fix, #390):
 # crates/pubsub/src/ is byte-identical to 0.7.0 (registry sources compared);
 # its manifest moves only the workspace and ant-quic pins.
@@ -78,9 +81,9 @@ HEX16 = re.compile(r"[0-9a-f]{16}\Z")
 # wire_bytes_for_peer and key_cache CONTROL_DOMAIN retain the reviewed
 # accounting semantics. Refused replays and claim changes can move attempt
 # counts without changing the meter.
-REGISTRY_PUBSUB_VERSION = "0.7.1"
+REGISTRY_PUBSUB_VERSION = "0.7.2"
 REGISTRY_PUBSUB_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-REGISTRY_PUBSUB_SHA = "6d56a469e288235a30fa732f597d15f1699182048be13b1876af52211b61a917"
+REGISTRY_PUBSUB_SHA = "9c5f177b48374bccecde0b46eda5f7350fcca2d7dad6a1b9f2828c051de8c215"
 GIT_PUBSUB_VERSION = "0.5.85"
 GIT_PUBSUB_URL = "https://github.com/saorsa-labs/saorsa-gossip.git"
 # SG 997abc75: per-peer wire-byte accounting via wire_bytes_for_peer;
@@ -136,7 +139,7 @@ def validate_source_premise(cargo_bytes, rust_bytes):
     manifest = tomllib.loads(cargo_bytes.decode())
     pin = manifest.get("dependencies", {}).get("saorsa-gossip-pubsub")
     patch = manifest.get("patch", {}).get("crates-io", {}).get("saorsa-gossip-pubsub")
-    # Registry 0.7.1 is the current package; the historical git producers
+    # Registry 0.7.2 is the current package; the historical git producers
     # remain at 0.5.85 and require an exact reviewed patch revision.
     if patch is None:
         require(pin == f"={REGISTRY_PUBSUB_VERSION}", "WORKSPACE_PUBSUB_PIN_MISMATCH")
