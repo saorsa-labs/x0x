@@ -399,6 +399,9 @@ enum WsOutbound {
     /// #1351: the M1 upgrade input changed.
     #[serde(rename = "system.upgrade_state")]
     SystemUpgradeState { data: serde_json::Value },
+    /// #2157: a verified problem-report bundle arrived over direct messaging.
+    #[serde(rename = "system.report_received")]
+    SystemReportReceived { data: serde_json::Value },
     /// ADR 0083: navigate an open GUI tab to a validated view.
     #[serde(rename = "gui.show")]
     GuiShow {
@@ -1237,6 +1240,9 @@ fn spawn_navigation_forwarder(
                 }
                 super::system_events::UPGRADE_STATE_EVENT => {
                     WsOutbound::SystemUpgradeState { data: event.data }
+                }
+                super::report::REPORT_RECEIVED_EVENT => {
+                    WsOutbound::SystemReportReceived { data: event.data }
                 }
                 "gui.show" => {
                     // `POST /gui/show` does not use this broadcast. It

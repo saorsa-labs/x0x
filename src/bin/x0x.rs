@@ -73,14 +73,23 @@ enum Commands {
     /// Stop a running daemon.
     Stop,
     /// Create a redacted problem-report bundle in the daemon's data
-    /// directory (`reports/`). One report per minute. Nothing is sent
-    /// unless `--deliver-to` names one of the owner's devices.
+    /// directory (`reports/`), or list/inspect received problem reports.
+    /// One report per minute. Nothing is sent unless `--deliver-to` names
+    /// one of the owner's devices or `--deliver-to-maintainer` is used
+    /// after explicit owner opt-in in `[report]` config.
     Report {
+        #[command(subcommand)]
+        sub: Option<ReportSub>,
         /// Agent id (hex) of one of the owner's devices: also queue a
         /// smaller sent copy (no log lines, no file names) to it on the
         /// durable direct-send outbox, retried while it is offline (24 h).
         #[arg(long)]
         deliver_to: Option<String>,
+        /// Also queue the redacted sent copy to the maintainer agent
+        /// configured under `[report]` (off by default; requires
+        /// `maintainer_delivery_enabled = true` and `maintainer_agent_id`).
+        #[arg(long)]
+        deliver_to_maintainer: bool,
     },
     /// List running daemon instances. [dev]
     #[command(hide = true)]
@@ -2397,6 +2406,17 @@ enum WsSub {
     },
 }
 
+#[derive(Subcommand)]
+enum ReportSub {
+    /// List verified problem reports received over direct messaging (#2157).
+    List,
+    /// Inspect one received problem report by its `report_id` (#2157).
+    Get {
+        /// 32-character hex report_id returned by `x0x report list`.
+        id: String,
+    },
+}
+
 // ── Main ────────────────────────────────────────────────────────────────
 
 /// #478: the Rust runtime starts with SIGPIPE ignored, so once an early-
@@ -3700,8 +3720,24 @@ async fn run(
             Some(WsSub::Direct { backfill }) => commands::ws::direct(&client, backfill).await,
         },
         Commands::Stop => commands::daemon::stop(&client).await,
-        Commands::Report { deliver_to } => {
-            commands::report::create(&client, deliver_to.as_deref()).await
+        Commands::Report {
+            sub,
+            deliver_to,
+            deliver_to_maintainer,
+        } => {
+            validate_report_subcommand_flags(
+                sub.as_ref(),
+                deliver_to.as_deref(),
+                deliver_to_maintainer,
+            )?;
+            match sub {
+                None => {
+                    commands::report::create(&client, deliver_to.as_deref(), deliver_to_maintainer)
+                        .await
+                }
+                Some(ReportSub::List) => commands::report::list(&client).await,
+                Some(ReportSub::Get { id }) => commands::report::get(&client, &id).await,
+            }
         }
         Commands::Doctor { .. } => {
             anyhow::bail!("command dispatched earlier — dispatch table out of sync")
@@ -4300,6 +4336,25 @@ async fn purge() -> anyhow::Result<()> {
     Ok(())
 }
 
+fn validate_report_subcommand_flags(
+    sub: Option<&ReportSub>,
+    deliver_to: Option<&str>,
+    deliver_to_maintainer: bool,
+) -> anyhow::Result<()> {
+    if deliver_to.is_some() || deliver_to_maintainer {
+        match sub {
+            Some(ReportSub::List) => anyhow::bail!(
+                "--deliver-to and --deliver-to-maintainer cannot be used with `x0x report list`"
+            ),
+            Some(ReportSub::Get { .. }) => anyhow::bail!(
+                "--deliver-to and --deliver-to-maintainer cannot be used with `x0x report get`"
+            ),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     include!(concat!(
@@ -4536,5 +4591,53 @@ mod tests {
             }
             _ => anyhow::bail!("expected legacy download with a valued retry key"),
         }
+    }
+
+    #[test]
+    fn report_subcommands_reject_delivery_flags() -> anyhow::Result<()> {
+        for argv in [
+            vec!["x0x", "report", "--deliver-to", "abc", "list"],
+            vec!["x0x", "report", "--deliver-to-maintainer", "list"],
+            vec!["x0x", "report", "--deliver-to", "abc", "get", "deadbeef"],
+            vec![
+                "x0x",
+                "report",
+                "--deliver-to-maintainer",
+                "get",
+                "deadbeef",
+            ],
+        ] {
+            let cli = Cli::try_parse_from(argv)?;
+            match cli.command {
+                Commands::Report {
+                    sub,
+                    deliver_to,
+                    deliver_to_maintainer,
+                } => {
+                    assert!(
+                        validate_report_subcommand_flags(
+                            sub.as_ref(),
+                            deliver_to.as_deref(),
+                            deliver_to_maintainer,
+                        )
+                        .is_err(),
+                        "delivery flags must be refused on report subcommands"
+                    );
+                }
+                _ => anyhow::bail!("expected Commands::Report"),
+            }
+        }
+        assert!(validate_report_subcommand_flags(None, Some("abc"), false).is_ok());
+        assert!(validate_report_subcommand_flags(None, None, true).is_ok());
+        assert!(validate_report_subcommand_flags(Some(&ReportSub::List), None, false).is_ok());
+        assert!(validate_report_subcommand_flags(
+            Some(&ReportSub::Get {
+                id: "deadbeef".to_string()
+            }),
+            None,
+            false,
+        )
+        .is_ok());
+        Ok(())
     }
 }

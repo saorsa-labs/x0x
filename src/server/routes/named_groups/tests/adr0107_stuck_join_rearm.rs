@@ -259,6 +259,7 @@ pub(super) async fn serve_welcome(
         WelcomeBlobMessage::FetchRequest {
             group_id: stable.to_string(),
             welcome_id: welcome_id.to_string(),
+            resume_from_sequence: None,
         },
     )
     .await;
@@ -293,6 +294,7 @@ async fn pull_welcome_through_guarded_stream(
                 let WelcomeBlobMessage::FetchRequest {
                     group_id,
                     welcome_id,
+                    resume_from_sequence,
                 } = request
                 else {
                     return Ok(());
@@ -339,7 +341,12 @@ async fn pull_welcome_through_guarded_stream(
                     }
                 };
                 super::super::handle_welcome_fetch_request_via(
-                    &owner, &joiner_id, group_id, welcome_id, transport,
+                    &owner,
+                    &joiner_id,
+                    group_id,
+                    welcome_id,
+                    resume_from_sequence,
+                    transport,
                 )
                 .await;
                 Ok(())
@@ -2380,6 +2387,7 @@ async fn s8a_r2_welcome_listener_progresses_while_a_group_lock_is_held() -> anyh
             WelcomeBlobMessage::FetchRequest {
                 group_id: s.stable.clone(),
                 welcome_id: welcome_id.clone(),
+                resume_from_sequence: None,
             },
         ),
     )
@@ -2942,6 +2950,7 @@ async fn s8a_r4_welcome_fetch_admission_is_fair_across_groups() -> anyhow::Resul
             WelcomeBlobMessage::FetchRequest {
                 group_id: s.stable.clone(),
                 welcome_id: id,
+                resume_from_sequence: None,
             },
         )
         .await;
@@ -2952,6 +2961,7 @@ async fn s8a_r4_welcome_fetch_admission_is_fair_across_groups() -> anyhow::Resul
         WelcomeBlobMessage::FetchRequest {
             group_id: other_group.clone(),
             welcome_id: other_welcome.clone(),
+            resume_from_sequence: None,
         },
     )
     .await;
@@ -3453,6 +3463,7 @@ async fn s8a_r5_g9_panicking_welcome_stream_releases_its_bookkeeping() -> anyhow
         &s.j2.agent.agent_id(),
         s.stable.clone(),
         welcome_id.clone(),
+        None,
         |msg: WelcomeBlobMessage| async move {
             if matches!(msg, WelcomeBlobMessage::Chunk { .. }) {
                 panic!("injected Welcome transport panic");

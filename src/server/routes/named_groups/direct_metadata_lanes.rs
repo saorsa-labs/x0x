@@ -392,6 +392,10 @@ struct LaneLimits {
     queue_cap: usize,
     max_lanes: usize,
     idle_exit: Duration,
+    /// When `true` (join-result lanes, #2213), a full lane drops the excess
+    /// frame immediately instead of blocking the shared listener behind one
+    /// saturated group. Joiners retry via `FetchRequest` / join polling.
+    drop_on_full: bool,
 }
 
 impl LaneLimits {
@@ -400,6 +404,7 @@ impl LaneLimits {
         queue_cap: LANE_QUEUE_CAP,
         max_lanes: MAX_LANES,
         idle_exit: LANE_IDLE_EXIT,
+        drop_on_full: false,
     };
 
     const JOIN_RESULT: Self = Self {
@@ -407,6 +412,7 @@ impl LaneLimits {
         queue_cap: LANE_QUEUE_CAP,
         max_lanes: MAX_LANES,
         idle_exit: LANE_IDLE_EXIT,
+        drop_on_full: true,
     };
 }
 
@@ -415,6 +421,9 @@ impl LaneLimits {
 enum Dispatched {
     /// Queued behind the pending events of its group.
     Queued,
+    /// Dropped because this group's lane was full and `drop_on_full` is set
+    /// (#2213), keeping the shared listener unblocked for other groups.
+    DroppedFull,
     /// Shutdown started, or shutdown refused a new worker. The event is not
     /// applied, and the listener stops.
     Stopped,
@@ -427,6 +436,8 @@ struct LaneCounters {
     lanes_started: AtomicU64,
     /// The listener waited for space in a full lane queue.
     queue_full_waits: AtomicU64,
+    /// Excess frames dropped because a `drop_on_full` lane was saturated (#2213).
+    queue_full_drops: AtomicU64,
     /// The listener waited for a lane slot: all were busy.
     lane_slot_waits: AtomicU64,
     /// The listener took back a lane with nothing pending for a new group.
@@ -652,6 +663,7 @@ impl<T: Send + 'static> GroupLanes<T> {
                 queue_cap: limits.queue_cap.max(1),
                 max_lanes: limits.max_lanes.max(1),
                 idle_exit: limits.idle_exit,
+                drop_on_full: limits.drop_on_full,
             },
             shutdown,
             apply,
@@ -675,6 +687,19 @@ impl<T: Send + 'static> GroupLanes<T> {
             let item = match tx.try_send(LaneItem { event, reservation }) {
                 Ok(()) => return Dispatched::Queued,
                 Err(mpsc::error::TrySendError::Full(item)) => {
+                    if self.limits.drop_on_full {
+                        self.shared
+                            .counters
+                            .queue_full_drops
+                            .fetch_add(1, Ordering::Relaxed);
+                        tracing::warn!(
+                            listener = self.limits.name,
+                            queue_cap = self.limits.queue_cap,
+                            "a group lane is full; dropping excess frame to keep listener unblocked"
+                        );
+                        drop(item);
+                        return Dispatched::DroppedFull;
+                    }
                     self.shared
                         .counters
                         .queue_full_waits
@@ -912,6 +937,7 @@ mod tests {
         queue_cap: 8,
         max_lanes: 8,
         idle_exit: Duration::from_secs(60),
+        drop_on_full: false,
     };
 
     /// One test event. Its apply records its start and end, waits for
@@ -1412,5 +1438,49 @@ mod tests {
         }
         assert_eq!(r.log.overlaps.load(Ordering::SeqCst), 0);
         assert!(all_lanes_gone(&r.watch, limits.max_lanes).await);
+    }
+
+    /// #2213: when `drop_on_full` is enabled (join-result lanes), a saturated
+    /// lane drops the excess frame immediately instead of blocking the shared
+    /// listener behind that group, so other groups still apply without delay.
+    #[tokio::test]
+    async fn drop_on_full_lane_never_blocks_other_groups() {
+        let limits = LaneLimits {
+            queue_cap: 2,
+            drop_on_full: true,
+            ..ROOMY
+        };
+        let mut r = rig(limits);
+        let a1 = gate();
+        assert_eq!(
+            r.lanes.dispatch(key("a"), gated("a", "a1", &a1)).await,
+            Dispatched::Queued
+        );
+        assert!(r.log.wait_for("start a1").await);
+        // Fill queue_cap = 2.
+        assert_eq!(
+            r.lanes.dispatch(key("a"), probe("a", "a2")).await,
+            Dispatched::Queued
+        );
+        assert_eq!(
+            r.lanes.dispatch(key("a"), probe("a", "a3")).await,
+            Dispatched::Queued
+        );
+        // 4th frame exceeds cap: dropped immediately without waiting.
+        assert_eq!(
+            r.lanes.dispatch(key("a"), probe("a", "a4")).await,
+            Dispatched::DroppedFull
+        );
+        assert_eq!(r.watch.counter(|c| &c.queue_full_drops), 1);
+        assert_eq!(r.watch.counter(|c| &c.queue_full_waits), 0);
+        // Another group still dispatches and applies while A is saturated.
+        assert_eq!(
+            r.lanes.dispatch(key("b"), probe("b", "b1")).await,
+            Dispatched::Queued
+        );
+        assert!(r.log.wait_for("end b1").await);
+        open(&a1);
+        assert!(r.log.wait_for("end a3").await);
+        assert!(!r.log.has("start a4"));
     }
 }
