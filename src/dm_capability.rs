@@ -584,8 +584,12 @@ impl CapabilityStore {
         now: Instant,
     ) -> Result<(), crate::dm::DmError> {
         let Ok(mut inner) = self.inner.lock() else {
-            if let Some((crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE, capability)) =
-                crate::dm::CapabilityRegistry::required_for_payload(payload)
+            if let Some((
+                crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
+                | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
+                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+                capability,
+            )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
             {
                 return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
             }
@@ -599,8 +603,12 @@ impl CapabilityStore {
                     .require_payload(payload);
             }
         }
-        if let Some((crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE, capability)) =
-            crate::dm::CapabilityRegistry::required_for_payload(payload)
+        if let Some((
+            crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
+            | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
+            | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+            capability,
+        )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
         {
             return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
         }

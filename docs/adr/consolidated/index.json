@@ -40,21 +40,21 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "956bc38a3468522d4abb7cd42b1b68e3936d0f68ff436217a25e845757689038"
+      "sha256": "440dd8af997871732153a8fc9b561193d0c9b77492111c12dbfbf59d5efbf8a8"
     },
     {
       "id": "A06",
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "0b844402e686793b6073cdd25d45278acd06ff6d321084c5a346e39be314ccdb"
+      "sha256": "c6fd1243f752dda7d55c915f19d3816e6eacf24d0287f27daf26c15e325e553b"
     },
     {
       "id": "A07",
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "a0a18433f2a42611afbc454af11f6da1540e719181af32072a368ef205f035bd"
+      "sha256": "29aca86f903bfa660b5249afa1de19ab841f7fe42c752cb3bbf2be2a31efe4de"
     },
     {
       "id": "A08",
@@ -110,7 +110,7 @@
       "revision": 1,
       "path": "A15-r01-compatibility-validation-and-decision-rules.md",
       "title": "Compatibility Validation and Decision Rules",
-      "sha256": "6208809205df6837a522f0e20df22ea9fc5c5efda38d4bfe2761eadc585bd86e"
+      "sha256": "70d67cdc709935f8cd0d2a56119dbe15be587b320fa7e73329a03ee130a68a97"
     }
   ]
 }
