@@ -193,6 +193,7 @@ mod dm_evidence;
 /// Sender-side gossip DM path — envelope construction, publish + retry,
 /// and `InFlightAcks` wait.
 pub mod dm_send;
+pub mod wire_v4;
 
 /// Application-level peer relay (X0X-0070) — Tailscale-style fallback that
 /// wraps an opaque, end-to-end-encrypted [`dm::DmEnvelope`] in a cleartext,
