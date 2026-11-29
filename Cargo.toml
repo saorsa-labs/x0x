@@ -32,14 +32,14 @@ exclude = [
 
 [dependencies]
 anyhow = "1.0"
-# 0.32.0 ships ADR-021 Phase 4A-3 InConnectionMigrationV1 (non-disruptive
-# relay-to-direct in-connection migration, ant-quic #392) on top of 0.31.1
-# NAT/MTU/relay hardening and loopback bind-slot isolation. saorsa-gossip 0.7.2
-# pins the same ant-quic; saorsa-webrtc-core 0.6.1 (voice only) still uses 0.28.
-# src/voice/link_transport.rs routes voice datagrams through LinkConn
-# (#2188 F2); x0x keeps relay forward mode at `Stream` and `auto_migrate`
-# at `false`.
-ant-quic = "=0.32.0"
+# 0.33.0 ships Wave 4 Phase 4B PathStandbyRelayV1 (0x50C7, ant-quic #395),
+# Phase 4C-1 PREF64/NAT64 synthesis (ant-quic #394), and removes unused
+# x25519-dalek / curve25519-dalek (RUSTSEC-2026-0620, ant-quic #396).
+# saorsa-gossip 0.7.3 pins the same ant-quic; saorsa-webrtc-core 0.6.1 (voice
+# only) still uses 0.28. src/voice/link_transport.rs routes voice datagrams
+# through LinkConn (#2188 F2); x0x keeps relay forward mode at `Stream` and
+# `auto_migrate` at `false`.
+ant-quic = "=0.33.0"
 # CI pin (2026-09-03): tinyvec 1.13.0 (published 2026-09-03) fails to compile on the
 # pinned rustc 1.95.0 ("cannot find macro `vec`"). Cargo.lock is now tracked, but
 # keep the bound so a `cargo update` or a downstream fresh resolve cannot pick it
@@ -65,17 +65,17 @@ hyper = { version = "0.14", features = ["server", "http1", "tcp"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 rand = "0.8"
-saorsa-gossip-coordinator = "=0.7.2"
-saorsa-gossip-crdt-sync = "=0.7.2"
-saorsa-gossip-groups = "=0.7.2"
-saorsa-gossip-identity = "=0.7.2"
-saorsa-gossip-membership = "=0.7.2"
-saorsa-gossip-presence = "=0.7.2"
-saorsa-gossip-pubsub = "=0.7.2"
-saorsa-gossip-rendezvous = "=0.7.2"
-saorsa-gossip-runtime = "=0.7.2"
-saorsa-gossip-transport = "=0.7.2"
-saorsa-gossip-types = "=0.7.2"
+saorsa-gossip-coordinator = "=0.7.3"
+saorsa-gossip-crdt-sync = "=0.7.3"
+saorsa-gossip-groups = "=0.7.3"
+saorsa-gossip-identity = "=0.7.3"
+saorsa-gossip-membership = "=0.7.3"
+saorsa-gossip-presence = "=0.7.3"
+saorsa-gossip-pubsub = "=0.7.3"
+saorsa-gossip-rendezvous = "=0.7.3"
+saorsa-gossip-runtime = "=0.7.3"
+saorsa-gossip-transport = "=0.7.3"
+saorsa-gossip-types = "=0.7.3"
 saorsa-pqc = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
