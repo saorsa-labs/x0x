@@ -12,7 +12,9 @@
 //! single-signed `V4Envelope` so batched items cross-dedupe against single
 //! twins in the receiver's duplicate/replay cache.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
+use std::sync::Mutex;
 
 use ant_quic::crypto::raw_public_keys::pqc::{
     sign_with_ml_dsa, verify_with_ml_dsa, MlDsaSignature,
@@ -50,6 +52,12 @@ pub const MAX_V4_BATCH_ITEMS: usize = 64;
 
 /// Default freshness window (`±300 s`) for origin timestamps.
 pub const DEFAULT_V4_MAX_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Default maximum entries retained in [`WireV4DedupeCache`].
+pub const DEFAULT_V4_DEDUPE_CAPACITY: usize = 16_384;
+
+/// Default TTL (`900 s` / 15 minutes) for entries in [`WireV4DedupeCache`].
+pub const DEFAULT_V4_DEDUPE_TTL_SECS: u64 = 900;
 
 /// Minimum payload length before attempting selective compression.
 const COMPRESSION_MIN_BYTES: usize = 256;
@@ -153,6 +161,16 @@ pub enum WireV4Error {
     /// Single-origin envelope signer is revoked at apply time.
     #[error("V4 envelope signer is revoked")]
     SignerRevoked,
+    /// Transport layer did not authenticate the direct-message carrier.
+    #[error("unverified DM transport for V4 frame")]
+    UnverifiedTransport,
+    /// Inner V4 `agent_id` does not match the authenticated DM sender.
+    #[error("V4 signer AgentId does not match authenticated DM sender")]
+    SenderMismatch,
+    /// Authoritative revocation set requires resync; delivery withheld without
+    /// consuming dedupe state so the sender can retry after resync.
+    #[error("V4 delivery withheld while revocation resync is required")]
+    RevocationResyncRequired,
 }
 
 /// Deterministic content-bound message ID shared by single-signed [`V4Envelope`]
@@ -801,6 +819,439 @@ impl V4BatchEnvelope {
     }
 }
 
+/// Bounded FIFO+TTL duplicate/replay cache keyed by [`v4_content_msg_id`].
+///
+/// Shared across single-origin `X0XV4E` and terminal batch `X0XV4B` frames so
+/// identical `(topic_id, payload)` items cross-dedupe regardless of framing.
+#[derive(Debug)]
+pub struct WireV4DedupeCache {
+    capacity: usize,
+    ttl_secs: u64,
+    seen: HashMap<[u8; 32], u64>,
+    order: VecDeque<([u8; 32], u64)>,
+}
+
+impl Default for WireV4DedupeCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_V4_DEDUPE_CAPACITY, DEFAULT_V4_DEDUPE_TTL_SECS)
+    }
+}
+
+impl WireV4DedupeCache {
+    /// Construct a bounded dedupe cache with explicit capacity and TTL.
+    #[must_use]
+    pub fn new(capacity: usize, ttl_secs: u64) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            ttl_secs,
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn evict_expired(&mut self, now_secs: u64) {
+        while let Some(&(msg_id, inserted_at)) = self.order.front() {
+            if now_secs.saturating_sub(inserted_at) <= self.ttl_secs {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&msg_id).copied() == Some(inserted_at) {
+                self.seen.remove(&msg_id);
+            }
+        }
+    }
+
+    /// Record `msg_id` if not already live within TTL.
+    ///
+    /// Returns `true` when newly inserted (deliver), or `false` when already
+    /// seen within `ttl_secs` (duplicate — suppress).
+    pub fn check_and_insert(&mut self, msg_id: [u8; 32], now_secs: u64) -> bool {
+        self.evict_expired(now_secs);
+        if let Some(&inserted_at) = self.seen.get(&msg_id) {
+            if now_secs.saturating_sub(inserted_at) <= self.ttl_secs {
+                return false;
+            }
+            self.seen.remove(&msg_id);
+        }
+        while self.seen.len() >= self.capacity {
+            let Some((oldest_id, oldest_ts)) = self.order.pop_front() else {
+                break;
+            };
+            if self.seen.get(&oldest_id).copied() == Some(oldest_ts) {
+                self.seen.remove(&oldest_id);
+            }
+        }
+        self.seen.insert(msg_id, now_secs);
+        self.order.push_back((msg_id, now_secs));
+        true
+    }
+
+    /// Current number of live entries in the dedupe cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    /// Whether the dedupe cache has no live entries.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
+/// Verified, non-duplicate, non-revoked item yielded by [`WireV4Receiver`].
+///
+/// Intentionally does not implement `Serialize`: items delivered from a
+/// terminal batch (`from_batch == true`) must only be applied locally and
+/// never re-emitted onto gossip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VerifiedV4Delivery {
+    /// Authenticated sender `AgentId`.
+    pub sender: AgentId,
+    /// Target 32-byte topic identifier.
+    pub topic_id: [u8; 32],
+    /// Origin timestamp in Unix seconds.
+    pub created_at_secs: u64,
+    /// Content-bound cross-dedupe id (`v4_content_msg_id(topic_id, payload)`).
+    pub msg_id: [u8; 32],
+    /// Verified canonical (decompressed) payload bytes.
+    pub payload: Vec<u8>,
+    /// Whether this delivery originated from a `V4BatchEnvelope` (`X0XV4B`).
+    pub from_batch: bool,
+}
+
+/// Outcome of processing one inbound `X0XV4E` or `X0XV4B` DM frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WireV4IngestOutcome {
+    /// Verified, non-revoked, non-duplicate items ready for local terminal apply.
+    pub deliveries: Vec<VerifiedV4Delivery>,
+    /// Number of verified items suppressed by the shared cross-dedupe cache.
+    pub deduplicated: usize,
+    /// Number of verified batch items dropped by the apply-time revocation hook.
+    pub revoked: usize,
+    /// Whether the inbound frame was a `V4BatchEnvelope` (`X0XV4B`).
+    pub from_batch: bool,
+}
+
+/// Inbound processor for `X0XV4E` and `X0XV4B` typed DM frames.
+///
+/// Enforces authenticated DM transport, sender identity binding, pure-PQC
+/// ML-DSA-65 verification, ADR 0085 exact-body decode, bounded decompression,
+/// freshness, apply-time revocation, and cross-framing deduplication.
+#[derive(Debug)]
+pub struct WireV4Receiver {
+    dedupe: Mutex<WireV4DedupeCache>,
+    max_clock_skew_secs: u64,
+}
+
+impl Default for WireV4Receiver {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_V4_DEDUPE_CAPACITY,
+            DEFAULT_V4_DEDUPE_TTL_SECS,
+            DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+        )
+    }
+}
+
+impl WireV4Receiver {
+    /// Create a receiver with explicit dedupe capacity, TTL, and freshness skew.
+    #[must_use]
+    pub fn new(dedupe_capacity: usize, dedupe_ttl_secs: u64, max_clock_skew_secs: u64) -> Self {
+        Self {
+            dedupe: Mutex::new(WireV4DedupeCache::new(dedupe_capacity, dedupe_ttl_secs)),
+            max_clock_skew_secs,
+        }
+    }
+
+    /// Decode, authenticate, check revocation, and cross-dedupe one inbound
+    /// `X0XV4E` or `X0XV4B` DM frame.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on unverified DM transport, unknown prefix, sender mismatch,
+    /// decode/signature/freshness/decompression failure, or single-origin
+    /// revocation.
+    pub fn process_dm_payload<R, F>(
+        &self,
+        authenticated_dm_sender: AgentId,
+        dm_verified: bool,
+        raw: &[u8],
+        now_secs: u64,
+        resolve_pubkey: R,
+        mut is_revoked: F,
+    ) -> Result<WireV4IngestOutcome, WireV4Error>
+    where
+        R: FnOnce(AgentId) -> Option<MlDsaPublicKey>,
+        F: FnMut(AgentId, &[u8; 32], u64) -> bool,
+    {
+        if !dm_verified {
+            return Err(WireV4Error::UnverifiedTransport);
+        }
+
+        if raw.starts_with(WIRE_V4_ENVELOPE_PREFIX) {
+            let envelope = V4Envelope::decode(raw)?;
+            if envelope.agent_id != *authenticated_dm_sender.as_bytes() {
+                return Err(WireV4Error::SenderMismatch);
+            }
+            let verified = envelope.verify(
+                now_secs,
+                self.max_clock_skew_secs,
+                resolve_pubkey,
+                |agent, topic_id, ts| is_revoked(agent, topic_id, ts),
+            )?;
+            let mut cache = self
+                .dedupe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !cache.check_and_insert(verified.msg_id, now_secs) {
+                return Ok(WireV4IngestOutcome {
+                    deliveries: Vec::new(),
+                    deduplicated: 1,
+                    revoked: 0,
+                    from_batch: false,
+                });
+            }
+            return Ok(WireV4IngestOutcome {
+                deliveries: vec![VerifiedV4Delivery {
+                    sender: verified.agent_id,
+                    topic_id: verified.topic_id,
+                    created_at_secs: verified.created_at_secs,
+                    msg_id: verified.msg_id,
+                    payload: verified.payload,
+                    from_batch: false,
+                }],
+                deduplicated: 0,
+                revoked: 0,
+                from_batch: false,
+            });
+        }
+
+        if raw.starts_with(WIRE_V4_BATCH_PREFIX) {
+            let batch = V4BatchEnvelope::decode(raw)?;
+            if batch.header.agent_id != *authenticated_dm_sender.as_bytes() {
+                return Err(WireV4Error::SenderMismatch);
+            }
+            let verified = batch.verify_terminal(
+                now_secs,
+                self.max_clock_skew_secs,
+                resolve_pubkey,
+                |agent, topic_id, ts| is_revoked(agent, topic_id, ts),
+            )?;
+            let revoked = verified.revoked_indices.len();
+            let mut deliveries = Vec::with_capacity(verified.items.len());
+            let mut deduplicated = 0usize;
+            let mut cache = self
+                .dedupe
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for item in verified.items {
+                if cache.check_and_insert(item.msg_id, now_secs) {
+                    deliveries.push(VerifiedV4Delivery {
+                        sender: verified.agent_id,
+                        topic_id: item.topic_id,
+                        created_at_secs: item.item_created_at_secs,
+                        msg_id: item.msg_id,
+                        payload: item.payload,
+                        from_batch: true,
+                    });
+                } else {
+                    deduplicated += 1;
+                }
+            }
+            return Ok(WireV4IngestOutcome {
+                deliveries,
+                deduplicated,
+                revoked,
+                from_batch: true,
+            });
+        }
+
+        Err(WireV4Error::BadPrefix)
+    }
+}
+
+impl crate::Agent {
+    /// Whether `recipient` has a current verified capability advert carrying
+    /// bit 25 (`WIRE_V4_ENVELOPE`), permitting `X0XV4E` and `X0XV4B` frames.
+    #[must_use]
+    pub fn peer_supports_wire_v4(&self, recipient: &AgentId) -> bool {
+        self.capability_store
+            .lookup_binding(recipient)
+            .is_some_and(|binding| {
+                binding
+                    .capabilities
+                    .application_registry
+                    .supports(crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE)
+            })
+    }
+
+    /// Seal and send a single-origin Pure-PQC V4 envelope (`X0XV4E`) over the
+    /// capability-gated DM carrier.
+    ///
+    /// Fails closed with `DmError::RecipientCapabilityUnavailable` or
+    /// `DmError::RecipientUpgradeRequired` when the recipient lacks a current
+    /// verified advert carrying bit 25 (`wire_v4_envelope`).
+    pub async fn send_v4_envelope(
+        &self,
+        recipient: &AgentId,
+        topic_id: [u8; 32],
+        payload: &[u8],
+    ) -> Result<crate::dm::DmReceipt, crate::dm::DmError> {
+        let now_secs = Self::unix_timestamp_secs();
+        let envelope = V4Envelope::seal(self.identity.agent_keypair(), topic_id, now_secs, payload)
+            .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
+        let wire = envelope
+            .encode()
+            .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
+        if wire.len() > crate::dm::MAX_PAYLOAD_BYTES {
+            return Err(crate::dm::DmError::PayloadTooLarge {
+                len: wire.len(),
+                max: crate::dm::MAX_PAYLOAD_BYTES,
+            });
+        }
+        let config = crate::dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..crate::dm::DmSendConfig::default()
+        };
+        self.send_direct_with_config(recipient, wire, config).await
+    }
+
+    /// Seal and send a self-contained terminal Merkle batch (`X0XV4B`) over the
+    /// capability-gated DM carrier.
+    ///
+    /// Fails closed when the recipient lacks a current verified advert
+    /// carrying bit 25 (`wire_v4_envelope`).
+    pub async fn send_v4_batch(
+        &self,
+        recipient: &AgentId,
+        items: &[V4BatchInputItem<'_>],
+    ) -> Result<crate::dm::DmReceipt, crate::dm::DmError> {
+        let now_secs = Self::unix_timestamp_secs();
+        let batch = V4BatchEnvelope::seal(self.identity.agent_keypair(), now_secs, items)
+            .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
+        let wire = batch
+            .encode()
+            .map_err(|e| crate::dm::DmError::EnvelopeConstruction(e.to_string()))?;
+        if wire.len() > crate::dm::MAX_PAYLOAD_BYTES {
+            return Err(crate::dm::DmError::PayloadTooLarge {
+                len: wire.len(),
+                max: crate::dm::MAX_PAYLOAD_BYTES,
+            });
+        }
+        let config = crate::dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..crate::dm::DmSendConfig::default()
+        };
+        self.send_direct_with_config(recipient, wire, config).await
+    }
+
+    /// Verify, cross-dedupe, and terminally apply one inbound `X0XV4E` or
+    /// `X0XV4B` typed DM payload to local subscribers (never re-emitting onto
+    /// the gossip mesh), resolving any durable v2 ACK completion channel.
+    pub async fn handle_wire_v4_typed_delivery(
+        &self,
+        receiver: &WireV4Receiver,
+        mut typed: crate::dm_inbox::DmTypedPayload,
+    ) -> Result<WireV4IngestOutcome, WireV4Error> {
+        let sender = typed.sender;
+        let sender_pubkey_bytes = {
+            let cache = self.identity_discovery_cache.read().await;
+            cache
+                .get(&sender)
+                .map(|entry| entry.agent_public_key.clone())
+                .filter(|key| !key.is_empty())
+        };
+        let sender_pubkey_bytes = match sender_pubkey_bytes {
+            Some(bytes) => Some(bytes),
+            None => self
+                .peer_evidence()
+                .usable(
+                    sender,
+                    typed.machine_id,
+                    crate::dm_capability::now_unix_ms(),
+                )
+                .map(|view| view.announcement.agent_public_key.clone())
+                .filter(|key| !key.is_empty()),
+        };
+        let sender_pubkey = sender_pubkey_bytes
+            .as_deref()
+            .and_then(|bytes| MlDsaPublicKey::from_bytes(bytes).ok());
+        let resync_required = match self.gossip_runtime.as_ref() {
+            Some(runtime) => runtime.pubsub().is_revocation_resync_required().await,
+            None => self
+                .revocation_set
+                .read()
+                .await
+                .revocation_resync_required(),
+        };
+        if resync_required {
+            let err = WireV4Error::RevocationResyncRequired;
+            if let Some(completion) = typed.completion.take() {
+                let _ = completion.send(Err(err.to_string()));
+            }
+            return Err(err);
+        }
+        let sender_revoked = match self.gossip_runtime.as_ref() {
+            Some(runtime) => runtime.pubsub().is_sender_revoked_or_blocked(&sender).await,
+            None => self.revocation_set.read().await.is_agent_revoked(&sender),
+        };
+        let now_secs = Self::unix_timestamp_secs();
+        let result = receiver.process_dm_payload(
+            sender,
+            typed.verified,
+            &typed.payload,
+            now_secs,
+            |expected| {
+                (expected == sender)
+                    .then(|| sender_pubkey.clone())
+                    .flatten()
+            },
+            |_, _, _| sender_revoked,
+        );
+        match result {
+            Ok(outcome) => {
+                if let (Some(runtime), Some(pk_bytes)) =
+                    (self.gossip_runtime.as_ref(), sender_pubkey_bytes)
+                {
+                    let pubsub = runtime.pubsub();
+                    for delivery in &outcome.deliveries {
+                        let topic_id = saorsa_gossip_types::TopicId::new(delivery.topic_id);
+                        let _ = pubsub
+                            .deliver_terminal_local(
+                                topic_id,
+                                delivery.sender,
+                                pk_bytes.clone(),
+                                bytes::Bytes::from(delivery.payload.clone()),
+                                delivery.msg_id,
+                            )
+                            .await;
+                    }
+                }
+                if let Some(completion) = typed.completion.take() {
+                    let completion_result = if !outcome.deliveries.is_empty() {
+                        Ok(crate::dm_inbox::DmTypedPayloadCompletion::Inserted)
+                    } else if outcome.deduplicated > 0 {
+                        Ok(crate::dm_inbox::DmTypedPayloadCompletion::Duplicate)
+                    } else {
+                        Err("all batch items rejected by apply-time policy".to_string())
+                    };
+                    let _ = completion.send(completion_result);
+                }
+                Ok(outcome)
+            }
+            Err(err) => {
+                if let Some(completion) = typed.completion.take() {
+                    let _ = completion.send(Err(err.to_string()));
+                }
+                Err(err)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1210,5 +1661,261 @@ mod tests {
             ),
             Err(WireV4Error::DecompressionFailed)
         );
+
+        let mut trunc_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        trunc_enc
+            .write_all(b"truncated deflate payload test data")
+            .expect("write");
+        let full_deflate = trunc_enc.finish().expect("finish");
+        let truncated = &full_deflate[..full_deflate.len() / 2];
+        assert_eq!(
+            decode_payload_bounded(PayloadEncoding::Deflate, truncated, MAX_V4_PAYLOAD_BYTES),
+            Err(WireV4Error::DecompressionFailed)
+        );
+
+        let single = V4Envelope::seal(&kp, test_topic(0x77), now, b"single check").expect("seal");
+        assert!(matches!(
+            single.verify(
+                now + DEFAULT_V4_MAX_CLOCK_SKEW_SECS + 1,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |_| Some(kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::StaleTimestamp { .. })
+        ));
+        assert_eq!(
+            single.verify(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |_| Some(other.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::UnknownSigner)
+        );
+    }
+
+    #[test]
+    fn wire_v4_receiver_enforces_transport_auth_sender_binding_revocation_and_cross_dedupe() {
+        let alice = AgentKeypair::generate().expect("alice");
+        let bob = AgentKeypair::generate().expect("bob");
+        let now = 1_764_412_000u64;
+        let topic = test_topic(0x33);
+        let payload_a = b"shared-item-a";
+        let payload_b = b"batch-only-item-b";
+
+        let single_a = V4Envelope::seal(&alice, topic, now, payload_a).expect("seal a");
+        let single_a_wire = single_a.encode().expect("encode a");
+
+        let batch = V4BatchEnvelope::seal(
+            &alice,
+            now,
+            &[
+                V4BatchInputItem {
+                    topic_id: topic,
+                    item_created_at_secs: now,
+                    payload: payload_a,
+                },
+                V4BatchInputItem {
+                    topic_id: topic,
+                    item_created_at_secs: now,
+                    payload: payload_b,
+                },
+            ],
+        )
+        .expect("seal batch");
+        let batch_wire = batch.encode().expect("encode batch");
+
+        let receiver = WireV4Receiver::new(4, 60, DEFAULT_V4_MAX_CLOCK_SKEW_SECS);
+        let resolve = |id: AgentId| {
+            if id == alice.agent_id() {
+                Some(alice.public_key().clone())
+            } else if id == bob.agent_id() {
+                Some(bob.public_key().clone())
+            } else {
+                None
+            }
+        };
+
+        assert_eq!(
+            receiver.process_dm_payload(
+                alice.agent_id(),
+                false,
+                &single_a_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::UnverifiedTransport)
+        );
+        assert_eq!(
+            receiver.process_dm_payload(
+                bob.agent_id(),
+                true,
+                &single_a_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::SenderMismatch)
+        );
+        assert_eq!(
+            receiver.process_dm_payload(
+                bob.agent_id(),
+                true,
+                &batch_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::SenderMismatch)
+        );
+        assert_eq!(
+            receiver.process_dm_payload(
+                alice.agent_id(),
+                true,
+                b"NOTV4!payload",
+                now,
+                resolve,
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::BadPrefix)
+        );
+        assert_eq!(
+            receiver.process_dm_payload(
+                alice.agent_id(),
+                true,
+                &single_a_wire,
+                now,
+                resolve,
+                |_, _, _| true,
+            ),
+            Err(WireV4Error::SignerRevoked)
+        );
+
+        let first = receiver
+            .process_dm_payload(
+                alice.agent_id(),
+                true,
+                &single_a_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            )
+            .expect("single a");
+        assert!(!first.from_batch);
+        assert_eq!(first.deduplicated, 0);
+        assert_eq!(first.deliveries.len(), 1);
+        assert_eq!(first.deliveries[0].payload, payload_a);
+        assert!(!first.deliveries[0].from_batch);
+
+        let batch_out = receiver
+            .process_dm_payload(
+                alice.agent_id(),
+                true,
+                &batch_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            )
+            .expect("batch");
+        assert!(batch_out.from_batch);
+        assert_eq!(batch_out.deduplicated, 1);
+        assert_eq!(batch_out.deliveries.len(), 1);
+        assert_eq!(batch_out.deliveries[0].payload, payload_b);
+        assert!(batch_out.deliveries[0].from_batch);
+
+        let single_b = V4Envelope::seal(&alice, topic, now, payload_b).expect("seal b");
+        let single_b_wire = single_b.encode().expect("encode b");
+        let dup_b = receiver
+            .process_dm_payload(
+                alice.agent_id(),
+                true,
+                &single_b_wire,
+                now,
+                resolve,
+                |_, _, _| false,
+            )
+            .expect("dup b");
+        assert_eq!(dup_b.deliveries.len(), 0);
+        assert_eq!(dup_b.deduplicated, 1);
+
+        let after_ttl = receiver
+            .process_dm_payload(
+                alice.agent_id(),
+                true,
+                &single_b_wire,
+                now + 61,
+                resolve,
+                |_, _, _| false,
+            )
+            .expect("post ttl");
+        assert_eq!(after_ttl.deliveries.len(), 1);
+        assert_eq!(after_ttl.deduplicated, 0);
+    }
+
+    #[test]
+    fn wire_v4_dedupe_cache_enforces_capacity_and_ttl() {
+        let mut cache = WireV4DedupeCache::new(2, 10);
+        assert!(cache.is_empty());
+        assert!(cache.check_and_insert([1u8; 32], 100));
+        assert!(!cache.check_and_insert([1u8; 32], 105));
+        assert!(cache.check_and_insert([2u8; 32], 105));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.check_and_insert([3u8; 32], 106));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.check_and_insert([1u8; 32], 107));
+        assert!(cache.check_and_insert([3u8; 32], 120));
+    }
+
+    #[test]
+    fn capability_store_fails_closed_for_wire_v4_and_prefixes_are_recognized() {
+        use crate::dm::{DmCapabilities, DmError};
+        use crate::dm_capability::{now_unix_ms, CapabilityStore};
+        use crate::identity::MachineId;
+
+        assert!(crate::dm_inbox::recognized_production_typed_prefix(
+            WIRE_V4_ENVELOPE_PREFIX
+        ));
+        assert!(crate::dm_inbox::recognized_production_typed_prefix(
+            WIRE_V4_BATCH_PREFIX
+        ));
+
+        let store = CapabilityStore::new();
+        let peer = AgentId([0x44; 32]);
+        let machine = MachineId([0x45; 32]);
+        let now_ms = now_unix_ms();
+
+        assert!(matches!(
+            store.require_payload_capability(&peer, WIRE_V4_ENVELOPE_PREFIX),
+            Err(DmError::RecipientCapabilityUnavailable {
+                capability: "wire_v4_envelope"
+            })
+        ));
+        assert!(matches!(
+            store.require_payload_capability(&peer, WIRE_V4_BATCH_PREFIX),
+            Err(DmError::RecipientCapabilityUnavailable {
+                capability: "wire_v4_envelope"
+            })
+        ));
+
+        let without_v4 = DmCapabilities::v2_durable_gossip_ready(vec![0x11; 1184]);
+        assert!(store.insert(peer, machine, without_v4, now_ms));
+        assert!(matches!(
+            store.require_payload_capability(&peer, WIRE_V4_ENVELOPE_PREFIX),
+            Err(DmError::RecipientUpgradeRequired {
+                capability: "wire_v4_envelope"
+            })
+        ));
+
+        let mut with_v4 = DmCapabilities::v2_durable_gossip_ready(vec![0x11; 1184]);
+        with_v4.application_registry =
+            CapabilityRegistry::advertised([WIRE_V4_ENVELOPE_PREFIX, WIRE_V4_BATCH_PREFIX]);
+        assert!(store.insert(peer, machine, with_v4, now_ms + 1));
+        assert!(store
+            .require_payload_capability(&peer, WIRE_V4_ENVELOPE_PREFIX)
+            .is_ok());
+        assert!(store
+            .require_payload_capability(&peer, WIRE_V4_BATCH_PREFIX)
+            .is_ok());
     }
 }

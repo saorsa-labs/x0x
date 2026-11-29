@@ -8059,6 +8059,21 @@ async fn dispatch_raw_direct_after_gates(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
+    if verified
+        && (data.starts_with(wire_v4::WIRE_V4_ENVELOPE_PREFIX)
+            || data.starts_with(wire_v4::WIRE_V4_BATCH_PREFIX))
+    {
+        tracing::debug!(
+            target: "x0x::direct",
+            stage = "recv_wire_v4_dropped",
+            reason = "not_ready",
+            sender = %network::hex_prefix(&sender.0, 4),
+            payload_bytes = data.len(),
+            "verified wire v4 frame not consumed by a typed route; dropped"
+        );
+        return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+    }
+
     // N12: an UNVERIFIED frame whose bytes claim a typed protocol route is
     // (the static production table covers the inbox-not-ready startup window)
     // not a user DM. The typed router already refuses unverified frames;

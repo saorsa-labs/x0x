@@ -984,6 +984,7 @@ async fn serve_with_options_inner(
     let (revocation_push_dm_tx, mut revocation_push_dm_rx) =
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let (data_read_dm_tx, data_read_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
+    let (wire_v4_dm_tx, mut wire_v4_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let exec_service = x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
     let mut startup_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -2058,6 +2059,7 @@ async fn serve_with_options_inner(
     let dm_inbox_gui_show_route_tx = gui_show_dm_tx.clone();
     let dm_inbox_revocation_push_route_tx = revocation_push_dm_tx.clone();
     let dm_inbox_data_read_route_tx = data_read_dm_tx.clone();
+    let dm_inbox_wire_v4_route_tx = wire_v4_dm_tx.clone();
     bg_tasks.push(tokio::spawn(start_dm_inbox_when_gossip_ready(
         dm_inbox_agent,
         dm_inbox_kem,
@@ -2070,6 +2072,7 @@ async fn serve_with_options_inner(
         dm_inbox_gui_show_route_tx,
         dm_inbox_revocation_push_route_tx,
         dm_inbox_data_read_route_tx,
+        dm_inbox_wire_v4_route_tx,
         state.shutdown_started.clone(),
     )));
 
@@ -2924,6 +2927,33 @@ async fn serve_with_options_inner(
     bg_tasks.push(tokio::spawn(
         crate::server::data_read::run_data_read_consumer(Arc::clone(&state), data_read_dm_rx),
     ));
+
+    {
+        let wire_v4_agent = Arc::clone(&agent);
+        let wire_v4_shutdown = state.shutdown_started.clone();
+        bg_tasks.push(spawn_built(move || async move {
+            let receiver = x0x::wire_v4::WireV4Receiver::default();
+            loop {
+                let typed = tokio::select! {
+                    biased;
+                    () = wire_v4_shutdown.cancelled() => break,
+                    typed = wire_v4_dm_rx.recv() => typed,
+                };
+                let Some(typed) = typed else { break };
+                let sender = typed.sender;
+                if let Err(err) = wire_v4_agent
+                    .handle_wire_v4_typed_delivery(&receiver, typed)
+                    .await
+                {
+                    tracing::debug!(
+                        sender = %hex::encode(sender.as_bytes()),
+                        %err,
+                        "wire v4 typed DM delivery rejected"
+                    );
+                }
+            }
+        }));
+    }
 
     {
         let gui_show_state = Arc::clone(&state);
@@ -3961,6 +3991,7 @@ async fn start_dm_inbox_when_gossip_ready(
     gui_show_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     revocation_push_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     data_read_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
+    wire_v4_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     for attempt in 1..=DM_INBOX_START_MAX_ATTEMPTS {
@@ -4062,6 +4093,14 @@ async fn start_dm_inbox_when_gossip_ready(
             .with_typed_payload_route(
                 x0x::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX,
                 data_read_route_tx.clone(),
+            )
+            .with_durable_typed_payload_route(
+                x0x::wire_v4::WIRE_V4_ENVELOPE_PREFIX,
+                wire_v4_route_tx.clone(),
+            )
+            .with_durable_typed_payload_route(
+                x0x::wire_v4::WIRE_V4_BATCH_PREFIX,
+                wire_v4_route_tx.clone(),
             );
         match agent
             .start_dm_inbox(Arc::clone(&kem_keypair), dm_inbox_config)

@@ -575,6 +575,11 @@ impl CapabilityStore {
                     .require_payload(payload);
             }
         }
+        if let Some((crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE, capability)) =
+            crate::dm::CapabilityRegistry::required_for_payload(payload)
+        {
+            return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
+        }
         let Some((_, capability)) = crate::dm::CapabilityRegistry::obligation_for_payload(payload)
         else {
             return Ok(());

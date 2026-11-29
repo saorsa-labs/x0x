@@ -246,9 +246,10 @@ impl CapabilityRegistry {
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
-    /// `data_write_v1`) are NOT here: they are added per daemon by [`Self::advertised`] from the typed routes the
-    /// DM inbox actually registered, so a library embedder that never wires
-    /// the route never advertises the bit.
+    /// `data_write_v1`, `wire_v4_envelope`) are NOT here: they are added per
+    /// daemon by [`Self::advertised`] from the typed routes the DM inbox
+    /// actually registered, so a library embedder that never wires the route
+    /// never advertises the bit.
     pub const fn current() -> Self {
         Self {
             version: 1,
@@ -278,8 +279,10 @@ impl CapabilityRegistry {
     /// typed routes its DM inbox registered. ADR 0080 §1:
     /// `grant_revocation_push_v1` is route-gated — the bit is advertised
     /// only when the push route is registered and ready. #1840:
-    /// `join_request_outcome_v1` is route-gated in the same way. Everything
-    /// in [`Self::current`] is unconditional.
+    /// `join_request_outcome_v1` is route-gated in the same way. #2188:
+    /// `wire_v4_envelope` (bit 25) is advertised only when both `X0XV4E` and
+    /// `X0XV4B` routes are registered. Everything in [`Self::current`] is
+    /// unconditional.
     #[must_use]
     pub fn advertised<P: AsRef<[u8]>>(route_prefixes: impl IntoIterator<Item = P>) -> Self {
         let mut registry = Self::current();
