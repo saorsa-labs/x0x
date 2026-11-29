@@ -2239,6 +2239,8 @@ impl PubSubManager {
         }
         self.relay_fanout
             .set_budget(config.relay_fanout_budget_msgs_per_sec);
+        self.relay_fanout
+            .set_byte_budget(config.relay_fanout_budget_bytes_per_sec);
         let wanted = sg_content_bound_msg_id_policy(config.content_bound_msg_id_policy);
         self.plumtree.set_content_bound_msg_id_policy(wanted);
         if self.plumtree.content_bound_msg_id_policy() != wanted {
@@ -2452,6 +2454,8 @@ impl PubSubManager {
             "withheld_eager_peers": stages.lazy_ihave_withheld_peers,
             "lazy_msgs_by_topic": lazy_by_topic,
             "budget_msgs_per_sec": self.relay_fanout.effective_budget(),
+            "budget_bytes_per_sec": self.relay_fanout.effective_byte_budget(),
+            "byte_budget_lazy_msgs": self.relay_fanout.byte_budget_lazy_msgs(),
         })
     }
 
