@@ -238,6 +238,11 @@ impl CapabilityRegistry {
     /// target exclusions stay on `CRYPTO_EXCLUSION_V1` (bit 5).
     pub const CRYPTO_EXCLUSION_V2: u64 = 1 << 24;
 
+    /// #2188 (Wave 4 ADR 2): decodes and verifies Pure-PQC V4 single-origin
+    /// envelopes (`X0XV4E`) and self-contained terminal Merkle-batched
+    /// envelopes (`X0XV4B`). Bit 25, the next free bit.
+    pub const WIRE_V4_ENVELOPE: u64 = 1 << 25;
+
     /// The routes supported by every receiver of this release.
     /// Route-gated bits (`grant_revocation_push_v1`,
     /// `join_request_outcome_v1`, `join_request_head_v1`, `data_read_v1`,
@@ -265,7 +270,8 @@ impl CapabilityRegistry {
                 | Self::ROSTER_ONLY_BAN_V1
                 | Self::REMOVAL_COMMIT_BINDING_V1
                 | Self::OWNER_RECOVERY_V2
-                | Self::CRYPTO_EXCLUSION_V2,
+                | Self::CRYPTO_EXCLUSION_V2
+                | Self::WIRE_V4_ENVELOPE,
         }
     }
 
@@ -316,6 +322,10 @@ impl CapabilityRegistry {
             Some((Self::CRYPTO_EXCLUSION_V1, "crypto_exclusion_v1"))
         } else if payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_PREFIX) {
             Some((Self::CRYPTO_EXCLUSION_V2, "crypto_exclusion_v2"))
+        } else if payload.starts_with(crate::wire_v4::WIRE_V4_ENVELOPE_PREFIX)
+            || payload.starts_with(crate::wire_v4::WIRE_V4_BATCH_PREFIX)
+        {
+            Some((Self::WIRE_V4_ENVELOPE, "wire_v4_envelope"))
         } else if payload.starts_with(crate::groups::recovery::GROUP_RECOVERY_PREFIX) {
             Some((Self::GROUP_TERMINAL_ATTEST_V1, "group_terminal_attest_v1"))
         } else if payload.starts_with(crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX) {
