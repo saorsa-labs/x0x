@@ -35,6 +35,7 @@ pub(in crate::server) fn file_transfer_send_config() -> x0x::dm::DmSendConfig {
         // relay through the gossip mesh, so the preferred attempt dials.
         dial_for_raw_quic: true,
         stop_fallback_on_raw_error: false,
+        upload_class: x0x::network::upload_cap::UploadClass::HoldBack,
         ..x0x::dm::DmSendConfig::default()
     };
     // File transfer has a stronger application-level ChunkAck after the
@@ -55,6 +56,7 @@ fn file_transfer_control_send_config() -> x0x::dm::DmSendConfig {
     // send success while the peer never updates transfer state.
     config.raw_quic_receive_ack_timeout = Some(Duration::from_secs(8));
     config.stop_fallback_on_raw_error = false;
+    config.upload_class = x0x::network::upload_cap::UploadClass::BriefWait;
     config
 }
 

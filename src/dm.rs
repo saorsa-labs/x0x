@@ -1422,6 +1422,8 @@ pub struct DmSendConfig {
     /// than declaring the peer disconnected. Default 250ms. Setting to 0
     /// disables the grace and reverts to legacy behaviour.
     pub prefer_newest_grace_ms: u64,
+    /// Outbound upload-cap traffic class for this send (`[network] max_upload_mbps`).
+    pub upload_class: crate::network::upload_cap::UploadClass,
 }
 
 impl Default for DmSendConfig {
@@ -1450,6 +1452,7 @@ impl Default for DmSendConfig {
             logical_request_id: None,
             // X0X-0041: 250ms is the soak-tested grace from iroh-gossip #43.
             prefer_newest_grace_ms: DEFAULT_PREFER_NEWEST_GRACE_MS,
+            upload_class: crate::network::upload_cap::UploadClass::BriefWait,
         }
     }
 }

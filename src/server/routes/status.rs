@@ -390,6 +390,13 @@ pub(in crate::server) struct StatusData {
     /// null again on the first sample back under it. Its `message` is also
     /// pushed to `warnings`. Additive field.
     egress_budget_warning: Option<x0x::gossip::EgressBudgetWarning>,
+    /// Outbound upload-cap configuration, per-class metrics, and fault state
+    /// (`[network] max_upload_mbps`). Additive field.
+    upload_cap: x0x::network::upload_cap::UploadCapStatus,
+    /// Non-null while protected never-wait control classes alone exceed
+    /// `max_upload_mbps` for `SUSTAINED_NEVER_WAIT_FAULT_SECS` (60 s).
+    /// Additive field.
+    upload_cap_fault: Option<x0x::network::upload_cap::UploadCapFault>,
     /// Effective GUI session idle timeout (`gui_idle_timeout_minutes`).
     gui_idle_timeout_secs: u64,
     /// #1172: the installed global allocator and, for jemalloc, its
@@ -636,6 +643,12 @@ pub(in crate::server) async fn status(
         warnings.push(revocation_warning);
     }
 
+    let upload_cap = state.agent.upload_cap_status();
+    let upload_cap_fault = upload_cap.fault.clone();
+    if let Some(fault) = &upload_cap_fault {
+        warnings.push(fault.message.clone());
+    }
+
     let one_sided_peers = state.health_snapshot.load().2;
     let (connectivity, degraded_reason) = classify_runtime_status(
         peers,
@@ -670,6 +683,8 @@ pub(in crate::server) async fn status(
             warnings,
             bandwidth,
             egress_budget_warning,
+            upload_cap,
+            upload_cap_fault,
             allocator: x0x::allocator::allocator_info(),
         },
     })
@@ -902,6 +917,8 @@ mod tests {
             warnings: Vec::new(),
             bandwidth: usage,
             egress_budget_warning: None,
+            upload_cap: x0x::network::upload_cap::UploadCapStatus::default(),
+            upload_cap_fault: None,
             gui_idle_timeout_secs: 3600,
             allocator: x0x::allocator::allocator_info(),
         };
@@ -934,6 +951,12 @@ mod tests {
             json["egress_budget_warning"].is_null(),
             "#1964: the warning field is always present, null when clear"
         );
+        assert!(
+            json["upload_cap_fault"].is_null(),
+            "upload_cap_fault is always present, null when clear"
+        );
+        assert_eq!(json["upload_cap"]["enabled"], false);
+        assert!(json["upload_cap"]["sent_bytes"]["never_wait"].is_u64());
         let bandwidth = &json["bandwidth"];
         for group in ["sent_bytes", "received_bytes"] {
             for kind in ["total", "gossip", "direct", "relay", "other"] {

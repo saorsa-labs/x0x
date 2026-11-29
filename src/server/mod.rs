@@ -771,6 +771,19 @@ async fn serve_with_options_inner(
         explicit = config.relay_service_enabled.is_some(),
         "resolved relay serving"
     );
+    config
+        .network
+        .validate()
+        .map_err(|e| anyhow::anyhow!("invalid [network] configuration: {e}"))?;
+    let max_upload_mbps = x0x::network::upload_cap::resolve_max_upload_mbps(
+        config.network.max_upload_mbps,
+        participation.mode,
+    );
+    tracing::info!(
+        max_upload_mbps = ?max_upload_mbps,
+        explicit = config.network.max_upload_mbps.is_some(),
+        "resolved upload cap"
+    );
     let network_config = NetworkConfig {
         bind_addr: Some(bind_address),
         bootstrap_nodes: config.resolved_bootstrap_peers(),
@@ -786,6 +799,7 @@ async fn serve_with_options_inner(
         network_id,
         observed_prefix_enabled: config.observed_prefix_enabled,
         relay_service_enabled,
+        max_upload_mbps,
     };
 
     let contacts_path = config.data_dir.join("contacts.json");

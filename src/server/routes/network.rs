@@ -629,6 +629,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                 "subscribed_topics": egress["subscribed_topics"],
                 "outbound_by_topic_named": egress["outbound_by_topic_named"],
                 "egress_budget": egress["egress_budget"],
+                "upload_cap": state.agent.upload_cap_status(),
                 // SG76 key-cache runtime witness (see PubSubManager::
                 // egress_diagnostics); additive, diagnostics-only.
                 "key_cache": egress["key_cache"],

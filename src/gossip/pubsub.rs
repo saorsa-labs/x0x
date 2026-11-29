@@ -1737,6 +1737,10 @@ impl PubSubManager {
                 )
             })
             .collect::<HashMap<_, _>>();
+        self.network.upload_cap().replace_group_metadata_topics(
+            next.values()
+                .map(|r| TopicId::from_entity(r.metadata_topic.as_bytes())),
+        );
         let _writer_guard = self.group_preference_apply_locks.roster_update.lock().await;
         let mut current = self.group_rosters.write().await;
         if *current == next {
@@ -2099,7 +2103,10 @@ impl PubSubManager {
         // hold the slot.
         let subscribed_topic_ids: Arc<std::sync::RwLock<HashSet<TopicId>>> =
             Arc::new(std::sync::RwLock::new(HashSet::new()));
-        let relay_fanout = super::relay_fanout::RelayFanout::new(Arc::clone(&subscribed_topic_ids));
+        let relay_fanout = super::relay_fanout::RelayFanout::new_with_upload_cap(
+            Arc::clone(&subscribed_topic_ids),
+            Arc::clone(network.upload_cap()),
+        );
         crate::storm_control::register_announce_validators(plumtree.as_ref(), &relay_fanout);
 
         {
@@ -2260,6 +2267,7 @@ impl PubSubManager {
     }
 
     pub(crate) fn sample_egress(&self) {
+        let now = Instant::now();
         let outbound_by_topic = self.plumtree.outbound_by_topic_stats();
         let mut config = self.egress_config.clone();
         config.participation = self.participation;
@@ -2267,11 +2275,15 @@ impl PubSubManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .sample(
-                Instant::now(),
+                now,
                 &outbound_by_topic,
                 &self.subscribed_topic_keys(),
                 &config,
             );
+    }
+
+    pub(crate) fn sample_upload_cap(&self) {
+        self.network.upload_cap().sample(Instant::now());
     }
 
     /// Topic-ID display string → subscribed name, for egress reports.
@@ -3024,12 +3036,58 @@ impl PubSubManager {
             .ok_or_else(|| NetworkError::SerializationError("Missing V3 envelope".to_string()))
     }
 
+    pub(crate) async fn pace_upload(
+        &self,
+        upload_class: crate::network::upload_cap::UploadClass,
+        estimated_bytes: u64,
+    ) {
+        self.network
+            .upload_cap()
+            .pace_local_publish(upload_class, estimated_bytes)
+            .await;
+    }
+
+    pub(crate) async fn publish_topic_id_with_class(
+        &self,
+        topic: String,
+        topic_id: TopicId,
+        payload: Bytes,
+        upload_class: crate::network::upload_cap::UploadClass,
+        already_paced: bool,
+    ) -> NetworkResult<()> {
+        self.publish_topic_id_with_fanout_and_envelope_classed(
+            topic,
+            topic_id,
+            payload,
+            SignedVersion::V2,
+            Some(upload_class),
+            already_paced,
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn publish_topic_id_with_fanout_and_envelope(
         &self,
         topic: String,
         topic_id: TopicId,
         payload: Bytes,
         version: SignedVersion,
+    ) -> NetworkResult<PublishFanoutOutcome> {
+        self.publish_topic_id_with_fanout_and_envelope_classed(
+            topic, topic_id, payload, version, None, false,
+        )
+        .await
+    }
+
+    async fn publish_topic_id_with_fanout_and_envelope_classed(
+        &self,
+        topic: String,
+        topic_id: TopicId,
+        payload: Bytes,
+        version: SignedVersion,
+        upload_class_override: Option<crate::network::upload_cap::UploadClass>,
+        already_paced: bool,
     ) -> NetworkResult<PublishFanoutOutcome> {
         if is_local_topic(&topic) {
             self.publish_local(topic, payload).await?;
@@ -3068,6 +3126,26 @@ impl PubSubManager {
         let envelope_bytes = Some(Bytes::clone(&encoded));
 
         self.register_dynamic_topic_priority(&topic, topic_id);
+        let publish_class = if crate::network::upload_cap::is_never_wait_gossip_topic(&topic)
+            || self.network.upload_cap().is_never_wait_topic(&topic_id)
+        {
+            crate::network::upload_cap::UploadClass::NeverWait
+        } else {
+            upload_class_override.unwrap_or(crate::network::upload_cap::UploadClass::BriefWait)
+        };
+        let payload_hash = *blake3::hash(encoded.as_ref()).as_bytes();
+        self.network
+            .upload_cap()
+            .record_local_publish_class(payload_hash, publish_class);
+        if !already_paced {
+            self.network
+                .upload_cap()
+                .pace_local_publish(
+                    publish_class,
+                    u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+                )
+                .await;
+        }
         if !self.participation.forwards_passthrough() {
             self.publisher_topics.record(topic_id, Instant::now());
         }
@@ -3550,6 +3628,11 @@ impl PubSubManager {
     }
 
     fn register_dynamic_topic_priority(&self, topic_name: &str, topic_id: TopicId) {
+        if crate::network::upload_cap::is_never_wait_gossip_topic(topic_name) {
+            self.network
+                .upload_cap()
+                .register_never_wait_topic(topic_id);
+        }
         let priority = classify_x0x_topic(topic_name);
         self.plumtree
             .admission()

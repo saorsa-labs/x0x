@@ -8958,6 +8958,21 @@ impl Agent {
             .and_then(|rt| rt.pubsub().egress_budget_warning())
     }
 
+    /// Outbound upload-cap status and per-class traffic counters (`[network] max_upload_mbps`).
+    #[must_use]
+    pub fn upload_cap_status(&self) -> network::upload_cap::UploadCapStatus {
+        self.network
+            .as_ref()
+            .map(|n| n.upload_cap_status())
+            .unwrap_or_default()
+    }
+
+    /// Active sustained never-wait control upload-cap fault, if any.
+    #[must_use]
+    pub fn upload_cap_fault(&self) -> Option<network::upload_cap::UploadCapFault> {
+        self.network.as_ref().and_then(|n| n.upload_cap().fault())
+    }
+
     /// Named topic meters and experimental Leaf egress budget diagnostics.
     #[must_use]
     pub fn gossip_egress_diagnostics(&self) -> Option<serde_json::Value> {
@@ -12387,6 +12402,7 @@ impl Agent {
                     config.raw_quic_receive_ack_timeout,
                     prefer_newest_grace,
                     if gossip_ok { None } else { cold_wait },
+                    config.upload_class,
                 )
                 .await
             {
@@ -12481,6 +12497,7 @@ impl Agent {
                         config.raw_quic_receive_ack_timeout,
                         prefer_newest_grace,
                         cold_wait,
+                        config.upload_class,
                     )
                     .await
                     .map(dm_send::raw_quic_receipt_for_path)
@@ -14282,6 +14299,7 @@ impl Agent {
         receive_ack_timeout: Option<std::time::Duration>,
         prefer_newest_grace: std::time::Duration,
         cold_wait: Option<ColdWait>,
+        upload_class: network::upload_cap::UploadClass,
     ) -> error::NetworkResult<dm::DmPath> {
         let send_start = std::time::Instant::now();
         // x0x #1207 (P2): ONE absolute deadline, from the start of this raw
@@ -14372,6 +14390,7 @@ impl Agent {
                 timeout,
                 prefer_newest_grace,
                 agent_id,
+                upload_class,
             )
             .await
         } else {
@@ -14385,7 +14404,14 @@ impl Agent {
                 digest = %digest,
             );
             network
-                .send_direct(&ant_peer_id, &self.identity.agent_id().0, payload)
+                .send_direct_typed_with_class(
+                    &ant_peer_id,
+                    &self.identity.agent_id().0,
+                    network::DIRECT_MESSAGE_STREAM_TYPE,
+                    payload,
+                    network::bandwidth::BandwidthKind::Direct,
+                    upload_class,
+                )
                 .await
                 .map(|()| dm::DmPath::RawQuic)
         };
@@ -14489,6 +14515,7 @@ impl Agent {
         timeout: std::time::Duration,
         prefer_newest_grace: std::time::Duration,
         agent_id: &identity::AgentId,
+        upload_class: network::upload_cap::UploadClass,
     ) -> error::NetworkResult<dm::DmPath> {
         use tokio::sync::broadcast::error::RecvError;
         use tokio::sync::broadcast::error::TryRecvError as BroadcastTryRecvError;
@@ -14510,7 +14537,7 @@ impl Agent {
                 hook.notify_first_attempt_started();
             }
             let result = network
-                .send_with_receive_ack(ant_peer_id, wire, timeout)
+                .send_with_receive_ack_with_class(ant_peer_id, wire, timeout, upload_class)
                 .await;
             if let Some(hook) = ack_race_test_hook.as_ref() {
                 hook.hold_first_attempt_result().await;
@@ -14668,7 +14695,7 @@ impl Agent {
         // Reissue once against the new generation. No further race — a
         // healthy peer should converge in a single supersede cycle.
         match network
-            .send_with_receive_ack(ant_peer_id, wire, timeout)
+            .send_with_receive_ack_with_class(ant_peer_id, wire, timeout, upload_class)
             .await
         {
             Some(Ok(())) => Ok(dm::DmPath::RawQuicAcked),

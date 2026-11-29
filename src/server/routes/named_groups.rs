@@ -556,6 +556,12 @@ pub(in crate::server) fn named_group_direct_delivery_config() -> x0x::dm::DmSend
     config
 }
 
+pub(in crate::server) fn named_group_control_delivery_config() -> x0x::dm::DmSendConfig {
+    let mut config = named_group_direct_delivery_config();
+    config.upload_class = x0x::network::upload_cap::UploadClass::NeverWait;
+    config
+}
+
 /// A predecessor relay can only count a recipient application ACK. Raw QUIC's
 /// receive-pipeline ACK is produced before the typed route admits the item.
 /// #942 r3 (B4): the strict-v2 delivery config, following the durable
@@ -568,7 +574,7 @@ pub(in crate::server) fn predecessor_relay_delivery_config(
     envelope_digest: &[u8; 32],
     target: &crate::identity::AgentId,
 ) -> x0x::dm::DmSendConfig {
-    let mut config = named_group_direct_delivery_config();
+    let mut config = named_group_control_delivery_config();
     config.require_gossip = true;
     // The predecessor route is registered DURABLE: send Ok means the
     // AUTHORITY's handler resolved its completion (Inserted/Duplicate),
@@ -614,7 +620,7 @@ pub(in crate::server) fn relay_request_id(
 /// durable route existed. Without this arm such an authority would NEVER
 /// receive the offer (compatibility regression fixed).
 pub(in crate::server) fn predecessor_relay_legacy_delivery_config() -> x0x::dm::DmSendConfig {
-    let mut config = named_group_direct_delivery_config();
+    let mut config = named_group_control_delivery_config();
     config.require_gossip = true;
     config.require_durable_app_ack = false;
     config.prefer_raw_quic_if_connected = false;
@@ -4914,7 +4920,7 @@ pub(in crate::server) fn named_group_event_send_future(
                 .send_direct_with_config_cold_wait(
                     &recipient,
                     payload,
-                    named_group_direct_delivery_config(),
+                    named_group_control_delivery_config(),
                     x0x::dm::PINNED_RESOLUTION_WAIT,
                 )
                 .await
@@ -4922,7 +4928,7 @@ pub(in crate::server) fn named_group_event_send_future(
                 .map_err(|e| e.to_string())
         } else {
             agent
-                .send_direct_with_config(&recipient, payload, named_group_direct_delivery_config())
+                .send_direct_with_config(&recipient, payload, named_group_control_delivery_config())
                 .await
                 .map(|_| ())
                 .map_err(|e| e.to_string())
@@ -49978,7 +49984,7 @@ async fn refire_pending_join_volley(
                         .send_direct_with_config(
                             &direct_recipient,
                             direct_payload,
-                            named_group_direct_delivery_config(),
+                            named_group_control_delivery_config(),
                         )
                         .await;
                 },
@@ -50157,7 +50163,7 @@ async fn refire_pending_join_volley(
                     .send_direct_with_config(
                         &direct_recipient,
                         direct_payload,
-                        named_group_direct_delivery_config(),
+                        named_group_control_delivery_config(),
                     )
                     .await;
             },
@@ -55828,7 +55834,7 @@ async fn poll_join_result_until_membership_confirmed(
                             .send_direct_with_config(
                                 &recipient,
                                 payload,
-                                named_group_direct_delivery_config(),
+                                named_group_control_delivery_config(),
                             )
                             .await
                             .err();
