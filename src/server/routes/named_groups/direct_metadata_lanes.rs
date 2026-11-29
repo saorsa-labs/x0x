@@ -141,12 +141,10 @@ pub(in crate::server) async fn run_direct_metadata_listener(
             );
             continue;
         }
-        // ADR 0110 §4: a signed `CryptoExclusionV1` rides the same direct
-        // carrier, never the metadata topic; it is verified off this loop.
-        if msg
-            .payload
-            .starts_with(x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX)
-        {
+        // ADR 0110 §4: signed `CryptoExclusionV1` (`X0XCE1`) and
+        // `CryptoExclusionV2` (`X0XCE2`, #2196) frames ride the same direct
+        // carrier, never the metadata topic; receipt is verified off this loop.
+        if x0x::groups::crypto_exclusion::is_crypto_exclusion_payload(&msg.payload) {
             super::revocation_eviction::crypto_exclusion::spawn_receipt(
                 &state,
                 msg.sender,
