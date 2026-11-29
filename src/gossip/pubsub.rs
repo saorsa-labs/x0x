@@ -2028,7 +2028,25 @@ impl PubSubManager {
         let mut manager = Self::new_with_oracle(network, signing, oracle)?;
         manager.participation = participation;
         manager.participation_reason = participation_reason.into();
+        manager.install_inbound_topic_filter();
         Ok(manager)
+    }
+
+    fn install_inbound_topic_filter(&self) {
+        if self.participation.forwards_passthrough() {
+            self.plumtree.set_inbound_topic_filter(None);
+            return;
+        }
+        let subscribed = Arc::clone(&self.subscribed_topic_ids);
+        let published = Arc::clone(&self.publisher_topics);
+        self.plumtree
+            .set_inbound_topic_filter(Some(Arc::new(move |topic| {
+                subscribed
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(topic)
+                    || published.allows_iwant(topic, Instant::now())
+            })));
     }
 
     /// Construct a [`PubSubManager`] with an explicit SWIM peer-health
@@ -2107,7 +2125,7 @@ impl PubSubManager {
         #[cfg(test)]
         let reads = Arc::new(AtomicU64::new(0));
 
-        Ok(Self {
+        let manager = Self {
             network,
             plumtree,
             transport,
@@ -2170,7 +2188,9 @@ impl PubSubManager {
             zero_fanout_warns: Mutex::new(HashMap::new()),
             #[cfg(test)]
             fanout_report_override: Mutex::new(None),
-        })
+        };
+        manager.install_inbound_topic_filter();
+        Ok(manager)
     }
 
     /// Apply the validated Leaf byte budget before starting pub/sub traffic.
@@ -2189,6 +2209,7 @@ impl PubSubManager {
     pub async fn configure_egress(&mut self, config: &GossipConfig) -> NetworkResult<()> {
         self.egress_config = config.clone();
         self.egress_config.participation = self.participation;
+        self.install_inbound_topic_filter();
         if let Some(warning) = self.egress_config.normalize_egress_budget() {
             tracing::warn!("{warning}");
         }
@@ -8997,6 +9018,127 @@ mod tests {
         assert_eq!(
             snap.unsubscribed_refused_frames, 0,
             "Full must keep today's unsubscribed pass-through"
+        );
+    }
+
+    #[tokio::test]
+    async fn leaf_inbound_topic_filter_skips_unsubscribed_wave2_control_batch_ihave() {
+        #[derive(serde::Serialize)]
+        enum MirrorHopControlOp {
+            IHave {
+                topic: TopicId,
+                msg_ids: Vec<[u8; 32]>,
+            },
+        }
+        #[derive(serde::Serialize)]
+        struct MirrorUnsignedControlBatch {
+            ops: Vec<MirrorHopControlOp>,
+        }
+
+        async fn run_pair(mode: ParticipationMode) -> (bool, u64) {
+            let subscribed_topic = "x0x.wave2.filter.subscribed";
+            let unsubscribed_topic = "x0x/dm/v1/bus";
+            let unsubscribed_id = TopicId::from_entity(unsubscribed_topic.as_bytes());
+
+            let sender =
+                PubSubManager::new(test_node().await, test_signing()).expect("sender manager");
+            let receiver = PubSubManager::new_with_participation(
+                test_node().await,
+                test_support::signing_context(),
+                None,
+                mode,
+                "test",
+            )
+            .expect("receiver manager");
+
+            let sender_peer =
+                saorsa_gossip_transport::GossipTransport::local_peer_id(sender.transport.as_ref());
+            let receiver_peer = saorsa_gossip_transport::GossipTransport::local_peer_id(
+                receiver.transport.as_ref(),
+            );
+
+            *sender.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+                peers: vec![receiver_peer],
+                sends: Vec::new(),
+            });
+            *receiver.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+                peers: vec![sender_peer],
+                sends: Vec::new(),
+            });
+
+            let s_to_r = saorsa_gossip_transport::AuthenticatedSession {
+                peer: receiver_peer,
+                generation: 0,
+            };
+            let r_to_s = saorsa_gossip_transport::AuthenticatedSession {
+                peer: sender_peer,
+                generation: 0,
+            };
+            sender.transport.set_session_override(Some(s_to_r));
+            receiver.transport.set_session_override(Some(r_to_s));
+
+            let _sub = receiver.subscribe(subscribed_topic.to_string()).await;
+            sender
+                .publish(
+                    subscribed_topic.to_string(),
+                    Bytes::from_static(b"cap-sync"),
+                )
+                .await
+                .expect("sender publish");
+
+            for _ in 0..16 {
+                for (_, frame) in drain_sends(&sender) {
+                    receiver
+                        .handle_incoming(sender_peer, Some(r_to_s), frame)
+                        .await;
+                }
+                for (_, frame) in drain_sends(&receiver) {
+                    sender
+                        .handle_incoming(receiver_peer, Some(s_to_r), frame)
+                        .await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            }
+
+            let mut wire = Vec::from(&b"\xffSGCB\x01"[..]);
+            wire.extend_from_slice(
+                &postcard::to_stdvec(&MirrorUnsignedControlBatch {
+                    ops: vec![MirrorHopControlOp::IHave {
+                        topic: unsubscribed_id,
+                        msg_ids: vec![[0xAB; 32]],
+                    }],
+                })
+                .expect("batch encodes"),
+            );
+            let batch_frame = Bytes::from(wire);
+            let inspected = saorsa_gossip_pubsub::inspect_message_header(&batch_frame)
+                .expect("control batch must be inspectable");
+            assert!(inspected.hop_local_control);
+
+            receiver
+                .handle_incoming(sender_peer, Some(r_to_s), batch_frame)
+                .await;
+
+            let created_unsubscribed = receiver
+                .plumtree
+                .all_topic_ids()
+                .await
+                .contains(&unsubscribed_id);
+            let relay_bytes = receiver.participation_snapshot().relay_bytes;
+            (created_unsubscribed, relay_bytes)
+        }
+
+        let (leaf_created, leaf_relay_bytes) = run_pair(ParticipationMode::Leaf).await;
+        let (full_created, _) = run_pair(ParticipationMode::Full).await;
+
+        assert!(
+            !leaf_created,
+            "Leaf must not create topic state from a Wave 2 ControlBatch for an unsubscribed topic"
+        );
+        assert_eq!(leaf_relay_bytes, 0);
+        assert!(
+            full_created,
+            "Full node must still accept Wave 2 ControlBatch ops for unsubscribed topics"
         );
     }
 
