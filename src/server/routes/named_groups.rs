@@ -4377,12 +4377,12 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
     {
         return;
     }
-    let json = &payload[LTC_CARD_FRAME_PREFIX.len()..];
-    let card: x0x::groups::GroupCard = match crate::wire_compat::decode_json("GroupCard", "", json)
+    let card_bytes = &payload[LTC_CARD_FRAME_PREFIX.len()..];
+    let card: x0x::groups::GroupCard = match crate::wire_compat::decode_group_card_wire(card_bytes)
     {
         Ok(c) => c,
         Err(e) => {
-            tracing::debug!("C.2/LTC: malformed card JSON: {e}");
+            tracing::debug!("C.2/LTC: malformed or unsupported card frame: {e}");
             return;
         }
     };
@@ -25009,7 +25009,7 @@ pub(in crate::server) async fn get_group_public_messages(
                     let mut merged: Vec<x0x::groups::GroupPublicMessage> = rows
                         .iter()
                         .filter_map(|r| r.record.signed_artifact.as_deref())
-                        .filter_map(|a| serde_json::from_slice(a).ok())
+                        .filter_map(|a| x0x::groups::GroupPublicMessage::decode_wire(a).ok())
                         .collect();
                     let mut seen: std::collections::HashSet<String> =
                         merged.iter().map(|m| m.signature.clone()).collect();
@@ -26256,12 +26256,9 @@ pub(in crate::server) async fn spawn_global_public_message_listener(
                 _ = shutdown_rx.changed() => break,
                 maybe = sub.recv() => {
                     let Some(gossip_msg) = maybe else { break; };
-                    let msg: x0x::groups::GroupPublicMessage =
-                        match crate::wire_compat::decode_json(
-                            "GroupPublicMessage",
-                            "",
-                            &gossip_msg.payload,
-                        ) {
+                    let msg_result =
+                        crate::wire_compat::decode_group_public_message_wire(&gossip_msg.payload);
+                    let msg: x0x::groups::GroupPublicMessage = match msg_result {
                             Ok(m) => m,
                             Err(e) => {
                                 tracing::debug!("E: dropped malformed global public msg: {e}");
@@ -26334,12 +26331,9 @@ async fn spawn_public_message_listener(state: Arc<AppState>, group_id: String) {
                 _ = shutdown_rx.changed() => break,
                 maybe = sub.recv() => {
                     let Some(gossip_msg) = maybe else { break; };
-                    let msg: x0x::groups::GroupPublicMessage =
-                        match crate::wire_compat::decode_json(
-                            "GroupPublicMessage",
-                            "",
-                            &gossip_msg.payload,
-                        ) {
+                    let msg_result =
+                        crate::wire_compat::decode_group_public_message_wire(&gossip_msg.payload);
+                    let msg: x0x::groups::GroupPublicMessage = match msg_result {
                             Ok(m) => m,
                             Err(e) => {
                                 tracing::debug!("E: dropped malformed public msg: {e}");

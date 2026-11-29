@@ -374,3 +374,30 @@ async fn metadata_apply_refuses_unsigned_and_damaged_cards() -> Result<()> {
     assert_eq!(super::super::unsigned_group_cards_refused(), refused);
     Ok(())
 }
+
+#[tokio::test]
+async fn ltc_ingress_accepts_signed_v4_binary_card_and_rejects_trailing_bytes() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let keypair = state.agent.identity().agent_keypair();
+    let sender_hex = hex::encode(keypair.agent_id().as_bytes());
+    let ltc = x0x::groups::GroupDiscoverability::ListedToContacts;
+    let signed = shaped_card("V4", &"77".repeat(32), keypair, ltc, CardShape::Signed);
+    let v4 = signed.encode_v4().expect("encode v4 card");
+
+    let mut bad_frame =
+        Vec::with_capacity(super::super::LTC_CARD_FRAME_PREFIX.len() + v4.len() + 1);
+    bad_frame.extend_from_slice(super::super::LTC_CARD_FRAME_PREFIX);
+    bad_frame.extend_from_slice(&v4);
+    bad_frame.push(0xFF);
+    super::super::apply_listed_to_contacts_frame(&state, &sender_hex, &bad_frame).await;
+    let (in_cards, _) = caches_contain(&state, &signed.group_id).await;
+    assert!(!in_cards, "trailing-byte V4 card must be rejected");
+
+    let mut good_frame = Vec::with_capacity(super::super::LTC_CARD_FRAME_PREFIX.len() + v4.len());
+    good_frame.extend_from_slice(super::super::LTC_CARD_FRAME_PREFIX);
+    good_frame.extend_from_slice(&v4);
+    super::super::apply_listed_to_contacts_frame(&state, &sender_hex, &good_frame).await;
+    let (in_cards, _) = caches_contain(&state, &signed.group_id).await;
+    assert!(in_cards, "valid signed V4 LTC card must be cached");
+    Ok(())
+}

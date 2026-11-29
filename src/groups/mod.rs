@@ -31,6 +31,7 @@ pub mod public_message;
 pub mod recovery;
 pub mod request;
 pub mod state_commit;
+pub mod wire_v4;
 
 use crate::identity::{AgentId, AgentKeypair};
 use crate::mls::SecureGroupPlane;
@@ -78,6 +79,9 @@ pub use self::state_commit::{
     ApplyContext, ApplyError, GroupGenesis, GroupPublicMeta, GroupStateCommit, RetainedCommit,
     RosterMemberSnapshot, CARD_SIGNATURE_DOMAIN, DEFAULT_CARD_TTL_SECS, EVENT_SIGNATURE_DOMAIN,
     STATE_COMMIT_DOMAIN,
+};
+pub use self::wire_v4::{
+    GroupWireV4Error, GROUP_CARD_V4_PREFIX, GROUP_PUBLIC_MESSAGE_V4_PREFIX, GROUP_WIRE_V4_VERSION,
 };
 
 fn now_millis() -> u64 {

@@ -101,8 +101,7 @@ fn envelopes_from_rows(
         let Some(artifact) = row.record.signed_artifact.as_deref() else {
             continue;
         };
-        let Ok(carrier) = serde_json::from_slice::<x0x::groups::GroupPublicMessage>(artifact)
-        else {
+        let Ok(carrier) = x0x::groups::GroupPublicMessage::decode_wire(artifact) else {
             continue;
         };
         if !matches!(

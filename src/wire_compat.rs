@@ -408,6 +408,58 @@ pub(crate) fn decode_bincode<T: DeserializeOwned>(
     bincode::deserialize(bytes).map_err(|e| classify_bincode(wire_type, &e))
 }
 
+/// Decode a `GroupCard` from binary V4 (`X0XGC4`) or legacy JSON, routing
+/// forward-incompatible V4 tags/versions/encodings and JSON `Unknown` variants
+/// through [`note_unknown`].
+pub(crate) fn decode_group_card_wire(
+    bytes: &[u8],
+) -> Result<crate::groups::GroupCard, WireDecodeError> {
+    if bytes.starts_with(crate::groups::GROUP_CARD_V4_PREFIX) {
+        return crate::groups::GroupCard::decode_v4(bytes).map_err(|err| match err {
+            crate::groups::GroupWireV4Error::UnknownPolicyVariant => {
+                note_unknown("GroupCard", "v4 unknown policy variant")
+            }
+            crate::groups::GroupWireV4Error::UnsupportedVersion(v) => {
+                note_unknown("GroupCard", format!("v4 wire version {v}"))
+            }
+            crate::groups::GroupWireV4Error::UnsupportedEncoding(e) => {
+                note_unknown("GroupCard", format!("v4 payload encoding {e}"))
+            }
+            other => WireDecodeError::Malformed {
+                wire_type: "GroupCard",
+                detail: other.to_string(),
+            },
+        });
+    }
+    decode_json("GroupCard", "", bytes)
+}
+
+/// Decode a `GroupPublicMessage` from binary V4 (`X0XPM4`) or legacy JSON,
+/// routing forward-incompatible V4 tags/versions/encodings and JSON `Unknown`
+/// variants through [`note_unknown`].
+pub(crate) fn decode_group_public_message_wire(
+    bytes: &[u8],
+) -> Result<crate::groups::GroupPublicMessage, WireDecodeError> {
+    if bytes.starts_with(crate::groups::GROUP_PUBLIC_MESSAGE_V4_PREFIX) {
+        return crate::groups::GroupPublicMessage::decode_v4(bytes).map_err(|err| match err {
+            crate::groups::GroupWireV4Error::UnsupportedMessageKind(tag) => {
+                note_unknown("GroupPublicMessage", format!("v4 kind tag {tag}"))
+            }
+            crate::groups::GroupWireV4Error::UnsupportedVersion(v) => {
+                note_unknown("GroupPublicMessage", format!("v4 wire version {v}"))
+            }
+            crate::groups::GroupWireV4Error::UnsupportedEncoding(e) => {
+                note_unknown("GroupPublicMessage", format!("v4 payload encoding {e}"))
+            }
+            other => WireDecodeError::Malformed {
+                wire_type: "GroupPublicMessage",
+                detail: other.to_string(),
+            },
+        });
+    }
+    decode_json("GroupPublicMessage", "", bytes)
+}
+
 /// Read one postcard varint (LEB128, at most 10 bytes).
 fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let mut value = 0u64;
