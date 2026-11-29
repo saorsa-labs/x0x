@@ -1,13 +1,16 @@
 //! Waku-style Leaf Filter and LightPush protocol for Wave 4 (`#2188`, P6).
 //!
-//! Enables `ParticipationMode::Leaf` daemons to attach to up to
+//! Enables `ParticipationMode::Leaf` daemons to attach to
 //! [`TARGET_LEAF_FILTER_RELAYS`] (`2`) `Full` relay peers via bounded topic
 //! content filters (`X0XFLT`) and origin-signed LightPush publication
 //! (`X0XLTP`), stopping global pass-through gossip relay on constrained leaf
-//! nodes while keeping relays strictly as carriers (`A06`).
+//! nodes while keeping relays strictly as verbatim carriers (`A06`).
 //!
-//! Framing follows ADR 0085 exact-body consumption (`prefix || version=1 ||
-//! postcard(body)` with zero trailing bytes allowed) and hard size/quota caps.
+//! All frames fit inside the typed-DM carrier cap
+//! ([`crate::dm::MAX_PAYLOAD_BYTES`], 49,152 bytes) and enforce ADR 0085
+//! exact-body consumption (`prefix || version=1 || postcard(body)` with zero
+//! trailing bytes allowed). Unknown wire versions and unknown `postcard` enum
+//! discriminants route through `wire_compat::note_unknown`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
@@ -26,17 +29,20 @@ pub const LEAF_LIGHTPUSH_PREFIX: &[u8] = b"X0XLTP";
 /// Current wire version for `X0XFLT` and `X0XLTP` frames.
 pub const LEAF_PROTOCOL_VERSION: u8 = 1;
 
-/// Maximum serialized wire size of an `X0XFLT` frame (256 KiB; accommodates
-/// pushed origin-signed payloads).
-pub const MAX_LEAF_FILTER_WIRE_BYTES: usize = 256 * 1024;
+/// Maximum serialized wire size of an `X0XFLT` frame (matches typed-DM
+/// [`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B so every encoded frame is
+/// guaranteed deliverable over the typed-DM carrier).
+pub const MAX_LEAF_FILTER_WIRE_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
 
-/// Maximum serialized wire size of an `X0XLTP` frame (256 KiB).
-pub const MAX_LEAF_LIGHTPUSH_WIRE_BYTES: usize = 256 * 1024;
+/// Maximum serialized wire size of an `X0XLTP` frame (matches typed-DM
+/// [`crate::dm::MAX_PAYLOAD_BYTES`] = 49,152 B).
+pub const MAX_LEAF_LIGHTPUSH_WIRE_BYTES: usize = crate::dm::MAX_PAYLOAD_BYTES;
 
 /// Maximum topic name length accepted in a LightPush request.
 pub const MAX_LIGHTPUSH_TOPIC_LEN: usize = 256;
 
-/// Target number of attached Full filter relays per Leaf node.
+/// Target number of attached Full filter relays required before a Leaf node
+/// suppresses global pass-through gossip relay.
 pub const TARGET_LEAF_FILTER_RELAYS: usize = 2;
 
 /// Maximum concurrent Leaf subscribers tracked by one Full relay.
@@ -57,15 +63,21 @@ pub const MAX_LEAF_LEASE_SECS: u32 = 600;
 /// Maximum LightPush requests admitted per Leaf peer per 60-second window.
 pub const MAX_LIGHTPUSH_PER_PEER_PER_MIN: usize = 120;
 
+/// Maximum aggregate LightPush requests admitted relay-wide per 60-second window.
+pub const MAX_LIGHTPUSH_GLOBAL_PER_MIN: usize = 2_048;
+
 /// Maximum distinct peer entries retained in the LightPush rate-limit table.
 pub const MAX_LIGHTPUSH_TRACKED_PEERS: usize = 512;
+
+/// Maximum in-flight correlated outbound requests retained by [`LeafRelayClient`].
+pub const MAX_PENDING_LEAF_REQUESTS: usize = 32;
 
 const LIGHTPUSH_WINDOW: Duration = Duration::from_secs(60);
 
 /// Errors returned when encoding or decoding `X0XFLT` / `X0XLTP` frames.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LeafProtocolError {
-    /// Wire frame exceeds the configured protocol maximum.
+    /// Wire frame exceeds the typed-DM carrier maximum (`49,152` bytes).
     #[error("leaf protocol frame exceeds maximum size ({0} bytes)")]
     FrameTooLarge(usize),
 
@@ -76,6 +88,10 @@ pub enum LeafProtocolError {
     /// Wire version byte is unsupported.
     #[error("unsupported leaf protocol wire version {0}")]
     UnsupportedVersion(u8),
+
+    /// Unknown enum variant discriminant from a newer peer (counted via `wire_compat`).
+    #[error("unknown leaf protocol enum variant")]
+    UnknownVariant,
 
     /// `postcard` serialization failed.
     #[error("leaf protocol encode failed: {0}")]
@@ -149,11 +165,15 @@ pub enum LeafFilterMessage {
         /// Effective granted lease duration in seconds (`0` when unsubscribed/rejected).
         lease_secs: u32,
     },
-    /// Full relay → Leaf filtered delivery of an origin-signed payload verbatim.
+    /// Full relay → Leaf filtered delivery of a complete origin-signed wire payload.
+    ///
+    /// Carrier contract (`A06`): relays forward the origin-signed payload bytes
+    /// verbatim without mutating or re-signing under the relay's key; the Leaf
+    /// MUST verify the origin signature and topic binding on receipt.
     Push {
         /// 32-byte topic ID matching one of the Leaf's subscribed filters.
         topic_id: [u8; 32],
-        /// Verbatim origin-signed wire payload (relays never re-sign or mutate).
+        /// Verbatim origin-signed wire payload (never authored/re-signed by relay).
         payload: Vec<u8>,
     },
 }
@@ -161,11 +181,11 @@ pub enum LeafFilterMessage {
 /// Outcome returned by a Full relay for a LightPush request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeafLightPushStatus {
-    /// Origin-signed payload admitted for gossip publication.
+    /// Origin-signed payload admitted for verbatim carrier relay onto gossip.
     Accepted,
     /// Peer is not running in `ParticipationMode::Full`.
     NotFullRelay,
-    /// Per-leaf LightPush rate limit exceeded.
+    /// Per-leaf or relay-wide LightPush rate limit exceeded.
     RateLimited,
     /// Topic or payload failed validation.
     PayloadRejected,
@@ -174,13 +194,21 @@ pub enum LeafLightPushStatus {
 /// Wire message carried under the `X0XLTP` prefix.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LeafLightPushMessage {
-    /// Leaf → Full relay request to publish an origin-signed payload to `topic`.
+    /// Leaf → Full relay request to inject a complete origin-signed payload
+    /// onto `topic`.
+    ///
+    /// Carrier contract (`A06`): `payload` MUST be a complete origin-signed
+    /// wire envelope (for example a `V4Envelope` or signed inner gossip frame)
+    /// whose signed topic matches `topic`. Wiring callers on a Full relay MUST
+    /// verify the origin-signed envelope's topic binding and inject it via a
+    /// verbatim carrier/relay path — never re-signing it under the relay's own
+    /// identity.
     Request {
         /// Caller-chosen correlation ID.
         request_id: u64,
         /// Target gossip topic name (non-empty, `<= 256` bytes).
         topic: String,
-        /// Verbatim origin-signed payload bytes.
+        /// Complete verbatim origin-signed envelope bytes bound to `topic`.
         payload: Vec<u8>,
     },
     /// Full relay → Leaf LightPush acknowledgement.
@@ -209,11 +237,50 @@ fn encode_versioned<T: Serialize>(
     Ok(out)
 }
 
+fn detect_leaf_filter_unknown_variant(body: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let msg_tag = crate::wire_compat::read_varint(body, &mut pos)?;
+    if msg_tag >= 3 {
+        return Some(format!("LeafFilterMessage variant {msg_tag}"));
+    }
+    if msg_tag == 0 {
+        crate::wire_compat::read_varint(body, &mut pos)?;
+        let op_tag = crate::wire_compat::read_varint(body, &mut pos)?;
+        if op_tag >= 4 {
+            return Some(format!("LeafFilterOp variant {op_tag}"));
+        }
+    } else if msg_tag == 1 {
+        crate::wire_compat::read_varint(body, &mut pos)?;
+        let status_tag = crate::wire_compat::read_varint(body, &mut pos)?;
+        if status_tag >= 4 {
+            return Some(format!("LeafFilterStatus variant {status_tag}"));
+        }
+    }
+    None
+}
+
+fn detect_leaf_lightpush_unknown_variant(body: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let msg_tag = crate::wire_compat::read_varint(body, &mut pos)?;
+    if msg_tag >= 2 {
+        return Some(format!("LeafLightPushMessage variant {msg_tag}"));
+    }
+    if msg_tag == 1 {
+        crate::wire_compat::read_varint(body, &mut pos)?;
+        let status_tag = crate::wire_compat::read_varint(body, &mut pos)?;
+        if status_tag >= 4 {
+            return Some(format!("LeafLightPushStatus variant {status_tag}"));
+        }
+    }
+    None
+}
+
 fn decode_versioned<T: for<'de> Deserialize<'de>>(
     wire_type: &'static str,
     prefix: &[u8],
     bytes: &[u8],
     max_wire_bytes: usize,
+    detect_unknown: fn(&[u8]) -> Option<String>,
 ) -> Result<T, LeafProtocolError> {
     if bytes.len() > max_wire_bytes {
         return Err(LeafProtocolError::FrameTooLarge(bytes.len()));
@@ -227,8 +294,14 @@ fn decode_versioned<T: for<'de> Deserialize<'de>>(
         return Err(LeafProtocolError::UnsupportedVersion(version));
     }
     let body = &bytes[prefix.len() + 1..];
-    let (decoded, remainder) = postcard::take_from_bytes::<T>(body)
-        .map_err(|e| LeafProtocolError::Decode(e.to_string()))?;
+    let (decoded, remainder) = postcard::take_from_bytes::<T>(body).map_err(|e| {
+        if let Some(detail) = detect_unknown(body) {
+            let _ = crate::wire_compat::note_unknown(wire_type, detail);
+            LeafProtocolError::UnknownVariant
+        } else {
+            LeafProtocolError::Decode(e.to_string())
+        }
+    })?;
     if !remainder.is_empty() {
         return Err(LeafProtocolError::TrailingBytes(remainder.len()));
     }
@@ -236,7 +309,8 @@ fn decode_versioned<T: for<'de> Deserialize<'de>>(
 }
 
 impl LeafFilterMessage {
-    /// Encode this message into a versioned `X0XFLT` frame.
+    /// Encode this message into a versioned `X0XFLT` frame capped at
+    /// [`MAX_LEAF_FILTER_WIRE_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, LeafProtocolError> {
         self.validate()?;
         encode_versioned(LEAF_FILTER_PREFIX, self, MAX_LEAF_FILTER_WIRE_BYTES)
@@ -249,6 +323,7 @@ impl LeafFilterMessage {
             LEAF_FILTER_PREFIX,
             bytes,
             MAX_LEAF_FILTER_WIRE_BYTES,
+            detect_leaf_filter_unknown_variant,
         )?;
         msg.validate()?;
         Ok(msg)
@@ -287,7 +362,8 @@ impl LeafFilterMessage {
 }
 
 impl LeafLightPushMessage {
-    /// Encode this message into a versioned `X0XLTP` frame.
+    /// Encode this message into a versioned `X0XLTP` frame capped at
+    /// [`MAX_LEAF_LIGHTPUSH_WIRE_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, LeafProtocolError> {
         self.validate()?;
         encode_versioned(LEAF_LIGHTPUSH_PREFIX, self, MAX_LEAF_LIGHTPUSH_WIRE_BYTES)
@@ -300,6 +376,7 @@ impl LeafLightPushMessage {
             LEAF_LIGHTPUSH_PREFIX,
             bytes,
             MAX_LEAF_LIGHTPUSH_WIRE_BYTES,
+            detect_leaf_lightpush_unknown_variant,
         )?;
         msg.validate()?;
         Ok(msg)
@@ -335,12 +412,13 @@ struct LeafSubscription {
     lease_secs: u32,
 }
 
-/// Bounded Full-relay registry tracking Leaf Filter subscriptions and LightPush
-/// per-peer rate limits.
+/// Bounded Full-relay registry tracking Leaf Filter subscriptions and
+/// fail-closed per-peer + relay-wide LightPush rate limits.
 #[derive(Debug, Default)]
 pub struct LeafFilterRegistry {
     subscribers: HashMap<AgentId, LeafSubscription>,
     lightpush_windows: HashMap<AgentId, VecDeque<Instant>>,
+    lightpush_global: VecDeque<Instant>,
 }
 
 impl LeafFilterRegistry {
@@ -350,7 +428,7 @@ impl LeafFilterRegistry {
         Self::default()
     }
 
-    /// Drop expired Leaf subscriptions and empty rate-limit windows.
+    /// Drop expired Leaf subscriptions and expired rate-limit samples.
     pub fn evict_expired(&mut self, now: Instant) {
         self.subscribers.retain(|_, sub| sub.expires_at > now);
         self.lightpush_windows.retain(|_, times| {
@@ -362,6 +440,13 @@ impl LeafFilterRegistry {
             }
             !times.is_empty()
         });
+        while self
+            .lightpush_global
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= LIGHTPUSH_WINDOW)
+        {
+            self.lightpush_global.pop_front();
+        }
     }
 
     /// Current number of active (non-expired) Leaf subscribers.
@@ -539,11 +624,11 @@ impl LeafFilterRegistry {
             .collect()
     }
 
-    /// Check role, topic/payload bounds, and per-peer rate limit for an inbound
-    /// `X0XLTP` LightPush request.
+    /// Check role, topic/payload bounds, relay-wide rate budget, and fail-closed
+    /// per-peer rate limit for an inbound `X0XLTP` LightPush request.
     ///
-    /// Returns `Ok(Accepted response)` when the Full relay should publish
-    /// `payload` verbatim onto `topic`, or `Err(rejection response)`.
+    /// Callers MUST still verify the origin-signed envelope's topic binding and
+    /// forward `payload` verbatim as a carrier without re-signing (`A06`).
     pub fn admit_lightpush(
         &mut self,
         participation: ParticipationMode,
@@ -570,19 +655,31 @@ impl LeafFilterRegistry {
             });
         }
 
+        while self
+            .lightpush_global
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= LIGHTPUSH_WINDOW)
+        {
+            self.lightpush_global.pop_front();
+        }
+        if self.lightpush_global.len() >= MAX_LIGHTPUSH_GLOBAL_PER_MIN {
+            return Err(LeafLightPushMessage::Response {
+                request_id,
+                status: LeafLightPushStatus::RateLimited,
+            });
+        }
+
         if !self.lightpush_windows.contains_key(&peer)
             && self.lightpush_windows.len() >= MAX_LIGHTPUSH_TRACKED_PEERS
         {
             self.evict_expired(now);
+            // Fail closed when all tracked peer windows are still active so a
+            // Sybil burst cannot evict a rate-limited peer to reset its quota.
             if self.lightpush_windows.len() >= MAX_LIGHTPUSH_TRACKED_PEERS {
-                if let Some(oldest_peer) = self
-                    .lightpush_windows
-                    .iter()
-                    .min_by_key(|(_, q)| q.back().copied())
-                    .map(|(p, _)| *p)
-                {
-                    self.lightpush_windows.remove(&oldest_peer);
-                }
+                return Err(LeafLightPushMessage::Response {
+                    request_id,
+                    status: LeafLightPushStatus::RateLimited,
+                });
             }
         }
 
@@ -600,6 +697,7 @@ impl LeafFilterRegistry {
             });
         }
         window.push_back(now);
+        self.lightpush_global.push_back(now);
         Ok(LeafLightPushMessage::Response {
             request_id,
             status: LeafLightPushStatus::Accepted,
@@ -607,11 +705,12 @@ impl LeafFilterRegistry {
     }
 }
 
-/// Leaf-side attachment state tracking up to [`TARGET_LEAF_FILTER_RELAYS`]
-/// active Full filter relays.
+/// Leaf-side attachment state tracking [`TARGET_LEAF_FILTER_RELAYS`] (`2`)
+/// correlated Full filter relay leases.
 #[derive(Debug, Default)]
 pub struct LeafRelayClient {
     attached_relays: HashMap<AgentId, Instant>,
+    pending_requests: HashMap<u64, (AgentId, Instant)>,
 }
 
 impl LeafRelayClient {
@@ -621,31 +720,64 @@ impl LeafRelayClient {
         Self::default()
     }
 
-    /// Record or refresh an active Full filter relay lease.
+    /// Record an outbound filter control request so only a correlated
+    /// `Accepted` response from `relay` can mutate attachment state.
+    pub fn register_pending_request(&mut self, request_id: u64, relay: AgentId, now: Instant) {
+        self.pending_requests
+            .retain(|_, (_, at)| now.saturating_duration_since(*at) < LIGHTPUSH_WINDOW);
+        if !self.pending_requests.contains_key(&request_id)
+            && self.pending_requests.len() >= MAX_PENDING_LEAF_REQUESTS
+        {
+            if let Some(oldest) = self
+                .pending_requests
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(id, _)| *id)
+            {
+                self.pending_requests.remove(&oldest);
+            }
+        }
+        self.pending_requests.insert(request_id, (relay, now));
+    }
+
+    /// Apply a correlated `LeafFilterMessage::Response` from `relay`.
     ///
-    /// Keeps at most [`TARGET_LEAF_FILTER_RELAYS`] (`2`) relays, evicting the
-    /// soonest-expiring relay when full.
-    pub fn record_lease(&mut self, relay: AgentId, lease_secs: u32, now: Instant) -> bool {
-        if lease_secs == 0 {
-            self.attached_relays.remove(&relay);
+    /// Ignores unsolicited responses, mismatched senders, and non-`Accepted`
+    /// statuses (so `QuotaExceeded`/`InvalidRequest` with `lease_secs == 0`
+    /// never detach an already-active relay). Never displaces a live relay
+    /// when already at [`TARGET_LEAF_FILTER_RELAYS`].
+    pub fn handle_response(
+        &mut self,
+        relay: AgentId,
+        request_id: u64,
+        status: LeafFilterStatus,
+        active_topic_count: u16,
+        lease_secs: u32,
+        now: Instant,
+    ) -> bool {
+        let Some((expected_relay, _)) = self.pending_requests.get(&request_id).copied() else {
+            return false;
+        };
+        if expected_relay != relay {
+            return false;
+        }
+        self.pending_requests.remove(&request_id);
+        if status != LeafFilterStatus::Accepted {
             return false;
         }
         self.prune_expired(now);
-        let clamped = lease_secs.clamp(MIN_LEAF_LEASE_SECS, MAX_LEAF_LEASE_SECS);
-        let expires_at = now + Duration::from_secs(u64::from(clamped));
+        if active_topic_count == 0 || lease_secs == 0 {
+            self.attached_relays.remove(&relay);
+            return false;
+        }
         if !self.attached_relays.contains_key(&relay)
             && self.attached_relays.len() >= TARGET_LEAF_FILTER_RELAYS
         {
-            if let Some(oldest) = self
-                .attached_relays
-                .iter()
-                .min_by_key(|(_, exp)| **exp)
-                .map(|(id, _)| *id)
-            {
-                self.attached_relays.remove(&oldest);
-            }
+            return false;
         }
-        self.attached_relays.insert(relay, expires_at);
+        let clamped = lease_secs.clamp(MIN_LEAF_LEASE_SECS, MAX_LEAF_LEASE_SECS);
+        self.attached_relays
+            .insert(relay, now + Duration::from_secs(u64::from(clamped)));
         true
     }
 
@@ -669,8 +801,9 @@ impl LeafRelayClient {
             .collect()
     }
 
-    /// `true` when this node is a `Leaf` attached to at least one unexpired
-    /// Full filter relay and should suppress global pass-through gossip relay.
+    /// `true` when this node is a `Leaf` attached to at least
+    /// [`TARGET_LEAF_FILTER_RELAYS`] (`2`) unexpired Full filter relays and
+    /// should suppress global pass-through gossip relay.
     #[must_use]
     pub fn should_suppress_global_relay(
         &self,
@@ -678,7 +811,12 @@ impl LeafRelayClient {
         now: Instant,
     ) -> bool {
         participation == ParticipationMode::Leaf
-            && self.attached_relays.values().any(|exp| *exp > now)
+            && self
+                .attached_relays
+                .values()
+                .filter(|exp| **exp > now)
+                .count()
+                >= TARGET_LEAF_FILTER_RELAYS
     }
 }
 
@@ -690,8 +828,14 @@ mod tests {
         AgentId([byte; 32])
     }
 
+    fn agent_u16(n: u16) -> AgentId {
+        let mut id = [0u8; 32];
+        id[0..2].copy_from_slice(&n.to_le_bytes());
+        AgentId(id)
+    }
+
     #[test]
-    fn leaf_filter_and_lightpush_round_trip_and_enforce_adr0085_trailing_bytes() {
+    fn leaf_filter_and_lightpush_round_trip_and_enforce_adr0085_dm_cap_and_unknown_variants() {
         let topic_id = leaf_topic_id("x0x.groups.public.v1");
         let req = LeafFilterMessage::Request {
             request_id: 42,
@@ -702,6 +846,7 @@ mod tests {
         };
         let encoded = req.encode().expect("encode filter req");
         assert!(encoded.starts_with(LEAF_FILTER_PREFIX));
+        assert!(encoded.len() <= crate::dm::MAX_PAYLOAD_BYTES);
         assert_eq!(LeafFilterMessage::decode(&encoded).expect("decode"), req);
 
         let mut trailing = encoded.clone();
@@ -717,6 +862,24 @@ mod tests {
             LeafFilterMessage::decode(&future_ver),
             Err(LeafProtocolError::UnsupportedVersion(9))
         );
+
+        let mut bad_enum = Vec::from(LEAF_FILTER_PREFIX);
+        bad_enum.push(LEAF_PROTOCOL_VERSION);
+        bad_enum.push(99);
+        assert_eq!(
+            LeafFilterMessage::decode(&bad_enum),
+            Err(LeafProtocolError::UnknownVariant)
+        );
+
+        let oversized_lp = LeafLightPushMessage::Request {
+            request_id: 8,
+            topic: "x0x.group.demo.meta".to_string(),
+            payload: vec![0xAA; crate::dm::MAX_PAYLOAD_BYTES],
+        };
+        assert!(matches!(
+            oversized_lp.encode(),
+            Err(LeafProtocolError::FrameTooLarge(_))
+        ));
 
         let lp = LeafLightPushMessage::Request {
             request_id: 7,
@@ -834,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn lightpush_enforces_full_role_and_per_peer_rate_limit() {
+    fn lightpush_enforces_full_role_per_peer_and_fail_closed_table_and_global_budget() {
         let now = Instant::now();
         let mut reg = LeafFilterRegistry::new();
         let leaf = agent(9);
@@ -880,36 +1043,109 @@ mod tests {
                 status: LeafLightPushStatus::RateLimited,
             })
         );
-        assert!(reg
+
+        let mut full_reg = LeafFilterRegistry::new();
+        for peer_idx in 0..MAX_LIGHTPUSH_TRACKED_PEERS {
+            assert!(full_reg
+                .admit_lightpush(
+                    ParticipationMode::Full,
+                    agent_u16(peer_idx as u16),
+                    peer_idx as u64,
+                    "x0x.topic",
+                    b"signed-envelope",
+                    now,
+                )
+                .is_ok());
+        }
+        assert_eq!(
+            full_reg.admit_lightpush(
+                ParticipationMode::Full,
+                agent_u16(9_999),
+                9_999,
+                "x0x.topic",
+                b"signed-envelope",
+                now,
+            ),
+            Err(LeafLightPushMessage::Response {
+                request_id: 9_999,
+                status: LeafLightPushStatus::RateLimited,
+            })
+        );
+        assert!(full_reg
             .admit_lightpush(
                 ParticipationMode::Full,
-                leaf,
-                1000,
+                agent_u16(9_999),
+                10_000,
                 "x0x.topic",
                 b"signed-envelope",
                 now + Duration::from_secs(61),
             )
             .is_ok());
+
+        let mut global_reg = LeafFilterRegistry::new();
+        for i in 0..MAX_LIGHTPUSH_GLOBAL_PER_MIN {
+            let p = agent_u16((i / MAX_LIGHTPUSH_PER_PEER_PER_MIN) as u16);
+            assert!(global_reg
+                .admit_lightpush(
+                    ParticipationMode::Full,
+                    p,
+                    i as u64,
+                    "x0x.topic",
+                    b"signed-envelope",
+                    now,
+                )
+                .is_ok());
+        }
+        assert_eq!(
+            global_reg.admit_lightpush(
+                ParticipationMode::Full,
+                agent_u16(400),
+                99_999,
+                "x0x.topic",
+                b"signed-envelope",
+                now,
+            ),
+            Err(LeafLightPushMessage::Response {
+                request_id: 99_999,
+                status: LeafLightPushStatus::RateLimited,
+            })
+        );
     }
 
     #[test]
-    fn leaf_relay_client_caps_at_two_relays_and_suppresses_global_relay_on_leaf_only() {
+    fn leaf_relay_client_requires_correlation_two_live_relays_and_resists_hostile_displacement() {
         let now = Instant::now();
         let mut client = LeafRelayClient::new();
+        let r1 = agent(1);
+        let r2 = agent(2);
+        let hostile = agent(3);
+
+        assert!(!client.handle_response(r1, 999, LeafFilterStatus::Accepted, 1, 120, now));
         assert!(!client.should_suppress_global_relay(ParticipationMode::Leaf, now));
 
-        assert!(client.record_lease(agent(1), 60, now));
-        assert!(client.record_lease(agent(2), 120, now));
-        assert!(client.record_lease(agent(3), 180, now));
-        let active = client.active_relays(now);
-        assert_eq!(active.len(), TARGET_LEAF_FILTER_RELAYS);
-        assert!(!active.contains(&agent(1)));
-        assert!(active.contains(&agent(2)));
-        assert!(active.contains(&agent(3)));
+        client.register_pending_request(1, r1, now);
+        assert!(!client.handle_response(hostile, 1, LeafFilterStatus::Accepted, 1, 120, now));
+        assert!(client.handle_response(r1, 1, LeafFilterStatus::Accepted, 1, 120, now));
+        assert!(!client.should_suppress_global_relay(ParticipationMode::Leaf, now));
 
+        client.register_pending_request(2, r1, now);
+        assert!(!client.handle_response(r1, 2, LeafFilterStatus::QuotaExceeded, 1, 0, now));
+        assert_eq!(client.active_relays(now), vec![r1]);
+
+        client.register_pending_request(3, r2, now);
+        assert!(client.handle_response(r2, 3, LeafFilterStatus::Accepted, 1, 120, now));
         assert!(client.should_suppress_global_relay(ParticipationMode::Leaf, now));
         assert!(!client.should_suppress_global_relay(ParticipationMode::Full, now));
+
+        client.register_pending_request(4, hostile, now);
+        assert!(!client.handle_response(hostile, 4, LeafFilterStatus::Accepted, 1, 600, now));
+        let active = client.active_relays(now);
+        assert_eq!(active.len(), TARGET_LEAF_FILTER_RELAYS);
+        assert!(active.contains(&r1));
+        assert!(active.contains(&r2));
+        assert!(!active.contains(&hostile));
+
         assert!(!client
-            .should_suppress_global_relay(ParticipationMode::Leaf, now + Duration::from_secs(181)));
+            .should_suppress_global_relay(ParticipationMode::Leaf, now + Duration::from_secs(121)));
     }
 }
