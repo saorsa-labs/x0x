@@ -1734,6 +1734,43 @@ or an illegal placement; `501` ceremony disabled.
 | POST | `/peers/:peer_id/probe` | `x0x peer probe <peer_id>` | Active `probe_peer` liveness + RTT check |
 | GET | `/peers/events` | `x0x peer events` | SSE stream of peer lifecycle events |
 
+### `/network/bootstrap-cache` response
+
+```json
+{
+  "ok": true,
+  "connection_count": 12,
+  "connected_peers": ["PeerId(ab12…)"],
+  "cache_enabled": true,
+  "total_peers": 48,
+  "verified_direct_peers": 6,
+  "relay_peers": 4,
+  "coordinator_peers": 3,
+  "dual_stack_relay_peers": 2,
+  "ipv4_peers": 40,
+  "ipv6_peers": 15,
+  "dual_stack_peers": 12,
+  "untested_peers": 20,
+  "average_quality": 0.654
+}
+```
+
+- `cache_enabled` — `false` when no bootstrap cache is configured; remaining
+  fields are absent.
+- `total_peers` — rows in the cache.
+- `verified_direct_peers` — peers with at least one `reachable_address`
+  recorded by ant-quic's `observe_direct_reachability`.
+- `relay_peers` / `coordinator_peers` — peers whose capabilities include relay
+  or coordination support.
+- `dual_stack_relay_peers` — relay peers that have both an IPv4 and an IPv6
+  address.
+- `ipv4_peers` / `ipv6_peers` — peers having at least one v4 / v6 address.
+  Dual-stack peers appear in both counts.
+- `dual_stack_peers` — peers with at least one address in each family.
+- `untested_peers` — peers with zero successes and zero failures.
+- `average_quality` — mean `quality_score` across all rows (rounded to 3
+  decimal places).
+
 ## Gossip messaging
 
 | Method | Endpoint | CLI | Purpose |

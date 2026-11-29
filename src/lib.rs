@@ -756,6 +756,8 @@ pub struct Agent {
     >,
     /// Ensures identity discovery listener is spawned once.
     identity_listener_started: std::sync::atomic::AtomicBool,
+    /// Ensures the feeler verification loop is spawned at most once.
+    feeler_started: std::sync::atomic::AtomicBool,
     /// How often to re-announce identity (seconds).
     heartbeat_interval_secs: u64,
     /// Whether to keep publishing the legacy V2 announce set (V2 identity +
@@ -10117,8 +10119,13 @@ impl Agent {
                     {
                         let real_machine_id = identity::MachineId(connected_peer_id.0);
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(connected_peer_id, vec![selected_addr], None)
-                                .await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                connected_peer_id,
+                                vec![selected_addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                         self.record_dialed_machine(agent_id, real_machine_id, nonblocking_evidence)
                             .await;
@@ -10173,8 +10180,13 @@ impl Agent {
                     Ok(Ok(connected_peer_id)) if connected_peer_id == peer_id_hint => {
                         let real_machine_id = identity::MachineId(connected_peer_id.0);
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(connected_peer_id, vec![*addr], None)
-                                .await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                connected_peer_id,
+                                vec![*addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                         self.record_dialed_machine(agent_id, real_machine_id, nonblocking_evidence)
                             .await;
@@ -10228,8 +10240,13 @@ impl Agent {
                     Ok(Ok(connected_peer_id)) => {
                         let real_machine_id = identity::MachineId(connected_peer_id.0);
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(connected_peer_id, vec![*addr], None)
-                                .await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                connected_peer_id,
+                                vec![*addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                         self.record_dialed_machine(agent_id, real_machine_id, nonblocking_evidence)
                             .await;
@@ -10292,9 +10309,13 @@ impl Agent {
                 Ok(Ok((addr, verified_peer_id))) => {
                     let verified_machine_id = identity::MachineId(verified_peer_id.0);
                     if let Some(ref bc) = self.bootstrap_cache {
-                        bc.add_from_connection(verified_peer_id, vec![addr], None)
-                            .await;
-                        bc.record_success(&verified_peer_id, 0).await;
+                        network::merge_peer_addresses_in_cache(
+                            bc,
+                            verified_peer_id,
+                            vec![addr],
+                            ant_quic::PeerSource::Connection,
+                        )
+                        .await;
                     }
                     self.record_dialed_machine(agent_id, verified_machine_id, nonblocking_evidence)
                         .await;
@@ -10372,8 +10393,13 @@ impl Agent {
                         }
                         // Enrich bootstrap cache with this successful address
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(connected_peer_id, vec![*addr], None)
-                                .await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                connected_peer_id,
+                                vec![*addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                         // Update discovery cache with real machine_id
                         // Register agent mapping for direct messaging
@@ -10498,9 +10524,13 @@ impl Agent {
                     // with the wrong peer's identity.
                     if !hint_was_zeroed {
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(verified_peer_id, vec![addr], None)
-                                .await;
-                            bc.record_success(&verified_peer_id, 0).await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                verified_peer_id,
+                                vec![addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                     }
 
@@ -10686,8 +10716,13 @@ impl Agent {
             {
                 Ok(Ok((selected_addr, connected_peer_id))) if connected_peer_id == peer_id => {
                     if let Some(ref bc) = self.bootstrap_cache {
-                        bc.add_from_connection(connected_peer_id, vec![selected_addr], None)
-                            .await;
+                        network::merge_peer_addresses_in_cache(
+                            bc,
+                            connected_peer_id,
+                            vec![selected_addr],
+                            ant_quic::PeerSource::Connection,
+                        )
+                        .await;
                     }
                     for agent_id in &machine.agent_ids {
                         self.direct_messaging
@@ -10744,8 +10779,13 @@ impl Agent {
             match tokio::time::timeout(local_probe_timeout, network.connect_addr(*addr)).await {
                 Ok(Ok(connected_peer_id)) if connected_peer_id == peer_id => {
                     if let Some(ref bc) = self.bootstrap_cache {
-                        bc.add_from_connection(connected_peer_id, vec![*addr], None)
-                            .await;
+                        network::merge_peer_addresses_in_cache(
+                            bc,
+                            connected_peer_id,
+                            vec![*addr],
+                            ant_quic::PeerSource::Connection,
+                        )
+                        .await;
                     }
                     for agent_id in &machine.agent_ids {
                         self.direct_messaging
@@ -10817,9 +10857,13 @@ impl Agent {
         {
             Ok(Ok((addr, verified_peer_id))) if verified_peer_id == peer_id => {
                 if let Some(ref bc) = self.bootstrap_cache {
-                    bc.add_from_connection(verified_peer_id, vec![addr], None)
-                        .await;
-                    bc.record_success(&verified_peer_id, 0).await;
+                    network::merge_peer_addresses_in_cache(
+                        bc,
+                        verified_peer_id,
+                        vec![addr],
+                        ant_quic::PeerSource::Connection,
+                    )
+                    .await;
                 }
                 for agent_id in &machine.agent_ids {
                     self.direct_messaging
@@ -10876,8 +10920,13 @@ impl Agent {
                 match tokio::time::timeout(dial_timeout, network.connect_addr(*addr)).await {
                     Ok(Ok(connected_peer_id)) if connected_peer_id == peer_id => {
                         if let Some(ref bc) = self.bootstrap_cache {
-                            bc.add_from_connection(connected_peer_id, vec![*addr], None)
-                                .await;
+                            network::merge_peer_addresses_in_cache(
+                                bc,
+                                connected_peer_id,
+                                vec![*addr],
+                                ant_quic::PeerSource::Connection,
+                            )
+                            .await;
                         }
                         for agent_id in &machine.agent_ids {
                             self.direct_messaging
@@ -16479,8 +16528,13 @@ impl Agent {
                                 // the rest of the handler (agent/certificate
                                 // discovery for co-hosted agents) must run.
                                 if peer_id != own_peer_id_for_cache_exclude {
-                                    bc.add_from_connection(peer_id, bootstrap_addresses.clone(), None)
-                                        .await;
+                                    network::merge_peer_addresses_in_cache(
+                                        bc,
+                                        peer_id,
+                                        bootstrap_addresses.clone(),
+                                        ant_quic::PeerSource::Merge,
+                                    )
+                                    .await;
                                 }
                             }
                         }
@@ -17242,8 +17296,13 @@ impl Agent {
                             // the rest of the handler (agent/certificate
                             // discovery for co-hosted agents) must run.
                             if peer_id != own_peer_id_for_cache_exclude {
-                                bc.add_from_connection(peer_id, bootstrap_addresses.clone(), None)
-                                    .await;
+                                network::merge_peer_addresses_in_cache(
+                                    bc,
+                                    peer_id,
+                                    bootstrap_addresses.clone(),
+                                    ant_quic::PeerSource::Merge,
+                                )
+                                .await;
                             }
                             tracing::debug!(
                                 "Added {} public addresses to bootstrap cache for agent {:?} (machine {:?})",
@@ -17760,6 +17819,7 @@ impl Agent {
                 network,
                 &bootstrap_nodes,
                 &mut all_connected,
+                min_connected,
                 &self.shutdown_token,
             )
             .await;
@@ -17797,8 +17857,14 @@ impl Agent {
                 admitted = plan.admitted_peers,
                 "join fallback: too few admitted peers; trying bootstrap nodes (issue #1321)"
             );
-            self.join_phase2_bootstrap(network, &bootstrap_nodes, &mut all_connected, shutdown)
-                .await;
+            self.join_phase2_bootstrap(
+                network,
+                &bootstrap_nodes,
+                &mut all_connected,
+                min_connected,
+                shutdown,
+            )
+            .await;
             plan = all_connected.settle(node, min_connected, shutdown).await;
         }
 
@@ -18033,6 +18099,128 @@ impl Agent {
 
         if let Err(e) = self.start_capability_advert_service().await {
             tracing::warn!("failed to start capability advert service: {e}");
+        }
+
+        if let Some(ref cache) = self.bootstrap_cache {
+            if !allow_local_discovery_addresses(network.config())
+                && !self
+                    .feeler_started
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let feeler_cache = std::sync::Arc::clone(cache);
+                let feeler_network = std::sync::Arc::clone(network);
+                let feeler_token = self.shutdown_token.clone();
+                self.spawn_tracked(async move {
+                    tokio::select! {
+                        biased;
+                        () = feeler_token.cancelled() => return,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    }
+                    let mut interval = tokio::time::interval(std::time::Duration::from_secs(120));
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    interval.tick().await;
+                    let mut cooldown: std::collections::HashMap<
+                        ant_quic::PeerId,
+                        std::time::Instant,
+                    > = std::collections::HashMap::new();
+                    loop {
+                        tokio::select! {
+                            biased;
+                            () = feeler_token.cancelled() => break,
+                            _ = interval.tick() => {}
+                        }
+                        let count = feeler_network.connection_count().await;
+                        if !network::feeler_should_run(
+                            count,
+                            feeler_network.config().max_connections,
+                        ) {
+                            continue;
+                        }
+                        let now_inst = std::time::Instant::now();
+                        let cooldown_dur = std::time::Duration::from_secs(30 * 60);
+                        cooldown.retain(|_, when| now_inst.duration_since(*when) < cooldown_dur);
+                        if cooldown.len() > 512 {
+                            let oldest = cooldown.iter().min_by_key(|(_, t)| *t).map(|(k, _)| *k);
+                            if let Some(k) = oldest {
+                                cooldown.remove(&k);
+                            }
+                        }
+                        let recently_probed: std::collections::HashSet<ant_quic::PeerId> =
+                            cooldown.keys().copied().collect();
+                        let all_peers = feeler_cache.all_peers().await;
+                        let connected = feeler_network.connected_peers().await;
+                        let own_id = feeler_network.peer_id();
+                        let pins = network::dial_pin_table();
+                        let Some(candidate) = network::select_feeler_peer(
+                            &all_peers,
+                            &own_id,
+                            &connected,
+                            pins,
+                            &recently_probed,
+                            |id| feeler_network.is_reconnect_suppressed(id),
+                        ) else {
+                            continue;
+                        };
+                        let addrs: Vec<std::net::SocketAddr> = candidate
+                            .preferred_addresses()
+                            .into_iter()
+                            .filter(|a| {
+                                crate::is_publicly_advertisable(*a)
+                                    && !matches!(
+                                        network::seed_pin_gate_in(pins, *a, candidate.peer_id.0,),
+                                        network::SeedPinVerdict::Mismatch { .. }
+                                    )
+                            })
+                            .collect();
+                        if addrs.is_empty() {
+                            continue;
+                        }
+                        let peer_id = candidate.peer_id;
+                        if feeler_network.is_connected(&peer_id).await
+                            || feeler_network.is_reconnect_suppressed(peer_id.0)
+                        {
+                            continue;
+                        }
+                        cooldown.insert(peer_id, now_inst);
+                        match tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            feeler_network.connect_peer_with_addrs(peer_id, addrs),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => {
+                                tracing::debug!(
+                                    target: "x0x::feeler",
+                                    peer_prefix = %network::hex_prefix(&peer_id.0, 4),
+                                    "feeler verified peer"
+                                );
+                                // Close the transient probe connection without writing a
+                                // reconnect-suppression tombstone so demand dials, inbound
+                                // connections, and gossip stay immediately available while
+                                // proactive schedule_reconnect stays quiet.
+                                feeler_network.disconnect_feeler_probe(&peer_id).await.ok();
+                            }
+                            Ok(Err(error::NetworkError::ConnectionFailed(ref msg)))
+                                if msg.contains("reconnect-suppressed")
+                                    || msg.contains("dial abandoned") => {}
+                            Err(_) => {
+                                if !feeler_token.is_cancelled()
+                                    && !feeler_network.is_reconnect_suppressed(peer_id.0)
+                                {
+                                    feeler_cache.record_failure(&peer_id).await;
+                                }
+                            }
+                            Ok(Err(_)) => {
+                                if !feeler_token.is_cancelled()
+                                    && !feeler_network.is_reconnect_suppressed(peer_id.0)
+                                {
+                                    feeler_cache.record_failure(&peer_id).await;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
         }
 
         Ok(())
@@ -18406,15 +18594,16 @@ impl Agent {
     }
 
     /// `join_network` Phase 2: dial the configured bootstrap nodes that this
-    /// join has not dialled yet, with two retry rounds for failed dials, and
-    /// record the dials that returned `Ok`. `stop` is the agent's shutdown
-    /// token (x0x#1321): after it is cancelled the phase starts no dial, and
-    /// a cancellation ends the dial batches and the retry sleeps at once.
+    /// join has not dialled yet. Prefers `:443` over `:5483` and races
+    /// dual-stack addresses of the same pinned listener via Happy Eyeballs
+    /// (IPv6 with 250 ms stagger before IPv4). `stop` is the agent's
+    /// shutdown token (x0x#1321).
     async fn join_phase2_bootstrap(
         &self,
         network: &std::sync::Arc<network::NetworkNode>,
         bootstrap_nodes: &[std::net::SocketAddr],
         candidates: &mut gossip::join_seeds::JoinCandidates,
+        min_connected: usize,
         stop: &tokio_util::sync::CancellationToken,
     ) {
         let stopped = || stop.is_cancelled();
@@ -18427,54 +18616,238 @@ impl Agent {
             .copied()
             .collect();
 
-        // Round 1: Connect to all bootstrap peers in parallel
-        let (succeeded, mut failed) = self
-            .connect_peers_parallel_tracked(network, &remaining, stop)
-            .await;
-        candidates.extend(succeeded.iter().copied());
-        tracing::info!(
-            "Phase 2 round 1: {}/{} bootstrap peers connected",
-            succeeded.len(),
-            remaining.len()
-        );
+        let (port443, port_other): (Vec<_>, Vec<_>) =
+            remaining.iter().copied().partition(|a| a.port() == 443);
 
-        // Retry rounds for failed peers
-        for round in 2..=3 {
-            if failed.is_empty() || stopped() {
-                break;
-            }
-            let delay = std::time::Duration::from_secs(if round == 2 { 10 } else { 15 });
+        let mut all_failed: Vec<std::net::SocketAddr> = Vec::new();
+
+        if !port443.is_empty() && !stopped() {
+            let (ok, failed_443) = self
+                .connect_bootstrap_happy_eyeballs(network, &port443, stop)
+                .await;
+            candidates.extend(ok.iter().copied());
+            all_failed.extend(failed_443);
             tracing::info!(
-                "Retrying {} failed peers in {}s (round {})",
-                failed.len(),
-                delay.as_secs(),
-                round
+                "Phase 2 :443 round 1: {}/{} bootstrap peers connected",
+                ok.len(),
+                port443.len()
             );
+        }
+
+        let usable = candidates.usable(network.as_ref(), stop).await;
+        if usable.is_none_or(|u| u < min_connected) && !port_other.is_empty() && !stopped() {
+            let (ok, failed) = self
+                .connect_bootstrap_happy_eyeballs(network, &port_other, stop)
+                .await;
+            candidates.extend(ok.iter().copied());
+            all_failed.extend(failed);
+            tracing::info!(
+                "Phase 2 non-:443 round 1: {}/{} bootstrap peers connected",
+                ok.len(),
+                port_other.len()
+            );
+        }
+
+        let usable = candidates.usable(network.as_ref(), stop).await;
+        if usable.is_none_or(|u| u < min_connected) && !all_failed.is_empty() && !stopped() {
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
-                () = tokio::time::sleep(delay) => {}
+                () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
             }
-
-            let (succeeded, still_failed) = self
-                .connect_peers_parallel_tracked(network, &failed, stop)
+            let (ok2, still_failed) = self
+                .connect_bootstrap_happy_eyeballs(network, &all_failed, stop)
                 .await;
-            candidates.extend(succeeded.iter().copied());
-            failed = still_failed;
-            tracing::info!(
-                "Phase 2 round {}: {} total peers connected",
-                round,
-                candidates.len()
-            );
+            candidates.extend(ok2.iter().copied());
+            all_failed = still_failed;
         }
 
-        if !failed.is_empty() && !stopped() {
+        let usable = candidates.usable(network.as_ref(), stop).await;
+        if usable.is_none_or(|u| u < min_connected) && !all_failed.is_empty() && !stopped() {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(15)) => {}
+            }
+            let (ok3, still_failed) = self
+                .connect_bootstrap_happy_eyeballs(network, &all_failed, stop)
+                .await;
+            candidates.extend(ok3.iter().copied());
+            all_failed = still_failed;
+        }
+
+        if !all_failed.is_empty() && !stopped() {
             tracing::warn!(
                 "Could not connect to {} bootstrap peers: {:?}",
-                failed.len(),
-                failed
+                all_failed.len(),
+                all_failed
             );
         }
+    }
+
+    /// Group bootstrap addresses sharing a compiled-in pinned listener
+    /// identity so dual-stack pairs can race via Happy Eyeballs. Unpinned
+    /// addresses are returned separately for parallel dialing.
+    fn group_bootstrap_addrs_by_pin(
+        addrs: &[std::net::SocketAddr],
+        pins: &[network::SeedPeerPin],
+    ) -> (Vec<Vec<std::net::SocketAddr>>, Vec<std::net::SocketAddr>) {
+        let mut groups: std::collections::HashMap<[u8; 32], Vec<std::net::SocketAddr>> =
+            std::collections::HashMap::new();
+        let mut group_order: Vec<[u8; 32]> = Vec::new();
+        let mut ungrouped = Vec::new();
+        for &addr in addrs {
+            let norm = network::normalize_v4_mapped_addr(addr);
+            let matched = pins.iter().find(|pin| {
+                pin.addr
+                    .parse::<std::net::SocketAddr>()
+                    .is_ok_and(|pa| network::normalize_v4_mapped_addr(pa) == norm)
+            });
+            if let Some(pin) = matched {
+                if let Some(first_id) = pin.expected_peer_ids.first() {
+                    let entry = groups.entry(**first_id).or_insert_with(|| {
+                        group_order.push(**first_id);
+                        Vec::new()
+                    });
+                    entry.push(addr);
+                    continue;
+                }
+            }
+            ungrouped.push(addr);
+        }
+        let ordered_groups = group_order
+            .into_iter()
+            .filter_map(|id| groups.remove(&id))
+            .collect();
+        (ordered_groups, ungrouped)
+    }
+
+    /// Dial a batch of bootstrap addresses with per-seed-listener Happy
+    /// Eyeballs racing: addresses sharing a compiled-in pinned listener
+    /// identity race IPv6 (250 ms head start) against IPv4; the first
+    /// success aborts the loser. Unpinned addresses dial in parallel.
+    async fn connect_bootstrap_happy_eyeballs(
+        &self,
+        network: &std::sync::Arc<network::NetworkNode>,
+        addrs: &[std::net::SocketAddr],
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> (
+        Vec<(std::net::SocketAddr, ant_quic::PeerId)>,
+        Vec<std::net::SocketAddr>,
+    ) {
+        use tokio::time::{timeout, Duration};
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+        const EYEBALL_STAGGER: Duration = Duration::from_millis(250);
+
+        if stop.is_cancelled() {
+            return (Vec::new(), Vec::new());
+        }
+
+        let (groups, ungrouped) =
+            Self::group_bootstrap_addrs_by_pin(addrs, network::dial_pin_table());
+
+        type DialRes = Result<(std::net::SocketAddr, ant_quic::PeerId), Vec<std::net::SocketAddr>>;
+        let mut handles: Vec<tokio::task::JoinHandle<DialRes>> = Vec::new();
+
+        for group in groups {
+            let net = network.clone();
+            let stop = stop.clone();
+            handles.push(tokio::spawn(async move {
+                let (v6, v4): (Vec<_>, Vec<_>) = group.iter().copied().partition(|a| a.is_ipv6());
+                let all = group.clone();
+                let mut set = tokio::task::JoinSet::new();
+
+                for addr in &v6 {
+                    let n = net.clone();
+                    let s = stop.clone();
+                    let a = *addr;
+                    set.spawn(async move {
+                        let d = tokio::select! {
+                            biased;
+                            () = s.cancelled() => return Err(a),
+                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                        };
+                        match d {
+                            Ok(Ok(pid)) => Ok((a, pid)),
+                            _ => Err(a),
+                        }
+                    });
+                }
+
+                let mut early_failed: Vec<std::net::SocketAddr> = Vec::new();
+                if !v6.is_empty() && !v4.is_empty() {
+                    tokio::select! {
+                        biased;
+                        () = stop.cancelled() => {
+                            set.abort_all();
+                            return Err(all);
+                        }
+                        Some(res) = set.join_next() => {
+                            match res {
+                                Ok(Ok(ok)) => {
+                                    set.abort_all();
+                                    return Ok(ok);
+                                }
+                                Ok(Err(a)) => early_failed.push(a),
+                                Err(_) => {}
+                            }
+                        }
+                        () = tokio::time::sleep(EYEBALL_STAGGER) => {}
+                    }
+                }
+
+                for addr in &v4 {
+                    let n = net.clone();
+                    let s = stop.clone();
+                    let a = *addr;
+                    set.spawn(async move {
+                        let d = tokio::select! {
+                            biased;
+                            () = s.cancelled() => return Err(a),
+                            d = timeout(CONNECT_TIMEOUT, n.connect_addr(a)) => d,
+                        };
+                        match d {
+                            Ok(Ok(pid)) => Ok((a, pid)),
+                            _ => Err(a),
+                        }
+                    });
+                }
+
+                let mut failed = early_failed;
+                while let Some(res) = set.join_next().await {
+                    match res {
+                        Ok(Ok(ok)) => {
+                            set.abort_all();
+                            return Ok(ok);
+                        }
+                        Ok(Err(a)) => failed.push(a),
+                        Err(_) => {}
+                    }
+                }
+                Err(failed)
+            }));
+        }
+
+        for addr in &ungrouped {
+            let net = network.clone();
+            let stop = stop.clone();
+            let a = *addr;
+            handles.push(tokio::spawn(async move {
+                let d = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err(vec![a]),
+                    d = timeout(CONNECT_TIMEOUT, net.connect_addr(a)) => d,
+                };
+                match d {
+                    Ok(Ok(pid)) => Ok((a, pid)),
+                    _ => Err(vec![a]),
+                }
+            }));
+        }
+
+        let (succeeded, fail_vecs) = Self::collect_join_dials(handles, stop).await;
+        let failed: Vec<std::net::SocketAddr> = fail_vecs.into_iter().flatten().collect();
+        (succeeded, failed)
     }
 
     /// Await the dial tasks of one `join_network` batch, in order. A
@@ -21727,7 +22100,9 @@ impl Agent {
                         // this is the second event stream the review flagged.
                         // Genuine transport closes leave no tombstone and are
                         // reconnect-eligible (the named-node restart path).
-                        if !lifecycle_network.is_reconnect_suppressed(peer_id.0) {
+                        if !lifecycle_network.is_reconnect_suppressed(peer_id.0)
+                            && !lifecycle_network.take_feeler_probe_close(peer_id.0)
+                        {
                             schedule_reconnect(
                                 std::sync::Arc::clone(&lifecycle_network),
                                 std::sync::Arc::clone(&lifecycle_machine_cache),
@@ -26369,6 +26744,7 @@ impl AgentBuilder {
                 std::collections::HashMap::new(),
             )),
             identity_listener_started: std::sync::atomic::AtomicBool::new(false),
+            feeler_started: std::sync::atomic::AtomicBool::new(false),
             heartbeat_interval_secs: self
                 .heartbeat_interval_secs
                 .unwrap_or(IDENTITY_HEARTBEAT_INTERVAL_SECS),
@@ -37388,13 +37764,11 @@ mod tests {
         // invariant is enforced exactly by return-shape (every seam above
         // must return the dial gate's "reconnect-suppressed" refusal) plus
         // event-absence (the bounded drain above): each wrapper-side
-        // record_success site — connect_addr_with_origin, connect_peer,
-        // connect_peer_with_addrs, and the inbound accept loop
-        // (src/network.rs ~2732/2847/2989/4454) — emits
-        // NetworkEvent::PeerConnected in the same block as its cache
-        // write, so a skipped gate cannot write without surfacing the
-        // paired event. Transport-layer cache writes are outside this
-        // test's scope by design.
+        // record_success site — connect_addr_with_origin, connect_peer, and
+        // connect_peer_with_addrs — emits NetworkEvent::PeerConnected in the
+        // same block as its cache write, so a skipped gate cannot write without
+        // surfacing the paired event. Transport-layer cache writes are outside
+        // this test's scope by design.
 
         // Invariant B: gossip toward the suppressed peer is held — reported
         // success like the plane-pending hold, but nothing reaches the wire,
@@ -48206,3 +48580,149 @@ mod wire_golden_tests;
 include!("../tests/upgrade_cache_flush.rs");
 #[cfg(test)]
 upgrade_cache_flush_tests!();
+
+#[cfg(test)]
+mod bootstrap_happy_eyeballs_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use std::net::SocketAddr;
+
+    #[test]
+    fn group_bootstrap_addrs_by_pin_groups_dual_stack_pair_and_leaves_unpinned_separate() {
+        const ID_A: [u8; 32] = [0x11u8; 32];
+        const ID_B: [u8; 32] = [0x22u8; 32];
+        const SLICE_A: &[&[u8; 32]] = &[&ID_A];
+        const SLICE_B: &[&[u8; 32]] = &[&ID_B];
+        let pins = [
+            network::SeedPeerPin {
+                addr: "203.0.113.10:443",
+                expected_peer_ids: SLICE_A,
+            },
+            network::SeedPeerPin {
+                addr: "[2001:db8::10]:443",
+                expected_peer_ids: SLICE_A,
+            },
+            network::SeedPeerPin {
+                addr: "198.51.100.20:5483",
+                expected_peer_ids: SLICE_B,
+            },
+        ];
+
+        let v4_a: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let v6_a: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+        let mapped_b: SocketAddr = "[::ffff:198.51.100.20]:5483".parse().unwrap();
+        let unpinned: SocketAddr = "192.0.2.99:5483".parse().unwrap();
+
+        let (groups, ungrouped) =
+            Agent::group_bootstrap_addrs_by_pin(&[v4_a, v6_a, mapped_b, unpinned], &pins);
+
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0], vec![v4_a, v6_a]);
+        assert_eq!(groups[1], vec![mapped_b]);
+        assert_eq!(ungrouped, vec![unpinned]);
+    }
+
+    #[tokio::test]
+    async fn connect_bootstrap_happy_eyeballs_respects_cancelled_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Agent::builder()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .build()
+            .await
+            .unwrap();
+        let network = agent.network().expect("network").clone();
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+
+        let dummy: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let (ok, failed) = agent
+            .connect_bootstrap_happy_eyeballs(&network, &[dummy], &stop)
+            .await;
+        assert!(ok.is_empty());
+        assert!(failed.is_empty());
+        let _ = agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn join_phase2_bootstrap_falls_back_to_non_443_when_existing_candidates_unusable() {
+        let dir_client = tempfile::tempdir().unwrap();
+        let client = Agent::builder()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            })
+            .with_machine_key(dir_client.path().join("machine.key"))
+            .with_agent_key_path(dir_client.path().join("agent.key"))
+            .build()
+            .await
+            .unwrap();
+        let client_net = client.network().expect("client network").clone();
+
+        let seed_net = network::NetworkNode::new(
+            network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..network::NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let seed_addr: SocketAddr =
+            format!("127.0.0.1:{}", seed_net.bound_addr().await.unwrap().port())
+                .parse()
+                .unwrap();
+        assert_ne!(seed_addr.port(), 443);
+
+        // Pre-populate JoinCandidates with 3 entries that are NOT connected
+        // (i.e. unusable). Even though candidates.len() >= min_connected (2),
+        // usable() is 0, so join_phase2_bootstrap must still dial seed_addr
+        // immediately instead of skipping non-:443 seeds.
+        let mut candidates = gossip::join_seeds::JoinCandidates::default();
+        candidates.extend([
+            (
+                "127.0.0.1:443".parse().unwrap(),
+                ant_quic::PeerId([0xA1; 32]),
+            ),
+            (
+                "127.0.0.2:443".parse().unwrap(),
+                ant_quic::PeerId([0xA2; 32]),
+            ),
+            (
+                "127.0.0.3:443".parse().unwrap(),
+                ant_quic::PeerId([0xA3; 32]),
+            ),
+        ]);
+
+        let stop = tokio_util::sync::CancellationToken::new();
+        let started = std::time::Instant::now();
+        client
+            .join_phase2_bootstrap(&client_net, &[seed_addr], &mut candidates, 2, &stop)
+            .await;
+
+        assert!(
+            client_net.is_connected(&seed_net.peer_id()).await,
+            "non-:443 seed must be dialed when existing candidates are unusable"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "fallback to non-:443 seed must happen immediately without 10s retry sleep"
+        );
+
+        let _ = client.shutdown().await;
+        let _ = seed_net.shutdown().await;
+    }
+}

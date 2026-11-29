@@ -148,7 +148,45 @@ pub async fn network_status(client: &DaemonClient) -> Result<()> {
 
 /// `x0x network cache` — GET /network/bootstrap-cache
 pub async fn bootstrap_cache(client: &DaemonClient) -> Result<()> {
-    client.run_get("/network/bootstrap-cache").await
+    client.ensure_running().await?;
+    let resp = client.get("/network/bootstrap-cache").await?;
+    if !matches!(client.format(), OutputFormat::Text) {
+        print_value(client.format(), &resp);
+        return Ok(());
+    }
+    let conn = resp.get("connection_count").and_then(|v| v.as_u64());
+    println!("Connections: {}", conn.unwrap_or(0));
+    if let Some(peers) = resp.get("connected_peers").and_then(|v| v.as_array()) {
+        println!("Connected peers: {}", peers.len());
+    }
+    match resp.get("cache_enabled").and_then(|v| v.as_bool()) {
+        Some(true) => {
+            let u = |k: &str| resp.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+            let f = |k: &str| resp.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            println!(
+                "Cache: {} peers ({} verified direct, {} untested)",
+                u("total_peers"),
+                u("verified_direct_peers"),
+                u("untested_peers")
+            );
+            println!(
+                "  Relay: {}  Coordinator: {}  Dual-stack relay: {}",
+                u("relay_peers"),
+                u("coordinator_peers"),
+                u("dual_stack_relay_peers")
+            );
+            println!(
+                "  IPv4: {}  IPv6: {}  Dual-stack: {}",
+                u("ipv4_peers"),
+                u("ipv6_peers"),
+                u("dual_stack_peers")
+            );
+            println!("  Average quality: {:.3}", f("average_quality"));
+        }
+        Some(false) => println!("Cache: disabled"),
+        None => {}
+    }
+    Ok(())
 }
 
 /// `x0x diagnostics connectivity` — GET /diagnostics/connectivity
