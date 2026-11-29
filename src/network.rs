@@ -6957,8 +6957,8 @@ impl NetworkNode {
     // === Unreliable datagram lane (ADR-0042 c) ===
 
     /// Get the ant-quic [`P2pLinkConn`] seam for a connected peer's QUIC
-    /// connection — the unreliable-datagram surface (`send_datagram` /
-    /// `read_datagram`) used by the voice audio lane.
+    /// connection — the unreliable-datagram surface (`LinkConn::send_datagram` /
+    /// `LinkConn::recv_datagrams`) used by the voice audio lane.
     ///
     /// Thin transport wrapper over
     /// `Node::inner_endpoint().get_quic_connection`, mirroring

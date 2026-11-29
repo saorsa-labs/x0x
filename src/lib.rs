@@ -22854,7 +22854,7 @@ impl Agent {
     /// audio.
     ///
     /// Returns the ant-quic `P2pLinkConn` seam for the peer's QUIC
-    /// connection (`send_datagram` / `read_datagram` on
+    /// connection (`send_datagram` / `recv_datagrams` on
     /// [`ant_quic::link_transport::LinkConn`]). Datagrams ride the
     /// connection, not a stream, so they get **no** voice shortcut around
     /// the stream gates — the lane clears both directions' posture once,
