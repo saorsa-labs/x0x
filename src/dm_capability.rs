@@ -557,6 +557,25 @@ impl CapabilityStore {
         self.require_payload_capability_at(recipient, payload, Instant::now())
     }
 
+    /// Whether `recipient` has a current, non-expired, cryptographically
+    /// verified capability advert carrying `bit`.
+    #[must_use]
+    pub fn peer_has_verified_capability(&self, recipient: &AgentId, bit: u64) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        inner
+            .adverts
+            .get(recipient.as_bytes())
+            .is_some_and(|entry| {
+                entry.verified_advert
+                    && entry.machine_id != [0; 32]
+                    && now <= entry.expires_at
+                    && entry.capabilities.application_registry.supports(bit)
+            })
+    }
+
     /// [`Self::require_payload_capability`] at an explicit instant.
     pub(crate) fn require_payload_capability_at(
         &self,
@@ -565,6 +584,11 @@ impl CapabilityStore {
         now: Instant,
     ) -> Result<(), crate::dm::DmError> {
         let Ok(mut inner) = self.inner.lock() else {
+            if let Some((crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE, capability)) =
+                crate::dm::CapabilityRegistry::required_for_payload(payload)
+            {
+                return Err(crate::dm::DmError::RecipientCapabilityUnavailable { capability });
+            }
             return Ok(());
         };
         if let Some(entry) = inner.adverts.get(recipient.as_bytes()) {

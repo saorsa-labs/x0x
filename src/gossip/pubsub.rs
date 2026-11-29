@@ -576,6 +576,20 @@ pub struct PubSubMessage {
     pub raw_envelope: Option<Bytes>,
 }
 
+/// Outcome of attempting terminal-only local delivery to subscribers of one topic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalLocalDelivery {
+    /// Delivered to `n` (`n > 0`) live local subscriber channels.
+    Delivered(usize),
+    /// Topic has no active local subscriber (or all subscribers were closed/full).
+    NoSubscribers,
+    /// Sender was revoked or blocked by local trust/revocation policy.
+    Refused,
+    /// Delivery withheld because the authoritative revocation set requires
+    /// resync and this topic is not a revocation recovery topic.
+    WithheldResync,
+}
+
 const SG_KEY_CACHE_V3_MARKER: &[u8] = b"\xffSGKC\x03";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,9 +1138,10 @@ fn deliver_copied_notification(
     sub_topic: &str,
     notification: &PubSubNotification,
     recipients: &[u64],
-) {
+) -> usize {
     let mut senders = lock_std(&slot.senders);
     let mut index = 0;
+    let mut delivered = 0usize;
     while index < senders.len() {
         if !recipients.contains(&senders[index].id) {
             index += 1;
@@ -1145,6 +1160,7 @@ fn deliver_copied_notification(
                     .delivered_to_subscriber
                     .fetch_add(1, Ordering::Relaxed);
                 crate::gossip::per_kind::per_kind_counters().record_delivered(MessageKind::Eager);
+                delivered += 1;
                 index += 1;
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -1169,6 +1185,7 @@ fn deliver_copied_notification(
             }
         }
     }
+    delivered
 }
 
 /// Subscription to a topic.
@@ -2620,19 +2637,6 @@ impl PubSubManager {
         let _ = self.revocation_set.set(set);
     }
 
-    /// Whether the authoritative revocation set currently requires resync
-    /// before delivering ordinary topic traffic.
-    pub async fn is_revocation_resync_required(&self) -> bool {
-        let revocation = self
-            .revocation_set
-            .get()
-            .or_else(|| self.group_identity.get().map(|ctx| &ctx.revoked));
-        match revocation {
-            Some(rev_set) => rev_set.read().await.revocation_resync_required(),
-            None => false,
-        }
-    }
-
     /// Whether `sender` is revoked in the authoritative revocation set or
     /// revoked/blocked in the local contact store.
     pub async fn is_sender_revoked_or_blocked(&self, sender: &AgentId) -> bool {
@@ -2667,9 +2671,9 @@ impl PubSubManager {
         sender_public_key: Vec<u8>,
         payload: Bytes,
         msg_id: [u8; 32],
-    ) -> usize {
+    ) -> TerminalLocalDelivery {
         let Some(slot) = self.live_topic_delivery(topic_id) else {
-            return 0;
+            return TerminalLocalDelivery::NoSubscribers;
         };
         let sub_topic = self
             .topic_id_by_name
@@ -2678,11 +2682,11 @@ impl PubSubManager {
             .iter()
             .find_map(|(name, id)| (*id == topic_id).then(|| name.clone()));
         let Some(sub_topic) = sub_topic else {
-            return 0;
+            return TerminalLocalDelivery::NoSubscribers;
         };
         let recipients = established_recipient_ids(&slot);
         if recipients.is_empty() {
-            return 0;
+            return TerminalLocalDelivery::NoSubscribers;
         }
         let revocation = self
             .revocation_set
@@ -2692,13 +2696,13 @@ impl PubSubManager {
             let set = rev_set.read().await;
             if set.is_agent_revoked(&sender) {
                 count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
-                return 0;
+                return TerminalLocalDelivery::Refused;
             }
             if set.revocation_resync_required()
                 && !crate::revocation::is_revocation_recovery_topic(&sub_topic)
             {
                 count_withheld_deliveries(&self.stats, &sub_topic, recipients.len() as u64);
-                return 0;
+                return TerminalLocalDelivery::WithheldResync;
             }
         }
         let mut trust_level = None;
@@ -2706,13 +2710,13 @@ impl PubSubManager {
             let guard = store.read().await;
             if guard.is_revoked(&sender) {
                 count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
-                return 0;
+                return TerminalLocalDelivery::Refused;
             }
             let trust = guard.trust_level(&sender);
             drop(guard);
             if trust == TrustLevel::Blocked {
                 count_refused_deliveries(&self.stats, &sub_topic, &sender, recipients.len() as u64);
-                return 0;
+                return TerminalLocalDelivery::Refused;
             }
             trust_level = Some(trust);
         }
@@ -2737,8 +2741,13 @@ impl PubSubManager {
         };
         let notification =
             PubSubNotification::with_transport_id(message, Some(TransportMsgId(msg_id)));
-        deliver_copied_notification(&slot, &self.stats, &sub_topic, &notification, &recipients);
-        recipients.len()
+        let sent =
+            deliver_copied_notification(&slot, &self.stats, &sub_topic, &notification, &recipients);
+        if sent > 0 {
+            TerminalLocalDelivery::Delivered(sent)
+        } else {
+            TerminalLocalDelivery::NoSubscribers
+        }
     }
 
     /// Subscribe to a topic.
@@ -8793,7 +8802,7 @@ mod tests {
         let delivered = manager
             .deliver_terminal_local(topic_id, sender, sender_pk.clone(), payload.clone(), msg_id)
             .await;
-        assert_eq!(delivered, 1);
+        assert_eq!(delivered, TerminalLocalDelivery::Delivered(1));
 
         let received = tokio::time::timeout(Duration::from_secs(1), sub.recv())
             .await
@@ -8820,9 +8829,20 @@ mod tests {
         manager.set_contacts(contacts);
         assert!(manager.is_sender_revoked_or_blocked(&sender).await);
         let refused = manager
-            .deliver_terminal_local(topic_id, sender, sender_pk, payload, msg_id)
+            .deliver_terminal_local(topic_id, sender, sender_pk.clone(), payload.clone(), msg_id)
             .await;
-        assert_eq!(refused, 0);
+        assert_eq!(refused, TerminalLocalDelivery::Refused);
+
+        let missing = manager
+            .deliver_terminal_local(
+                TopicId::from_entity(b"unsubscribed-v4-topic"),
+                sender,
+                sender_pk,
+                payload,
+                msg_id,
+            )
+            .await;
+        assert_eq!(missing, TerminalLocalDelivery::NoSubscribers);
     }
 
     #[tokio::test]
