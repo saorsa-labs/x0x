@@ -1835,7 +1835,7 @@ pub struct EvJournalV1 {
 }
 
 /// The frozen v2 `.evjournal` body: one prepared multi-target
-/// `CryptoExclusionV2` batch transition (§5, ADR 0110 amendment 29 Nov 2026).
+/// `CryptoExclusionV2` batch transition.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvJournalV2 {
     /// Transaction ID.
@@ -1850,7 +1850,7 @@ pub struct EvJournalV2 {
     pub next_revision: u64,
     /// The TreeKEM epoch after the transition.
     pub result_epoch: Option<u64>,
-    /// Trigger / removal proof hashes authorizing the batch.
+    /// Trigger / removal proof hashes authorizing the batch (one per target).
     pub evidence: Vec<[u8; 32]>,
     /// The exact outgoing `X0XCE2` frame.
     pub outgoing_event: Vec<u8>,
@@ -1864,7 +1864,7 @@ impl EvJournalV2 {
     /// # Errors
     ///
     /// Returns [`SidecarDecodeError::Damaged`] when the target list is out of
-    /// bounds (`2..=16`) or not strictly ascending.
+    /// bounds (`2..=16`), not strictly ascending, or mismatched with `evidence`.
     pub fn validate(&self) -> Result<(), SidecarDecodeError> {
         use crate::groups::crypto_exclusion::{
             CRYPTO_EXCLUSION_V2_MAX_TARGETS, CRYPTO_EXCLUSION_V2_MIN_TARGETS,
@@ -1876,6 +1876,9 @@ impl EvJournalV2 {
         }
         if !self.targets.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"));
+        }
+        if self.evidence.len() != self.targets.len() {
+            return Err(SidecarDecodeError::Damaged("invalid_v2_evidence_count"));
         }
         Ok(())
     }
@@ -2928,11 +2931,19 @@ mod tests {
             Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"))
         );
         // Duplicate targets rejected.
-        let mut dup = v2;
+        let mut dup = v2.clone();
         dup.targets = vec![[2; 32], [2; 32]];
+        dup.evidence = vec![[1; 32], [2; 32]];
         assert_eq!(
             encode_evjournal_v2(&dup),
             Err(SidecarDecodeError::Damaged("unsorted_or_duplicate_targets"))
+        );
+        // Mismatched evidence count rejected.
+        let mut bad_ev = v2;
+        bad_ev.evidence = vec![[1; 32]];
+        assert_eq!(
+            encode_evjournal_v2(&bad_ev),
+            Err(SidecarDecodeError::Damaged("invalid_v2_evidence_count"))
         );
     }
 

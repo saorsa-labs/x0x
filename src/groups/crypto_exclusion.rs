@@ -1848,5 +1848,22 @@ mod tests {
             signable_bytes_v2(&body).expect("signable"),
             expected_signable
         );
+
+        let frame = SignedCryptoExclusionV2 {
+            body: body.clone(),
+            signature: vec![0x99, 0xaa, 0xbb],
+        };
+        let mut expected_frame = Vec::new();
+        expected_frame.extend_from_slice(b"X0XCE2");
+        expected_frame.extend_from_slice(&expected_body);
+        expected_frame.extend_from_slice(&[3, 0x99, 0xaa, 0xbb]);
+        assert_eq!(
+            encode_frame_v2(&frame).expect("encode frame"),
+            expected_frame
+        );
+        assert_eq!(
+            decode_frame_v2(&expected_frame).expect("decode frame"),
+            frame
+        );
     }
 }

@@ -33787,51 +33787,68 @@ async fn commit_treekem_self_leave_rekey_from(
     }
     #[cfg(test)]
     note_fresh_self_leave_rekey_attempt();
-    // ADR 0110 §2 (29 Nov 2026): when this node is the designated admin and
-    // 2..=16 open Pending S4 rows on the same parent head are designated to it,
-    // batch them into one CryptoExclusionV2 commit. Fallback-only rows are never
-    // included in a batch and wait for their own commit.
+    // Designated admin batches 2..=16 open Pending rows on the same parent head
+    // into one CryptoExclusionV2 commit; fallback-only rows wait for their own commit.
     if designated == state.agent.agent_id()
         && leaves.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MIN_TARGETS
         && revocation_eviction::crypto_exclusion::authoring_enabled()
     {
         let mut batch = Vec::new();
         let mut seen_leaf_hashes = std::collections::BTreeSet::new();
+        let mut awaiting_unopened_s4_row = false;
         for (leaver_hex, target_agent, kp_bytes) in &leaves {
-            if batch.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MAX_TARGETS {
-                break;
-            }
-            let Some(leaf_hash) = info
-                .members_v2
-                .get(leaver_hex)
-                .and_then(|member| member.treekem_key_package_hash.as_deref())
+            let Some(leaf_hash) =
+                revocation_eviction::batchable_treekem_leaf_hash(&info, leaver_hex)
             else {
                 continue;
             };
-            if x0x::groups::crypto_exclusion::removal_proof_for(&info, leaver_hex).is_none() {
-                continue;
-            }
             let key = x0x::groups::eviction::EvictionKey::new(
                 info.stable_group_id(),
                 *target_agent.as_bytes(),
             );
-            if !revocation_eviction::s4_is_designated_pending_row(state, &key).await {
-                continue;
+            if revocation_eviction::s4_is_designated_pending_row(state, &key).await {
+                if batch.len() < x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MAX_TARGETS
+                    && seen_leaf_hashes.insert(leaf_hash)
+                {
+                    batch.push(revocation_eviction::crypto_exclusion::BatchTarget {
+                        leaver_hex: leaver_hex.clone(),
+                        target: *target_agent,
+                        kp_bytes: kp_bytes.clone(),
+                    });
+                }
+            } else if !seen_leaf_hashes.contains(&leaf_hash)
+                && !revocation_eviction::s4_has_row_for(
+                    state,
+                    info.stable_group_id(),
+                    *target_agent.as_bytes(),
+                )
+                .await
+            {
+                let is_s4_target = info.members_v2.get(leaver_hex).is_some_and(|member| {
+                    member.removed_by.as_deref() == Some(member.agent_id.as_str())
+                }) || state
+                    .agent
+                    .revocation_set()
+                    .read()
+                    .await
+                    .is_agent_revoked(target_agent);
+                if is_s4_target {
+                    awaiting_unopened_s4_row = true;
+                }
             }
-            if !seen_leaf_hashes.insert(leaf_hash.to_string()) {
-                continue;
-            }
-            batch.push(revocation_eviction::crypto_exclusion::BatchTarget {
-                leaver_hex: leaver_hex.clone(),
-                target: *target_agent,
-                kp_bytes: kp_bytes.clone(),
-            });
         }
         if batch.len() >= x0x::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_MIN_TARGETS {
             return revocation_eviction::crypto_exclusion::commit_locked_batch(
                 state, group_key, &info, &mut guard, &batch,
             )
             .await;
+        }
+        // Avoid committing a single-target V1 exclusion while a concurrent S4
+        // leaver's leaf is already in the tree and only waiting for the worker
+        // pass to open its row. Bounded to one reconcile pass.
+        if batch.len() == 1 && awaiting_unopened_s4_row {
+            state.agent.s4_revocation_intake().request_reconcile();
+            return SelfLeaveRekeyStep::Deferred;
         }
     }
     let selected = if designated == state.agent.agent_id() {

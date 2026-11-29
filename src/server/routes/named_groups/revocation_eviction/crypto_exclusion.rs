@@ -963,7 +963,7 @@ pub(in crate::server) async fn commit_locked(
             return SelfLeaveRekeyStep::Deferred;
         }
     };
-    let rollback = |tree: &mut x0x::mls::TreeKemMlsGroup, next: &GroupInfo, reason: &str| {
+    let rollback = |tree: &mut x0x::mls::TreeKemMlsGroup, next: &GroupInfo, reason: &str| -> bool {
         ng::rollback_treekem_group_after_failed_install(
             state,
             group_key,
@@ -971,7 +971,7 @@ pub(in crate::server) async fn commit_locked(
             &rollback_snapshot,
             tree,
             reason,
-        );
+        )
     };
     let treekem_commit = match tree.remove_member_verified(target, kp_bytes) {
         Ok(commit) => commit,
@@ -1111,10 +1111,28 @@ pub(in crate::server) async fn commit_locked(
     SelfLeaveRekeyStep::Committed
 }
 
+#[cfg(test)]
+thread_local! {
+    static V2_FORCE_OVERSIZE_AT_LEN_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn v2_exceeds_carrier(frame_len: usize, target_count: usize) -> bool {
+    #[cfg(test)]
+    if let Some(min_len) = V2_FORCE_OVERSIZE_AT_LEN_FOR_TEST.with(std::cell::Cell::get) {
+        if target_count >= min_len {
+            return true;
+        }
+    }
+    let _ = target_count;
+    frame_len > x0x::dm::MAX_PAYLOAD_BYTES
+}
+
 /// Commit one multi-target `CryptoExclusionV2` (`X0XCE2`) batch covering `2..=16`
 /// strictly sorted designated-admin targets in a single `remove_members_verified`
-/// TreeKEM commit (ADR 0110 §2/§5, 29 Nov 2026). Holds under D76 on capability
-/// bit 24 (`crypto_exclusion_v2`) without ever downgrading to sequential V1 commits.
+/// TreeKEM commit. Holds under D76 on capability bit 24 (`crypto_exclusion_v2`)
+/// without downgrading to sequential V1 commits. If a batch frame exceeds the
+/// direct carrier limit, shrinks the batch down to `2` targets before deferring.
 pub(in crate::server) async fn commit_locked_batch(
     state: &Arc<AppState>,
     group_key: &str,
@@ -1193,9 +1211,7 @@ pub(in crate::server) async fn commit_locked_batch(
     }
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = ng::now_millis_u64();
-    let mut next = info.clone();
     let next_epoch = tree_epoch_before.saturating_add(1);
-    next.roster_revision = next.roster_revision.saturating_add(1);
     let rollback_snapshot = match tree.to_snapshot_bytes() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1203,7 +1219,7 @@ pub(in crate::server) async fn commit_locked_batch(
             return SelfLeaveRekeyStep::Deferred;
         }
     };
-    let rollback = |tree: &mut x0x::mls::TreeKemMlsGroup, next: &GroupInfo, reason: &str| {
+    let rollback = |tree: &mut x0x::mls::TreeKemMlsGroup, next: &GroupInfo, reason: &str| -> bool {
         ng::rollback_treekem_group_after_failed_install(
             state,
             group_key,
@@ -1211,90 +1227,119 @@ pub(in crate::server) async fn commit_locked_batch(
             &rollback_snapshot,
             tree,
             reason,
-        );
+        )
     };
-    let pairs: Vec<(AgentId, &[u8])> = batch
-        .iter()
-        .map(|entry| (entry.target, entry.kp_bytes.as_slice()))
-        .collect();
-    let treekem_commit = match tree.remove_members_verified(&pairs) {
-        Ok(commit) => commit,
-        Err(error) => {
-            tracing::warn!(group_id = %LogHexId::group(group_key), targets = batch.len(), "ADR 0110 S4: batch crypto-only exclusion deferred: remove_members_verified failed: {error}");
+    let mut active_len = batch.len();
+    let (next, commit, bytes) = loop {
+        let active_batch = &batch[..active_len];
+        let mut next = info.clone();
+        next.roster_revision = next.roster_revision.saturating_add(1);
+        let pairs: Vec<(AgentId, &[u8])> = active_batch
+            .iter()
+            .map(|entry| (entry.target, entry.kp_bytes.as_slice()))
+            .collect();
+        let treekem_commit = match tree.remove_members_verified(&pairs) {
+            Ok(commit) => commit,
+            Err(error) => {
+                tracing::warn!(group_id = %LogHexId::group(group_key), targets = active_len, "ADR 0110 S4: batch crypto-only exclusion deferred: remove_members_verified failed: {error}");
+                return SelfLeaveRekeyStep::Deferred;
+            }
+        };
+        if tree.epoch() != next_epoch {
+            rollback(tree, &next, "crypto_exclusion_v2_epoch_mismatch");
             return SelfLeaveRekeyStep::Deferred;
         }
-    };
-    if tree.epoch() != next_epoch {
-        rollback(tree, &next, "crypto_exclusion_v2_epoch_mismatch");
-        return SelfLeaveRekeyStep::Deferred;
-    }
-    next.secret_epoch = next_epoch;
-    next.security_binding = Some(ce::treekem_binding(next_epoch, &treekem_commit));
-    let commit = match ng::seal_commit_owner_certified(state, &mut next, signing_kp, now_ms).await {
-        Ok(commit) => commit,
-        Err(error) => {
-            rollback(tree, &next, "crypto_exclusion_v2_seal_failed");
-            tracing::warn!(group_id = %LogHexId::group(group_key), "ADR 0110 S4: batch crypto-only exclusion deferred: seal failed: {error}");
+        next.secret_epoch = next_epoch;
+        next.security_binding = Some(ce::treekem_binding(next_epoch, &treekem_commit));
+        let commit = match ng::seal_commit_owner_certified(state, &mut next, signing_kp, now_ms)
+            .await
+        {
+            Ok(commit) => commit,
+            Err(error) => {
+                rollback(tree, &next, "crypto_exclusion_v2_seal_failed");
+                tracing::warn!(group_id = %LogHexId::group(group_key), "ADR 0110 S4: batch crypto-only exclusion deferred: seal failed: {error}");
+                return SelfLeaveRekeyStep::Deferred;
+            }
+        };
+        for entry in active_batch {
+            ng::quiesce_member_join_egress(state, group_key, &entry.leaver_hex).await;
+        }
+        if ng::self_leave_rekey_batch_held()
+            || ng::self_leave_rekey_fence_open(state, group_key)
+            || ng::self_leave_rekey_fence_open(state, info.stable_group_id())
+            || ng::self_leave_startup_blocks(state, info, group_key)
+            || !ng::self_leave_rekey_queue_clear(state, group_key, info.stable_group_id()).await
+            || !ng::self_leave_candidate_extends_stored_head(state, group_key, info).await
+        {
+            rollback(tree, &next, "crypto_exclusion_v2_head_moved");
             return SelfLeaveRekeyStep::Deferred;
         }
+        let body = ce::CryptoExclusionBodyV2 {
+            stable_group_id: info.stable_group_id().to_string(),
+            actor: local,
+            prior_head: info.state_hash.clone(),
+            prior_revision: info.state_revision,
+            next_revision: commit.revision,
+            roster_revision: next.roster_revision,
+            targets: wire_targets[..active_len].to_vec(),
+            treekem_commit,
+            next_epoch,
+            commit: ce::CommitHeaderV1::from(&commit),
+        };
+        if let Err(refusal) =
+            ce::validate_against_parent_v2(&body, info, tree_epoch_before, |_| false)
+        {
+            rollback(tree, &next, "crypto_exclusion_v2_self_check_failed");
+            tracing::warn!(group_id = %LogHexId::group(group_key), reason = refusal.as_str(), "ADR 0110 S4: batch crypto-only exclusion self-check failed");
+            return SelfLeaveRekeyStep::Deferred;
+        }
+        let Some(bytes) = ce::sign_v2(body, signing_kp)
+            .ok()
+            .and_then(|frame| ce::encode_frame_v2(&frame).ok())
+        else {
+            rollback(tree, &next, "crypto_exclusion_v2_sign_failed");
+            return SelfLeaveRekeyStep::Deferred;
+        };
+        if !v2_exceeds_carrier(bytes.len(), active_len) {
+            break (next, commit, bytes);
+        }
+        let restored = rollback(tree, &next, "crypto_exclusion_v2_oversized");
+        if restored && active_len > ce::CRYPTO_EXCLUSION_V2_MIN_TARGETS {
+            let shrunk = (active_len / 2).max(ce::CRYPTO_EXCLUSION_V2_MIN_TARGETS);
+            tracing::info!(
+                group_id = %LogHexId::group(group_key),
+                previous_targets = active_len,
+                next_targets = shrunk,
+                frame_bytes = bytes.len(),
+                limit = x0x::dm::MAX_PAYLOAD_BYTES,
+                "ADR 0110 S4: shrinking oversized batch crypto-only exclusion to fit carrier"
+            );
+            active_len = shrunk;
+            continue;
+        }
+        tracing::warn!(group_id = %LogHexId::group(group_key), targets = active_len, "ADR 0110 S4: batch crypto-only exclusion deferred: frame exceeds direct carrier limit");
+        return SelfLeaveRekeyStep::Deferred;
     };
-    for entry in batch {
-        ng::quiesce_member_join_egress(state, group_key, &entry.leaver_hex).await;
-    }
-    if ng::self_leave_rekey_batch_held()
-        || ng::self_leave_rekey_fence_open(state, group_key)
-        || ng::self_leave_rekey_fence_open(state, info.stable_group_id())
-        || ng::self_leave_startup_blocks(state, info, group_key)
-        || !ng::self_leave_rekey_queue_clear(state, group_key, info.stable_group_id()).await
-        || !ng::self_leave_candidate_extends_stored_head(state, group_key, info).await
-    {
-        rollback(tree, &next, "crypto_exclusion_v2_head_moved");
-        return SelfLeaveRekeyStep::Deferred;
-    }
-    let body = ce::CryptoExclusionBodyV2 {
-        stable_group_id: info.stable_group_id().to_string(),
-        actor: local,
-        prior_head: info.state_hash.clone(),
-        prior_revision: info.state_revision,
-        next_revision: commit.revision,
-        roster_revision: next.roster_revision,
-        targets: wire_targets,
-        treekem_commit,
-        next_epoch,
-        commit: ce::CommitHeaderV1::from(&commit),
-    };
-    if let Err(refusal) = ce::validate_against_parent_v2(&body, info, tree_epoch_before, |_| false)
-    {
-        rollback(tree, &next, "crypto_exclusion_v2_self_check_failed");
-        tracing::warn!(group_id = %LogHexId::group(group_key), reason = refusal.as_str(), "ADR 0110 S4: batch crypto-only exclusion self-check failed");
-        return SelfLeaveRekeyStep::Deferred;
-    }
-    let Some(bytes) = ce::sign_v2(body, signing_kp)
-        .ok()
-        .and_then(|frame| ce::encode_frame_v2(&frame).ok())
-    else {
-        rollback(tree, &next, "crypto_exclusion_v2_sign_failed");
-        return SelfLeaveRekeyStep::Deferred;
-    };
-    if bytes.len() > x0x::dm::MAX_PAYLOAD_BYTES {
-        rollback(tree, &next, "crypto_exclusion_v2_oversized");
-        tracing::warn!(group_id = %LogHexId::group(group_key), targets = batch.len(), "ADR 0110 S4: batch crypto-only exclusion deferred: frame exceeds direct carrier limit");
-        return SelfLeaveRekeyStep::Deferred;
-    }
+    let active_batch = &batch[..active_len];
+    let active_target_ids = &target_ids[..active_len];
+    let active_keys = &keys[..active_len];
+    let active_evidence = evidence[..active_len].to_vec();
+    let active_keys_with_incarnations = &keys_with_incarnations[..active_len];
     let mut txid = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut txid);
     let journal = EvJournalV2 {
         txid,
         stable_group_id: info.stable_group_id().to_string(),
-        targets: target_ids.clone(),
+        targets: active_target_ids.to_vec(),
         parent_head: info.state_hash.clone(),
         next_revision: commit.revision,
         result_epoch: Some(next_epoch),
-        evidence,
+        evidence: active_evidence,
         outgoing_event: bytes.clone(),
         result_head: Some(commit.state_hash.clone()),
     };
-    if !super::prepare_crypto_exclusion_batch(state, &keys_with_incarnations, &journal).await {
+    if !super::prepare_crypto_exclusion_batch(state, active_keys_with_incarnations, &journal).await
+    {
         rollback(tree, &next, "crypto_exclusion_v2_journal_failed");
         return SelfLeaveRekeyStep::Deferred;
     }
@@ -1314,18 +1359,18 @@ pub(in crate::server) async fn commit_locked_batch(
             }
         } else {
             rollback(tree, &next, "crypto_exclusion_v2_persist_failed");
-            super::abandon_crypto_exclusion_batch(state, &keys).await;
+            super::abandon_crypto_exclusion_batch(state, active_keys).await;
             tracing::error!(group_id = %LogHexId::group(group_key), "ADR 0110 S4: batch crypto-only exclusion deferred: persist failed before epoch install: {error}");
             return SelfLeaveRekeyStep::Deferred;
         }
     }
-    for entry in batch {
+    for entry in active_batch {
         ng::purge_join_artifacts_if_ineligible(state, group_key, &entry.leaver_hex).await;
     }
-    let recipients = survivors_excluding(&next, &local, &target_ids);
+    let recipients = survivors_excluding(&next, &local, active_target_ids);
     super::committed_crypto_exclusion_batch(
         state,
-        &keys,
+        active_keys,
         &commit.state_hash,
         next_epoch,
         commit.revision,
@@ -1335,7 +1380,7 @@ pub(in crate::server) async fn commit_locked_batch(
     .await;
     tracing::info!(
         group_id = %LogHexId::group(group_key),
-        targets = batch.len(),
+        targets = active_len,
         epoch = next_epoch,
         "ADR 0110 S4: multi-target crypto-only exclusion (v2) committed"
     );
@@ -16496,6 +16541,457 @@ mod sibling_tests {
                 );
             }
         }
+
+        admin.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_sender_defers_single_v1_when_concurrent_leaver_row_unopened_then_batches_both(
+    ) -> Result<()> {
+        let admin_dir = tempfile::tempdir()?;
+        let mut admin = offline_daemon(admin_dir.path(), None).await?;
+        super::super::zero_restart_wait_for_test(&mut admin);
+        let survivor_kp = AgentKeypair::generate()?;
+        let survivor_id = survivor_kp.agent_id();
+
+        let fx =
+            build_v2_sender_fixture(admin.agent.identity().agent_keypair(), survivor_id, false)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let start_hash = fx.info.state_hash.clone();
+        install_treekem_fixture(&admin, &fx.info, fx.admin_tree).await?;
+        advertise_bits(
+            &admin,
+            survivor_id,
+            x0x::dm::CapabilityRegistry::current().bits,
+            x0x::dm_capability::now_unix_ms(),
+        );
+        sync_sender_head(&admin, &stable, survivor_id, &start_hash).await;
+        super::super::open_rows_for_test(&admin).await;
+
+        // Remove the higher-ID target's S4 row to model the race where its
+        // self-leave landed on the roster before the worker pass opened its row.
+        let mut ids = [
+            *fx.target_a.agent_id().as_bytes(),
+            *fx.target_b.agent_id().as_bytes(),
+        ];
+        ids.sort_unstable();
+        let lower_key = EvictionKey::new(stable.clone(), ids[0]);
+        let higher_key = EvictionKey::new(stable.clone(), ids[1]);
+        {
+            let mut inner = admin.revocation_evictions.inner.lock().await;
+            let remaining: Vec<_> = inner
+                .store
+                .to_rows()
+                .into_iter()
+                .filter(|row| row.key() != higher_key)
+                .collect();
+            inner.store = ObligationStore::from_rows(remaining);
+            inner.evaluations.remove(&higher_key);
+        }
+
+        // Must defer instead of committing a single-target V1 for lower_key.
+        let step = super::super::super::commit_next_treekem_self_leave_rekey(&admin, &stable).await;
+        assert_eq!(step, SelfLeaveRekeyStep::Deferred);
+        assert_eq!(
+            admin.named_groups.read().await[&stable].state_hash,
+            start_hash
+        );
+
+        // Once the reconcile pass opens higher_key's row, both batch into one X0XCE2.
+        super::super::open_rows_for_test(&admin).await;
+        let step = super::super::super::commit_next_treekem_self_leave_rekey(&admin, &stable).await;
+        assert_eq!(step, SelfLeaveRekeyStep::Committed);
+        let inner = admin.revocation_evictions.inner.lock().await;
+        let frame = inner
+            .store
+            .get(&lower_key)
+            .and_then(|row| row.outgoing_event.as_deref())
+            .context("v2 frame")?;
+        assert!(frame.starts_with(ce::CRYPTO_EXCLUSION_V2_PREFIX));
+        assert_eq!(
+            inner.store.get(&higher_key).map(|row| row.phase),
+            Some(Phase::CommittedDeliveryPending)
+        );
+        drop(inner);
+
+        admin.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_pass_hold_ignores_hash_only_second_target_and_commits_v1_for_first() -> Result<()> {
+        let admin_dir = tempfile::tempdir()?;
+        let mut admin = offline_daemon(admin_dir.path(), None).await?;
+        super::super::zero_restart_wait_for_test(&mut admin);
+        let survivor_kp = AgentKeypair::generate()?;
+        let survivor_id = survivor_kp.agent_id();
+
+        let mut fx =
+            build_v2_sender_fixture(admin.agent.identity().agent_keypair(), survivor_id, false)?;
+        let stable = fx.info.stable_group_id().to_string();
+        // Strip KeyPackage bytes from target_b so only target_a is batchable (1 target -> V1).
+        let b_hex = hex::encode(fx.target_b.agent_id().as_bytes());
+        if let Some(member) = fx.info.members_v2.get_mut(&b_hex) {
+            member.treekem_key_package_b64 = None;
+        }
+        install_treekem_fixture(&admin, &fx.info, fx.admin_tree).await?;
+
+        // Survivor has V1 (bit 5) but lacks V2 (bit 24).
+        advertise_bits(
+            &admin,
+            survivor_id,
+            x0x::dm::CapabilityRegistry::current().bits
+                & !x0x::dm::CapabilityRegistry::CRYPTO_EXCLUSION_V2,
+            x0x::dm_capability::now_unix_ms(),
+        );
+        sync_sender_head(&admin, &stable, survivor_id, &fx.info.state_hash).await;
+        super::super::open_rows_for_test(&admin).await;
+
+        let key_a = EvictionKey::new(stable.clone(), *fx.target_a.agent_id().as_bytes());
+        {
+            let inner = admin.revocation_evictions.inner.lock().await;
+            assert!(
+                !inner.ce.holders.contains_key(&key_a),
+                "pass must not place a bit-24 hold on target_a when target_b is hash-only"
+            );
+        }
+        let step = super::super::super::commit_next_treekem_self_leave_rekey(&admin, &stable).await;
+        assert_eq!(step, SelfLeaveRekeyStep::Committed);
+        let inner = admin.revocation_evictions.inner.lock().await;
+        let frame = inner
+            .store
+            .get(&key_a)
+            .and_then(|row| row.outgoing_event.as_deref())
+            .context("v1 frame")?;
+        assert!(frame.starts_with(ce::CRYPTO_EXCLUSION_PREFIX));
+        drop(inner);
+
+        admin.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_sender_18_targets_split_16_then_2_and_oversize_batch_shrinks() -> Result<()> {
+        use base64::Engine as _;
+        use x0x::mls::TreeKemMlsGroup;
+
+        // Part A: real 20-member TreeKEM group (admin + survivor + 18 leavers) proves
+        // a full 16-target X0XCE2 frame fits inside dm::MAX_PAYLOAD_BYTES and 18 targets
+        // split cleanly into 16 + 2 across two V2 commits.
+        let admin_dir = tempfile::tempdir()?;
+        let mut admin = offline_daemon(admin_dir.path(), None).await?;
+        super::super::zero_restart_wait_for_test(&mut admin);
+        let admin_kp = admin.agent.identity().agent_keypair();
+        let survivor_kp = AgentKeypair::generate()?;
+        let survivor_id = survivor_kp.agent_id();
+        let stable = "ce2-18-targets-group";
+
+        let mut admin_tree =
+            TreeKemMlsGroup::create(stable.as_bytes().to_vec(), admin_kp.agent_id(), &[0x10; 32])?;
+        let prep_surv = TreeKemMlsGroup::prepare_member(survivor_id, &[0x20; 32])?;
+        let surv_kp = prep_surv.key_package_bytes().to_vec();
+        let _ = admin_tree.add_member(survivor_id, &surv_kp)?;
+
+        let mut leavers = Vec::with_capacity(18);
+        for i in 0u8..18 {
+            let kp = AgentKeypair::generate()?;
+            let prep = TreeKemMlsGroup::prepare_member(kp.agent_id(), &[0x30 + i; 32])?;
+            let kp_bytes = prep.key_package_bytes().to_vec();
+            let _ = admin_tree.add_member(kp.agent_id(), &kp_bytes)?;
+            leavers.push((kp, kp_bytes));
+        }
+
+        let epoch = admin_tree.epoch();
+        let admin_hex = hex::encode(admin_kp.agent_id().as_bytes());
+        let mut info = GroupInfo::new(
+            "ce2-18".to_string(),
+            String::new(),
+            admin_kp.agent_id(),
+            stable.to_string(),
+        );
+        info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+        info.secret_epoch = epoch;
+        info.security_binding = Some(format!("treekem:epoch={epoch}"));
+
+        let attach_kp = |info: &mut GroupInfo, agent_id: AgentId, kp_bytes: &[u8]| {
+            let hex_id = hex::encode(agent_id.as_bytes());
+            info.add_member(
+                hex_id.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(admin_hex.clone()),
+                None,
+            );
+            let kp_b64 = super::super::super::BASE64.encode(kp_bytes);
+            let kp_hash = blake3::hash(kp_b64.as_bytes()).to_hex().to_string();
+            if let Some(m) = info.members_v2.get_mut(&hex_id) {
+                m.treekem_key_package_hash = Some(kp_hash);
+                m.treekem_key_package_b64 = Some(kp_b64);
+            }
+        };
+        attach_kp(&mut info, survivor_id, &surv_kp);
+        for (kp, kp_bytes) in &leavers {
+            attach_kp(&mut info, kp.agent_id(), kp_bytes);
+        }
+        let now_ms = super::super::super::now_millis_u64();
+        info.seal_commit(admin_kp, now_ms)?;
+        for (idx, (kp, _)) in leavers.iter().enumerate() {
+            let hex_id = hex::encode(kp.agent_id().as_bytes());
+            info.roster_revision += 1;
+            info.remove_member(&hex_id, Some(hex_id.clone()));
+            info.seal_commit(kp, now_ms + 1 + idx as u64)?;
+        }
+
+        install_treekem_fixture(&admin, &info, admin_tree).await?;
+        advertise_bits(
+            &admin,
+            survivor_id,
+            x0x::dm::CapabilityRegistry::current().bits,
+            x0x::dm_capability::now_unix_ms(),
+        );
+        sync_sender_head(&admin, stable, survivor_id, &info.state_hash).await;
+        super::super::open_rows_for_test(&admin).await;
+
+        // First commit batches the first 16 targets in one X0XCE2 frame well within MAX_PAYLOAD_BYTES.
+        let step1 = super::super::super::commit_next_treekem_self_leave_rekey(&admin, stable).await;
+        assert_eq!(step1, SelfLeaveRekeyStep::Committed);
+        let head1 = admin.named_groups.read().await[stable].state_hash.clone();
+        let (first_batch_count, first_frame_len) = {
+            let inner = admin.revocation_evictions.inner.lock().await;
+            let committed: Vec<_> = inner
+                .store
+                .rows()
+                .filter(|r| r.phase == Phase::CommittedDeliveryPending)
+                .collect();
+            let frame = committed[0]
+                .outgoing_event
+                .as_deref()
+                .context("16-target frame")?;
+            let ce::CryptoExclusionFrame::V2(signed) = ce::decode_any_frame(frame)? else {
+                anyhow::bail!("expected V2 frame");
+            };
+            (signed.body.targets.len(), frame.len())
+        };
+        assert_eq!(first_batch_count, ce::CRYPTO_EXCLUSION_V2_MAX_TARGETS);
+        assert!(
+            first_frame_len <= x0x::dm::MAX_PAYLOAD_BYTES,
+            "16-target frame ({first_frame_len} B) must fit inside MAX_PAYLOAD_BYTES ({})",
+            x0x::dm::MAX_PAYLOAD_BYTES
+        );
+
+        // Sync head1 and commit the remaining 2 targets in a second X0XCE2 frame.
+        sync_sender_head(&admin, stable, survivor_id, &head1).await;
+        super::super::open_rows_for_test(&admin).await;
+        let step2 = super::super::super::commit_next_treekem_self_leave_rekey(&admin, stable).await;
+        assert_eq!(step2, SelfLeaveRekeyStep::Committed);
+        let tree_after = admin.treekem_groups.read().await[stable].clone();
+        for (kp, _) in &leavers {
+            assert!(!tree_after.lock().await.tracks_member(&kp.agent_id()));
+        }
+        admin.agent.shutdown().await;
+
+        // Part B: deterministic oversize shrink (3 targets -> shrinks to 2 when capped).
+        // Seat active survivors at leaves 1 and 5 so removing the 3rd target keeps the
+        // right-subtree copath non-blank and f3.len() > f2.len().
+        let dir_b = tempfile::tempdir()?;
+        let mut admin_b = offline_daemon(dir_b.path(), None).await?;
+        super::super::zero_restart_wait_for_test(&mut admin_b);
+        let admin_b_kp = admin_b.agent.identity().agent_keypair();
+        let surv_b = AgentKeypair::generate()?.agent_id();
+        let surv_b2 = AgentKeypair::generate()?.agent_id();
+        let stable_b_bytes = [0xab; 16];
+        let stable_b = hex::encode(stable_b_bytes);
+        let admin_b_seed =
+            super::super::super::agent_treekem_seed(admin_b.agent.as_ref(), &stable_b_bytes);
+        let mut tree_b_init = TreeKemMlsGroup::create(
+            stable_b_bytes.to_vec(),
+            admin_b_kp.agent_id(),
+            &admin_b_seed,
+        )?;
+        let prep_sb1 = TreeKemMlsGroup::prepare_member(surv_b, &[0x21; 32])?;
+        let sb1_kp = prep_sb1.key_package_bytes().to_vec();
+        let _ = tree_b_init.add_member(surv_b, &sb1_kp)?;
+        let mut three_leavers = Vec::new();
+        for i in 0u8..3 {
+            let kp = AgentKeypair::generate()?;
+            let prep = TreeKemMlsGroup::prepare_member(kp.agent_id(), &[0x41 + i; 32])?;
+            let kb = prep.key_package_bytes().to_vec();
+            let _ = tree_b_init.add_member(kp.agent_id(), &kb)?;
+            three_leavers.push((kp, kb));
+        }
+        let prep_sb2 = TreeKemMlsGroup::prepare_member(surv_b2, &[0x22; 32])?;
+        let sb2_kp = prep_sb2.key_package_bytes().to_vec();
+        let _ = tree_b_init.add_member(surv_b2, &sb2_kp)?;
+
+        let epoch_b = tree_b_init.epoch();
+        let admin_b_hex = hex::encode(admin_b_kp.agent_id().as_bytes());
+        let mut info_b = GroupInfo::new(
+            "ce2-shrink".to_string(),
+            String::new(),
+            admin_b_kp.agent_id(),
+            stable_b.to_string(),
+        );
+        info_b.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+        info_b.secret_epoch = epoch_b;
+        info_b.security_binding = Some(format!("treekem:epoch={epoch_b}"));
+        let attach_b = |info: &mut GroupInfo, agent_id: AgentId, kp_bytes: &[u8]| {
+            let hex_id = hex::encode(agent_id.as_bytes());
+            info.add_member(
+                hex_id.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(admin_b_hex.clone()),
+                None,
+            );
+            let kp_b64 = super::super::super::BASE64.encode(kp_bytes);
+            let kp_hash = blake3::hash(kp_b64.as_bytes()).to_hex().to_string();
+            if let Some(m) = info.members_v2.get_mut(&hex_id) {
+                m.treekem_key_package_hash = Some(kp_hash);
+                m.treekem_key_package_b64 = Some(kp_b64);
+            }
+        };
+        attach_b(&mut info_b, surv_b, &sb1_kp);
+        for (kp, kb) in &three_leavers {
+            attach_b(&mut info_b, kp.agent_id(), kb);
+        }
+        attach_b(&mut info_b, surv_b2, &sb2_kp);
+        info_b.seal_commit(admin_b_kp, now_ms)?;
+        for (idx, (kp, _)) in three_leavers.iter().enumerate() {
+            let h = hex::encode(kp.agent_id().as_bytes());
+            info_b.roster_revision += 1;
+            info_b.remove_member(&h, Some(h.clone()));
+            info_b.seal_commit(kp, now_ms + 1 + idx as u64)?;
+        }
+
+        let probe_snap = tree_b_init.to_snapshot_bytes()?;
+        install_treekem_fixture(&admin_b, &info_b, tree_b_init).await?;
+        let cap_now = x0x::dm_capability::now_unix_ms();
+        advertise_bits(
+            &admin_b,
+            surv_b,
+            x0x::dm::CapabilityRegistry::current().bits,
+            cap_now,
+        );
+        advertise_bits(
+            &admin_b,
+            surv_b2,
+            x0x::dm::CapabilityRegistry::current().bits,
+            cap_now,
+        );
+        sync_sender_head(&admin_b, &stable_b, surv_b, &info_b.state_hash).await;
+        super::super::note_catchup_head(
+            &admin_b,
+            std::slice::from_ref(&stable_b),
+            &hex::encode(surv_b2.as_bytes()),
+            Some(&info_b.state_hash),
+            None,
+        )
+        .await;
+        super::super::open_rows_for_test(&admin_b).await;
+
+        three_leavers.sort_by_key(|(kp, _)| *kp.agent_id().as_bytes());
+        V2_FORCE_OVERSIZE_AT_LEN_FOR_TEST.with(|slot| slot.set(Some(3)));
+        let step_shrunk =
+            super::super::super::commit_next_treekem_self_leave_rekey(&admin_b, &stable_b).await;
+        V2_FORCE_OVERSIZE_AT_LEN_FOR_TEST.with(|slot| slot.set(None));
+        assert_eq!(step_shrunk, SelfLeaveRekeyStep::Committed);
+
+        let tree_b = admin_b.treekem_groups.read().await[&stable_b].clone();
+        {
+            let guard = tree_b.lock().await;
+            assert!(!guard.tracks_member(&three_leavers[0].0.agent_id()));
+            assert!(!guard.tracks_member(&three_leavers[1].0.agent_id()));
+            assert!(
+                guard.tracks_member(&three_leavers[2].0.agent_id()),
+                "third target stays pending after 3->2 oversize shrink"
+            );
+        }
+        let _ = probe_snap;
+
+        admin_b.agent.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn v2_journal_crash_recovery_adopts_committed_batch_when_evs_rows_absent() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut admin = offline_daemon(dir.path(), None).await?;
+        super::super::zero_restart_wait_for_test(&mut admin);
+        let survivor_id = AgentKeypair::generate()?.agent_id();
+
+        let mut fx =
+            build_v2_sender_fixture(admin.agent.identity().agent_keypair(), survivor_id, false)?;
+        let stable = fx.info.stable_group_id().to_string();
+        let parent = fx.info.clone();
+        let start_epoch = fx.admin_tree.epoch();
+        use base64::Engine as _;
+        let a_kp = super::super::super::BASE64.decode(
+            parent.members_v2[&hex::encode(fx.target_a.agent_id().as_bytes())]
+                .treekem_key_package_b64
+                .as_deref()
+                .context("a kp")?,
+        )?;
+        let b_kp = super::super::super::BASE64.decode(
+            parent.members_v2[&hex::encode(fx.target_b.agent_id().as_bytes())]
+                .treekem_key_package_b64
+                .as_deref()
+                .context("b kp")?,
+        )?;
+        let commit_bytes = fx.admin_tree.remove_members_verified(&[
+            (fx.target_a.agent_id(), a_kp.as_slice()),
+            (fx.target_b.agent_id(), b_kp.as_slice()),
+        ])?;
+        let (child, v2_bytes) = sign_v2_frame_for(
+            &parent,
+            admin.agent.identity().agent_keypair(),
+            &[
+                (&fx.target_a, a_kp.as_slice()),
+                (&fx.target_b, b_kp.as_slice()),
+            ],
+            commit_bytes,
+            start_epoch + 1,
+            super::super::super::now_millis_u64() + 10,
+        )?;
+        let mut sorted_targets = vec![
+            *fx.target_a.agent_id().as_bytes(),
+            *fx.target_b.agent_id().as_bytes(),
+        ];
+        sorted_targets.sort_unstable();
+        let journal_v2 = EvJournalV2 {
+            txid: [0x55; 16],
+            stable_group_id: stable.clone(),
+            targets: sorted_targets.clone(),
+            parent_head: parent.state_hash.clone(),
+            next_revision: child.state_revision,
+            result_epoch: Some(start_epoch + 1),
+            evidence: vec![[1; 32], [2; 32]],
+            outgoing_event: v2_bytes.clone(),
+            result_head: Some(child.state_hash.clone()),
+        };
+
+        // Live head is child (commit landed), `.evs` has NO rows, only `.evjournal` v2 exists.
+        hold_persisted(&admin, &child).await?;
+        let jpath = super::super::evjournal_path(&admin, &stable);
+        std::fs::create_dir_all(jpath.parent().context("jpath parent")?)?;
+        std::fs::write(
+            &jpath,
+            x0x::groups::eviction::encode_evjournal_v2(&journal_v2)?,
+        )?;
+
+        super::super::load_persisted_obligations(&admin).await;
+        {
+            let inner = admin.revocation_evictions.inner.lock().await;
+            for target in sorted_targets {
+                let key = EvictionKey::new(stable.clone(), target);
+                let row = inner.store.get(&key).context("adopted missing row")?;
+                assert_eq!(row.phase, Phase::CommittedDeliveryPending);
+                assert_eq!(row.outgoing_event.as_deref(), Some(v2_bytes.as_slice()));
+                assert!(inner.ce.deliveries.contains_key(&key));
+            }
+        }
+        assert!(
+            !jpath.exists(),
+            "evjournal v2 retired after adopting missing rows"
+        );
 
         admin.agent.shutdown().await;
         Ok(())
