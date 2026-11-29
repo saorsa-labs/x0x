@@ -24,12 +24,13 @@ pub const NEGENTROPY_WIRE_VERSION: u8 = 1;
 /// Hard upper bound on serialized Negentropy frame size (256 KiB).
 pub const MAX_NEGENTROPY_WIRE_BYTES: usize = 256 * 1024;
 
-/// Minimum allowed caller-configured frame budget (256 bytes).
+/// Minimum allowed caller-configured frame budget (320 bytes).
 ///
-/// Guarantees enough space for framing overhead, a worst-case 32-byte bound
-/// prefix, at least 2 IDs in a symmetric `Resolved` reply, and a terminating
-/// `Infinity` fingerprint range without livelock.
-pub const MIN_NEGENTROPY_FRAME_BYTES: usize = 256;
+/// Guarantees enough space for framing overhead, a preceding worst-case
+/// 46-byte `Skip`, a chunked `Resolved` carrying at least one responder-only
+/// ID alongside all echoed initiator IDs, a 61-byte finite `Fingerprint` tail,
+/// and a terminating `Infinity` range without livelock.
+pub const MIN_NEGENTROPY_FRAME_BYTES: usize = 320;
 
 /// Hard cap on range entries in a single Negentropy message.
 pub const MAX_NEGENTROPY_RANGES: usize = 1_024;
@@ -44,6 +45,10 @@ pub const MAX_NEGENTROPY_TOTAL_IDS: usize = 4_096;
 pub const MAX_NEGENTROPY_PREFIX_LEN: usize = 32;
 
 /// Hard cap on reconciliation rounds per session to prevent adversarial stalling.
+///
+/// For very large one-sided transfers over small frames, callers may apply the
+/// `have_ids`/`need_ids` discovered so far and start a fresh session if
+/// [`NegentropyError::MaxRoundsExceeded`] is returned.
 pub const MAX_NEGENTROPY_ROUNDS: usize = 128;
 
 /// Branching factor when splitting a differing fingerprint range.
@@ -624,17 +629,20 @@ impl NegentropySession {
 
     /// Maximum `IdList` length an initiator may emit so the responder is
     /// guaranteed room inside `max_frame_bytes` for `Resolved` (with at least
-    /// one `your_missing` plus all `my_missing` IDs) or a chunked split.
+    /// one `your_missing` plus all `my_missing` IDs) or a chunked split even
+    /// after a worst-case preceding `Skip` and finite `Fingerprint` tail.
     fn max_id_list_count(&self) -> usize {
         let usable = self
             .max_frame_bytes
             .saturating_sub(FRAME_HEADER_AND_TAIL_RESERVE);
         match self.role {
             NegentropyRole::Initiator => {
-                // Leave room for a worst-case 45 B bound + Resolved tag + at least
-                // 2 responder-side IDs alongside echoed `my_missing`.
-                let safe_for_reply = usable.saturating_sub(112) / 32;
-                safe_for_reply.clamp(1, NEGENTROPY_ID_LIST_THRESHOLD)
+                // Worst-case responder reply overhead: 46 B preceding Skip +
+                // 48 B Resolved header/bound + 61 B finite Fingerprint tail = 155 B.
+                let safe_for_reply = usable.saturating_sub(156) / 32;
+                safe_for_reply
+                    .saturating_sub(1)
+                    .clamp(1, NEGENTROPY_ID_LIST_THRESHOLD)
             }
             NegentropyRole::Responder => {
                 let safe = usable.saturating_sub(64) / 32;
@@ -938,25 +946,80 @@ impl NegentropySession {
                                     }
 
                                     if !emitted {
-                                        let fp =
-                                            self.storage.range_fingerprint(lower_idx, upper_idx);
-                                        let fp_range = NegentropyRange {
-                                            upper_bound: range.upper_bound.clone(),
-                                            mode: NegentropyRangeMode::Fingerprint(fp),
-                                        };
-                                        let fp_cost = fp_range.exact_wire_bytes();
-                                        if used_bytes + fp_cost <= usable_budget {
-                                            used_bytes += fp_cost;
-                                            out_ranges.push(fp_range);
+                                        let local_len = upper_idx - lower_idx;
+                                        let avail = usable_budget.saturating_sub(used_bytes);
+                                        let split_buckets = NEGENTROPY_SPLIT_FACTOR
+                                            .min(local_len)
+                                            .min(remaining_ranges_cap)
+                                            .min(avail / WORST_CASE_FP_RANGE_BYTES);
+                                        if split_buckets >= 2 {
+                                            let base = local_len / split_buckets;
+                                            let extra = local_len % split_buckets;
+                                            let mut cursor = lower_idx;
+                                            let mut truncated = false;
+                                            for b in 0..split_buckets {
+                                                let bucket_len = base + usize::from(b < extra);
+                                                let next_cursor = cursor + bucket_len;
+                                                let bound = if b + 1 == split_buckets {
+                                                    range.upper_bound.clone()
+                                                } else {
+                                                    NegentropyBound::minimal_between(
+                                                        &self.storage.items[next_cursor - 1],
+                                                        &self.storage.items[next_cursor],
+                                                    )
+                                                };
+                                                let sub_fp = self
+                                                    .storage
+                                                    .range_fingerprint(cursor, next_cursor);
+                                                let sub_range = NegentropyRange {
+                                                    upper_bound: bound,
+                                                    mode: NegentropyRangeMode::Fingerprint(sub_fp),
+                                                };
+                                                let cost = sub_range.exact_wire_bytes();
+                                                if used_bytes + cost > usable_budget {
+                                                    let tail_fp = self.storage.range_fingerprint(
+                                                        cursor,
+                                                        self.storage.len(),
+                                                    );
+                                                    out_ranges.push(NegentropyRange {
+                                                        upper_bound: NegentropyBound::Infinity,
+                                                        mode: NegentropyRangeMode::Fingerprint(
+                                                            tail_fp,
+                                                        ),
+                                                    });
+                                                    truncated = true;
+                                                    break;
+                                                }
+                                                used_bytes += cost;
+                                                out_ranges.push(sub_range);
+                                                cursor = next_cursor;
+                                            }
+                                            if truncated {
+                                                break;
+                                            }
                                         } else {
-                                            let tail_fp = self
+                                            let fp = self
                                                 .storage
-                                                .range_fingerprint(lower_idx, self.storage.len());
-                                            out_ranges.push(NegentropyRange {
-                                                upper_bound: NegentropyBound::Infinity,
-                                                mode: NegentropyRangeMode::Fingerprint(tail_fp),
-                                            });
-                                            break;
+                                                .range_fingerprint(lower_idx, upper_idx);
+                                            let fp_range = NegentropyRange {
+                                                upper_bound: range.upper_bound.clone(),
+                                                mode: NegentropyRangeMode::Fingerprint(fp),
+                                            };
+                                            let fp_cost = fp_range.exact_wire_bytes();
+                                            if used_bytes + fp_cost <= usable_budget {
+                                                used_bytes += fp_cost;
+                                                out_ranges.push(fp_range);
+                                            } else {
+                                                let tail_fp = self.storage.range_fingerprint(
+                                                    lower_idx,
+                                                    self.storage.len(),
+                                                );
+                                                out_ranges.push(NegentropyRange {
+                                                    upper_bound: NegentropyBound::Infinity,
+                                                    mode: NegentropyRangeMode::Fingerprint(tail_fp),
+                                                });
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -988,7 +1051,11 @@ impl NegentropySession {
                             + 1
                             + varint_len(count as u64)
                             + count * 32;
+                        let responder_reply_room_ok = self.role != NegentropyRole::Initiator
+                            || used_bytes == 0
+                            || used_bytes.saturating_add(156 + (count + 1) * 32) <= usable_budget;
                         if count <= id_list_cap
+                            && responder_reply_room_ok
                             && used_ids + count <= MAX_NEGENTROPY_TOTAL_IDS
                             && used_bytes + ids_candidate_cost <= usable_budget
                         {
@@ -1304,24 +1371,42 @@ mod tests {
                 vec![NegentropyItem::new(500, make_id(999))],
             ),
             (
-                (0u64..40)
-                    .map(|i| NegentropyItem::new(u64::MAX - 100 + i, make_id(i)))
+                (0u64..12)
+                    .map(|i| NegentropyItem::new(1_700_000_000_000 + i * 2, make_id(i * 2)))
                     .collect(),
-                (20u64..60)
-                    .map(|i| NegentropyItem::new(u64::MAX - 100 + i, make_id(i)))
+                (0u64..12)
+                    .map(|i| NegentropyItem::new(1_700_000_000_000 + i * 2 + 1, make_id(i * 2 + 1)))
                     .collect(),
             ),
             (
-                (0u64..35)
-                    .map(|i| NegentropyItem::new(42, make_id(i)))
+                (0u64..20)
+                    .map(|i| NegentropyItem::new(u64::MAX - 100 + i * 2, make_id(10_000 + i * 2)))
                     .collect(),
-                (15u64..50)
-                    .map(|i| NegentropyItem::new(42, make_id(i)))
+                (0u64..20)
+                    .map(|i| {
+                        NegentropyItem::new(u64::MAX - 100 + i * 2 + 1, make_id(10_000 + i * 2 + 1))
+                    })
+                    .collect(),
+            ),
+            (
+                (0u64..12)
+                    .map(|i| {
+                        let mut id = [0xAAu8; 32];
+                        id[31] = (i * 2) as u8;
+                        NegentropyItem::new(u64::MAX - 5, id)
+                    })
+                    .collect(),
+                (0u64..12)
+                    .map(|i| {
+                        let mut id = [0xAAu8; 32];
+                        id[31] = (i * 2 + 1) as u8;
+                        NegentropyItem::new(u64::MAX - 5, id)
+                    })
                     .collect(),
             ),
         ];
 
-        for budget in [256usize, 300, 580, 1_024, 4_096] {
+        for budget in [320usize, 321, 352, 512, 580, 1_024, 4_096] {
             for (a, b) in &cases {
                 let set_a: HashSet<_> = a.iter().map(|i| i.id).collect();
                 let set_b: HashSet<_> = b.iter().map(|i| i.id).collect();
@@ -1348,7 +1433,7 @@ mod tests {
         ];
         let storage = NegentropyStorage::from_items(a.clone());
         assert_eq!(storage.len(), 2);
-        let (have, need, _, _) = run_pair(a, b, 256);
+        let (have, need, _, _) = run_pair(a, b, MIN_NEGENTROPY_FRAME_BYTES);
         assert_eq!(have, HashSet::from([make_id(1)]));
         assert_eq!(need, HashSet::from([make_id(2)]));
     }
@@ -1400,9 +1485,9 @@ mod tests {
     #[test]
     fn wire_decoder_enforces_adr0085_trailing_bytes_and_dos_bounds() {
         assert_eq!(
-            NegentropySession::new_initiator(NegentropyStorage::from_items(Vec::new()), 128)
+            NegentropySession::new_initiator(NegentropyStorage::from_items(Vec::new()), 256)
                 .unwrap_err(),
-            NegentropyError::InvalidFrameBudget(128)
+            NegentropyError::InvalidFrameBudget(256)
         );
         let valid = NegentropyMessage {
             ranges: vec![NegentropyRange {
@@ -1501,10 +1586,13 @@ mod tests {
             init.reconcile(&skip),
             Err(NegentropyError::InvalidSessionState)
         );
+        assert!(init.initiate().is_ok());
+        assert_eq!(init.initiate(), Err(NegentropyError::InvalidSessionState));
 
         let mut resp =
             NegentropySession::new_responder(NegentropyStorage::from_items(Vec::new()), 1024)
                 .expect("responder");
+        assert_eq!(resp.initiate(), Err(NegentropyError::InvalidSessionState));
         let forged = NegentropyMessage {
             ranges: vec![NegentropyRange {
                 upper_bound: NegentropyBound::Infinity,

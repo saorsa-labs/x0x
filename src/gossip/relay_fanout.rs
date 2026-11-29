@@ -856,4 +856,41 @@ mod tests {
         assert_eq!(evicted, vec![idle]);
         assert!(!read_unpoisoned(&fanout.byte_buckets).contains_key(&idle));
     }
+
+    #[test]
+    fn p8_msg_and_byte_budgets_are_atomic_on_denial() {
+        let subscribed = subscriber_set();
+        let topic = TopicId::from_entity(b"x0x.groups.public.v1");
+        write_unpoisoned(&subscribed).insert(topic);
+
+        let fanout = RelayFanout::new(subscribed);
+        fanout.set_budget(2);
+        fanout.set_byte_budget(1_000);
+
+        let oversized = vec![0xEEu8; 1_500];
+        assert_eq!(
+            fanout.verdict(&topic, &oversized),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(fanout.byte_budget_lazy_msgs(), 1);
+
+        let small = vec![0x11u8; 400];
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::ForwardAndDeliver
+        );
+        assert_eq!(
+            fanout.verdict(&topic, &small),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(
+            fanout.byte_budget_lazy_msgs(),
+            1,
+            "message-budget denial must not increment byte-budget lazy counter"
+        );
+    }
 }
