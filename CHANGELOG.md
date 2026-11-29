@@ -4,6 +4,68 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-11-29
+
+### Added
+
+- **Opt-in maintainer problem-report delivery and receiver-side report inbox (#2250, Fixes #2157, A14 amendment).**
+  - Maintainer delivery is off by default with no hardcoded third-party
+    recipient. Operators who opt in via `[report] maintainer_delivery_enabled = true`
+    and `maintainer_agent_id = "<64-hex>"` can queue a redacted sent report copy
+    over durable direct messaging using `x0x report --deliver-to-maintainer` or
+    `POST /report` with `{"deliver_to_maintainer": true}` (durable owner token
+    only; local generation remains the default).
+  - Adds a receiver-side report inbox (`GET /reports` / `x0x report list` and
+    `GET /reports/:id` / `x0x report get <id>`, plus `system.report_received`
+    events on `GET /events` and `/ws`). Accepts verified `x0x-report-bundle` DMs
+    from the owner's own enrolled devices (including certificate-only owner
+    devices without local `user.key`, per #1860, with own-certificate expiry
+    validation) and, when `[report] accept_third_party_reports = true` is set on
+    a maintainer node, from verified non-blocked, non-revoked third-party peers.
+    Enforces 64 KiB compact envelope read/write size parity, a 30 s per-sender
+    rate limit (bounded to 1024 active senders), and bounded inbox quotas (10
+    per sender / 50 total).
+  - Updates `docs/design/api-manifest.json`, `docs/api-reference.md`, and
+    `tests/api_coverage.rs`.
+
+### Changed
+
+- **Transport and gossip stack upgrade: `ant-quic = "=0.31.1"`, `saorsa-gossip-* = "=0.7.1"`, `lru = 0.18.5`, and `LinkConn` voice datagrams (#2251, Refs #2188 F2, A06 amendment).**
+  - Upgrades `ant-quic` from `=0.29.0` to `=0.31.1`, bringing ADR-021 Phase
+    4A-1/4A-2 NAT/MTU/relay hardening (including 1280 B MTU PQC fragmentation
+    protection), live RFC 9297 `DatagramMuxV1` (`0x50C4`) multiplexing,
+    `try_connection_live_epoch` (`ant-quic#330`), runtime bootstrap blocking
+    (`ant-quic#361`), ACK-v2 admission hardening (`ant-quic#360`,
+    `ant-quic#301`), and the `0.31.1` loopback bind-slot isolation fix
+    (`ant-quic#390`, skipping `quinn-udp`'s ephemeral `[::]:0` GSO/GRO probe on
+    loopback binds and MASQUE hybrid relay sockets). `x0x` keeps relay forward
+    mode at `Stream` and `auto_migrate` at `false`.
+  - Upgrades all eleven `saorsa-gossip-*` crates from `=0.6.1` to `=0.7.1`,
+    bringing hop-local priority hints (`CAP_PRIORITY_HINT_V1`,
+    `saorsa-gossip#99`), `GossipRuntime` bulk-handler and membership-event
+    accessors (`saorsa-gossip#20`), and circuit-breaker partition-clear and
+    unsigned deferred-IWANT fixes (`saorsa-gossip#147`, `saorsa-gossip#148`).
+  - Resolves `lru` to `0.18.5`, closing `RUSTSEC-2026-0002`.
+  - Per #2188 finding F2, switches `src/voice/link_transport.rs` from raw
+    `Connection::{read_datagram, send_datagram}` to
+    `ant_quic::LinkConn::{recv_datagrams, send_datagram}`, selecting against
+    `conn.inner().closed()` so connection close drops the mux subscription and
+    clears `peer_datagram_capable` promptly.
+  - Updates the #501 controlled-load producer allowlist to `saorsa-gossip-pubsub`
+    `0.7.1` by SHA-256 checksum (with `0.7.0` and `0.6.1` refused as superseded).
+
+### Fixed
+
+- **Group Welcome stream resume and join-result lane hardening (#2249, Fixes #2202, Refs #2189, #2213).**
+  - `FetchRequest` now carries an optional `resume_from_sequence` chunk index so
+    the owner resumes an in-progress Welcome transfer from the joiner's state
+    instead of restarting from chunk 0 (while still restarting cleanly when the
+    joiner sends `0` or omits it after losing partial state or re-arming).
+  - Hardened per-group join-result lanes with non-blocking bounded dispatch
+    (`drop_on_full`) so a saturated lane cannot stall the shared direct-metadata
+    listener, and added panic-safe cleanup so an aborting apply never leaves
+    orphaned pending entries behind.
+
 ## [0.52.0] - 2026-11-28
 
 ### Added
