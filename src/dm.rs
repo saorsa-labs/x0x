@@ -270,8 +270,7 @@ impl CapabilityRegistry {
                 | Self::ROSTER_ONLY_BAN_V1
                 | Self::REMOVAL_COMMIT_BINDING_V1
                 | Self::OWNER_RECOVERY_V2
-                | Self::CRYPTO_EXCLUSION_V2
-                | Self::WIRE_V4_ENVELOPE,
+                | Self::CRYPTO_EXCLUSION_V2,
         }
     }
 
@@ -284,6 +283,8 @@ impl CapabilityRegistry {
     #[must_use]
     pub fn advertised<P: AsRef<[u8]>>(route_prefixes: impl IntoIterator<Item = P>) -> Self {
         let mut registry = Self::current();
+        let mut has_v4_envelope = false;
+        let mut has_v4_batch = false;
         for prefix in route_prefixes {
             let prefix = prefix.as_ref();
             if prefix == crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX {
@@ -294,7 +295,14 @@ impl CapabilityRegistry {
                 registry.bits |= Self::DATA_READ_V1;
             } else if prefix == crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX {
                 registry.bits |= Self::DATA_WRITE_V1;
+            } else if prefix == crate::wire_v4::WIRE_V4_ENVELOPE_PREFIX {
+                has_v4_envelope = true;
+            } else if prefix == crate::wire_v4::WIRE_V4_BATCH_PREFIX {
+                has_v4_batch = true;
             }
+        }
+        if has_v4_envelope && has_v4_batch {
+            registry.bits |= Self::WIRE_V4_ENVELOPE;
         }
         registry
     }

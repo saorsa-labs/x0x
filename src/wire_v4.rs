@@ -816,11 +816,9 @@ mod tests {
         let now = 1_764_410_000u64;
         let topic = test_topic(0x11);
 
-        // Short payload stays Raw.
         let short_env = V4Envelope::seal(&kp, topic, now, b"hello v4").expect("seal");
         assert_eq!(short_env.encoding, PayloadEncoding::Raw);
 
-        // Compressible structured payload automatically uses Deflate before signing.
         let compressible = format!("{{\"group\":\"alpha\",\"pad\":\"{}\"}}", "a".repeat(2048));
         let comp_env =
             V4Envelope::seal(&kp, topic, now, compressible.as_bytes()).expect("seal comp");
@@ -834,9 +832,16 @@ mod tests {
             Some((CapabilityRegistry::WIRE_V4_ENVELOPE, "wire_v4_envelope"))
         );
         assert_eq!(CapabilityRegistry::WIRE_V4_ENVELOPE, 1 << 25);
-        assert!(CapabilityRegistry::current().supports(CapabilityRegistry::WIRE_V4_ENVELOPE));
+        assert!(!CapabilityRegistry::current().supports(CapabilityRegistry::WIRE_V4_ENVELOPE));
+        assert!(!CapabilityRegistry::advertised([WIRE_V4_ENVELOPE_PREFIX])
+            .supports(CapabilityRegistry::WIRE_V4_ENVELOPE));
+        assert!(!CapabilityRegistry::advertised([WIRE_V4_BATCH_PREFIX])
+            .supports(CapabilityRegistry::WIRE_V4_ENVELOPE));
+        assert!(
+            CapabilityRegistry::advertised([WIRE_V4_ENVELOPE_PREFIX, WIRE_V4_BATCH_PREFIX,])
+                .supports(CapabilityRegistry::WIRE_V4_ENVELOPE)
+        );
 
-        // ADR 0085: trailing garbage must be rejected.
         let mut with_trailing = wire.clone();
         with_trailing.push(0x00);
         assert_eq!(
@@ -860,7 +865,30 @@ mod tests {
             v4_content_msg_id(&topic, compressible.as_bytes())
         );
 
-        // Revoked signer is refused at apply time.
+        let mut tampered_encoding = decoded.clone();
+        tampered_encoding.encoding = PayloadEncoding::Raw;
+        assert_eq!(
+            tampered_encoding.verify(
+                now + 10,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::BadSignature)
+        );
+
+        let mut tampered_payload = short_env.clone();
+        tampered_payload.payload[0] ^= 0xFF;
+        assert_eq!(
+            tampered_payload.verify(
+                now + 10,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::BadSignature)
+        );
+
         assert_eq!(
             decoded.verify(
                 now + 10,
@@ -897,10 +925,8 @@ mod tests {
             CapabilityRegistry::required_for_payload(&wire),
             Some((CapabilityRegistry::WIRE_V4_ENVELOPE, "wire_v4_envelope"))
         );
-        // Terminal batch cannot be decoded as a forwardable single V4Envelope.
         assert_eq!(V4Envelope::decode(&wire), Err(WireV4Error::BadPrefix));
 
-        // 16 items share a single 3,309 B ML-DSA-65 signature (~207 B/item crypto).
         assert_eq!(batch.header.root_sig.len(), ML_DSA_65_SIG_BYTES);
         assert!(
             wire.len() < 5_000,
@@ -908,7 +934,6 @@ mod tests {
             wire.len()
         );
 
-        // ADR 0085: trailing garbage rejected.
         let mut with_trailing = wire.clone();
         with_trailing.push(0xAA);
         assert_eq!(
@@ -916,7 +941,6 @@ mod tests {
             Err(WireV4Error::TrailingBytes { count: 1 })
         );
 
-        // Tampering any single item breaks the Merkle root ML-DSA-65 signature.
         let mut tampered = V4BatchEnvelope::decode(&wire).expect("decode");
         tampered.items[7].item_created_at_secs += 1;
         assert_eq!(
@@ -929,8 +953,18 @@ mod tests {
             Err(WireV4Error::BadSignature)
         );
 
-        // Per-item apply-time revocation withholds revoked topic while applying
-        // remaining verified items, and msg_id cross-dedupes with single V4Envelope.
+        let mut reordered = V4BatchEnvelope::decode(&wire).expect("decode");
+        reordered.items.swap(0, 1);
+        assert_eq!(
+            reordered.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::BadSignature)
+        );
+
         let decoded = V4BatchEnvelope::decode(&wire).expect("decode");
         let revoked_topic = test_topic(4);
         let verified = decoded
@@ -957,12 +991,11 @@ mod tests {
     }
 
     #[test]
-    fn batch_enforces_count_cap_freshness_key_binding_and_deflate_bomb_guard() {
+    fn receive_side_enforces_count_bounds_aggregate_cap_freshness_key_binding_and_deflate_guards() {
         let kp = AgentKeypair::generate().expect("keypair");
         let other = AgentKeypair::generate().expect("other keypair");
         let now = 1_764_410_000u64;
 
-        // Count = 0 and count > MAX_V4_BATCH_ITEMS rejected.
         assert!(matches!(
             V4BatchEnvelope::seal(&kp, now, &[]),
             Err(WireV4Error::InvalidBatchCount { .. })
@@ -979,8 +1012,145 @@ mod tests {
             Err(WireV4Error::InvalidBatchCount { .. })
         ));
 
-        // Stale item timestamp rejected.
-        let batch = V4BatchEnvelope::seal(
+        let valid_batch = V4BatchEnvelope::seal(
+            &kp,
+            now,
+            &[V4BatchInputItem {
+                topic_id: test_topic(1),
+                item_created_at_secs: now,
+                payload: b"ok",
+            }],
+        )
+        .expect("seal");
+
+        let zero_count = V4BatchEnvelope {
+            header: V4BatchHeader {
+                count: 0,
+                ..valid_batch.header.clone()
+            },
+            items: Vec::new(),
+        };
+        let zero_wire = zero_count.encode().expect("encode");
+        assert_eq!(
+            V4BatchEnvelope::decode(&zero_wire),
+            Err(WireV4Error::InvalidBatchCount {
+                header_count: 0,
+                actual_len: 0
+            })
+        );
+        assert_eq!(
+            zero_count.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::InvalidBatchCount {
+                header_count: 0,
+                actual_len: 0
+            })
+        );
+
+        let mismatched = V4BatchEnvelope {
+            header: V4BatchHeader {
+                count: 2,
+                ..valid_batch.header.clone()
+            },
+            items: valid_batch.items.clone(),
+        };
+        let mismatched_wire = mismatched.encode().expect("encode");
+        assert_eq!(
+            V4BatchEnvelope::decode(&mismatched_wire),
+            Err(WireV4Error::InvalidBatchCount {
+                header_count: 2,
+                actual_len: 1
+            })
+        );
+        assert_eq!(
+            mismatched.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::InvalidBatchCount {
+                header_count: 2,
+                actual_len: 1
+            })
+        );
+
+        let over_cap = V4BatchEnvelope {
+            header: V4BatchHeader {
+                count: u16::try_from(MAX_V4_BATCH_ITEMS + 1).expect("u16"),
+                ..valid_batch.header.clone()
+            },
+            items: vec![valid_batch.items[0].clone(); MAX_V4_BATCH_ITEMS + 1],
+        };
+        let over_cap_wire = over_cap.encode().expect("encode");
+        assert!(matches!(
+            V4BatchEnvelope::decode(&over_cap_wire),
+            Err(WireV4Error::InvalidBatchCount { .. })
+        ));
+        assert!(matches!(
+            over_cap.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::InvalidBatchCount { .. })
+        ));
+
+        let big_item_raw = vec![0x5Au8; 900 * 1024];
+        let mut big_enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        big_enc.write_all(&big_item_raw).expect("write");
+        let big_item_compressed = big_enc.finish().expect("finish");
+        let agg_over_batch = V4BatchEnvelope {
+            header: V4BatchHeader {
+                count: 5,
+                ..valid_batch.header.clone()
+            },
+            items: vec![
+                V4BatchWireItem {
+                    topic_id: test_topic(2),
+                    item_created_at_secs: now,
+                    encoding: PayloadEncoding::Deflate,
+                    payload: big_item_compressed,
+                };
+                5
+            ],
+        };
+        assert!(matches!(
+            agg_over_batch.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::PayloadTooLarge { .. })
+        ));
+
+        let stale_header = V4BatchEnvelope::seal(
+            &kp,
+            now - 1_000,
+            &[V4BatchInputItem {
+                topic_id: test_topic(1),
+                item_created_at_secs: now,
+                payload: b"fresh-item-stale-header",
+            }],
+        )
+        .expect("seal");
+        assert!(matches!(
+            stale_header.verify_terminal(
+                now,
+                DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
+                |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
+                |_, _, _| false,
+            ),
+            Err(WireV4Error::StaleTimestamp { .. })
+        ));
+
+        let stale_item = V4BatchEnvelope::seal(
             &kp,
             now,
             &[V4BatchInputItem {
@@ -991,7 +1161,7 @@ mod tests {
         )
         .expect("seal");
         assert!(matches!(
-            batch.verify_terminal(
+            stale_item.verify_terminal(
                 now,
                 DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
                 |id| (id == kp.agent_id()).then(|| kp.public_key().clone()),
@@ -1000,19 +1170,8 @@ mod tests {
             Err(WireV4Error::StaleTimestamp { .. })
         ));
 
-        // Wrong public key returned by resolver rejected by AgentId check.
-        let fresh = V4BatchEnvelope::seal(
-            &kp,
-            now,
-            &[V4BatchInputItem {
-                topic_id: test_topic(1),
-                item_created_at_secs: now,
-                payload: b"fresh",
-            }],
-        )
-        .expect("seal");
         assert_eq!(
-            fresh.verify_terminal(
+            valid_batch.verify_terminal(
                 now,
                 DEFAULT_V4_MAX_CLOCK_SKEW_SECS,
                 |_| Some(other.public_key().clone()),
@@ -1021,7 +1180,6 @@ mod tests {
             Err(WireV4Error::UnknownSigner)
         );
 
-        // Bounded decompression rejects a > 1 MiB deflate bomb without OOM.
         let bomb_raw = vec![0u8; MAX_V4_PAYLOAD_BYTES + 1024];
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
         enc.write_all(&bomb_raw).expect("write");
@@ -1036,6 +1194,21 @@ mod tests {
             Err(WireV4Error::PayloadTooLarge {
                 limit: MAX_V4_PAYLOAD_BYTES
             })
+        );
+
+        let mut trailing_enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+        trailing_enc
+            .write_all(b"clean deflate payload")
+            .expect("write");
+        let mut with_deflate_trailing = trailing_enc.finish().expect("finish");
+        with_deflate_trailing.extend_from_slice(&[0xDE, 0xAD]);
+        assert_eq!(
+            decode_payload_bounded(
+                PayloadEncoding::Deflate,
+                &with_deflate_trailing,
+                MAX_V4_PAYLOAD_BYTES
+            ),
+            Err(WireV4Error::DecompressionFailed)
         );
     }
 }
