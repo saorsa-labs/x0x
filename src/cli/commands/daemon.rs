@@ -1777,8 +1777,16 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         if let Some(n) = name {
             args.extend(["--name".to_string(), n.to_string()]);
         }
-        // Refuse to take over another instance's job (one label).
+        // Refuse to take over another instance's job (one label) or add a
+        // second job alongside another x0xd launchd plist (#2276).
         existing_job_conflict(read_plist_as_json(&plist_path)?.as_ref(), name)?;
+        other_launchd_job_conflict_in(
+            &plist_dir,
+            &plist_path,
+            name,
+            &launchd_gui_domain(),
+            launcher,
+        )?;
         // Check the launcher binding before anything is written. The
         // trial form needs the canonical daemon (A14: the participant's
         // executable is the canonical install path); the launcher stays
@@ -2131,6 +2139,191 @@ fn existing_job_conflict(existing: Option<&serde_json::Value>, name: Option<&str
          serves one instance, so run `x0x autostart --remove` first to replace it",
         other.as_deref().unwrap_or("default")
     )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OtherLaunchdConflict {
+    label: String,
+    repairable_in_place: bool,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn label_matches_x0xd_instance(label: &str, name: Option<&str>) -> bool {
+    match name {
+        None => label == "x0xd" || label.ends_with(".x0xd"),
+        Some(n) => {
+            label == format!("x0xd.{n}")
+                || label == format!("x0xd-{n}")
+                || label.ends_with(&format!(".x0xd.{n}"))
+                || label.ends_with(&format!(".x0xd-{n}"))
+        }
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn wrapper_x0xd_instance(job: &serde_json::Value) -> Option<Option<String>> {
+    let mut tokens: Vec<String> = Vec::new();
+    if let Some(program) = job.get("Program").and_then(|v| v.as_str()) {
+        tokens.push(program.to_owned());
+    }
+    if let Some(args) = launchd_job_arguments(job) {
+        for arg in args {
+            if arg.chars().any(char::is_whitespace) {
+                for sub in arg.split_whitespace() {
+                    let cleaned = sub.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
+                    if !cleaned.is_empty() {
+                        tokens.push(cleaned.to_owned());
+                    }
+                }
+            } else {
+                tokens.push(arg);
+            }
+        }
+    }
+    let idx = tokens
+        .iter()
+        .position(|tok| program_basename(tok) == "x0xd")?;
+    Some(daemon_name_argument(&tokens[idx + 1..]))
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn conflicting_launchd_job(
+    path: &Path,
+    job: &serde_json::Value,
+    name: Option<&str>,
+) -> Option<OtherLaunchdConflict> {
+    let label = job
+        .get("Label")
+        .and_then(|l| l.as_str())
+        .or_else(|| path.file_stem().and_then(|s| s.to_str()))
+        .unwrap_or("<unlabelled>");
+
+    if let Some(job_instance) = launchd_job_instance(job) {
+        return (job_instance.as_deref() == name).then(|| OtherLaunchdConflict {
+            label: label.to_owned(),
+            repairable_in_place: true,
+        });
+    }
+
+    if let Some(wrapper_instance) = wrapper_x0xd_instance(job) {
+        return (wrapper_instance.as_deref() == name).then(|| OtherLaunchdConflict {
+            label: label.to_owned(),
+            repairable_in_place: false,
+        });
+    }
+
+    label_matches_x0xd_instance(label, name).then(|| OtherLaunchdConflict {
+        label: label.to_owned(),
+        repairable_in_place: false,
+    })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn format_other_launchd_conflict(
+    path: &Path,
+    conflict: &OtherLaunchdConflict,
+    name: Option<&str>,
+    domain: &str,
+    launcher: bool,
+) -> String {
+    let inst = name.unwrap_or("default");
+    let quoted_path = shell_quote_posix(&path.to_string_lossy());
+    let quoted_target = shell_quote_posix(&format!("{domain}/{}", conflict.label));
+    if conflict.repairable_in_place {
+        let repair_cmd = if launcher {
+            "x0x autostart --repair --launcher"
+        } else {
+            "x0x autostart --repair"
+        };
+        format!(
+            "another launchd job `{}` ({}) already manages x0xd for instance {inst}; refusing \
+             to install a second job `{AUTOSTART_LAUNCHD_LABEL}`.\n  \
+             Migrate it in place (keeps its label): {repair_cmd}\n  \
+             Or retire it first:\n    \
+             launchctl bootout {quoted_target}\n    \
+             rm {quoted_path}",
+            conflict.label,
+            path.display()
+        )
+    } else {
+        let mut retry_cmd = String::from("x0x autostart");
+        if let Some(n) = name {
+            retry_cmd.push_str(" --name ");
+            retry_cmd.push_str(&shell_quote_posix(n));
+        }
+        if launcher {
+            retry_cmd.push_str(" --launcher");
+        }
+        format!(
+            "another launchd job `{}` ({}) appears to manage x0xd for instance {inst}; refusing \
+             to install a second job `{AUTOSTART_LAUNCHD_LABEL}`.\n  \
+             Retire the legacy job first:\n    \
+             launchctl bootout {quoted_target}\n    \
+             rm {quoted_path}\n  \
+             Then re-run `{retry_cmd}`.",
+            conflict.label,
+            path.display()
+        )
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn other_launchd_job_conflict(
+    entries: &[(&Path, Option<&serde_json::Value>)],
+    our_plist: &Path,
+    name: Option<&str>,
+    domain: &str,
+    launcher: bool,
+) -> Result<()> {
+    let mut sorted: Vec<(&Path, Option<&serde_json::Value>)> = entries.to_vec();
+    sorted.sort_by_key(|(path, _)| path.as_os_str());
+    for (path, job) in sorted {
+        if path == our_plist {
+            continue;
+        }
+        let conflict = match job {
+            Some(job) => conflicting_launchd_job(path, job, name),
+            None => path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|stem| label_matches_x0xd_instance(stem, name))
+                .map(|stem| OtherLaunchdConflict {
+                    label: stem.to_owned(),
+                    repairable_in_place: false,
+                }),
+        };
+        if let Some(conflict) = conflict {
+            anyhow::bail!(format_other_launchd_conflict(
+                path, &conflict, name, domain, launcher
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn other_launchd_job_conflict_in(
+    plist_dir: &Path,
+    our_plist: &Path,
+    name: Option<&str>,
+    domain: &str,
+    launcher: bool,
+) -> Result<()> {
+    let mut parsed: Vec<(std::path::PathBuf, Option<serde_json::Value>)> = Vec::new();
+    for entry in std::fs::read_dir(plist_dir)? {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("plist") || path == our_plist {
+            continue;
+        }
+        let job = read_plist_as_json(&path)?;
+        parsed.push((path, job));
+    }
+    let refs: Vec<(&Path, Option<&serde_json::Value>)> = parsed
+        .iter()
+        .map(|(p, j)| (p.as_path(), j.as_ref()))
+        .collect();
+    other_launchd_job_conflict(&refs, our_plist, name, domain, launcher)
 }
 
 /// How `x0x autostart --repair --launcher` moves one x0xd job onto the
@@ -4502,6 +4695,143 @@ mod tests {
         // replaced.
         let other = serde_json::json!({ "ProgramArguments": ["/bin/sh"] });
         assert!(existing_job_conflict(Some(&other), Some("bob")).is_ok());
+    }
+
+    #[test]
+    fn autostart_refuses_other_x0xd_launchd_jobs_for_same_instance() {
+        let our_plist = Path::new("/Users/u/Library/LaunchAgents/com.saorsalabs.x0xd.plist");
+        let legacy_path = Path::new("/Users/u/Library/LaunchAgents/com.saorsa.x0xd.plist");
+        let direct_legacy = serde_json::json!({
+            "Label": "com.saorsa.x0xd",
+            "ProgramArguments": ["/opt/homebrew/bin/x0xd"],
+            "KeepAlive": true,
+        });
+        let err = other_launchd_job_conflict(
+            &[(legacy_path, Some(&direct_legacy))],
+            our_plist,
+            None,
+            "gui/501",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("com.saorsa.x0xd"), "{err}");
+        assert!(err.contains("x0x autostart --repair"), "{err}");
+        assert!(
+            err.contains("launchctl bootout gui/501/com.saorsa.x0xd"),
+            "{err}"
+        );
+
+        let err_launcher = other_launchd_job_conflict(
+            &[(legacy_path, Some(&direct_legacy))],
+            our_plist,
+            None,
+            "gui/501",
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_launcher.contains("x0x autostart --repair --launcher"),
+            "{err_launcher}"
+        );
+
+        assert!(other_launchd_job_conflict(
+            &[(legacy_path, Some(&direct_legacy))],
+            our_plist,
+            Some("alice"),
+            "gui/501",
+            false,
+        )
+        .is_ok());
+
+        let guard_wrapper = serde_json::json!({
+            "Label": "com.saorsa.x0xd",
+            "ProgramArguments": ["/Users/u/.local/bin/x0xd-launchagent-guard.sh"],
+            "KeepAlive": true,
+        });
+        let err_guard = other_launchd_job_conflict(
+            &[(legacy_path, Some(&guard_wrapper))],
+            our_plist,
+            None,
+            "gui/501",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_guard.contains("com.saorsa.x0xd"), "{err_guard}");
+        assert!(
+            err_guard.contains(&legacy_path.display().to_string()),
+            "{err_guard}"
+        );
+        assert!(
+            err_guard.contains("launchctl bootout gui/501/com.saorsa.x0xd"),
+            "{err_guard}"
+        );
+        assert!(!err_guard.contains("--repair"), "{err_guard}");
+
+        let custom_path = Path::new("/Users/u/Library/LaunchAgents/com.example.agent.plist");
+        let shell_wrapper = serde_json::json!({
+            "Label": "com.example.agent",
+            "ProgramArguments": ["/bin/sh", "-c", "exec /usr/local/bin/x0xd --name alice"],
+            "KeepAlive": true,
+        });
+        assert!(other_launchd_job_conflict(
+            &[(custom_path, Some(&shell_wrapper))],
+            our_plist,
+            None,
+            "gui/501",
+            false,
+        )
+        .is_ok());
+        let err_shell = other_launchd_job_conflict(
+            &[(custom_path, Some(&shell_wrapper))],
+            our_plist,
+            Some("alice"),
+            "gui/501",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_shell.contains("com.example.agent"), "{err_shell}");
+        assert!(
+            err_shell.contains("x0x autostart --name alice"),
+            "{err_shell}"
+        );
+
+        let logrotate_path =
+            Path::new("/Users/u/Library/LaunchAgents/com.saorsa.x0xd-logrotate.plist");
+        let logrotate = serde_json::json!({
+            "Label": "com.saorsa.x0xd-logrotate",
+            "ProgramArguments": ["/Users/u/.local/bin/x0xd-log-rotate.sh"],
+            "StartInterval": 3600,
+        });
+        let unrelated_path = Path::new("/Users/u/Library/LaunchAgents/com.apple.helper.plist");
+        let unrelated = serde_json::json!({
+            "Label": "com.apple.helper",
+            "ProgramArguments": ["/usr/bin/true"],
+        });
+        assert!(other_launchd_job_conflict(
+            &[
+                (our_plist, Some(&direct_legacy)),
+                (logrotate_path, Some(&logrotate)),
+                (unrelated_path, Some(&unrelated)),
+            ],
+            our_plist,
+            None,
+            "gui/501",
+            false,
+        )
+        .is_ok());
+
+        assert!(other_launchd_job_conflict(
+            &[(legacy_path, None)],
+            our_plist,
+            None,
+            "gui/501",
+            false
+        )
+        .is_err());
     }
 
     /// #2063 review: the renderer checks the whole launcher argv with the
