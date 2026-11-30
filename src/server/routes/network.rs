@@ -145,11 +145,87 @@ pub(in crate::server) async fn peers(State(state): State<Arc<AppState>>) -> impl
     }
 }
 
+fn bootstrap_cache_stats_json(
+    connection_count: usize,
+    peer_addrs: Vec<String>,
+    cached_peers: Option<&[ant_quic::CachedPeer]>,
+) -> serde_json::Value {
+    let Some(all) = cached_peers else {
+        return serde_json::json!({
+            "ok": true,
+            "connection_count": connection_count,
+            "connected_peers": peer_addrs,
+            "cache_enabled": false
+        });
+    };
+
+    let total_peers = all.len();
+    let mut verified_direct = 0usize;
+    let mut relay_peers = 0usize;
+    let mut coordinator_peers = 0usize;
+    let mut dual_stack_relay = 0usize;
+    let mut ipv4_peers = 0usize;
+    let mut ipv6_peers = 0usize;
+    let mut dual_stack = 0usize;
+    let mut untested = 0usize;
+    let mut quality_sum = 0.0f64;
+    for peer in all {
+        let addrs = peer.preferred_addresses();
+        let has_v4 = addrs.iter().any(|a| a.is_ipv4());
+        let has_v6 = addrs.iter().any(|a| a.is_ipv6());
+        if has_v4 {
+            ipv4_peers += 1;
+        }
+        if has_v6 {
+            ipv6_peers += 1;
+        }
+        if has_v4 && has_v6 {
+            dual_stack += 1;
+        }
+        if !peer.capabilities.reachable_addresses.is_empty() {
+            verified_direct += 1;
+        }
+        if peer.capabilities.supports_relay {
+            relay_peers += 1;
+            if has_v4 && has_v6 {
+                dual_stack_relay += 1;
+            }
+        }
+        if peer.capabilities.supports_coordination {
+            coordinator_peers += 1;
+        }
+        if peer.stats.success_count == 0 && peer.stats.failure_count == 0 {
+            untested += 1;
+        }
+        quality_sum += peer.quality_score;
+    }
+    let average_quality = if total_peers > 0 {
+        quality_sum / total_peers as f64
+    } else {
+        0.0
+    };
+    serde_json::json!({
+        "ok": true,
+        "connection_count": connection_count,
+        "connected_peers": peer_addrs,
+        "cache_enabled": true,
+        "total_peers": total_peers,
+        "verified_direct_peers": verified_direct,
+        "relay_peers": relay_peers,
+        "coordinator_peers": coordinator_peers,
+        "dual_stack_relay_peers": dual_stack_relay,
+        "ipv4_peers": ipv4_peers,
+        "ipv6_peers": ipv6_peers,
+        "dual_stack_peers": dual_stack,
+        "untested_peers": untested,
+        "average_quality": (average_quality * 1000.0).round() / 1000.0
+    })
+}
+
 /// GET /network/bootstrap-cache — bootstrap peer cache statistics.
 pub(in crate::server) async fn bootstrap_cache_stats(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    // Access bootstrap cache via the network node if available
     match state.agent.network() {
         Some(network) => {
             let connection_count = network.connection_count().await;
@@ -157,14 +233,15 @@ pub(in crate::server) async fn bootstrap_cache_stats(
             let peer_addrs: Vec<String> =
                 connected_peers.iter().map(|a| format!("{a:?}")).collect();
 
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "ok": true,
-                    "connection_count": connection_count,
-                    "connected_peers": peer_addrs
-                })),
-            )
+            let resp = match network.bootstrap_cache() {
+                Some(cache) => {
+                    let all = cache.all_peers().await;
+                    bootstrap_cache_stats_json(connection_count, peer_addrs, Some(&all))
+                }
+                None => bootstrap_cache_stats_json(connection_count, peer_addrs, None),
+            };
+
+            (StatusCode::OK, Json(resp))
         }
         None => api_error(StatusCode::SERVICE_UNAVAILABLE, "network not initialized"),
     }
@@ -1725,3 +1802,75 @@ pub(in crate::server) async fn peer_health_handler(
 // ---------------------------------------------------------------------------
 // Shared helpers for new endpoints
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod bootstrap_cache_stats_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ant_quic::bootstrap_cache::{CachedPeer, ConnectionStats, PeerSource};
+    use std::net::SocketAddr;
+
+    #[test]
+    fn disabled_cache_returns_cache_enabled_false() {
+        let json = bootstrap_cache_stats_json(2, vec!["PeerId(aa)".to_string()], None);
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["connection_count"], 2);
+        assert_eq!(json["cache_enabled"], false);
+        assert!(json.get("total_peers").is_none());
+    }
+
+    #[test]
+    fn populated_cache_reports_all_diagnostics_fields() {
+        let v4: SocketAddr = "203.0.113.10:443".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::10]:443".parse().unwrap();
+
+        // Peer 1: verified direct dual-stack relay + coordinator, tested.
+        let mut p1 = CachedPeer::new(
+            ant_quic::PeerId([1u8; 32]),
+            vec![v4, v6],
+            PeerSource::Connection,
+        );
+        p1.capabilities
+            .record_direct_observation(v4, std::time::SystemTime::now());
+        p1.stats = ConnectionStats {
+            success_count: 3,
+            failure_count: 0,
+            ..ConnectionStats::default()
+        };
+        p1.quality_score = 0.9;
+
+        // Peer 2: IPv4-only, untested hint.
+        let mut p2 = CachedPeer::new(
+            ant_quic::PeerId([2u8; 32]),
+            vec!["198.51.100.20:5483".parse().unwrap()],
+            PeerSource::Merge,
+        );
+        p2.quality_score = 0.5;
+
+        // Peer 3: IPv6-only, tested, not relay.
+        let mut p3 = CachedPeer::new(
+            ant_quic::PeerId([3u8; 32]),
+            vec!["[2001:db8::30]:5483".parse().unwrap()],
+            PeerSource::Connection,
+        );
+        p3.stats.failure_count = 1;
+        p3.quality_score = 0.4;
+
+        let json =
+            bootstrap_cache_stats_json(1, vec!["PeerId(01)".to_string()], Some(&[p1, p2, p3]));
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["connection_count"], 1);
+        assert_eq!(json["cache_enabled"], true);
+        assert_eq!(json["total_peers"], 3);
+        assert_eq!(json["verified_direct_peers"], 1);
+        assert_eq!(json["relay_peers"], 1);
+        assert_eq!(json["coordinator_peers"], 1);
+        assert_eq!(json["dual_stack_relay_peers"], 1);
+        assert_eq!(json["ipv4_peers"], 2);
+        assert_eq!(json["ipv6_peers"], 2);
+        assert_eq!(json["dual_stack_peers"], 1);
+        assert_eq!(json["untested_peers"], 1);
+        assert_eq!(json["average_quality"], 0.6);
+    }
+}

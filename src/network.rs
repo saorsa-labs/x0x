@@ -41,7 +41,10 @@ pub use self::stream::{StreamRecv, StreamSend};
 // `NetworkNode`s always run on QUIC.
 pub(crate) mod sim;
 
-use ant_quic::{bootstrap_cache::PeerCapabilities, Node, NodeConfig, TransportAddr};
+use ant_quic::{
+    bootstrap_cache::{CachedPeer, PeerCapabilities, PeerSource},
+    Node, NodeConfig, TransportAddr,
+};
 use bytes::Bytes;
 use saorsa_gossip_transport::{AuthenticatedSession, GossipStreamType};
 use serde::{Deserialize, Serialize};
@@ -1411,6 +1414,146 @@ pub fn normalize_v4_mapped_addr(addr: SocketAddr) -> SocketAddr {
         },
         v4 => v4,
     }
+}
+
+const MAX_CACHE_ADDRESSES: usize = 10;
+const MAX_HINT_ADDRESSES: usize = 6;
+
+/// Merge addresses into a bootstrap cache entry without overwriting
+/// capabilities, stats, tokens, or reachability evidence already gathered
+/// by ant-quic's `observe_direct_reachability` / `observe_inbound_peer_address`.
+/// A new entry is created only when no row exists for `peer_id`.
+///
+/// `PeerSource::Connection` addresses are connection-proven and move to the
+/// front of the address list (capped at 10). `PeerSource::Merge` addresses
+/// are gossip/presence hints and only fill up to 6 slots, reserving room
+/// for connection-proven addresses; they never refresh `last_seen`.
+pub(crate) async fn merge_peer_addresses_in_cache(
+    cache: &ant_quic::BootstrapCache,
+    peer_id: AntPeerId,
+    addrs: Vec<SocketAddr>,
+    source: PeerSource,
+) {
+    let mut seen = Vec::with_capacity(addrs.len());
+    for addr in addrs.into_iter().map(normalize_v4_mapped_addr) {
+        if !seen.contains(&addr) {
+            seen.push(addr);
+        }
+    }
+    let addrs = seen;
+    if addrs.is_empty() {
+        return;
+    }
+    if let Some(mut existing) = cache.get_peer(&peer_id).await {
+        match source {
+            PeerSource::Connection => {
+                let mut merged = Vec::with_capacity(MAX_CACHE_ADDRESSES);
+                for addr in &addrs {
+                    if !merged.contains(addr) {
+                        merged.push(*addr);
+                    }
+                }
+                for addr in &existing.addresses {
+                    if !merged.contains(addr) {
+                        merged.push(*addr);
+                    }
+                }
+                merged.truncate(MAX_CACHE_ADDRESSES);
+                existing.addresses = merged;
+                if existing.source == PeerSource::Merge {
+                    existing.source = PeerSource::Connection;
+                }
+                existing.last_seen = std::time::SystemTime::now();
+            }
+            _ => {
+                let mut added = false;
+                for addr in &addrs {
+                    if existing.addresses.len() >= MAX_HINT_ADDRESSES {
+                        break;
+                    }
+                    if !existing.addresses.contains(addr) {
+                        existing.addresses.push(*addr);
+                        added = true;
+                    }
+                }
+                if !added {
+                    return;
+                }
+            }
+        }
+        cache.upsert(existing).await;
+    } else {
+        let cap = match source {
+            PeerSource::Connection => MAX_CACHE_ADDRESSES,
+            _ => MAX_HINT_ADDRESSES,
+        };
+        let mut capped = addrs;
+        capped.truncate(cap);
+        cache.upsert(CachedPeer::new(peer_id, capped, source)).await;
+    }
+}
+
+/// Whether the background feeler task should probe a cached peer on this tick.
+/// Skips when offline (`connection_count == 0`) or within two slots of the
+/// connection pool limit (`configured_max == 0` maps to `DEFAULT_MAX_CONNECTIONS`).
+pub(crate) fn feeler_should_run(connection_count: usize, configured_max: u32) -> bool {
+    if connection_count == 0 {
+        return false;
+    }
+    let max = if configured_max == 0 {
+        DEFAULT_MAX_CONNECTIONS as usize
+    } else {
+        configured_max as usize
+    };
+    connection_count < max.saturating_sub(2)
+}
+
+/// Select a candidate peer from the bootstrap cache for background feeler
+/// verification. Sorted by quality_score ascending so the weakest cached
+/// peer is verified first.
+pub(crate) fn select_feeler_peer(
+    peers: &[CachedPeer],
+    own_id: &AntPeerId,
+    connected: &[AntPeerId],
+    pins: &[SeedPeerPin],
+    recently_probed: &std::collections::HashSet<AntPeerId>,
+    is_suppressed: impl Fn([u8; 32]) -> bool,
+) -> Option<CachedPeer> {
+    let mut candidates: Vec<&CachedPeer> = peers
+        .iter()
+        .filter(|p| {
+            if p.peer_id == *own_id || connected.contains(&p.peer_id) {
+                return false;
+            }
+            if recently_probed.contains(&p.peer_id) || is_suppressed(p.peer_id.0) {
+                return false;
+            }
+            if !p.capabilities.reachable_addresses.is_empty() {
+                return false;
+            }
+            let addrs = p.preferred_addresses();
+            if !addrs.iter().any(|a| crate::is_publicly_advertisable(*a)) {
+                return false;
+            }
+            if p.stats.failure_count > p.stats.success_count.saturating_mul(2) {
+                return false;
+            }
+            let all_pin_mismatch = !addrs.is_empty()
+                && addrs.iter().all(|a| {
+                    matches!(
+                        seed_pin_gate_in(pins, *a, p.peer_id.0),
+                        SeedPinVerdict::Mismatch { .. }
+                    )
+                });
+            !all_pin_mismatch
+        })
+        .collect();
+    candidates.sort_by(|a, b| {
+        a.quality_score
+            .partial_cmp(&b.quality_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.first().map(|p| (*p).clone())
 }
 
 /// (#1380 RC5) The pure core of [`NetworkNode::seed_reachability`]:
@@ -2967,6 +3110,11 @@ pub struct NetworkNode {
     /// churning an LRU eviction, or ignoring an operator teardown. See
     /// [`DisconnectReason`] and [`NetworkNode::is_reconnect_suppressed`].
     reconnect_suppressions: Arc<Mutex<HashMap<[u8; 32], ReconnectSuppression>>>,
+    /// Short-lived markers for connections closed intentionally by the
+    /// background feeler probe so the `PeerLifecycleEvent::Closed` watcher
+    /// skips proactive `schedule_reconnect` without writing a suppression
+    /// tombstone that would block demand dials, inbound connections, or gossip.
+    feeler_probe_closes: Arc<Mutex<HashMap<[u8; 32], Instant>>>,
     /// #1112: live seed-pin rejections, scoped to the address that
     /// mismatched (never the whole identity) and expiring after
     /// [`SEED_PIN_REJECTION_TTL`] — a bounded backoff, not a
@@ -3463,6 +3611,7 @@ impl NetworkNode {
             #[cfg(test)]
             one_sided_probe_pause: Arc::new(Mutex::new(Duration::ZERO)),
             reconnect_suppressions: Arc::new(Mutex::new(HashMap::new())),
+            feeler_probe_closes: Arc::new(Mutex::new(HashMap::new())),
             seed_pin_rejections: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -4998,15 +5147,9 @@ impl NetworkNode {
             let (selected_addr, _) = self.connect_peer_with_addrs(peer_id, Vec::new()).await?;
             return Ok(selected_addr);
         };
-        // cached addresses observed as mapped-v6 wedge sends with
-        // "No route to host" on hosts whose mapped-v6 egress is refused
-        // (durable fix ant-quic#269).
-        //
-        // #1112 (round 22, Codex P2: a mismatching cached address must
-        // not cost the row its valid siblings): candidates the pin
-        // verdict refuses are skipped BEFORE the dial — the loop falls
-        // through to the row's next address instead of socketing the
-        // rejected pair. Dormant while no pin row exists.
+        // #1112: pin-mismatched addresses are skipped before the dial;
+        // mapped-v6 normalized (ant-quic#269). Individual sibling
+        // fallback runs when the multi-addr dial fails.
         let candidate_addrs: Vec<SocketAddr> = cached_peer
             .preferred_addresses()
             .into_iter()
@@ -5018,22 +5161,38 @@ impl NetworkNode {
                 )
             })
             .collect();
-        for addr in &candidate_addrs {
-            match self.connect_peer_with_addrs(peer_id, vec![*addr]).await {
+        if !candidate_addrs.is_empty() {
+            match self
+                .connect_peer_with_addrs(peer_id, candidate_addrs.clone())
+                .await
+            {
                 Ok((selected_addr, connected_peer)) if connected_peer == peer_id => {
-                    return Ok(selected_addr)
+                    return Ok(selected_addr);
                 }
                 Ok((_, connected_peer)) => {
                     warn!(
-                        "Cached address {} for peer {:?} resolved to unexpected peer {:?}",
-                        addr, peer_id, connected_peer
+                        "Cached addresses for peer {:?} resolved to unexpected peer {:?}",
+                        peer_id, connected_peer
                     );
                 }
                 Err(e) => {
                     debug!(
-                        "Cached dial to peer {:?} at {} failed: {}",
-                        peer_id, addr, e
+                        "Cached dial to peer {:?} via {} addresses failed: {}",
+                        peer_id,
+                        candidate_addrs.len(),
+                        e
                     );
+                }
+            }
+            if candidate_addrs.len() > 1 {
+                for &addr in &candidate_addrs {
+                    if let Ok((selected_addr, connected_peer)) =
+                        self.connect_peer_with_addrs(peer_id, vec![addr]).await
+                    {
+                        if connected_peer == peer_id {
+                            return Ok(selected_addr);
+                        }
+                    }
                 }
             }
         }
@@ -5156,10 +5315,16 @@ impl NetworkNode {
                 // frame guard.
                 self.note_observed_connection(&node, &peer_conn.peer_id, addr);
                 if let Some(ref cache) = self.bootstrap_cache {
+                    merge_peer_addresses_in_cache(
+                        cache,
+                        peer_conn.peer_id,
+                        vec![addr],
+                        PeerSource::Connection,
+                    )
+                    .await;
                     cache
-                        .add_from_connection(peer_conn.peer_id, vec![addr], None)
+                        .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                         .await;
-                    cache.record_success(&peer_conn.peer_id, rtt_ms).await;
                 }
                 self.emit_event(NetworkEvent::PeerConnected {
                     peer_id: peer_conn.peer_id.0,
@@ -5434,10 +5599,16 @@ impl NetworkNode {
         // guard — id-based dials never pass the address-dial seam.
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
         if let Some(ref cache) = self.bootstrap_cache {
+            merge_peer_addresses_in_cache(
+                cache,
+                peer_conn.peer_id,
+                vec![addr],
+                PeerSource::Connection,
+            )
+            .await;
             cache
-                .add_from_connection(peer_conn.peer_id, vec![addr], None)
+                .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                 .await;
-            cache.record_success(&peer_conn.peer_id, rtt_ms).await;
         }
 
         self.emit_event(NetworkEvent::PeerConnected {
@@ -5598,10 +5769,16 @@ impl NetworkNode {
         // guard — id-based dials never pass the address-dial seam.
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
         if let Some(ref cache) = self.bootstrap_cache {
+            merge_peer_addresses_in_cache(
+                cache,
+                peer_conn.peer_id,
+                vec![addr],
+                PeerSource::Connection,
+            )
+            .await;
             cache
-                .add_from_connection(peer_conn.peer_id, vec![addr], None)
+                .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                 .await;
-            cache.record_success(&peer_conn.peer_id, rtt_ms).await;
         }
 
         self.emit_event(NetworkEvent::PeerConnected {
@@ -5694,6 +5871,46 @@ impl NetworkNode {
         self.connection_pool.record_disconnected(peer_id);
 
         Ok(())
+    }
+
+    /// Close a transient connection opened solely by the background feeler
+    /// probe.
+    ///
+    /// Unlike [`Self::disconnect_with_reason`] with `PoolEviction` or `Admin`,
+    /// this writes **no** reconnect-suppression tombstone — so immediate demand
+    /// dials, inbound connections, gossip frames, and auto-connect continue to
+    /// work uninterrupted — while still marking the close so the lifecycle
+    /// `Closed` watcher does not immediately schedule a proactive redial.
+    pub(crate) async fn disconnect_feeler_probe(&self, peer_id: &AntPeerId) -> NetworkResult<()> {
+        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
+        if let Ok(mut map) = self.feeler_probe_closes.lock() {
+            let now = Instant::now();
+            map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
+            map.insert(peer_id.0, now);
+        }
+
+        let node = self.require_node().await?;
+        let res = node
+            .disconnect(peer_id)
+            .await
+            .map_err(|e| NetworkError::ConnectionFailed(e.to_string()));
+        self.connection_pool.record_disconnected(peer_id);
+        res
+    }
+
+    /// Consume a pending feeler-probe close marker for `peer_id`.
+    ///
+    /// Returns `true` once if the peer was closed by [`Self::disconnect_feeler_probe`]
+    /// within the last 15 seconds, suppressing only the resulting proactive
+    /// `schedule_reconnect` trigger.
+    pub(crate) fn take_feeler_probe_close(&self, peer_id: [u8; 32]) -> bool {
+        const FEELER_CLOSE_WINDOW: Duration = Duration::from_secs(15);
+        let Ok(mut map) = self.feeler_probe_closes.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        map.retain(|_, when| now.duration_since(*when) < FEELER_CLOSE_WINDOW);
+        map.remove(&peer_id).is_some()
     }
 
     /// Record a reconnect-suppression tombstone for `peer_id`.
@@ -8093,9 +8310,13 @@ impl NetworkNode {
                                 .await;
                                 continue;
                             }
-                            cache
-                                .add_from_connection(peer_conn.peer_id, vec![addr], None)
-                                .await;
+                            merge_peer_addresses_in_cache(
+                                cache,
+                                peer_conn.peer_id,
+                                vec![addr],
+                                PeerSource::Connection,
+                            )
+                            .await;
                             if reconnect_suppression_is_live(
                                 reconnect_suppressions.as_ref(),
                                 peer_conn.peer_id.0,
@@ -8109,7 +8330,6 @@ impl NetworkNode {
                                 .await;
                                 continue;
                             }
-                            cache.record_success(&peer_conn.peer_id, 0).await;
                         }
                         let addr =
                             addr.unwrap_or_else(|| std::net::SocketAddr::from(([0, 0, 0, 0], 0)));
@@ -16715,5 +16935,597 @@ mod identity_before_bookkeeping_tests {
             Err(tokio::sync::broadcast::error::TryRecvError::Closed) => {}
             Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod feeler_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ant_quic::bootstrap_cache::{ConnectionStats, PeerCapabilities, PeerSource};
+
+    fn peer(byte: u8) -> AntPeerId {
+        ant_quic::PeerId([byte; 32])
+    }
+
+    fn global_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            port,
+        )
+    }
+
+    fn local_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+            port,
+        )
+    }
+
+    fn make_peer(
+        id: u8,
+        addrs: Vec<SocketAddr>,
+        stats: ConnectionStats,
+        caps: PeerCapabilities,
+    ) -> CachedPeer {
+        let mut p = CachedPeer::new(peer(id), addrs, PeerSource::Connection);
+        p.stats = stats;
+        p.capabilities = caps;
+        p
+    }
+
+    #[test]
+    fn select_feeler_skips_self() {
+        let own = peer(1);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_skips_connected() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[peer(1)], &[], &empty, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_skips_already_verified() {
+        let own = peer(0);
+        let mut caps = PeerCapabilities::default();
+        caps.record_direct_observation(global_addr(5483), std::time::SystemTime::now());
+        let p = make_peer(1, vec![global_addr(5483)], ConnectionStats::default(), caps);
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_skips_no_global_addr() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![local_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_skips_failure_backoff() {
+        let own = peer(0);
+        let stats = ConnectionStats {
+            success_count: 1,
+            failure_count: 3,
+            ..ConnectionStats::default()
+        };
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            stats,
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_allows_balanced_failures() {
+        let own = peer(0);
+        let stats = ConnectionStats {
+            success_count: 2,
+            failure_count: 4,
+            ..ConnectionStats::default()
+        };
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            stats,
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false).is_some());
+    }
+
+    #[test]
+    fn select_feeler_picks_lowest_quality() {
+        let own = peer(0);
+        let mut a = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        a.quality_score = 0.9;
+        let mut b = make_peer(
+            2,
+            vec![global_addr(5484)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        b.quality_score = 0.1;
+        let empty = std::collections::HashSet::new();
+        let result = select_feeler_peer(&[a, b], &own, &[], &[], &empty, |_| false).unwrap();
+        assert_eq!(result.peer_id, peer(2));
+    }
+
+    #[test]
+    fn select_feeler_eligible_peer_returned() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        let result = select_feeler_peer(&[p], &own, &[], &[], &empty, |_| false);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().peer_id, peer(1));
+    }
+
+    #[test]
+    fn select_feeler_skips_recently_probed() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let mut probed = std::collections::HashSet::new();
+        probed.insert(peer(1));
+        assert!(select_feeler_peer(&[p], &own, &[], &[], &probed, |_| false).is_none());
+    }
+
+    #[test]
+    fn select_feeler_skips_suppressed_peer() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        let empty = std::collections::HashSet::new();
+        assert!(
+            select_feeler_peer(&[p], &own, &[], &[], &empty, |id| id == [1u8; 32]).is_none(),
+            "reconnect-suppressed peer must be excluded from feeler selection"
+        );
+    }
+
+    #[test]
+    fn select_feeler_skips_pin_mismatched_peer() {
+        let own = peer(0);
+        let p = make_peer(
+            1,
+            vec![global_addr(5483)],
+            ConnectionStats::default(),
+            PeerCapabilities::default(),
+        );
+        const EXPECTED_OTHER: [u8; 32] = [9u8; 32];
+        const EXPECTED_SLICE: &[&[u8; 32]] = &[&EXPECTED_OTHER];
+        let pins = [SeedPeerPin {
+            addr: "1.2.3.4:5483",
+            expected_peer_ids: EXPECTED_SLICE,
+        }];
+        let empty = std::collections::HashSet::new();
+        assert!(
+            select_feeler_peer(&[p], &own, &[], &pins, &empty, |_| false).is_none(),
+            "peer whose addresses all fail the seed pin check must be skipped"
+        );
+    }
+
+    #[test]
+    fn feeler_should_run_respects_offline_default_max_and_headroom() {
+        assert!(!feeler_should_run(0, 0), "offline node must skip feeler");
+        assert!(!feeler_should_run(0, 32), "offline node must skip feeler");
+        assert!(
+            feeler_should_run(1, 0),
+            "configured_max == 0 must map to DEFAULT_MAX_CONNECTIONS"
+        );
+        assert!(feeler_should_run(
+            (DEFAULT_MAX_CONNECTIONS as usize).saturating_sub(3),
+            0
+        ));
+        assert!(!feeler_should_run(
+            (DEFAULT_MAX_CONNECTIONS as usize).saturating_sub(2),
+            0
+        ));
+        assert!(feeler_should_run(7, 10));
+        assert!(!feeler_should_run(8, 10));
+    }
+}
+
+#[cfg(test)]
+mod merge_peer_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use ant_quic::bootstrap_cache::PeerSource;
+
+    fn peer(byte: u8) -> AntPeerId {
+        ant_quic::PeerId([byte; 32])
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 2, 3, 4)),
+            port,
+        )
+    }
+
+    fn v6_addr(port: u16) -> SocketAddr {
+        SocketAddr::new(
+            std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            port,
+        )
+    }
+
+    async fn open_cache() -> ant_quic::BootstrapCache {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ant_quic::BootstrapCacheConfig::builder()
+            .cache_dir(dir.path().join("peers"))
+            .min_peers_to_save(0)
+            .persist(false)
+            .build();
+        ant_quic::BootstrapCache::open(cfg).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn connection_moves_newest_to_front() {
+        let cache = open_cache().await;
+        let pid = peer(1);
+        merge_peer_addresses_in_cache(
+            &cache,
+            pid,
+            vec![addr(1000), addr(1001)],
+            PeerSource::Connection,
+        )
+        .await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(p.addresses[0], addr(1000));
+
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(2000)], PeerSource::Connection).await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(p.addresses[0], addr(2000));
+        assert!(p.addresses.contains(&addr(1000)));
+        assert!(p.addresses.contains(&addr(1001)));
+    }
+
+    #[tokio::test]
+    async fn connection_caps_at_10() {
+        let cache = open_cache().await;
+        let pid = peer(2);
+        let addrs: Vec<SocketAddr> = (0..12).map(|i| addr(3000 + i)).collect();
+        merge_peer_addresses_in_cache(&cache, pid, addrs, PeerSource::Connection).await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert!(p.addresses.len() <= MAX_CACHE_ADDRESSES);
+    }
+
+    #[tokio::test]
+    async fn merge_hint_respects_sub_cap() {
+        let cache = open_cache().await;
+        let pid = peer(3);
+        let addrs: Vec<SocketAddr> = (0..10).map(|i| addr(4000 + i)).collect();
+        merge_peer_addresses_in_cache(&cache, pid, addrs, PeerSource::Merge).await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert!(p.addresses.len() <= MAX_HINT_ADDRESSES);
+    }
+
+    #[tokio::test]
+    async fn merge_does_not_bump_last_seen() {
+        let cache = open_cache().await;
+        let pid = peer(4);
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(5000)], PeerSource::Connection).await;
+        let p1 = cache.get_peer(&pid).await.unwrap();
+        let ts1 = p1.last_seen;
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(5001)], PeerSource::Merge).await;
+        let p2 = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(p2.last_seen, ts1, "Merge must not bump last_seen");
+        assert!(p2.addresses.contains(&addr(5001)));
+    }
+
+    #[tokio::test]
+    async fn merge_preserves_stats_and_token() {
+        let cache = open_cache().await;
+        let pid = peer(5);
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(6000)], PeerSource::Connection).await;
+        {
+            let mut p = cache.get_peer(&pid).await.unwrap();
+            p.stats.success_count = 42;
+            p.stats.failure_count = 7;
+            p.token = Some(vec![0xAB, 0xCD]);
+            cache.upsert(p).await;
+        }
+
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(6001)], PeerSource::Connection).await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(p.stats.success_count, 42);
+        assert_eq!(p.stats.failure_count, 7);
+        assert_eq!(p.token, Some(vec![0xAB, 0xCD]));
+    }
+
+    #[tokio::test]
+    async fn dual_stack_accumulates() {
+        let cache = open_cache().await;
+        let pid = peer(6);
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(7000)], PeerSource::Connection).await;
+        merge_peer_addresses_in_cache(&cache, pid, vec![v6_addr(7000)], PeerSource::Connection)
+            .await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert!(p.addresses.contains(&addr(7000)));
+        assert!(p.addresses.contains(&v6_addr(7000)));
+    }
+
+    #[tokio::test]
+    async fn new_row_merge_capped() {
+        let cache = open_cache().await;
+        let pid = peer(7);
+        let addrs: Vec<SocketAddr> = (0..20).map(|i| addr(8000 + i)).collect();
+        merge_peer_addresses_in_cache(&cache, pid, addrs, PeerSource::Merge).await;
+        let p = cache.get_peer(&pid).await.unwrap();
+        assert!(p.addresses.len() <= MAX_HINT_ADDRESSES);
+    }
+
+    #[tokio::test]
+    async fn merge_preserves_reachability_and_relay_capabilities() {
+        let cache = open_cache().await;
+        let pid = peer(8);
+        let direct_v4: SocketAddr = "203.0.113.8:443".parse().unwrap();
+        cache.observe_direct_reachability(pid, direct_v4).await;
+        let before = cache.get_peer(&pid).await.unwrap();
+        assert!(before.capabilities.supports_relay);
+        assert!(before.capabilities.supports_coordination);
+        assert!(!before.capabilities.reachable_addresses.is_empty());
+
+        merge_peer_addresses_in_cache(&cache, pid, vec![v6_addr(443)], PeerSource::Merge).await;
+        merge_peer_addresses_in_cache(&cache, pid, vec![direct_v4], PeerSource::Connection).await;
+
+        let after = cache.get_peer(&pid).await.unwrap();
+        assert!(after.capabilities.supports_relay);
+        assert!(after.capabilities.supports_coordination);
+        assert!(!after.capabilities.reachable_addresses.is_empty());
+        assert!(after.addresses.contains(&direct_v4));
+        assert!(after.addresses.contains(&v6_addr(443)));
+    }
+
+    #[tokio::test]
+    async fn connection_upgrades_merge_source() {
+        let cache = open_cache().await;
+        let pid = peer(9);
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(9000)], PeerSource::Merge).await;
+        assert_eq!(
+            cache.get_peer(&pid).await.unwrap().source,
+            PeerSource::Merge
+        );
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(9001)], PeerSource::Connection).await;
+        assert_eq!(
+            cache.get_peer(&pid).await.unwrap().source,
+            PeerSource::Connection
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_cached_peer_sibling_fallback_rejects_impostor_and_reaches_target() {
+        let a_fake_allowlist: std::collections::HashSet<[u8; 32]> =
+            std::iter::once([0xFFu8; 32]).collect();
+        let config_a = NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            inbound_allowlist: a_fake_allowlist,
+            mdns_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let config_impostor = NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let config_target = NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            ..NetworkConfig::default()
+        };
+
+        let cache_dir_a = tempfile::tempdir().unwrap();
+        let cache_config_a = ant_quic::BootstrapCacheConfig::builder()
+            .cache_dir(cache_dir_a.path().join("peers"))
+            .min_peers_to_save(0)
+            .persist(false)
+            .build();
+
+        let node_a = NetworkNode::new(config_a, Some(cache_config_a), None)
+            .await
+            .unwrap();
+        let impostor = NetworkNode::new(config_impostor, None, None).await.unwrap();
+        let target = NetworkNode::new(config_target, None, None).await.unwrap();
+
+        let impostor_addr: SocketAddr =
+            format!("127.0.0.1:{}", impostor.bound_addr().await.unwrap().port())
+                .parse()
+                .unwrap();
+        let target_addr: SocketAddr =
+            format!("127.0.0.1:{}", target.bound_addr().await.unwrap().port())
+                .parse()
+                .unwrap();
+        let target_id = target.peer_id();
+        let impostor_id = impostor.peer_id();
+
+        // Populate cache for target with [impostor_addr, target_addr]: the
+        // first address belongs to a different peer identity.
+        let bc = node_a.bootstrap_cache().unwrap();
+        merge_peer_addresses_in_cache(
+            &bc,
+            target_id,
+            vec![impostor_addr, target_addr],
+            PeerSource::Connection,
+        )
+        .await;
+
+        let selected = node_a
+            .connect_cached_peer(target_id)
+            .await
+            .expect("sibling fallback must reach valid target address");
+        assert_eq!(selected, target_addr);
+        assert!(node_a.is_connected(&target_id).await);
+        assert!(
+            !node_a.is_connected(&impostor_id).await,
+            "impostor from stale first address must not remain connected"
+        );
+
+        let _ = node_a.shutdown().await;
+        let _ = impostor.shutdown().await;
+        let _ = target.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn merge_noop_does_not_overwrite_row() {
+        let cache = open_cache().await;
+        let pid = peer(10);
+        let initial: Vec<SocketAddr> = (0..MAX_HINT_ADDRESSES as u16)
+            .map(|i| addr(9100 + i))
+            .collect();
+        merge_peer_addresses_in_cache(&cache, pid, initial.clone(), PeerSource::Merge).await;
+        let before = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(before.addresses.len(), MAX_HINT_ADDRESSES);
+
+        // Re-merging an already-known address and merging a 7th address past
+        // the hint cap must both be no-ops leaving the row unchanged.
+        merge_peer_addresses_in_cache(&cache, pid, vec![initial[0]], PeerSource::Merge).await;
+        merge_peer_addresses_in_cache(&cache, pid, vec![addr(9999)], PeerSource::Merge).await;
+        let after = cache.get_peer(&pid).await.unwrap();
+        assert_eq!(after.addresses, before.addresses);
+        assert_eq!(after.last_seen, before.last_seen);
+        assert_eq!(after.source, before.source);
+    }
+
+    #[tokio::test]
+    async fn feeler_probe_disconnect_allows_immediate_outbound_and_inbound_reconnect() {
+        let node_a = NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let node_b = NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let a_addr: SocketAddr = format!("127.0.0.1:{}", node_a.bound_addr().await.unwrap().port())
+            .parse()
+            .unwrap();
+        let b_addr: SocketAddr = format!("127.0.0.1:{}", node_b.bound_addr().await.unwrap().port())
+            .parse()
+            .unwrap();
+        let a_id = node_a.peer_id();
+        let b_id = node_b.peer_id();
+
+        // Simulate a feeler probe from A -> B followed by disconnect_feeler_probe.
+        let (dialed_addr, connected_id) = node_a
+            .connect_peer_with_addrs(b_id, vec![b_addr])
+            .await
+            .expect("initial feeler probe dial must succeed");
+        assert_eq!(dialed_addr, b_addr);
+        assert_eq!(connected_id, b_id);
+
+        node_a
+            .disconnect_feeler_probe(&b_id)
+            .await
+            .expect("disconnect_feeler_probe must succeed");
+
+        assert!(
+            !node_a.is_reconnect_suppressed(b_id.0),
+            "feeler probe close must NOT write a reconnect-suppression tombstone"
+        );
+        assert!(
+            node_a.take_feeler_probe_close(b_id.0),
+            "one-shot feeler close marker must be set for the lifecycle Closed watcher"
+        );
+        assert!(
+            !node_a.take_feeler_probe_close(b_id.0),
+            "feeler close marker must be consumed on first take"
+        );
+
+        // Immediate outbound demand dial A -> B must succeed without any 120s blackout.
+        let redialed = node_a
+            .connect_addr(b_addr)
+            .await
+            .expect("immediate outbound demand dial after feeler probe must succeed");
+        assert_eq!(redialed, b_id);
+
+        // Close via feeler probe again and verify an immediate INBOUND dial B -> A succeeds.
+        node_a
+            .disconnect_feeler_probe(&b_id)
+            .await
+            .expect("second disconnect_feeler_probe must succeed");
+        let _ = node_b.disconnect(&a_id).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let inbound = node_b
+            .connect_addr(a_addr)
+            .await
+            .expect("immediate inbound connection after feeler probe must succeed");
+        assert_eq!(inbound, a_id);
+        assert!(
+            !node_a.is_reconnect_suppressed(b_id.0),
+            "inbound peer must remain unsuppressed"
+        );
+
+        let _ = node_a.shutdown().await;
+        let _ = node_b.shutdown().await;
     }
 }

@@ -407,7 +407,7 @@ pub enum PresenceEvent {
 ///
 /// When the presence event loop receives a beacon from a peer that includes
 /// address hints, those addresses are fed back into the ant-quic bootstrap
-/// cache via [`ant_quic::BootstrapCache::add_from_connection`].  This ensures
+/// cache via `network::merge_peer_addresses_in_cache`.  This ensures
 /// the addresses are available for future NAT traversal even before a direct
 /// QUIC connection has been established.
 ///
@@ -566,7 +566,7 @@ impl PresenceWrapper {
     /// Additionally, for each newly-seen peer:
     /// - Inter-arrival statistics are updated in the internal `peer_stats` map.
     /// - Address hints are fed into the bootstrap cache (if configured) via
-    ///   [`ant_quic::BootstrapCache::add_from_connection`].
+    ///   `network::merge_peer_addresses_in_cache` (with self-exclusion).
     ///
     /// PeerIds are resolved to [`AgentId`]s using the identity discovery cache.
     /// Peers that cannot be resolved are emitted using an `AgentId` derived from
@@ -626,8 +626,16 @@ impl PresenceWrapper {
                     if let Some(ref bc) = bootstrap_cache {
                         if !socket_addrs.is_empty() {
                             let ant_peer_id = ant_quic::PeerId(*peer.as_bytes());
-                            bc.add_from_connection(ant_peer_id, socket_addrs.clone(), None)
+                            let own_peer_id = network.peer_id();
+                            if ant_peer_id != own_peer_id {
+                                crate::network::merge_peer_addresses_in_cache(
+                                    bc,
+                                    ant_peer_id,
+                                    socket_addrs.clone(),
+                                    ant_quic::PeerSource::Merge,
+                                )
                                 .await;
+                            }
                         }
                     }
 
