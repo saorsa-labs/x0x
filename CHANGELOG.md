@@ -4,6 +4,32 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-11-30
+
+### Added
+
+- **Real bootstrap cache diagnostics (`GET /network/bootstrap-cache` and `x0x network cache`, #2268, #2269).**
+  - Populates `cache_enabled`, `total_peers`, `verified_direct_peers` (`CachedPeer::is_verified_tried()`), `relay_peers`, `coordinator_peers`, `dual_stack_relay_peers`, `ipv4_peers`, `ipv6_peers`, `dual_stack_peers`, `untested_peers`, and `average_quality` from the live bootstrap cache.
+- **Background bootstrap-cache feeler verification (`src/lib.rs`, `src/network.rs`, #2268).**
+  - Adds an idempotent 120 s feeler loop with offline/headroom guard (`feeler_should_run`, mapping `max_connections == 0` to `DEFAULT_MAX_CONNECTIONS`), 30-minute bounded cooldown, reconnect-suppression and seed-pin mismatch exclusion, and `disconnect_feeler_probe` (closing transient probes without writing a suppression tombstone so immediate outbound demand dials and inbound connections continue uninterrupted while proactive `schedule_reconnect` stays quiet).
+- **Opt-in Wave 3/4 `[network]` transport knobs (`DaemonNetworkConfig`, `NetworkConfig`, `parse_relay_forward_mode`, #2269, A06 amendment).**
+  - Exposes `[network]` TOML keys `relay_forward_mode` (`"stream"` or `"hybrid"`, default `"stream"`), `auto_migrate` (default `false`), `standby_relay_failover` (default `false`), and `nat64_synthesis` (default `false`), validated at startup and plumbed into `ant_quic::NodeConfig::builder()`.
+
+### Fixed
+
+- **Non-destructive, atomic, eclipse-resistant bootstrap cache merging (#2268, #2269).**
+  - Eliminated all 16 production `add_from_connection` clobber call sites across `src/network.rs`, `src/lib.rs`, and `src/presence.rs` (including self-exclusion in presence enrichment), and removed 4 bogus `record_success(..., 1)` calls and the accept-loop `record_success(..., 0)` call so DM RTT estimates reflect real measured latencies.
+  - Routes proven connections to `ant-quic 0.34.0`'s atomic `BootstrapCache::add_from_connection` (front-inserts up to 10 addresses, preserves verified reachability/stats/tokens, upgrades `Merge -> Connection`) and gossip/presence hints to `BootstrapCache::add_unverified_hint` (typed IPv4 `/16` & IPv6 `/32` per-netgroup caps on insert and merge, 6-address hint sub-quota, `Tried`-preserving eviction, non-blocking BLAKE3 v2 persistence).
+- **Dual-stack multi-address dialing and staged Happy Eyeballs bootstrap (#2268).**
+  - `connect_cached_peer` dials all pin-checked candidate addresses in one `connect_peer_with_addrs` call with safe per-address `connect_peer_with_addrs` sibling fallback preserving `#302` identity-before-bookkeeping.
+  - `join_phase2_bootstrap` stages `:443` round 1 → immediate non-`:443` round 1 when `usable < min_connected` (preserving `#1321` admission gating) → retry rounds 2/3 using per-pinned-listener Happy Eyeballs racing (IPv6 with 250 ms stagger before IPv4) and clean `stop` cancellation.
+
+### Changed
+
+- **Adopt `ant-quic 0.34.0` and `saorsa-gossip 0.7.4` (#2269, A06 amendment).**
+  - Pins `ant-quic = "=0.34.0"` (dual-stack MASQUE relay server plumbing, Happy Eyeballs v2/v3 direct multi-candidate racing, Wave 3/4 `NodeConfig` knobs, eclipse-resistant non-blocking BLAKE3 v2 bootstrap cache / ADR-023) and all eleven `saorsa-gossip-*` crates at `=0.7.4`.
+  - Advances the `#501` controlled-load producer allowlist to crates.io `saorsa-gossip-pubsub 0.7.4` (`ccc34cd64d4475170dffb845a45b264ebeb2163d13d6ca172251f6c5019ba821`) and refuses superseded `0.7.3`.
+
 ## [0.56.0] - 2026-11-29
 
 ### Added
