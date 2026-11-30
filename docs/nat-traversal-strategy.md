@@ -77,19 +77,33 @@ The distinction between `Direct` and `Coordinated` outcomes is informational —
 
 ## Bootstrap Cache Enrichment
 
-Successful connections enrich the bootstrap cache:
+Successful connections enrich the bootstrap cache through atomic non-destructive merges (`add_from_connection`), preserving existing addresses; peers proven by an outbound-verified direct dial (`observe_direct_reachability`) are promoted to `Tried`. Unverified gossip and presence hints use `add_unverified_hint`, which enforces per-netgroup caps (IPv4 `/16` and IPv6 `/32`) and never evicts a `Tried` peer in favour of an unverified hint.
 
 ```rust
 bc.add_from_connection(peer_id, vec![addr], None).await;
 ```
 
-This improves future peer discovery quality scoring so that well-connected addresses are preferred in subsequent restarts.
+This keeps well-connected addresses preferred across cold restarts even without reachable bootstrap seeds.
 
 ## Relay and Coordinator Roles
 
 The `is_relay` and `is_coordinator` fields in announcements are informational only: no hint, join or selection path reads them (David's 20 Oct 2026 #1112 ruling, confirmed 22 Oct 2026, which replaces ADR 0071's community flag tiers). Coordinator and relay assistance comes from the operator tier — peers observed on a direct path from a compiled-in seed listener address — and from `ant-quic`'s deployment-configured bootstrap cache, not from self-assertion.
 
-These roles are set by `ant-quic`'s internal node status. x0x controls one input: `relay_service_enabled` turns MASQUE relay serving on or off (on for a `Full` daemon and off for a `Leaf` daemon unless the x0xd TOML key sets it; #1642).
+These roles are set by `ant-quic`'s internal node status. At the top level, `relay_service_enabled` turns MASQUE relay serving on or off (on for a `Full` daemon and off for a `Leaf` daemon unless the x0xd TOML key sets it; #1642).
+
+## Transport Tuning (`[network]`)
+
+Operators can opt in to additional `ant-quic` transport behaviour under `[network]` in the daemon TOML:
+
+| Key | Type | Default | Behaviour |
+|---|---|---|---|
+| `max_upload_mbps` | float (`0.0` or `0.01..=100000.0`) | `3.0` on Leaf, unset (measure-only) on Full | Caps outbound daemon traffic across four priority classes; `0.0` disables enforcement. |
+| `relay_forward_mode` | `"stream"` \| `"hybrid"` | `"stream"` | Sets the MASQUE relay forwarding mode. Any other string fails daemon startup. |
+| `auto_migrate` | bool | `false` | Enables automatic migration from a relayed path to a direct path when direct reachability succeeds. |
+| `standby_relay_failover` | bool | `false` | Enables standby MASQUE relay failover when the active relay degrades. |
+| `nat64_synthesis` | bool | `false` | Enables RFC 7050 / PREF64 NAT64 IPv4-to-IPv6 candidate synthesis on IPv6-only networks. |
+
+All four NAT/relay transport toggles default to their conservative setting (`"stream"` / `false`) until an operator opts in.
 
 ## NAT Type Population
 

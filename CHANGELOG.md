@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.57.1] - 2026-11-30
+
+### Documentation
+
+- **Document opt-in `[network]` TOML transport knobs and bootstrap cache semantics (`docs/skill/operations.md`, `docs/nat-traversal-strategy.md`, `docs/api-reference.md`).**
+  - Documents `[network]` keys `max_upload_mbps`, `relay_forward_mode`, `auto_migrate`, `standby_relay_failover`, and `nat64_synthesis`, plus atomic bootstrap cache enrichment and `verified_direct_peers` (`is_verified_tried()`).
+
+### Release
+
+- **Notarized macOS release artifacts.** Re-releases the `0.57.x` binaries under `v0.57.1` with Apple notarization restored after Apple Developer membership renewal, keeping `v0.57.0` artifacts immutable.
+
 ## [0.57.0] - 2026-11-30
 
 ### Added

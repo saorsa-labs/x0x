@@ -130,6 +130,13 @@ enabled = true                        # db at <data_dir>/history.db
 
 [gossip]                              # overlay tuning
 
+[network]                             # transport limits and opt-in NAT/relay tuning
+# max_upload_mbps = 3.0               # unset = 3.0 on Leaf, off on Full; 0.0 disables; 0.01..=100000.0
+# relay_forward_mode = "stream"       # "stream" (default) or "hybrid"; unknown values fail startup
+# auto_migrate = false                # opt-in automatic relay-to-direct path migration
+# standby_relay_failover = false      # opt-in standby MASQUE relay failover
+# nat64_synthesis = false             # opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis
+
 [peer_relay]                          # DM relay fallback (opt-in)
 enabled = false
 candidates = []                       # relay-candidate hex agent ids
