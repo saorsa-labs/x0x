@@ -4372,9 +4372,8 @@ async fn deferred_eager_retry_records_each_peer_frame_once() {
         "initial attempts are metered once at their encoded lengths"
     );
 
-    let msg_id = postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(&initial[0].1)
+    let msg_id = crate::network::upload_cap::decode_pubsub_message_header(&initial[0].1)
         .expect("initial EAGER header")
-        .0
         .msg_id;
     tokio::time::timeout(
         Duration::from_secs(2),
@@ -4426,9 +4425,8 @@ async fn deferred_eager_retry_records_each_peer_frame_once() {
 
     let mut attempts = Vec::new();
     for (index, (peer, frame)) in frames.iter().enumerate() {
-        let header = postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(frame)
-            .expect("EAGER header")
-            .0;
+        let header =
+            crate::network::upload_cap::decode_pubsub_message_header(frame).expect("EAGER header");
         assert_eq!(header.msg_id, msg_id, "retry carries the same message");
         attempts.push(EagerAttempt {
             peer: peer.to_bytes(),

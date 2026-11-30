@@ -746,17 +746,8 @@ fn dm_carrier_topics(sim: &Sim, labels: &[&str]) -> Result<Vec<[u8; 32]>> {
     Ok(topics)
 }
 
-/// The SG key-cache v3 wire marker before a pubsub frame's header.
-const SG_KEY_CACHE_V3_MARKER: &[u8] = b"\xffSGKC\x03";
-
-/// The topic ID and message ID of a pubsub lane write: one stream-type
-/// byte, the optional key-cache v3 marker, then the postcard
-/// `MessageHeader`. `None` when the header does not decode.
 fn pubsub_header(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
-    let frame = bytes.get(1..)?;
-    let frame = frame.strip_prefix(SG_KEY_CACHE_V3_MARKER).unwrap_or(frame);
-    let (header, _) =
-        postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(frame).ok()?;
+    let header = crate::network::upload_cap::decode_pubsub_message_header(bytes.get(1..)?)?;
     Some((header.topic.to_bytes(), header.msg_id))
 }
 
@@ -1308,4 +1299,70 @@ fn w3h_1356_red_s3_manual_reseat_recovers_forked_node() -> Result<()> {
         )
         .await
     })
+}
+
+#[test]
+fn pubsub_header_decodes_priority_hinted_v3_and_legacy_frames() -> Result<()> {
+    use crate::network::upload_cap::{
+        SG_CONTROL_BATCH_MARKER, SG_KEY_CACHE_V3_MARKER, SG_PRIORITY_HINT_MARKER,
+    };
+
+    let topic = saorsa_gossip_types::TopicId::from_entity(b"x0x/dm/v1/inbox/test");
+    let msg_id = [0xAB; 32];
+    let mut header =
+        saorsa_gossip_types::MessageHeader::new(topic, saorsa_gossip_types::MessageKind::Eager, 10);
+    header.msg_id = msg_id;
+    let encoded_header = postcard::to_stdvec(&header)?;
+    let stream_byte = saorsa_gossip_transport::GossipStreamType::PubSub.to_byte();
+
+    let legacy = [&[stream_byte][..], &encoded_header].concat();
+    assert_eq!(pubsub_header(&legacy), Some((topic.to_bytes(), msg_id)));
+
+    let v3 = [&[stream_byte][..], SG_KEY_CACHE_V3_MARKER, &encoded_header].concat();
+    assert_eq!(pubsub_header(&v3), Some((topic.to_bytes(), msg_id)));
+
+    for tag in [0u8, 2u8] {
+        let hinted_v3 = [
+            &[stream_byte][..],
+            SG_PRIORITY_HINT_MARKER,
+            &[tag],
+            SG_KEY_CACHE_V3_MARKER,
+            &encoded_header,
+        ]
+        .concat();
+        assert_eq!(pubsub_header(&hinted_v3), Some((topic.to_bytes(), msg_id)));
+
+        let hinted_legacy = [
+            &[stream_byte][..],
+            SG_PRIORITY_HINT_MARKER,
+            &[tag],
+            &encoded_header,
+        ]
+        .concat();
+        assert_eq!(
+            pubsub_header(&hinted_legacy),
+            Some((topic.to_bytes(), msg_id))
+        );
+
+        let hinted_batch = [
+            &[stream_byte][..],
+            SG_PRIORITY_HINT_MARKER,
+            &[tag],
+            SG_CONTROL_BATCH_MARKER,
+            &encoded_header,
+        ]
+        .concat();
+        assert_eq!(pubsub_header(&hinted_batch), None);
+    }
+
+    let bad_tag = [
+        &[stream_byte][..],
+        SG_PRIORITY_HINT_MARKER,
+        &[1u8],
+        SG_KEY_CACHE_V3_MARKER,
+        &encoded_header,
+    ]
+    .concat();
+    assert_eq!(pubsub_header(&bad_tag), None);
+    Ok(())
 }

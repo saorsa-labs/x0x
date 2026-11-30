@@ -22,6 +22,36 @@ use serde::{Deserialize, Serialize};
 
 use crate::gossip::ParticipationMode;
 
+pub(crate) const SG_PRIORITY_HINT_MARKER: &[u8] = b"\xffSGPH\x01";
+pub(crate) const SG_CONTROL_BATCH_MARKER: &[u8] = b"\xffSGCB\x01";
+pub(crate) const SG_KEY_CACHE_V3_MARKER: &[u8] = b"\xffSGKC\x03";
+
+pub(crate) fn strip_pubsub_priority_hint(frame: &[u8]) -> Option<&[u8]> {
+    let Some(rest) = frame.strip_prefix(SG_PRIORITY_HINT_MARKER) else {
+        return Some(frame);
+    };
+    let (&tag, inner) = rest.split_first()?;
+    if !matches!(tag, 0 | 2) || inner.starts_with(SG_PRIORITY_HINT_MARKER) {
+        return None;
+    }
+    Some(inner)
+}
+
+pub(crate) fn decode_pubsub_message_header(
+    frame: &[u8],
+) -> Option<saorsa_gossip_types::MessageHeader> {
+    let without_hint = strip_pubsub_priority_hint(frame)?;
+    if without_hint.starts_with(SG_CONTROL_BATCH_MARKER) {
+        return None;
+    }
+    let header_bytes = without_hint
+        .strip_prefix(SG_KEY_CACHE_V3_MARKER)
+        .unwrap_or(without_hint);
+    postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(header_bytes)
+        .ok()
+        .map(|(header, _)| header)
+}
+
 /// Default upload cap on Leaf nodes, in megabits per second.
 pub const DEFAULT_LEAF_MAX_UPLOAD_MBPS: f64 = 3.0;
 
@@ -665,19 +695,9 @@ impl UploadCap {
     /// priority-hint prefixed) by inspecting its `MessageHeader`.
     #[must_use]
     pub fn classify_pubsub_frame(&self, frame: &[u8]) -> UploadClass {
-        let without_hint = frame
-            .strip_prefix(b"\xffSGPH\x01")
-            .and_then(|rest| rest.get(1..))
-            .unwrap_or(frame);
-        if without_hint.starts_with(b"\xffSGCB\x01") {
-            return UploadClass::ForwardedGossip;
-        }
-        let header_bytes = without_hint
-            .strip_prefix(b"\xffSGKC\x03")
-            .unwrap_or(without_hint);
-        match postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(header_bytes) {
-            Ok((header, _)) => self.classify_pubsub_header(&header),
-            Err(_) => UploadClass::ForwardedGossip,
+        match decode_pubsub_message_header(frame) {
+            Some(header) => self.classify_pubsub_header(&header),
+            None => UploadClass::ForwardedGossip,
         }
     }
 
@@ -1231,5 +1251,60 @@ mod tests {
         assert!(leaf.fault().is_none());
         assert!(full.fault().is_none());
         assert!(full.status().sent_bytes.never_wait > 60_000_000);
+    }
+
+    #[test]
+    fn decode_pubsub_message_header_handles_priority_hint_v3_and_control_batch() {
+        let topic = TopicId::from_entity(b"x0x/dm/v1/inbox/peer");
+        let mut header = saorsa_gossip_types::MessageHeader::new(
+            topic,
+            saorsa_gossip_types::MessageKind::Eager,
+            10,
+        );
+        header.msg_id = [0x42; 32];
+        let legacy = postcard::to_stdvec(&header).expect("header encodes");
+
+        let mut v3 = SG_KEY_CACHE_V3_MARKER.to_vec();
+        v3.extend_from_slice(&legacy);
+
+        for tag in [0u8, 2u8] {
+            let mut hinted_legacy = SG_PRIORITY_HINT_MARKER.to_vec();
+            hinted_legacy.push(tag);
+            hinted_legacy.extend_from_slice(&legacy);
+            let decoded = decode_pubsub_message_header(&hinted_legacy).expect("hinted legacy");
+            assert_eq!(decoded.topic, topic);
+            assert_eq!(decoded.msg_id, [0x42; 32]);
+
+            let mut hinted_v3 = SG_PRIORITY_HINT_MARKER.to_vec();
+            hinted_v3.push(tag);
+            hinted_v3.extend_from_slice(&v3);
+            let decoded = decode_pubsub_message_header(&hinted_v3).expect("hinted v3");
+            assert_eq!(decoded.topic, topic);
+            assert_eq!(decoded.msg_id, [0x42; 32]);
+
+            let mut hinted_batch = SG_PRIORITY_HINT_MARKER.to_vec();
+            hinted_batch.push(tag);
+            hinted_batch.extend_from_slice(SG_CONTROL_BATCH_MARKER);
+            hinted_batch.extend_from_slice(&legacy);
+            assert!(decode_pubsub_message_header(&hinted_batch).is_none());
+        }
+
+        let mut invalid_tag = SG_PRIORITY_HINT_MARKER.to_vec();
+        invalid_tag.push(1);
+        invalid_tag.extend_from_slice(&v3);
+        assert!(decode_pubsub_message_header(&invalid_tag).is_none());
+
+        assert!(decode_pubsub_message_header(SG_PRIORITY_HINT_MARKER).is_none());
+
+        let mut nested = SG_PRIORITY_HINT_MARKER.to_vec();
+        nested.push(2);
+        nested.extend_from_slice(SG_PRIORITY_HINT_MARKER);
+        nested.push(2);
+        nested.extend_from_slice(&v3);
+        assert!(decode_pubsub_message_header(&nested).is_none());
+
+        let mut raw_batch = SG_CONTROL_BATCH_MARKER.to_vec();
+        raw_batch.extend_from_slice(&legacy);
+        assert!(decode_pubsub_message_header(&raw_batch).is_none());
     }
 }
