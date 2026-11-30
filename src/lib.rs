@@ -17744,6 +17744,7 @@ impl Agent {
             let dial_pins = network::dial_pin_table();
             let coordinator_addrs: Vec<std::net::SocketAddr> = coordinators
                 .iter()
+                .filter(|peer| peer.capabilities.supports_coordination)
                 .flat_map(|peer| {
                     cached_row_addresses_allowed(
                         dial_pins,
@@ -18565,9 +18566,16 @@ impl Agent {
         // and the live-session guards refuse that landing, and the dial
         // seam plus its bounded backoff refuse the address on any later
         // address dial.
+        let connected_ids: std::collections::HashSet<ant_quic::PeerId> =
+            network.connected_peers().await.into_iter().collect();
         let dial_pins = network::dial_pin_table();
         cached_peers.retain(|peer| {
-            !cached_row_fully_pinned_mismatch(dial_pins, &peer.peer_id, &peer.preferred_addresses())
+            !connected_ids.contains(&peer.peer_id)
+                && !cached_row_fully_pinned_mismatch(
+                    dial_pins,
+                    &peer.peer_id,
+                    &peer.preferred_addresses(),
+                )
         });
         if cached_peers.is_empty() || stop.is_cancelled() {
             return;
@@ -18853,9 +18861,65 @@ impl Agent {
         (succeeded, failed)
     }
 
-    /// Await the dial tasks of one `join_network` batch, in order. A
-    /// cancellation of `stop` aborts every task that has not finished and
-    /// ends the batch at once; it goes first when a result is also ready.
+    /// Await the dial tasks of one `join_network` batch. A cancellation of
+    /// `stop` aborts every task that has not finished and ends the batch at
+    /// once. When `grace_after_first_success` is set, once at least one dial
+    /// succeeds the remaining in-flight tasks get that grace window before
+    /// being aborted so unreachable siblings cannot stall startup.
+    async fn collect_join_dials_with_grace<S, F>(
+        mut tasks: tokio::task::JoinSet<Result<S, F>>,
+        stop: &tokio_util::sync::CancellationToken,
+        grace_after_first_success: Option<std::time::Duration>,
+    ) -> (Vec<S>, Vec<F>)
+    where
+        S: Send + 'static,
+        F: Send + 'static,
+    {
+        let mut succeeded = Vec::new();
+        let mut failed = Vec::new();
+        let mut grace_deadline: Option<tokio::time::Instant> = None;
+        while !tasks.is_empty() {
+            let joined = match grace_deadline {
+                Some(deadline) => tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {
+                        tasks.abort_all();
+                        break;
+                    }
+                    joined = tasks.join_next() => joined,
+                    () = tokio::time::sleep_until(deadline) => {
+                        tasks.abort_all();
+                        break;
+                    }
+                },
+                None => tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {
+                        tasks.abort_all();
+                        break;
+                    }
+                    joined = tasks.join_next() => joined,
+                },
+            };
+            match joined {
+                Some(Ok(Ok(dialled))) => {
+                    succeeded.push(dialled);
+                    if grace_deadline.is_none() {
+                        if let Some(grace) = grace_after_first_success {
+                            grace_deadline = Some(tokio::time::Instant::now() + grace);
+                        }
+                    }
+                }
+                Some(Ok(Err(failure))) => failed.push(failure),
+                Some(Err(e)) if !e.is_cancelled() => {
+                    tracing::error!("Connection task panicked: {}", e);
+                }
+                Some(Err(_)) | None => break,
+            }
+        }
+        (succeeded, failed)
+    }
+
     async fn collect_join_dials<S, F>(
         handles: Vec<tokio::task::JoinHandle<Result<S, F>>>,
         stop: &tokio_util::sync::CancellationToken,
@@ -18970,50 +19034,48 @@ impl Agent {
             return (Vec::new(), Vec::new());
         }
 
-        let handles: Vec<_> = addrs
-            .iter()
-            .map(|addr| {
-                let net = network.clone();
-                let addr = *addr;
-                let stop = stop.clone();
-                tokio::spawn(async move {
-                    tracing::debug!("Connecting to peer: {}", addr);
-                    // x0x#1321: shutdown can begin after the parent's check.
-                    // Then the dial does not start, and a running one stops.
-                    let dialled = tokio::select! {
-                        biased;
-                        () = stop.cancelled() => return Err(addr),
-                        dialled = timeout(CONNECT_TIMEOUT, net.connect_addr(addr)) => dialled,
-                    };
-                    match dialled {
-                        Ok(Ok(peer_id)) => {
-                            // #1112 (round 4): the per-address seed pin is
-                            // enforced inside `connect_addr_with_origin`,
-                            // BEFORE the cache write, success record, and
-                            // PeerConnected event — a mismatched answer
-                            // never returns `Ok` from the dial at all, so
-                            // this batch only sees admitted hints.
-                            tracing::info!("Connected to peer: {}", addr);
-                            Ok((addr, peer_id))
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!("Failed to connect to {}: {}", addr, e);
-                            Err(addr)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "Connection to {} timed out after {}s",
-                                addr,
-                                CONNECT_TIMEOUT.as_secs()
-                            );
-                            Err(addr)
-                        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for addr in addrs {
+            let net = network.clone();
+            let addr = *addr;
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                tracing::debug!("Connecting to peer: {}", addr);
+                // x0x#1321: shutdown can begin after the parent's check.
+                // Then the dial does not start, and a running one stops.
+                let dialled = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err(addr),
+                    dialled = timeout(CONNECT_TIMEOUT, net.connect_addr(addr)) => dialled,
+                };
+                match dialled {
+                    Ok(Ok(peer_id)) => {
+                        // #1112 (round 4): the per-address seed pin is
+                        // enforced inside `connect_addr_with_origin`,
+                        // BEFORE the cache write, success record, and
+                        // PeerConnected event — a mismatched answer
+                        // never returns `Ok` from the dial at all, so
+                        // this batch only sees admitted hints.
+                        tracing::info!("Connected to peer: {}", addr);
+                        Ok((addr, peer_id))
                     }
-                })
-            })
-            .collect();
+                    Ok(Err(e)) => {
+                        tracing::warn!("Failed to connect to {}: {}", addr, e);
+                        Err(addr)
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "Connection to {} timed out after {}s",
+                            addr,
+                            CONNECT_TIMEOUT.as_secs()
+                        );
+                        Err(addr)
+                    }
+                }
+            });
+        }
 
-        Self::collect_join_dials(handles, stop).await
+        Self::collect_join_dials_with_grace(tasks, stop, Some(Duration::from_secs(2))).await
     }
 
     /// Subscribe to messages on a given topic.

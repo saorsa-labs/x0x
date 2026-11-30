@@ -5311,18 +5311,26 @@ impl NetworkNode {
                     SeedPinVerdict::Unpinned => {}
                 }
 
-                let rtt_ms = dur_ms as u32;
+                let rtt_ms = Self::measured_connection_rtt_ms(
+                    &node,
+                    &peer_conn.peer_id,
+                    peer_conn.traversal_method.is_direct(),
+                    dur_ms,
+                )
+                .await;
                 // #1112 (round 11): leave source-session evidence for the
                 // frame guard.
                 self.note_observed_connection(&node, &peer_conn.peer_id, addr);
                 if let Some(ref cache) = self.bootstrap_cache {
-                    merge_peer_addresses_in_cache(
-                        cache,
-                        peer_conn.peer_id,
-                        vec![addr],
-                        PeerSource::Connection,
-                    )
-                    .await;
+                    if peer_conn.traversal_method.is_direct() {
+                        merge_peer_addresses_in_cache(
+                            cache,
+                            peer_conn.peer_id,
+                            vec![addr],
+                            PeerSource::Connection,
+                        )
+                        .await;
+                    }
                     cache
                         .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                         .await;
@@ -5547,7 +5555,7 @@ impl NetworkNode {
         let node = self.require_node().await?;
         let start = std::time::Instant::now();
         let peer_conn = self
-            .dial_until_teardown(node.connect_peer(peer_id))
+            .dial_until_teardown(self.dial_peer_with_fallback_addrs(&node, peer_id, Vec::new()))
             .await
             .ok_or_else(|| dial_abandoned("peer"))?
             .map_err(|e| NetworkError::ConnectionFailed(e.to_string()))?;
@@ -5590,7 +5598,14 @@ impl NetworkNode {
         }
 
         // Record in bootstrap cache so future connections use the cached address
-        let rtt_ms = start.elapsed().as_millis() as u32;
+        let dial_dur_ms = start.elapsed().as_millis() as u64;
+        let rtt_ms = Self::measured_connection_rtt_ms(
+            &node,
+            &peer_conn.peer_id,
+            peer_conn.traversal_method.is_direct(),
+            dial_dur_ms,
+        )
+        .await;
         // #1112 (round 22): this dial has no address hints — ant-quic
         // picked the address internally, so the pin verdict can only run
         // on the ANSWERED connection's remote address.
@@ -5600,13 +5615,15 @@ impl NetworkNode {
         // guard — id-based dials never pass the address-dial seam.
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
         if let Some(ref cache) = self.bootstrap_cache {
-            merge_peer_addresses_in_cache(
-                cache,
-                peer_conn.peer_id,
-                vec![addr],
-                PeerSource::Connection,
-            )
-            .await;
+            if peer_conn.traversal_method.is_direct() {
+                merge_peer_addresses_in_cache(
+                    cache,
+                    peer_conn.peer_id,
+                    vec![addr],
+                    PeerSource::Connection,
+                )
+                .await;
+            }
             cache
                 .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                 .await;
@@ -5664,7 +5681,7 @@ impl NetworkNode {
 
         let start = std::time::Instant::now();
         let Some(peer_conn_res) = self
-            .dial_until_teardown(node.connect_peer_with_addrs(peer_id, addrs))
+            .dial_until_teardown(self.dial_peer_with_fallback_addrs(&node, peer_id, addrs))
             .await
         else {
             return Err(dial_abandoned("peer_with_addrs"));
@@ -5751,7 +5768,13 @@ impl NetworkNode {
         }
 
         let family = if addr.is_ipv4() { "v4" } else { "v6" };
-        let rtt_ms = dur_ms as u32;
+        let rtt_ms = Self::measured_connection_rtt_ms(
+            &node,
+            &peer_conn.peer_id,
+            peer_conn.traversal_method.is_direct(),
+            dur_ms,
+        )
+        .await;
         // #1112 (round 22, Codex P2: id dials answered outside the
         // address seam): the identity gate above proved WHO answered;
         // this proves the pair is allowed where it answered — the
@@ -5770,13 +5793,15 @@ impl NetworkNode {
         // guard — id-based dials never pass the address-dial seam.
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
         if let Some(ref cache) = self.bootstrap_cache {
-            merge_peer_addresses_in_cache(
-                cache,
-                peer_conn.peer_id,
-                vec![addr],
-                PeerSource::Connection,
-            )
-            .await;
+            if peer_conn.traversal_method.is_direct() {
+                merge_peer_addresses_in_cache(
+                    cache,
+                    peer_conn.peer_id,
+                    vec![addr],
+                    PeerSource::Connection,
+                )
+                .await;
+            }
             cache
                 .record_success(&peer_conn.peer_id, rtt_ms.max(1))
                 .await;
@@ -5801,6 +5826,148 @@ impl NetworkNode {
         );
 
         Ok((addr, peer_conn.peer_id))
+    }
+
+    async fn measured_connection_rtt_ms(
+        node: &LinkNode,
+        peer_id: &AntPeerId,
+        is_direct: bool,
+        dial_dur_ms: u64,
+    ) -> u32 {
+        const MAX_RECORDED_RTT_MS: u32 = 1_000;
+        if let Some(quic) = node.quic() {
+            if let Some(rtt) = quic
+                .inner_endpoint()
+                .connection_metrics(peer_id)
+                .await
+                .and_then(|m| m.rtt)
+            {
+                let ms = u32::try_from(rtt.as_millis()).unwrap_or(MAX_RECORDED_RTT_MS);
+                return ms.clamp(1, MAX_RECORDED_RTT_MS);
+            }
+        }
+        if is_direct {
+            u32::try_from(dial_dur_ms)
+                .unwrap_or(MAX_RECORDED_RTT_MS)
+                .clamp(1, MAX_RECORDED_RTT_MS)
+        } else {
+            200
+        }
+    }
+
+    fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                !(v4.is_private()
+                    || v4.is_loopback()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_documentation())
+            }
+            std::net::IpAddr::V6(v6) => {
+                !(v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+                    || ((v6.segments()[0] & 0xffc0) == 0xfe80))
+            }
+        }
+    }
+
+    async fn dial_peer_with_fallback_addrs(
+        &self,
+        node: &LinkNode,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<ant_quic::PeerConnection, ant_quic::NodeError> {
+        let Some(quic) = node.quic() else {
+            return if addrs.is_empty() {
+                node.connect_peer(peer_id).await
+            } else {
+                node.connect_peer_with_addrs(peer_id, addrs).await
+            };
+        };
+        let connected = quic.connected_peers().await;
+        if quic.is_connected(&peer_id).await {
+            if let Some(existing) = connected.iter().find(|conn| conn.peer_id == peer_id) {
+                return Ok(existing.clone());
+            }
+        }
+        // A non-loopback IP belonging to a different directly-connected peer
+        // (such as a relay/coordinator) in another peer's cache row is almost
+        // always an ephemeral MASQUE relay port from a prior session; asking
+        // the relay to forward to its own closed ephemeral port can never
+        // reach the target peer.
+        let other_direct_ips: std::collections::HashSet<std::net::IpAddr> = connected
+            .iter()
+            .filter(|conn| conn.peer_id != peer_id && conn.traversal_method.is_direct())
+            .filter_map(|conn| match conn.remote_addr {
+                TransportAddr::Udp(addr) => {
+                    let ip = normalize_v4_mapped_addr(addr).ip();
+                    (!ip.is_loopback()).then_some(ip)
+                }
+                _ => None,
+            })
+            .collect();
+
+        let mut candidates = addrs.clone();
+        if let Some(ref cache) = self.bootstrap_cache {
+            if let Some(cached) = cache.get_peer(&peer_id).await {
+                for raw in cached.preferred_addresses() {
+                    let addr = normalize_v4_mapped_addr(raw);
+                    if !matches!(
+                        seed_pin_gate(addr, peer_id.0),
+                        SeedPinVerdict::Mismatch { .. }
+                    ) && !candidates.contains(&addr)
+                    {
+                        candidates.push(addr);
+                    }
+                }
+            }
+        }
+        if !other_direct_ips.is_empty()
+            && candidates
+                .iter()
+                .any(|a| !other_direct_ips.contains(&a.ip()))
+        {
+            candidates.retain(|a| !other_direct_ips.contains(&a.ip()));
+        }
+        let target_ipv4 = candidates
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv4() && Self::is_globally_routable_ip(a.ip()))
+            .or_else(|| candidates.iter().copied().find(SocketAddr::is_ipv4));
+        let target_ipv6 = candidates
+            .iter()
+            .copied()
+            .find(|a| a.is_ipv6() && Self::is_globally_routable_ip(a.ip()))
+            .or_else(|| candidates.iter().copied().find(SocketAddr::is_ipv6));
+
+        if target_ipv4.is_some() || target_ipv6.is_some() {
+            // Skip ant-quic's 30 s direct-only pre-pass: connect_with_fallback
+            // runs adaptive Happy Eyeballs direct first while keeping the
+            // direct race alive across hole-punch and MASQUE relay.
+            match quic
+                .inner_endpoint()
+                .connect_with_fallback(target_ipv4, target_ipv6, None, Some(peer_id))
+                .await
+            {
+                Ok((conn, _)) => return Ok(conn),
+                Err(err) => {
+                    let v4_count = candidates.iter().filter(|a| a.is_ipv4()).count();
+                    let v6_count = candidates.len() - v4_count;
+                    if v4_count <= 1 && v6_count <= 1 {
+                        return Err(ant_quic::NodeError::Endpoint(err));
+                    }
+                }
+            }
+        }
+        if addrs.is_empty() {
+            quic.connect_peer(peer_id).await
+        } else {
+            quic.connect_peer_with_addrs(peer_id, addrs).await
+        }
     }
 
     /// Merge externally discovered peer hints into ant-quic's transport view.
@@ -8311,13 +8478,15 @@ impl NetworkNode {
                                 .await;
                                 continue;
                             }
-                            merge_peer_addresses_in_cache(
-                                cache,
-                                peer_conn.peer_id,
-                                vec![addr],
-                                PeerSource::Connection,
-                            )
-                            .await;
+                            if peer_conn.traversal_method.is_direct() {
+                                merge_peer_addresses_in_cache(
+                                    cache,
+                                    peer_conn.peer_id,
+                                    vec![addr],
+                                    PeerSource::Connection,
+                                )
+                                .await;
+                            }
                             if reconnect_suppression_is_live(
                                 reconnect_suppressions.as_ref(),
                                 peer_conn.peer_id.0,
