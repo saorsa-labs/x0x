@@ -182,7 +182,7 @@ fn bootstrap_cache_stats_json(
         if has_v4 && has_v6 {
             dual_stack += 1;
         }
-        if !peer.capabilities.reachable_addresses.is_empty() {
+        if peer.is_verified_tried() {
             verified_direct += 1;
         }
         if peer.capabilities.supports_relay {

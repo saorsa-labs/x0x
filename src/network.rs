@@ -1269,6 +1269,36 @@ pub struct NetworkConfig {
     /// key via [`upload_cap::resolve_max_upload_mbps`] (`3.0` Mbps on Leaf, off on Full).
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
+
+    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`, default `Stream`).
+    #[serde(default)]
+    pub relay_forward_mode: ant_quic::masque::RelayForwardMode,
+
+    /// Opt-in automatic relay-to-direct path migration (`[network] auto_migrate`, default `false`).
+    #[serde(default)]
+    pub auto_migrate: bool,
+
+    /// Opt-in standby MASQUE relay failover (`[network] standby_relay_failover`, default `false`).
+    #[serde(default)]
+    pub standby_relay_failover: bool,
+
+    /// Opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `false`).
+    #[serde(default)]
+    pub nat64_synthesis: bool,
+}
+
+/// Parse `[network] relay_forward_mode` (`"stream"` or `"hybrid"`).
+///
+/// # Errors
+/// Returns a human-readable validation error for unknown values.
+pub fn parse_relay_forward_mode(value: &str) -> Result<ant_quic::masque::RelayForwardMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "stream" => Ok(ant_quic::masque::RelayForwardMode::Stream),
+        "hybrid" => Ok(ant_quic::masque::RelayForwardMode::Hybrid),
+        other => Err(format!(
+            "network.relay_forward_mode: unsupported value '{other}' (expected \"stream\" or \"hybrid\")"
+        )),
+    }
 }
 
 /// Effective relay-serving setting for a node (#1642).
@@ -1416,18 +1446,21 @@ pub fn normalize_v4_mapped_addr(addr: SocketAddr) -> SocketAddr {
     }
 }
 
+#[cfg(test)]
 const MAX_CACHE_ADDRESSES: usize = 10;
+#[cfg(test)]
 const MAX_HINT_ADDRESSES: usize = 6;
 
-/// Merge addresses into a bootstrap cache entry without overwriting
-/// capabilities, stats, tokens, or reachability evidence already gathered
-/// by ant-quic's `observe_direct_reachability` / `observe_inbound_peer_address`.
-/// A new entry is created only when no row exists for `peer_id`.
+/// Merge addresses into a bootstrap cache entry atomically via `ant-quic 0.34.0`
+/// without overwriting capabilities, stats, tokens, or reachability evidence
+/// already gathered by `observe_direct_reachability` / `observe_inbound_peer_address`.
 ///
-/// `PeerSource::Connection` addresses are connection-proven and move to the
-/// front of the address list (capped at 10). `PeerSource::Merge` addresses
-/// are gossip/presence hints and only fill up to 6 slots, reserving room
-/// for connection-proven addresses; they never refresh `last_seen`.
+/// `PeerSource::Connection` delegates to `BootstrapCache::add_from_connection`
+/// (front-inserts up to 10 addresses, upgrades `Merge -> Connection`, refreshes
+/// `last_seen`). `PeerSource::Merge` (gossip/presence hints) delegates to
+/// `BootstrapCache::add_unverified_hint` (typed per-netgroup eclipse caps on
+/// both insert and merge, 6-address hint sub-quota, `Tried`-preserving eviction,
+/// never refreshes `last_seen`).
 pub(crate) async fn merge_peer_addresses_in_cache(
     cache: &ant_quic::BootstrapCache,
     peer_id: AntPeerId,
@@ -1440,56 +1473,16 @@ pub(crate) async fn merge_peer_addresses_in_cache(
             seen.push(addr);
         }
     }
-    let addrs = seen;
-    if addrs.is_empty() {
+    if seen.is_empty() {
         return;
     }
-    if let Some(mut existing) = cache.get_peer(&peer_id).await {
-        match source {
-            PeerSource::Connection => {
-                let mut merged = Vec::with_capacity(MAX_CACHE_ADDRESSES);
-                for addr in &addrs {
-                    if !merged.contains(addr) {
-                        merged.push(*addr);
-                    }
-                }
-                for addr in &existing.addresses {
-                    if !merged.contains(addr) {
-                        merged.push(*addr);
-                    }
-                }
-                merged.truncate(MAX_CACHE_ADDRESSES);
-                existing.addresses = merged;
-                if existing.source == PeerSource::Merge {
-                    existing.source = PeerSource::Connection;
-                }
-                existing.last_seen = std::time::SystemTime::now();
-            }
-            _ => {
-                let mut added = false;
-                for addr in &addrs {
-                    if existing.addresses.len() >= MAX_HINT_ADDRESSES {
-                        break;
-                    }
-                    if !existing.addresses.contains(addr) {
-                        existing.addresses.push(*addr);
-                        added = true;
-                    }
-                }
-                if !added {
-                    return;
-                }
-            }
+    match source {
+        PeerSource::Connection => {
+            cache.add_from_connection(peer_id, seen, None).await;
         }
-        cache.upsert(existing).await;
-    } else {
-        let cap = match source {
-            PeerSource::Connection => MAX_CACHE_ADDRESSES,
-            _ => MAX_HINT_ADDRESSES,
-        };
-        let mut capped = addrs;
-        capped.truncate(cap);
-        cache.upsert(CachedPeer::new(peer_id, capped, source)).await;
+        _ => {
+            cache.add_unverified_hint(peer_id, seen).await;
+        }
     }
 }
 
@@ -1693,6 +1686,10 @@ impl Default for NetworkConfig {
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
+            relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
+            auto_migrate: false,
+            standby_relay_failover: false,
+            nat64_synthesis: false,
         }
     }
 }
@@ -3436,6 +3433,10 @@ impl NetworkNode {
         // gates.
         builder = builder.mdns_enabled(config.mdns_enabled);
         builder = builder.relay_service_enabled(config.relay_service_enabled);
+        builder = builder.relay_forward_mode(config.relay_forward_mode);
+        builder = builder.auto_migrate(config.auto_migrate);
+        builder = builder.standby_relay_failover(config.standby_relay_failover);
+        builder = builder.nat64_synthesis(config.nat64_synthesis);
 
         // Single-cache architecture: the endpoint owns the bootstrap cache;
         // x0x borrows the same instance below instead of opening a second
@@ -15466,6 +15467,10 @@ async fn test_mesh_connections_are_bidirectional() {
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
+            relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
+            auto_migrate: false,
+            standby_relay_failover: false,
+            nat64_synthesis: false,
         };
 
         let node = NetworkNode::new(config, None, None).await.unwrap();
@@ -17527,5 +17532,181 @@ mod merge_peer_tests {
 
         let _ = node_a.shutdown().await;
         let _ = node_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn merge_peer_hint_flood_enforces_netgroup_cap_and_protects_tried() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ant_quic::BootstrapCacheConfig::builder()
+            .cache_dir(dir.path().join("peers"))
+            .max_peers(10)
+            .max_peers_per_netgroup(2)
+            .min_peers_to_save(1)
+            .persist(false)
+            .build();
+        let cache = ant_quic::BootstrapCache::open(cfg).await.unwrap();
+
+        // Populate 10 Tried (outbound-verified direct) peers.
+        for i in 1..=10u8 {
+            let a: SocketAddr = format!("203.0.113.{i}:443").parse().unwrap();
+            cache.observe_direct_reachability(peer(i), a).await;
+        }
+        assert_eq!(cache.peer_count().await, 10);
+
+        // Flood 40 unverified gossip/presence hints from a single /16 via
+        // merge_peer_addresses_in_cache(PeerSource::Merge): none may evict a
+        // Tried peer.
+        for i in 50..90u8 {
+            let a: SocketAddr = format!("198.51.100.{i}:5483").parse().unwrap();
+            merge_peer_addresses_in_cache(&cache, peer(i), vec![a], PeerSource::Merge).await;
+        }
+        assert_eq!(cache.peer_count().await, 10);
+        for i in 1..=10u8 {
+            let p = cache.get_peer(&peer(i)).await.expect("Tried peer survived");
+            assert!(p.is_verified_tried());
+        }
+    }
+
+    /// End-to-end seedless-restart soak test (Wave B):
+    /// 1. Three local loopback nodes (`seed`, `peer_b`, `node_c`) start; `node_c`
+    ///    uses a persistent BLAKE3 v2 `BootstrapCache` on disk.
+    /// 2. `node_c` connects to `peer_b`, saves its cache to disk, and absorbs a
+    ///    burst of unverified gossip/presence hints (`PeerSource::Merge`) without
+    ///    losing `peer_b`'s verified reachability or addresses.
+    /// 3. `seed` and `node_c` BOTH shut down completely.
+    /// 4. Across 3 consecutive cold restarts with `bootstrap_nodes = []` (ZERO
+    ///    hardcoded seeds!), `node_c` reloads `peer_b` from the persisted BLAKE3
+    ///    v2 cache and reconnects directly to `peer_b`.
+    #[tokio::test]
+    async fn bootstrap_cache_seedless_restart_soak() {
+        let cache_dir = tempfile::tempdir().unwrap();
+        let peers_dir = cache_dir.path().join("peers");
+
+        let seed = NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let peer_b = NetworkNode::new(
+            NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                ..NetworkConfig::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let seed_addr: SocketAddr =
+            format!("127.0.0.1:{}", seed.bound_addr().await.unwrap().port())
+                .parse()
+                .unwrap();
+        let peer_b_addr: SocketAddr =
+            format!("127.0.0.1:{}", peer_b.bound_addr().await.unwrap().port())
+                .parse()
+                .unwrap();
+        let peer_b_id = peer_b.peer_id();
+
+        let make_cache_cfg = || {
+            ant_quic::BootstrapCacheConfig::builder()
+                .cache_dir(&peers_dir)
+                .min_peers_to_save(1)
+                .persist(true)
+                .build()
+        };
+
+        // Initial run: node_c joins via seed + connects to peer_b, absorbs a
+        // gossip/presence hint burst, and persists its BLAKE3 v2 cache.
+        {
+            let node_c = NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: vec![seed_addr],
+                    mdns_enabled: false,
+                    relay_forward_mode: ant_quic::masque::RelayForwardMode::Hybrid,
+                    auto_migrate: true,
+                    standby_relay_failover: true,
+                    nat64_synthesis: false,
+                    ..NetworkConfig::default()
+                },
+                Some(make_cache_cfg()),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let connected_seed = node_c.connect_addr(seed_addr).await.unwrap();
+            assert_eq!(connected_seed, seed.peer_id());
+            let connected_b = node_c.connect_addr(peer_b_addr).await.unwrap();
+            assert_eq!(connected_b, peer_b_id);
+
+            let bc = node_c.bootstrap_cache().unwrap();
+            // Flood 40 hints from a single /16 — eclipse cap must bound them
+            // and never clobber peer_b.
+            for i in 100..140u8 {
+                let hint_addr: SocketAddr = format!("198.51.100.{i}:5483").parse().unwrap();
+                merge_peer_addresses_in_cache(&bc, peer(i), vec![hint_addr], PeerSource::Merge)
+                    .await;
+            }
+            bc.save().await.expect("persist BLAKE3 v2 cache");
+            let _ = node_c.shutdown().await;
+        }
+
+        // Kill the seed completely — future restarts have ZERO bootstrap nodes.
+        let _ = seed.shutdown().await;
+
+        // Confirm on-disk cache is BLAKE3 v2 format.
+        let cache_json =
+            std::fs::read_to_string(peers_dir.join("bootstrap_cache.json")).expect("cache on disk");
+        let parsed: serde_json::Value = serde_json::from_str(&cache_json).expect("valid json");
+        assert_eq!(parsed["version"], 2, "persisted cache must be BLAKE3 v2");
+
+        // Three consecutive seedless restarts with bootstrap_nodes = [].
+        for cycle in 0..3 {
+            let node_c = NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    ..NetworkConfig::default()
+                },
+                Some(make_cache_cfg()),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let bc = node_c.bootstrap_cache().unwrap();
+            assert!(
+                bc.contains(&peer_b_id).await,
+                "cycle {cycle}: peer_b must reload from persisted BLAKE3 v2 cache"
+            );
+            let dialed = node_c
+                .connect_cached_peer(peer_b_id)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("cycle {cycle}: seedless reconnect to peer_b failed: {e}")
+                });
+            assert_eq!(dialed, peer_b_addr);
+            assert!(node_c.is_connected(&peer_b_id).await);
+
+            // Re-persist cleanly after each cycle.
+            bc.save().await.expect("re-persist v2 cache");
+            let _ = node_c.shutdown().await;
+            let _ = peer_b.disconnect(&node_c.peer_id()).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _ = peer_b.shutdown().await;
     }
 }

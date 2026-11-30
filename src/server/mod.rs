@@ -784,6 +784,7 @@ async fn serve_with_options_inner(
         explicit = config.network.max_upload_mbps.is_some(),
         "resolved upload cap"
     );
+    let relay_forward_mode = config.network.resolved_relay_forward_mode();
     let network_config = NetworkConfig {
         bind_addr: Some(bind_address),
         bootstrap_nodes: config.resolved_bootstrap_peers(),
@@ -800,6 +801,10 @@ async fn serve_with_options_inner(
         observed_prefix_enabled: config.observed_prefix_enabled,
         relay_service_enabled,
         max_upload_mbps,
+        relay_forward_mode,
+        auto_migrate: config.network.auto_migrate,
+        standby_relay_failover: config.network.standby_relay_failover,
+        nat64_synthesis: config.network.nat64_synthesis,
     };
 
     let contacts_path = config.data_dir.join("contacts.json");

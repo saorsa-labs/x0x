@@ -49,7 +49,9 @@ macro_rules! upgrade_cache_flush_tests {
             #[tokio::test]
             async fn upgrade_cache_flush_propagates_save_failure() {
                 let (dir, agent, _) = fixture(true).await;
-                std::fs::create_dir(dir.path().join("peers/bootstrap_cache.tmp")).unwrap();
+                // Block the target cache path with a directory so atomic rename
+                // fails regardless of the per-save temporary filename.
+                std::fs::create_dir(dir.path().join("peers/bootstrap_cache.json")).unwrap();
                 let failure = agent
                     .try_shutdown()
                     .await

@@ -572,6 +572,23 @@ pub struct DaemonNetworkConfig {
     /// Full daemons. Explicit `0.0` disables the cap on any mode.
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
+
+    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`: `"stream"` or `"hybrid"`).
+    /// Unset defaults to `"stream"`.
+    #[serde(default)]
+    pub relay_forward_mode: Option<String>,
+
+    /// Opt-in automatic relay-to-direct path migration (`[network] auto_migrate`, default `false`).
+    #[serde(default)]
+    pub auto_migrate: bool,
+
+    /// Opt-in standby MASQUE relay failover (`[network] standby_relay_failover`, default `false`).
+    #[serde(default)]
+    pub standby_relay_failover: bool,
+
+    /// Opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `false`).
+    #[serde(default)]
+    pub nat64_synthesis: bool,
 }
 
 impl DaemonNetworkConfig {
@@ -580,7 +597,19 @@ impl DaemonNetworkConfig {
     /// # Errors
     /// Returns a human-readable message naming the key and the bound.
     pub fn validate(&self) -> Result<(), String> {
-        x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)
+        x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)?;
+        if let Some(ref mode) = self.relay_forward_mode {
+            x0x::network::parse_relay_forward_mode(mode)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve `[network] relay_forward_mode`, defaulting to `Stream`.
+    pub fn resolved_relay_forward_mode(&self) -> ant_quic::masque::RelayForwardMode {
+        self.relay_forward_mode
+            .as_deref()
+            .and_then(|s| x0x::network::parse_relay_forward_mode(s).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -2453,5 +2482,41 @@ abort_on_stall = true
         let negative: DaemonConfig =
             toml::from_str("[network]\nmax_upload_mbps = -1.5\n").expect("negative parses");
         assert!(negative.network.validate().is_err());
+    }
+
+    #[test]
+    fn network_wave34_transport_knobs_default_parse_and_validate() {
+        let default_cfg: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(default_cfg.network.relay_forward_mode, None);
+        assert_eq!(
+            default_cfg.network.resolved_relay_forward_mode(),
+            ant_quic::masque::RelayForwardMode::Stream
+        );
+        assert!(!default_cfg.network.auto_migrate);
+        assert!(!default_cfg.network.standby_relay_failover);
+        assert!(!default_cfg.network.nat64_synthesis);
+        assert!(default_cfg.network.validate().is_ok());
+
+        let (parsed, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nrelay_forward_mode = \"hybrid\"\nauto_migrate = true\nstandby_relay_failover = true\nnat64_synthesis = true\n",
+        )
+        .expect("wave34 keys parse");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert!(parsed.network.validate().is_ok());
+        assert_eq!(
+            parsed.network.resolved_relay_forward_mode(),
+            ant_quic::masque::RelayForwardMode::Hybrid
+        );
+        assert!(parsed.network.auto_migrate);
+        assert!(parsed.network.standby_relay_failover);
+        assert!(parsed.network.nat64_synthesis);
+
+        let invalid: DaemonConfig =
+            toml::from_str("[network]\nrelay_forward_mode = \"bogus\"\n").expect("parses");
+        let err = invalid.network.validate().unwrap_err();
+        assert!(
+            err.contains("relay_forward_mode"),
+            "error should name relay_forward_mode: {err}"
+        );
     }
 }
