@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-11-30
+
+### Added
+
+- **Default-on, opt-out public-node auto-promotion (`[network] auto_promote_public = true`, #2273, A06 amendment).**
+  - Ordinary `Leaf` nodes automatically promote to `Full` gossip participation after 2 consecutive 30 s observations (60 s) of `can_receive_direct == true` with `ReachabilityScope::Global`, and demote back to `Leaf` after 10 consecutive negative checks (5 min). Static backbone `Full` nodes never auto-demote, and operators can opt out via `[network] auto_promote_public = false`.
+  - `PubSubManager::set_participation` dynamically reconfigures participation mode, inbound topic filter, PlumTree leaf egress budget, and eager-degree ceiling at runtime; `UploadCap` bypasses the default 3 Mbps Leaf cap while auto-promoted while preserving any explicit operator `max_upload_mbps`.
+  - Exposes `auto_promote_public` and `auto_promoted` in `ParticipationSnapshot` (`GET /diagnostics/gossip`).
+- **Live `X0XFLT` (Leaf Filter) and `X0XLTP` (Leaf LightPush) daemon wiring (capability bit 27, #2273).**
+  - Registers `LEAF_FILTER_PREFIX` (`X0XFLT`) and `LEAF_LIGHTPUSH_PREFIX` (`X0XLTP`) typed-DM handlers on the gossip transport and advertises capability bit 27 once registered.
+  - `RelayFanout` taps verified signed (`0x02`/`0x03`) payloads for `Full` relays with active leaf subscribers (`has_leaf_subscribers` fast-path) before subscribed-only `LazyForward` return, forwarding matching envelopes over `X0XFLT` Push with non-blocking bounded concurrency (16 permits, 5 s send timeout).
+  - `X0XLTP` LightPush enforces `Full` role, per-peer pre-verify rate limiting (`PreVerifyLightPushLimiter`), single-pass V2/V3 ML-DSA verification + topic binding (`decode_verified_signed_envelope` + `inject_verified_carrier_payload`), and verbatim relay publish.
+  - Symmetric `LeafPushDedupeCache` coordinates PlumTree and `X0XFLT` Push delivery; `LeafRelayClient` tracks confirmed vs desired topics (`Unsubscribe` before `Subscribe` before `Ping`), renews leases, detaches relays on `NotFullRelay` (5 min cooldown) or `Ping` `InvalidRequest`, and unsubscribes on auto-promotion to `Full`.
+  - Exposes flat `leaf_protocol` diagnostics in `GET /diagnostics/gossip`.
+
+### Fixed
+
+- **Priority-hint frame parsing for `saorsa-gossip` 0.7 (`#2272`).**
+  - Strips `SG_PRIORITY_HINT_MARKER` (`\xffSGPH\x01` + priority tag) consistently in `decode_pubsub_message_header`, `transport_id_from_admitted_frame`, and W3-H frame holds, and emits debug traces for Happy Eyeballs bootstrap dials.
+
 ## [0.57.1] - 2026-11-30
 
 ### Documentation
