@@ -1758,8 +1758,9 @@ or an illegal placement; `501` ceremony disabled.
 - `cache_enabled` — `false` when no bootstrap cache is configured; remaining
   fields are absent.
 - `total_peers` — rows in the cache.
-- `verified_direct_peers` — peers with at least one `reachable_address`
-  recorded by ant-quic's `observe_direct_reachability`.
+- `verified_direct_peers` — peers classified as verified `Tried` in the
+  bootstrap cache (`is_verified_tried()`, i.e. proven by direct reachability or
+  a verified direct connection).
 - `relay_peers` / `coordinator_peers` — peers whose capabilities include relay
   or coordination support.
 - `dual_stack_relay_peers` — relay peers that have both an IPv4 and an IPv6
@@ -1770,6 +1771,12 @@ or an illegal placement; `501` ceremony disabled.
 - `untested_peers` — peers with zero successes and zero failures.
 - `average_quality` — mean `quality_score` across all rows (rounded to 3
   decimal places).
+
+Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
+`relay_forward_mode`, `auto_migrate`, `standby_relay_failover`, and
+`nat64_synthesis`) is documented in
+[docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
+[docs/skill/operations.md](skill/operations.md).
 
 ## Gossip messaging
 
