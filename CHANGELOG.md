@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.58.1] - 2026-11-30
+
+### Release
+
+- **Notarized macOS release artifacts.** Re-releases the `0.58.x` binaries (`x0x`, `x0xd`, `x0x-launcher` for `macos-arm64` and `macos-x64`) under immutable tag `v0.58.1` with Apple notarization restored after accepting the pending Apple Developer legal agreement.
+
 ## [0.58.0] - 2026-11-30
 
 ### Added
