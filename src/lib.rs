@@ -18762,6 +18762,7 @@ impl Agent {
                     let s = stop.clone();
                     let a = *addr;
                     set.spawn(async move {
+                        tracing::debug!("Connecting to peer: {}", a);
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
@@ -18801,6 +18802,7 @@ impl Agent {
                     let s = stop.clone();
                     let a = *addr;
                     set.spawn(async move {
+                        tracing::debug!("Connecting to peer: {}", a);
                         let d = tokio::select! {
                             biased;
                             () = s.cancelled() => return Err(a),
@@ -18833,6 +18835,7 @@ impl Agent {
             let stop = stop.clone();
             let a = *addr;
             handles.push(tokio::spawn(async move {
+                tracing::debug!("Connecting to peer: {}", a);
                 let d = tokio::select! {
                     biased;
                     () = stop.cancelled() => return Err(vec![a]),
