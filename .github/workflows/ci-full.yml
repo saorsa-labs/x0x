@@ -18,11 +18,12 @@ on:
   workflow_dispatch:
     inputs:
       only:
-        description: "Jobs to run: all, or only Test Suite (Windows) (#1764). The nightly schedule always runs all."
+        description: "Jobs to run: all, windows (#1764), or macos (#1379). The nightly schedule always runs all."
         type: choice
         options:
           - all
           - windows
+          - macos
         default: all
 
 env:
@@ -759,6 +760,44 @@ jobs:
           name: linux690-systemd-acceptance
           path: ${{ runner.temp }}/linux690-systemd-acceptance/
           if-no-files-found: error
+
+  macos-launchd-policy:
+    name: macOS launchd launcher acceptance
+    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'macos'
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust 1.95.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+
+      - name: Cache cargo registry
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v5
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-git-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-git-
+
+      - name: Build x0x-launcher
+        run: cargo build --locked --features m2-launcher --bin x0x-launcher
+
+      - name: Run launcher unit tests (macOS)
+        run: cargo test --locked --features m2-launcher --bin x0x-launcher
+
+      - name: Run isolated macOS launchd acceptance (#1379)
+        run: bash scripts/ci/macos-launchd-acceptance.sh "${GITHUB_WORKSPACE}/target/debug/x0x-launcher"
 
 
   # #1172: nothing else builds or starts a jemalloc x0xd. A separate job,

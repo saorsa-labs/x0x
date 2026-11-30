@@ -323,6 +323,8 @@ fn drive(
 ) -> Start {
     let (path, mut trial) = match load(issued, &mut now, stop, &mut pause) {
         Ok(loaded) => loaded,
+        Err(Refusal::Retired) if stop() => return Start::Exit(0),
+        Err(Refusal::Retired) => return Start::Passthrough,
         Err(Refusal::Final(reason)) => return final_start(reason),
         Err(Refusal::Stopped) => return Start::Exit(0),
         Err(Refusal::Retry(error)) => {
@@ -340,7 +342,12 @@ fn drive(
             }
             kept(supervise::keep(child, stop, pause))
         }
-        Ok(Supervised::Restored(child)) => kept(supervise::keep(child, stop, pause)),
+        Ok(Supervised::Restored(child)) => {
+            if let Err(error) = run::settle_restored_idle(&issued.host, &trial.binding) {
+                eprintln!("x0x-launcher: settle restored host: {error}");
+            }
+            kept(supervise::keep(child, stop, pause))
+        }
         // A stop caught after the trial's own stop check would be lost at
         // the `exec`: check once more (#2006 review).
         Ok(Supervised::Retired) if stop() => Start::Exit(0),
@@ -366,6 +373,8 @@ fn drive(
 
 /// Why a start cannot load its trial.
 enum Refusal {
+    /// Host transaction is already settled/retired: ordinary passthrough.
+    Retired,
     /// A restart would refuse the same way: no automatic start.
     Final(&'static str),
     /// A later start may succeed (an I/O error, a trial not yet written).
@@ -374,13 +383,6 @@ enum Refusal {
     Stopped,
 }
 
-/// Load this participant's trial, after the refusals that no restart can
-/// change (#2006 review): a participant missing from the plan, a stopped
-/// participant (it stays stopped), and a prior child that still runs after
-/// `PRIOR_CHILD_WAIT_MS` (the manager must remove the old process group
-/// before any start; restarting until the start limit would not change
-/// that). The wait lets a prior child that is still ending clear by itself
-/// before the refusal, which on macOS holds until a stop (#2016 review).
 fn load(
     issued: &Issued,
     now: &mut impl FnMut() -> io::Result<Clock>,
@@ -399,7 +401,19 @@ fn load(
     }
     let path = coordinator::trial_path(participant);
     let binding = issued.host.binding().map_err(Refusal::Retry)?;
-    let trial = Trial::load(&path, &binding, &issued.instance).map_err(Refusal::Retry)?;
+    let trial = match Trial::load(&path, &binding, &issued.instance) {
+        Ok(trial) => trial,
+        Err(error) => bootstrap_trial(
+            issued,
+            participant,
+            &path,
+            &binding,
+            error,
+            now,
+            stop,
+            pause,
+        )?,
+    };
     if let Some(identity) = &trial.child {
         let deadline = now()
             .map_err(Refusal::Retry)?
@@ -416,6 +430,155 @@ fn load(
         }
     }
     Ok((path, trial))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bootstrap_trial(
+    issued: &Issued,
+    participant: &journal::Participant,
+    path: &Path,
+    binding: &Binding,
+    load_error: io::Error,
+    now: &mut impl FnMut() -> io::Result<Clock>,
+    stop: &mut impl FnMut() -> bool,
+    pause: &mut impl FnMut(),
+) -> Result<Trial, Refusal> {
+    if participant.restart.mode != journal::RestartOwner::SupervisedExit {
+        return Err(Refusal::Retry(load_error));
+    }
+    let can_replace_stale = match load_error.kind() {
+        io::ErrorKind::NotFound => false,
+        _ => is_stale_finished_trial(path, binding),
+    };
+    if load_error.kind() != io::ErrorKind::NotFound && !can_replace_stale {
+        return Err(Refusal::Retry(load_error));
+    }
+    // Wait for OLD to finish exiting before authorizing a candidate trial.
+    if let (Some(pid), Some(start)) = (participant.old_pid, participant.process_start) {
+        let old = Identity {
+            pid,
+            start,
+            boot: participant.boot_id.clone(),
+        };
+        let deadline = now()
+            .map_err(Refusal::Retry)?
+            .ms
+            .saturating_add(PRIOR_CHILD_WAIT_MS);
+        while !child::absent(&old).map_err(Refusal::Retry)? {
+            if stop() {
+                return Err(Refusal::Stopped);
+            }
+            if now().map_err(Refusal::Retry)?.ms >= deadline {
+                return Err(Refusal::Retry(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "previous daemon has not exited yet",
+                )));
+            }
+            pause();
+        }
+    }
+    let clock = now().map_err(Refusal::Retry)?;
+    let result = issued.host.locked(|record| {
+        if let Ok(existing) = Trial::load(path, binding, &issued.instance) {
+            return Ok(Ok(existing));
+        }
+        match record.phase {
+            journal::Phase::Idle | journal::Phase::Superseded | journal::Phase::HostCommitted => {
+                return Ok(Err(Refusal::Retired));
+            }
+            journal::Phase::RecoveryFailed => {
+                return Ok(Err(Refusal::Final("host is RecoveryFailed")));
+            }
+            journal::Phase::Restored => {
+                if can_replace_stale {
+                    let _ = std::fs::remove_file(path);
+                }
+                let mut trial = Trial::new(binding.clone(), issued.instance.clone(), &clock)?;
+                trial.phase = Phase::Restored;
+                trial.verdict = record.cause.clone();
+                trial.save(path)?;
+                return Ok(Ok(trial));
+            }
+            journal::Phase::RollingBack => {
+                if can_replace_stale {
+                    let _ = std::fs::remove_file(path);
+                }
+                let mut trial = Trial::new(binding.clone(), issued.instance.clone(), &clock)?;
+                trial.phase = Phase::RollingBack;
+                trial.verdict = record.cause.clone();
+                trial.save(path)?;
+                return Ok(Ok(trial));
+            }
+            journal::Phase::SwappedCli
+            | journal::Phase::HandoffArmed
+            | journal::Phase::Booting
+            | journal::Phase::HealthCommitted => {}
+            _ => {
+                return Ok(Err(Refusal::Retry(load_error)));
+            }
+        }
+        let has_matching_handoff = match journal::read_boot_records(&participant.data_root).handoff
+        {
+            journal::RecordRead::Handoff(handoff) => {
+                handoff.transaction_id == binding.transaction
+                    && handoff.generation == binding.generation
+                    && handoff.instance_id == participant.instance_id
+            }
+            _ => false,
+        };
+        if !has_matching_handoff {
+            // In SwappedCli without a handoff (for example if the producer died
+            // before arming), only roll back when OLD is confirmed gone.
+            if record.phase == journal::Phase::SwappedCli && participant.old_pid.is_none() {
+                return Ok(Err(Refusal::Retry(load_error)));
+            }
+            if can_replace_stale {
+                let _ = std::fs::remove_file(path);
+            }
+            let mut trial = Trial::new(binding.clone(), issued.instance.clone(), &clock)?;
+            trial.phase = Phase::RollingBack;
+            trial.verdict = Some(cause(
+                journal::CauseClass::Interrupted,
+                "unarmed swap: missing M2 handoff",
+            ));
+            trial.save(path)?;
+            return Ok(Ok(trial));
+        }
+        if can_replace_stale {
+            let _ = std::fs::remove_file(path);
+        }
+        let mut trial = Trial::new(binding.clone(), issued.instance.clone(), &clock)?;
+        match issued.host.verify_candidate() {
+            Ok(()) => {
+                trial.phase = Phase::Authorized;
+                trial.save(path)?;
+                Ok(Ok(trial))
+            }
+            Err(error) => {
+                trial.phase = Phase::RollingBack;
+                trial.verdict = Some(cause(
+                    journal::CauseClass::Failed,
+                    format!("candidate pair verification failed: {error}"),
+                ));
+                trial.save(path)?;
+                Ok(Ok(trial))
+            }
+        }
+    });
+    match result {
+        Ok(inner) => inner,
+        Err(error) => Err(Refusal::Retry(error)),
+    }
+}
+
+fn is_stale_finished_trial(path: &Path, current_binding: &Binding) -> bool {
+    let Ok(bytes) = journal::read_auxiliary_record(path) else {
+        return false;
+    };
+    let Ok(old) = serde_json::from_slice::<Trial>(&bytes) else {
+        return false;
+    };
+    old.binding != *current_binding && matches!(old.phase, Phase::Committed | Phase::Restored)
 }
 
 fn kept(result: io::Result<Kept>) -> Start {
@@ -493,18 +656,23 @@ mod tests {
     }
 
     #[test]
-    fn the_held_engine_is_a_passthrough() {
-        // `forward::dormant_passthrough_requires_the_held_engine` pins
-        // ENABLED = false; the held engine never consults an issuer or
-        // installs a stop handler.
+    fn trial_form_without_plan_anchor_is_a_passthrough() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = root.join("config.toml");
+        std::fs::write(&cfg, format!("data_dir = \"{}\"\n", root.display())).unwrap();
         let mut armed = false;
         let args = issuer::LauncherArgs {
             trial: Some(issuer::TrialArgs {
-                host_root: "/nonexistent".into(),
+                host_root: root,
                 instance: "alice".into(),
                 plan_anchor: None,
             }),
-            command: command(),
+            command: forward::DaemonCommand {
+                executable: "/usr/bin/x0xd".into(),
+                args: vec!["--config".into(), cfg.as_os_str().to_os_string()],
+            },
         };
         assert_eq!(
             start(&args, &mut None, || armed = true, || false),

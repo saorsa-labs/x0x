@@ -57,11 +57,14 @@ const CAPABILITIES_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// Why the gate is closed in a build with the launcher off.
 const DORMANT_REASON: &str = "the launcher is dormant in this build (LAUNCHER_ENABLED is false)";
 
-/// The anchor's owner: root (`plan_binding::read_anchor`).
-const ANCHOR_OWNER: u32 = 0;
-
 static IDENTITY_ROOT: OnceLock<PathBuf> = OnceLock::new();
+static SEND_READY_PEERS: OnceLock<std::sync::Arc<dyn Fn() -> usize + Send + Sync>> =
+    OnceLock::new();
 static LAST_GATE: Mutex<Option<GateReport>> = Mutex::new(None);
+
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
 
 /// Record this daemon's identity root once at start, for the participant
 /// entry of a plan. Without it the gate stays closed.
@@ -69,6 +72,16 @@ pub fn record_identity_root(root: Option<PathBuf>) {
     if let Some(root) = root {
         let _ = IDENTITY_ROOT.set(root);
     }
+}
+
+/// Record a read-only probe for this daemon's current send-ready peer count
+/// (D193 peer continuity written into the M2 handoff record).
+pub fn record_send_ready_peers(probe: std::sync::Arc<dyn Fn() -> usize + Send + Sync>) {
+    let _ = SEND_READY_PEERS.set(probe);
+}
+
+pub(crate) fn current_send_ready_peers() -> usize {
+    SEND_READY_PEERS.get().map_or(0, |probe| probe())
 }
 
 /// The last gate decision this process made, for diagnostics.
@@ -101,6 +114,7 @@ pub(crate) struct Open {
     pub(crate) data_root: PathBuf,
     pub(crate) launcher: PathBuf,
     pub(crate) command: Vec<String>,
+    pub(crate) anchored_participants: Vec<plan_binding::AnchorParticipant>,
 }
 
 // The command carries the daemon's arguments.
@@ -145,11 +159,40 @@ pub(crate) fn evaluate(
     if plan.mode != RestartMode::SupervisedExit {
         return closed("the restart is not a supervised exit");
     }
-    let Some(unit) = &plan.systemd_verified else {
-        return closed("no systemd unit was verified for this instance");
-    };
-    let Some(loaded) = &unit.launcher else {
-        return closed("the unit does not run x0x-launcher in the trial form");
+    let loaded = if let Some(unit) = &plan.systemd_verified {
+        let Some(loaded) = &unit.launcher else {
+            return closed("the unit does not run x0x-launcher in the trial form");
+        };
+        let files = match probe.unit_files(&unit.unit, unit.user_manager) {
+            Ok(files) => files,
+            Err(_) => return closed("systemd did not report the unit's drop-ins"),
+        };
+        if files.need_daemon_reload {
+            return closed(
+                "the unit changed on disk since systemd loaded it (daemon-reload needed)",
+            );
+        }
+        if !dropin_names_command(&files.dropins, &loaded.command) {
+            return closed(
+                "the launcher drop-in is missing, not a regular file, or does not name the loaded command",
+            );
+        }
+        loaded
+    } else if let Some(job) = &plan.launchd_verified {
+        let Some(loaded) = &job.launcher else {
+            return closed("the launchd job does not run x0x-launcher in the trial form");
+        };
+        if let Some(plist_path) = &job.plist_path {
+            if !launchd_plist_names_command(plist_path, &loaded.command) {
+                return closed(
+                    "the launchd plist is missing, not a regular file, lacks ExitTimeOut > 45 s, \
+                     or does not match the loaded command",
+                );
+            }
+        }
+        loaded
+    } else {
+        return closed("no systemd unit or launchd job was verified for this instance");
     };
     let Some(anchor_path) = &loaded.trial.plan_anchor else {
         return closed("the unit's launcher command has no --plan-anchor");
@@ -160,18 +203,6 @@ pub(crate) fn evaluate(
     };
     if loaded.trial.host_root != data_root {
         return closed("the launcher's --host-root is not this daemon's data root");
-    }
-    let files = match probe.unit_files(&unit.unit, unit.user_manager) {
-        Ok(files) => files,
-        Err(_) => return closed("systemd did not report the unit's drop-ins"),
-    };
-    if files.need_daemon_reload {
-        return closed("the unit changed on disk since systemd loaded it (daemon-reload needed)");
-    }
-    if !dropin_names_command(&files.dropins, &loaded.command) {
-        return closed(
-            "the launcher drop-in is missing, not a regular file, or does not name the loaded command",
-        );
     }
     let anchored = match probe.anchor(anchor_path) {
         Ok(anchored) => anchored,
@@ -185,15 +216,12 @@ pub(crate) fn evaluate(
     if anchor.daemon_target != daemon || anchor.cli_target != cli_target {
         return closed("the plan anchor names another install");
     }
-    match anchor.participants.as_slice() {
-        [only] if only.instance_id == loaded.trial.instance && only.data_root == data_root => {}
-        [_] => return closed("the plan anchor's participant is not this instance"),
-        _ => {
-            return closed(
-                "the plan anchor names more than one participant; multi-instance hosts are not \
-                 supported yet",
-            )
-        }
+    if !anchor
+        .participants
+        .iter()
+        .any(|p| p.instance_id == loaded.trial.instance && p.data_root == data_root)
+    {
+        return closed("the plan anchor's participant is not this instance");
     }
     match probe.capabilities(&loaded.executable) {
         Ok(found)
@@ -209,7 +237,47 @@ pub(crate) fn evaluate(
         data_root,
         launcher: loaded.executable.clone(),
         command: loaded.command.clone(),
+        anchored_participants: anchor.participants.clone(),
     }))
+}
+
+fn launchd_plist_names_command(plist_path: &Path, command: &[String]) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(plist_path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(out) = std::process::Command::new("plutil")
+            .args(["-convert", "json", "-o", "-", "--"])
+            .arg(plist_path)
+            .output()
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return false;
+        };
+        let args: Option<Vec<String>> = json
+            .get("ProgramArguments")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.iter().map(|v| v.as_str().map(str::to_owned)).collect());
+        let timeout_ok = json
+            .get("ExitTimeOut")
+            .and_then(|v| v.as_u64())
+            .is_some_and(|secs| secs > 45);
+        timeout_ok && args.as_deref() == Some(command)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = command;
+        false
+    }
 }
 
 /// Exactly one loaded drop-in is the launcher's, it is a regular file (not
@@ -341,6 +409,11 @@ pub(crate) fn gate_for_apply(
         .systemd_verified
         .as_ref()
         .and_then(|unit| unit.launcher.as_ref())
+        .or_else(|| {
+            plan.launchd_verified
+                .as_ref()
+                .and_then(|job| job.launcher.as_ref())
+        })
         .and_then(|loaded| loaded.trial.plan_anchor.clone());
     let decided = match cli_target.map(Path::canonicalize) {
         Some(Ok(cli)) => evaluate(launcher_contract::LAUNCHER_ENABLED, plan, &cli, &HostProbe),
@@ -386,14 +459,14 @@ pub(crate) struct Transaction {
     anchor_path: PathBuf,
     data_root: PathBuf,
     release: Release,
-    participant: Participant,
+    participants: Vec<Participant>,
     /// The anchor reader, called under the stage lock: the launcher's own
-    /// root-owner checks in production.
+    /// owner checks in production.
     read_anchor: fn(&Path) -> io::Result<plan_binding::Anchored>,
 }
 
 fn read_root_anchor(path: &Path) -> io::Result<plan_binding::Anchored> {
-    plan_binding::read_anchor(path, ANCHOR_OWNER)
+    plan_binding::read_anchor(path, plan_binding::production_anchor_owner(effective_uid()))
 }
 
 impl Transaction {
@@ -401,19 +474,27 @@ impl Transaction {
         let identity_root = IDENTITY_ROOT
             .get()
             .ok_or_else(|| "this daemon recorded no identity root".to_string())?;
-        let participant = super::prepare_live::observe_this_daemon(
+        let own = super::prepare_live::observe_this_daemon(
             &open.instance,
             &open.data_root,
             identity_root,
             restart_binding(plan, &open),
         )
         .map_err(|error| format!("this daemon cannot be observed as a participant: {error}"))?;
+        let mut participants = vec![own.clone()];
+        for anchored in &open.anchored_participants {
+            if anchored.instance_id == open.instance && anchored.data_root == open.data_root {
+                continue;
+            }
+            let peer = observe_peer_participant(anchored, &own, plan, &open)?;
+            participants.push(peer);
+        }
         Ok(Self {
             transaction_id: uuid::Uuid::new_v4().to_string(),
             anchor_path: open.anchor_path,
             data_root: open.data_root,
             release,
-            participant,
+            participants,
             read_anchor: read_root_anchor,
         })
     }
@@ -455,7 +536,7 @@ impl Transaction {
             manifest_sha256: self.release.manifest_sha256,
             daemon: artifact(&daemon_target, extracted, &daemon_backup).map_err(io_error)?,
             cli: artifact(&cli_target, &cli_candidate, &cli_backup).map_err(io_error)?,
-            participants: vec![self.participant],
+            participants: self.participants,
         })
         .map_err(|error| refused(error.to_string()))?;
         let lock = HostLock::adopt(&plan, cli_lock, daemon_lock)
@@ -560,13 +641,19 @@ fn canonical(path: &Path) -> Result<PathBuf, UpgradeError> {
 }
 
 /// The participant's restart binding: the supervised exit through the
-/// launcher-bound systemd unit.
+/// launcher-bound systemd unit or launchd job.
 fn restart_binding(plan: &RestartPlan, open: &Open) -> RestartBinding {
     RestartBinding {
         mode: RestartOwner::SupervisedExit,
         supervised_exit_code: plan.supervised_exit_code,
         supervision_signal: plan.supervision_signal.clone(),
-        launchd_verified: None,
+        launchd_verified: plan
+            .launchd_verified
+            .as_ref()
+            .map(|job| journal::LaunchdBinding {
+                label: job.label.clone(),
+                domain: job.domain.clone(),
+            }),
         systemd_verified: plan
             .systemd_verified
             .as_ref()
@@ -585,6 +672,339 @@ fn restart_binding(plan: &RestartPlan, open: &Open) -> RestartBinding {
             manager_exit_code: 75,
         }),
     }
+}
+
+fn observe_peer_participant(
+    anchored: &plan_binding::AnchorParticipant,
+    own: &Participant,
+    plan: &RestartPlan,
+    open: &Open,
+) -> Result<Participant, String> {
+    let data_root = anchored
+        .data_root
+        .canonicalize()
+        .map_err(|error| format!("peer {} data_root: {error}", anchored.instance_id))?;
+    #[cfg(target_os = "linux")]
+    if let Some(live) = observe_linux_peer(anchored, &data_root, own, plan, open)? {
+        return Ok(live);
+    }
+    let _ = (plan, open);
+    Ok(Participant {
+        instance_id: anchored.instance_id.clone(),
+        executable: own.executable.clone(),
+        data_root: data_root.clone(),
+        identity_root: data_root.clone(),
+        argv: vec![own.executable.to_string_lossy().into_owned()],
+        cwd: data_root,
+        env: std::collections::BTreeMap::new(),
+        restart: RestartBinding {
+            mode: RestartOwner::SupervisedExit,
+            supervised_exit_code: own.restart.supervised_exit_code,
+            supervision_signal: own.restart.supervision_signal.clone(),
+            launchd_verified: None,
+            systemd_verified: None,
+            launcher: own.restart.launcher.clone(),
+        },
+        old_pid: None,
+        process_start: None,
+        boot_id: own.boot_id.clone(),
+        was_running: false,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn observe_linux_peer(
+    anchored: &plan_binding::AnchorParticipant,
+    data_root: &Path,
+    own: &Participant,
+    plan: &RestartPlan,
+    open: &Open,
+) -> Result<Option<Participant>, String> {
+    let own_pid = std::process::id();
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|error| format!("read /proc for peer {}: {error}", anchored.instance_id))?;
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        if pid == own_pid {
+            continue;
+        }
+        let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+        let Ok(exe) = std::fs::read_link(proc_dir.join("exe")).and_then(|p| p.canonicalize())
+        else {
+            continue;
+        };
+        if exe != own.executable {
+            continue;
+        }
+        let Ok(cmdline_bytes) = std::fs::read(proc_dir.join("cmdline")) else {
+            continue;
+        };
+        let mut raw_args: Vec<String> = cmdline_bytes
+            .split(|b| *b == 0)
+            .filter(|part| !part.is_empty())
+            .filter_map(|part| String::from_utf8(part.to_vec()).ok())
+            .collect();
+        if raw_args.is_empty() {
+            continue;
+        }
+        raw_args[0] = own.executable.to_string_lossy().into_owned();
+        let Ok(env_bytes) = std::fs::read(proc_dir.join("environ")) else {
+            continue;
+        };
+        let mut env_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = Vec::new();
+        for item in env_bytes.split(|b| *b == 0).filter(|part| !part.is_empty()) {
+            let Ok(text) = std::str::from_utf8(item) else {
+                continue;
+            };
+            if let Some((k, v)) = text.split_once('=') {
+                env_pairs.push((k.into(), v.into()));
+            }
+        }
+        let Ok(env) = super::prepare_live::captured_env(env_pairs) else {
+            continue;
+        };
+        if !peer_matches_data_root(&raw_args, &env, data_root) {
+            continue;
+        }
+        let cwd = std::fs::read_link(proc_dir.join("cwd"))
+            .and_then(|p| p.canonicalize())
+            .map_err(|error| format!("peer {} cwd: {error}", anchored.instance_id))?;
+        let proc_start = super::launcher_contract::process_start(pid)
+            .map_err(|error| format!("peer {} process_start: {error}", anchored.instance_id))?;
+        let identity_root = peer_identity_root(&raw_args, data_root);
+        let peer_systemd = peer_systemd_unit(pid, plan);
+        if let Some((unit_name, user_manager)) = &peer_systemd {
+            let files = HostProbe
+                .unit_files(unit_name, *user_manager)
+                .map_err(|error| format!("peer {} unit files: {error}", anchored.instance_id))?;
+            if files.need_daemon_reload {
+                return Err(format!(
+                    "peer {} unit {unit_name} needs systemd daemon-reload",
+                    anchored.instance_id
+                ));
+            }
+            if !files
+                .dropins
+                .iter()
+                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(DROPIN_NAME))
+            {
+                return Err(format!(
+                    "peer {} unit {unit_name} has no {DROPIN_NAME} launcher drop-in",
+                    anchored.instance_id
+                ));
+            }
+        }
+        return Ok(Some(Participant {
+            instance_id: anchored.instance_id.clone(),
+            executable: own.executable.clone(),
+            data_root: data_root.to_path_buf(),
+            identity_root,
+            argv: raw_args,
+            cwd,
+            env,
+            restart: RestartBinding {
+                mode: RestartOwner::SupervisedExit,
+                supervised_exit_code: own.restart.supervised_exit_code,
+                supervision_signal: own.restart.supervision_signal.clone(),
+                launchd_verified: None,
+                systemd_verified: peer_systemd.map(|(unit, user_manager)| {
+                    journal::SystemdBinding {
+                        unit,
+                        user_manager,
+                        restart: "on-failure".into(),
+                        template_version: plan
+                            .systemd_verified
+                            .as_ref()
+                            .and_then(|u| u.template_version),
+                    }
+                }),
+                launcher: Some(journal::LauncherBinding {
+                    executable: open.launcher.clone(),
+                    argv: vec![open.launcher.to_string_lossy().into_owned()],
+                    pid: None,
+                    process_start: None,
+                    boot_id: own.boot_id.clone(),
+                    manager_exit_code: 75,
+                }),
+            },
+            old_pid: Some(pid),
+            process_start: Some(proc_start),
+            boot_id: own.boot_id.clone(),
+            was_running: true,
+        }));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_matches_data_root(
+    argv: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    expected: &Path,
+) -> bool {
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let candidate = if arg == "--data-dir" {
+            iter.next().map(PathBuf::from)
+        } else if let Some(val) = arg.strip_prefix("--data-dir=") {
+            Some(PathBuf::from(val))
+        } else if arg == "--config" {
+            iter.next().and_then(|cfg| config_data_dir(Path::new(cfg)))
+        } else if let Some(val) = arg.strip_prefix("--config=") {
+            config_data_dir(Path::new(val))
+        } else {
+            None
+        };
+        if let Some(dir) = candidate.and_then(|p| p.canonicalize().ok()) {
+            return dir == expected;
+        }
+    }
+    let mut name: Option<&str> = None;
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--name" {
+            name = iter.next().map(String::as_str);
+            break;
+        } else if let Some(val) = arg.strip_prefix("--name=") {
+            name = Some(val);
+            break;
+        }
+    }
+    let base = env
+        .get("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            env.get("HOME")
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        });
+    if let Some(base) = base {
+        let dir = match name {
+            Some(n) => base.join(format!("x0x-{n}")),
+            None => base.join("x0x"),
+        };
+        if let Ok(canon) = dir.canonicalize() {
+            return canon == expected;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn config_data_dir(config_path: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(config_path).ok()?;
+    let table: toml::Table = toml::from_str(&text).ok()?;
+    table
+        .get("data_dir")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+}
+
+#[cfg(target_os = "linux")]
+fn peer_identity_root(argv: &[String], data_root: &Path) -> PathBuf {
+    let mut iter = argv.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        let cfg = if arg == "--config" {
+            iter.next().map(Path::new)
+        } else {
+            arg.strip_prefix("--config=").map(Path::new)
+        };
+        if let Some(cfg) = cfg {
+            if let Ok(text) = std::fs::read_to_string(cfg) {
+                if let Ok(table) = toml::from_str::<toml::Table>(&text) {
+                    if let Some(dir) = table
+                        .get("identity_dir")
+                        .and_then(|v| v.as_str())
+                        .and_then(|p| Path::new(p).canonicalize().ok())
+                    {
+                        return dir;
+                    }
+                }
+            }
+        }
+    }
+    data_root.to_path_buf()
+}
+
+#[cfg(target_os = "linux")]
+fn peer_systemd_unit(pid: u32, plan: &RestartPlan) -> Option<(String, bool)> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    for line in text.lines() {
+        let Some(path) = line.rsplit(':').next() else {
+            continue;
+        };
+        let Some(unit) = path.rsplit('/').find(|seg| seg.ends_with(".service")) else {
+            continue;
+        };
+        let user_manager = path.contains("/user@")
+            || plan
+                .systemd_verified
+                .as_ref()
+                .is_some_and(|u| u.user_manager);
+        return Some((unit.to_string(), user_manager));
+    }
+    None
+}
+
+/// Ask a running peer participant to write its M2 handoff record, flush its
+/// state, and exit via its `upgrade-flush.sock` control endpoint.
+pub(crate) fn arm_peer_over_socket(
+    peer: &Participant,
+    transaction_id: &str,
+    generation: u64,
+    plan: &journal::FrozenPlan,
+) -> io::Result<()> {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    let token = std::fs::read_to_string(peer.data_root.join("api-token"))
+        .map_err(|error| {
+            io::Error::other(format!("read peer {} api-token: {error}", peer.instance_id))
+        })?
+        .trim()
+        .to_string();
+    let sock = peer.data_root.join("upgrade-flush.sock");
+    let mut stream = UnixStream::connect(&sock).map_err(|error| {
+        io::Error::other(format!(
+            "connect peer {} flush socket: {error}",
+            peer.instance_id
+        ))
+    })?;
+    let timeout = Some(std::time::Duration::from_secs(40));
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(timeout)?;
+    let req = serde_json::json!({
+        "token": token,
+        "transaction_id": transaction_id,
+        "generation": generation,
+        "instance_id": peer.instance_id,
+        "plan": plan,
+    });
+    let mut payload = serde_json::to_vec(&req).map_err(io::Error::other)?;
+    payload.push(b'\n');
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let reply: serde_json::Value = serde_json::from_str(line.trim()).map_err(|error| {
+        io::Error::other(format!(
+            "invalid reply from peer {}: {error}",
+            peer.instance_id
+        ))
+    })?;
+    if reply.get("receipt").is_some() {
+        return Ok(());
+    }
+    let reason = reply
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("peer flush arm refused");
+    Err(io::Error::other(format!(
+        "peer {} refused flush arm: {reason}",
+        peer.instance_id
+    )))
 }
 
 pub(crate) fn sha256_of(path: &Path) -> io::Result<[u8; 32]> {

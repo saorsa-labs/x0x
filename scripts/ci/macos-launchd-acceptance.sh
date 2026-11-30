@@ -55,6 +55,8 @@ echo "$$ $!" >"$PIDS"
 while :; do sleep 1; done
 EOF
 chmod 755 "$daemon"
+config="$work/config.toml"
+printf 'data_dir = "%s"\n' "$work" >"$config"
 
 write_job() { # main_ignores_term child_ignores_term exit_timeout [daemon]
     cat >"$plist" <<EOF
@@ -70,6 +72,7 @@ write_job() { # main_ignores_term child_ignores_term exit_timeout [daemon]
         <string>--instance</string><string>acceptance</string>
         <string>--</string>
         <string>${4:-$daemon}</string>
+        <string>--config</string><string>$config</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -188,4 +191,59 @@ missing_case() {
     echo "PASS $name: one launcher start in 30 s; the daemon ran once its path existed"
 }
 missing_case
+
+# Enabled launcher capability check and final-refusal hold under launchd (#1379).
+caps=$("$launcher" --capabilities)
+echo "$caps" | grep -qx 'trial-v1' || { echo "FAIL capabilities: expected trial-v1, got '$caps'"; exit 1; }
+echo "PASS capabilities: trial-v1 advertised"
+
+refusal_hold_case() {
+    local name=refusal-hold
+    local hold_root="$work/hold-root"
+    mkdir -p "$hold_root"
+    chmod 700 "$hold_root"
+    local hold_config="$hold_root/config.toml"
+    printf 'data_dir = "%s"\n' "$hold_root" >"$hold_config"
+    printf 'not-valid-json' >"$hold_root/upgrade-journal.json"
+    chmod 600 "$hold_root/upgrade-journal.json"
+    local anchor="$work/hold.anchor.json"
+    printf '{"schema":1,"record_kind":"plan_anchor","daemon_target":"%s","cli_target":"%s","participants":[{"instance_id":"acceptance","data_root":"%s"}]}\n' \
+        "$daemon" "$daemon" "$hold_root" >"$anchor"
+    chmod 600 "$anchor"
+    rm -f "$work/stderr.log" "$pids"
+    cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$label</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>$launcher</string>
+        <string>--host-root</string><string>$hold_root</string>
+        <string>--instance</string><string>acceptance</string>
+        <string>--plan-anchor</string><string>$anchor</string>
+        <string>--</string>
+        <string>$daemon</string>
+        <string>--config</string><string>$hold_config</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PIDS</key><string>$pids</string>
+    </dict>
+    <key>KeepAlive</key><true/>
+    <key>ExitTimeOut</key><integer>25</integer>
+    <key>StandardErrorPath</key><string>$work/stderr.log</string>
+</dict>
+</plist>
+EOF
+    launchctl bootstrap "$domain" "$plist"
+    local refusal="$hold_root/launcher-refusal.json"
+    for _ in $(seq 50); do [[ -s "$refusal" ]] && break; sleep 0.2; done
+    [[ -s "$refusal" ]] || { echo "FAIL $name: refusal record not written"; cat "$work/stderr.log" 2>/dev/null; exit 1; }
+    [[ ! -s "$pids" ]] || { echo "FAIL $name: daemon started despite corrupt journal"; exit 1; }
+    launchctl bootout "$domain/$label" >/dev/null 2>&1 || true
+    echo "PASS $name: corrupt journal held quietly with launcher-refusal.json and daemon not started"
+}
+refusal_hold_case
 echo "PASS launchd acceptance ($label)"

@@ -864,7 +864,7 @@ jobs:
             | macOS ARM64 (Apple Silicon) | `x0x-macos-arm64.tar.gz` | ML-DSA-65 + Apple + GPG |
             | Windows x64 | `x0x-windows-x64.zip` | ML-DSA-65 + GPG |
 
-            The stable launcher (opt-in, still dormant: it only runs x0xd) ships as its own signed archive for Linux x64 (glibc), Linux ARM64 and macOS: `x0x-launcher-<platform>.tar.gz`, with `.sha256`, `.sig` (ML-DSA-65) and `.asc` (GPG). `.deployment/install.sh --launcher` with no path fetches and verifies it.
+            The stable launcher (opt-in via `.deployment/install.sh --launcher` on Linux or `x0x autostart --launcher` on macOS) ships as its own signed archive for Linux x64 (glibc), Linux ARM64 and macOS: `x0x-launcher-<platform>.tar.gz`, with `.sha256`, `.sig` (ML-DSA-65) and `.asc` (GPG). `.deployment/install.sh --launcher` with no path fetches and verifies it.
 
             All binaries are signed with ML-DSA-65 (post-quantum, `.sig` files) and GPG (`.asc` files). macOS binaries are additionally signed with Apple Developer ID and notarized.
 

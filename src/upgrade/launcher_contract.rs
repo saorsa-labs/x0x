@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 /// Basename of the stable launcher executable.
 pub const LAUNCHER_BASENAME: &str = "x0x-launcher";
 
-/// The one switch that keeps the launcher and the prepare producer dormant
-/// (#2012). The launcher's engine and the daemon's producer gate both read
-/// it, so a build either has both or neither.
-pub const LAUNCHER_ENABLED: bool = false;
+/// The one switch that enables the stable launcher and the prepare producer
+/// (#1378, #1379, #2012; enabled by David's ruling of 30 Nov 2026). Opt-in per
+/// host via `install.sh --launcher` or `x0x autostart --launcher`.
+pub const LAUNCHER_ENABLED: bool = true;
 
 /// `x0x-launcher --capabilities` (the only argument) prints the
 /// capabilities of this launcher, one per line, and exits 0. It starts

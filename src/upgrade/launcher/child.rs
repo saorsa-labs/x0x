@@ -1197,12 +1197,9 @@ mod boot_guards {
     }
 
     fn held_stray_role() {
-        // ADR 0094 §6: the held build boots normally instead of refusing,
-        // and drops the marker so a later self-update child cannot mistake
-        // its own descriptor 3 for a boot channel.
-        candidate_boot("fixture-version").unwrap();
-        if std::env::var_os(BOOT_FD).is_none() {
-            // 75, not 0: libtest also exits 0 when --exact matches nothing.
+        // With ENABLED = true, a stray X0X_M2_BOOT_FD pointing at a closed fd
+        // is refused by candidate_boot (ADR 0094 §6 fail-closed).
+        if candidate_boot("fixture-version").is_err() {
             std::process::exit(75);
         }
         std::process::exit(42);
