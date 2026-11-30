@@ -18,8 +18,8 @@ pub use config::{ContentBoundMsgIdPolicy, GossipConfig, LeafBytePolicy};
 pub use egress::{EgressBudgetWarning, EgressTopicUsage, SUSTAINED_EGRESS_EXCEED_SECS};
 pub use participation::{
     classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, resolve_participation,
-    ParticipationInputs, ParticipationMode, ParticipationSelection, ParticipationSnapshot,
-    RelayMetering, RELAY_BYTES_SEMANTICS,
+    AutoPromoteTransition, ParticipationInputs, ParticipationMode, ParticipationSelection,
+    ParticipationSnapshot, PublicAutoPromoteTracker, RelayMetering, RELAY_BYTES_SEMANTICS,
 };
 pub use per_kind::{
     per_kind_gossip_stats, KindCountersSnapshot, PerKindGossipSnapshot, PerKindHealthVerdict,

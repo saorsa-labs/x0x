@@ -990,6 +990,8 @@ async fn serve_with_options_inner(
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let (data_read_dm_tx, data_read_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let (wire_v4_dm_tx, mut wire_v4_dm_rx) = mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
+    let (leaf_protocol_dm_tx, mut leaf_protocol_dm_rx) =
+        mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let exec_service = x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
     let mut startup_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -1474,6 +1476,7 @@ async fn serve_with_options_inner(
             ))
             .await,
         ),
+        leaf_protocol: Arc::new(x0x::leaf_protocol::LeafProtocolHandle::new()),
         startup_catchup_obligations: std::sync::Mutex::new(std::collections::HashMap::new()),
         self_leave_rekey_fences: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         treekem_page_bookkeeping: routes::named_groups::TreeKemPageBookkeeping::default(),
@@ -2065,6 +2068,8 @@ async fn serve_with_options_inner(
     let dm_inbox_revocation_push_route_tx = revocation_push_dm_tx.clone();
     let dm_inbox_data_read_route_tx = data_read_dm_tx.clone();
     let dm_inbox_wire_v4_route_tx = wire_v4_dm_tx.clone();
+    let dm_inbox_leaf_protocol_route_tx = leaf_protocol_dm_tx.clone();
+    let dm_inbox_leaf_protocol_handle = Arc::clone(&state.leaf_protocol);
     bg_tasks.push(tokio::spawn(start_dm_inbox_when_gossip_ready(
         dm_inbox_agent,
         dm_inbox_kem,
@@ -2078,6 +2083,8 @@ async fn serve_with_options_inner(
         dm_inbox_revocation_push_route_tx,
         dm_inbox_data_read_route_tx,
         dm_inbox_wire_v4_route_tx,
+        dm_inbox_leaf_protocol_route_tx,
+        dm_inbox_leaf_protocol_handle,
         state.shutdown_started.clone(),
     )));
 
@@ -2362,6 +2369,92 @@ async fn serve_with_options_inner(
                     uptime_s = ns.uptime.as_secs(),
                     "connectivity snapshot"
                 );
+            }
+        }));
+    }
+
+    {
+        let auto_promote_enabled = config.network.auto_promote_public;
+        let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
+        let explicit_upload_cap = config.network.max_upload_mbps.is_some();
+        let promote_state = Arc::clone(&state);
+        let mut shutdown_rx = state.shutdown_notify.subscribe();
+        bg_tasks.push(spawn_built(move || async move {
+            for _ in 0..60 {
+                if let Some(pubsub) = promote_state.agent.pubsub() {
+                    pubsub.set_auto_promote_state(auto_promote_enabled, false);
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                }
+            }
+            if !auto_promote_enabled || static_backbone {
+                return;
+            }
+            let mut tracker =
+                x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = ticker.tick() => {}
+                }
+                if promote_state.agent.pubsub().is_none() {
+                    continue;
+                }
+                let Some(network) = promote_state.agent.network() else {
+                    continue;
+                };
+                let Some(ns) = network.node_status().await else {
+                    continue;
+                };
+                let is_global_direct = ns.can_receive_direct
+                    && ns
+                        .direct_reachability_scope
+                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global));
+                let transition = tracker.tick(is_global_direct);
+                match transition {
+                    x0x::gossip::AutoPromoteTransition::Promote => {
+                        if let Some(pubsub) = promote_state.agent.pubsub() {
+                            pubsub
+                                .set_participation(
+                                    x0x::gossip::ParticipationMode::Full,
+                                    "auto_promoted_public",
+                                )
+                                .await;
+                            pubsub.set_auto_promote_state(auto_promote_enabled, true);
+                        }
+                        if !explicit_upload_cap {
+                            network.upload_cap().set_enforcement_bypass(true);
+                        }
+                        tracing::info!(
+                            target: "x0x::auto_promote",
+                            "auto-promoted Leaf → Full (sustained global direct reachability)"
+                        );
+                    }
+                    x0x::gossip::AutoPromoteTransition::Demote => {
+                        if let Some(pubsub) = promote_state.agent.pubsub() {
+                            pubsub
+                                .set_participation(
+                                    x0x::gossip::ParticipationMode::Leaf,
+                                    "default_leaf",
+                                )
+                                .await;
+                            pubsub.set_auto_promote_state(auto_promote_enabled, false);
+                        }
+                        if !explicit_upload_cap {
+                            network.upload_cap().set_enforcement_bypass(false);
+                        }
+                        tracing::info!(
+                            target: "x0x::auto_promote",
+                            "auto-demoted Full → Leaf (lost global direct reachability)"
+                        );
+                    }
+                    x0x::gossip::AutoPromoteTransition::None => {}
+                }
             }
         }));
     }
@@ -2951,6 +3044,252 @@ async fn serve_with_options_inner(
                         %err,
                         "wire v4 typed DM delivery rejected"
                     );
+                }
+            }
+        }));
+    }
+
+    {
+        const LEAF_DIRECT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+        const LEAF_CONCURRENT_SENDS: usize = 16;
+
+        let leaf_agent = Arc::clone(&agent);
+        let leaf_shutdown = state.shutdown_started.clone();
+        let leaf_handle = Arc::clone(&state.leaf_protocol);
+        let leaf_registry = Arc::clone(&leaf_handle.registry);
+        let leaf_metrics = Arc::clone(&leaf_handle.metrics);
+        let leaf_not_full_cooldown = Arc::new(std::sync::Mutex::new(
+            x0x::leaf_protocol::NotFullRelayCooldown::new(),
+        ));
+        let leaf_preverify_limiter = Arc::new(std::sync::Mutex::new(
+            x0x::leaf_protocol::PreVerifyLightPushLimiter::new(),
+        ));
+
+        let control_send_sem = Arc::new(tokio::sync::Semaphore::new(LEAF_CONCURRENT_SENDS));
+        let push_send_sem = Arc::new(tokio::sync::Semaphore::new(LEAF_CONCURRENT_SENDS));
+
+        let spawn_control_send = |send_agent: Arc<x0x::Agent>,
+                                  sem: Arc<tokio::sync::Semaphore>,
+                                  target: x0x::identity::AgentId,
+                                  bytes: Vec<u8>|
+         -> bool {
+            let Ok(permit) = sem.try_acquire_owned() else {
+                tracing::debug!(
+                    target_agent = %hex::encode(target.as_bytes()),
+                    "leaf protocol control send semaphore saturated, dropping frame"
+                );
+                return false;
+            };
+            tokio::spawn(async move {
+                let _permit = permit;
+                let _ = tokio::time::timeout(
+                    LEAF_DIRECT_SEND_TIMEOUT,
+                    send_agent.send_direct(&target, bytes),
+                )
+                .await;
+            });
+            true
+        };
+
+        let (leaf_tap_tx, mut leaf_tap_rx) =
+            tokio::sync::mpsc::channel::<([u8; 32], bytes::Bytes, Option<x0x::identity::AgentId>)>(
+                256,
+            );
+
+        {
+            let tap_agent = Arc::clone(&leaf_agent);
+            let tap_install_tx = leaf_tap_tx.clone();
+            let tap_dropped = Arc::clone(&leaf_metrics.push_dropped_full);
+            let tap_has_subs = Arc::clone(&leaf_handle.has_leaf_subscribers);
+            let tap_registry = Arc::clone(&leaf_registry);
+            let tap_metrics = Arc::clone(&leaf_metrics);
+            let tap_sem = Arc::clone(&push_send_sem);
+            let tap_shutdown = leaf_shutdown.clone();
+            bg_tasks.push(spawn_built(move || async move {
+                let mut tap_installed = false;
+                for _ in 0..60 {
+                    if let Some(pubsub) = tap_agent.pubsub() {
+                        pubsub.install_leaf_push_tap(tap_install_tx, tap_dropped, tap_has_subs);
+                        tap_installed = true;
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = tap_shutdown.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                if !tap_installed {
+                    tracing::warn!("leaf push tap skipped: pubsub not ready within 30s");
+                }
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        () = tap_shutdown.cancelled() => break,
+                        item = leaf_tap_rx.recv() => item,
+                    };
+                    let Some((topic_id, payload, exclude_sender)) = item else {
+                        break;
+                    };
+                    let participation = tap_agent
+                        .pubsub()
+                        .map(|ps| ps.participation())
+                        .unwrap_or(x0x::gossip::ParticipationMode::Leaf);
+                    if participation != x0x::gossip::ParticipationMode::Full {
+                        continue;
+                    }
+                    let now = std::time::Instant::now();
+                    let leaves: Vec<_> = tap_registry
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .matching_leaves(&topic_id, now)
+                        .into_iter()
+                        .filter(|leaf| exclude_sender != Some(*leaf))
+                        .collect();
+                    if leaves.is_empty() {
+                        continue;
+                    }
+                    let push_frame = x0x::leaf_protocol::LeafFilterMessage::Push {
+                        topic_id,
+                        payload: payload.to_vec(),
+                    };
+                    let encoded = match push_frame.encode() {
+                        Ok(b) => b,
+                        Err(_) => {
+                            tap_metrics.push_dropped_full.fetch_add(
+                                leaves.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            continue;
+                        }
+                    };
+                    for leaf in leaves {
+                        let Ok(permit) = Arc::clone(&tap_sem).try_acquire_owned() else {
+                            tap_metrics
+                                .push_dropped_full
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            continue;
+                        };
+                        let send_agent = Arc::clone(&tap_agent);
+                        let send_metrics = Arc::clone(&tap_metrics);
+                        let frame = encoded.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            match tokio::time::timeout(
+                                LEAF_DIRECT_SEND_TIMEOUT,
+                                send_agent.send_direct(&leaf, frame),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {
+                                    send_metrics
+                                        .push_forwarded
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    send_metrics
+                                        .push_send_failed
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    }
+                }
+            }));
+        }
+
+        let handler_agent = Arc::clone(&leaf_agent);
+        let handler_handle = Arc::clone(&leaf_handle);
+        let handler_cooldown = Arc::clone(&leaf_not_full_cooldown);
+        let handler_preverify = Arc::clone(&leaf_preverify_limiter);
+        let handler_control_sem = Arc::clone(&control_send_sem);
+        let handler_tap_tx = leaf_tap_tx;
+        let handler_shutdown = leaf_shutdown.clone();
+        bg_tasks.push(spawn_built(move || async move {
+            loop {
+                let typed = tokio::select! {
+                    biased;
+                    () = handler_shutdown.cancelled() => break,
+                    typed = leaf_protocol_dm_rx.recv() => typed,
+                };
+                let Some(typed) = typed else { break };
+                let sender = typed.sender;
+                let pubsub = handler_agent.pubsub();
+                if let Some(reply) = handle_leaf_protocol_inbound(
+                    sender,
+                    &typed.payload,
+                    pubsub.as_deref(),
+                    &handler_handle,
+                    &handler_cooldown,
+                    &handler_preverify,
+                    &handler_tap_tx,
+                    std::time::Instant::now(),
+                )
+                .await
+                {
+                    let _ = spawn_control_send(
+                        Arc::clone(&handler_agent),
+                        Arc::clone(&handler_control_sem),
+                        sender,
+                        reply,
+                    );
+                }
+            }
+        }));
+
+        let maint_agent = Arc::clone(&leaf_agent);
+        let maint_handle = Arc::clone(&leaf_handle);
+        let maint_cooldown = Arc::clone(&leaf_not_full_cooldown);
+        let maint_control_sem = Arc::clone(&control_send_sem);
+        let maint_shutdown = leaf_shutdown.clone();
+        let maint_request_counter = std::sync::atomic::AtomicU64::new(1);
+        bg_tasks.push(spawn_built(move || async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = maint_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                let now = std::time::Instant::now();
+                let Some(pubsub) = maint_agent.pubsub() else {
+                    continue;
+                };
+                let participation = pubsub.participation();
+                let connected = maint_agent.connected_agents().await;
+                let subscribed_topics = pubsub.subscribed_topic_ids_snapshot();
+                let cap_store = maint_agent.capability_store();
+                let planned = plan_leaf_maintenance_ops(
+                    participation,
+                    &subscribed_topics,
+                    &connected,
+                    |id| {
+                        cap_store.lookup_binding(id).is_some_and(|b| {
+                            b.capabilities
+                                .application_registry
+                                .supports(x0x::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1)
+                        })
+                    },
+                    &maint_handle,
+                    &maint_cooldown,
+                    &maint_request_counter,
+                    now,
+                );
+                for (relay, pending_req_id, bytes) in planned {
+                    if !spawn_control_send(
+                        Arc::clone(&maint_agent),
+                        Arc::clone(&maint_control_sem),
+                        relay,
+                        bytes,
+                    ) {
+                        if let Some(req_id) = pending_req_id {
+                            maint_handle
+                                .client
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .cancel_pending_request(req_id);
+                        }
+                    }
                 }
             }
         }));
@@ -3977,6 +4316,440 @@ pub(in crate::server) async fn dispatch_share_grant_typed(
     .await
 }
 
+const LEAF_LEASE_RENEW_BEFORE: Duration = Duration::from_secs(90);
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_leaf_protocol_inbound(
+    sender: AgentId,
+    payload: &[u8],
+    pubsub: Option<&x0x::gossip::PubSubManager>,
+    handle: &x0x::leaf_protocol::LeafProtocolHandle,
+    cooldown: &std::sync::Mutex<x0x::leaf_protocol::NotFullRelayCooldown>,
+    preverify: &std::sync::Mutex<x0x::leaf_protocol::PreVerifyLightPushLimiter>,
+    tap_tx: &tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<AgentId>)>,
+    now: std::time::Instant,
+) -> Option<Vec<u8>> {
+    if payload.starts_with(x0x::leaf_protocol::LEAF_FILTER_PREFIX) {
+        let msg = match x0x::leaf_protocol::LeafFilterMessage::decode(payload) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(%e, "leaf filter decode error");
+                return None;
+            }
+        };
+        match msg {
+            x0x::leaf_protocol::LeafFilterMessage::Request { request_id, op } => {
+                let participation = pubsub
+                    .map(x0x::gossip::PubSubManager::participation)
+                    .unwrap_or(x0x::gossip::ParticipationMode::Leaf);
+                let response = handle
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .handle_filter_request(participation, sender, request_id, op, now);
+                handle.sync_has_subscribers(now);
+                return response.encode().ok();
+            }
+            x0x::leaf_protocol::LeafFilterMessage::Response {
+                request_id,
+                status,
+                active_topic_count,
+                lease_secs,
+            } => {
+                let accepted = handle
+                    .client
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .handle_response(
+                        sender,
+                        request_id,
+                        status,
+                        active_topic_count,
+                        lease_secs,
+                        now,
+                    );
+                if status == x0x::leaf_protocol::LeafFilterStatus::NotFullRelay {
+                    cooldown
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record(sender, now);
+                }
+                if accepted {
+                    tracing::debug!(
+                        relay = %hex::encode(sender.as_bytes()),
+                        "leaf filter relay lease accepted"
+                    );
+                }
+                return None;
+            }
+            x0x::leaf_protocol::LeafFilterMessage::Push {
+                topic_id,
+                payload: push_payload,
+            } => {
+                let is_attached = handle
+                    .client
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .active_relays(now)
+                    .contains(&sender);
+                if !is_attached {
+                    return None;
+                }
+                let ps = pubsub?;
+                if !ps.is_topic_subscribed_by_id(&topic_id) {
+                    return None;
+                }
+                let decoded =
+                    x0x::gossip::pubsub::decode_verified_signed_envelope(&push_payload).ok()?;
+                if *saorsa_gossip_types::TopicId::from_entity(decoded.topic.as_bytes()).as_bytes()
+                    != topic_id
+                {
+                    return None;
+                }
+                let origin = decoded.sender?;
+                if !ps.claim_leaf_push_delivery(&push_payload, now) {
+                    handle
+                        .metrics
+                        .push_deduped
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                let msg_id = *blake3::hash(&push_payload).as_bytes();
+                let origin_pk = decoded.sender_public_key.unwrap_or_default();
+                let outcome = ps
+                    .deliver_terminal_local(
+                        saorsa_gossip_types::TopicId::new(topic_id),
+                        origin,
+                        origin_pk,
+                        bytes::Bytes::from(decoded.payload.to_vec()),
+                        msg_id,
+                    )
+                    .await;
+                if matches!(
+                    outcome,
+                    x0x::gossip::pubsub::TerminalLocalDelivery::Delivered(_)
+                ) {
+                    handle
+                        .metrics
+                        .push_received
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    ps.release_leaf_push_claim(&push_payload);
+                }
+                return None;
+            }
+        }
+    }
+
+    if payload.starts_with(x0x::leaf_protocol::LEAF_LIGHTPUSH_PREFIX) {
+        let msg = match x0x::leaf_protocol::LeafLightPushMessage::decode(payload) {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::debug!(%e, "leaf lightpush decode error");
+                return None;
+            }
+        };
+        match msg {
+            x0x::leaf_protocol::LeafLightPushMessage::Request {
+                request_id,
+                topic,
+                payload: ltp_payload,
+            } => {
+                let participation = pubsub
+                    .map(x0x::gossip::PubSubManager::participation)
+                    .unwrap_or(x0x::gossip::ParticipationMode::Leaf);
+                if participation != x0x::gossip::ParticipationMode::Full {
+                    handle
+                        .metrics
+                        .lightpush_rejected
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return x0x::leaf_protocol::LeafLightPushMessage::Response {
+                        request_id,
+                        status: x0x::leaf_protocol::LeafLightPushStatus::NotFullRelay,
+                    }
+                    .encode()
+                    .ok();
+                }
+                let pre_allowed = preverify
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .allow(sender, now);
+                if !pre_allowed {
+                    handle
+                        .metrics
+                        .lightpush_rejected
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return x0x::leaf_protocol::LeafLightPushMessage::Response {
+                        request_id,
+                        status: x0x::leaf_protocol::LeafLightPushStatus::RateLimited,
+                    }
+                    .encode()
+                    .ok();
+                }
+                let topic_id = x0x::leaf_protocol::leaf_topic_id(&topic);
+                let decoded =
+                    match x0x::gossip::pubsub::decode_verified_signed_envelope(&ltp_payload) {
+                        Ok(d)
+                            if d.topic == topic
+                                && *saorsa_gossip_types::TopicId::from_entity(
+                                    d.topic.as_bytes(),
+                                )
+                                .as_bytes()
+                                    == topic_id =>
+                        {
+                            d
+                        }
+                        _ => {
+                            handle
+                                .metrics
+                                .lightpush_rejected
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return x0x::leaf_protocol::LeafLightPushMessage::Response {
+                                request_id,
+                                status: x0x::leaf_protocol::LeafLightPushStatus::PayloadRejected,
+                            }
+                            .encode()
+                            .ok();
+                        }
+                    };
+                let admit = handle
+                    .registry
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .admit_lightpush(participation, sender, request_id, &topic, &ltp_payload, now);
+                let response = match admit {
+                    Ok(resp) => {
+                        if let Some(ps) = pubsub {
+                            let raw_bytes = bytes::Bytes::from(ltp_payload);
+                            match ps
+                                .inject_verified_carrier_payload(
+                                    &topic_id,
+                                    &decoded,
+                                    raw_bytes.clone(),
+                                )
+                                .await
+                            {
+                                Ok(()) => {
+                                    handle
+                                        .metrics
+                                        .lightpush_admitted
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if tap_tx
+                                        .try_send((topic_id, raw_bytes, Some(sender)))
+                                        .is_err()
+                                    {
+                                        handle
+                                            .metrics
+                                            .push_dropped_full
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    resp
+                                }
+                                Err(e) => {
+                                    tracing::debug!(%e, "lightpush inject rejected");
+                                    handle
+                                        .metrics
+                                        .lightpush_rejected
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    x0x::leaf_protocol::LeafLightPushMessage::Response {
+                                        request_id,
+                                        status:
+                                            x0x::leaf_protocol::LeafLightPushStatus::PayloadRejected,
+                                    }
+                                }
+                            }
+                        } else {
+                            handle
+                                .metrics
+                                .lightpush_rejected
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            x0x::leaf_protocol::LeafLightPushMessage::Response {
+                                request_id,
+                                status: x0x::leaf_protocol::LeafLightPushStatus::PayloadRejected,
+                            }
+                        }
+                    }
+                    Err(resp) => {
+                        handle
+                            .metrics
+                            .lightpush_rejected
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        resp
+                    }
+                };
+                return response.encode().ok();
+            }
+            x0x::leaf_protocol::LeafLightPushMessage::Response { request_id, status } => {
+                tracing::debug!(request_id, ?status, "leaf lightpush response received");
+                return None;
+            }
+        }
+    }
+
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_leaf_maintenance_ops<F>(
+    participation: x0x::gossip::ParticipationMode,
+    subscribed_topics: &[[u8; 32]],
+    connected: &[AgentId],
+    supports_bit27: F,
+    handle: &x0x::leaf_protocol::LeafProtocolHandle,
+    cooldown: &std::sync::Mutex<x0x::leaf_protocol::NotFullRelayCooldown>,
+    request_counter: &std::sync::atomic::AtomicU64,
+    now: std::time::Instant,
+) -> Vec<(AgentId, Option<u64>, Vec<u8>)>
+where
+    F: Fn(&AgentId) -> bool,
+{
+    handle
+        .registry
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .evict_expired(now);
+    handle.sync_has_subscribers(now);
+    handle
+        .client
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .prune_expired(now);
+    cooldown
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .prune(now);
+
+    let mut out = Vec::new();
+    if participation != x0x::gossip::ParticipationMode::Leaf {
+        let old_relays = handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_relays();
+        for relay in old_relays {
+            let req_id = request_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let msg = x0x::leaf_protocol::LeafFilterMessage::Request {
+                request_id: req_id,
+                op: x0x::leaf_protocol::LeafFilterOp::UnsubscribeAll,
+            };
+            if let Ok(bytes) = msg.encode() {
+                out.push((relay, None, bytes));
+            }
+        }
+        return out;
+    }
+
+    {
+        let mut client = handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = client.active_relays(now);
+        for relay in &active {
+            if !connected.contains(relay) {
+                client.remove_relay(relay);
+            }
+        }
+    }
+
+    let mut topic_hashes: Vec<[u8; 32]> = subscribed_topics.to_vec();
+    topic_hashes.sort_unstable();
+    topic_hashes.dedup();
+    topic_hashes.truncate(x0x::leaf_protocol::MAX_TOPICS_PER_LEAF);
+
+    if topic_hashes.is_empty() {
+        let old_relays = handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear_relays();
+        for relay in old_relays {
+            let req_id = request_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let msg = x0x::leaf_protocol::LeafFilterMessage::Request {
+                request_id: req_id,
+                op: x0x::leaf_protocol::LeafFilterOp::UnsubscribeAll,
+            };
+            if let Ok(bytes) = msg.encode() {
+                out.push((relay, None, bytes));
+            }
+        }
+        return out;
+    }
+
+    let active_relays = handle
+        .client
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .active_relays(now);
+
+    for relay in &active_relays {
+        let op = handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next_sync_op(relay, &topic_hashes, now, LEAF_LEASE_RENEW_BEFORE);
+        let Some(op) = op else {
+            continue;
+        };
+        let req_id = request_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let msg = x0x::leaf_protocol::LeafFilterMessage::Request {
+            request_id: req_id,
+            op: op.clone(),
+        };
+        let Ok(bytes) = msg.encode() else {
+            continue;
+        };
+        handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_pending_op(req_id, *relay, &op, now);
+        out.push((*relay, Some(req_id), bytes));
+    }
+
+    let needed = x0x::leaf_protocol::TARGET_LEAF_FILTER_RELAYS.saturating_sub(active_relays.len());
+    if needed == 0 {
+        return out;
+    }
+
+    let candidates: Vec<_> = connected
+        .iter()
+        .copied()
+        .filter(|id| !active_relays.contains(id))
+        .filter(|id| {
+            !cooldown
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_cooled_down(id, now)
+        })
+        .filter(|id| supports_bit27(id))
+        .take(needed)
+        .collect();
+
+    for relay in candidates {
+        let req_id = request_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let op = x0x::leaf_protocol::LeafFilterOp::Subscribe {
+            topics: topic_hashes.clone(),
+            lease_secs: x0x::leaf_protocol::DEFAULT_LEAF_LEASE_SECS,
+        };
+        let msg = x0x::leaf_protocol::LeafFilterMessage::Request {
+            request_id: req_id,
+            op: op.clone(),
+        };
+        let Ok(bytes) = msg.encode() else {
+            continue;
+        };
+        handle
+            .client
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .register_pending_op(req_id, relay, &op, now);
+        out.push((relay, Some(req_id), bytes));
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_dm_inbox_when_gossip_ready(
     agent: Arc<x0x::Agent>,
@@ -3991,6 +4764,8 @@ async fn start_dm_inbox_when_gossip_ready(
     revocation_push_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     data_read_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
     wire_v4_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
+    leaf_protocol_route_tx: mpsc::Sender<x0x::dm_inbox::DmTypedPayload>,
+    leaf_protocol_handle: Arc<x0x::leaf_protocol::LeafProtocolHandle>,
     shutdown: tokio_util::sync::CancellationToken,
 ) {
     for attempt in 1..=DM_INBOX_START_MAX_ATTEMPTS {
@@ -4100,12 +4875,23 @@ async fn start_dm_inbox_when_gossip_ready(
             .with_durable_typed_payload_route(
                 x0x::wire_v4::WIRE_V4_BATCH_PREFIX,
                 wire_v4_route_tx.clone(),
+            )
+            .with_typed_payload_route(
+                x0x::leaf_protocol::LEAF_FILTER_PREFIX,
+                leaf_protocol_route_tx.clone(),
+            )
+            .with_typed_payload_route(
+                x0x::leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+                leaf_protocol_route_tx.clone(),
             );
         match agent
             .start_dm_inbox(Arc::clone(&kem_keypair), dm_inbox_config)
             .await
         {
             Ok(()) => {
+                leaf_protocol_handle
+                    .capability_advertised
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 if let Err(e) = agent.start_capability_advert_service().await {
                     tracing::warn!(
                         attempt,
@@ -6681,5 +7467,362 @@ mod revocation_group_seen_tests {
             assert!(published.contains(&self_revocation(member).record_hash()));
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1, "one roster read");
+    }
+
+    #[tokio::test]
+    async fn leaf_protocol_daemon_handlers_and_maintenance_end_to_end() {
+        use super::{handle_leaf_protocol_inbound, plan_leaf_maintenance_ops};
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Arc;
+        use x0x::gossip::{ParticipationMode, PubSubManager, SigningContext};
+        use x0x::leaf_protocol::{
+            leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafLightPushMessage,
+            LeafLightPushStatus, LeafProtocolHandle, NotFullRelayCooldown,
+            PreVerifyLightPushLimiter,
+        };
+        use x0x::network::{NetworkConfig, NetworkNode};
+
+        let loopback_node = || async {
+            Arc::new(
+                NetworkNode::new(
+                    NetworkConfig {
+                        bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                        bootstrap_nodes: Vec::new(),
+                        mdns_enabled: false,
+                        port_mapping_enabled: false,
+                        ..NetworkConfig::default()
+                    },
+                    None,
+                    None,
+                )
+                .await
+                .expect("loopback node"),
+            )
+        };
+
+        let relay_kp = x0x::identity::AgentKeypair::generate().expect("relay kp");
+        let leaf_kp = x0x::identity::AgentKeypair::generate().expect("leaf kp");
+        let other_leaf_kp = x0x::identity::AgentKeypair::generate().expect("other leaf kp");
+
+        let relay_ps = PubSubManager::new_with_participation(
+            loopback_node().await,
+            Arc::new(SigningContext::from_keypair(&relay_kp)),
+            None,
+            ParticipationMode::Full,
+            "operator_relay",
+        )
+        .expect("relay ps");
+        let leaf_ps = PubSubManager::new_with_participation(
+            loopback_node().await,
+            Arc::new(SigningContext::from_keypair(&leaf_kp)),
+            None,
+            ParticipationMode::Leaf,
+            "default_leaf",
+        )
+        .expect("leaf ps");
+
+        let topic_a = "daemon.leaf.topic.a";
+        let topic_b = "daemon.leaf.topic.b";
+        let tid_a = leaf_topic_id(topic_a);
+        let tid_b = leaf_topic_id(topic_b);
+        let mut leaf_sub_a = leaf_ps.subscribe(topic_a.to_string()).await;
+
+        let relay_handle = LeafProtocolHandle::new();
+        let leaf_handle = LeafProtocolHandle::new();
+        let relay_cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let leaf_cooldown = std::sync::Mutex::new(NotFullRelayCooldown::new());
+        let relay_preverify = std::sync::Mutex::new(PreVerifyLightPushLimiter::new());
+        let leaf_preverify = std::sync::Mutex::new(PreVerifyLightPushLimiter::new());
+        let (relay_tap_tx, mut relay_tap_rx) = tokio::sync::mpsc::channel(16);
+        let (leaf_tap_tx, _leaf_tap_rx) = tokio::sync::mpsc::channel(16);
+        let req_counter = AtomicU64::new(1);
+        let now = std::time::Instant::now();
+
+        let planned = plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid_a],
+            &[other_leaf_kp.agent_id(), relay_kp.agent_id()],
+            |id| *id == relay_kp.agent_id() || *id == other_leaf_kp.agent_id(),
+            &leaf_handle,
+            &leaf_cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(planned.len(), 2);
+
+        for (target, _req_id, frame) in planned {
+            if target == other_leaf_kp.agent_id() {
+                let resp = handle_leaf_protocol_inbound(
+                    leaf_kp.agent_id(),
+                    &frame,
+                    Some(&leaf_ps),
+                    &LeafProtocolHandle::new(),
+                    &relay_cooldown,
+                    &leaf_preverify,
+                    &leaf_tap_tx,
+                    now,
+                )
+                .await
+                .expect("not full reply");
+                assert!(handle_leaf_protocol_inbound(
+                    other_leaf_kp.agent_id(),
+                    &resp,
+                    Some(&leaf_ps),
+                    &leaf_handle,
+                    &leaf_cooldown,
+                    &leaf_preverify,
+                    &leaf_tap_tx,
+                    now,
+                )
+                .await
+                .is_none());
+                assert!(leaf_cooldown
+                    .lock()
+                    .expect("cd")
+                    .is_cooled_down(&other_leaf_kp.agent_id(), now));
+            } else {
+                let resp = handle_leaf_protocol_inbound(
+                    leaf_kp.agent_id(),
+                    &frame,
+                    Some(&relay_ps),
+                    &relay_handle,
+                    &relay_cooldown,
+                    &relay_preverify,
+                    &relay_tap_tx,
+                    now,
+                )
+                .await
+                .expect("accepted reply");
+                assert!(relay_handle
+                    .has_leaf_subscribers
+                    .load(std::sync::atomic::Ordering::Relaxed));
+                assert!(handle_leaf_protocol_inbound(
+                    relay_kp.agent_id(),
+                    &resp,
+                    Some(&leaf_ps),
+                    &leaf_handle,
+                    &leaf_cooldown,
+                    &leaf_preverify,
+                    &leaf_tap_tx,
+                    now,
+                )
+                .await
+                .is_none());
+            }
+        }
+        assert_eq!(
+            leaf_handle
+                .client
+                .lock()
+                .expect("client")
+                .active_relays(now),
+            vec![relay_kp.agent_id()]
+        );
+
+        let diff_ops = plan_leaf_maintenance_ops(
+            ParticipationMode::Leaf,
+            &[tid_b],
+            &[other_leaf_kp.agent_id(), relay_kp.agent_id()],
+            |_| true,
+            &leaf_handle,
+            &leaf_cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(diff_ops.len(), 1);
+        assert_eq!(diff_ops[0].0, relay_kp.agent_id());
+        let decoded_diff = LeafFilterMessage::decode(&diff_ops[0].2).expect("decode diff");
+        assert!(matches!(
+            decoded_diff,
+            LeafFilterMessage::Request {
+                op: LeafFilterOp::Unsubscribe { ref topics },
+                ..
+            } if topics == &vec![tid_a]
+        ));
+
+        let valid_v2_env = relay_ps
+            .publish_topic_id_with_envelope(
+                topic_a.to_string(),
+                saorsa_gossip_types::TopicId::new(tid_a),
+                bytes::Bytes::from_static(b"daemon-push-msg"),
+            )
+            .await
+            .expect("publish")
+            .expect("signed envelope");
+        let push_frame = LeafFilterMessage::Push {
+            topic_id: tid_a,
+            payload: valid_v2_env.to_vec(),
+        }
+        .encode()
+        .expect("encode push");
+
+        assert!(handle_leaf_protocol_inbound(
+            relay_kp.agent_id(),
+            &push_frame,
+            Some(&leaf_ps),
+            &leaf_handle,
+            &leaf_cooldown,
+            &leaf_preverify,
+            &leaf_tap_tx,
+            now,
+        )
+        .await
+        .is_none());
+        let delivered = leaf_sub_a.recv().await.expect("leaf received push");
+        assert_eq!(delivered.payload.as_ref(), b"daemon-push-msg");
+        assert_eq!(
+            leaf_handle
+                .metrics
+                .push_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        assert!(handle_leaf_protocol_inbound(
+            relay_kp.agent_id(),
+            &push_frame,
+            Some(&leaf_ps),
+            &leaf_handle,
+            &leaf_cooldown,
+            &leaf_preverify,
+            &leaf_tap_tx,
+            now,
+        )
+        .await
+        .is_none());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), leaf_sub_a.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            leaf_handle
+                .metrics
+                .push_deduped
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let wrong_topic_push = LeafFilterMessage::Push {
+            topic_id: tid_b,
+            payload: valid_v2_env.to_vec(),
+        }
+        .encode()
+        .expect("encode wrong topic push");
+        assert!(handle_leaf_protocol_inbound(
+            relay_kp.agent_id(),
+            &wrong_topic_push,
+            Some(&leaf_ps),
+            &leaf_handle,
+            &leaf_cooldown,
+            &leaf_preverify,
+            &leaf_tap_tx,
+            now,
+        )
+        .await
+        .is_none());
+        assert_eq!(
+            leaf_handle
+                .metrics
+                .push_received
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let ltp_req = LeafLightPushMessage::Request {
+            request_id: 10,
+            topic: topic_a.to_string(),
+            payload: valid_v2_env.to_vec(),
+        }
+        .encode()
+        .expect("encode ltp");
+        let ltp_reply_bytes = handle_leaf_protocol_inbound(
+            leaf_kp.agent_id(),
+            &ltp_req,
+            Some(&relay_ps),
+            &relay_handle,
+            &relay_cooldown,
+            &relay_preverify,
+            &relay_tap_tx,
+            now,
+        )
+        .await
+        .expect("ltp reply");
+        assert!(matches!(
+            LeafLightPushMessage::decode(&ltp_reply_bytes).expect("decode ltp reply"),
+            LeafLightPushMessage::Response {
+                request_id: 10,
+                status: LeafLightPushStatus::Accepted,
+            }
+        ));
+        let (tap_tid, _, tap_excl) = relay_tap_rx.try_recv().expect("ltp tapped to other leaves");
+        assert_eq!(tap_tid, tid_a);
+        assert_eq!(tap_excl, Some(leaf_kp.agent_id()));
+
+        let ltp_leaf_reply = handle_leaf_protocol_inbound(
+            leaf_kp.agent_id(),
+            &ltp_req,
+            Some(&leaf_ps),
+            &leaf_handle,
+            &leaf_cooldown,
+            &leaf_preverify,
+            &leaf_tap_tx,
+            now,
+        )
+        .await
+        .expect("leaf rejects ltp");
+        assert!(matches!(
+            LeafLightPushMessage::decode(&ltp_leaf_reply).expect("decode"),
+            LeafLightPushMessage::Response {
+                status: LeafLightPushStatus::NotFullRelay,
+                ..
+            }
+        ));
+
+        let ltp_bad_req = LeafLightPushMessage::Request {
+            request_id: 11,
+            topic: topic_b.to_string(),
+            payload: valid_v2_env.to_vec(),
+        }
+        .encode()
+        .expect("encode bad ltp");
+        let ltp_bad_reply = handle_leaf_protocol_inbound(
+            leaf_kp.agent_id(),
+            &ltp_bad_req,
+            Some(&relay_ps),
+            &relay_handle,
+            &relay_cooldown,
+            &relay_preverify,
+            &relay_tap_tx,
+            now,
+        )
+        .await
+        .expect("reject reply");
+        assert!(matches!(
+            LeafLightPushMessage::decode(&ltp_bad_reply).expect("decode"),
+            LeafLightPushMessage::Response {
+                status: LeafLightPushStatus::PayloadRejected,
+                ..
+            }
+        ));
+
+        let promote_ops = plan_leaf_maintenance_ops(
+            ParticipationMode::Full,
+            &[tid_a],
+            &[relay_kp.agent_id()],
+            |_| true,
+            &leaf_handle,
+            &leaf_cooldown,
+            &req_counter,
+            now,
+        );
+        assert_eq!(promote_ops.len(), 1);
+        assert!(matches!(
+            LeafFilterMessage::decode(&promote_ops[0].2).expect("decode unsuball"),
+            LeafFilterMessage::Request {
+                op: LeafFilterOp::UnsubscribeAll,
+                ..
+            }
+        ));
     }
 }

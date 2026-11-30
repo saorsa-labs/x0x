@@ -58716,6 +58716,7 @@ pub(in crate::server) mod tests {
                 )
                 .await,
             ),
+            leaf_protocol: Arc::new(x0x::leaf_protocol::LeafProtocolHandle::new()),
             startup_catchup_obligations: std::sync::Mutex::new(HashMap::new()),
             self_leave_rekey_fences: Arc::new(std::sync::Mutex::new(HashMap::new())),
             treekem_page_bookkeeping: TreeKemPageBookkeeping::default(),

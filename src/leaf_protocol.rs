@@ -13,6 +13,7 @@
 //! discriminants route through `wire_compat::note_unknown`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,322 @@ pub const MAX_LIGHTPUSH_TRACKED_PEERS: usize = 512;
 pub const MAX_PENDING_LEAF_REQUESTS: usize = 32;
 
 const LIGHTPUSH_WINDOW: Duration = Duration::from_secs(60);
+
+/// Live counters for the leaf-protocol subsystem.
+#[derive(Debug, Default)]
+pub struct LeafProtocolMetrics {
+    pub push_forwarded: AtomicU64,
+    pub push_send_failed: AtomicU64,
+    pub push_dropped_full: std::sync::Arc<AtomicU64>,
+    pub push_received: AtomicU64,
+    pub push_deduped: AtomicU64,
+    pub lightpush_admitted: AtomicU64,
+    pub lightpush_rejected: AtomicU64,
+}
+
+/// Serialisable snapshot for `GET /diagnostics/gossip` (`leaf_protocol`).
+#[derive(Debug, Clone, Serialize)]
+pub struct LeafProtocolDiagnostics {
+    pub capability_advertised: bool,
+    pub active_leaf_subscribers: usize,
+    pub attached_filter_relays: usize,
+    pub suppressing_global_relay: bool,
+    pub push_forwarded: u64,
+    pub push_send_failed: u64,
+    pub push_dropped_full: u64,
+    pub push_received: u64,
+    pub push_deduped: u64,
+    pub lightpush_admitted: u64,
+    pub lightpush_rejected: u64,
+}
+
+/// Shared handle to live leaf-protocol state for daemon diagnostics and routing.
+#[derive(Debug)]
+pub struct LeafProtocolHandle {
+    pub registry: std::sync::Arc<std::sync::Mutex<LeafFilterRegistry>>,
+    pub client: std::sync::Arc<std::sync::Mutex<LeafRelayClient>>,
+    pub metrics: std::sync::Arc<LeafProtocolMetrics>,
+    pub capability_advertised: std::sync::atomic::AtomicBool,
+    pub has_leaf_subscribers: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Default for LeafProtocolHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LeafProtocolHandle {
+    /// Create a fresh empty handle.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            registry: std::sync::Arc::new(std::sync::Mutex::new(LeafFilterRegistry::new())),
+            client: std::sync::Arc::new(std::sync::Mutex::new(LeafRelayClient::new())),
+            metrics: std::sync::Arc::new(LeafProtocolMetrics::default()),
+            capability_advertised: std::sync::atomic::AtomicBool::new(false),
+            has_leaf_subscribers: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// Synchronise `has_leaf_subscribers` from the current registry count.
+    pub fn sync_has_subscribers(&self, now: Instant) {
+        let reg = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let active = reg.active_subscriber_count(now);
+        self.has_leaf_subscribers
+            .store(active > 0, Ordering::Release);
+    }
+
+    /// Snapshot current gauges and counters for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn snapshot(
+        &self,
+        participation: ParticipationMode,
+        now: Instant,
+    ) -> LeafProtocolDiagnostics {
+        let active_leaf_subscribers = self
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active_subscriber_count(now);
+        let (attached_filter_relays, suppressing_global_relay) = {
+            let client = self
+                .client
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                client.active_relays(now).len(),
+                client.should_suppress_global_relay(participation, now),
+            )
+        };
+        LeafProtocolDiagnostics {
+            capability_advertised: self.capability_advertised.load(Ordering::Relaxed),
+            active_leaf_subscribers,
+            attached_filter_relays,
+            suppressing_global_relay,
+            push_forwarded: self.metrics.push_forwarded.load(Ordering::Relaxed),
+            push_send_failed: self.metrics.push_send_failed.load(Ordering::Relaxed),
+            push_dropped_full: self.metrics.push_dropped_full.load(Ordering::Relaxed),
+            push_received: self.metrics.push_received.load(Ordering::Relaxed),
+            push_deduped: self.metrics.push_deduped.load(Ordering::Relaxed),
+            lightpush_admitted: self.metrics.lightpush_admitted.load(Ordering::Relaxed),
+            lightpush_rejected: self.metrics.lightpush_rejected.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Maximum entries retained in [`LeafPushDedupeCache`].
+pub const MAX_PUSH_DEDUPE_ENTRIES: usize = 2_048;
+
+/// TTL for entries in [`LeafPushDedupeCache`].
+pub const PUSH_DEDUPE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryOrigin {
+    Plumtree,
+    LeafPush,
+}
+
+/// Bounded symmetric recent-envelope deduplication cache shared between
+/// PlumTree local delivery and Leaf `X0XFLT` Push receipt.
+///
+/// Keyed by BLAKE3 hash of the verbatim origin-signed envelope so a message
+/// arriving over both gossip and one or more attached filter relays is
+/// delivered locally at most once in either arrival order, while consecutive
+/// PlumTree-only publishes with identical bytes are unaffected.
+#[derive(Debug, Default)]
+pub struct LeafPushDedupeCache {
+    seen: HashMap<[u8; 32], (Instant, DeliveryOrigin)>,
+    order: VecDeque<([u8; 32], Instant)>,
+}
+
+impl LeafPushDedupeCache {
+    /// Create an empty dedupe cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        while let Some((oldest_key, ts)) = self.order.front().copied() {
+            if now.saturating_duration_since(ts) < PUSH_DEDUPE_TTL {
+                break;
+            }
+            self.order.pop_front();
+            if self.seen.get(&oldest_key).is_some_and(|(t, _)| *t == ts) {
+                self.seen.remove(&oldest_key);
+            }
+        }
+    }
+
+    fn insert_entry(&mut self, digest: [u8; 32], now: Instant, origin: DeliveryOrigin) {
+        while self.seen.len() >= MAX_PUSH_DEDUPE_ENTRIES {
+            let Some((oldest_key, ts)) = self.order.pop_front() else {
+                self.seen.clear();
+                break;
+            };
+            if self.seen.get(&oldest_key).is_some_and(|(t, _)| *t == ts) {
+                self.seen.remove(&oldest_key);
+            }
+        }
+        self.seen.insert(digest, (now, origin));
+        self.order.push_back((digest, now));
+    }
+
+    /// Record a PlumTree local delivery. Returns `true` if `digest` was already
+    /// delivered by a Leaf Push within [`PUSH_DEDUPE_TTL`] (caller should skip
+    /// duplicate local delivery), otherwise records the PlumTree delivery and
+    /// returns `false`.
+    pub fn mark_plumtree_delivered(&mut self, digest: [u8; 32], now: Instant) -> bool {
+        self.evict_expired(now);
+        if let Some(&(prev, origin)) = self.seen.get(&digest) {
+            if now.saturating_duration_since(prev) < PUSH_DEDUPE_TTL {
+                if origin == DeliveryOrigin::LeafPush {
+                    self.seen.insert(digest, (prev, DeliveryOrigin::Plumtree));
+                    return true;
+                }
+                self.insert_entry(digest, now, DeliveryOrigin::Plumtree);
+                return false;
+            }
+            self.seen.remove(&digest);
+        }
+        self.insert_entry(digest, now, DeliveryOrigin::Plumtree);
+        false
+    }
+
+    /// Claim local delivery for an inbound Leaf Push envelope. Returns `true`
+    /// if `digest` has not yet been delivered by either PlumTree or an earlier
+    /// Leaf Push within [`PUSH_DEDUPE_TTL`]; returns `false` on duplicate.
+    pub fn claim_leaf_push_delivery(&mut self, digest: [u8; 32], now: Instant) -> bool {
+        self.evict_expired(now);
+        if let Some(&(prev, _)) = self.seen.get(&digest) {
+            if now.saturating_duration_since(prev) < PUSH_DEDUPE_TTL {
+                return false;
+            }
+            self.seen.remove(&digest);
+        }
+        self.insert_entry(digest, now, DeliveryOrigin::LeafPush);
+        true
+    }
+
+    /// Release a Leaf Push claim when local terminal delivery did not deliver
+    /// to any live subscriber, so a subsequent PlumTree copy is not suppressed.
+    pub fn release_leaf_push_claim(&mut self, digest: [u8; 32]) {
+        if self
+            .seen
+            .get(&digest)
+            .is_some_and(|(_, origin)| *origin == DeliveryOrigin::LeafPush)
+        {
+            self.seen.remove(&digest);
+        }
+    }
+
+    /// Returns `true` if `digest` was already seen within [`PUSH_DEDUPE_TTL`];
+    /// otherwise records it and returns `false`.
+    pub fn check_and_insert(&mut self, digest: [u8; 32], now: Instant) -> bool {
+        !self.claim_leaf_push_delivery(digest, now)
+    }
+}
+
+/// Default cooldown for peers that replied [`LeafFilterStatus::NotFullRelay`].
+pub const NOT_FULL_RELAY_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// Maximum peers retained in [`NotFullRelayCooldown`].
+pub const MAX_NOT_FULL_COOLDOWN_PEERS: usize = 512;
+
+/// Bounded cooldown table preventing a Leaf from repeatedly polling peers that
+/// responded `NotFullRelay`.
+#[derive(Debug, Default)]
+pub struct NotFullRelayCooldown {
+    entries: HashMap<AgentId, Instant>,
+}
+
+impl NotFullRelayCooldown {
+    /// Create an empty cooldown table.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record `peer` as non-Full until `now + NOT_FULL_RELAY_COOLDOWN`.
+    pub fn record(&mut self, peer: AgentId, now: Instant) {
+        self.prune(now);
+        if !self.entries.contains_key(&peer) && self.entries.len() >= MAX_NOT_FULL_COOLDOWN_PEERS {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(peer, now + NOT_FULL_RELAY_COOLDOWN);
+    }
+
+    /// Returns `true` while `peer` is in active cooldown at `now`.
+    #[must_use]
+    pub fn is_cooled_down(&self, peer: &AgentId, now: Instant) -> bool {
+        self.entries.get(peer).is_some_and(|exp| *exp > now)
+    }
+
+    /// Evict expired cooldown entries.
+    pub fn prune(&mut self, now: Instant) {
+        self.entries.retain(|_, exp| *exp > now);
+    }
+}
+
+/// Maximum per-peer `X0XLTP` verification attempts per 60-second window before
+/// shedding unverified requests without spending ML-DSA-65 CPU.
+pub const MAX_LIGHTPUSH_PREVERIFY_PER_PEER_PER_MIN: usize = 180;
+
+/// Bounded cheap pre-verification rate limiter protecting Full relays from
+/// unverified signature-verification DoS on `X0XLTP`.
+#[derive(Debug, Default)]
+pub struct PreVerifyLightPushLimiter {
+    windows: HashMap<AgentId, VecDeque<Instant>>,
+}
+
+impl PreVerifyLightPushLimiter {
+    /// Create an empty limiter.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if `peer` is within the cheap pre-verification budget.
+    pub fn allow(&mut self, peer: AgentId, now: Instant) -> bool {
+        if !self.windows.contains_key(&peer) && self.windows.len() >= MAX_LIGHTPUSH_TRACKED_PEERS {
+            self.windows.retain(|_, times| {
+                while times
+                    .front()
+                    .is_some_and(|t| now.saturating_duration_since(*t) >= LIGHTPUSH_WINDOW)
+                {
+                    times.pop_front();
+                }
+                !times.is_empty()
+            });
+            if self.windows.len() >= MAX_LIGHTPUSH_TRACKED_PEERS {
+                return false;
+            }
+        }
+        let window = self.windows.entry(peer).or_default();
+        while window
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= LIGHTPUSH_WINDOW)
+        {
+            window.pop_front();
+        }
+        if window.len() >= MAX_LIGHTPUSH_PREVERIFY_PER_PEER_PER_MIN {
+            return false;
+        }
+        window.push_back(now);
+        true
+    }
+}
 
 /// Errors returned when encoding or decoding `X0XFLT` / `X0XLTP` frames.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -573,6 +890,7 @@ impl LeafFilterRegistry {
                         self.subscribers.remove(&peer);
                         (0u16, 0u32)
                     } else {
+                        sub.expires_at = now + Duration::from_secs(u64::from(lease));
                         (count as u16, lease)
                     }
                 } else {
@@ -705,12 +1023,22 @@ impl LeafFilterRegistry {
     }
 }
 
+#[derive(Debug, Clone)]
+enum PendingLeafOp {
+    Subscribe(Vec<[u8; 32]>),
+    Unsubscribe(Vec<[u8; 32]>),
+    Ping,
+    UnsubscribeAll,
+    Opaque,
+}
+
 /// Leaf-side attachment state tracking [`TARGET_LEAF_FILTER_RELAYS`] (`2`)
-/// correlated Full filter relay leases.
+/// correlated Full filter relay leases and relay-confirmed topic sets.
 #[derive(Debug, Default)]
 pub struct LeafRelayClient {
     attached_relays: HashMap<AgentId, Instant>,
-    pending_requests: HashMap<u64, (AgentId, Instant)>,
+    confirmed_topics: HashMap<AgentId, HashSet<[u8; 32]>>,
+    pending_requests: HashMap<u64, (AgentId, Instant, PendingLeafOp)>,
 }
 
 impl LeafRelayClient {
@@ -723,21 +1051,43 @@ impl LeafRelayClient {
     /// Record an outbound filter control request so only a correlated
     /// `Accepted` response from `relay` can mutate attachment state.
     pub fn register_pending_request(&mut self, request_id: u64, relay: AgentId, now: Instant) {
+        self.insert_pending(request_id, relay, PendingLeafOp::Opaque, now);
+    }
+
+    /// Record an outbound filter control operation so its topic mutations are
+    /// applied to confirmed relay state only when `Accepted` arrives.
+    pub fn register_pending_op(
+        &mut self,
+        request_id: u64,
+        relay: AgentId,
+        op: &LeafFilterOp,
+        now: Instant,
+    ) {
+        let tracked = match op {
+            LeafFilterOp::Subscribe { topics, .. } => PendingLeafOp::Subscribe(topics.clone()),
+            LeafFilterOp::Unsubscribe { topics } => PendingLeafOp::Unsubscribe(topics.clone()),
+            LeafFilterOp::Ping => PendingLeafOp::Ping,
+            LeafFilterOp::UnsubscribeAll => PendingLeafOp::UnsubscribeAll,
+        };
+        self.insert_pending(request_id, relay, tracked, now);
+    }
+
+    fn insert_pending(&mut self, request_id: u64, relay: AgentId, op: PendingLeafOp, now: Instant) {
         self.pending_requests
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < LIGHTPUSH_WINDOW);
+            .retain(|_, (_, at, _)| now.saturating_duration_since(*at) < LIGHTPUSH_WINDOW);
         if !self.pending_requests.contains_key(&request_id)
             && self.pending_requests.len() >= MAX_PENDING_LEAF_REQUESTS
         {
             if let Some(oldest) = self
                 .pending_requests
                 .iter()
-                .min_by_key(|(_, (_, at))| *at)
+                .min_by_key(|(_, (_, at, _))| *at)
                 .map(|(id, _)| *id)
             {
                 self.pending_requests.remove(&oldest);
             }
         }
-        self.pending_requests.insert(request_id, (relay, now));
+        self.pending_requests.insert(request_id, (relay, now, op));
     }
 
     /// Apply a correlated `LeafFilterMessage::Response` from `relay`.
@@ -755,19 +1105,26 @@ impl LeafRelayClient {
         lease_secs: u32,
         now: Instant,
     ) -> bool {
-        let Some((expected_relay, _)) = self.pending_requests.get(&request_id).copied() else {
+        let Some((expected_relay, _, _)) = self.pending_requests.get(&request_id) else {
             return false;
         };
-        if expected_relay != relay {
+        if *expected_relay != relay {
             return false;
         }
-        self.pending_requests.remove(&request_id);
+        let Some((_, _, op)) = self.pending_requests.remove(&request_id) else {
+            return false;
+        };
         if status != LeafFilterStatus::Accepted {
+            if matches!(op, PendingLeafOp::Ping) && status == LeafFilterStatus::InvalidRequest {
+                self.attached_relays.remove(&relay);
+                self.confirmed_topics.remove(&relay);
+            }
             return false;
         }
         self.prune_expired(now);
         if active_topic_count == 0 || lease_secs == 0 {
             self.attached_relays.remove(&relay);
+            self.confirmed_topics.remove(&relay);
             return false;
         }
         if !self.attached_relays.contains_key(&relay)
@@ -778,17 +1135,118 @@ impl LeafRelayClient {
         let clamped = lease_secs.clamp(MIN_LEAF_LEASE_SECS, MAX_LEAF_LEASE_SECS);
         self.attached_relays
             .insert(relay, now + Duration::from_secs(u64::from(clamped)));
+        match op {
+            PendingLeafOp::Subscribe(topics) => {
+                let set = self.confirmed_topics.entry(relay).or_default();
+                for t in topics {
+                    set.insert(t);
+                }
+            }
+            PendingLeafOp::Unsubscribe(topics) => {
+                if let Some(set) = self.confirmed_topics.get_mut(&relay) {
+                    for t in topics {
+                        set.remove(&t);
+                    }
+                }
+            }
+            PendingLeafOp::UnsubscribeAll => {
+                self.confirmed_topics.remove(&relay);
+            }
+            PendingLeafOp::Ping | PendingLeafOp::Opaque => {}
+        }
         true
+    }
+
+    /// Compute the next filter control operation required to reconcile `relay`'s
+    /// confirmed topic set with `desired` (or renew an expiring lease).
+    ///
+    /// Emits `Unsubscribe` before `Subscribe` so removed topics free relay
+    /// quota before new topics are added.
+    #[must_use]
+    pub fn next_sync_op(
+        &self,
+        relay: &AgentId,
+        desired: &[[u8; 32]],
+        now: Instant,
+        renew_before: Duration,
+    ) -> Option<LeafFilterOp> {
+        let exp = *self.attached_relays.get(relay)?;
+        if exp <= now {
+            return None;
+        }
+        if desired.is_empty() {
+            return Some(LeafFilterOp::UnsubscribeAll);
+        }
+        let desired_set: HashSet<[u8; 32]> = desired.iter().copied().collect();
+        let confirmed = self.confirmed_topics.get(relay);
+        let mut removed: Vec<[u8; 32]> = confirmed
+            .into_iter()
+            .flat_map(|s| s.iter().copied())
+            .filter(|t| !desired_set.contains(t))
+            .collect();
+        if !removed.is_empty() {
+            removed.sort_unstable();
+            removed.truncate(MAX_TOPICS_PER_LEAF);
+            return Some(LeafFilterOp::Unsubscribe { topics: removed });
+        }
+        let mut added: Vec<[u8; 32]> = desired
+            .iter()
+            .copied()
+            .filter(|t| confirmed.is_none_or(|s| !s.contains(t)))
+            .collect();
+        if !added.is_empty() {
+            added.sort_unstable();
+            added.truncate(MAX_TOPICS_PER_LEAF);
+            return Some(LeafFilterOp::Subscribe {
+                topics: added,
+                lease_secs: DEFAULT_LEAF_LEASE_SECS,
+            });
+        }
+        if exp.saturating_duration_since(now) <= renew_before {
+            return Some(LeafFilterOp::Ping);
+        }
+        None
+    }
+
+    /// Cancel a pending request registered before a send attempt that failed to dispatch.
+    pub fn cancel_pending_request(&mut self, request_id: u64) {
+        self.pending_requests.remove(&request_id);
     }
 
     /// Remove a detached or unreachable relay.
     pub fn remove_relay(&mut self, relay: &AgentId) {
         self.attached_relays.remove(relay);
+        self.confirmed_topics.remove(relay);
+    }
+
+    /// Clear all attached relays and pending requests, returning the previously
+    /// attached relay IDs (used when a Leaf promotes to Full so it can send
+    /// `UnsubscribeAll` cleanly).
+    pub fn clear_relays(&mut self) -> Vec<AgentId> {
+        self.pending_requests.clear();
+        self.confirmed_topics.clear();
+        self.attached_relays.drain().map(|(id, _)| id).collect()
+    }
+
+    /// Attached relays whose leases expire within `renew_before` of `now`.
+    #[must_use]
+    pub fn relays_needing_renewal(&self, now: Instant, renew_before: Duration) -> Vec<AgentId> {
+        self.attached_relays
+            .iter()
+            .filter(|(_, exp)| **exp > now && exp.saturating_duration_since(now) <= renew_before)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// Prune expired relay leases.
     pub fn prune_expired(&mut self, now: Instant) {
-        self.attached_relays.retain(|_, exp| *exp > now);
+        self.attached_relays.retain(|id, exp| {
+            let keep = *exp > now;
+            if !keep {
+                self.confirmed_topics.remove(id);
+            }
+            keep
+        });
     }
 
     /// Active attached Full filter relays at `now`.
@@ -1147,5 +1605,218 @@ mod tests {
 
         assert!(!client
             .should_suppress_global_relay(ParticipationMode::Leaf, now + Duration::from_secs(121)));
+    }
+
+    #[test]
+    fn leaf_push_dedupe_cooldown_preverify_renewal_and_handle_snapshot() {
+        let now = Instant::now();
+
+        let mut dedupe = LeafPushDedupeCache::new();
+        let digest = [0x42u8; 32];
+        assert!(!dedupe.check_and_insert(digest, now));
+        assert!(dedupe.check_and_insert(digest, now + Duration::from_secs(10)));
+        assert!(!dedupe.check_and_insert(digest, now + PUSH_DEDUPE_TTL + Duration::from_secs(1)));
+
+        let mut cooldown = NotFullRelayCooldown::new();
+        let leaf_peer = agent(9);
+        assert!(!cooldown.is_cooled_down(&leaf_peer, now));
+        cooldown.record(leaf_peer, now);
+        assert!(cooldown.is_cooled_down(&leaf_peer, now + Duration::from_secs(60)));
+        assert!(!cooldown.is_cooled_down(
+            &leaf_peer,
+            now + NOT_FULL_RELAY_COOLDOWN + Duration::from_secs(1)
+        ));
+
+        let mut pre = PreVerifyLightPushLimiter::new();
+        for _ in 0..MAX_LIGHTPUSH_PREVERIFY_PER_PEER_PER_MIN {
+            assert!(pre.allow(leaf_peer, now));
+        }
+        assert!(!pre.allow(leaf_peer, now));
+        assert!(pre.allow(leaf_peer, now + Duration::from_secs(61)));
+
+        let handle = LeafProtocolHandle::new();
+        handle.capability_advertised.store(true, Ordering::Relaxed);
+        let r1 = agent(1);
+        let r2 = agent(2);
+        {
+            let mut client = handle.client.lock().expect("client");
+            client.register_pending_request(1, r1, now);
+            client.cancel_pending_request(1);
+            assert!(!client.handle_response(r1, 1, LeafFilterStatus::Accepted, 1, 300, now));
+
+            client.register_pending_request(2, r1, now);
+            assert!(client.handle_response(r1, 2, LeafFilterStatus::Accepted, 1, 300, now));
+            assert!(client
+                .relays_needing_renewal(now + Duration::from_secs(100), Duration::from_secs(90))
+                .is_empty());
+            assert_eq!(
+                client.relays_needing_renewal(
+                    now + Duration::from_secs(220),
+                    Duration::from_secs(90)
+                ),
+                vec![r1]
+            );
+
+            client.register_pending_request(3, r2, now);
+            assert!(client.handle_response(r2, 3, LeafFilterStatus::Accepted, 1, 300, now));
+        }
+        let snap = handle.snapshot(ParticipationMode::Leaf, now);
+        assert!(snap.capability_advertised);
+        assert_eq!(snap.attached_filter_relays, 2);
+        assert!(snap.suppressing_global_relay);
+
+        let cleared = handle.client.lock().expect("client").clear_relays();
+        assert_eq!(cleared.len(), 2);
+        let after = handle.snapshot(ParticipationMode::Full, now);
+        assert_eq!(after.attached_filter_relays, 0);
+        assert!(!after.suppressing_global_relay);
+    }
+
+    #[test]
+    fn leaf_relay_client_topic_sync_emits_unsubscribe_before_subscribe_and_confirms_only_on_accept()
+    {
+        let now = Instant::now();
+        let r1 = agent(1);
+        let t1 = leaf_topic_id("topic-1");
+        let t2 = leaf_topic_id("topic-2");
+        let t3 = leaf_topic_id("topic-3");
+        let mut client = LeafRelayClient::new();
+
+        let initial_sub = LeafFilterOp::Subscribe {
+            topics: vec![t1, t2],
+            lease_secs: DEFAULT_LEAF_LEASE_SECS,
+        };
+        client.register_pending_op(1, r1, &initial_sub, now);
+        assert!(client.handle_response(r1, 1, LeafFilterStatus::Accepted, 2, 300, now));
+        assert!(client
+            .next_sync_op(&r1, &[t1, t2], now, Duration::from_secs(90))
+            .is_none());
+
+        let first_op = client
+            .next_sync_op(&r1, &[t1, t3], now, Duration::from_secs(90))
+            .expect("unsubscribe first");
+        assert_eq!(first_op, LeafFilterOp::Unsubscribe { topics: vec![t2] });
+
+        client.register_pending_op(2, r1, &first_op, now);
+        assert!(!client.handle_response(r1, 2, LeafFilterStatus::QuotaExceeded, 2, 0, now));
+        assert_eq!(
+            client.next_sync_op(&r1, &[t1, t3], now, Duration::from_secs(90)),
+            Some(LeafFilterOp::Unsubscribe { topics: vec![t2] })
+        );
+
+        client.register_pending_op(3, r1, &first_op, now);
+        assert!(client.handle_response(r1, 3, LeafFilterStatus::Accepted, 1, 300, now));
+        let second_op = client
+            .next_sync_op(&r1, &[t1, t3], now, Duration::from_secs(90))
+            .expect("subscribe t3 next");
+        assert_eq!(
+            second_op,
+            LeafFilterOp::Subscribe {
+                topics: vec![t3],
+                lease_secs: DEFAULT_LEAF_LEASE_SECS,
+            }
+        );
+        client.register_pending_op(4, r1, &second_op, now);
+        assert!(client.handle_response(r1, 4, LeafFilterStatus::Accepted, 2, 300, now));
+        assert!(client
+            .next_sync_op(&r1, &[t1, t3], now, Duration::from_secs(90))
+            .is_none());
+
+        assert_eq!(
+            client.next_sync_op(
+                &r1,
+                &[t1, t3],
+                now + Duration::from_secs(220),
+                Duration::from_secs(90)
+            ),
+            Some(LeafFilterOp::Ping)
+        );
+    }
+
+    #[test]
+    fn leaf_push_dedupe_is_symmetric_across_plumtree_and_push_without_dropping_plumtree_repeats() {
+        let now = Instant::now();
+        let mut cache = LeafPushDedupeCache::new();
+
+        let d_pt = [0x10; 32];
+        assert!(!cache.mark_plumtree_delivered(d_pt, now));
+        assert!(!cache.mark_plumtree_delivered(d_pt, now + Duration::from_secs(1)));
+        assert!(!cache.claim_leaf_push_delivery(d_pt, now + Duration::from_secs(2)));
+
+        let d_push = [0x20; 32];
+        assert!(cache.claim_leaf_push_delivery(d_push, now));
+        assert!(!cache.claim_leaf_push_delivery(d_push, now + Duration::from_secs(1)));
+        assert!(cache.mark_plumtree_delivered(d_push, now + Duration::from_secs(2)));
+
+        let d_release = [0x30; 32];
+        assert!(cache.claim_leaf_push_delivery(d_release, now));
+        cache.release_leaf_push_claim(d_release);
+        assert!(!cache.mark_plumtree_delivered(d_release, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn unsubscribe_renews_remaining_lease_and_invalid_ping_detaches_relay() {
+        let t0 = Instant::now();
+        let r1 = agent(1);
+        let leaf = agent(2);
+        let topic_a = leaf_topic_id("lease-a");
+        let topic_b = leaf_topic_id("lease-b");
+        let mut reg = LeafFilterRegistry::new();
+        let mut client = LeafRelayClient::new();
+
+        let sub_op = LeafFilterOp::Subscribe {
+            topics: vec![topic_a, topic_b],
+            lease_secs: 300,
+        };
+        client.register_pending_op(1, r1, &sub_op, t0);
+        let LeafFilterMessage::Response {
+            request_id,
+            status,
+            active_topic_count,
+            lease_secs,
+        } = reg.handle_filter_request(ParticipationMode::Full, leaf, 1, sub_op, t0)
+        else {
+            panic!("expected subscribe response");
+        };
+        assert!(client.handle_response(r1, request_id, status, active_topic_count, lease_secs, t0));
+
+        let t_unsub = t0 + Duration::from_secs(150);
+        let unsub_op = LeafFilterOp::Unsubscribe {
+            topics: vec![topic_b],
+        };
+        client.register_pending_op(2, r1, &unsub_op, t_unsub);
+        let LeafFilterMessage::Response {
+            request_id,
+            status,
+            active_topic_count,
+            lease_secs,
+        } = reg.handle_filter_request(ParticipationMode::Full, leaf, 2, unsub_op, t_unsub)
+        else {
+            panic!("expected unsubscribe response");
+        };
+        assert_eq!(status, LeafFilterStatus::Accepted);
+        assert_eq!(active_topic_count, 1);
+        assert_eq!(lease_secs, 300);
+        assert!(client.handle_response(
+            r1,
+            request_id,
+            status,
+            active_topic_count,
+            lease_secs,
+            t_unsub,
+        ));
+
+        let t_past_original = t0 + Duration::from_secs(350);
+        assert_eq!(reg.matching_leaves(&topic_a, t_past_original), vec![leaf]);
+        assert!(reg.matching_leaves(&topic_b, t_past_original).is_empty());
+
+        let t_ping = t_unsub + Duration::from_secs(220);
+        assert_eq!(
+            client.next_sync_op(&r1, &[topic_a], t_ping, Duration::from_secs(90)),
+            Some(LeafFilterOp::Ping)
+        );
+        client.register_pending_op(3, r1, &LeafFilterOp::Ping, t_ping);
+        assert!(!client.handle_response(r1, 3, LeafFilterStatus::InvalidRequest, 0, 0, t_ping));
+        assert!(client.active_relays(t_ping).is_empty());
     }
 }

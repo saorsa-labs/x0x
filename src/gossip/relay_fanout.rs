@@ -140,6 +140,14 @@ pub(crate) struct RelayFanout {
     forward_msgs: AtomicU64,
     byte_budget_lazy_msgs: AtomicU64,
     unsigned_inner_v1_dropped: AtomicU64,
+    #[allow(clippy::type_complexity)]
+    leaf_push_tap: std::sync::Mutex<
+        Option<(
+            tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<crate::identity::AgentId>)>,
+            Arc<AtomicU64>,
+            Arc<std::sync::atomic::AtomicBool>,
+        )>,
+    >,
 }
 
 fn is_unsigned_inner_v1(payload: &[u8]) -> bool {
@@ -184,6 +192,7 @@ impl RelayFanout {
             forward_msgs: AtomicU64::new(0),
             byte_budget_lazy_msgs: AtomicU64::new(0),
             unsigned_inner_v1_dropped: AtomicU64::new(0),
+            leaf_push_tap: std::sync::Mutex::new(None),
         })
     }
 
@@ -205,6 +214,19 @@ impl RelayFanout {
 
     pub(crate) fn byte_budget_lazy_msgs(&self) -> u64 {
         self.byte_budget_lazy_msgs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn install_leaf_push_tap(
+        &self,
+        tx: tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<crate::identity::AgentId>)>,
+        dropped_counter: Arc<AtomicU64>,
+        has_subscribers: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        *self
+            .leaf_push_tap
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((tx, dropped_counter, has_subscribers));
     }
 
     pub(crate) fn register_base(&self, topic: TopicId, validator: TopicValidator) {
@@ -293,6 +315,11 @@ impl RelayFanout {
         self.registered.try_write().is_err()
     }
 
+    #[cfg(test)]
+    pub(crate) fn verdict_for_test(&self, topic: &TopicId, payload: &[u8]) -> ValidationAction {
+        self.verdict(topic, payload)
+    }
+
     pub(crate) fn registered_topics(&self) -> usize {
         read_unpoisoned(&self.registered).len()
     }
@@ -320,6 +347,26 @@ impl RelayFanout {
             let action = validator(topic, payload);
             if action != ValidationAction::ForwardAndDeliver {
                 return action;
+            }
+        }
+        if matches!(payload.first(), Some(0x02 | 0x03)) {
+            if let Some((tap, dropped, has_subscribers)) = self
+                .leaf_push_tap
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                if has_subscribers.load(Ordering::Relaxed)
+                    && tap
+                        .try_send((
+                            *topic.as_bytes(),
+                            bytes::Bytes::copy_from_slice(payload),
+                            None,
+                        ))
+                        .is_err()
+                {
+                    dropped.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
         if !read_unpoisoned(&self.subscribed_topic_ids).contains(topic) {
@@ -892,5 +939,56 @@ mod tests {
             1,
             "message-budget denial must not increment byte-budget lazy counter"
         );
+    }
+
+    #[test]
+    fn leaf_push_tap_fires_for_unsubscribed_signed_topic_skips_v1_and_counts_full_drops() {
+        let subscribed = subscriber_set();
+        let unsubscribed_topic = TopicId::from_entity(b"x0x.leaf.only.topic");
+        let fanout = RelayFanout::new(subscribed);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let has_subscribers = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        fanout.install_leaf_push_tap(tx, Arc::clone(&dropped), Arc::clone(&has_subscribers));
+
+        let v2_frame = vec![0x02, 0xAA, 0xBB];
+        assert_eq!(
+            fanout.verdict(&unsubscribed_topic, &v2_frame),
+            ValidationAction::LazyForward
+        );
+        assert!(rx.try_recv().is_err());
+
+        has_subscribers.store(true, Ordering::Relaxed);
+
+        let v1_frame = vec![0x00, 0x01, b'a', b'x'];
+        assert_eq!(
+            fanout.verdict(&unsubscribed_topic, &v1_frame),
+            ValidationAction::Drop
+        );
+        assert!(rx.try_recv().is_err());
+
+        let unknown_ver = vec![0x09, 0xAA, 0xBB];
+        assert_eq!(
+            fanout.verdict(&unsubscribed_topic, &unknown_ver),
+            ValidationAction::LazyForward
+        );
+        assert!(rx.try_recv().is_err());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+
+        assert_eq!(
+            fanout.verdict(&unsubscribed_topic, &v2_frame),
+            ValidationAction::LazyForward
+        );
+        let v3_frame = vec![0x03, 0xCC, 0xDD];
+        assert_eq!(
+            fanout.verdict(&unsubscribed_topic, &v3_frame),
+            ValidationAction::LazyForward
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+
+        let (tid, payload, exclude) = rx.try_recv().expect("tap delivered first signed frame");
+        assert_eq!(tid, *unsubscribed_topic.as_bytes());
+        assert_eq!(payload.as_ref(), v2_frame.as_slice());
+        assert!(exclude.is_none());
     }
 }

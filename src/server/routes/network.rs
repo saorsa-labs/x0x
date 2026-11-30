@@ -737,6 +737,12 @@ pub(in crate::server) async fn gossip_diagnostics(
                     "machines": machines,
                     "users": users,
                 },
+                "leaf_protocol": state.leaf_protocol.snapshot(
+                    participation_snapshot
+                        .as_ref()
+                        .map_or(x0x::gossip::ParticipationMode::Leaf, |p| p.mode),
+                    std::time::Instant::now(),
+                ),
                 })),
             )
         }
