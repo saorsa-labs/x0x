@@ -482,6 +482,18 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     .await?;
     seen.verify(what)?;
 
+    let what = "C holds the epoch-e0 shared secret";
+    let mut seen = Observations::default();
+    sim.until(what, SETUP, async |s: &Sim| {
+        match seen.observe(gss_view_now(s, "C", &group)).await {
+            Some((_, _, true)) => true,
+            Some((_, _, false)) => false,
+            None => true,
+        }
+    })
+    .await?;
+    seen.verify(what)?;
+
     // Pre-leave data plane: A's ciphertext opens on C, so C holds the
     // epoch-e0 secret before anything rotates it.
     let cipher = encrypt_probe(sim, "A", &group).await?;

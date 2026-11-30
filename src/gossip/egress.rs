@@ -92,9 +92,9 @@ impl PubSubTransport {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let matches = pause.as_ref().is_some_and(|(topic, _, _)| {
-                postcard::take_from_bytes::<MessageHeader>(data).is_ok_and(|(header, _)| {
-                    header.topic == *topic && header.kind == MessageKind::Eager
-                })
+                crate::network::upload_cap::decode_pubsub_message_header(data).is_some_and(
+                    |header| header.topic == *topic && header.kind == MessageKind::Eager,
+                )
             });
             if matches {
                 pause.take().map(|(_, entered, release)| (entered, release))

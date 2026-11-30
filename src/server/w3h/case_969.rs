@@ -115,11 +115,6 @@ fn label_in(peers: &[(&'static str, [u8; 32])], key: [u8; 32]) -> String {
 /// `topics` and whose payload is the `(PeerId, record)` envelope. `Err` is a
 /// frame that names a store topic but is none of those things (RED, not a
 /// skip); `Ok(None)` is every other frame.
-/// The saorsa-gossip key-cache v3 wire marker (`key_cache::WIRE_MARKER`,
-/// `pub(crate)` there): frames on the pubsub stream start with it, then a
-/// postcard `WireMessage { header, payload, signature, key }`.
-const SG_V3_MARKER: &[u8] = b"\xffSGKC\x03";
-
 /// Mirror of saorsa-gossip-pubsub's private `WireMessage` (the postcard
 /// field order and variant order are the wire contract; both crates use
 /// plain serde derives).
@@ -163,17 +158,20 @@ fn decode_sealed(
     if write.lane.class != LaneClass::PubSub {
         return Ok(None);
     }
-    // Byte 0 is the gossip stream-type prefix; the rest is the frame.
-    let Some(body) = write.bytes.get(1..) else {
+    let Some(raw_body) = write.bytes.get(1..) else {
         return Ok(None);
     };
-    if !topics.iter().any(|topic| contains(body, topic.as_bytes())) {
+    if !topics
+        .iter()
+        .any(|topic| contains(raw_body, topic.as_bytes()))
+    {
         return Ok(None);
     }
-    // Both framings carry the header first and the inner payload in
-    // `payload`: the key-cache v3 marker plus its WireMessage, or a plain
-    // legacy GossipMessage.
-    let (kind, inner) = if let Some(v3_body) = body.strip_prefix(SG_V3_MARKER) {
+    let body = crate::network::upload_cap::strip_pubsub_priority_hint(raw_body)
+        .context("a store-topic frame has a malformed priority-hint prefix")?;
+    let (kind, inner) = if let Some(v3_body) =
+        body.strip_prefix(crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER)
+    {
         let wire: WireV3 = postcard::from_bytes(v3_body)
             .context("a store-topic frame is not a key-cache v3 WireMessage")?;
         (wire.header.kind, wire.payload)
@@ -1120,7 +1118,11 @@ fn w3h_969_frame_oracle_decodes_a_sealed_transport_frame() -> Result<()> {
             public_key: vec![0xCD; 1952],
         },
     };
-    let v3_body = [SG_V3_MARKER, &postcard::to_stdvec(&wire)?].concat();
+    let v3_body = [
+        crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER,
+        &postcard::to_stdvec(&wire)?,
+    ]
+    .concat();
     let v3_write = write(LaneClass::PubSub, pubsub_byte, &v3_body);
     let decoded_v3 = decode_sealed(&v3_write, &[topic.to_string()], &label_of)?
         .context("a valid v3-framed seal did not decode")?;
@@ -1128,6 +1130,55 @@ fn w3h_969_frame_oracle_decodes_a_sealed_transport_frame() -> Result<()> {
         decoded_v3.verified && decoded_v3.topic == topic && decoded_v3.record.epoch == 9,
         "the v3-framed seal decoded wrong: {:?}",
         decoded_v3.record
+    );
+
+    for tag in [0u8, 2u8] {
+        let hinted_v3 = [
+            crate::network::upload_cap::SG_PRIORITY_HINT_MARKER,
+            &[tag],
+            &v3_body,
+        ]
+        .concat();
+        let hinted_v3_write = write(LaneClass::PubSub, pubsub_byte, &hinted_v3);
+        let decoded_hinted = decode_sealed(&hinted_v3_write, &[topic.to_string()], &label_of)?
+            .context("a priority-hinted v3-framed seal did not decode")?;
+        ensure!(
+            decoded_hinted.verified
+                && decoded_hinted.topic == topic
+                && decoded_hinted.record.epoch == 9,
+            "the priority-hinted v3-framed seal decoded wrong: {:?}",
+            decoded_hinted.record
+        );
+
+        let hinted_legacy = [
+            crate::network::upload_cap::SG_PRIORITY_HINT_MARKER,
+            &[tag],
+            &frame,
+        ]
+        .concat();
+        let hinted_legacy_write = write(LaneClass::PubSub, pubsub_byte, &hinted_legacy);
+        let decoded_hinted_legacy =
+            decode_sealed(&hinted_legacy_write, &[topic.to_string()], &label_of)?
+                .context("a priority-hinted legacy seal did not decode")?;
+        ensure!(
+            decoded_hinted_legacy.verified
+                && decoded_hinted_legacy.topic == topic
+                && decoded_hinted_legacy.record.epoch == 9,
+            "the priority-hinted legacy seal decoded wrong: {:?}",
+            decoded_hinted_legacy.record
+        );
+    }
+
+    let bad_hint = [
+        crate::network::upload_cap::SG_PRIORITY_HINT_MARKER,
+        &[1u8],
+        &v3_body,
+    ]
+    .concat();
+    let bad_hint_write = write(LaneClass::PubSub, pubsub_byte, &bad_hint);
+    ensure!(
+        decode_sealed(&bad_hint_write, &[topic.to_string()], &label_of).is_err(),
+        "malformed priority-hint store-topic frame decoded or was skipped"
     );
 
     // An unrelated topic never enters the oracle.

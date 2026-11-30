@@ -590,7 +590,7 @@ pub enum TerminalLocalDelivery {
     WithheldResync,
 }
 
-const SG_KEY_CACHE_V3_MARKER: &[u8] = b"\xffSGKC\x03";
+use crate::network::upload_cap::{strip_pubsub_priority_hint, SG_KEY_CACHE_V3_MARKER};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TransportMsgId(pub(crate) [u8; 32]);
@@ -643,6 +643,7 @@ struct StampedDelivery {
 /// the payload and does not verify again. v1 and key-cache v3 frames yield
 /// no id.
 fn transport_id_from_admitted_frame(frame: &[u8]) -> Option<TransportMsgId> {
+    let frame = strip_pubsub_priority_hint(frame)?;
     if frame.starts_with(SG_KEY_CACHE_V3_MARKER) {
         return None;
     }
@@ -1511,9 +1512,7 @@ pub fn is_local_topic(topic: &str) -> bool {
 
 #[cfg(test)]
 fn peek_pubsub_header(frame: &[u8]) -> Option<MessageHeader> {
-    postcard::take_from_bytes::<MessageHeader>(frame)
-        .ok()
-        .map(|(header, _rest)| header)
+    crate::network::upload_cap::decode_pubsub_message_header(frame)
 }
 
 impl std::fmt::Debug for PubSubManager {
@@ -9377,7 +9376,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             }
 
-            let mut wire = Vec::from(&b"\xffSGCB\x01"[..]);
+            let mut wire = Vec::from(crate::network::upload_cap::SG_CONTROL_BATCH_MARKER);
             wire.extend_from_slice(
                 &postcard::to_stdvec(&MirrorUnsignedControlBatch {
                     ops: vec![MirrorHopControlOp::IHave {
@@ -11345,8 +11344,7 @@ mod sg76_marker_gate_tests {
     use saorsa_gossip_types::{MessageHeader, MessageKind, PeerId, TopicId};
     use serde::Serialize;
 
-    /// SG key-cache v3 wire marker (private in SG; test fixture only).
-    const V3_MARKER: &[u8; 6] = b"\xffSGKC\x03";
+    use crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER as V3_MARKER;
     /// SG key-cache reserved hop-local control topic domain (private in
     /// SG; test fixture only).
     const CONTROL_DOMAIN: &str = "saorsa-gossip/key-cache-control/v1";
@@ -11769,6 +11767,29 @@ mod issue869 {
         );
     }
 
+    #[test]
+    fn transport_id_from_admitted_frame_handles_priority_hint_prefix() {
+        use crate::network::upload_cap::{SG_KEY_CACHE_V3_MARKER, SG_PRIORITY_HINT_MARKER};
+
+        let (frame, id) = eager_frame(b"hinted", [0x77; 32]);
+        for tag in [0u8, 2u8] {
+            let hinted_legacy = [SG_PRIORITY_HINT_MARKER, &[tag], frame.as_ref()].concat();
+            assert_eq!(transport_id_from_admitted_frame(&hinted_legacy), Some(id));
+
+            let hinted_v3 = [
+                SG_PRIORITY_HINT_MARKER,
+                &[tag],
+                SG_KEY_CACHE_V3_MARKER,
+                frame.as_ref(),
+            ]
+            .concat();
+            assert_eq!(transport_id_from_admitted_frame(&hinted_v3), None);
+        }
+
+        let bad_tag = [SG_PRIORITY_HINT_MARKER, &[1u8], frame.as_ref()].concat();
+        assert_eq!(transport_id_from_admitted_frame(&bad_tag), None);
+    }
+
     #[tokio::test]
     async fn quiet_unsubscribe_stops_the_forwarder() {
         let manager = PubSubManager::new(test_node().await, test_support::signing_context())
@@ -11790,10 +11811,7 @@ mod issue869 {
         drop(sub);
     }
 
-    /// SG key-cache v3 wire marker and the reserved control topic. The shapes
-    /// mirror saorsa-gossip's private types; `inspect_message_header` fails
-    /// the test if they drift.
-    const V3_MARKER: &[u8] = b"\xffSGKC\x03";
+    use crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER as V3_MARKER;
     const CONTROL_DOMAIN: &str = "saorsa-gossip/key-cache-control/v1";
     const CONTROL_MAGIC: [u8; 8] = *b"SGKEYC01";
 
