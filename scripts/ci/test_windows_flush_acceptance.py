@@ -182,6 +182,27 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
         for arguments in ("@('--version')", "@('--help')", "@('autostart', '--help')"):
             self.assertIn(arguments, check)
 
+    def test_real_apply_rollback_acceptance_controls(self):
+        real_script = read('scripts/ci/windows-real-apply-acceptance.ps1')
+        upgrade_mod = read('src/upgrade/mod.rs')
+        apply_rs = read('src/upgrade/apply.rs')
+        flush_rs = read('src/server/upgrade_flush.rs')
+        workflow = WORKFLOW.read_text(encoding='utf-8')
+        job = workflow[workflow.index('  test-windows:'):workflow.index('  coverage:')]
+
+        self.assertIn('.x0x-upgrade-', upgrade_mod)
+        self.assertIn("'.x0x-upgrade-*'", real_script)
+        self.assertIn('unverified symlink in shutdown state', flush_rs)
+        self.assertIn("'unverified symlink'", real_script)
+        self.assertIn('refusing to apply a release held by a failed acknowledged flush', apply_rs)
+        self.assertIn("'refusing to apply a release held by a failed acknowledged flush'", real_script)
+        self.assertIn('upgrade-flush-rollback.json', real_script)
+        self.assertIn('upgrade-flush-hold.json', real_script)
+        self.assertIn('./scripts/ci/windows-real-apply-acceptance.ps1', job)
+        self.assertIn('windows-real-apply-acceptance.ps1 failed to parse under pwsh', job)
+        self.assertIn('-Work "$env:RUNNER_TEMP/windows-real-apply-work"', job)
+        self.assertIn('-Evidence "$env:RUNNER_TEMP/windows-flush-acceptance/real-apply"', job)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1340,6 +1340,9 @@ jobs:
           $e = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/windows-flush-acceptance.ps1').Path, [ref]$null, [ref]$e)
           if ($e) { $e | Out-String | Write-Host; throw 'windows-flush-acceptance.ps1 failed to parse under pwsh' }
+          $e = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/windows-real-apply-acceptance.ps1').Path, [ref]$null, [ref]$e)
+          if ($e) { $e | Out-String | Write-Host; throw 'windows-real-apply-acceptance.ps1 failed to parse under pwsh' }
 
       - name: Install Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -1444,6 +1447,16 @@ jobs:
           -X0xd target/debug/x0xd.exe -X0x target/debug/x0x.exe
           -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance"
           -Work "$env:RUNNER_TEMP/windows-flush-acceptance-work"
+
+      - name: Windows real supervised apply and rollback acceptance (#1764 items 2/3)
+        if: always() && steps.acceptance_build.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: >-
+          ./scripts/ci/windows-real-apply-acceptance.ps1
+          -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance/real-apply"
+          -Work "$env:RUNNER_TEMP/windows-real-apply-work"
 
       - name: Upload Windows flush-owner acceptance evidence
         if: always() && steps.acceptance_build.outcome == 'success'
