@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory)] [string]$Work,
     [string]$Repo = 'saorsa-labs/x0x',
     [string]$BaseTag = '',
-    [string]$TargetTag = ''
+    [string]$TargetTag = '',
+    [string]$BaseX0xd = '',
+    [string]$BaseX0x = ''
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -110,6 +112,7 @@ enabled = true
 stop_on_upgrade = true
 gossip_updates = false
 fallback_check_interval_minutes = 0
+rollout_window_minutes = 0
 repo = "$RepoName"
 
 [history]
@@ -121,8 +124,8 @@ enabled = false
 $activeWrapper = $null
 $injectedLink = $null
 try {
-    # Discover two consecutive signed Windows releases unless pinned by parameter.
-    if (-not $TargetTag -or -not $BaseTag) {
+    # Discover signed Windows release(s) unless pinned by parameter.
+    if (-not $TargetTag -or (-not $BaseTag -and (-not $BaseX0xd -or -not $BaseX0x))) {
         $rawReleases = & gh api "repos/$Repo/releases?per_page=15"
         if ($LASTEXITCODE -ne 0) { throw "gh api releases failed ($LASTEXITCODE)" }
         $releases = @($rawReleases | ConvertFrom-Json | Where-Object {
@@ -131,9 +134,10 @@ try {
             (@($_.assets | Where-Object { $_.name -eq 'release-manifest.json' }).Count -gt 0) -and
             (@($_.assets | Where-Object { $_.name -eq 'release-manifest.json.sig' }).Count -gt 0)
         })
-        if ($releases.Count -lt 2) { throw "need at least 2 signed Windows releases on $Repo" }
+        $needCount = if ($BaseX0xd -and $BaseX0x) { 1 } else { 2 }
+        if ($releases.Count -lt $needCount) { throw "need at least $needCount signed Windows release(s) on $Repo" }
         if (-not $TargetTag) { $TargetTag = [string]$releases[0].tag_name }
-        if (-not $BaseTag) { $BaseTag = [string]$releases[1].tag_name }
+        if (-not $BaseTag -and $releases.Count -ge 2) { $BaseTag = [string]$releases[1].tag_name }
         $publishedAt = [DateTimeOffset]::Parse([string]$releases[0].published_at)
         $ageDays = ([DateTimeOffset]::UtcNow - $publishedAt).TotalDays
         $facts.target_release_age_days = [Math]::Round($ageDays, 2)
@@ -148,16 +152,23 @@ try {
     $facts.target_tag = $TargetTag
     Write-Host "Real supervised apply acceptance: $BaseTag -> $TargetTag ($Repo)"
 
-    # Download and unpack the signed base Windows archive once.
-    $dlDir = Join-Path $Work 'download'
-    $unpackDir = Join-Path $Work 'unpack'
-    New-Item -ItemType Directory -Force -Path $dlDir, $unpackDir | Out-Null
-    Invoke-Native { gh release download $BaseTag -R $Repo -p 'x0x-windows-x64.zip' -D $dlDir --clobber }
-    if ($LASTEXITCODE -ne 0) { throw "failed to download $BaseTag x0x-windows-x64.zip" }
-    Expand-Archive -Path (Join-Path $dlDir 'x0x-windows-x64.zip') -DestinationPath $unpackDir -Force
-    $srcX0xd = Get-ChildItem -Path $unpackDir -Recurse -File -Filter 'x0xd.exe' | Select-Object -First 1
-    $srcX0x = Get-ChildItem -Path $unpackDir -Recurse -File -Filter 'x0x.exe' | Select-Object -First 1
-    if ($null -eq $srcX0xd -or $null -eq $srcX0x) { throw "archive for $BaseTag missing x0xd.exe or x0x.exe" }
+    if ($BaseX0xd -and $BaseX0x) {
+        $srcX0xd = Get-Item (Resolve-Path $BaseX0xd).ProviderPath
+        $srcX0x = Get-Item (Resolve-Path $BaseX0x).ProviderPath
+        $facts.base_source = 'local-build'
+    } else {
+        # Download and unpack the signed base Windows archive once.
+        $dlDir = Join-Path $Work 'download'
+        $unpackDir = Join-Path $Work 'unpack'
+        New-Item -ItemType Directory -Force -Path $dlDir, $unpackDir | Out-Null
+        Invoke-Native { gh release download $BaseTag -R $Repo -p 'x0x-windows-x64.zip' -D $dlDir --clobber }
+        if ($LASTEXITCODE -ne 0) { throw "failed to download $BaseTag x0x-windows-x64.zip" }
+        Expand-Archive -Path (Join-Path $dlDir 'x0x-windows-x64.zip') -DestinationPath $unpackDir -Force
+        $srcX0xd = Get-ChildItem -Path $unpackDir -Recurse -File -Filter 'x0xd.exe' | Select-Object -First 1
+        $srcX0x = Get-ChildItem -Path $unpackDir -Recurse -File -Filter 'x0x.exe' | Select-Object -First 1
+        if ($null -eq $srcX0xd -or $null -eq $srcX0x) { throw "archive for $BaseTag missing x0xd.exe or x0x.exe" }
+        $facts.base_source = 'github-release'
+    }
     $baseX0xdHash = Get-FileSha256 $srcX0xd.FullName
     $baseX0xHash = Get-FileSha256 $srcX0x.FullName
     $facts.base_x0xd_sha256 = $baseX0xdHash

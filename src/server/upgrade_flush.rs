@@ -736,6 +736,15 @@ fn sync_tree_with(
     deadline: &shutdown_flush::Deadline,
     sync: &mut impl FnMut(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    sync_tree_under(path, path, deadline, sync)
+}
+
+fn sync_tree_under(
+    root: &Path,
+    path: &Path,
+    deadline: &shutdown_flush::Deadline,
+    sync: &mut impl FnMut(&std::fs::File) -> io::Result<()>,
+) -> io::Result<()> {
     deadline.check()?;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
@@ -749,6 +758,19 @@ fn sync_tree_with(
             path.display()
         )));
     }
+    // `instance.lock` at a flush root is the live daemon's own process lock
+    // (ephemeral, recreated on every start). On Windows its FILE_SHARE_READ
+    // share mode IS the lock, so opening it for write (`FlushFileBuffers`)
+    // fails with ERROR_SHARING_VIOLATION while the daemon is running (#1764).
+    if meta.is_file()
+        && path.parent() == Some(root)
+        && path.file_name()
+            == Some(std::ffi::OsStr::new(
+                super::instance_lock::INSTANCE_LOCK_FILE,
+            ))
+    {
+        return Ok(());
+    }
     if meta.is_dir() {
         deadline.check()?;
         let mut entries = std::fs::read_dir(path)?;
@@ -758,7 +780,7 @@ fn sync_tree_with(
             deadline.check()?;
             let Some(entry) = entry else { break };
             match entry {
-                Ok(entry) => sync_tree_with(&entry.path(), deadline, sync)?,
+                Ok(entry) => sync_tree_under(root, &entry.path(), deadline, sync)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             }
@@ -1738,5 +1760,17 @@ mod prepare_round_trip {
         );
         drop(lock);
         assert!(HostLock::acquire_within(&plan, Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn scan_and_sync_accept_a_live_instance_lock_at_the_flush_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical");
+        std::fs::write(root.join("state.json"), b"{}").expect("state file");
+        let _lock = crate::server::instance_lock::InstanceLock::acquire(&root).expect("lock");
+        scan_flush_state(std::slice::from_ref(&root))
+            .expect("preflight accepts held instance.lock");
+        let deadline = shutdown_flush::Deadline::preflight().expect("deadline");
+        sync_tree(&root, &deadline).expect("flush sync accepts held instance.lock");
     }
 }

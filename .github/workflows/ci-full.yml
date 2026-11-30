@@ -1453,10 +1453,30 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: >-
-          ./scripts/ci/windows-real-apply-acceptance.ps1
-          -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance/real-apply"
-          -Work "$env:RUNNER_TEMP/windows-real-apply-work"
+        run: |
+          $baseDir = "$env:RUNNER_TEMP/windows-real-apply-base"
+          New-Item -ItemType Directory -Force -Path $baseDir | Out-Null
+          $toml = Get-Content -Raw Cargo.toml
+          $lock = Get-Content -Raw Cargo.lock
+          try {
+            $curVer = [regex]::Match($toml, '(?m)^version = "([^"]+)"').Groups[1].Value
+            $patchedToml = [regex]::new('(?m)^version = "[^"]+"').Replace($toml, 'version = "0.1.0"', 1)
+            $patchedLock = $lock -replace "name = `"x0x`"\r?\nversion = `"$([regex]::Escape($curVer))`"", "name = `"x0x`"`nversion = `"0.1.0`""
+            Set-Content -NoNewline -Encoding utf8 Cargo.toml $patchedToml
+            Set-Content -NoNewline -Encoding utf8 Cargo.lock $patchedLock
+            cargo build --locked --bin x0xd --bin x0x
+            if ($LASTEXITCODE -ne 0) { throw "base acceptance build failed ($LASTEXITCODE)" }
+            Copy-Item target/debug/x0xd.exe (Join-Path $baseDir 'x0xd.exe') -Force
+            Copy-Item target/debug/x0x.exe (Join-Path $baseDir 'x0x.exe') -Force
+          } finally {
+            git checkout -- Cargo.toml Cargo.lock
+          }
+          ./scripts/ci/windows-real-apply-acceptance.ps1 `
+            -BaseX0xd (Join-Path $baseDir 'x0xd.exe') `
+            -BaseX0x (Join-Path $baseDir 'x0x.exe') `
+            -BaseTag v0.1.0 `
+            -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance/real-apply" `
+            -Work "$env:RUNNER_TEMP/windows-real-apply-work"
 
       - name: Upload Windows flush-owner acceptance evidence
         if: always() && steps.acceptance_build.outcome == 'success'
