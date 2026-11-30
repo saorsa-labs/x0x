@@ -31,7 +31,7 @@ use saorsa_gossip_transport::GossipTransport;
 use saorsa_gossip_types::MessageHeader;
 use saorsa_gossip_types::{MessageKind, PeerHealthOracle, PeerId, TopicId, TopicPriority};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
@@ -826,6 +826,7 @@ struct OwnerSetup {
     stats: Arc<PubSubStats>,
     sub_topic: String,
     local_agent: Option<AgentId>,
+    leaf_push_dedupe: Arc<Mutex<crate::leaf_protocol::LeafPushDedupeCache>>,
 }
 
 impl Drop for OwnerSetup {
@@ -850,6 +851,7 @@ impl Drop for OwnerSetup {
         let stats = Arc::clone(&self.stats);
         let sub_topic = self.sub_topic.clone();
         let local_agent = self.local_agent;
+        let leaf_push_dedupe = Arc::clone(&self.leaf_push_dedupe);
         tokio::spawn(async move {
             if !slot.plumtree_rx_installed() {
                 let plumtree_rx = plumtree.subscribe_ready(topic_id).await;
@@ -872,6 +874,7 @@ impl Drop for OwnerSetup {
                 group_identity,
                 sub_topic,
                 local_agent,
+                leaf_push_dedupe,
                 stamped_rx,
             )
             .await;
@@ -900,6 +903,7 @@ async fn run_delivery_forwarder(
     group_identity: Arc<std::sync::OnceLock<GroupIdentityContext>>,
     sub_topic: String,
     local_agent: Option<AgentId>,
+    leaf_push_dedupe: Arc<Mutex<crate::leaf_protocol::LeafPushDedupeCache>>,
     mut stamped_rx: mpsc::UnboundedReceiver<StampedDelivery>,
 ) {
     #[cfg(test)]
@@ -911,6 +915,7 @@ async fn run_delivery_forwarder(
         group_identity: &group_identity,
         sub_topic: &sub_topic,
         local_agent,
+        leaf_push_dedupe: &leaf_push_dedupe,
     };
     loop {
         if !slot.alive.load(Ordering::Acquire) {
@@ -1053,6 +1058,7 @@ struct ForwardEnv<'a> {
     group_identity: &'a std::sync::OnceLock<GroupIdentityContext>,
     sub_topic: &'a str,
     local_agent: Option<AgentId>,
+    leaf_push_dedupe: &'a Mutex<crate::leaf_protocol::LeafPushDedupeCache>,
 }
 
 async fn forward_plumtree_payload(
@@ -1073,6 +1079,17 @@ async fn forward_plumtree_payload(
     let revocation = installed.or(from_builder);
     match decode_for_delivery(encoded_payload, env.contacts.get(), revocation).await {
         DeliveryVerdict::Delivered(message) => {
+            if let Some(raw) = &message.raw_envelope {
+                let digest = *blake3::hash(raw).as_bytes();
+                let already_via_push = env
+                    .leaf_push_dedupe
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .mark_plumtree_delivered(digest, Instant::now());
+                if already_via_push {
+                    return;
+                }
+            }
             if let Some(set) = revocation {
                 crate::revocation::arm_incoming_revocation_snapshot(
                     set,
@@ -1367,7 +1384,7 @@ pub struct PubSubManager {
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
     transport: Arc<PubSubTransport>,
     egress_config: GossipConfig,
-    effective_byte_policy: LeafBytePolicy,
+    effective_byte_policy_raw: AtomicU8,
     egress_meter: Mutex<EgressMeter>,
     eager_ceiling_initialized: tokio::sync::OnceCell<()>,
     topic_ref_counts: Arc<RwLock<HashMap<String, TopicSubscriptionCount>>>,
@@ -1386,8 +1403,11 @@ pub struct PubSubManager {
     admitted_transport_id_reads: Arc<AtomicU64>,
     membership_holds: Arc<RwLock<HashMap<String, tokio::task::JoinHandle<()>>>>,
     dm_inbox_owners: Mutex<DmInboxOwnerRegistry>,
-    participation: ParticipationMode,
-    participation_reason: String,
+    leaf_push_dedupe: Arc<Mutex<crate::leaf_protocol::LeafPushDedupeCache>>,
+    participation: AtomicU8,
+    participation_reason: std::sync::RwLock<String>,
+    auto_promote_public: AtomicBool,
+    auto_promoted: AtomicBool,
     passthrough_refresh_runs: AtomicU64,
     topic_id_by_name: Arc<std::sync::RwLock<HashMap<String, TopicId>>>,
     group_rosters: RwLock<HashMap<String, GroupEagerRoster>>,
@@ -2045,15 +2065,74 @@ impl PubSubManager {
         participation: ParticipationMode,
         participation_reason: impl Into<String>,
     ) -> NetworkResult<Self> {
-        let mut manager = Self::new_with_oracle(network, signing, oracle)?;
-        manager.participation = participation;
-        manager.participation_reason = participation_reason.into();
+        let manager = Self::new_with_oracle(network, signing, oracle)?;
+        manager
+            .participation
+            .store(participation.as_u8(), Ordering::Relaxed);
+        *manager
+            .participation_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = participation_reason.into();
         manager.install_inbound_topic_filter();
         Ok(manager)
     }
 
+    /// Update participation mode at runtime (auto-promotion Leaf ↔ Full).
+    ///
+    /// Sequentially updates participation atomic + reason, inbound topic
+    /// filter, leaf egress budget / effective byte policy, and eager degree
+    /// ceiling.
+    pub async fn set_participation(&self, mode: ParticipationMode, reason: impl Into<String>) {
+        self.participation.store(mode.as_u8(), Ordering::Release);
+        *self
+            .participation_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reason.into();
+        self.install_inbound_topic_filter();
+
+        let mut cfg = self.egress_config.clone();
+        cfg.participation = mode;
+        let requested = leaf_egress_config(&cfg);
+        if self.plumtree.configure_leaf_egress(requested) {
+            self.effective_byte_policy_raw
+                .store(effective_byte_policy(requested) as u8, Ordering::Release);
+        } else {
+            tracing::warn!(
+                ?mode,
+                "saorsa-gossip rejected runtime leaf egress reconfiguration during participation transition"
+            );
+        }
+
+        let degree = if mode.forwards_passthrough() {
+            FULL_EAGER_DEGREE_CEILING
+        } else {
+            self.egress_config.leaf_max_eager_degree
+        };
+        self.plumtree.set_eager_degree_ceiling(degree).await;
+    }
+
+    /// Current participation mode.
+    #[must_use]
+    pub fn participation(&self) -> ParticipationMode {
+        ParticipationMode::from_u8(self.participation.load(Ordering::Relaxed))
+    }
+
+    /// Current effective byte policy (runtime-updated on participation transitions).
+    #[must_use]
+    pub fn effective_byte_policy(&self) -> LeafBytePolicy {
+        match self.effective_byte_policy_raw.load(Ordering::Relaxed) {
+            x if x == LeafBytePolicy::ShedNormal as u8 => LeafBytePolicy::ShedNormal,
+            _ => LeafBytePolicy::ObserveOnly,
+        }
+    }
+
+    pub fn set_auto_promote_state(&self, enabled: bool, promoted: bool) {
+        self.auto_promote_public.store(enabled, Ordering::Relaxed);
+        self.auto_promoted.store(promoted, Ordering::Relaxed);
+    }
+
     fn install_inbound_topic_filter(&self) {
-        if self.participation.forwards_passthrough() {
+        if self.participation().forwards_passthrough() {
             self.plumtree.set_inbound_topic_filter(None);
             return;
         }
@@ -2153,7 +2232,7 @@ impl PubSubManager {
             plumtree,
             transport,
             egress_config: GossipConfig::default(),
-            effective_byte_policy: LeafBytePolicy::ObserveOnly,
+            effective_byte_policy_raw: AtomicU8::new(LeafBytePolicy::ObserveOnly as u8),
             egress_meter: Mutex::new(EgressMeter::default()),
             eager_ceiling_initialized: tokio::sync::OnceCell::new(),
             topic_ref_counts: Arc::new(RwLock::new(HashMap::new())),
@@ -2171,8 +2250,13 @@ impl PubSubManager {
             admitted_transport_id_reads: reads,
             membership_holds: Arc::new(RwLock::new(HashMap::new())),
             dm_inbox_owners: Mutex::new(DmInboxOwnerRegistry::default()),
-            participation: ParticipationMode::Leaf,
-            participation_reason: "default_leaf".to_string(),
+            leaf_push_dedupe: Arc::new(
+                Mutex::new(crate::leaf_protocol::LeafPushDedupeCache::new()),
+            ),
+            participation: AtomicU8::new(ParticipationMode::Leaf.as_u8()),
+            participation_reason: std::sync::RwLock::new("default_leaf".to_string()),
+            auto_promote_public: AtomicBool::new(false),
+            auto_promoted: AtomicBool::new(false),
             passthrough_refresh_runs: AtomicU64::new(0),
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
@@ -2231,7 +2315,7 @@ impl PubSubManager {
     /// leave the daemon running with silently absent accounting.
     pub async fn configure_egress(&mut self, config: &GossipConfig) -> NetworkResult<()> {
         self.egress_config = config.clone();
-        self.egress_config.participation = self.participation;
+        self.egress_config.participation = self.participation();
         self.install_inbound_topic_filter();
         if let Some(warning) = self.egress_config.normalize_egress_budget() {
             tracing::warn!("{warning}");
@@ -2258,13 +2342,15 @@ impl PubSubManager {
                 "saorsa-gossip rejected the normalized Leaf egress budget".to_string(),
             ));
         }
-        self.effective_byte_policy = effective_byte_policy(accepted);
-        if self.egress_config.byte_policy != self.effective_byte_policy {
+        let eff = effective_byte_policy(accepted);
+        self.effective_byte_policy_raw
+            .store(eff as u8, Ordering::Release);
+        if self.egress_config.byte_policy != eff {
             tracing::warn!(
                 "[gossip] byte_policy = \"{}\" ignored: shedding needs a Leaf node with a \
                  non-zero leaf_egress_hard_bytes_per_sec; effective policy is \"{}\"",
                 self.egress_config.byte_policy.as_str(),
-                self.effective_byte_policy.as_str()
+                eff.as_str()
             );
         }
         self.ensure_eager_ceiling().await;
@@ -2274,7 +2360,7 @@ impl PubSubManager {
     async fn ensure_eager_ceiling(&self) {
         self.eager_ceiling_initialized
             .get_or_init(|| async {
-                let degree = if self.participation.forwards_passthrough() {
+                let degree = if self.participation().forwards_passthrough() {
                     FULL_EAGER_DEGREE_CEILING
                 } else {
                     self.egress_config.leaf_max_eager_degree
@@ -2288,7 +2374,7 @@ impl PubSubManager {
         let now = Instant::now();
         let outbound_by_topic = self.plumtree.outbound_by_topic_stats();
         let mut config = self.egress_config.clone();
-        config.participation = self.participation;
+        config.participation = self.participation();
         self.egress_meter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2337,7 +2423,7 @@ impl PubSubManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .warning(
                 self.egress_config.leaf_egress_hard_bytes_per_sec,
-                self.effective_byte_policy.as_str(),
+                self.effective_byte_policy().as_str(),
                 &names,
             )
     }
@@ -2394,9 +2480,9 @@ impl PubSubManager {
                 "leaf_egress_hard_bytes_per_sec": self.egress_config.leaf_egress_hard_bytes_per_sec,
                 "leaf_egress_burst_bytes": self.egress_config.leaf_egress_burst_bytes,
                 "max_serialized_frame_bytes": MAX_LEAF_GOSSIP_FRAME_BYTES,
-                "applies_to_leaf": !self.participation.forwards_passthrough(),
+                "applies_to_leaf": !self.participation().forwards_passthrough(),
                 "sustained_cap_status": "experimental: published sg ceiling API; sustained-cap and field acceptance pending",
-                "byte_policy": self.effective_byte_policy.as_str(),
+                "byte_policy": self.effective_byte_policy().as_str(),
                 "byte_policy_requested": self.egress_config.byte_policy.as_str(),
                 "byte_policy_semantics": "effective policy accepted by saorsa-gossip; observe_only also covers 'no accounting configured' (Full/relay, or a zero hard rate) because neither sheds",
                 "leaf_egress": self.plumtree.leaf_egress_snapshot(),
@@ -2458,6 +2544,37 @@ impl PubSubManager {
         })
     }
 
+    pub fn install_leaf_push_tap(
+        &self,
+        tx: tokio::sync::mpsc::Sender<([u8; 32], bytes::Bytes, Option<crate::identity::AgentId>)>,
+        dropped_counter: Arc<AtomicU64>,
+        has_subscribers: Arc<AtomicBool>,
+    ) {
+        self.relay_fanout
+            .install_leaf_push_tap(tx, dropped_counter, has_subscribers);
+    }
+
+    /// Claim local delivery for an inbound `X0XFLT` Push envelope against the
+    /// shared PlumTree/Leaf-Push deduplication cache.
+    #[must_use]
+    pub fn claim_leaf_push_delivery(&self, raw_envelope: &[u8], now: Instant) -> bool {
+        let digest = *blake3::hash(raw_envelope).as_bytes();
+        self.leaf_push_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .claim_leaf_push_delivery(digest, now)
+    }
+
+    /// Release a Leaf Push delivery claim when terminal local delivery did not
+    /// deliver to any live subscriber.
+    pub fn release_leaf_push_claim(&self, raw_envelope: &[u8]) {
+        let digest = *blake3::hash(raw_envelope).as_bytes();
+        self.leaf_push_dedupe
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .release_leaf_push_claim(digest);
+    }
+
     /// Outer saorsa-gossip signature policy for `GET /diagnostics/gossip`.
     ///
     /// Explicit string mapping (not `Debug`) so operators and harnesses can
@@ -2497,8 +2614,12 @@ impl PubSubManager {
         let runs = self.passthrough_refresh_runs.load(Ordering::Relaxed);
         let metering = self.relay_metering();
         ParticipationSnapshot {
-            mode: self.participation,
-            reason: self.participation_reason.clone(),
+            mode: self.participation(),
+            reason: self
+                .participation_reason
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
             passthrough_refresh_runs: runs,
             passthrough_refresh_ran: runs > 0,
             unsubscribed_refused_frames: self.unsubscribed_refused_frames.load(Ordering::Relaxed),
@@ -2511,7 +2632,102 @@ impl PubSubManager {
             epidemic_forward_bytes: metering.epidemic_forward_bytes,
             epidemic_forward_msgs: metering.epidemic_forward_msgs,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
+            auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
+            auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
         }
+    }
+
+    /// Whether a topic (by its 32-byte ID) is currently subscribed.
+    #[must_use]
+    pub fn is_topic_subscribed_by_id(&self, id: &[u8; 32]) -> bool {
+        let topic_id = TopicId::new(*id);
+        self.subscribed_topic_ids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&topic_id)
+    }
+
+    /// Snapshot of subscribed topic IDs as raw 32-byte arrays.
+    #[must_use]
+    pub fn subscribed_topic_ids_snapshot(&self) -> Vec<[u8; 32]> {
+        self.subscribed_topic_ids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|tid| *tid.as_bytes())
+            .collect()
+    }
+
+    /// Inject an already-verified origin-signed V2/V3 envelope onto gossip
+    /// verbatim without re-signing under the local agent key.
+    pub async fn inject_verified_carrier_payload(
+        &self,
+        topic_id_bytes: &[u8; 32],
+        decoded: &PubSubMessage,
+        encoded: Bytes,
+    ) -> crate::error::NetworkResult<()> {
+        if !decoded.verified {
+            return Err(NetworkError::ConnectionFailed(
+                "carrier envelope not verified".to_string(),
+            ));
+        }
+
+        let expected = TopicId::from_entity(decoded.topic.as_bytes());
+        if expected.as_bytes() != topic_id_bytes {
+            return Err(NetworkError::ConnectionFailed(
+                "carrier envelope topic does not match injection topic".to_string(),
+            ));
+        }
+
+        let Some(sender) = decoded.sender else {
+            return Err(NetworkError::ConnectionFailed(
+                "carrier envelope sender missing".to_string(),
+            ));
+        };
+        if let Some(rev_set) = self.revocation_set.get() {
+            let set = rev_set.read().await;
+            if set.is_agent_revoked(&sender) {
+                return Err(NetworkError::ConnectionFailed(
+                    "carrier envelope sender is revoked".to_string(),
+                ));
+            }
+        }
+        if let Some(store) = self.contacts.get() {
+            let guard = store.read().await;
+            if guard.is_revoked(&sender) || guard.trust_level(&sender) == TrustLevel::Blocked {
+                return Err(NetworkError::ConnectionFailed(
+                    "carrier envelope sender is blocked".to_string(),
+                ));
+            }
+        }
+
+        let topic_id = TopicId::new(*topic_id_bytes);
+        self.register_dynamic_topic_priority(&decoded.topic, topic_id);
+        self.initialize_topic_peers(topic_id).await;
+
+        self.publish_plumtree_and_pump(topic_id, encoded)
+            .await
+            .map(|_| ())
+            .map_err(|e| NetworkError::ConnectionFailed(format!("carrier inject failed: {e}")))
+    }
+
+    /// Inject a pre-signed (verbatim carrier) payload onto gossip without
+    /// re-signing under the local agent key.
+    ///
+    /// Verifies the envelope is a valid origin-signed V2 (`0x02`) or V3 (`0x03`)
+    /// message with exact topic binding and non-revoked/non-blocked sender
+    /// before publishing. Initialises topic peers so fan-out works for topics
+    /// the relay has not previously touched.
+    pub async fn inject_carrier_payload(
+        &self,
+        topic_id_bytes: &[u8; 32],
+        encoded: Bytes,
+    ) -> crate::error::NetworkResult<()> {
+        let decoded = decode_verified_signed_envelope(&encoded).map_err(|e| {
+            NetworkError::ConnectionFailed(format!("carrier envelope verification failed: {e}"))
+        })?;
+        self.inject_verified_carrier_payload(topic_id_bytes, &decoded, encoded)
+            .await
     }
 
     fn subscribed_topic_keys(&self) -> HashSet<String> {
@@ -2986,6 +3202,7 @@ impl PubSubManager {
                 stats: Arc::clone(&self.stats),
                 sub_topic: topic.clone(),
                 local_agent,
+                leaf_push_dedupe: Arc::clone(&self.leaf_push_dedupe),
             };
             #[cfg(test)]
             Self::wait_test_pause(&self.after_claim_pause).await;
@@ -3003,6 +3220,7 @@ impl PubSubManager {
             let deliveries = Arc::clone(&self.topic_deliveries);
             let stats = Arc::clone(&self.stats);
             let sub_topic = topic.clone();
+            let leaf_push_dedupe = Arc::clone(&self.leaf_push_dedupe);
             tokio::spawn(async move {
                 run_delivery_forwarder(
                     slot,
@@ -3014,6 +3232,7 @@ impl PubSubManager {
                     group_identity,
                     sub_topic,
                     local_agent,
+                    leaf_push_dedupe,
                     stamped_rx,
                 )
                 .await;
@@ -3279,7 +3498,7 @@ impl PubSubManager {
                 )
                 .await;
         }
-        if !self.participation.forwards_passthrough() {
+        if !self.participation().forwards_passthrough() {
             self.publisher_topics.record(topic_id, Instant::now());
         }
         self.register_group_topic(&topic, topic_id).await;
@@ -3578,7 +3797,7 @@ impl PubSubManager {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains(&header.topic);
-        if !leaf_refuses_unsubscribed_passthrough(self.participation, subscribed, header.kind) {
+        if !leaf_refuses_unsubscribed_passthrough(self.participation(), subscribed, header.kind) {
             return false;
         }
         if header.kind == MessageKind::IWant
@@ -3686,7 +3905,7 @@ impl PubSubManager {
                 .await;
         }
 
-        if !self.participation.forwards_passthrough() {
+        if !self.participation().forwards_passthrough() {
             return;
         }
         self.passthrough_refresh_runs
@@ -3785,7 +4004,7 @@ impl PubSubManager {
         self.ensure_eager_ceiling().await;
         let peers: Vec<PeerId> = self.transport.connected_peer_ids().await;
         let membership = self.topic_membership(peers).await;
-        if self.participation.forwards_passthrough() {
+        if self.participation().forwards_passthrough() {
             let _topic_guard = self.group_preference_apply_locks.shard(topic).lock().await;
             // Add-only seed: a publish never prunes members or their
             // IWANT/cooling state.
@@ -3933,7 +4152,7 @@ impl PubSubManager {
             .shard(topic_id)
             .lock()
             .await;
-        if self.participation.forwards_passthrough() {
+        if self.participation().forwards_passthrough() {
             self.plumtree
                 .set_topic_peers(topic_id, membership.into_pre_807_order())
                 .await;
@@ -4517,6 +4736,34 @@ fn take_lp<'a>(data: &'a [u8], pos: &mut usize, what: &str) -> NetworkResult<&'a
 /// Decode a v2 (signed) message, verifying the ML-DSA-65 signature.
 pub(crate) fn decode_v2(data: &[u8]) -> NetworkResult<PubSubMessage> {
     decode_signed(data, SignedVersion::V2, &INNER_VERIFY_STATS)
+}
+
+/// Decode and cryptographically verify an origin-signed V2 (`0x02`) or V3
+/// (`0x03`) inner gossip envelope.
+///
+/// Rejects unsigned V1, unsupported versions, missing senders, and invalid
+/// ML-DSA-65 signatures.
+pub fn decode_verified_signed_envelope(data: &[u8]) -> NetworkResult<PubSubMessage> {
+    let msg = match data.first().copied() {
+        Some(VERSION_V2) => decode_v2(data)?,
+        Some(VERSION_V3) => decode_signed_kv_v3(data)?,
+        Some(other) => {
+            return Err(NetworkError::SerializationError(format!(
+                "unsupported inner envelope version 0x{other:02x} (expected signed V2 or V3)"
+            )));
+        }
+        None => {
+            return Err(NetworkError::SerializationError(
+                "empty inner envelope".to_string(),
+            ));
+        }
+    };
+    if !msg.verified || msg.sender.is_none() {
+        return Err(NetworkError::SerializationError(
+            "inner envelope signature verification failed".to_string(),
+        ));
+    }
+    Ok(msg)
 }
 
 /// Decode and authenticate the V3 inner envelope required by Signed KV compatibility.
@@ -5198,7 +5445,7 @@ mod tests {
             })
             .await
             .expect("opted-in Leaf sheds forwarded Normal");
-        assert_eq!(manager.effective_byte_policy, LeafBytePolicy::ShedNormal);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
 
         let forward_to = PeerId::new([0x22; 32]);
         let inbound_from = PeerId::new([0x11; 32]);
@@ -12693,5 +12940,434 @@ mod issue869 {
             reads_before,
             "a v3 session frame is not decoded as a legacy transport id"
         );
+    }
+}
+
+#[cfg(test)]
+mod auto_promote_tests {
+    use super::*;
+    use crate::network::NetworkConfig;
+
+    async fn test_node() -> Arc<NetworkNode> {
+        Arc::new(
+            NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("test node"),
+        )
+    }
+
+    #[tokio::test]
+    async fn dynamic_leaf_to_full_transition() {
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+
+        manager
+            .set_participation(ParticipationMode::Full, "auto_promoted_public")
+            .await;
+        assert_eq!(manager.participation(), ParticipationMode::Full);
+
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Full);
+        assert_eq!(snap.reason, "auto_promoted_public");
+    }
+
+    #[tokio::test]
+    async fn dynamic_full_to_leaf_demotion() {
+        let manager = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "auto_promoted_public",
+        )
+        .expect("manager");
+        assert_eq!(manager.participation(), ParticipationMode::Full);
+
+        manager
+            .set_participation(ParticipationMode::Leaf, "default_leaf")
+            .await;
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.reason, "default_leaf");
+    }
+
+    #[tokio::test]
+    async fn auto_promote_state_reflects_in_snapshot() {
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+
+        let snap = manager.participation_snapshot();
+        assert!(!snap.auto_promote_public);
+        assert!(!snap.auto_promoted);
+
+        manager.set_auto_promote_state(true, false);
+        let snap = manager.participation_snapshot();
+        assert!(snap.auto_promote_public);
+        assert!(!snap.auto_promoted);
+
+        manager.set_auto_promote_state(true, true);
+        let snap = manager.participation_snapshot();
+        assert!(snap.auto_promote_public);
+        assert!(snap.auto_promoted);
+    }
+
+    #[tokio::test]
+    async fn topic_subscription_query_by_id() {
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+        let topic_name = "auto-promote-test-topic";
+        let topic_id = *TopicId::from_entity(topic_name.as_bytes()).as_bytes();
+
+        assert!(!manager.is_topic_subscribed_by_id(&topic_id));
+
+        let _sub = manager.subscribe(topic_name.to_string()).await;
+        assert!(manager.is_topic_subscribed_by_id(&topic_id));
+
+        let ids = manager.subscribed_topic_ids_snapshot();
+        assert!(ids.contains(&topic_id));
+    }
+
+    #[tokio::test]
+    async fn set_participation_reconfigures_leaf_egress_byte_policy_round_trip() {
+        let mut manager = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Leaf,
+            "default_leaf",
+        )
+        .expect("manager");
+        let cfg = GossipConfig {
+            participation: ParticipationMode::Leaf,
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_hard_bytes_per_sec: 100_000,
+            ..GossipConfig::default()
+        };
+        manager.configure_egress(&cfg).await.expect("configure");
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+
+        manager
+            .set_participation(ParticipationMode::Full, "auto_promoted_public")
+            .await;
+        assert_eq!(manager.participation(), ParticipationMode::Full);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+
+        manager
+            .set_participation(ParticipationMode::Leaf, "default_leaf")
+            .await;
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+    }
+
+    fn sign_test_envelope(
+        topic: &str,
+        payload: &[u8],
+        ctx: &SigningContext,
+        version: SignedVersion,
+    ) -> Bytes {
+        let payload_bytes = Bytes::copy_from_slice(payload);
+        let to_sign = version
+            .signing_payload(ctx.agent_id.as_bytes(), topic.as_bytes(), &payload_bytes)
+            .expect("signing payload");
+        let sig = ctx.sign(&to_sign).expect("sign");
+        encode_signed(
+            version,
+            &ctx.agent_id,
+            &ctx.public_key_bytes,
+            &sig,
+            topic,
+            &payload_bytes,
+        )
+        .expect("encode signed")
+    }
+
+    #[tokio::test]
+    async fn inject_carrier_payload_accepts_v2_and_v3_and_rejects_unsigned_tampered_and_mismatch() {
+        let relay = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "operator_relay",
+        )
+        .expect("relay");
+        let author_kp = crate::identity::AgentKeypair::generate().expect("author kp");
+        let author_ctx = SigningContext::from_keypair(&author_kp);
+        let topic = "wave-c.carrier.test";
+        let topic_id = *TopicId::from_entity(topic.as_bytes()).as_bytes();
+
+        let v2_env = sign_test_envelope(topic, b"hello-v2", &author_ctx, SignedVersion::V2);
+        let v3_env = sign_test_envelope(topic, b"hello-v3", &author_ctx, SignedVersion::V3);
+
+        let dec_v2 = decode_verified_signed_envelope(&v2_env).expect("decode v2");
+        assert_eq!(dec_v2.sender, Some(author_kp.agent_id()));
+        assert_eq!(dec_v2.topic, topic);
+        let dec_v3 = decode_verified_signed_envelope(&v3_env).expect("decode v3");
+        assert_eq!(dec_v3.sender, Some(author_kp.agent_id()));
+        assert_eq!(dec_v3.topic, topic);
+
+        relay
+            .inject_carrier_payload(&topic_id, v2_env.clone())
+            .await
+            .expect("valid v2 injects");
+        relay
+            .inject_carrier_payload(&topic_id, v3_env.clone())
+            .await
+            .expect("valid v3 injects");
+
+        let v1_bytes = Bytes::from_static(&[0x01, 0x00, 0x04, b't', b'e', b's', b't', b'x']);
+        assert!(relay
+            .inject_carrier_payload(&topic_id, v1_bytes)
+            .await
+            .is_err());
+
+        let mut tampered = v2_env.to_vec();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0xFF;
+        assert!(relay
+            .inject_carrier_payload(&topic_id, Bytes::from(tampered))
+            .await
+            .is_err());
+
+        let wrong_topic_id = *TopicId::from_entity(b"wave-c.other.topic").as_bytes();
+        assert!(relay
+            .inject_carrier_payload(&wrong_topic_id, v2_env)
+            .await
+            .is_err());
+        assert!(relay
+            .inject_carrier_payload(&wrong_topic_id, v3_env)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn leaf_protocol_end_to_end_push_tap_dedupe_topic_binding_and_lightpush() {
+        use crate::leaf_protocol::{
+            leaf_topic_id, LeafFilterMessage, LeafFilterOp, LeafFilterStatus, LeafLightPushMessage,
+            LeafLightPushStatus, LeafProtocolHandle,
+        };
+
+        let relay = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "operator_relay",
+        )
+        .expect("relay");
+        let leaf = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Leaf,
+            "default_leaf",
+        )
+        .expect("leaf");
+
+        let topic = "wave-c.leaf.e2e.topic";
+        let tid_bytes = leaf_topic_id(topic);
+        let tid = TopicId::new(tid_bytes);
+
+        let mut leaf_sub = leaf.subscribe(topic.to_string()).await;
+        assert!(leaf.is_topic_subscribed_by_id(&tid_bytes));
+        assert!(!relay.is_topic_subscribed_by_id(&tid_bytes));
+
+        let relay_handle = LeafProtocolHandle::new();
+        let leaf_handle = LeafProtocolHandle::new();
+        let relay_id = crate::identity::AgentId([0x11; 32]);
+        let leaf_id = crate::identity::AgentId([0x22; 32]);
+        let now = Instant::now();
+
+        assert!(matches!(
+            leaf_handle
+                .registry
+                .lock()
+                .expect("reg")
+                .handle_filter_request(
+                    leaf.participation(),
+                    relay_id,
+                    1,
+                    LeafFilterOp::Subscribe {
+                        topics: vec![tid_bytes],
+                        lease_secs: 300,
+                    },
+                    now,
+                ),
+            LeafFilterMessage::Response {
+                status: LeafFilterStatus::NotFullRelay,
+                ..
+            }
+        ));
+
+        let sub_op = LeafFilterOp::Subscribe {
+            topics: vec![tid_bytes],
+            lease_secs: 300,
+        };
+        leaf_handle
+            .client
+            .lock()
+            .expect("client")
+            .register_pending_op(2, relay_id, &sub_op, now);
+        let sub_resp = relay_handle
+            .registry
+            .lock()
+            .expect("reg")
+            .handle_filter_request(relay.participation(), leaf_id, 2, sub_op, now);
+        relay_handle.sync_has_subscribers(now);
+        let LeafFilterMessage::Response {
+            request_id,
+            status,
+            active_topic_count,
+            lease_secs,
+        } = sub_resp
+        else {
+            panic!("expected filter response");
+        };
+        assert_eq!(status, LeafFilterStatus::Accepted);
+        assert!(leaf_handle.client.lock().expect("client").handle_response(
+            relay_id,
+            request_id,
+            status,
+            active_topic_count,
+            lease_secs,
+            now,
+        ));
+
+        let (tap_tx, mut tap_rx) = tokio::sync::mpsc::channel(16);
+        relay.install_leaf_push_tap(
+            tap_tx,
+            Arc::clone(&relay_handle.metrics.push_dropped_full),
+            Arc::clone(&relay_handle.has_leaf_subscribers),
+        );
+
+        let author_kp = crate::identity::AgentKeypair::generate().expect("author");
+        let author_ctx = SigningContext::from_keypair(&author_kp);
+        let v3_env =
+            sign_test_envelope(topic, b"origin-v3-payload", &author_ctx, SignedVersion::V3);
+        let action = relay.relay_fanout.verdict_for_test(&tid, &v3_env);
+        assert_eq!(action, saorsa_gossip_pubsub::ValidationAction::LazyForward);
+        let (tapped_tid, tapped_payload, exclude) = tap_rx.try_recv().expect("tap fired");
+        assert_eq!(tapped_tid, tid_bytes);
+        assert!(exclude.is_none());
+
+        let matched = relay_handle
+            .registry
+            .lock()
+            .expect("reg")
+            .matching_leaves(&tapped_tid, now);
+        assert_eq!(matched, vec![leaf_id]);
+        let push_bytes = LeafFilterMessage::Push {
+            topic_id: tapped_tid,
+            payload: tapped_payload.to_vec(),
+        }
+        .encode()
+        .expect("encode push");
+
+        let LeafFilterMessage::Push {
+            topic_id: rx_tid,
+            payload: rx_payload,
+        } = LeafFilterMessage::decode(&push_bytes).expect("decode push")
+        else {
+            panic!("expected Push");
+        };
+        let decoded = decode_verified_signed_envelope(&rx_payload).expect("verify v3 push");
+        assert_eq!(
+            *TopicId::from_entity(decoded.topic.as_bytes()).as_bytes(),
+            rx_tid
+        );
+        assert!(leaf.claim_leaf_push_delivery(&rx_payload, now));
+        let digest = *blake3::hash(&rx_payload).as_bytes();
+        let outcome = leaf
+            .deliver_terminal_local(
+                TopicId::new(rx_tid),
+                decoded.sender.expect("origin"),
+                decoded.sender_public_key.unwrap_or_default(),
+                decoded.payload.clone(),
+                digest,
+            )
+            .await;
+        assert_eq!(outcome, TerminalLocalDelivery::Delivered(1));
+
+        assert!(!leaf.claim_leaf_push_delivery(&rx_payload, now));
+
+        let received = leaf_sub.recv().await.expect("leaf received push");
+        assert_eq!(received.sender, Some(author_kp.agent_id()));
+        assert_eq!(received.payload.as_ref(), b"origin-v3-payload");
+        assert!(received.raw_envelope.is_none());
+
+        let slot = leaf.live_topic_delivery(tid).expect("live slot");
+        let env = ForwardEnv {
+            stats: &leaf.stats,
+            contacts: &leaf.contacts,
+            revocation_set: &leaf.revocation_set,
+            group_identity: &leaf.group_identity,
+            sub_topic: topic,
+            local_agent: Some(leaf.signing.agent_id),
+            leaf_push_dedupe: &leaf.leaf_push_dedupe,
+        };
+        forward_plumtree_payload(&slot, &env, v3_env.clone(), None).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), leaf_sub.recv())
+                .await
+                .is_err()
+        );
+
+        let v2_env = sign_test_envelope(topic, b"plumtree-first", &author_ctx, SignedVersion::V2);
+        forward_plumtree_payload(&slot, &env, v2_env.clone(), None).await;
+        let first = leaf_sub.recv().await.expect("plumtree delivered");
+        assert_eq!(first.payload.as_ref(), b"plumtree-first");
+        assert!(!leaf.claim_leaf_push_delivery(&v2_env, now));
+
+        let ltp_env =
+            sign_test_envelope(topic, b"leaf-lightpush-v2", &author_ctx, SignedVersion::V2);
+        let ltp_bytes = LeafLightPushMessage::Request {
+            request_id: 7,
+            topic: topic.to_string(),
+            payload: ltp_env.to_vec(),
+        }
+        .encode()
+        .expect("encode ltp");
+        let LeafLightPushMessage::Request {
+            request_id: ltp_id,
+            topic: ltp_topic,
+            payload: ltp_payload,
+        } = LeafLightPushMessage::decode(&ltp_bytes).expect("decode ltp")
+        else {
+            panic!("expected LightPush Request");
+        };
+        let verified_ltp =
+            decode_verified_signed_envelope(&ltp_payload).expect("origin verified ltp");
+        assert_eq!(verified_ltp.topic, ltp_topic);
+        let admit = relay_handle.registry.lock().expect("reg").admit_lightpush(
+            relay.participation(),
+            leaf_id,
+            ltp_id,
+            &ltp_topic,
+            &ltp_payload,
+            now,
+        );
+        assert!(matches!(
+            admit,
+            Ok(LeafLightPushMessage::Response {
+                status: LeafLightPushStatus::Accepted,
+                ..
+            })
+        ));
+        relay
+            .inject_carrier_payload(&leaf_topic_id(&ltp_topic), Bytes::from(ltp_payload))
+            .await
+            .expect("verbatim lightpush injects");
     }
 }

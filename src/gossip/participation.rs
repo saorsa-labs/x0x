@@ -45,6 +45,20 @@ impl ParticipationMode {
     pub const fn forwards_passthrough(self) -> bool {
         matches!(self, Self::Full)
     }
+
+    pub(crate) const fn as_u8(self) -> u8 {
+        match self {
+            Self::Leaf => 0,
+            Self::Full => 1,
+        }
+    }
+
+    pub(crate) const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Full,
+            _ => Self::Leaf,
+        }
+    }
 }
 
 /// C0 meaning of `relay_bytes`: outbound on topics this node does not subscribe to.
@@ -295,6 +309,99 @@ pub struct ParticipationSnapshot {
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
     pub relay_bytes_semantics: &'static str,
+    /// Whether `[network] auto_promote_public` is enabled.
+    pub auto_promote_public: bool,
+    /// True when this node is currently promoted via auto-promotion.
+    pub auto_promoted: bool,
+}
+
+const AUTO_PROMOTE_POSITIVE_THRESHOLD: u32 = 2;
+const AUTO_PROMOTE_NEGATIVE_THRESHOLD: u32 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoPromoteState {
+    Idle,
+    Promoted,
+}
+
+/// Hysteresis-protected auto-promotion from `Leaf` to `Full` when
+/// `ant-quic` proves sustained global direct inbound reachability.
+#[derive(Debug)]
+pub struct PublicAutoPromoteTracker {
+    enabled: bool,
+    static_backbone: bool,
+    state: AutoPromoteState,
+    consecutive_positive: u32,
+    consecutive_negative: u32,
+}
+
+/// Transition emitted by [`PublicAutoPromoteTracker::tick`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoPromoteTransition {
+    Promote,
+    Demote,
+    None,
+}
+
+impl PublicAutoPromoteTracker {
+    /// `enabled`: `auto_promote_public` config value.
+    /// `static_backbone`: true when the initial participation resolved to
+    /// a static backbone `Full` reason (not `default_leaf`).
+    #[must_use]
+    pub fn new(enabled: bool, static_backbone: bool) -> Self {
+        Self {
+            enabled,
+            static_backbone,
+            state: AutoPromoteState::Idle,
+            consecutive_positive: 0,
+            consecutive_negative: 0,
+        }
+    }
+
+    /// Feed one periodic check result.
+    ///
+    /// `is_globally_directly_reachable`: `status.can_receive_direct &&
+    /// status.direct_reachability_scope == Some(ReachabilityScope::Global)`.
+    pub fn tick(&mut self, is_globally_directly_reachable: bool) -> AutoPromoteTransition {
+        if !self.enabled || self.static_backbone {
+            return AutoPromoteTransition::None;
+        }
+
+        match self.state {
+            AutoPromoteState::Idle => {
+                if is_globally_directly_reachable {
+                    self.consecutive_positive += 1;
+                    self.consecutive_negative = 0;
+                    if self.consecutive_positive >= AUTO_PROMOTE_POSITIVE_THRESHOLD {
+                        self.state = AutoPromoteState::Promoted;
+                        self.consecutive_positive = 0;
+                        return AutoPromoteTransition::Promote;
+                    }
+                } else {
+                    self.consecutive_positive = 0;
+                }
+                AutoPromoteTransition::None
+            }
+            AutoPromoteState::Promoted => {
+                if is_globally_directly_reachable {
+                    self.consecutive_negative = 0;
+                } else {
+                    self.consecutive_negative += 1;
+                    if self.consecutive_negative >= AUTO_PROMOTE_NEGATIVE_THRESHOLD {
+                        self.state = AutoPromoteState::Idle;
+                        self.consecutive_negative = 0;
+                        return AutoPromoteTransition::Demote;
+                    }
+                }
+                AutoPromoteTransition::None
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn is_promoted(&self) -> bool {
+        self.state == AutoPromoteState::Promoted
+    }
 }
 
 /// Classify this process. Full wins on any backbone or opt-in signal.
@@ -544,6 +651,77 @@ mod tests {
         assert_eq!(metering.relay_bytes_semantics, RELAY_BYTES_SEMANTICS);
     }
     #[test]
+    fn auto_promote_promotes_after_two_positive_ticks() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
+        assert!(tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_ignores_local_and_loopback_scope() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        assert!(!tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_honours_disabled_config() {
+        let mut tracker = PublicAutoPromoteTracker::new(false, false);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert!(!tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_never_promotes_static_backbone() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, true);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert!(!tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_resets_on_transient_loss() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
+        assert!(tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_demotes_after_ten_negative_ticks() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
+
+        for _ in 0..9 {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        }
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::Demote);
+        assert!(!tracker.is_promoted());
+    }
+
+    #[test]
+    fn auto_promote_demote_resets_on_intermittent_recovery() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
+
+        for _ in 0..5 {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        }
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..9 {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        }
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::Demote);
+    }
+
+    #[test]
     fn refusal_flips_across_unsubscribe_resubscribe_cycle() {
         use saorsa_gossip_types::MessageKind;
         for kind in [
@@ -573,5 +751,42 @@ mod tests {
                 kind
             ));
         }
+    }
+
+    #[test]
+    fn participation_mode_round_trips_through_u8() {
+        assert_eq!(
+            ParticipationMode::from_u8(ParticipationMode::Leaf.as_u8()),
+            ParticipationMode::Leaf
+        );
+        assert_eq!(
+            ParticipationMode::from_u8(ParticipationMode::Full.as_u8()),
+            ParticipationMode::Full
+        );
+        assert_eq!(ParticipationMode::from_u8(255), ParticipationMode::Leaf);
+    }
+
+    #[test]
+    fn participation_snapshot_includes_auto_promote_fields() {
+        let snap = ParticipationSnapshot {
+            mode: ParticipationMode::Full,
+            reason: "auto_promoted_public".to_string(),
+            passthrough_refresh_runs: 0,
+            passthrough_refresh_ran: false,
+            unsubscribed_refused_frames: 0,
+            unsubscribed_refused_bytes: 0,
+            unsubscribed_refused_graft_equiv: 0,
+            relay_bytes: 0,
+            relay_msgs: 0,
+            epidemic_forward_bytes: 0,
+            epidemic_forward_msgs: 0,
+            relay_bytes_semantics: "",
+            auto_promote_public: true,
+            auto_promoted: true,
+        };
+        let json = serde_json::to_value(&snap).expect("serialize");
+        assert_eq!(json["auto_promote_public"], true);
+        assert_eq!(json["auto_promoted"], true);
+        assert_eq!(json["mode"], "full");
     }
 }

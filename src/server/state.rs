@@ -564,7 +564,7 @@ pub struct DaemonConfig {
 }
 
 /// Network transport settings (`[network]` in the daemon TOML).
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DaemonNetworkConfig {
     /// Maximum outbound upload rate in megabits per second (`[network] max_upload_mbps`).
     ///
@@ -589,6 +589,16 @@ pub struct DaemonNetworkConfig {
     /// Opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `false`).
     #[serde(default)]
     pub nat64_synthesis: bool,
+
+    /// Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`).
+    ///
+    /// When enabled and the daemon starts as `Leaf`, sustained global direct
+    /// inbound reachability (verified by `ant-quic`) auto-promotes the node to
+    /// `Full` participation. Loss of reachability demotes it back to `Leaf`.
+    /// Static backbone `Full` nodes (`dual_listen`, `seed_addr`,
+    /// `managed_binary`, `operator_relay`) are never affected.
+    #[serde(default = "default_auto_promote_public")]
+    pub auto_promote_public: bool,
 }
 
 impl DaemonNetworkConfig {
@@ -610,6 +620,19 @@ impl DaemonNetworkConfig {
             .as_deref()
             .and_then(|s| x0x::network::parse_relay_forward_mode(s).ok())
             .unwrap_or_default()
+    }
+}
+
+impl Default for DaemonNetworkConfig {
+    fn default() -> Self {
+        Self {
+            max_upload_mbps: None,
+            relay_forward_mode: None,
+            auto_migrate: false,
+            standby_relay_failover: false,
+            nat64_synthesis: false,
+            auto_promote_public: true,
+        }
     }
 }
 
@@ -678,6 +701,10 @@ fn default_bootstrap_peers() -> Vec<SocketAddr> {
         .iter()
         .filter_map(|s| s.parse().ok())
         .collect()
+}
+
+fn default_auto_promote_public() -> bool {
+    true
 }
 
 fn default_port_mapping_enabled() -> bool {
@@ -1648,6 +1675,7 @@ pub(super) struct AppState {
     /// restored at start. An unreadable file restores nothing and refuses
     /// persistent adds (fail closed); `--ephemeral` forwards still work.
     pub(super) forwards: Arc<x0x::forward::store::ForwardStore>,
+    pub(super) leaf_protocol: Arc<x0x::leaf_protocol::LeafProtocolHandle>,
     /// Per-instance fault-injection cell for `save_named_groups_checked_unlocked`.
     /// Each test that calls `set_save_fault` arms and RAII-clears this; because it
     /// lives on the `AppState` rather than in a process-global static, parallel
@@ -2518,5 +2546,35 @@ abort_on_stall = true
             err.contains("relay_forward_mode"),
             "error should name relay_forward_mode: {err}"
         );
+    }
+
+    #[test]
+    fn daemon_network_config_default_auto_promote_public_is_true() {
+        assert!(super::DaemonNetworkConfig::default().auto_promote_public);
+    }
+
+    #[test]
+    fn daemon_config_default_network_auto_promote_public_is_true() {
+        assert!(super::DaemonConfig::default().network.auto_promote_public);
+    }
+
+    #[test]
+    fn empty_toml_parses_auto_promote_public_true() {
+        let cfg: super::DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert!(cfg.network.auto_promote_public);
+    }
+
+    #[test]
+    fn explicit_auto_promote_public_false_parses() {
+        let cfg: super::DaemonConfig =
+            toml::from_str("[network]\nauto_promote_public = false\n").expect("parses");
+        assert!(!cfg.network.auto_promote_public);
+    }
+
+    #[test]
+    fn partial_network_table_omitting_auto_promote_public_defaults_true() {
+        let cfg: super::DaemonConfig =
+            toml::from_str("[network]\nauto_migrate = true\n").expect("parses");
+        assert!(cfg.network.auto_promote_public);
     }
 }
