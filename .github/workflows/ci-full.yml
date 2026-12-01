@@ -1379,6 +1379,9 @@ jobs:
           $e = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/windows-flush-acceptance.ps1').Path, [ref]$null, [ref]$e)
           if ($e) { $e | Out-String | Write-Host; throw 'windows-flush-acceptance.ps1 failed to parse under pwsh' }
+          $e = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts/ci/windows-real-apply-acceptance.ps1').Path, [ref]$null, [ref]$e)
+          if ($e) { $e | Out-String | Write-Host; throw 'windows-real-apply-acceptance.ps1 failed to parse under pwsh' }
 
       - name: Install Rust 1.95.0
         uses: dtolnay/rust-toolchain@master
@@ -1483,6 +1486,36 @@ jobs:
           -X0xd target/debug/x0xd.exe -X0x target/debug/x0x.exe
           -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance"
           -Work "$env:RUNNER_TEMP/windows-flush-acceptance-work"
+
+      - name: Windows real supervised apply and rollback acceptance (#1764 items 2/3)
+        if: always() && steps.acceptance_build.outcome == 'success'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $baseDir = "$env:RUNNER_TEMP/windows-real-apply-base"
+          New-Item -ItemType Directory -Force -Path $baseDir | Out-Null
+          $toml = Get-Content -Raw Cargo.toml
+          $lock = Get-Content -Raw Cargo.lock
+          try {
+            $curVer = [regex]::Match($toml, '(?m)^version = "([^"]+)"').Groups[1].Value
+            $patchedToml = [regex]::new('(?m)^version = "[^"]+"').Replace($toml, 'version = "0.1.0"', 1)
+            $patchedLock = $lock -replace "name = `"x0x`"\r?\nversion = `"$([regex]::Escape($curVer))`"", "name = `"x0x`"`nversion = `"0.1.0`""
+            Set-Content -NoNewline -Encoding utf8 Cargo.toml $patchedToml
+            Set-Content -NoNewline -Encoding utf8 Cargo.lock $patchedLock
+            cargo build --locked --bin x0xd --bin x0x
+            if ($LASTEXITCODE -ne 0) { throw "base acceptance build failed ($LASTEXITCODE)" }
+            Copy-Item target/debug/x0xd.exe (Join-Path $baseDir 'x0xd.exe') -Force
+            Copy-Item target/debug/x0x.exe (Join-Path $baseDir 'x0x.exe') -Force
+          } finally {
+            git checkout -- Cargo.toml Cargo.lock
+          }
+          ./scripts/ci/windows-real-apply-acceptance.ps1 `
+            -BaseX0xd (Join-Path $baseDir 'x0xd.exe') `
+            -BaseX0x (Join-Path $baseDir 'x0x.exe') `
+            -BaseTag v0.1.0 `
+            -Evidence "$env:RUNNER_TEMP/windows-flush-acceptance/real-apply" `
+            -Work "$env:RUNNER_TEMP/windows-real-apply-work"
 
       - name: Upload Windows flush-owner acceptance evidence
         if: always() && steps.acceptance_build.outcome == 'success'
