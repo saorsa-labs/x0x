@@ -25,13 +25,18 @@
   --r-sm:6px;--r-md:10px;--r-lg:14px;--r-full:9999px;
   --t-fast:.15s ease;--t-norm:.2s ease;--t-slow:.35s ease-out;
   --sidebar:280px;--sidebar-min:72px;--detail:380px;
+  --sb-size:12px;--sb-thumb:#6b7194;--sb-thumb-hover:#8a8fae;--sb-track:rgba(255,255,255,.04);
 }
 html,body{height:100%;background:var(--bg);color:var(--tx);font:13px/1.6 var(--sans);-webkit-font-smoothing:antialiased}
 ::selection{background:var(--cy-dim);color:var(--cy)}
-::-webkit-scrollbar{width:5px;height:5px}
-::-webkit-scrollbar-track{background:transparent}
-::-webkit-scrollbar-thumb{background:var(--bd);border-radius:3px}
-::-webkit-scrollbar-thumb:hover{background:var(--bd2)}
+/* Scrollbars: standard properties (Firefox, Chrome 121+) — inherited, so set once on the root */
+html{scrollbar-color:var(--sb-thumb) var(--sb-track)}
+/* WebKit fallback (Safari, older Chromium; ignored where scrollbar-color is supported) */
+::-webkit-scrollbar{width:var(--sb-size);height:var(--sb-size)}
+::-webkit-scrollbar-track{background:var(--sb-track)}
+::-webkit-scrollbar-thumb{background:var(--sb-thumb);border-radius:var(--r-full);border:2px solid transparent;background-clip:padding-box;min-height:40px}
+::-webkit-scrollbar-thumb:hover{background:var(--sb-thumb-hover);background-clip:padding-box}
+::-webkit-scrollbar-corner{background:transparent}
 input,textarea,select,button{font:13px var(--sans);color:var(--tx);background:var(--bg);border:1px solid var(--bd);padding:8px 12px;border-radius:var(--r-sm);outline:none;transition:border-color var(--t-fast),box-shadow var(--t-fast)}
 input:focus,textarea:focus,select:focus{border-color:var(--cy);box-shadow:0 0 0 2px var(--cy-dim)}
 button{cursor:pointer;border-color:var(--bd);padding:8px 16px;font-weight:500;transition:all var(--t-fast)}
@@ -50,7 +55,7 @@ a:hover{text-decoration:underline}
 /* ═══════════════════════════════════════════════════════════════════
    SECTION 2: LAYOUT
    ═══════════════════════════════════════════════════════════════════ */
-#app{display:grid;grid-template-columns:var(--sidebar) 1fr 0px;grid-template-rows:1fr auto;height:100vh;overflow:hidden;transition:grid-template-columns var(--t-slow)}
+#app{display:grid;grid-template-columns:var(--sidebar) 1fr 0px;grid-template-rows:1fr auto;height:100vh;height:100dvh;overflow:hidden;transition:grid-template-columns var(--t-slow)}
 #app.collapsed{grid-template-columns:var(--sidebar-min) 1fr 0px}
 #app.detail-open{grid-template-columns:var(--sidebar) 1fr var(--detail)}
 #app.collapsed.detail-open{grid-template-columns:var(--sidebar-min) 1fr var(--detail)}
@@ -154,6 +159,18 @@ tr:hover td{background:rgba(255,255,255,.01)}
 /* Chat */
 .chat-wrap{display:flex;flex-direction:column;height:calc(100vh - 180px);min-height:300px}
 .chat-msgs{flex:1;overflow-y:auto;padding:var(--sp2) 0;display:flex;flex-direction:column;gap:2px}
+/* Keep the composer on screen: when a chat is showing, the view becomes a flex
+   column that fills #main, and only the message history (.chat-msgs) scrolls.
+   Browsers without :has() keep the fixed-height layout above. */
+@supports selector(:has(*)){
+  #main:has(.chat-wrap){display:flex;flex-direction:column}
+  #main:has(.chat-wrap)>.main-content,#space-content:has(.chat-wrap){display:flex;flex-direction:column;flex:1 1 auto;min-height:0}
+  /* Headers, tab rows and bars keep their height (scrollable ones would otherwise shrink to 0) */
+  #main:has(.chat-wrap)>.main-content>:not(#space-content):not(.chat-wrap),#space-content:has(.chat-wrap)>:not(.chat-wrap){flex-shrink:0}
+  #main .chat-wrap{flex:1 1 auto;height:auto;min-height:0}
+  .chat-wrap>*{flex:0 0 auto}
+  .chat-wrap>.chat-msgs{flex:1 1 auto;min-height:0}
+}
 .chat-msg{padding:var(--sp1) 0}
 .chat-msg .meta{font-size:11px;color:var(--tx3);display:flex;gap:var(--sp2);align-items:center}
 .chat-msg .meta .who{font-weight:600}
@@ -557,15 +574,18 @@ tr:hover td{background:rgba(255,255,255,.01)}
   --pk:#db2777;--pk-dim:rgba(219,39,119,.1);
   --sk:#0284c7;--og:#ea580c;
   --glass:rgba(255,255,255,.92);--glass-bd:rgba(0,0,0,.08);--glass-blur:16px;
+  --sb-thumb:#8e91a8;--sb-thumb-hover:#6a6d86;--sb-track:rgba(0,0,0,.05);
 }
 [data-theme="light"] .card{box-shadow:0 1px 3px rgba(0,0,0,.06)}
 [data-theme="light"] .modal{box-shadow:0 8px 32px rgba(0,0,0,.12)}
-[data-theme="light"] ::-webkit-scrollbar-thumb{background:var(--bd)}
 [data-theme="light"] .about-hero::before{
   background:radial-gradient(ellipse at 30% 20%,rgba(0,144,184,.06) 0%,transparent 50%),
   radial-gradient(ellipse at 70% 80%,rgba(5,150,105,.04) 0%,transparent 50%);
 }
 
+@media(prefers-contrast:more){
+  :root,[data-theme="light"]{--sb-size:16px;--sb-thumb:var(--tx2);--sb-thumb-hover:var(--tx);--sb-track:var(--bg3)}
+}
 @media(prefers-reduced-motion:reduce){
   *{animation-duration:0.01ms!important;transition-duration:0.01ms!important}
 }
@@ -1229,9 +1249,20 @@ function u8encode(s){return btoa(unescape(encodeURIComponent(s)))}
 function u8decode(s){return decodeURIComponent(escape(atob(s)))}
 function short(s,n){return s?(s.substring(0,n||10)+'…'):'—'}
 function agentDisplayName(agentId,contact,discovered){return (contact&&contact.label)||(discovered&&discovered.self_name)||short(agentId)}
+// Contacts are listed by name: those with a label (or a self-reported name)
+// first, A→Z, then unnamed ones by agent id. Mirrors agentDisplayName().
+// Function declarations only (hoisted), so the sidebar can use it at startup.
+function peopleName(c){return ((c&&c.label)||(c&&c.discovered&&c.discovered.self_name)||'').trim()}
+function comparePeople(a,b){
+  const coll=comparePeople.coll||(comparePeople.coll=new Intl.Collator(undefined,{sensitivity:'base',numeric:true}));
+  const na=peopleName(a),nb=peopleName(b);
+  if(na&&!nb)return -1;
+  if(!na&&nb)return 1;
+  return (na&&nb&&coll.compare(na,nb))||String(a.agent_id||'').localeCompare(String(b.agent_id||''));
+}
 function copyId(el){navigator.clipboard.writeText(el.textContent.replace('agent:','').replace('…','')).then(()=>toast('Copied to clipboard','info'))}
 function copyText(text){navigator.clipboard.writeText(text).then(()=>toast('Copied','info'))}
-function fmtTime(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleTimeString():'—'}
+function fmtTime(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleString():'—'}
 function fmtDate(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleDateString():'—'}
 function fmtUp(s){if(!s&&s!==0)return'—';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return(h?h+'h ':'')+(m+'m')}
 function trustClass(t){return'trust trust-'+(t||'unknown').toLowerCase()}
@@ -2114,9 +2145,9 @@ function renderSidebar(){
   });
   document.getElementById('sb-spaces').innerHTML=sh||'<div style="padding:4px 20px;font-size:11px;color:var(--tx3)">No spaces yet</div>';
 
-  // DMs — sort by last seen (most recent first)
+  // DMs — sort by last seen (most recent first), then by name when tied or unknown
   let dh='';
-  const sortedContacts=[...contacts].filter(c=>c.trust_level!=='Blocked').sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)).slice(0,20);
+  const sortedContacts=[...contacts].filter(c=>c.trust_level!=='Blocked').sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)||comparePeople(a,b)).slice(0,20);
   sortedContacts.forEach(c=>{
     const active=S.get('view')==='dm'&&dmt===c.agent_id;
     const unread=LS.get('unread_'+c.agent_id,0);
@@ -4557,9 +4588,15 @@ function renderPeopleList(){
     }
   });
 
+  // Sort agents within each user, the users by their first agent, and the rest
+  const groups=Object.values(byUser);
+  groups.forEach(g=>g.agents.sort(comparePeople));
+  groups.sort((a,b)=>comparePeople(a.agents[0],b.agents[0])||a.userId.localeCompare(b.userId));
+  ungrouped.sort(comparePeople);
+
   let h='';
   // User groups
-  Object.values(byUser).forEach(group=>{
+  groups.forEach(group=>{
     h+=`<div class="person-group">
       <div class="person-header" onclick="this.nextElementSibling.style.display=this.nextElementSibling.style.display==='none'?'block':'none'">
         <span style="font-size:16px">&#128100;</span>
@@ -4590,10 +4627,9 @@ function renderPeopleList(){
         <span>Blocked (${blocked.length})</span>
       </div>
       <div id="blocked-list" style="display:none">`;
-    blocked.forEach(c=>{
-      const disc=(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id);
-      h+=renderAgentRow({...c,discovered:disc});
-    });
+    blocked.map(c=>({...c,discovered:(S.get('discovered')||[]).find(d=>d.agent_id===c.agent_id)}))
+      .sort(comparePeople)
+      .forEach(c=>{h+=renderAgentRow(c)});
     h+='</div></div>';
   }
 
@@ -4870,7 +4906,7 @@ function togglePeerEvents(on){
     peerEventsSse.addEventListener('peer-lifecycle',e=>{
       if(!out)return;
       const line=document.createElement('div');
-      line.textContent=new Date().toLocaleTimeString()+' '+e.data;
+      line.textContent=new Date().toLocaleString()+' '+e.data;
       out.prepend(line);
       while(out.children.length>20)out.removeChild(out.lastChild);
     });
