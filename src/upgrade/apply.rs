@@ -111,6 +111,10 @@ enum HeldInner {
         lock: super::prepare::HostLock,
         prepared: Box<super::prepare::Prepared>,
     },
+    #[cfg(unix)]
+    ProducerArmed {
+        prepared: Box<super::prepare::Prepared>,
+    },
 }
 
 impl HeldInstallLocks {
@@ -145,15 +149,35 @@ impl HeldInstallLocks {
     /// unprotected path. The outcome is logged as it is.
     pub(crate) fn binaries_restored(&mut self) {
         #[cfg(unix)]
-        if let HeldInner::Producer { lock, prepared } = &mut self.inner {
-            match prepared.abandon(lock, [true, true]) {
-                Ok(()) => info!("the host journal is superseded after the restore"),
-                Err(error) => error!(
-                    %error,
-                    "the binaries are restored but the host journal could not be superseded; \
-                     applies stay refused until it is settled"
-                ),
+        match &mut self.inner {
+            HeldInner::Producer { lock, prepared } => {
+                prepared.remove_own_handoffs();
+                match prepared.abandon(lock, [true, true]) {
+                    Ok(()) => info!("the host journal is superseded after the restore"),
+                    Err(error) => error!(
+                        %error,
+                        "the binaries are restored but the host journal could not be superseded; \
+                         applies stay refused until it is settled"
+                    ),
+                }
             }
+            HeldInner::ProducerArmed { prepared } => {
+                prepared.remove_own_handoffs();
+                match super::prepare::HostLock::acquire_within(
+                    &prepared.record().plan,
+                    std::time::Duration::from_secs(30),
+                )
+                .and_then(|lock| prepared.abandon(&lock, [true, true]))
+                {
+                    Ok(()) => info!("the host journal is superseded after the restore"),
+                    Err(error) => error!(
+                        %error,
+                        "the binaries are restored but the host journal could not be superseded; \
+                         applies stay refused until it is settled"
+                    ),
+                }
+            }
+            HeldInner::Files { .. } => {}
         }
     }
 }
@@ -2134,6 +2158,136 @@ impl AutoApplyUpgrader {
     /// - `TransactionalHandoff` (genuinely unsupervised, including the default
     ///   `stop_on_upgrade = true` terminal launch) runs the helper, which
     ///   proves `/health` on the new binary or restores the backup.
+    #[cfg(unix)]
+    fn arm_producer_handoff(
+        &self,
+        plan: &restart::RestartPlan,
+    ) -> Result<
+        Option<(
+            super::shutdown_flush::Binding,
+            super::journal::M2HandoffRecord,
+        )>,
+        UpgradeError,
+    > {
+        let (tx_id, generation, frozen_plan, own_participant, peers) = {
+            let mut guard = self
+                .held_locks
+                .lock()
+                .map_err(|_| UpgradeError::Other("held locks poisoned".into()))?;
+            let Some(held) = guard.as_mut() else {
+                return Ok(None);
+            };
+            let HeldInner::Producer { lock, prepared } = &mut held.inner else {
+                return Ok(None);
+            };
+            if let Err(error) = prepared.advance(lock, super::journal::Phase::HandoffArmed) {
+                drop(guard);
+                if let Some(swapped) = self.swapped_artifacts.as_deref() {
+                    if super::restore_swapped_binaries(swapped).is_ok() {
+                        self.binaries_restored();
+                    }
+                }
+                return Err(UpgradeError::Other(format!(
+                    "failed to advance host journal to HandoffArmed: {error}"
+                )));
+            }
+            let record = prepared.record().clone();
+            let own_root = plan
+                .data_root
+                .canonicalize()
+                .unwrap_or_else(|_| plan.data_root.clone());
+            let own_participant = record
+                .plan
+                .participants
+                .iter()
+                .find(|p| p.data_root == own_root)
+                .cloned()
+                .ok_or_else(|| {
+                    UpgradeError::Other("producer plan missing this participant".into())
+                })?;
+            let peers: Vec<super::journal::Participant> = record
+                .plan
+                .participants
+                .iter()
+                .filter(|p| p.data_root != own_root && p.was_running)
+                .cloned()
+                .collect();
+            if !peers.is_empty() {
+                // Release HostLock before arming peer flush owners over Unix
+                // sockets: upgrade_flush::admit refuses if HostLock is held.
+                let placeholder = HeldInner::Files {
+                    _cli: None,
+                    _daemon: std::fs::File::open(&own_root)
+                        .map_err(|e| UpgradeError::Other(e.to_string()))?,
+                };
+                let prev = std::mem::replace(&mut held.inner, placeholder);
+                if let HeldInner::Producer { lock: _, prepared } = prev {
+                    held.inner = HeldInner::ProducerArmed { prepared };
+                }
+            }
+            (
+                record.transaction_id,
+                record.generation,
+                record.plan,
+                own_participant,
+                peers,
+            )
+        };
+
+        for peer in &peers {
+            if let Err(error) =
+                super::producer::arm_peer_over_socket(peer, &tx_id, generation, &frozen_plan)
+            {
+                if let Some(swapped) = self.swapped_artifacts.as_deref() {
+                    if super::restore_swapped_binaries(swapped).is_ok() {
+                        self.binaries_restored();
+                    }
+                }
+                return Err(UpgradeError::Other(format!(
+                    "failed to arm peer {}: {error}",
+                    peer.instance_id
+                )));
+            }
+        }
+
+        let started_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|since| since.as_secs())
+            .unwrap_or_default();
+        let legacy = serde_json::json!({
+            "from_version": frozen_plan.previous_version,
+            "to_version": frozen_plan.candidate_version,
+            "target_path": frozen_plan.daemon.target_path,
+            "backup_path": frozen_plan.daemon.backup_path,
+            "argv": own_participant.argv,
+            "cwd": own_participant.cwd,
+            "env": own_participant.env,
+            "old_pid": own_participant.old_pid,
+            "api_addr": plan.api_addr.to_string(),
+            "started_at": started_at,
+            "mode": own_participant.restart.mode,
+            "launchd_verified": own_participant.restart.launchd_verified,
+            "systemd_verified": own_participant.restart.systemd_verified,
+            super::journal::HANDOFF_SEND_READY_PEERS: super::producer::current_send_ready_peers(),
+        });
+        let m2_handoff = super::journal::M2HandoffRecord {
+            schema_version: super::journal::SCHEMA_VERSION,
+            record_kind: "handoff".into(),
+            transaction_id: tx_id.clone(),
+            generation,
+            instance_id: own_participant.instance_id.clone(),
+            legacy: serde_json::from_value(legacy)
+                .map_err(|error| UpgradeError::Other(error.to_string()))?,
+        };
+        let binding = super::shutdown_flush::Binding::new(
+            tx_id,
+            generation,
+            &(own_participant.instance_id, frozen_plan),
+        )
+        .map_err(|error| UpgradeError::Other(error.to_string()))?;
+        Ok(Some((binding, m2_handoff)))
+    }
+
     fn trigger_restart(
         &self,
         plan: &restart::RestartPlan,
@@ -2153,18 +2307,33 @@ impl AutoApplyUpgrader {
 
         match plan.mode {
             restart::RestartMode::SupervisedExit => {
-                // The live unprotected path binds its existing frozen restart
-                // plan. This receipt permits the restart request, not M2
-                // launcher ownership or protected candidate-start authority.
-                // Its fresh ID binds this call only, not a host transaction.
+                #[cfg(unix)]
+                let producer_handoff = self.arm_producer_handoff(plan)?;
+                #[cfg(not(unix))]
+                let producer_handoff: Option<(
+                    super::shutdown_flush::Binding,
+                    super::journal::M2HandoffRecord,
+                )> = None;
+
                 info!("Awaiting acknowledged shutdown flush before supervised restart request");
-                let binding = super::shutdown_flush::Binding::new(
-                    uuid::Uuid::new_v4().to_string(),
-                    1,
-                    &handoff,
-                )
-                .map_err(|error| UpgradeError::Other(error.to_string()))?;
-                let prepare = move || handoff.write(&handoff_path);
+                let (binding, prepare): (
+                    super::shutdown_flush::Binding,
+                    Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+                ) = match producer_handoff {
+                    Some((binding, m2_handoff)) => (
+                        binding,
+                        Box::new(move || super::journal::write_record(&handoff_path, &m2_handoff)),
+                    ),
+                    None => {
+                        let binding = super::shutdown_flush::Binding::new(
+                            uuid::Uuid::new_v4().to_string(),
+                            1,
+                            &handoff,
+                        )
+                        .map_err(|error| UpgradeError::Other(error.to_string()))?;
+                        (binding, Box::new(move || handoff.write(&handoff_path)))
+                    }
+                };
                 let receipt = match &self.flush_reservation {
                     Some(reservation) => super::shutdown_flush::acknowledge_reserved(
                         &plan.data_root,

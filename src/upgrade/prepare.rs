@@ -278,6 +278,53 @@ fn remove_settled_boot_record(root: &Path, tx_id: &str, generation: u64) {
     }
 }
 
+fn remove_settled_handoff_record(root: &Path, tx_id: &str, generation: u64) {
+    let handoff_path = root.join(journal::HANDOFF_FILE_NAME);
+    let Ok(meta) = std::fs::symlink_metadata(&handoff_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(bytes) = journal::read_auxiliary_record(&handoff_path) else {
+        return;
+    };
+    match journal::classify_record(&bytes, "handoff") {
+        journal::RecordRead::Handoff(h)
+            if h.transaction_id == tx_id && h.generation == generation =>
+        {
+            let _ = std::fs::remove_file(&handoff_path);
+        }
+        journal::RecordRead::LegacyHandoff(_) => {
+            let _ = std::fs::remove_file(&handoff_path);
+        }
+        _ => {}
+    }
+}
+
+fn remove_settled_trial_record(root: &Path, tx_id: &str, generation: u64) {
+    let trial_path = root.join("upgrade-trial.json");
+    let Ok(meta) = std::fs::symlink_metadata(&trial_path) else {
+        return;
+    };
+    if !meta.is_file() {
+        return;
+    }
+    let Ok(bytes) = journal::read_auxiliary_record(&trial_path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return;
+    };
+    let matches = value.get("binding").is_some_and(|b| {
+        b.get("transaction").and_then(|v| v.as_str()) == Some(tx_id)
+            && b.get("generation").and_then(|v| v.as_u64()) == Some(generation)
+    });
+    if matches {
+        let _ = std::fs::remove_file(&trial_path);
+    }
+}
+
 /// The stage lock of a data root: `<data_root>/upgrade-stage.lock`.
 pub(crate) const STAGE_LOCK_NAME: &str = "upgrade-stage.lock";
 
@@ -504,19 +551,22 @@ impl HostLock {
 }
 
 /// The forward phases the producer writes, in order. `Probed` may be
-/// skipped; the two swaps may not.
-const FORWARD: [Phase; 5] = [
+/// skipped; the two swaps and handoff arming may not.
+const FORWARD: [Phase; 6] = [
     Phase::Staged,
     Phase::Probed,
     Phase::Prepared,
     Phase::SwappedDaemon,
     Phase::SwappedCli,
+    Phase::HandoffArmed,
 ];
 
-/// One prepared host transaction and its journal.
+/// One prepared host transaction and its journal (replicated across all
+/// participant data roots on multi-instance hosts).
 #[derive(Debug)]
 pub(crate) struct Prepared {
     path: PathBuf,
+    roots: Vec<PathBuf>,
     record: JournalRecord,
 }
 
@@ -591,61 +641,96 @@ impl Prepared {
         if transaction_id.trim().is_empty() {
             return Err(refused("empty transaction id"));
         }
-        let _stage = stage_lock(data_root)?;
+        let mut lock_roots: Vec<PathBuf> = plan
+            .participants
+            .iter()
+            .map(|p| p.data_root.clone())
+            .filter(|r| r == data_root || check_root(r).is_ok())
+            .collect();
+        lock_roots.sort();
+        lock_roots.dedup();
+        let mut _stage_locks = Vec::with_capacity(lock_roots.len());
+        for root in &lock_roots {
+            _stage_locks.push(stage_lock(root)?);
+        }
         let path = data_root.join(journal::JOURNAL_FILE_NAME);
-        let mut current = None;
-        let mut replaced_settled: Option<(String, u64, Vec<PathBuf>)> = None;
-        match std::fs::symlink_metadata(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-            Ok(_) => {
-                let bytes = journal::read_auxiliary_record(&path)?;
-                match journal::classify_record(&bytes, "journal") {
-                    journal::RecordRead::Journal(earlier) if settled(earlier.phase) => {
-                        if earlier.transaction_id == transaction_id {
-                            return Err(refused(format!(
-                                "transaction {transaction_id} is the current journal's"
-                            )));
-                        }
-                        // The launcher reads this data root's journal and
-                        // binding under the lock of the journal's daemon
-                        // target; a stage for another pair would hold other
-                        // locks and could remove that binding between its
-                        // two reads (#2171 review). Refused rather than also
-                        // taking the earlier pair's locks: a third and
-                        // fourth lock beside the plan's two has no order
-                        // every holder agrees on, so it could deadlock.
-                        if earlier.plan.daemon.target_path != plan.daemon.target_path
-                            || earlier.plan.cli.target_path != plan.cli.target_path
+        let mut check_order: Vec<PathBuf> = Vec::with_capacity(lock_roots.len());
+        check_order.push(data_root.to_path_buf());
+        for root in &lock_roots {
+            if root != data_root {
+                check_order.push(root.clone());
+            }
+        }
+        let mut current_by_root: Vec<(PathBuf, Option<String>)> =
+            Vec::with_capacity(check_order.len());
+        let mut replaced_settled: Vec<(String, u64, Vec<PathBuf>)> = Vec::new();
+        let mut primary_settled: Option<(String, u64, u64)> = None;
+        for root in &check_order {
+            let root_journal = root.join(journal::JOURNAL_FILE_NAME);
+            let mut root_current = None;
+            match std::fs::symlink_metadata(&root_journal) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+                Ok(_) => {
+                    let bytes = journal::read_auxiliary_record(&root_journal)?;
+                    match journal::classify_record(&bytes, "journal") {
+                        journal::RecordRead::Journal(earlier)
+                            if settled(earlier.phase)
+                                || primary_settled.as_ref().is_some_and(|(tx, gen, seq)| {
+                                    earlier.transaction_id == *tx
+                                        && earlier.generation == *gen
+                                        && earlier.sequence < *seq
+                                }) =>
                         {
+                            if earlier.transaction_id == transaction_id {
+                                return Err(refused(format!(
+                                    "transaction {transaction_id} is the current journal's"
+                                )));
+                            }
+                            if earlier.plan.daemon.target_path != plan.daemon.target_path
+                                || earlier.plan.cli.target_path != plan.cli.target_path
+                            {
+                                return Err(refused(format!(
+                                    "the host journal in {} is for another install pair \
+                                     ({}, {}); this data root cannot be staged for a different \
+                                     install until that journal is removed by hand",
+                                    root.display(),
+                                    earlier.plan.daemon.target_path.display(),
+                                    earlier.plan.cli.target_path.display()
+                                )));
+                            }
+                            if root == data_root && settled(earlier.phase) {
+                                primary_settled = Some((
+                                    earlier.transaction_id.clone(),
+                                    earlier.generation,
+                                    earlier.sequence,
+                                ));
+                            }
+                            root_current =
+                                Some(plan_binding::binding_file_name(&earlier.transaction_id));
+                            let roots = earlier
+                                .plan
+                                .participants
+                                .iter()
+                                .map(|p| p.data_root.clone())
+                                .collect();
+                            replaced_settled.push((
+                                earlier.transaction_id,
+                                earlier.generation,
+                                roots,
+                            ));
+                        }
+                        journal::RecordRead::Journal(earlier) => {
                             return Err(refused(format!(
-                                "the host journal in {} is for another install pair \
-                                 ({}, {}); this data root cannot be staged for a different \
-                                 install until that journal is removed by hand",
-                                data_root.display(),
-                                earlier.plan.daemon.target_path.display(),
-                                earlier.plan.cli.target_path.display()
+                                "transaction {} is in flight ({:?})",
+                                earlier.transaction_id, earlier.phase
                             )));
                         }
-                        current = Some(plan_binding::binding_file_name(&earlier.transaction_id));
-                        let roots = earlier
-                            .plan
-                            .participants
-                            .iter()
-                            .map(|p| p.data_root.clone())
-                            .collect();
-                        replaced_settled =
-                            Some((earlier.transaction_id, earlier.generation, roots));
+                        _ => return Err(refused("the existing host journal is unreadable")),
                     }
-                    journal::RecordRead::Journal(earlier) => {
-                        return Err(refused(format!(
-                            "transaction {} is in flight ({:?})",
-                            earlier.transaction_id, earlier.phase
-                        )));
-                    }
-                    _ => return Err(refused("the existing host journal is unreadable")),
                 }
             }
+            current_by_root.push((root.clone(), root_current));
         }
         let anchor = read_anchor()?;
         let record = record(transaction_id, plan, Phase::Staged);
@@ -654,30 +739,59 @@ impl Prepared {
             .bind(&record.transaction_id, record.generation, &record.plan)
             .map_err(|error| refused(error.to_string()))?;
         let name = plan_binding::binding_file_name(&record.transaction_id);
-        remove_bindings_except(data_root, &[Some(name.as_str()), current.as_deref()]);
-        let binding_path = data_root.join(&name);
-        clear_unusable_binding(&binding_path)?;
-        write_binding(&binding_path, &binding)?;
-        write_staged_journal(&path, &record)?;
-        // The new journal is durable: the current one's binding and matching
-        // boot record are history. Removing any leftover boot record from a
-        // replaced settled transaction (for example after HostCommitted,
-        // Restored, or an older launcher that wrote Idle without removing it)
-        // prevents a later Superseded journal from failing blocks_apply().
-        // Cleaning other participants' roots without their `upgrade-stage.lock`
-        // is safe: `HostLock` serializes all same-pair work, `stage` refuses a
-        // different install pair, and matching `(earlier_tx, earlier_gen)`
-        // ensures no foreign transaction's boot record can be removed.
-        remove_bindings_except(data_root, &[Some(name.as_str())]);
-        if let Some((earlier_tx, earlier_gen, earlier_roots)) = replaced_settled {
-            remove_settled_boot_record(data_root, &earlier_tx, earlier_gen);
+        let mut write_order: Vec<PathBuf> = Vec::with_capacity(lock_roots.len());
+        write_order.push(data_root.to_path_buf());
+        for root in &lock_roots {
+            if root != data_root {
+                write_order.push(root.clone());
+            }
+        }
+        for root in &write_order {
+            let current = current_by_root
+                .iter()
+                .find(|(r, _)| r == root)
+                .and_then(|(_, c)| c.as_deref());
+            remove_bindings_except(root, &[Some(name.as_str()), current]);
+            let binding_path = root.join(&name);
+            clear_unusable_binding(&binding_path)?;
+            write_binding(&binding_path, &binding)?;
+        }
+        for root in &write_order {
+            write_staged_journal(&root.join(journal::JOURNAL_FILE_NAME), &record)?;
+        }
+        for root in &write_order {
+            remove_bindings_except(root, &[Some(name.as_str())]);
+        }
+        for (earlier_tx, earlier_gen, earlier_roots) in replaced_settled {
+            for root in &write_order {
+                remove_settled_boot_record(root, &earlier_tx, earlier_gen);
+                remove_settled_handoff_record(root, &earlier_tx, earlier_gen);
+                remove_settled_trial_record(root, &earlier_tx, earlier_gen);
+            }
             for participant_root in earlier_roots {
-                if participant_root != data_root && check_root(&participant_root).is_ok() {
+                if !write_order.contains(&participant_root) && check_root(&participant_root).is_ok()
+                {
                     remove_settled_boot_record(&participant_root, &earlier_tx, earlier_gen);
+                    remove_settled_handoff_record(&participant_root, &earlier_tx, earlier_gen);
+                    remove_settled_trial_record(&participant_root, &earlier_tx, earlier_gen);
                 }
             }
         }
-        Ok(Self { path, record })
+        Ok(Self {
+            path,
+            roots: write_order,
+            record,
+        })
+    }
+
+    pub(crate) fn remove_own_handoffs(&self) {
+        for root in &self.roots {
+            remove_settled_handoff_record(
+                root,
+                &self.record.transaction_id,
+                self.record.generation,
+            );
+        }
     }
 
     pub(crate) fn record(&self) -> &JournalRecord {
@@ -721,6 +835,7 @@ impl Prepared {
             && match phase {
                 Phase::SwappedDaemon => self.record.phase == Phase::Prepared,
                 Phase::SwappedCli => self.record.phase == Phase::SwappedDaemon,
+                Phase::HandoffArmed => self.record.phase == Phase::SwappedCli,
                 _ => true,
             };
         if !in_order {
@@ -761,7 +876,9 @@ impl Prepared {
             .checked_add(1)
             .ok_or_else(|| refused("journal sequence overflow"))?;
         checked(&next)?;
-        journal::write_record(&self.path, &next)?;
+        for root in &self.roots {
+            journal::write_record(&root.join(journal::JOURNAL_FILE_NAME), &next)?;
+        }
         self.record = next;
         Ok(())
     }
@@ -817,7 +934,9 @@ impl Prepared {
             .checked_add(1)
             .ok_or_else(|| refused("journal sequence overflow"))?;
         checked(&next)?;
-        journal::write_record(&self.path, &next)?;
+        for root in &self.roots {
+            journal::write_record(&root.join(journal::JOURNAL_FILE_NAME), &next)?;
+        }
         self.record = next;
         Ok(())
     }

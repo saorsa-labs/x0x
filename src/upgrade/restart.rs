@@ -448,6 +448,64 @@ pub struct LaunchdVerifiedJob {
     pub label: String,
     /// Per-user session domain that held the job: `gui` or `user`.
     pub domain: String,
+    #[serde(skip)]
+    pub launcher: Option<LoadedLauncher>,
+    #[serde(skip)]
+    pub plist_path: Option<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn read_launchd_loaded_launcher(
+    label: &str,
+    domain: &str,
+) -> (Option<LoadedLauncher>, Option<PathBuf>) {
+    let uid = unsafe { libc::geteuid() };
+    let target = format!("{domain}/{uid}/{label}");
+    let Ok(output) = std::process::Command::new("launchctl")
+        .args(["print", &target])
+        .output()
+    else {
+        return (None, None);
+    };
+    if !output.status.success() {
+        return (None, None);
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let plist_path = stdout.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("path = ")
+            .map(|p| PathBuf::from(p.trim()))
+    });
+    let Some(loaded) = parse_launchd_loaded_job(&stdout) else {
+        return (None, plist_path);
+    };
+    if path_basename(&loaded.program.to_string_lossy()) != LAUNCHER_BASENAME {
+        return (None, plist_path);
+    }
+    let rest = if loaded.arguments.len() > 1 {
+        &loaded.arguments[1..]
+    } else {
+        &[]
+    };
+    let Ok(parsed) = super::launcher_contract::parse_launcher_argv(rest) else {
+        return (None, plist_path);
+    };
+    let Some(trial) = parsed.trial else {
+        return (None, plist_path);
+    };
+    let command = if loaded.arguments.is_empty() {
+        vec![loaded.program.to_string_lossy().into_owned()]
+    } else {
+        loaded.arguments
+    };
+    (
+        Some(LoadedLauncher {
+            executable: loaded.program,
+            command,
+            trial,
+        }),
+        plist_path,
+    )
 }
 
 /// The running process's argv as lossy strings. Shared by the restart
@@ -3125,10 +3183,18 @@ fn resolve_restart_identity(
     // INVOCATION_ID / `systemd`-parent signals are not gated: they name a
     // systemd unit, and the systemd-side readback is out of #615's scope.
     let launchd_verified = match launchd_readback {
-        LaunchdPolicyReadback::Verified { label, domain } => Some(LaunchdVerifiedJob {
-            label: label.clone(),
-            domain: domain.to_string(),
-        }),
+        LaunchdPolicyReadback::Verified { label, domain } => {
+            #[cfg(target_os = "macos")]
+            let (launcher, plist_path) = read_launchd_loaded_launcher(label, domain);
+            #[cfg(not(target_os = "macos"))]
+            let (launcher, plist_path) = (None, None);
+            Some(LaunchdVerifiedJob {
+                label: label.clone(),
+                domain: domain.to_string(),
+                launcher,
+                plist_path,
+            })
+        }
         _ => None,
     };
     // ADR-0061 §3 (#690): the systemd signals name a unit, and the unit's
@@ -5423,6 +5489,8 @@ mod tests {
             Some(LaunchdVerifiedJob {
                 label: TEST_LABEL.to_string(),
                 domain: "user".to_string(),
+                launcher: None,
+                plist_path: None,
             }),
             "the plan must carry which domain matched, not just the label"
         );

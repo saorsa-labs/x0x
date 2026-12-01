@@ -201,7 +201,7 @@ fn each_gate_check_alone_closes_the_gate() {
     }
 
     type ProbeEdit = (fn(&mut FakeProbe, &Host), &'static str);
-    let probe_edits: [ProbeEdit; 11] = [
+    let probe_edits: [ProbeEdit; 10] = [
         (
             |probe, _| probe.files = Err(io::Error::other("no systemd")),
             "did not report",
@@ -258,16 +258,6 @@ fn each_gate_check_alone_closes_the_gate() {
         ),
         (
             |probe, host| {
-                probe.anchor = anchor_json(
-                    &host.daemon,
-                    &host.cli,
-                    &[("alice", &host.root), ("bob", &host.root.join("bob"))],
-                )
-            },
-            "more than one participant",
-        ),
-        (
-            |probe, host| {
                 probe.anchor = anchor_json(&host.daemon, &host.cli, &[("bob", &host.root)])
             },
             "not this instance",
@@ -307,11 +297,26 @@ fn each_gate_check_alone_closes_the_gate() {
     );
 }
 
-/// In this build the gate is closed for every apply and the decision is
-/// remembered for diagnostics; no launcher is run and nothing is written.
 #[test]
-fn this_build_never_opens_the_gate() {
-    const { assert!(!launcher_contract::LAUNCHER_ENABLED) };
+fn multi_instance_anchor_opens_gate_for_included_participant() {
+    let host = self::host();
+    let bob_root = host.root.join("bob");
+    std::fs::create_dir_all(&bob_root).unwrap();
+    let mut probe = FakeProbe::open(&host);
+    probe.anchor = anchor_json(
+        &host.daemon,
+        &host.cli,
+        &[("alice", &host.root), ("bob", &bob_root)],
+    );
+    match evaluate(true, &plan(&host), &host.cli, &probe) {
+        Gate::Open(open) => assert_eq!(open.anchored_participants.len(), 2),
+        Gate::Closed(reason) => panic!("expected open gate for multi-instance anchor: {reason}"),
+    }
+}
+
+#[test]
+fn enabled_build_evaluates_host_gate() {
+    const { assert!(launcher_contract::LAUNCHER_ENABLED) };
     let host = host();
     let release = Release {
         previous_version: "1.0.0".into(),
@@ -321,7 +326,7 @@ fn this_build_never_opens_the_gate() {
     assert!(gate_for_apply(&plan(&host), Some(&host.cli), release).is_none());
     let last = last_gate().expect("remembered");
     assert!(!last.open);
-    assert!(last.reason.contains("dormant"), "{}", last.reason);
+    assert!(!last.reason.contains("dormant"), "{}", last.reason);
     assert_eq!(std::fs::read_dir(&host.root).unwrap().count(), 3);
 }
 
@@ -422,7 +427,7 @@ fn transaction(install: &Install) -> Transaction {
             candidate_version: "2.0.0".into(),
             manifest_sha256: [9; 32],
         },
-        participant: Participant {
+        participants: vec![Participant {
             instance_id: "alice".into(),
             executable: daemon.clone(),
             data_root: install.root.clone(),
@@ -442,7 +447,7 @@ fn transaction(install: &Install) -> Transaction {
             process_start: None,
             boot_id: "boot".into(),
             was_running: false,
-        },
+        }],
         read_anchor: read_test_anchor,
     }
 }

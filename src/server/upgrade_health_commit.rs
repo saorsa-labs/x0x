@@ -102,22 +102,15 @@ fn executable_digest(_executable: &Path) -> Option<[u8; 32]> {
 
 /// `(pid, start time, boot id)` of this process, as the launcher records
 /// child identities.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn own_identity() -> Option<(u32, u64, String)> {
-    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-    let start = stat
-        .rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()?;
+    let pid = std::process::id();
+    let start = crate::upgrade::launcher_contract::process_start(pid).ok()?;
     let boot = crate::upgrade::probe::ProbeClock::now().ok()?.boot_id;
-    Some((std::process::id(), start, boot))
+    Some((pid, start, boot))
 }
 
-/// The launcher holds process custody on Linux only (#1379 adds launchd).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn own_identity() -> Option<(u32, u64, String)> {
     None
 }
@@ -516,7 +509,7 @@ mod tests {
 
     /// An uncommitted journal for `dir` in `phase`, as the S4 gate test
     /// writes it.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn write_journal(dir: &Path, phase: &str) {
         let artifact = |name: &str| {
             serde_json::json!({
@@ -559,7 +552,7 @@ mod tests {
     /// A boot record naming this process during an uncommitted trial makes
     /// it a candidate; the handoff's send-ready count sets D193. After
     /// host commit it is no longer a candidate.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_boot_record_naming_this_process_makes_it_a_candidate() {
         let dir = tempfile::tempdir().expect("tmpdir");

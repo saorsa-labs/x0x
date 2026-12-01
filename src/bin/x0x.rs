@@ -118,9 +118,9 @@ enum Commands {
         #[arg(long)]
         repair: bool,
         /// Run the daemon through the stable launcher installed next to
-        /// x0xd (launchd only; opt-in while the launcher is dormant). [dev]
-        /// With `--repair`, move each existing x0xd job onto the launcher.
-        #[arg(long, hide = true, conflicts_with = "remove")]
+        /// x0xd (launchd only; opt-in). With `--repair`, move each existing
+        /// x0xd job onto the launcher.
+        #[arg(long, conflicts_with = "remove")]
         launcher: bool,
         /// With `--repair`, print what would change and write nothing.
         #[arg(long, requires = "repair")]

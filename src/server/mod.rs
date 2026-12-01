@@ -1414,7 +1414,15 @@ async fn serve_with_options_inner(
         api_address: actual_api_addr,
         data_dir: config.data_dir.clone(),
         start_time: Instant::now(),
-        health_snapshot: Arc::new(health_verdict::initial_health_snapshot(&config.data_dir)),
+        health_snapshot: {
+            let snap = Arc::new(health_verdict::initial_health_snapshot(&config.data_dir));
+            #[cfg(unix)]
+            {
+                let probe = Arc::clone(&snap);
+                crate::upgrade::producer::record_send_ready_peers(Arc::new(move || probe.load().1));
+            }
+            snap
+        },
         broadcast_tx,
         calls: routes::calls::new_registry(),
         file_transfers: RwLock::new(HashMap::new()),

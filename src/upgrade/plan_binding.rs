@@ -279,10 +279,25 @@ fn valid_instance(id: &str) -> bool {
         && id != ".."
 }
 
-/// The uid that owns a production anchor: root.
+/// The uid that owns a production anchor on Linux: root.
 pub(crate) const ANCHOR_OWNER: u32 = 0;
-// The production anchor owner is pinned to root (#2171 review).
+// The Linux production anchor owner is pinned to root (#2171 review).
 const _: () = assert!(ANCHOR_OWNER == 0);
+
+/// Expected anchor owner in production: root on Linux, or the user's own uid
+/// on macOS LaunchAgents (A14 ruling of 30 Nov 2026: same-account tamper
+/// evidence next to the user-owned plist).
+pub(crate) fn production_anchor_owner(effective_uid: u32) -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        effective_uid
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = effective_uid;
+        ANCHOR_OWNER
+    }
+}
 
 /// Read the plan anchor at `path`. `owner` is the account that must own
 /// the anchor and may own its ancestors besides root ([`ANCHOR_OWNER`] in

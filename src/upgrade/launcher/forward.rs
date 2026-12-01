@@ -196,17 +196,11 @@ mod tests {
         assert!(daemon_argv(&["x0xd".into(), "--config".into()]).is_err());
     }
 
-    /// The passthrough is only correct while the engine is held. Flipping
-    /// `ENABLED` to `true` must wire the launcher-owned trial path ahead of
-    /// the passthrough; this test forces that work instead of a silent skip.
-    /// The assert is on a const by design, so the lint is allowed here.
     #[allow(clippy::assertions_on_constants)]
     #[test]
-    fn dormant_passthrough_requires_the_held_engine() {
-        assert!(
-            !ENABLED,
-            "ENABLED = true: wire the launcher-owned trial path before the dormant passthrough"
-        );
+    fn enabled_engine_advertises_trial_capability() {
+        assert!(ENABLED);
+        assert_eq!(contract::capabilities(), [contract::TRIAL_CAPABILITY]);
     }
 
     /// The installed launcher must become the daemon, not parent it. This

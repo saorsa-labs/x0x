@@ -78,6 +78,16 @@ impl Host {
         })
     }
 
+    fn journal_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.root.clone()];
+        for participant in &self.expected.plan.participants {
+            if !roots.contains(&participant.data_root) {
+                roots.push(participant.data_root.clone());
+            }
+        }
+        roots
+    }
+
     pub(super) fn locked<T>(
         &self,
         action: impl FnOnce(&mut journal::JournalRecord) -> io::Result<T>,
@@ -92,17 +102,33 @@ impl Host {
         // Same CLI-then-daemon order as the existing pair writer.
         cli.lock()?;
         daemon.lock()?;
-        let journal::RecordRead::Journal(mut record) =
-            journal::read_boot_records(&self.root).journal
-        else {
-            return Err(invalid("host journal unavailable"));
-        };
-        if record.transaction_id != self.expected.transaction_id
-            || record.generation != self.expected.generation
-            || digest(&record.plan)? != digest(&self.expected.plan)?
-        {
-            return Err(invalid("host journal differs from independent plan"));
+        let expected_digest = digest(&self.expected.plan)?;
+        let mut best: Option<journal::JournalRecord> = None;
+        for root in self.journal_roots() {
+            let journal::RecordRead::Journal(candidate) = journal::read_boot_records(&root).journal
+            else {
+                if root == self.root {
+                    return Err(invalid("host journal unavailable"));
+                }
+                continue;
+            };
+            if candidate.transaction_id != self.expected.transaction_id
+                || candidate.generation != self.expected.generation
+                || digest(&candidate.plan)? != expected_digest
+            {
+                if root == self.root {
+                    return Err(invalid("host journal differs from independent plan"));
+                }
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|current| candidate.sequence > current.sequence)
+            {
+                best = Some(*candidate);
+            }
         }
+        let mut record = best.ok_or_else(|| invalid("host journal unavailable"))?;
         action(&mut record)
     }
 
@@ -122,7 +148,10 @@ impl Host {
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("sequence exhausted"))?;
-        journal::write_record(&self.root.join(journal::JOURNAL_FILE_NAME), record)
+        for root in self.journal_roots() {
+            journal::write_record(&root.join(journal::JOURNAL_FILE_NAME), record)?;
+        }
+        Ok(())
     }
 
     /// Record that no safe automatic step remains. A committed host is

@@ -351,9 +351,76 @@ fn settle_idle(
             &record.transaction_id,
             record.generation,
         )?;
+        remove_matching_handoff_record(
+            &participant.data_root,
+            &record.transaction_id,
+            record.generation,
+        )?;
     }
     record.phase = journal::Phase::Idle;
     host.save_settled(record)
+}
+
+/// Under the host lock with the journal Restored: once every running
+/// participant has launched its restored daemon (`restored_starts > 0`),
+/// remove matching boot/handoff records and move the journal to `Idle` so
+/// subsequent normal restarts do not exhaust `restored_starts` and newer
+/// releases or D189 retries are not blocked by `Phase::Restored`.
+pub(super) fn settle_restored_idle(host: &recovery::Host, binding: &Binding) -> io::Result<()> {
+    host.locked(|record| {
+        if record.phase != journal::Phase::Restored {
+            return Ok(());
+        }
+        for participant in &host.plan().participants {
+            if !participant.was_running {
+                continue;
+            }
+            let path = coordinator::trial_path(participant);
+            match Trial::load(&path, binding, &participant.instance_id) {
+                Ok(trial) if trial.phase == Phase::Restored && trial.restored_starts > 0 => {}
+                _ => return Ok(()),
+            }
+        }
+        for participant in &host.plan().participants {
+            remove_matching_boot_record(
+                &participant.data_root,
+                &record.transaction_id,
+                record.generation,
+            )?;
+            remove_matching_handoff_record(
+                &participant.data_root,
+                &record.transaction_id,
+                record.generation,
+            )?;
+        }
+        record.phase = journal::Phase::Idle;
+        host.save_settled(record)
+    })
+}
+
+fn remove_matching_handoff_record(root: &Path, tx_id: &str, generation: u64) -> io::Result<()> {
+    let handoff_path = root.join(journal::HANDOFF_FILE_NAME);
+    let meta = match std::fs::symlink_metadata(&handoff_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !meta.is_file() {
+        return Ok(());
+    }
+    let Ok(bytes) = journal::read_auxiliary_record(&handoff_path) else {
+        return Ok(());
+    };
+    if let journal::RecordRead::Handoff(handoff) = journal::classify_record(&bytes, "handoff") {
+        if handoff.transaction_id == tx_id && handoff.generation == generation {
+            match std::fs::remove_file(&handoff_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove `upgrade-boot.json` in `root` when it is a regular file belonging

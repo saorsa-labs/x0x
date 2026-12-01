@@ -1289,12 +1289,12 @@ pub(crate) struct LauncherBinding<'a> {
     pub(crate) launcher: &'a str,
     pub(crate) host_root: &'a str,
     pub(crate) instance: &'a str,
+    pub(crate) plan_anchor: Option<&'a str>,
 }
 
 /// As `render_launchd_plist`; with a launcher binding the job runs
-/// `x0x-launcher --host-root R --instance I -- x0xd args...` and sets
-/// `ExitTimeOut` above the launcher's worst-case stop. `x0x autostart
-/// --launcher` uses it (opt-in while the launcher is dormant).
+/// `x0x-launcher --host-root R --instance I [--plan-anchor A] -- x0xd args...`
+/// and sets `ExitTimeOut` above the launcher's worst-case stop.
 #[cfg(any(test, target_os = "macos"))]
 fn render_launchd_plist_with(
     executable: &str,
@@ -1313,23 +1313,23 @@ fn render_launchd_plist_with(
         for value in [binding.launcher, binding.host_root, binding.instance] {
             validate_autostart_value(value)?;
         }
+        if let Some(anchor) = binding.plan_anchor {
+            validate_autostart_value(anchor)?;
+        }
         if !Path::new(binding.launcher).is_absolute() {
             anyhow::bail!("the launcher must be an absolute path");
         }
-        // The whole launcher argv, checked with the launcher's own parser
-        // (#2063 review): a job it would refuse (a relative daemon, an
-        // invalid instance) exits 64 under KeepAlive every 10 s.
-        let launcher_argv: Vec<&str> = [
+        let mut launcher_argv: Vec<&str> = vec![
             "--host-root",
             binding.host_root,
             "--instance",
             binding.instance,
-            "--",
-            executable,
-        ]
-        .into_iter()
-        .chain(args.iter().map(String::as_str))
-        .collect();
+        ];
+        if let Some(anchor) = binding.plan_anchor {
+            launcher_argv.extend(["--plan-anchor", anchor]);
+        }
+        launcher_argv.extend(["--", executable]);
+        launcher_argv.extend(args.iter().map(String::as_str));
         crate::upgrade::launcher_contract::parse_launcher_argv(&launcher_argv)
             .map_err(|usage| anyhow::anyhow!("the launcher would refuse this job: {usage}"))?;
         program.extend([
@@ -1338,8 +1338,11 @@ fn render_launchd_plist_with(
             binding.host_root,
             "--instance",
             binding.instance,
-            "--",
         ]);
+        if let Some(anchor) = binding.plan_anchor {
+            program.extend(["--plan-anchor", anchor]);
+        }
+        program.push("--");
     }
     let prog_args = program
         .into_iter()
@@ -1815,11 +1818,25 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         // The pure renderer used by tests is the only template path.
         let host_root = data_dir.to_string_lossy();
         let launcher_str = launcher_path.as_ref().map(|path| path.to_string_lossy());
+        let anchor_path = if let Some(inst) = &instance {
+            let cli_target = sibling_cli_for_anchor(Path::new(&x0xd))?;
+            let canonical_anchor = write_macos_plan_anchor(
+                &plist_dir.join(format!("{AUTOSTART_LAUNCHD_LABEL}.anchor.json")),
+                Path::new(&x0xd),
+                &cli_target,
+                inst,
+                &data_dir,
+            )?;
+            Some(canonical_anchor.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         let binding = match (&launcher_str, &instance) {
             (Some(launcher), Some(instance)) => Some(LauncherBinding {
                 launcher,
                 host_root: &host_root,
                 instance,
+                plan_anchor: anchor_path.as_deref(),
             }),
             _ => None,
         };
@@ -2790,6 +2807,89 @@ pub async fn autostart_repair(launcher: bool, dry_run: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn sibling_cli_for_anchor(daemon: &Path) -> Result<std::path::PathBuf> {
+    if let Some(parent) = daemon.parent() {
+        let sibling = parent.join("x0x");
+        if sibling.is_file() {
+            return sibling
+                .canonicalize()
+                .with_context(|| format!("canonicalize {}", sibling.display()));
+        }
+    }
+    std::env::current_exe()
+        .context("locate x0x CLI")?
+        .canonicalize()
+        .context("canonicalize x0x CLI")
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_plan_anchor(
+    anchor_path: &Path,
+    daemon_target: &Path,
+    cli_target: &Path,
+    instance: &str,
+    host_root: &Path,
+) -> Result<std::path::PathBuf> {
+    use crate::upgrade::{journal, plan_binding};
+    let canonical_root = host_root
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", host_root.display()))?;
+    let lock_path = canonical_root.join(crate::upgrade::prepare::STAGE_LOCK_NAME);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("open {}", lock_path.display()))?;
+    let _stage_lock = crate::upgrade::install_lock::InstallLock::take(lock_file)
+        .with_context(|| format!("lock {}", lock_path.display()))?;
+    match journal::read_boot_records(&canonical_root).journal {
+        journal::RecordRead::Missing => {}
+        journal::RecordRead::Journal(rec)
+            if matches!(rec.phase, journal::Phase::Idle | journal::Phase::Superseded) => {}
+        journal::RecordRead::Journal(rec) => {
+            anyhow::bail!(
+                "cannot update plan anchor while upgrade transaction {} is in flight ({:?})",
+                rec.transaction_id,
+                rec.phase
+            );
+        }
+        _ => anyhow::bail!("cannot update plan anchor while host journal is unreadable"),
+    }
+    let canonical_daemon = daemon_target
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", daemon_target.display()))?;
+    let canonical_cli = cli_target
+        .canonicalize()
+        .with_context(|| format!("canonicalize {}", cli_target.display()))?;
+    let parent = anchor_path
+        .parent()
+        .context("anchor path has no parent directory")?
+        .canonicalize()
+        .with_context(|| format!("canonicalize parent of {}", anchor_path.display()))?;
+    let file_name = anchor_path
+        .file_name()
+        .context("anchor path has no file name")?;
+    let canonical_anchor = parent.join(file_name);
+    let anchor = plan_binding::PlanAnchor {
+        schema: 1,
+        record_kind: "plan_anchor".to_string(),
+        daemon_target: canonical_daemon,
+        cli_target: canonical_cli,
+        participants: vec![plan_binding::AnchorParticipant {
+            instance_id: instance.to_string(),
+            data_root: canonical_root,
+        }],
+    };
+    let bytes = serde_json::to_vec_pretty(&anchor)?;
+    write_file_atomically(&canonical_anchor, &bytes, 0o600)?;
+    plan_binding::read_anchor(&canonical_anchor, current_euid())
+        .with_context(|| format!("verify plan anchor {}", canonical_anchor.display()))?;
+    Ok(canonical_anchor)
+}
+
 /// How to apply a repaired job now: the repair never reloads a job, since
 /// that stops a running daemon.
 #[cfg(target_os = "macos")]
@@ -2835,10 +2935,43 @@ fn migrate_job_to_launcher(path: &Path, job: &serde_json::Value, dry_run: bool) 
             Ok(canonical.to_string_lossy().into_owned())
         },
     };
-    let Some(migration) = plan_launcher_migration(job, &host)? else {
+    let Some(mut migration) = plan_launcher_migration(job, &host)? else {
         println!("  Already runs x0x-launcher; no change.");
         return Ok(false);
     };
+    let anchor_dest = path.with_extension("anchor.json");
+    if let Some(sep_idx) = migration.program_arguments.iter().position(|a| a == "--") {
+        let host_root = migration
+            .program_arguments
+            .windows(2)
+            .find(|w| w[0] == "--host-root")
+            .map(|w| w[1].clone());
+        let instance = migration
+            .program_arguments
+            .windows(2)
+            .find(|w| w[0] == "--instance")
+            .map(|w| w[1].clone());
+        let daemon = migration.program_arguments.get(sep_idx + 1).cloned();
+        if let (Some(root), Some(inst), Some(daemon_str)) = (host_root, instance, daemon) {
+            let anchor_str = if dry_run {
+                anchor_dest.to_string_lossy().into_owned()
+            } else {
+                let cli_target = sibling_cli_for_anchor(Path::new(&daemon_str))?;
+                write_macos_plan_anchor(
+                    &anchor_dest,
+                    Path::new(&daemon_str),
+                    &cli_target,
+                    &inst,
+                    Path::new(&root),
+                )?
+                .to_string_lossy()
+                .into_owned()
+            };
+            migration
+                .program_arguments
+                .splice(sep_idx..sep_idx, ["--plan-anchor".to_string(), anchor_str]);
+        }
+    }
     let planned = migrated_job(job, &migration)?;
     let bytes = json_to_plist(&planned)?;
     if plist_to_json(&bytes)? != planned {
@@ -3037,6 +3170,14 @@ pub async fn autostart_remove() -> Result<()> {
         if plist_path.exists() {
             launchd_bootout(&launchd_gui_domain(), AUTOSTART_LAUNCHD_LABEL)?;
             std::fs::remove_file(&plist_path)?;
+        }
+        let anchor_path = dirs::home_dir()
+            .context("cannot determine home directory")?
+            .join(format!(
+                "Library/LaunchAgents/{AUTOSTART_LAUNCHD_LABEL}.anchor.json"
+            ));
+        if anchor_path.exists() {
+            let _ = std::fs::remove_file(&anchor_path);
         }
         println!("Autostart removed (launchd)");
     }
@@ -4150,6 +4291,7 @@ mod tests {
             launcher: "/opt/x0x/bin/x0x-launcher",
             host_root: "/Users/a/Library/Application Support/x0x",
             instance: "default",
+            plan_anchor: None,
         };
         let rendered = render_launchd_plist_with(
             "/opt/x0x/bin/x0xd",
@@ -4843,6 +4985,7 @@ mod tests {
             launcher: "/opt/x0x/bin/x0x-launcher",
             host_root: "/data/x0x",
             instance: "default",
+            plan_anchor: Some("/Users/a/Library/LaunchAgents/com.saorsalabs.x0xd.anchor.json"),
         };
         let log = Path::new("/data/x0x/x0xd.log");
         assert!(render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], log, Some(&binding)).is_ok());

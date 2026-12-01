@@ -96,7 +96,7 @@ fn anchor_owner_for(unit_test: bool) -> u32 {
     if unit_test {
         effective_uid()
     } else {
-        plan_binding::ANCHOR_OWNER
+        plan_binding::production_anchor_owner(effective_uid())
     }
 }
 
@@ -407,7 +407,16 @@ fn settle_interrupted_swap(
         .sequence
         .checked_add(1)
         .ok_or_else(|| start::refused("journal sequence exhausted"))?;
-    journal::write_record(&host_root.join(journal::JOURNAL_FILE_NAME), &next)
+    let mut roots = vec![host_root.to_path_buf()];
+    for participant in &current.plan.participants {
+        if !roots.contains(&participant.data_root) {
+            roots.push(participant.data_root.clone());
+        }
+    }
+    for r in roots {
+        journal::write_record(&r.join(journal::JOURNAL_FILE_NAME), &next)?;
+    }
+    Ok(())
 }
 
 /// How long a start waits for the daemon install lock before it gives up
@@ -951,6 +960,9 @@ mod tests {
 
     #[test]
     fn the_production_anchor_owner_is_root() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(anchor_owner_for(false), effective_uid());
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(anchor_owner_for(false), 0);
         assert_eq!(anchor_owner_for(true), effective_uid());
     }

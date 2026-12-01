@@ -398,10 +398,15 @@ impl BootRecords {
             _ => None,
         };
         let journal_blocks = settled.is_none() && !matches!(self.journal, RecordRead::Missing);
-        let handoff_blocks = !matches!(
-            self.handoff,
-            RecordRead::Missing | RecordRead::LegacyHandoff(_)
-        );
+        let handoff_blocks = match (&self.handoff, settled) {
+            (RecordRead::Missing | RecordRead::LegacyHandoff(_), _) => false,
+            (RecordRead::Handoff(handoff), Some((tx_id, generation)))
+                if handoff.transaction_id == tx_id && handoff.generation == generation =>
+            {
+                false
+            }
+            _ => true,
+        };
         let boot_blocks = match (&self.boot, settled) {
             (RecordRead::Missing | RecordRead::LegacyHandoff(_), _) => false,
             (RecordRead::Boot(boot), Some((tx_id, generation)))
