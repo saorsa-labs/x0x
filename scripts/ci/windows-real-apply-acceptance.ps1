@@ -410,6 +410,7 @@ try {
     }
     Get-Process -Name x0xd -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Invoke-Native { schtasks /Delete /TN x0xd /F *> $null }
+    $global:LASTEXITCODE = 0
     if ($injectedLink -and (Test-Path $injectedLink)) {
         [System.IO.File]::Delete($injectedLink)
     }
@@ -431,3 +432,4 @@ if ($failed -gt 0) {
     exit 1
 }
 Write-Host 'all real apply/rollback checks passed'
+exit 0
