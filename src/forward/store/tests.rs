@@ -40,6 +40,31 @@ async fn owner_add_commits_record_and_retry_reset_together() {
     assert!(!session.retries.contains_key(&replacement.spec.local_addr));
 }
 
+#[tokio::test]
+async fn wake_transient_retries_wakes_only_transient_entries() {
+    let store = ForwardStore::in_memory();
+    let transient_addr: SocketAddr = "127.0.0.1:19501".parse().unwrap();
+    let permanent_addr: SocketAddr = "127.0.0.1:19502".parse().unwrap();
+    {
+        let mut retries = store.restore_retries.lock().await;
+        let mut transient = RestoreRetry::default();
+        transient.finish(&Err(RestoreFailure::Transient("unknown_name".into())));
+        assert!(transient.next.unwrap() > tokio::time::Instant::now());
+        retries.insert(transient_addr, transient);
+
+        let mut permanent = RestoreRetry::default();
+        permanent.finish(&Err(RestoreFailure::Permanent("name_changed".into())));
+        assert!(permanent.next.is_none());
+        retries.insert(permanent_addr, permanent);
+    }
+
+    store.wake_transient_retries().await;
+
+    let retries = store.restore_retries.lock().await;
+    assert!(retries[&transient_addr].next.unwrap() <= tokio::time::Instant::now());
+    assert!(retries[&permanent_addr].next.is_none());
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Parts {
     spec: ForwardSpec,

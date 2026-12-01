@@ -648,6 +648,19 @@ impl ForwardStore {
         })
         .await
     }
+
+    /// Mark every pending transient restore retry due immediately so a newly
+    /// discovered peer certificate can bring persisted forwards up without
+    /// waiting out backoff. Permanent failures (`next == None`) are untouched.
+    pub async fn wake_transient_retries(&self) {
+        let now = tokio::time::Instant::now();
+        let mut retries = self.restore_retries.lock().await;
+        for retry in retries.values_mut() {
+            if retry.next.is_some() {
+                retry.next = Some(now);
+            }
+        }
+    }
 }
 
 /// Internal classification. The public reason text stays unchanged.

@@ -1571,11 +1571,20 @@ async fn serve_with_options_inner(
     if state.forward_service.is_some() {
         let restore_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
+        let mut cert_rx = state.agent.subscribe_verified_certificates();
         bg_tasks.push(spawn_built(move || async move {
             let mut next = tokio::time::Instant::now();
             loop {
                 tokio::select! {
                     _ = tokio::time::sleep_until(next) => {}
+                    recv = cert_rx.recv() => {
+                        match recv {
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                restore_state.forwards.wake_transient_retries().await;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                        }
+                    }
                     _ = shutdown_rx.changed() => return,
                 }
                 if *shutdown_rx.borrow() {
@@ -2118,6 +2127,9 @@ async fn serve_with_options_inner(
         match join_agent.join_network().await {
             Ok(()) => {
                 tracing::info!("Network joined");
+                if let Some(sync) = join_rekey_state.owner_sync.as_ref() {
+                    sync.kick();
+                }
                 routes::named_groups::retry_startup_self_leave_catchup(&join_rekey_state).await;
                 if rendezvous_enabled {
                     if let Err(e) = join_agent.advertise_identity(rendezvous_validity_ms).await {

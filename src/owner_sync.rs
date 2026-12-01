@@ -5091,6 +5091,25 @@ impl OwnerSyncService {
                 "owner-connect identity re-announcement failed (#1040)"
             );
         }
+        // A reconnecting peer can complete its QUIC handshake before joining
+        // the HyParView overlay; one delayed re-announce closes that window
+        // within the same ReannounceLimiter budget.
+        let agent = Arc::clone(&self.agent);
+        let shutdown = self.agent.shutdown_token();
+        self.agent.spawn_tracked(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(Duration::from_secs(3)) => {}
+            }
+            if let Err(e) = agent.reannounce_identity().await {
+                tracing::debug!(
+                    target: "x0x::owner_sync",
+                    error = %e,
+                    "delayed owner-connect identity re-announcement failed (#1040)"
+                );
+            }
+        });
         self.kick();
     }
 
