@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-02
+
+### Added
+
+- **Phase 1 dual-stack NAT traversal & MASQUE IPv4↔IPv6 bridging (`ant-quic 0.35.0`, `saorsa-gossip 0.7.5`, #2281).**
+  - Pins `ant-quic = "=0.35.0"` and all eleven `saorsa-gossip-*` crates to `=0.7.5` (adopting `saorsa-labs/ant-quic#399`, `#400`): per-family symmetric NAT and NAT type classification, dual-stack MASQUE IPv4↔IPv6 relay forwarding across plain datagram/stream/hybrid loops with `::ffff:` normalization, CGNAT/benchmarking address scope classification, proactive relay selection via `default_relay_addrs`, multi-candidate `connect_with_fallback_candidates` with authenticated `PeerId` verification and multi-coordinator failover, cross-platform IPv6 candidate filtering/ordering, and `NodeConfig::extra_bind_slots`.
+  - Wires `dial_peer_with_fallback_addrs` directly into `connect_with_fallback_candidates`, preserving explicit caller addresses and restricting cached relay-IP stripping to bootstrap nodes and `supports_relay` peers.
+  - Adds `NetworkNode::effective_max_connections()`, `x0x::is_globally_routable`, `x0x::collect_local_interface_addrs`, and `x0x::is_specific_interface_bind`.
+- **Opt-in M2 self-update launcher, multi-instance sync, and macOS launchd support (#1378, #1379, #2279).**
+
+### Fixed
+
+- **Dual-stack address hygiene, dial budgeting, and bounded auto-connect (#2281).**
+  - Budgets `connect_to_agent_inner` within 50 s with a 15 s Step 5 coordinated/relay reserve, allows PeerId-only coordinated dial when addresses are empty, and deduplicates `reachable_via` coordinator seeding without holding the discovery `RwLock` across `.await`.
+  - Bounds announcement auto-connect by `effective_max_connections()` (resolving `0` to `32`), an 8-permit semaphore, and a 20 s per-dial timeout.
+  - Canonicalizes `is_globally_routable` and `::ffff:` unwrapping across connectivity, presence, and discovery; interleaves first Global IPv6 and first Global IPv4 in interface ranking; scopes local ULA probing to same-`/48`; populates real local/observed addresses in Rendezvous `advertise_identity`; shares startup + 30 s refresh `collect_presence_addr_hints`; removes all hardcoded Google DNS UDP probes (`8.8.8.8`/`2001:4860:4860::8888`).
+- **Tailnet relay fallback and fast forward restore across daemon restart (#1391, #2280).**
+- **Windows live `instance.lock` handling during upgrade flush sync (#1764, #2278).**
+- **macOS autostart conflict guard when another launchd job already manages `x0xd` (#2276, #2277).**
+
 ## [0.58.1] - 2026-11-30
 
 ### Release
