@@ -136,7 +136,7 @@ auto_promote_public = true            # Leaf auto-promotes to Full on sustained 
 # relay_forward_mode = "stream"       # "stream" (default) or "hybrid"; unknown values fail startup
 # auto_migrate = false                # opt-in automatic relay-to-direct path migration
 # standby_relay_failover = false      # opt-in standby MASQUE relay failover
-# nat64_synthesis = false             # opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis
+# nat64_synthesis = true              # default-on PREF64 / NAT64 IPv4-to-IPv6 synthesis (set false to opt out)
 
 [peer_relay]                          # DM relay fallback (opt-in)
 enabled = false

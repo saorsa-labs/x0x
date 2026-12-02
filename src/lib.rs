@@ -6319,13 +6319,9 @@ fn cached_row_fully_pinned_mismatch(
 
 /// Compute coordinator / relay hint lists for an announcement.
 ///
-/// Delegates the choice to [`select_capability_hints`] (#1112): one
-/// eligibility tier over the connected set, and never the announcer
+/// Delegates to [`select_capability_hints`]: operator tier first, followed by
+/// locally verified community peers up to the hint cap, and never the announcer
 /// itself.
-///
-/// Used to populate `reachable_via` / `relay_candidates` on outgoing
-/// announcements so that remote peers have concrete targets to dial when
-/// the advertising machine is NAT-locked.
 async fn collect_coordinator_hints(
     network: &network::NetworkNode,
     machine_cache: &std::sync::Arc<
@@ -6336,16 +6332,33 @@ async fn collect_coordinator_hints(
 ) -> (Vec<identity::MachineId>, Vec<identity::MachineId>) {
     let origins = network.connected_peer_origins().await;
     if origins.is_empty() {
-        // ADR-0035 metering: the announce wanted coordinator/relay hints
-        // but nothing connected could supply them.
         selection_skew.record(SelectionChoice::NoneAvailable);
         return (Vec::new(), Vec::new());
     }
-    // ADR-0035 metering: classify every hint this announce is about to
-    // advertise — the supply-side choice skew.
     let bootstrap_ips = bootstrap_ip_set();
     let seed_addrs = bootstrap_seed_addrs();
     let dial_pins = network::dial_pin_table();
+    let mut verified_community_origins = std::collections::HashSet::new();
+    if let Some(bootstrap_cache) = network.bootstrap_cache() {
+        for origin in &origins {
+            let mid = identity::MachineId(origin.peer_id.0);
+            // Pre-filter before async cache lookups so ineligible origins pay no lock cost.
+            if mid == own_machine_id || !origin.direct {
+                continue;
+            }
+            let Some(observed) = origin.remote_addr.map(network::normalize_v4_mapped_addr) else {
+                continue;
+            };
+            if !is_tier2_eligible_observed_addr(observed, &bootstrap_ips) {
+                continue;
+            }
+            if let Some(row) = bootstrap_cache.get_peer(&origin.peer_id).await {
+                if cache_row_has_verified_helper_evidence_for_addr(&row, observed) {
+                    verified_community_origins.insert((mid, observed));
+                }
+            }
+        }
+    }
     let cache = machine_cache.read().await;
     select_capability_hints(
         &origins,
@@ -6354,40 +6367,81 @@ async fn collect_coordinator_hints(
         &bootstrap_ips,
         &seed_addrs,
         dial_pins,
+        &verified_community_origins,
         selection_skew,
     )
 }
 
-/// #1112: the coordinator / relay hint selection, as a pure function.
+/// Whether `observed` (already v4-mapped normalized) is eligible for Tier 2
+/// (Verified Community) hint selection.
 ///
-/// One eligibility tier:
+/// Excludes non-globally-routable addresses, operator seed IPs (so allocated
+/// relay ports on a seed never qualify), and IPv6 transition/NAT64 prefixes
+/// (`64:ff9b::/96`, `64:ff9b:1::/48`, `2002::/16` 6to4, `2001::/32` Teredo)
+/// that embed local translator state or IPv4 addresses invisible to third
+/// parties and could otherwise alias a seed IP under NAT64.
+fn is_tier2_eligible_observed_addr(
+    observed: std::net::SocketAddr,
+    bootstrap_ips: &std::collections::HashSet<std::net::IpAddr>,
+) -> bool {
+    if !is_publicly_advertisable(observed) || bootstrap_ips.contains(&observed.ip()) {
+        return false;
+    }
+    if let std::net::IpAddr::V6(v6) = observed.ip() {
+        let segs = v6.segments();
+        let is_nat64_well_known = segs[0] == 0x0064
+            && segs[1] == 0xff9b
+            && segs[2] == 0
+            && segs[3] == 0
+            && segs[4] == 0
+            && segs[5] == 0;
+        let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+        let is_6to4 = segs[0] == 0x2002;
+        let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+        if is_nat64_well_known || is_nat64_local || is_6to4 || is_teredo {
+            return false;
+        }
+    }
+    true
+}
+
+/// Per-announcer deterministic tie-break key for Tier 2 community hints.
 ///
-/// - **Operator tier:** the peer is connected over a DIRECT path whose
-///   OBSERVED remote address (v4-mapped forms normalized) IS a
-///   compiled-in seed listener address — the full socket address — and
-///   the identity is inside that address's pin set when pinned. The
-///   operator fleet runs coordinator and relay roles by deployment, and
-///   a completed QUIC handshake with that source is deployment-derived
-///   evidence no announcement can forge. No capability flag is
-///   consulted, and a pin-mismatched identity never qualifies.
+/// Mixing `own_machine_id` prevents an attacker from grinding low `MachineId`s
+/// to capture community hint slots fleet-wide while keeping selection order
+/// stable for this announcer so announcement digests do not flap.
+fn tier2_candidate_rank(
+    own_machine_id: identity::MachineId,
+    candidate: identity::MachineId,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"x0x.tier2.hint.order.v1\0");
+    hasher.update(&own_machine_id.0);
+    hasher.update(&candidate.0);
+    *hasher.finalize().as_bytes()
+}
+
+/// Pure coordinator / relay hint selection over two locally verified tiers,
+/// strictly ordered Operator then Verified Community:
 ///
-///   David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct 2026) REPLACES
-///   ADR 0071's community flag tiers: the announcement's self-asserted
-///   `is_coordinator`/`is_relay` is informational wire data only and
-///   never grants a hint, on any selection path. The flags stay in the
-///   wire structs (compatibility) but no decision reads them.
+/// - **Tier 1 (Operator):** connected over a direct path whose normalized
+///   observed remote address is a compiled-in seed listener socket address
+///   matching its pin set when pinned.
+/// - **Tier 2 (Verified Community):** connected over a direct path whose
+///   normalized observed remote address passes
+///   [`is_tier2_eligible_observed_addr`], has no pair-scoped seed-pin mismatch,
+///   and whose `(MachineId, observed_addr)` pair is in
+///   `verified_community_origins` (fresh Global-scope outbound direct
+///   reachability evidence for that exact address in the local
+///   `BootstrapCache`).
 ///
-/// Identities rejected by a seed-pin mismatch are excluded from the
-/// tier PAIR-SCOPED (review round 7): only the origin whose observed
-/// address mismatched its pin set is skipped — a mismatch at one seed
-/// address never suppresses the same identity's valid, pinned origin at
-/// another address, and no dial completion order changes that. Hints are
-/// deduplicated, capped to `MAX_COORDINATOR_HINTS` each, and returned in
-/// stable order. The announcer never hints itself.
-///
-/// The pin table is a parameter (Codex 23 Oct 2026 review): production
-/// passes the live dial table, tests their own table, so the selector's
-/// verdicts never depend on the process-global test override.
+/// Self-asserted gossip `is_coordinator`/`is_relay` wire flags are informational
+/// only and are never read. Seed-pin mismatches exclude only the mismatching
+/// `(address, peer_id)` pair. Tier 2 candidates are ordered by
+/// [`tier2_candidate_rank`] before capping to `MAX_COORDINATOR_HINTS`, then
+/// final hint lists are sorted by `MachineId` for canonical digest stability.
+/// The announcer never hints itself.
+#[allow(clippy::too_many_arguments)]
 fn select_capability_hints(
     origins: &[network::PeerOrigin],
     cache: &std::collections::HashMap<identity::MachineId, DiscoveredMachine>,
@@ -6395,28 +6449,24 @@ fn select_capability_hints(
     bootstrap_ips: &std::collections::HashSet<std::net::IpAddr>,
     seed_addrs: &std::collections::HashSet<std::net::SocketAddr>,
     pins: &[network::SeedPeerPin],
+    verified_community_origins: &std::collections::HashSet<(
+        identity::MachineId,
+        std::net::SocketAddr,
+    )>,
     selection_skew: &SelectionSkew,
 ) -> (Vec<identity::MachineId>, Vec<identity::MachineId>) {
-    /// Upper bound on hint list length. Keeps the signed payload small and
-    /// avoids amplifying gossip if we accumulate many peers.
     const MAX_COORDINATOR_HINTS: usize = 8;
 
-    let mut reachable_via: Vec<identity::MachineId> = Vec::new();
-    let mut relay_candidates: Vec<identity::MachineId> = Vec::new();
+    let mut operator_candidates: Vec<identity::MachineId> = Vec::new();
+    let mut community_candidates: Vec<identity::MachineId> = Vec::new();
 
     for origin in origins {
         let mid = identity::MachineId(origin.peer_id.0);
         if mid == own_machine_id {
             continue;
         }
-        // Rounds 5-6 + 18: the selector validates the PAIR — when the
-        // observed address (whatever the path: ant-quic reports
-        // hole-punched paths as non-direct while still naming the
-        // peer's remote address, round 18) is a pinned seed address and
-        // the identity is OUTSIDE its pin set, the pair never qualifies.
-        // Inbound connections and `connect_peer_with_addrs` bypass the
-        // dial seam, so the selector cannot assume the seam already
-        // rejected a mismatched identity.
+        // Validate the (observed_addr, peer_id) pair on every path before
+        // either tier because hole-punched/inbound paths bypass the dial seam.
         let observed_addr = origin.remote_addr.map(network::normalize_v4_mapped_addr);
         let pin_mismatch_at_seed = observed_addr.is_some_and(|observed| {
             matches!(
@@ -6427,57 +6477,56 @@ fn select_capability_hints(
         if pin_mismatch_at_seed {
             continue;
         }
-        // Operator tier: the OBSERVED transport address of a DIRECT path
-        // IS a seed listener address — the FULL socket address, never the
-        // IP alone (round 4: a NATed peer with a relay slot on a seed
-        // advertises the seed's IP on an allocated port, and an IP-only
-        // match would wrongly enlist it). The peer cannot forge this by
-        // announcing anything. v4-mapped forms are normalized here as
-        // well as in `connected_peer_origins`, so the pure function's
-        // contract does not depend on the caller (review round 3).
-        let observed_seed_addr = origin
-            .direct
-            .then_some(observed_addr)
-            .flatten()
-            .filter(|observed| seed_addrs.contains(observed));
-        let on_operator_host = observed_seed_addr.is_some();
-        if !cache.contains_key(&mid) {
-            // No announcement seen: only the operator tier can qualify,
-            // under the same deduplication and cap as the announced case
-            // (review round 3).
-            if on_operator_host
-                && !reachable_via.contains(&mid)
-                && reachable_via.len() < MAX_COORDINATOR_HINTS
-            {
-                selection_skew.record(SelectionChoice::Bootstrap);
-                reachable_via.push(mid);
-            }
-            if on_operator_host
-                && !relay_candidates.contains(&mid)
-                && relay_candidates.len() < MAX_COORDINATOR_HINTS
-            {
-                selection_skew.record(SelectionChoice::Bootstrap);
-                relay_candidates.push(mid);
-            }
+        if !origin.direct {
             continue;
         }
-        // David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct 2026)
-        // replaces ADR 0071's community flag tiers: the announcement's
-        // self-asserted `is_coordinator`/`is_relay` grants nothing — the
-        // flags are informational wire data only. Only the operator tier
-        // qualifies an announced peer.
-        if on_operator_host
-            && !reachable_via.contains(&mid)
-            && reachable_via.len() < MAX_COORDINATOR_HINTS
+        let Some(observed) = observed_addr else {
+            continue;
+        };
+        if seed_addrs.contains(&observed) {
+            operator_candidates.push(mid);
+        } else if is_tier2_eligible_observed_addr(observed, bootstrap_ips)
+            && verified_community_origins.contains(&(mid, observed))
         {
-            selection_skew.record(classify_with_cache(cache, bootstrap_ips, &mid));
+            community_candidates.push(mid);
+        }
+    }
+
+    operator_candidates.sort_by_key(|id| id.0);
+    operator_candidates.dedup();
+    community_candidates.sort_by_key(|id| (tier2_candidate_rank(own_machine_id, *id), id.0));
+    community_candidates.dedup();
+
+    let mut reachable_via: Vec<identity::MachineId> = Vec::new();
+    let mut relay_candidates: Vec<identity::MachineId> = Vec::new();
+
+    for mid in operator_candidates.into_iter().take(MAX_COORDINATOR_HINTS) {
+        let choice = if cache.contains_key(&mid) {
+            classify_with_cache(cache, bootstrap_ips, &mid)
+        } else {
+            SelectionChoice::Bootstrap
+        };
+        selection_skew.record(choice);
+        reachable_via.push(mid);
+        selection_skew.record(choice);
+        relay_candidates.push(mid);
+    }
+
+    for mid in community_candidates {
+        if reachable_via.len() >= MAX_COORDINATOR_HINTS
+            && relay_candidates.len() >= MAX_COORDINATOR_HINTS
+        {
+            break;
+        }
+        if reachable_via.contains(&mid) {
+            continue;
+        }
+        if reachable_via.len() < MAX_COORDINATOR_HINTS {
+            selection_skew.record(SelectionChoice::NonBootstrap);
             reachable_via.push(mid);
         }
-        if on_operator_host
-            && !relay_candidates.contains(&mid)
-            && relay_candidates.len() < MAX_COORDINATOR_HINTS
-        {
-            selection_skew.record(classify_with_cache(cache, bootstrap_ips, &mid));
+        if !relay_candidates.contains(&mid) && relay_candidates.len() < MAX_COORDINATOR_HINTS {
+            selection_skew.record(SelectionChoice::NonBootstrap);
             relay_candidates.push(mid);
         }
     }
@@ -6485,6 +6534,21 @@ fn select_capability_hints(
     reachable_via.sort_by_key(|id| id.0);
     relay_candidates.sort_by_key(|id| id.0);
     (reachable_via, relay_candidates)
+}
+
+/// Whether `row` carries fresh Global-scope direct reachability evidence
+/// specifically matching `observed` (v4-mapped normalized), preventing an
+/// inbound-only connection from a different NATed address of the same peer
+/// from borrowing an older address's evidence.
+fn cache_row_has_verified_helper_evidence_for_addr(
+    row: &ant_quic::bootstrap_cache::CachedPeer,
+    observed: std::net::SocketAddr,
+) -> bool {
+    cache_row_has_verified_helper_evidence(row)
+        && row.capabilities.reachable_addresses.iter().any(|rec| {
+            rec.scope == ant_quic::ReachabilityScope::Global
+                && network::normalize_v4_mapped_addr(rec.address) == observed
+        })
 }
 
 /// #1112 (round 25): whether a bootstrap-cache row carries the evidence a
@@ -6832,6 +6896,10 @@ impl HeartbeatContext {
     }
 
     async fn announce(&self) -> error::Result<()> {
+        self.announce_with_options(true).await
+    }
+
+    async fn announce_with_options(&self, include_control_carriers: bool) -> error::Result<()> {
         let own_announce_guard = self.own_announce_order.lock().await;
         let machine_public_key = self
             .identity
@@ -7242,6 +7310,10 @@ impl HeartbeatContext {
                     tracing::debug!("heartbeat: V3 machine unsigned encode failed: {e}")
                 }
             }
+        }
+
+        if !include_control_carriers {
+            return Ok(());
         }
 
         // Heartbeat tick for the periodic fallbacks below (tick 0 = first
@@ -23070,6 +23142,21 @@ impl Agent {
     /// restarted with an empty discovery cache). The caller rate-limits.
     /// A no-op without a gossip runtime and network.
     pub(crate) async fn reannounce_identity(&self) -> error::Result<()> {
+        self.reannounce_identity_with_options(true).await
+    }
+
+    /// Publish fresh identity and machine announcements without rebroadcasting
+    /// revocation or move-activation control carriers (used on auto-promote /
+    /// demote transitions so fleet-wide reachability changes never trigger
+    /// synchronized revocation storms).
+    pub(crate) async fn reannounce_identity_lightweight(&self) -> error::Result<()> {
+        self.reannounce_identity_with_options(false).await
+    }
+
+    async fn reannounce_identity_with_options(
+        &self,
+        include_control_carriers: bool,
+    ) -> error::Result<()> {
         let (Some(runtime), Some(network)) = (&self.gossip_runtime, &self.network) else {
             return Ok(());
         };
@@ -23096,7 +23183,7 @@ impl Agent {
             own_announce_order: std::sync::Arc::clone(&self.own_announce_order),
             revocation_seen: self.revocation_seen_sources(),
         };
-        ctx.announce().await
+        ctx.announce_with_options(include_control_carriers).await
     }
 
     /// Outbound identity gate shared by every lane a peer connection can
@@ -48269,6 +48356,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 network::SEED_PEER_ID_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(
@@ -48304,6 +48392,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 network::SEED_PEER_ID_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(
@@ -48365,6 +48454,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 network::SEED_PEER_ID_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(coordinators.contains(&seed_host));
@@ -48428,6 +48518,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 &PAIR_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert_eq!(coordinators, vec![seed_host]);
@@ -48586,6 +48677,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 &PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(
@@ -48615,6 +48707,7 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 network::SEED_PEER_ID_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(
@@ -48658,12 +48751,230 @@ mod peer_connected_handler_integration_tests {
                 &bootstrap_ip_set(),
                 &bootstrap_seed_addrs(),
                 network::SEED_PEER_ID_PINS,
+                &std::collections::HashSet::new(),
                 &skew,
             );
             assert!(
                 relays.is_empty() && coordinators.is_empty(),
                 "a relayed observation of a seed IP is evidence about the relay, not the peer"
             );
+        }
+
+        #[test]
+        fn phase2_verified_community_peer_fills_hints_without_self_asserted_flags() {
+            let community_id = identity::MachineId([0x21; 32]);
+            let addr: std::net::SocketAddr = "93.184.216.21:5483".parse().unwrap();
+            let cache = std::collections::HashMap::new();
+            let mut verified = std::collections::HashSet::new();
+            verified.insert((community_id, addr));
+            let skew = SelectionSkew::default();
+
+            let (coordinators, relays) = select_capability_hints(
+                &[issue1112_origin([0x21; 32], "93.184.216.21:5483", true)],
+                &cache,
+                identity::MachineId([0x99; 32]),
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew,
+            );
+            assert_eq!(coordinators, vec![community_id]);
+            assert_eq!(relays, vec![community_id]);
+            assert_eq!(skew.snapshot().chosen_bootstrap, 0);
+            assert_eq!(skew.snapshot().chosen_non_bootstrap, 2);
+
+            // Per-address binding: an origin on a different unverified address for
+            // the same peer must not borrow the verified address's evidence.
+            let skew_other = SelectionSkew::default();
+            let (coords_other, relays_other) = select_capability_hints(
+                &[issue1112_origin([0x21; 32], "93.184.216.99:5483", true)],
+                &cache,
+                identity::MachineId([0x99; 32]),
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew_other,
+            );
+            assert!(coords_other.is_empty() && relays_other.is_empty());
+        }
+
+        #[test]
+        fn phase2_operator_tier_always_precedes_community_tier_deterministically() {
+            let nyc_5483 = *network::pinned_peer_ids_in(
+                network::SEED_PEER_ID_PINS,
+                "142.93.199.50:5483".parse().unwrap(),
+            )[0];
+            let sfo_5483 = *network::pinned_peer_ids_in(
+                network::SEED_PEER_ID_PINS,
+                "147.182.234.192:5483".parse().unwrap(),
+            )[0];
+            let op_a = identity::MachineId(nyc_5483);
+            let op_b = identity::MachineId(sfo_5483);
+            let own_a = identity::MachineId([0xFF; 32]);
+            let own_b = identity::MachineId([0xAA; 32]);
+
+            let mut verified = std::collections::HashSet::new();
+            let mut origins_fwd = Vec::new();
+            let mut community_ids = Vec::new();
+            for i in 1u8..=16u8 {
+                let mut id = [0u8; 32];
+                id[0] = i;
+                let mid = identity::MachineId(id);
+                let addr_str = format!("93.184.216.{i}:5483");
+                verified.insert((mid, addr_str.parse().unwrap()));
+                community_ids.push(mid);
+                origins_fwd.push(issue1112_origin(id, &addr_str, true));
+            }
+            origins_fwd.push(issue1112_origin(nyc_5483, "142.93.199.50:5483", true));
+            origins_fwd.push(issue1112_origin(sfo_5483, "147.182.234.192:5483", true));
+
+            let mut origins_rev = origins_fwd.clone();
+            origins_rev.reverse();
+
+            let cache = std::collections::HashMap::new();
+            let skew_fwd = SelectionSkew::default();
+            let (coords_fwd, relays_fwd) = select_capability_hints(
+                &origins_fwd,
+                &cache,
+                own_a,
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew_fwd,
+            );
+            let skew_rev = SelectionSkew::default();
+            let (coords_rev, relays_rev) = select_capability_hints(
+                &origins_rev,
+                &cache,
+                own_a,
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew_rev,
+            );
+            let skew_other_own = SelectionSkew::default();
+            let (coords_other_own, _) = select_capability_hints(
+                &origins_fwd,
+                &cache,
+                own_b,
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew_other_own,
+            );
+
+            assert_eq!(coords_fwd.len(), 8);
+            assert_eq!(relays_fwd.len(), 8);
+            assert!(coords_fwd.contains(&op_a) && coords_fwd.contains(&op_b));
+            assert!(relays_fwd.contains(&op_a) && relays_fwd.contains(&op_b));
+            let mut expected_salted = community_ids.clone();
+            expected_salted.sort_by_key(|id| (tier2_candidate_rank(own_a, *id), id.0));
+            for id in expected_salted.iter().take(6) {
+                assert!(coords_fwd.contains(id));
+            }
+            assert_eq!(coords_fwd, coords_rev);
+            assert_eq!(relays_fwd, relays_rev);
+            assert_ne!(
+                coords_fwd, coords_other_own,
+                "per-announcer salted ranking prevents fleet-wide low-ID key grinding"
+            );
+            assert_eq!(skew_fwd.snapshot().chosen_bootstrap, 4);
+            assert_eq!(skew_fwd.snapshot().chosen_non_bootstrap, 12);
+        }
+
+        #[test]
+        fn phase2_community_tier_rejects_private_relayed_transition_and_seed_allocated_port() {
+            let own = identity::MachineId([0x99; 32]);
+            let private_peer = identity::MachineId([0x31; 32]);
+            let cgnat_peer = identity::MachineId([0x32; 32]);
+            let relayed_peer = identity::MachineId([0x33; 32]);
+            let seed_alloc_peer = identity::MachineId([0x34; 32]);
+            let port_zero_peer = identity::MachineId([0x35; 32]);
+            let doc_v4_peer = identity::MachineId([0x37; 32]);
+            let nat64_seed_peer = identity::MachineId([0x38; 32]);
+            let nat64_local_peer = identity::MachineId([0x39; 32]);
+            let six_to_four_peer = identity::MachineId([0x3A; 32]);
+            let teredo_peer = identity::MachineId([0x3B; 32]);
+            let good_v6_peer = identity::MachineId([0x36; 32]);
+
+            let fixtures = [
+                (own, "93.184.216.99:5483", true),
+                (private_peer, "192.168.1.10:5483", true),
+                (cgnat_peer, "100.64.0.10:5483", true),
+                (relayed_peer, "93.184.216.33:5483", false),
+                (seed_alloc_peer, "142.93.199.50:61234", true),
+                (port_zero_peer, "93.184.216.35:0", true),
+                (doc_v4_peer, "203.0.113.37:5483", true),
+                // Well-known NAT64 embedding operator seed 142.93.199.50 (0x8e5dc732).
+                (nat64_seed_peer, "[64:ff9b::8e5d:c732]:61234", true),
+                (nat64_local_peer, "[64:ff9b:1::8e5d:c732]:5483", true),
+                (six_to_four_peer, "[2002:8e5d:c732::1]:5483", true),
+                (
+                    teredo_peer,
+                    "[2001:0:4136:e378:8000:63bf:3fff:fdd2]:5483",
+                    true,
+                ),
+                (good_v6_peer, "[2001:db8:42::1]:5483", true),
+            ];
+
+            let verified: std::collections::HashSet<(identity::MachineId, std::net::SocketAddr)> =
+                fixtures
+                    .iter()
+                    .map(|(id, addr, _)| (*id, addr.parse().unwrap()))
+                    .collect();
+            let origins: Vec<network::PeerOrigin> = fixtures
+                .iter()
+                .map(|(id, addr, direct)| issue1112_origin(id.0, addr, *direct))
+                .collect();
+
+            let cache = std::collections::HashMap::new();
+            let skew = SelectionSkew::default();
+            let (coordinators, relays) = select_capability_hints(
+                &origins,
+                &cache,
+                own,
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew,
+            );
+            assert_eq!(coordinators, vec![good_v6_peer]);
+            assert_eq!(relays, vec![good_v6_peer]);
+        }
+
+        #[test]
+        fn phase2_cache_helper_evidence_for_addr_requires_exact_verified_address() {
+            use ant_quic::bootstrap_cache::{CachedPeer, PeerSource};
+            let verified_addr: std::net::SocketAddr = "93.184.216.40:5483".parse().unwrap();
+            let other_addr: std::net::SocketAddr = "93.184.216.41:5483".parse().unwrap();
+            let lan_addr: std::net::SocketAddr = "192.168.1.40:5483".parse().unwrap();
+            let now = std::time::SystemTime::now();
+
+            let mut row = CachedPeer::new(
+                ant_quic::PeerId([0x40; 32]),
+                vec![verified_addr, other_addr],
+                PeerSource::Merge,
+            );
+            row.capabilities
+                .record_direct_observation(verified_addr, now);
+            row.capabilities.record_direct_observation(lan_addr, now);
+
+            assert!(cache_row_has_verified_helper_evidence_for_addr(
+                &row,
+                verified_addr
+            ));
+            assert!(!cache_row_has_verified_helper_evidence_for_addr(
+                &row, other_addr
+            ));
+            assert!(!cache_row_has_verified_helper_evidence_for_addr(
+                &row, lan_addr
+            ));
         }
 
         // ── Round 25: cache-selected helpers need the row's own evidence ──

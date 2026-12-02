@@ -87,7 +87,7 @@ This keeps well-connected addresses preferred across cold restarts even without 
 
 ## Relay and Coordinator Roles
 
-The `is_relay` and `is_coordinator` fields in announcements are informational only: no hint, join or selection path reads them (David's 20 Oct 2026 #1112 ruling, confirmed 22 Oct 2026, which replaces ADR 0071's community flag tiers). Coordinator and relay assistance comes from the operator tier — peers observed on a direct path from a compiled-in seed listener address — and from `ant-quic`'s deployment-configured bootstrap cache, not from self-assertion.
+The `is_relay` and `is_coordinator` fields in announcements are informational only: no hint, join or selection path reads them (David's 20 Oct 2026 #1112 ruling, confirmed 22 Oct 2026, which replaces ADR 0071's community flag tiers). Coordinator and relay hints in outgoing announcements come from two locally verified tiers: (1) the operator tier — directly connected peers observed on a compiled-in seed listener address matching its pin set — followed by (2) the verified community tier — directly connected peers on globally routable non-seed, non-NAT64/transition addresses for which this node's own `BootstrapCache` holds a fresh Global-scope outbound direct reachability observation matching that exact observed address (`reachable_addresses` + `has_global_direct_reachability()`), ordered deterministically per announcer via salted BLAKE3 hashing. Self-asserted capability flags never qualify a peer.
 
 These roles are set by `ant-quic`'s internal node status. At the top level, `relay_service_enabled` turns MASQUE relay serving on or off (on for a `Full` daemon and off for a `Leaf` daemon unless the x0xd TOML key sets it; #1642).
 
@@ -101,9 +101,9 @@ Operators can opt in to additional `ant-quic` transport behaviour under `[networ
 | `relay_forward_mode` | `"stream"` \| `"hybrid"` | `"stream"` | Sets the MASQUE relay forwarding mode. Any other string fails daemon startup. |
 | `auto_migrate` | bool | `false` | Enables automatic migration from a relayed path to a direct path when direct reachability succeeds. |
 | `standby_relay_failover` | bool | `false` | Enables standby MASQUE relay failover when the active relay degrades. |
-| `nat64_synthesis` | bool | `false` | Enables RFC 7050 / PREF64 NAT64 IPv4-to-IPv6 candidate synthesis on IPv6-only networks. |
+| `nat64_synthesis` | bool | `true` | Enables RFC 7050 / PREF64 NAT64 IPv4-to-IPv6 candidate synthesis on IPv6-only networks (set `false` to opt out). |
 
-All four NAT/relay transport toggles default to their conservative setting (`"stream"` / `false`) until an operator opts in.
+`relay_forward_mode`, `auto_migrate`, and `standby_relay_failover` keep their conservative defaults (`"stream"` / `false`) until an operator opts in, while `nat64_synthesis` defaults to `true` (opt-out) so IPv6-only clients can reach IPv4-only peers over NAT64 automatically.
 
 ## Public-Node Auto-Promotion
 

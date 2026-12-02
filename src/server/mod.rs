@@ -2454,6 +2454,26 @@ async fn serve_with_options_inner(
                             target: "x0x::auto_promote",
                             "auto-promoted Leaf → Full (sustained global direct reachability)"
                         );
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                promote_state.agent.reannounce_identity_lightweight(),
+                            ) => {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => tracing::debug!(
+                                        target: "x0x::auto_promote",
+                                        error = %err,
+                                        "post-promotion identity re-announcement failed"
+                                    ),
+                                    Err(_) => tracing::debug!(
+                                        target: "x0x::auto_promote",
+                                        "post-promotion identity re-announcement timed out"
+                                    ),
+                                }
+                            }
+                        }
                     }
                     x0x::gossip::AutoPromoteTransition::Demote => {
                         if let Some(pubsub) = promote_state.agent.pubsub() {
@@ -2472,6 +2492,26 @@ async fn serve_with_options_inner(
                             target: "x0x::auto_promote",
                             "auto-demoted Full → Leaf (lost global direct reachability)"
                         );
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            res = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                promote_state.agent.reannounce_identity_lightweight(),
+                            ) => {
+                                match res {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(err)) => tracing::debug!(
+                                        target: "x0x::auto_promote",
+                                        error = %err,
+                                        "post-demotion identity re-announcement failed"
+                                    ),
+                                    Err(_) => tracing::debug!(
+                                        target: "x0x::auto_promote",
+                                        "post-demotion identity re-announcement timed out"
+                                    ),
+                                }
+                            }
+                        }
                     }
                     x0x::gossip::AutoPromoteTransition::None => {}
                 }
