@@ -577,46 +577,30 @@ pub(in crate::server) async fn status(
     // state is walked.
     let bandwidth = state.agent.bandwidth_usage().unwrap_or_default();
 
-    // Get external addresses: ant-quic observed + local IPv4/IPv6 discovery.
     let mut external_addrs = Vec::new();
     if let Some(network) = state.agent.network() {
         if let Some(ns) = network.node_status().await {
-            external_addrs = ns.external_addrs.iter().map(|a| a.to_string()).collect();
+            external_addrs = ns
+                .external_addrs
+                .iter()
+                .map(|a| x0x::network::normalize_v4_mapped_addr(*a).to_string())
+                .collect();
 
             let port = ns.local_addr.port();
-
-            // Discover global IPv4 via UDP socket trick (no data sent).
-            if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-                if sock.connect("8.8.8.8:80").is_ok() {
-                    if let Ok(local) = sock.local_addr() {
-                        if let std::net::IpAddr::V4(v4) = local.ip() {
-                            if !v4.is_loopback() && !v4.is_unspecified() {
-                                let addr_str = format!("{v4}:{port}");
-                                if !external_addrs.contains(&addr_str) {
-                                    external_addrs.push(addr_str);
-                                }
-                            }
-                        }
-                    }
+            let bind_is_specific = x0x::is_specific_interface_bind(ns.local_addr);
+            let bind_is_v4_only_wildcard =
+                ns.local_addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+            for addr in x0x::collect_local_interface_addrs(port) {
+                if bind_is_specific && addr.ip() != ns.local_addr.ip() {
+                    continue;
                 }
-            }
-
-            // Discover global IPv6 via UDP socket trick.
-            if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
-                if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
-                    if let Ok(local) = sock.local_addr() {
-                        if let std::net::IpAddr::V6(v6) = local.ip() {
-                            let segs = v6.segments();
-                            let is_global = (segs[0] & 0xffc0) != 0xfe80
-                                && (segs[0] & 0xff00) != 0xfd00
-                                && !v6.is_loopback();
-                            if is_global {
-                                let addr_str = format!("[{v6}]:{port}");
-                                if !external_addrs.contains(&addr_str) {
-                                    external_addrs.push(addr_str);
-                                }
-                            }
-                        }
+                if bind_is_v4_only_wildcard && !addr.is_ipv4() {
+                    continue;
+                }
+                if x0x::is_globally_routable(addr.ip()) {
+                    let addr_str = addr.to_string();
+                    if !external_addrs.contains(&addr_str) {
+                        external_addrs.push(addr_str);
                     }
                 }
             }

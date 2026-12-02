@@ -189,9 +189,9 @@ dependencies = [
 
 [[package]]
 name = "ant-quic"
-version = "0.34.0"
+version = "0.35.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cd6cbac053d6c311969d02496e03a667b5e852461f1650617fc12bc6f36887dc"
+checksum = "43d6602e6a068896467060f620e216fb66fc66ba908cc27d20d0ee1a540c0540"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3372,11 +3372,11 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-coordinator"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f29de051ae8079fa7ac1dc6e99c6828bcc3aaa7522fa226fb639d2f107a7a88"
+checksum = "5e5f351c20a5df088ee57caf06f85a10a610a69cde479dda7dbff1b6b47174ec"
 dependencies = [
- "ant-quic 0.34.0",
+ "ant-quic 0.35.0",
  "anyhow",
  "blake3",
  "bytes",
@@ -3395,9 +3395,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-crdt-sync"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e6538b9348d0c3b831f7337edd706c74b4075482f2c01e5d894675f809bcee5"
+checksum = "f5693e8103eeec72bb2622491e54d6bbda0445242efd1e758195d276af7abca5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3410,9 +3410,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-groups"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e11243feb66fb9c8522a5727bd18ee67cb2884a860940118a864b3a77ab201d"
+checksum = "052dbe6e9c6d08949bda9d590199d2ffb924a74ac02a1f0350e7558714b60fc7"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3423,9 +3423,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-identity"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77f1d776568938d4a9bded7c1635f4c354527093bb6ab0b9c8411532f57e36d5"
+checksum = "b923454ca18b496d9f63809a8fbb8865f19fbaab0ef2c3970616ab7857bb29a3"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3438,9 +3438,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-membership"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "692b78af7e0a777d17b4b31f3b0e6691fb032e89fb0ba0c1984a0cef851714bb"
+checksum = "7a5d7512b43b22902c1f4486d3d6e55d6efe28ffa6ee5ce5a49fdf24c51022aa"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3456,9 +3456,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-presence"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "181c0e737d99bccb4cdb168ef54c0c65852d8fe93286cb43c9354fa5e68ccf37"
+checksum = "195ad1c423dc81c13e8d224855c6b434fdf1cd964d240b2d43b0b3eaa3a767e2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3478,9 +3478,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-pubsub"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccc34cd64d4475170dffb845a45b264ebeb2163d13d6ca172251f6c5019ba821"
+checksum = "5f005d9c91695e4d53e46805e6e5b7029b2fb8a3e576f869426c531455a7e762"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3501,9 +3501,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-rendezvous"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3658a366c7a001430dd3f29d21acfa18d968501c580d763c324c513ad1a705e2"
+checksum = "55896dfb07d24b20941a0501b72438c0ba968943bb58fcd84dc710a5358afa7b"
 dependencies = [
  "anyhow",
  "blake3",
@@ -3517,9 +3517,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-runtime"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af1827f89776360cabe21ffac11a12212a8276c781eba93a9e06bfe3366c0a31"
+checksum = "55ec9aeae16d630fe85271764cabcc31e105376ba116539708f6f5398feea195"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3543,11 +3543,11 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-transport"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0089eb5d0c18a3fcf89b3482e589150ebcc47ebba2bae79a17a44c8de8532d57"
+checksum = "e59e4e7a8c617ba8d7b159ae6c64c194eca292375fba89e72df70253d730c0d6"
 dependencies = [
- "ant-quic 0.34.0",
+ "ant-quic 0.35.0",
  "anyhow",
  "async-trait",
  "bytes",
@@ -3565,9 +3565,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-gossip-types"
-version = "0.7.4"
+version = "0.7.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c009b9ed88aab296b8714b708c824b709f8fda6a3d12afd1bb13820010b3bf74"
+checksum = "d83b24cb7a6672b05055ff83d9540dcee79406161381e19eb4e421200ead59d6"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5359,7 +5359,7 @@ dependencies = [
 name = "x0x"
 version = "0.58.1"
 dependencies = [
- "ant-quic 0.34.0",
+ "ant-quic 0.35.0",
  "anyhow",
  "async-stream",
  "async-trait",

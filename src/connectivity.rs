@@ -207,9 +207,16 @@ fn v6_in_cidr(addr: Ipv6Addr, net: Ipv6Addr, prefix: u8) -> bool {
     (u128::from(addr) & mask) == (u128::from(net) & mask)
 }
 
+fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
 /// Whether `ip` looks like a Cloudflare WARP / full-tunnel-VPN egress address.
 fn is_vpn_egress(ip: IpAddr) -> bool {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => CLOUDFLARE_WARP_V4_RANGES
             .iter()
             .any(|&(net, prefix)| v4_in_cidr(v4, net, prefix)),
@@ -222,7 +229,7 @@ fn is_vpn_egress(ip: IpAddr) -> bool {
 
 /// Whether `ip` is in the RFC 6598 CGNAT range.
 pub(crate) fn is_cgnat(ip: IpAddr) -> bool {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             let (net, prefix) = CGNAT_V4_RANGE;
             v4_in_cidr(v4, net, prefix)
@@ -248,7 +255,7 @@ pub const OBSERVED_PREFIX_V6_MASK: u8 = 48;
 /// prefix.
 #[must_use]
 pub fn mask_observed_prefix(ip: IpAddr) -> Option<String> {
-    match ip {
+    match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             if v4.is_loopback() || v4.is_unspecified() {
                 return None;
@@ -912,5 +919,20 @@ mod tests {
     fn observed_origin_none_for_loopback() {
         assert!(ObservedOrigin::from_observed("127.0.0.1".parse().unwrap(), false).is_none());
         assert!(ObservedOrigin::from_observed("::1".parse().unwrap(), true).is_none());
+        assert!(ObservedOrigin::from_observed("::ffff:127.0.0.1".parse().unwrap(), true).is_none());
+    }
+
+    #[test]
+    fn observed_origin_unwraps_v4_mapped_ipv6_for_cgnat_and_prefix() {
+        let mapped_cgnat =
+            ObservedOrigin::from_observed("::ffff:100.64.5.9".parse().unwrap(), false)
+                .expect("mapped CGNAT masks as v4");
+        assert!(mapped_cgnat.cgnat);
+        assert_eq!(mapped_cgnat.observed_prefix, "100.64.5.0/24");
+
+        let mapped_pub = ObservedOrigin::from_observed("::ffff:8.8.8.8".parse().unwrap(), true)
+            .expect("mapped public v4 masks as v4");
+        assert!(!mapped_pub.cgnat);
+        assert_eq!(mapped_pub.observed_prefix, "8.8.8.0/24");
     }
 }
