@@ -1501,25 +1501,37 @@ pub fn rendezvous_shard_topic_for_agent(agent_id: &identity::AgentId) -> String 
 /// through gossip — they would create dead-end cache entries on remote nodes.
 ///
 /// `IpAddr::is_global()` is nightly-only, so we implement the check manually.
-fn is_globally_routable(ip: std::net::IpAddr) -> bool {
+pub fn is_globally_routable(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
-            !v4.is_private()           // 10/8, 172.16/12, 192.168/16
-                && !v4.is_loopback()   // 127/8
-                && !v4.is_link_local() // 169.254/16
-                && !v4.is_unspecified() // 0.0.0.0
-                && !v4.is_broadcast()  // 255.255.255.255
-                && !v4.is_documentation() // 192.0.2/24, 198.51.100/24, 203.0.113/24
-                // Shared address space (100.64/10, RFC 6598 — CGNAT)
-                && !(v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64)
+            let octets = v4.octets();
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_documentation()
+                && !v4.is_multicast()
+                && octets[0] != 0
+                && octets[0] < 240
+                && !(octets[0] == 100 && (octets[1] & 0xC0) == 64)
+                && !(octets[0] == 198 && (octets[1] & 0xFE) == 18)
+                && !(octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_globally_routable(std::net::IpAddr::V4(v4));
+            }
             let segs = v6.segments();
-            !v6.is_loopback()                         // ::1
-                && !v6.is_unspecified()               // ::
-                && (segs[0] & 0xffc0) != 0xfe80       // link-local fe80::/10
-                && (segs[0] & 0xfe00) != 0xfc00       // unique-local fc00::/7 (incl. fd00::/8)
-                && (segs[0] & 0xfff0) != 0xfec0 // deprecated site-local fec0::/10
+            // 2001:db8::/32 (documentation) is accepted on purpose: unit
+            // tests use it as the stand-in for a global IPv6 address.
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (segs[0] & 0xffc0) != 0xfe80
+                && (segs[0] & 0xfe00) != 0xfc00
+                && (segs[0] & 0xfff0) != 0xfec0
+                && !(segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
         }
     }
 }
@@ -1545,6 +1557,7 @@ where
 {
     addresses
         .into_iter()
+        .map(network::normalize_v4_mapped_addr)
         .filter(|addr| is_publicly_advertisable(*addr))
         .collect()
 }
@@ -1553,16 +1566,20 @@ fn is_local_discovery_addr(addr: std::net::SocketAddr) -> bool {
     if addr.port() == 0 {
         return false;
     }
-    match addr.ip() {
+    match network::normalize_v4_mapped_addr(addr).ip() {
         std::net::IpAddr::V4(v4) => {
             !v4.is_unspecified()
                 && !v4.is_broadcast()
                 && !v4.is_documentation()
                 && !v4.is_link_local()
+                && !v4.is_multicast()
         }
         std::net::IpAddr::V6(v6) => {
             let segs = v6.segments();
-            !v6.is_unspecified() && (segs[0] & 0xffc0) != 0xfe80 && (segs[0] & 0xfff0) != 0xfec0
+            !v6.is_unspecified()
+                && !v6.is_multicast()
+                && (segs[0] & 0xffc0) != 0xfe80
+                && (segs[0] & 0xfff0) != 0xfec0
         }
     }
 }
@@ -1658,22 +1675,28 @@ fn rank_local_interface_addrs(
         v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64
     }
 
+    fn is_ula(v6: std::net::Ipv6Addr) -> bool {
+        (v6.segments()[0] & 0xfe00) == 0xfc00
+    }
+
     fn addr_priority(ip: std::net::IpAddr) -> u8 {
         match ip {
-            std::net::IpAddr::V4(v4) => {
-                if is_globally_routable(std::net::IpAddr::V4(v4)) {
-                    0
-                } else if is_cgnat(v4) {
-                    1
-                } else {
-                    2
-                }
-            }
             std::net::IpAddr::V6(v6) => {
                 if is_globally_routable(std::net::IpAddr::V6(v6)) {
-                    3
+                    0
+                } else if is_ula(v6) {
+                    2
                 } else {
                     4
+                }
+            }
+            std::net::IpAddr::V4(v4) => {
+                if is_globally_routable(std::net::IpAddr::V4(v4)) {
+                    1
+                } else if is_cgnat(v4) {
+                    3
+                } else {
+                    2
                 }
             }
         }
@@ -1681,8 +1704,14 @@ fn rank_local_interface_addrs(
 
     let mut ranked = Vec::new();
 
-    for ip in ips {
-        if ip.is_unspecified() || ip.is_loopback() {
+    for raw_ip in ips {
+        let ip = match raw_ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            other => other,
+        };
+        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
             continue;
         }
 
@@ -1708,7 +1737,15 @@ fn rank_local_interface_addrs(
         }
     }
 
-    ranked.sort_by_key(|(priority, addr)| (*priority, addr.is_ipv6()));
+    ranked.sort_by_key(|(priority, addr)| (*priority, addr.is_ipv4()));
+    // Callers cap the list at MAX_DISCOVERED_MACHINE_ADDRESSES; a host with
+    // many temporary IPv6 addresses must not push its public IPv4 past it.
+    if ranked.first().is_some_and(|(priority, _)| *priority == 0) {
+        if let Some(pos) = ranked.iter().position(|(priority, _)| *priority == 1) {
+            let first_v4 = ranked.remove(pos);
+            ranked.insert(1, first_v4);
+        }
+    }
     ranked.into_iter().map(|(_, addr)| addr).collect()
 }
 
@@ -1757,8 +1794,75 @@ fn filter_bind_dialable_hints(
             }
             dialable
         }
+        // #650: an IPv4 wildcard socket is not dual-stack, so it cannot
+        // serve IPv6 hints. Unmap `::ffff:a.b.c.d` first: it is IPv4.
+        Some(bind) if bind.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) => hints
+            .into_iter()
+            .map(network::normalize_v4_mapped_addr)
+            .filter(std::net::SocketAddr::is_ipv4)
+            .collect(),
         _ => hints,
     }
+}
+
+/// Overall budget for one `connect_to_agent` call. `/direct/connect` wraps
+/// the call in a 60 s timeout; this leaves headroom inside it.
+const CONNECT_TO_AGENT_OVERALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// Time kept back for the coordinated dial (Step 5): earlier stages must not
+/// starve the only stage that can hole-punch or relay.
+const CONNECT_TO_AGENT_STEP5_RESERVE: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Timeout for one pre-Step-5 connect stage: `want`, capped so that
+/// [`CONNECT_TO_AGENT_STEP5_RESERVE`] stays available. `None` when the
+/// reserve is already reached.
+fn connect_stage_budget(
+    remaining: std::time::Duration,
+    want: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let available = remaining.checked_sub(CONNECT_TO_AGENT_STEP5_RESERVE)?;
+    let budget = want.min(available);
+    (!budget.is_zero()).then_some(budget)
+}
+
+/// Address hints for presence beacon metadata: observed external addresses
+/// plus bind-dialable interface hints on the bound port. Beacons propagate
+/// over global gossip, so only globally advertisable addresses survive; LAN
+/// discovery is ant-quic's mDNS job. `None` when the node has no status yet.
+async fn collect_presence_addr_hints(net: &network::NetworkNode) -> Option<Vec<String>> {
+    let status = net.node_status().await?;
+    let bound_addr = net.bound_addr().await.or_else(|| net.local_addr());
+    let bound_port = bound_addr.map(|a| a.port());
+    Some(build_presence_addr_hints(
+        status.external_addrs,
+        bound_port,
+        |port| bind_dialable_interface_hints(bound_addr, port),
+    ))
+}
+
+/// Pure core of [`collect_presence_addr_hints`]. Interface hints are added
+/// only when the bound port is known: a guessed port would advertise a dead
+/// endpoint.
+fn build_presence_addr_hints(
+    external_addrs: Vec<std::net::SocketAddr>,
+    bound_port: Option<u16>,
+    interface_hints: impl FnOnce(u16) -> Vec<std::net::SocketAddr>,
+) -> Vec<String> {
+    let mut hints: Vec<std::net::SocketAddr> = Vec::new();
+    let interface = bound_port
+        .filter(|&port| port > 0)
+        .map(interface_hints)
+        .unwrap_or_default();
+    for addr in external_addrs
+        .into_iter()
+        .chain(interface)
+        .map(network::normalize_v4_mapped_addr)
+    {
+        if is_publicly_advertisable(addr) && !hints.contains(&addr) {
+            hints.push(addr);
+        }
+    }
+    hints.into_iter().map(|a| a.to_string()).collect()
 }
 
 fn is_cgnat_v4(v4: std::net::Ipv4Addr) -> bool {
@@ -1771,36 +1875,81 @@ fn same_v4_24(a: std::net::Ipv4Addr, b: std::net::Ipv4Addr) -> bool {
     a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
 }
 
-fn local_direct_probe_priority(
-    addr: std::net::SocketAddr,
-    local_v4s: &[std::net::Ipv4Addr],
-) -> Option<u8> {
-    let std::net::IpAddr::V4(v4) = addr.ip() else {
-        return None;
-    };
-    if addr.port() == 0 || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
-        return None;
-    }
-    if local_v4s.iter().any(|local| same_v4_24(*local, v4)) {
-        return Some(0);
-    }
-    if v4.is_private() {
-        return Some(1);
-    }
-    if is_cgnat_v4(v4) {
-        return Some(2);
-    }
-    None
+fn same_v6_64(a: std::net::Ipv6Addr, b: std::net::Ipv6Addr) -> bool {
+    let a = a.segments();
+    let b = b.segments();
+    a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3]
 }
 
+fn local_direct_probe_priority_with_ips(
+    addr: std::net::SocketAddr,
+    local_v4s: &[std::net::Ipv4Addr],
+    local_v6s: &[std::net::Ipv6Addr],
+) -> Option<u8> {
+    let addr = network::normalize_v4_mapped_addr(addr);
+    if addr.port() == 0 {
+        return None;
+    }
+    match addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                return None;
+            }
+            if local_v4s.iter().any(|local| same_v4_24(*local, v4)) {
+                return Some(0);
+            }
+            if v4.is_private() {
+                return Some(1);
+            }
+            if is_cgnat_v4(v4) {
+                return Some(2);
+            }
+            None
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || is_link_local {
+                return None;
+            }
+            if local_v6s.iter().any(|local| same_v6_64(*local, v6)) {
+                return Some(0);
+            }
+            // A ULA is site-scoped by its /48: a foreign ULA site is not
+            // reachable on the local link.
+            if is_ula
+                && local_v6s
+                    .iter()
+                    .any(|local| local.segments()[..3] == v6.segments()[..3])
+            {
+                return Some(1);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
 fn local_direct_probe_addrs_with_local_v4s(
     addresses: &[std::net::SocketAddr],
     local_v4s: &[std::net::Ipv4Addr],
 ) -> Vec<std::net::SocketAddr> {
+    local_direct_probe_addrs_with_local_ips(addresses, local_v4s, &[])
+}
+
+fn local_direct_probe_addrs_with_local_ips(
+    addresses: &[std::net::SocketAddr],
+    local_v4s: &[std::net::Ipv4Addr],
+    local_v6s: &[std::net::Ipv6Addr],
+) -> Vec<std::net::SocketAddr> {
     let mut ranked = addresses
         .iter()
         .copied()
-        .filter_map(|addr| local_direct_probe_priority(addr, local_v4s).map(|rank| (rank, addr)))
+        .filter_map(|addr| {
+            local_direct_probe_priority_with_ips(addr, local_v4s, local_v6s)
+                .map(|rank| (rank, network::normalize_v4_mapped_addr(addr)))
+        })
         .collect::<Vec<_>>();
     ranked.sort_by_key(|(rank, addr)| (*rank, *addr));
     ranked.dedup_by_key(|(_, addr)| *addr);
@@ -1808,14 +1957,15 @@ fn local_direct_probe_addrs_with_local_v4s(
 }
 
 fn local_direct_probe_addrs(addresses: &[std::net::SocketAddr]) -> Vec<std::net::SocketAddr> {
-    let local_v4s = collect_local_interface_addrs(0)
-        .into_iter()
-        .filter_map(|addr| match addr.ip() {
-            std::net::IpAddr::V4(v4) => Some(v4),
-            std::net::IpAddr::V6(_) => None,
-        })
-        .collect::<Vec<_>>();
-    local_direct_probe_addrs_with_local_v4s(addresses, &local_v4s)
+    let mut local_v4s = Vec::new();
+    let mut local_v6s = Vec::new();
+    for addr in collect_local_interface_addrs(0) {
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) => local_v4s.push(v4),
+            std::net::IpAddr::V6(v6) => local_v6s.push(v6),
+        }
+    }
+    local_direct_probe_addrs_with_local_ips(addresses, &local_v4s, &local_v6s)
 }
 
 /// Outcome of [`Agent::route_enrolled_owner_sync`] (#1040).
@@ -6701,44 +6851,15 @@ impl HeartbeatContext {
             },
         };
 
-        // Detect global IPv6 address locally (ant-quic currently only
-        // reports IPv4 via OBSERVED_ADDRESS). Uses UDP connect trick —
-        // no data is sent, the OS routing table resolves our source addr.
-        //
-        // For locally-probed addresses (IPv6 and LAN IPv4), use the actual
-        // bound port from the QUIC endpoint — NOT the first external address
-        // port (which is NAT-mapped) and NOT the config bind port (which may
-        // be 0 for OS-assigned ports).
+        // ant-quic reports only observed addresses, so add local interface
+        // addresses (including global IPv6). They use the bound QUIC port:
+        // the first external port is NAT-mapped and the config bind port
+        // may be 0 for OS-assigned ports.
         let bound_addr = self.network.bound_addr().await;
         let bind_port = bound_addr.map(|a| a.port()).unwrap_or(5483);
-        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
-            if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let std::net::IpAddr::V6(v6) = local.ip() {
-                        let segs = v6.segments();
-                        let is_global = (segs[0] & 0xffc0) != 0xfe80
-                            && (segs[0] & 0xff00) != 0xfd00
-                            && !v6.is_loopback();
-                        if is_global {
-                            let v6_addr =
-                                std::net::SocketAddr::new(std::net::IpAddr::V6(v6), bind_port);
-                            // #650: the probe reports the default-route
-                            // source address — a guess, not an observation.
-                            // A listener bound to one specific interface
-                            // cannot serve it; keep it only when it IS the
-                            // bind.
-                            let bind_allows = bound_addr.is_none_or(|b| {
-                                !is_specific_interface_bind(b) || b.ip() == v6_addr.ip()
-                            });
-                            if bind_allows && !addresses.contains(&v6_addr) {
-                                addresses.push(v6_addr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // #650: interface hints are guesses, not observations. A listener
+        // bound to one interface cannot serve another, and an IPv4 wildcard
+        // bind cannot serve IPv6.
         for addr in bind_dialable_interface_hints(bound_addr, bind_port) {
             if !addresses.contains(&addr) {
                 addresses.push(addr);
@@ -10082,7 +10203,7 @@ impl Agent {
             };
         }
 
-        if info.addresses.is_empty() {
+        if info.addresses.is_empty() && agent.machine_id.0 == [0u8; 32] {
             tracing::info!(
                 target: "x0x::connect",
                 stage = "connect_to_agent",
@@ -10095,9 +10216,18 @@ impl Agent {
             return Ok(connectivity::ConnectOutcome::Unreachable);
         }
 
-        let dial_timeout = std::time::Duration::from_secs(8);
+        let dial_timeout = std::time::Duration::from_secs(15);
         let local_probe_timeout = std::time::Duration::from_secs(3);
+        let direct_addr_timeout = std::time::Duration::from_secs(5);
+        let overall_deadline = call_start + CONNECT_TO_AGENT_OVERALL_BUDGET;
+        let remaining = || overall_deadline.saturating_duration_since(std::time::Instant::now());
         let direct_probe_addrs = local_direct_probe_addrs(&info.addresses);
+
+        // Seed target coordinator hints before peer-authenticated dialing so
+        // Step 3's fallback ladder can immediately pick a mutual coordinator.
+        let coord_resolved_any = self
+            .seed_reachable_via_coordinators(network, &info.reachable_via, &agent_prefix)
+            .await;
 
         // Agent cards minted for a local dogfood run often contain both
         // reachable LAN IPv4 hints and globally-scoped IPv6/Tailscale hints
@@ -10107,9 +10237,13 @@ impl Agent {
         let peer_id_hint =
             (agent.machine_id.0 != [0u8; 32]).then_some(ant_quic::PeerId(agent.machine_id.0));
         for addr in &direct_probe_addrs {
+            let family = if addr.is_ipv4() { "v4" } else { "v6" };
+            let Some(probe_timeout) = connect_stage_budget(remaining(), local_probe_timeout) else {
+                break;
+            };
             if let Some(peer_id_hint) = peer_id_hint {
                 match tokio::time::timeout(
-                    local_probe_timeout,
+                    probe_timeout,
                     network.connect_peer_with_addrs(peer_id_hint, vec![*addr]),
                 )
                 .await
@@ -10136,7 +10270,7 @@ impl Agent {
                             strategy = "local_direct_first",
                             outcome = "direct",
                             selected_addr = %selected_addr,
-                            family = "v4",
+                            family = if selected_addr.is_ipv4() { "v4" } else { "v6" },
                             dur_ms = call_start.elapsed().as_millis() as u64,
                             "local peer-authenticated dial succeeded"
                         );
@@ -10170,13 +10304,17 @@ impl Agent {
                             %agent_prefix,
                             strategy = "local_direct_first",
                             %addr,
-                            timeout_s = local_probe_timeout.as_secs(),
+                            timeout_s = probe_timeout.as_secs(),
                             "local peer-authenticated dial timed out; trying verified raw-address fallback"
                         );
                     }
                 }
 
-                match tokio::time::timeout(local_probe_timeout, network.connect_addr(*addr)).await {
+                let Some(probe_timeout) = connect_stage_budget(remaining(), local_probe_timeout)
+                else {
+                    break;
+                };
+                match tokio::time::timeout(probe_timeout, network.connect_addr(*addr)).await {
                     Ok(Ok(connected_peer_id)) if connected_peer_id == peer_id_hint => {
                         let real_machine_id = identity::MachineId(connected_peer_id.0);
                         if let Some(ref bc) = self.bootstrap_cache {
@@ -10197,7 +10335,7 @@ impl Agent {
                             strategy = "local_direct_raw_fallback",
                             outcome = "direct",
                             selected_addr = %addr,
-                            family = "v4",
+                            family,
                             dur_ms = call_start.elapsed().as_millis() as u64,
                             "verified local raw-address fallback succeeded"
                         );
@@ -10230,13 +10368,13 @@ impl Agent {
                             %agent_prefix,
                             strategy = "local_direct_raw_fallback",
                             %addr,
-                            timeout_s = local_probe_timeout.as_secs(),
+                            timeout_s = probe_timeout.as_secs(),
                             "verified local raw-address fallback timed out"
                         );
                     }
                 }
             } else {
-                match tokio::time::timeout(local_probe_timeout, network.connect_addr(*addr)).await {
+                match tokio::time::timeout(probe_timeout, network.connect_addr(*addr)).await {
                     Ok(Ok(connected_peer_id)) => {
                         let real_machine_id = identity::MachineId(connected_peer_id.0);
                         if let Some(ref bc) = self.bootstrap_cache {
@@ -10257,7 +10395,7 @@ impl Agent {
                             strategy = "local_direct_first",
                             outcome = "direct",
                             selected_addr = %addr,
-                            family = "v4",
+                            family,
                             dur_ms = call_start.elapsed().as_millis() as u64,
                             "local direct dial succeeded"
                         );
@@ -10279,7 +10417,7 @@ impl Agent {
                             %agent_prefix,
                             strategy = "local_direct_first",
                             %addr,
-                            timeout_s = local_probe_timeout.as_secs(),
+                            timeout_s = probe_timeout.as_secs(),
                             "local direct dial timed out"
                         );
                     }
@@ -10290,7 +10428,8 @@ impl Agent {
         // 3. If we know the peer's machine ID, prefer a peer-authenticated dial
         //    with explicit address hints first. This is more reliable for agent
         //    cards and other out-of-band discoveries than a raw address dial.
-        if agent.machine_id.0 != [0u8; 32] {
+        let step3_timeout = connect_stage_budget(remaining(), dial_timeout);
+        if let (true, Some(step3_timeout)) = (agent.machine_id.0 != [0u8; 32], step3_timeout) {
             let peer_id_hint = ant_quic::PeerId(agent.machine_id.0);
             self.seed_transport_peer_hints_for_target(network, &agent)
                 .await
@@ -10301,7 +10440,7 @@ impl Agent {
                 })?;
 
             match tokio::time::timeout(
-                dial_timeout,
+                step3_timeout,
                 network.connect_peer_with_addrs(peer_id_hint, info.addresses.clone()),
             )
             .await
@@ -10347,7 +10486,7 @@ impl Agent {
                         target: "x0x::connect",
                         %agent_prefix,
                         strategy = "hinted_peer",
-                        timeout_s = dial_timeout.as_secs(),
+                        timeout_s = step3_timeout.as_secs(),
                         "hinted peer dial timed out"
                     );
                 }
@@ -10362,7 +10501,17 @@ impl Agent {
                 if direct_probe_addrs.contains(addr) {
                     continue;
                 }
-                match tokio::time::timeout(dial_timeout, network.connect_addr(*addr)).await {
+                let Some(addr_timeout) = connect_stage_budget(remaining(), direct_addr_timeout)
+                else {
+                    tracing::debug!(
+                        target: "x0x::connect",
+                        %agent_prefix,
+                        strategy = "direct_per_addr",
+                        "direct probe budget spent; keeping the coordinated-dial reserve"
+                    );
+                    break;
+                };
+                match tokio::time::timeout(addr_timeout, network.connect_addr(*addr)).await {
                     Ok(Ok(connected_peer_id)) => {
                         // Use the real PeerId from the QUIC handshake (may differ
                         // from a zeroed placeholder in the discovery cache).
@@ -10435,7 +10584,7 @@ impl Agent {
                             %agent_prefix,
                             strategy = "direct_per_addr",
                             %addr,
-                            timeout_s = dial_timeout.as_secs(),
+                            timeout_s = addr_timeout.as_secs(),
                             "direct dial timed out"
                         );
                     }
@@ -10458,37 +10607,11 @@ impl Agent {
             // target that needs coordination but names no live coordinator
             // counts as none_available.
             let bootstrap_ips = bootstrap_ip_set();
-            let mut coord_resolved_any = false;
             for coord in &info.reachable_via {
                 self.selection_skew.record(
                     classify_relay_choice(&self.machine_discovery_cache, &bootstrap_ips, coord)
                         .await,
                 );
-                if let Some(coord_machine) = self
-                    .machine_discovery_cache
-                    .read()
-                    .await
-                    .get(coord)
-                    .cloned()
-                {
-                    coord_resolved_any = true;
-                    let coord_peer = ant_quic::PeerId(coord_machine.machine_id.0);
-                    let coord_addrs = coord_machine.addresses.clone();
-                    if !coord_addrs.is_empty() {
-                        if let Err(e) = network
-                            .upsert_peer_hints(coord_peer, coord_addrs, None)
-                            .await
-                        {
-                            tracing::debug!(
-                                target: "x0x::connect",
-                                %agent_prefix,
-                                coord_prefix = %network::hex_prefix(&coord.0, 4),
-                                error = %e,
-                                "failed to seed coordinator hints from reachable_via"
-                            );
-                        }
-                    }
-                }
             }
             if !coord_resolved_any {
                 // Needs coordination but no live coordinator resolved
@@ -10609,6 +10732,54 @@ impl Agent {
     ///
     /// Returns an error only for internal failures. Connectivity failures are
     /// reported as [`connectivity::ConnectOutcome::Unreachable`].
+    /// Seed transport hints for the coordinators a target names in
+    /// `reachable_via`. Returns whether any named coordinator is known.
+    async fn seed_reachable_via_coordinators(
+        &self,
+        network: &network::NetworkNode,
+        reachable_via: &[identity::MachineId],
+        agent_prefix: &str,
+    ) -> bool {
+        let mut resolved_any = false;
+        for coord in reachable_via {
+            let coord_machine = {
+                self.machine_discovery_cache
+                    .read()
+                    .await
+                    .get(coord)
+                    .cloned()
+            };
+            let Some(coord_machine) = coord_machine else {
+                continue;
+            };
+            resolved_any = true;
+            if coord_machine.addresses.is_empty() {
+                continue;
+            }
+            let coord_caps = ant_quic::bootstrap_cache::PeerCapabilities {
+                supports_coordination: true,
+                ..Default::default()
+            };
+            if let Err(e) = network
+                .upsert_peer_hints(
+                    ant_quic::PeerId(coord_machine.machine_id.0),
+                    coord_machine.addresses,
+                    Some(coord_caps),
+                )
+                .await
+            {
+                tracing::debug!(
+                    target: "x0x::connect",
+                    %agent_prefix,
+                    coord_prefix = %network::hex_prefix(&coord.0, 4),
+                    error = %e,
+                    "failed to seed coordinator hints from reachable_via"
+                );
+            }
+        }
+        resolved_any
+    }
+
     pub async fn connect_to_machine(
         &self,
         machine_id: &identity::MachineId,
@@ -15630,14 +15801,10 @@ impl Agent {
         } else {
             self.announcement_addresses()
         };
-        // Detect addresses locally via UDP socket tricks.
-        // ant-quic discovers public IPv4 via OBSERVED_ADDRESS from peers.
-        // IPv6 is globally routable (no NAT), so we probe locally.
-        //
-        // For locally-probed addresses (IPv6 and LAN IPv4), use the actual
-        // bound port from the QUIC endpoint — NOT the first external address
-        // port (which is NAT-mapped) and NOT the config bind port (which may
-        // be 0 for OS-assigned ports).
+        // ant-quic discovers public addresses via OBSERVED_ADDRESS from
+        // peers; add local interface addresses (including global IPv6) on
+        // the bound QUIC port. The first external port is NAT-mapped and the
+        // config bind port may be 0 for OS-assigned ports.
         let bound_addr = if let Some(network) = self.network.as_ref() {
             network.bound_addr().await
         } else {
@@ -15645,33 +15812,9 @@ impl Agent {
         };
         let bind_port = bound_addr.map(|a| a.port()).unwrap_or(5483);
 
-        // IPv6 probe
-        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
-            if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let std::net::IpAddr::V6(v6) = local.ip() {
-                        let segs = v6.segments();
-                        let is_global = (segs[0] & 0xffc0) != 0xfe80
-                            && (segs[0] & 0xff00) != 0xfd00
-                            && !v6.is_loopback();
-                        if is_global {
-                            let v6_addr =
-                                std::net::SocketAddr::new(std::net::IpAddr::V6(v6), bind_port);
-                            // #650: same rule as the heartbeat announce — the
-                            // probe is a guess, and a specifically bound
-                            // listener cannot serve a different interface.
-                            let bind_allows = bound_addr.is_none_or(|b| {
-                                !is_specific_interface_bind(b) || b.ip() == v6_addr.ip()
-                            });
-                            if bind_allows && !addresses.contains(&v6_addr) {
-                                addresses.push(v6_addr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        // #650: interface hints are guesses, not observations. A listener
+        // bound to one interface cannot serve another, and an IPv4 wildcard
+        // bind cannot serve IPv6.
         for addr in bind_dialable_interface_hints(bound_addr, bind_port) {
             if !addresses.contains(&addr) {
                 addresses.push(addr);
@@ -16419,6 +16562,7 @@ impl Agent {
             // without bound (see ANNOUNCEMENT_AUTO_CONNECT_RETRY_COOLDOWN).
             let mut auto_connect_attempts =
                 std::collections::HashMap::<identity::AgentId, tokio::time::Instant>::new();
+            let auto_connect_sem = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
 
             let mut seen_identity_payloads: std::collections::HashMap<
                 blake3::Hash,
@@ -17485,48 +17629,77 @@ impl Agent {
                         // record an attempt) while the tombstone is live.
                         let suppressed = net.is_reconnect_suppressed(announcement.machine_id.0);
                         let connected = net.is_connected(&ant_peer).await;
-                        if announcement_should_auto_connect(suppressed, connected) {
-                            auto_connect_attempts
-                                .insert(announcement.agent_id, tokio::time::Instant::now());
-                            let net = std::sync::Arc::clone(net);
-                            let addresses = auto_connect_addresses.clone();
-                            let target_machine = announcement.machine_id;
-                            tokio::spawn(async move {
-                                // #398: dial by PeerId, not by address. The
-                                // announcement carries the target's machine id
-                                // (= ant-quic PeerId); an address-only dial
-                                // skips ant-quic's HolePunching and Relay
-                                // stages entirely ("hole-punch requires the
-                                // target's PeerId"), which left NATed
-                                // desktop↔desktop pairs permanently
-                                // unreachable while this loop re-dialled their
-                                // private addresses forever. `connect_peer_with_addrs`
-                                // still passes the #292 dial gate and errors
-                                // on identity mismatch.
-                                match net
-                                    .connect_peer_with_addrs(
-                                        ant_quic::PeerId(target_machine.0),
-                                        addresses.clone(),
+                        let should_dial = announcement_should_auto_connect(suppressed, connected)
+                            && {
+                                let connected_count = net.connected_peers().await.len();
+                                let cap = net.effective_max_connections();
+                                let within_cap =
+                                    auto_connect_within_pool_cap(connected_count, cap);
+                                if !within_cap {
+                                    tracing::debug!(
+                                        target: "x0x::connect",
+                                        peer_id_prefix = %network::hex_prefix(&announcement.machine_id.0, 4),
+                                        connected_count,
+                                        cap,
+                                        "skipping announcement auto-connect: connection pool is full",
+                                    );
+                                }
+                                within_cap
+                            };
+                        if should_dial {
+                            if let Ok(permit) =
+                                std::sync::Arc::clone(&auto_connect_sem).try_acquire_owned()
+                            {
+                                auto_connect_attempts
+                                    .insert(announcement.agent_id, tokio::time::Instant::now());
+                                let net = std::sync::Arc::clone(net);
+                                let addresses = auto_connect_addresses.clone();
+                                let target_machine = announcement.machine_id;
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    // #398: dial by PeerId, not by address. The
+                                    // announcement carries the target's machine
+                                    // id (= ant-quic PeerId); an address-only
+                                    // dial skips ant-quic's HolePunching and
+                                    // Relay stages ("hole-punch requires the
+                                    // target's PeerId"), which left NATed
+                                    // desktop↔desktop pairs unreachable while
+                                    // this loop re-dialled private addresses.
+                                    // `connect_peer_with_addrs` still passes the
+                                    // #292 dial gate and errors on identity
+                                    // mismatch.
+                                    match tokio::time::timeout(
+                                        std::time::Duration::from_secs(20),
+                                        net.connect_peer_with_addrs(
+                                            ant_quic::PeerId(target_machine.0),
+                                            addresses.clone(),
+                                        ),
                                     )
                                     .await
-                                {
-                                    Ok((addr, _)) => {
-                                        tracing::info!(
-                                            "Auto-connected to discovered agent at {addr}",
-                                        );
-                                        return;
+                                    {
+                                        Ok(Ok((addr, _))) => {
+                                            tracing::info!(
+                                                "Auto-connected to discovered agent at {addr}",
+                                            );
+                                            return;
+                                        }
+                                        Ok(Err(e)) => {
+                                            tracing::debug!(
+                                                "Auto-connect via peer-authenticated dial failed: {e}",
+                                            );
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!(
+                                                "Auto-connect timed out after 20s",
+                                            );
+                                        }
                                     }
-                                    Err(e) => {
-                                        tracing::debug!(
-                                            "Auto-connect via peer-authenticated dial failed: {e}",
-                                        );
-                                    }
-                                }
-                                tracing::debug!(
-                                    "Auto-connect failed across all {} candidate addresses",
-                                    addresses.len(),
-                                );
-                            });
+                                    tracing::debug!(
+                                        "Auto-connect failed across all {} candidate addresses",
+                                        addresses.len(),
+                                    );
+                                });
+                            }
                         } else if suppressed {
                             tracing::debug!(
                                 target: "x0x::connect",
@@ -17981,6 +18154,11 @@ impl Agent {
                             .manager()
                             .replace_broadcast_peers(broadcast_peers)
                             .await;
+                        if let Some(ref net) = network_clone {
+                            if let Some(hints) = collect_presence_addr_hints(net).await {
+                                pw_clone.manager().set_addr_hints(hints).await;
+                            }
+                        }
                         let broadcast_peer_count = pw_clone.manager().broadcast_peer_count().await;
                         tracing::info!(
                             active_view_count,
@@ -17992,20 +18170,8 @@ impl Agent {
                 });
             }
 
-            // Populate address hints from network status for beacon metadata.
-            //
-            // Presence beacons propagate over global gossip — filter to only
-            // globally-advertisable addresses. LAN discovery is ant-quic's
-            // mDNS job, not ours. Also exclude `status.local_addr` which is
-            // typically the wildcard `[::]:5483` and never a dialable target.
             if let Some(ref net) = self.network {
-                if let Some(status) = net.node_status().await {
-                    let hints: Vec<String> = status
-                        .external_addrs
-                        .iter()
-                        .filter(|a| is_publicly_advertisable(**a))
-                        .map(|a| a.to_string())
-                        .collect();
+                if let Some(hints) = collect_presence_addr_hints(net).await {
                     pw.manager().set_addr_hints(hints).await;
                 }
             }
@@ -18971,44 +19137,44 @@ impl Agent {
             return (Vec::new(), Vec::new());
         }
 
-        let handles: Vec<_> = peers
-            .iter()
-            .map(|peer| {
-                let net = network.clone();
-                let peer_id = peer.peer_id;
-                let stop = stop.clone();
-                tokio::spawn(async move {
-                    tracing::debug!("Connecting to cached peer: {:?}", peer_id);
-                    // x0x#1321: shutdown can begin after the parent's check.
-                    // Then the dial does not start, and a running one stops.
-                    let dialled = tokio::select! {
-                        biased;
-                        () = stop.cancelled() => return Err(peer_id),
-                        dialled = timeout(CONNECT_TIMEOUT, net.connect_cached_peer(peer_id)) => dialled,
-                    };
-                    match dialled {
-                        Ok(Ok(addr)) => {
-                            tracing::info!("Connected to cached peer {:?} at {}", peer_id, addr);
-                            Ok((addr, peer_id))
-                        }
-                        Ok(Err(e)) => {
-                            tracing::warn!("Failed to connect to cached peer {:?}: {}", peer_id, e);
-                            Err(peer_id)
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "Connection to cached peer {:?} timed out after {}s",
-                                peer_id,
-                                CONNECT_TIMEOUT.as_secs()
-                            );
-                            Err(peer_id)
-                        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for peer in peers {
+            let net = network.clone();
+            let peer_id = peer.peer_id;
+            let stop = stop.clone();
+            tasks.spawn(async move {
+                tracing::debug!("Connecting to cached peer: {:?}", peer_id);
+                // x0x#1321: shutdown can begin after the parent's check.
+                // Then the dial does not start, and a running one stops.
+                let dialled = tokio::select! {
+                    biased;
+                    () = stop.cancelled() => return Err(peer_id),
+                    dialled = timeout(CONNECT_TIMEOUT, net.connect_cached_peer(peer_id)) => dialled,
+                };
+                match dialled {
+                    Ok(Ok(addr)) => {
+                        tracing::info!("Connected to cached peer {:?} at {}", peer_id, addr);
+                        Ok((addr, peer_id))
                     }
-                })
-            })
-            .collect();
+                    Ok(Err(e)) => {
+                        tracing::warn!("Failed to connect to cached peer {:?}: {}", peer_id, e);
+                        Err(peer_id)
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "Connection to cached peer {:?} timed out after {}s",
+                            peer_id,
+                            CONNECT_TIMEOUT.as_secs()
+                        );
+                        Err(peer_id)
+                    }
+                }
+            });
+        }
 
-        Self::collect_join_dials(handles, stop).await
+        // NATed cached peers can need 4-8 s for a hole-punch or relay; a short
+        // grace after the first success would abort them.
+        Self::collect_join_dials_with_grace(tasks, stop, Some(Duration::from_secs(10))).await
     }
 
     /// Connect to multiple peers in parallel, returning (succeeded, failed).
@@ -24449,6 +24615,33 @@ impl Agent {
         Ok(())
     }
 
+    async fn collect_announcement_addresses(&self) -> Vec<std::net::SocketAddr> {
+        let Some(network) = self.network.as_ref() else {
+            return Vec::new();
+        };
+        let allow_local_scope = allow_local_discovery_addresses(network.config());
+        let mut addresses = match network.node_status().await {
+            Some(status) if !status.external_addrs.is_empty() => status
+                .external_addrs
+                .into_iter()
+                .map(network::normalize_v4_mapped_addr)
+                .collect(),
+            _ => match network.routable_addr().await {
+                Some(addr) => vec![network::normalize_v4_mapped_addr(addr)],
+                None => Vec::new(),
+            },
+        };
+        let bound_addr = network.bound_addr().await.or_else(|| network.local_addr());
+        if let Some(port) = bound_addr.map(|a| a.port()).filter(|&p| p > 0) {
+            for addr in bind_dialable_interface_hints(bound_addr, port) {
+                if !addresses.contains(&addr) {
+                    addresses.push(addr);
+                }
+            }
+        }
+        filter_discovery_announcement_addrs(addresses, allow_local_scope)
+    }
+
     /// Publish a rendezvous `ProviderSummary` for this agent.
     ///
     /// Enables global findability across gossip overlay partitions.  Seekers
@@ -24488,7 +24681,7 @@ impl Agent {
         })?;
 
         let peer_id = runtime.peer_id();
-        let addresses = self.announcement_addresses();
+        let addresses = self.collect_announcement_addresses().await;
         let addr_bytes = bincode::serialize(&addresses).map_err(|e| {
             error::IdentityError::Serialization(format!(
                 "failed to serialize addresses for rendezvous: {e}"
@@ -25197,6 +25390,13 @@ const RECONNECT_FAILURE_COOLDOWN: std::time::Duration = std::time::Duration::fro
 /// the security invariant is unit-testable independently of the gossip stack.
 fn announcement_should_auto_connect(reconnect_suppressed: bool, already_connected: bool) -> bool {
     !reconnect_suppressed && !already_connected
+}
+
+/// Whether an announcement auto-connect fits in the connection pool. `cap`
+/// is [`network::NetworkNode::effective_max_connections`], so a configured
+/// `max_connections = 0` means the default cap, not "never dial".
+fn auto_connect_within_pool_cap(connected_count: usize, cap: usize) -> bool {
+    connected_count < cap
 }
 
 /// Minimum interval between auto-connect dials to the same announcing agent.
@@ -37246,6 +37446,19 @@ mod tests {
         assert!(!announcement_should_auto_connect(true, true));
     }
 
+    #[test]
+    fn effective_max_connections_gates_announcement_auto_connect() {
+        let default_cap = network::effective_max_connections_for(0);
+        assert_eq!(default_cap, 32);
+        assert!(auto_connect_within_pool_cap(0, default_cap));
+        assert!(auto_connect_within_pool_cap(31, default_cap));
+        assert!(!auto_connect_within_pool_cap(32, default_cap));
+        let cap = network::effective_max_connections_for(4);
+        assert!(auto_connect_within_pool_cap(3, cap));
+        assert!(!auto_connect_within_pool_cap(4, cap));
+        assert!(!auto_connect_within_pool_cap(5, cap));
+    }
+
     /// The per-agent auto-connect rate limit must allow a first-ever dial
     /// immediately, refuse a redial inside the cooldown window, and allow it
     /// again once the window has elapsed. WHY: an announcing-but-unreachable
@@ -44712,12 +44925,12 @@ fn local_interface_addrs_rank_deduplicate_and_preserve_port() {
     .into();
     for port in [0, 5483, 9000] {
         let expected: Vec<std::net::SocketAddr> = [
+            "2001:db8::1",
             "8.8.8.8",
-            "100.64.0.1",
+            "fd00::1",
             "10.0.0.2",
             "192.168.1.2",
-            "2001:db8::1",
-            "fd00::1",
+            "100.64.0.1",
         ]
         .map(|ip| std::net::SocketAddr::new(ip.parse().unwrap(), port))
         .into();
@@ -44824,6 +45037,156 @@ fn is_globally_routable_v6_private() {
     assert!(!is_globally_routable(std::net::IpAddr::V6(
         std::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 1)
     )));
+    assert!(!is_globally_routable("::ffff:127.0.0.1".parse().unwrap()));
+    assert!(!is_globally_routable("::ffff:192.168.1.5".parse().unwrap()));
+    assert!(!is_globally_routable("::ffff:100.64.1.5".parse().unwrap()));
+    assert!(!is_globally_routable("ff02::1".parse().unwrap()));
+    assert!(!is_globally_routable("100::1".parse().unwrap()));
+    assert!(is_globally_routable("::ffff:8.8.8.8".parse().unwrap()));
+}
+
+#[test]
+fn bind_dialable_hints_ipv4_wildcard_excludes_ipv6() {
+    let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let hints = vec![sa("[2001:db8::1]:5483"), sa("192.168.1.89:5483")];
+    assert_eq!(
+        filter_bind_dialable_hints(Some(sa("0.0.0.0:5483")), hints.clone()),
+        vec![sa("192.168.1.89:5483")]
+    );
+    assert_eq!(
+        filter_bind_dialable_hints(Some(sa("[::]:5483")), hints.clone()),
+        hints
+    );
+}
+
+#[test]
+fn local_direct_probe_includes_same_slash64_and_ula_ipv6() {
+    let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let addrs = vec![
+        sa("[2001:4860:4860::8888]:5483"),
+        sa("[fd12:3456:789a::2]:5483"),
+        sa("[fd99::2]:5483"),
+        sa("192.168.1.20:5483"),
+    ];
+    let local_v4s = vec!["192.168.1.10".parse().unwrap()];
+    let local_v6s = vec!["fd12:3456:789a::1".parse().unwrap()];
+    let ranked = local_direct_probe_addrs_with_local_ips(&addrs, &local_v4s, &local_v6s);
+    assert!(ranked.contains(&sa("192.168.1.20:5483")));
+    assert!(ranked.contains(&sa("[fd12:3456:789a::2]:5483")));
+    assert!(
+        !ranked.contains(&sa("[fd99::2]:5483")),
+        "a ULA in a foreign /48 is another site"
+    );
+    assert!(!ranked.contains(&sa("[2001:4860:4860::8888]:5483")));
+}
+
+#[test]
+fn is_globally_routable_rejects_special_v4_ranges() {
+    for ip in [
+        "224.0.0.1",
+        "0.1.2.3",
+        "240.0.0.1",
+        "198.18.0.1",
+        "198.19.255.1",
+        "192.0.0.1",
+    ] {
+        assert!(
+            !is_globally_routable(ip.parse().unwrap()),
+            "{ip} must not be globally routable"
+        );
+    }
+    assert!(is_globally_routable("192.0.1.1".parse().unwrap()));
+    assert!(is_globally_routable("198.20.0.1".parse().unwrap()));
+}
+
+#[test]
+fn bind_dialable_hints_ipv4_wildcard_accepts_v4_mapped() {
+    let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let hints = vec![sa("[::ffff:192.168.1.89]:5483"), sa("[2001:db8::1]:5483")];
+    assert_eq!(
+        filter_bind_dialable_hints(Some(sa("0.0.0.0:5483")), hints),
+        vec![sa("192.168.1.89:5483")]
+    );
+}
+
+#[test]
+fn local_interface_addrs_public_v4_in_slot_two_with_many_global_v6() {
+    let mut ips: Vec<std::net::IpAddr> = (1..=10u16)
+        .map(|i| std::net::IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i)))
+        .collect();
+    ips.push("192.168.1.2".parse().unwrap());
+    ips.push("8.8.8.8".parse().unwrap());
+    let ranked = rank_local_interface_addrs(ips, 5483);
+    assert_eq!(ranked[0], "[2001:db8::1]:5483".parse().unwrap());
+    assert_eq!(ranked[1], "8.8.8.8:5483".parse().unwrap());
+    assert_eq!(ranked[2], "[2001:db8::2]:5483".parse().unwrap());
+    assert_eq!(ranked.last(), Some(&"192.168.1.2:5483".parse().unwrap()));
+    assert!(ranked[..MAX_DISCOVERED_MACHINE_ADDRESSES].contains(&"8.8.8.8:5483".parse().unwrap()));
+}
+
+#[test]
+fn stage_budget_keeps_step5_reserve_with_dead_addresses() {
+    use std::time::Duration;
+    let outer_api_timeout = Duration::from_secs(60);
+    assert!(CONNECT_TO_AGENT_OVERALL_BUDGET <= outer_api_timeout);
+    let mut elapsed = Duration::ZERO;
+    let remaining = |elapsed: Duration| CONNECT_TO_AGENT_OVERALL_BUDGET.saturating_sub(elapsed);
+    // Local probes: three dead LAN addresses, two 3 s attempts each.
+    for _ in 0..6 {
+        let Some(t) = connect_stage_budget(remaining(elapsed), Duration::from_secs(3)) else {
+            break;
+        };
+        elapsed += t;
+    }
+    // Step 3: hinted peer dial times out.
+    if let Some(t) = connect_stage_budget(remaining(elapsed), Duration::from_secs(15)) {
+        elapsed += t;
+    }
+    // Step 4: five dead addresses at 5 s each.
+    for _ in 0..5 {
+        let Some(t) = connect_stage_budget(remaining(elapsed), Duration::from_secs(5)) else {
+            break;
+        };
+        elapsed += t;
+    }
+    assert!(remaining(elapsed) >= CONNECT_TO_AGENT_STEP5_RESERVE);
+    assert!(remaining(elapsed) >= Duration::from_secs(15));
+    assert!(elapsed + Duration::from_secs(15) <= outer_api_timeout);
+    assert_eq!(
+        connect_stage_budget(CONNECT_TO_AGENT_STEP5_RESERVE, Duration::from_secs(5)),
+        None
+    );
+    assert_eq!(
+        connect_stage_budget(Duration::from_secs(17), Duration::from_secs(5)),
+        Some(Duration::from_secs(2))
+    );
+}
+
+#[test]
+fn presence_addr_hints_skip_interface_hints_without_bound_port() {
+    let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let external = vec![sa("[::ffff:8.8.8.8]:40000"), sa("10.0.0.5:5483")];
+    let interface = |port: u16| {
+        vec![
+            std::net::SocketAddr::new("2001:db8::7".parse().unwrap(), port),
+            std::net::SocketAddr::new("192.168.1.2".parse().unwrap(), port),
+        ]
+    };
+    assert_eq!(
+        build_presence_addr_hints(external.clone(), None, interface),
+        vec!["8.8.8.8:40000".to_string()]
+    );
+    assert_eq!(
+        build_presence_addr_hints(external.clone(), Some(0), interface),
+        vec!["8.8.8.8:40000".to_string()]
+    );
+    assert_eq!(
+        build_presence_addr_hints(external, Some(6000), interface),
+        vec![
+            "8.8.8.8:40000".to_string(),
+            "[2001:db8::7]:6000".to_string()
+        ]
+    );
 }
 
 #[test]

@@ -42,56 +42,29 @@ pub(in crate::server) async fn network_status(
 
     let nat_type_str = format!("{:?}", status.nat_type);
 
-    // Collect all known addresses: ant-quic observed + local global IPv6.
-    // ant-quic currently only reports IPv4 via OBSERVED_ADDRESS frames,
-    // so we detect our global IPv6 locally using a UDP socket connect trick
-    // (no data sent — the OS routing table resolves our source address).
     let mut all_addrs: Vec<String> = status
         .external_addrs
         .iter()
-        .map(|a| a.to_string())
+        .map(|a| x0x::network::normalize_v4_mapped_addr(*a).to_string())
         .collect();
     let mut has_global_address = status.has_global_address;
 
     let port = status.local_addr.port();
-
-    // Discover global IPv4 address using UDP socket trick.
-    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let std::net::IpAddr::V4(v4) = local.ip() {
-                    if !v4.is_loopback() && !v4.is_unspecified() {
-                        if !v4.is_private() && !v4.is_link_local() {
-                            has_global_address = true;
-                        }
-                        // Include our locally inferred IPv4 candidate even when it is LAN-only.
-                        let addr_str = format!("{v4}:{port}");
-                        if !all_addrs.contains(&addr_str) {
-                            all_addrs.push(addr_str);
-                        }
-                    }
-                }
-            }
+    let bind_is_specific = x0x::is_specific_interface_bind(status.local_addr);
+    let bind_is_v4_only_wildcard =
+        status.local_addr.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+    for addr in x0x::collect_local_interface_addrs(port) {
+        if bind_is_specific && addr.ip() != status.local_addr.ip() {
+            continue;
         }
-    }
-
-    // Discover global IPv6 address using UDP socket trick.
-    if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
-        if sock.connect("[2001:4860:4860::8888]:80").is_ok() {
-            if let Ok(local) = sock.local_addr() {
-                if let std::net::IpAddr::V6(v6) = local.ip() {
-                    let segs = v6.segments();
-                    let is_global = (segs[0] & 0xffc0) != 0xfe80  // not link-local
-                        && (segs[0] & 0xff00) != 0xfd00           // not ULA
-                        && !v6.is_loopback();
-                    if is_global {
-                        has_global_address = true;
-                        let addr_str = format!("[{v6}]:{port}");
-                        if !all_addrs.contains(&addr_str) {
-                            all_addrs.push(addr_str);
-                        }
-                    }
-                }
+        if bind_is_v4_only_wildcard && !addr.is_ipv4() {
+            continue;
+        }
+        if x0x::is_globally_routable(addr.ip()) {
+            has_global_address = true;
+            let addr_str = addr.to_string();
+            if !all_addrs.contains(&addr_str) {
+                all_addrs.push(addr_str);
             }
         }
     }

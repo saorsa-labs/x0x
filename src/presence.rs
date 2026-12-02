@@ -96,6 +96,7 @@ pub fn parse_addr_hints(hints: &[String]) -> Vec<std::net::SocketAddr> {
     hints
         .iter()
         .filter_map(|h| h.parse::<std::net::SocketAddr>().ok())
+        .map(crate::network::normalize_v4_mapped_addr)
         .filter(|a| crate::is_publicly_advertisable(*a))
         .collect()
 }

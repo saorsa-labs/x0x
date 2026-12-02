@@ -1486,6 +1486,57 @@ pub(crate) async fn merge_peer_addresses_in_cache(
     }
 }
 
+/// Dial candidates for a peer-authenticated fallback dial.
+///
+/// Explicit caller `addrs` are always kept. Cached-only addresses drop any
+/// exact address another peer is connected on, and drop addresses on a
+/// relay/seed IP when another non-relay candidate exists: such a cache row
+/// is almost always an ephemeral MASQUE relay port from a prior session,
+/// and asking the relay to forward to its own closed port cannot reach the
+/// target.
+pub(crate) fn fallback_dial_candidates(
+    addrs: &[SocketAddr],
+    cached: &[SocketAddr],
+    other_exact_addrs: &std::collections::HashSet<SocketAddr>,
+    other_relay_ips: &std::collections::HashSet<std::net::IpAddr>,
+) -> Vec<SocketAddr> {
+    let mut candidates: Vec<SocketAddr> = Vec::with_capacity(addrs.len() + cached.len());
+    for addr in addrs.iter().copied().map(normalize_v4_mapped_addr) {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    }
+    let mut cached_only: Vec<SocketAddr> = Vec::new();
+    for addr in cached.iter().copied().map(normalize_v4_mapped_addr) {
+        if !other_exact_addrs.contains(&addr)
+            && !candidates.contains(&addr)
+            && !cached_only.contains(&addr)
+        {
+            cached_only.push(addr);
+        }
+    }
+    let has_non_relay_candidate = candidates
+        .iter()
+        .chain(cached_only.iter())
+        .any(|a| !other_relay_ips.contains(&a.ip()));
+    candidates.extend(
+        cached_only
+            .into_iter()
+            .filter(|a| !(has_non_relay_candidate && other_relay_ips.contains(&a.ip()))),
+    );
+    candidates
+}
+
+/// Connection pool cap for a configured `max_connections`; `0` maps to
+/// [`DEFAULT_MAX_CONNECTIONS`].
+pub(crate) fn effective_max_connections_for(configured_max: u32) -> usize {
+    if configured_max == 0 {
+        DEFAULT_MAX_CONNECTIONS as usize
+    } else {
+        configured_max as usize
+    }
+}
+
 /// Whether the background feeler task should probe a cached peer on this tick.
 /// Skips when offline (`connection_count == 0`) or within two slots of the
 /// connection pool limit (`configured_max == 0` maps to `DEFAULT_MAX_CONNECTIONS`).
@@ -1493,11 +1544,7 @@ pub(crate) fn feeler_should_run(connection_count: usize, configured_max: u32) ->
     if connection_count == 0 {
         return false;
     }
-    let max = if configured_max == 0 {
-        DEFAULT_MAX_CONNECTIONS as usize
-    } else {
-        configured_max as usize
-    };
+    let max = effective_max_connections_for(configured_max);
     connection_count < max.saturating_sub(2)
 }
 
@@ -3542,11 +3589,7 @@ impl NetworkNode {
         // window per peer, so 256 is generous.
         let (relayed_dm_tx, relayed_dm_rx) = mpsc::channel(256);
         let recv_pump_diagnostics = Arc::new(RecvPumpDiagnostics::new());
-        let pool_max_connections = if config.max_connections == 0 {
-            DEFAULT_MAX_CONNECTIONS as usize
-        } else {
-            config.max_connections as usize
-        };
+        let pool_max_connections = effective_max_connections_for(config.max_connections);
         let connection_pool = Arc::new(ConnectionPool::new(
             pool_max_connections,
             CONNECTION_POOL_IDLE_EVICT_AFTER,
@@ -4616,11 +4659,14 @@ impl NetworkNode {
     /// Upper bound on tracked authenticated sessions. Mirrors the
     /// connection-pool cap: a zero config falls back to the default.
     fn session_registry_cap(&self) -> usize {
-        if self.config.max_connections == 0 {
-            DEFAULT_MAX_CONNECTIONS as usize
-        } else {
-            self.config.max_connections as usize
-        }
+        self.effective_max_connections()
+    }
+
+    /// Connection pool cap in effect: a configured `0` means
+    /// [`DEFAULT_MAX_CONNECTIONS`].
+    #[must_use]
+    pub fn effective_max_connections(&self) -> usize {
+        effective_max_connections_for(self.config.max_connections)
     }
 
     /// Current `(ant generation, SG token)` for a peer with a live, open QUIC
@@ -5855,26 +5901,6 @@ impl NetworkNode {
         }
     }
 
-    fn is_globally_routable_ip(ip: std::net::IpAddr) -> bool {
-        match ip {
-            std::net::IpAddr::V4(v4) => {
-                !(v4.is_private()
-                    || v4.is_loopback()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || v4.is_documentation())
-            }
-            std::net::IpAddr::V6(v6) => {
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                    || ((v6.segments()[0] & 0xffc0) == 0xfe80))
-            }
-        }
-    }
-
     async fn dial_peer_with_fallback_addrs(
         &self,
         node: &LinkNode,
@@ -5894,80 +5920,68 @@ impl NetworkNode {
                 return Ok(existing.clone());
             }
         }
-        // A non-loopback IP belonging to a different directly-connected peer
-        // (such as a relay/coordinator) in another peer's cache row is almost
-        // always an ephemeral MASQUE relay port from a prior session; asking
-        // the relay to forward to its own closed ephemeral port can never
-        // reach the target peer.
-        let other_direct_ips: std::collections::HashSet<std::net::IpAddr> = connected
+        let mut other_relay_ips: std::collections::HashSet<std::net::IpAddr> =
+            std::collections::HashSet::new();
+        let mut other_exact_addrs: std::collections::HashSet<SocketAddr> =
+            std::collections::HashSet::new();
+        for conn in connected
             .iter()
             .filter(|conn| conn.peer_id != peer_id && conn.traversal_method.is_direct())
-            .filter_map(|conn| match conn.remote_addr {
-                TransportAddr::Udp(addr) => {
-                    let ip = normalize_v4_mapped_addr(addr).ip();
-                    (!ip.is_loopback()).then_some(ip)
-                }
-                _ => None,
-            })
-            .collect();
-
-        let mut candidates = addrs.clone();
-        if let Some(ref cache) = self.bootstrap_cache {
-            if let Some(cached) = cache.get_peer(&peer_id).await {
-                for raw in cached.preferred_addresses() {
-                    let addr = normalize_v4_mapped_addr(raw);
-                    if !matches!(
-                        seed_pin_gate(addr, peer_id.0),
-                        SeedPinVerdict::Mismatch { .. }
-                    ) && !candidates.contains(&addr)
-                    {
-                        candidates.push(addr);
-                    }
-                }
-            }
-        }
-        if !other_direct_ips.is_empty()
-            && candidates
-                .iter()
-                .any(|a| !other_direct_ips.contains(&a.ip()))
         {
-            candidates.retain(|a| !other_direct_ips.contains(&a.ip()));
-        }
-        let target_ipv4 = candidates
-            .iter()
-            .copied()
-            .find(|a| a.is_ipv4() && Self::is_globally_routable_ip(a.ip()))
-            .or_else(|| candidates.iter().copied().find(SocketAddr::is_ipv4));
-        let target_ipv6 = candidates
-            .iter()
-            .copied()
-            .find(|a| a.is_ipv6() && Self::is_globally_routable_ip(a.ip()))
-            .or_else(|| candidates.iter().copied().find(SocketAddr::is_ipv6));
-
-        if target_ipv4.is_some() || target_ipv6.is_some() {
-            // Skip ant-quic's 30 s direct-only pre-pass: connect_with_fallback
-            // runs adaptive Happy Eyeballs direct first while keeping the
-            // direct race alive across hole-punch and MASQUE relay.
-            match quic
-                .inner_endpoint()
-                .connect_with_fallback(target_ipv4, target_ipv6, None, Some(peer_id))
-                .await
-            {
-                Ok((conn, _)) => return Ok(conn),
-                Err(err) => {
-                    let v4_count = candidates.iter().filter(|a| a.is_ipv4()).count();
-                    let v6_count = candidates.len() - v4_count;
-                    if v4_count <= 1 && v6_count <= 1 {
-                        return Err(ant_quic::NodeError::Endpoint(err));
+            if let TransportAddr::Udp(raw) = conn.remote_addr {
+                let addr = normalize_v4_mapped_addr(raw);
+                other_exact_addrs.insert(addr);
+                if !addr.ip().is_loopback() {
+                    // `supports_coordination` is excluded: it can come from an
+                    // unauthenticated gossip `reachable_via` claim, which must
+                    // not mark an ordinary same-NAT peer's IP as a relay IP.
+                    let is_known_relay = self
+                        .config
+                        .bootstrap_nodes
+                        .iter()
+                        .any(|b| normalize_v4_mapped_addr(*b).ip() == addr.ip())
+                        || match self.bootstrap_cache {
+                            Some(ref cache) => cache
+                                .get_peer(&conn.peer_id)
+                                .await
+                                .is_some_and(|cached| cached.capabilities.supports_relay),
+                            None => false,
+                        };
+                    if is_known_relay {
+                        other_relay_ips.insert(addr.ip());
                     }
                 }
             }
         }
-        if addrs.is_empty() {
-            quic.connect_peer(peer_id).await
-        } else {
-            quic.connect_peer_with_addrs(peer_id, addrs).await
+
+        let mut cached = Vec::new();
+        if let Some(ref cache) = self.bootstrap_cache {
+            if let Some(entry) = cache.get_peer(&peer_id).await {
+                cached.extend(entry.preferred_addresses().into_iter().filter(|raw| {
+                    !matches!(
+                        seed_pin_gate(normalize_v4_mapped_addr(*raw), peer_id.0),
+                        SeedPinVerdict::Mismatch { .. }
+                    )
+                }));
+            }
         }
+        let candidates =
+            fallback_dial_candidates(&addrs, &cached, &other_exact_addrs, &other_relay_ips);
+
+        if !candidates.is_empty() {
+            // Skip ant-quic's 30 s direct-only pre-pass:
+            // connect_with_fallback_candidates races up to 8 ranked direct
+            // candidates via Happy Eyeballs (verifying PeerId) while keeping
+            // the direct race alive across multi-coordinator hole-punch and
+            // dual-stack MASQUE relay.
+            return quic
+                .inner_endpoint()
+                .connect_with_fallback_candidates(candidates, None, Some(peer_id))
+                .await
+                .map(|(conn, _)| conn)
+                .map_err(ant_quic::NodeError::Endpoint);
+        }
+        quic.connect_peer(peer_id).await
     }
 
     /// Merge externally discovered peer hints into ant-quic's transport view.
@@ -17321,6 +17335,61 @@ mod feeler_tests {
             select_feeler_peer(&[p], &own, &[], &pins, &empty, |_| false).is_none(),
             "peer whose addresses all fail the seed pin check must be skipped"
         );
+    }
+
+    #[test]
+    fn effective_max_connections_zero_maps_to_default() {
+        assert_eq!(
+            effective_max_connections_for(0),
+            DEFAULT_MAX_CONNECTIONS as usize
+        );
+        assert_eq!(effective_max_connections_for(0), 32);
+        assert_eq!(effective_max_connections_for(7), 7);
+        assert_eq!(effective_max_connections_for(100), 100);
+    }
+
+    #[test]
+    fn dial_peer_with_fallback_keeps_explicit_addr_on_other_peer_exact_addr() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let explicit = sa("203.0.113.7:5483");
+        let exact: std::collections::HashSet<SocketAddr> = [explicit].into_iter().collect();
+        let relay_ips = std::collections::HashSet::new();
+        let out = fallback_dial_candidates(&[explicit], &[], &exact, &relay_ips);
+        assert_eq!(out, vec![explicit]);
+    }
+
+    #[test]
+    fn dial_peer_with_fallback_keeps_same_nat_cached_addr_for_non_relay_peer() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let other_peer = sa("192.168.1.10:5483");
+        let lan_cached = sa("192.168.1.10:6000");
+        let cgnat_cached = sa("100.64.1.2:5483");
+        let exact: std::collections::HashSet<SocketAddr> =
+            [other_peer, sa("100.64.1.2:7000")].into_iter().collect();
+        let relay_ips = std::collections::HashSet::new();
+        let out = fallback_dial_candidates(&[], &[lan_cached, cgnat_cached], &exact, &relay_ips);
+        assert_eq!(out, vec![lan_cached, cgnat_cached]);
+    }
+
+    #[test]
+    fn dial_peer_with_fallback_strips_cached_relay_ephemeral_port() {
+        let sa = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let relay_main = sa("198.51.100.1:5483");
+        let relay_ephemeral = sa("198.51.100.1:41234");
+        let real = sa("203.0.113.9:5483");
+        let exact: std::collections::HashSet<SocketAddr> = [relay_main].into_iter().collect();
+        let relay_ips: std::collections::HashSet<std::net::IpAddr> =
+            [relay_main.ip()].into_iter().collect();
+        let out = fallback_dial_candidates(
+            &[],
+            &[relay_main, relay_ephemeral, real],
+            &exact,
+            &relay_ips,
+        );
+        assert_eq!(out, vec![real]);
+
+        let only_relay = fallback_dial_candidates(&[], &[relay_ephemeral], &exact, &relay_ips);
+        assert_eq!(only_relay, vec![relay_ephemeral]);
     }
 
     #[test]
