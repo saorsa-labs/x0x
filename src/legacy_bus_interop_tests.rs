@@ -2086,6 +2086,13 @@ fn prepare_measurement() -> MeasurementPreparation {
 }
 
 fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
+    // crates.io 0.7.7 (ant-quic 0.36.1 boxed dial/probe futures, #160) has
+    // `crates/pubsub/src/` byte-identical to 0.7.6 (v0.7.6..v0.7.7 = 0 lines);
+    // its manifest moves only workspace and ant-quic pins.
+    // crates.io 0.7.6 (ant-quic 0.36.0 Phase 2 + saorsa-pqc >= 0.5.2 #158)
+    // keeps all production code in `crates/pubsub/src/` byte-identical to
+    // 0.7.5 (v0.7.5..v0.7.6 touches only a `#[cfg(test)]` timing test); no
+    // outbound meter definition changes.
     // crates.io 0.7.5 (ant-quic 0.35.0 Phase 1 dual-stack NAT traversal &
     // MASQUE bridging fixes, #399/#400) has `crates/pubsub/src/`
     // byte-identical to 0.7.4 (v0.7.4..v0.7.5 = 0 lines); its manifest moves
@@ -2160,10 +2167,10 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
     // byte-identical to 0.5.89, which changed only payload replay refusal
     // relative to 0.5.88. Refused replays and claim changes can move
     // attempt counts without changing the meter.
-    const REGISTRY_PUBSUB_VERSION: &str = "0.7.5";
+    const REGISTRY_PUBSUB_VERSION: &str = "0.7.7";
     const REGISTRY_PUBSUB_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const REGISTRY_PUBSUB_SHA: &str =
-        "5f005d9c91695e4d53e46805e6e5b7029b2fb8a3e576f869426c531455a7e762";
+        "351c424795a87fac9d6d2fa2f3d7f0eff8f4eff839c8182e65e85b210c491dae";
     const GIT_PUBSUB_VERSION: &str = "0.5.85";
     // SG 997abc75 supplies the reviewed meter accounting. Its descendant
     // 9258cee9 adds local delivery, cold-relay ID offers, the ant-quic
@@ -2187,7 +2194,7 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
 #[test]
 fn controlled_load_producer_allowlist_is_exact() {
     let registry: toml::Value = toml::from_str(
-        "version = '0.7.5'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '5f005d9c91695e4d53e46805e6e5b7029b2fb8a3e576f869426c531455a7e762'",
+        "version = '0.7.7'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '351c424795a87fac9d6d2fa2f3d7f0eff8f4eff839c8182e65e85b210c491dae'",
     )
     .expect("registry fixture");
     let git_accounting: toml::Value = toml::from_str(
@@ -2243,6 +2250,18 @@ fn controlled_load_producer_allowlist_is_exact() {
     )
     .expect("replaced registry fixture");
     assert!(!reviewed_pubsub_producer(&replaced_registry));
+    // 0.7.6 was the reviewed producer before 0.7.7 and is superseded.
+    let superseded_076: toml::Value = toml::from_str(
+        "version = '0.7.6'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'b360dd7663a75ae39dc06e08ddd0b91108d40d1fc2dedbe06a3724cf27433773'",
+    )
+    .expect("0.7.6 registry fixture");
+    assert!(!reviewed_pubsub_producer(&superseded_076));
+    // 0.7.5 was the reviewed producer before 0.7.6 and is superseded.
+    let superseded_075: toml::Value = toml::from_str(
+        "version = '0.7.5'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '5f005d9c91695e4d53e46805e6e5b7029b2fb8a3e576f869426c531455a7e762'",
+    )
+    .expect("0.7.5 registry fixture");
+    assert!(!reviewed_pubsub_producer(&superseded_075));
     // 0.7.4 was the reviewed producer before 0.7.5 and is superseded.
     let superseded_074: toml::Value = toml::from_str(
         "version = '0.7.4'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'ccc34cd64d4475170dffb845a45b264ebeb2163d13d6ca172251f6c5019ba821'",

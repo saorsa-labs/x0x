@@ -1302,6 +1302,19 @@ pub struct CommunityRelayQuotaPolicy {
     pub session_idle_timeout_secs: u64,
 }
 
+impl CommunityRelayQuotaPolicy {
+    /// Convert this policy into an [`ant_quic::RelayServiceQuota`].
+    #[must_use]
+    pub fn to_ant_quic_quota(self) -> ant_quic::RelayServiceQuota {
+        ant_quic::RelayServiceQuota {
+            max_sessions: self.max_sessions,
+            max_session_bytes_per_sec: self.max_session_bytes_per_sec,
+            max_global_bytes_per_sec: self.max_global_bytes_per_sec,
+            session_idle_timeout: Duration::from_secs(self.session_idle_timeout_secs),
+        }
+    }
+}
+
 /// Default bounded community relay quota parameters for auto-promoted public nodes.
 pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 16;
 /// Default per-session cap (256 KiB/s) for auto-promoted community relays.
@@ -3913,6 +3926,50 @@ impl NetworkNode {
     pub async fn node_status(&self) -> Option<ant_quic::NodeStatus> {
         let node = self.node.read().await.as_ref().cloned()?;
         Some(node.quic()?.status().await)
+    }
+
+    /// Enable or disable MASQUE relay serving at runtime without restarting the node.
+    ///
+    /// Returns `true` when applied to a live QUIC node, `false` if the transport is unavailable.
+    pub async fn set_relay_service_enabled(&self, enabled: bool) -> bool {
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return false;
+        };
+        let Some(quic) = node.quic() else {
+            return false;
+        };
+        quic.set_relay_service_enabled(enabled);
+        true
+    }
+
+    /// Apply `quota` and enable or disable MASQUE relay serving at runtime.
+    ///
+    /// Returns `true` when applied to a live QUIC node, `false` if the transport is unavailable.
+    pub async fn set_relay_service_enabled_with_quota(
+        &self,
+        enabled: bool,
+        quota: CommunityRelayQuotaPolicy,
+    ) -> bool {
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return false;
+        };
+        let Some(quic) = node.quic() else {
+            return false;
+        };
+        quic.set_relay_service_enabled_with_quota(enabled, quota.to_ant_quic_quota());
+        true
+    }
+
+    /// Return the currently active MASQUE relay service quota, if a relay server exists.
+    pub async fn relay_service_quota(&self) -> Option<ant_quic::RelayServiceQuota> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        node.quic()?.relay_service_quota()
+    }
+
+    /// Run an on-demand zero-STUN peer dial-back reachability probe.
+    pub async fn probe_direct_reachability(&self) -> Option<ant_quic::DialBackReport> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        Some(node.quic()?.probe_direct_reachability().await)
     }
 
     /// Snapshot ACK-v2 per-stage latency and outcome diagnostics.
@@ -17143,6 +17200,52 @@ mod message_tests {
         assert!(!should_auto_enable_community_relay(
             None, true, true, tiny_quota
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_relay_service_toggle_applies_community_quota_and_disables() {
+        let config = NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+            bootstrap_nodes: Vec::new(),
+            port_mapping_enabled: false,
+            mdns_enabled: false,
+            relay_service_enabled: false,
+            ..NetworkConfig::default()
+        };
+        let node = NetworkNode::new(config, None, None)
+            .await
+            .expect("loopback node");
+        assert!(
+            !node
+                .node_status()
+                .await
+                .expect("status")
+                .relay_service_enabled
+        );
+
+        let policy = compute_community_relay_quota(Some(10.0));
+        assert!(
+            node.set_relay_service_enabled_with_quota(true, policy)
+                .await
+        );
+        assert!(
+            node.node_status()
+                .await
+                .expect("status")
+                .relay_service_enabled
+        );
+        let applied = node.relay_service_quota().await.expect("quota");
+        assert_eq!(applied, policy.to_ant_quic_quota());
+
+        assert!(node.set_relay_service_enabled(false).await);
+        assert!(
+            !node
+                .node_status()
+                .await
+                .expect("status")
+                .relay_service_enabled
+        );
+        node.shutdown().await;
     }
 
     #[test]

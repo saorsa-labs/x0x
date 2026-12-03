@@ -2397,6 +2397,8 @@ async fn serve_with_options_inner(
         let auto_promote_enabled = config.network.auto_promote_public;
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_cap = config.network.max_upload_mbps.is_some();
+        let explicit_upload_mbps = config.network.max_upload_mbps;
+        let explicit_relay_service = config.relay_service_enabled;
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push(spawn_built(move || async move {
@@ -2450,6 +2452,22 @@ async fn serve_with_options_inner(
                         if !explicit_upload_cap {
                             network.upload_cap().set_enforcement_bypass(true);
                         }
+                        let community_quota =
+                            x0x::network::compute_community_relay_quota(explicit_upload_mbps);
+                        if x0x::network::should_auto_enable_community_relay(
+                            explicit_relay_service,
+                            auto_promote_enabled,
+                            true,
+                            community_quota,
+                        ) && !network
+                            .set_relay_service_enabled_with_quota(true, community_quota)
+                            .await
+                        {
+                            tracing::warn!(
+                                target: "x0x::auto_promote",
+                                "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
+                            );
+                        }
                         tracing::info!(
                             target: "x0x::auto_promote",
                             "auto-promoted Leaf → Full (sustained global direct reachability)"
@@ -2487,6 +2505,14 @@ async fn serve_with_options_inner(
                         }
                         if !explicit_upload_cap {
                             network.upload_cap().set_enforcement_bypass(false);
+                        }
+                        if explicit_relay_service.is_none()
+                            && !network.set_relay_service_enabled(false).await
+                        {
+                            tracing::warn!(
+                                target: "x0x::auto_promote",
+                                "auto-demotion could not disable community MASQUE relay (QUIC node unavailable)"
+                            );
                         }
                         tracing::info!(
                             target: "x0x::auto_promote",
