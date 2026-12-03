@@ -1080,12 +1080,39 @@ function wsUnsub(topic){if(!wsSubs.delete(topic))return;wsSend({type:'unsubscrib
 function wsPub(topic,obj){wsSend({type:'publish',topic,payload:b64e(obj)})}
 function b64e(o){return btoa(unescape(encodeURIComponent(JSON.stringify(o))))}
 function b64d(s){try{return JSON.parse(decodeURIComponent(escape(atob(s))))}catch(e){return null}}
+function decodeDirectMessagePayload(s){
+  if(typeof s!=='string'||!s)return null;
+  let raw;
+  try{
+    const bin=atob(s);
+    const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+    raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  }catch(e){return null}
+  if(!raw)return null;
+  try{
+    const parsed=JSON.parse(raw);
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)){
+      if(typeof parsed.text==='string'&&parsed.text.length>0)return parsed;
+      return null;
+    }
+  }catch(e){}
+  // Reject internal daemon typed-DM protocol frames (NUL/control bytes or
+  // x0x/X0X protocol prefixes) so plumbing never surfaces as chat DMs.
+  if(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)||/^(?:X0X[-/:A-Z0-9]|x0x[-/:])/.test(raw))return null;
+  return {text:raw};
+}
 
 function handleWsMsg(m){
   if(m.type==='connected'){S.set('agentId',m.agent_id||'');wsSub('x0x-swarm/tasks');wsSub('x0x-swarm/results');return}
   if(m.type==='direct_message'){
-    const d=b64d(m.payload);
-    if(d&&d.text)onDirectMessage(m.sender||'',d);
+    const d=decodeDirectMessagePayload(m.payload);
+    if(d){
+      if(typeof d.ts!=='number'||!Number.isFinite(d.ts)){
+        d.ts=(typeof m.received_at==='number'&&Number.isFinite(m.received_at))?m.received_at:Date.now();
+      }
+      onDirectMessage(m.sender||'',d);
+    }
     return;
   }
   if(m.type==='mention'){
