@@ -27,6 +27,12 @@ KEY_CACHE_CONTROL_TOPIC = "saorsa-gossip/key-cache-control/v1"
 CONTROL = "87f4025bf2b9a4ad"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX16 = re.compile(r"[0-9a-f]{16}\Z")
+# crates.io 0.7.9 (ant-quic 0.37.1 dual-stack ::ffff: path-probe fix, #162):
+# crates/pubsub/src/ is byte-identical to 0.7.8 (git diff v0.7.8..v0.7.9 = 0);
+# its manifest moves only workspace and ant-quic pins.
+# crates.io 0.7.8 (ant-quic 0.37.0 Phase 3 traversal, #161):
+# crates/pubsub/src/ is byte-identical to 0.7.7 (git diff v0.7.7..v0.7.8 = 0);
+# its manifest moves only workspace, ant-quic, and tokio pins.
 # crates.io 0.7.7 (ant-quic 0.36.1 boxed dial/probe futures, #160):
 # crates/pubsub/src/ is byte-identical to 0.7.6 (git diff v0.7.6..v0.7.7 = 0);
 # its manifest moves only workspace and ant-quic pins.
@@ -98,9 +104,9 @@ HEX16 = re.compile(r"[0-9a-f]{16}\Z")
 # wire_bytes_for_peer and key_cache CONTROL_DOMAIN retain the reviewed
 # accounting semantics. Refused replays and claim changes can move attempt
 # counts without changing the meter.
-REGISTRY_PUBSUB_VERSION = "0.7.7"
+REGISTRY_PUBSUB_VERSION = "0.7.9"
 REGISTRY_PUBSUB_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-REGISTRY_PUBSUB_SHA = "351c424795a87fac9d6d2fa2f3d7f0eff8f4eff839c8182e65e85b210c491dae"
+REGISTRY_PUBSUB_SHA = "c350edac6986c50cf0bd1650801ad537edf50aebd85c6a1554ed142e8518945c"
 GIT_PUBSUB_VERSION = "0.5.85"
 GIT_PUBSUB_URL = "https://github.com/saorsa-labs/saorsa-gossip.git"
 # SG 997abc75: per-peer wire-byte accounting via wire_bytes_for_peer;

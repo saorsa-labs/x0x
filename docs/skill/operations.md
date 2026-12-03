@@ -130,13 +130,14 @@ enabled = true                        # db at <data_dir>/history.db
 
 [gossip]                              # overlay tuning
 
-[network]                             # transport limits and opt-in NAT/relay tuning
+[network]                             # transport limits and NAT/relay tuning
 auto_promote_public = true            # Leaf auto-promotes to Full on sustained global reachability (opt out with false)
 # max_upload_mbps = 3.0               # unset = 3.0 on Leaf, off on Full; 0.0 disables; 0.01..=100000.0
-# relay_forward_mode = "stream"       # "stream" (default) or "hybrid"; unknown values fail startup
-# auto_migrate = false                # opt-in automatic relay-to-direct path migration
-# standby_relay_failover = false      # opt-in standby MASQUE relay failover
+# relay_forward_mode = "hybrid"       # "hybrid" (default) or "stream"; unknown values fail startup
+# auto_migrate = true                 # default-on AQPM + 0x50C6 relay-to-direct path migration (set false to opt out)
+# standby_relay_failover = true       # default-on 0x50C7 standby MASQUE relay failover (set false to opt out)
 # nat64_synthesis = true              # default-on PREF64 / NAT64 IPv4-to-IPv6 synthesis (set false to opt out)
+# keep_alive_policy = "path_adaptive" # "path_adaptive" (default: 22s unverified / 55s verified) or "fixed" (15s)
 
 [peer_relay]                          # DM relay fallback (opt-in)
 enabled = false

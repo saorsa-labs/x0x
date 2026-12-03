@@ -416,6 +416,7 @@ pub(in crate::server) async fn connectivity_diagnostics(
             let data_tx = network.data_channel_diagnostics().await;
             // X0X-0043: real GSO bundle send snapshot from ant-quic 0.27.13.
             let gso = network.gso_diagnostics().await;
+            let migration = network.migration_diagnostics().await;
             let connection_pool = network.connection_pool_diagnostics();
             let now = Instant::now();
             let mut per_peer_transport = Vec::new();
@@ -590,6 +591,15 @@ pub(in crate::server) async fn connectivity_diagnostics(
                 "gso": {
                     "bundle_send_total": gso.as_ref().map(|g| g.bundle_send_total),
                     "bundle_partial_send": gso.as_ref().map(|g| g.bundle_partial_send),
+                },
+                "migration": {
+                    "attempts": migration.as_ref().map(|m| m.attempts),
+                    "successful": migration.as_ref().map(|m| m.successful),
+                    "failed": migration.as_ref().map(|m| m.failed),
+                    "paths_probed": migration.as_ref().map(|m| m.paths_probed),
+                    "avg_migration_time_ms": migration.as_ref().map(|m| m.avg_migration_time_ms),
+                    "relay_punch_coordinated": migration.as_ref().map(|m| m.relay_punch_coordinated),
+                    "relay_punch_fallbacks": migration.as_ref().map(|m| m.relay_punch_fallbacks),
                 },
                 // ADR-0011 §4: structured full-tunnel-VPN / constrained-MTU signal.
                 "transport_environment": transport_environment,

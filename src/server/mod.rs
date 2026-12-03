@@ -785,6 +785,7 @@ async fn serve_with_options_inner(
         "resolved upload cap"
     );
     let relay_forward_mode = config.network.resolved_relay_forward_mode();
+    let keep_alive_policy = config.network.resolved_keep_alive_policy();
     let network_config = NetworkConfig {
         bind_addr: Some(bind_address),
         bootstrap_nodes: config.resolved_bootstrap_peers(),
@@ -805,6 +806,7 @@ async fn serve_with_options_inner(
         auto_migrate: config.network.auto_migrate,
         standby_relay_failover: config.network.standby_relay_failover,
         nat64_synthesis: config.network.nat64_synthesis,
+        keep_alive_policy,
     };
 
     let contacts_path = config.data_dir.join("contacts.json");

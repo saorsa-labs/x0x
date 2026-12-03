@@ -573,17 +573,21 @@ pub struct DaemonNetworkConfig {
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
 
-    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`: `"stream"` or `"hybrid"`).
-    /// Unset defaults to `"stream"`.
+    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`: `"hybrid"` or `"stream"`).
+    /// Unset defaults to `"hybrid"`.
     #[serde(default)]
     pub relay_forward_mode: Option<String>,
 
-    /// Opt-in automatic relay-to-direct path migration (`[network] auto_migrate`, default `false`).
-    #[serde(default)]
+    /// Automatic relay-to-direct path migration (`[network] auto_migrate`, default `true`).
+    ///
+    /// Opt out by setting `false`.
+    #[serde(default = "default_auto_migrate")]
     pub auto_migrate: bool,
 
-    /// Opt-in standby MASQUE relay failover (`[network] standby_relay_failover`, default `false`).
-    #[serde(default)]
+    /// Standby MASQUE relay failover (`[network] standby_relay_failover`, default `true`).
+    ///
+    /// Opt out by setting `false`.
+    #[serde(default = "default_standby_relay_failover")]
     pub standby_relay_failover: bool,
 
     /// PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `true`).
@@ -591,6 +595,11 @@ pub struct DaemonNetworkConfig {
     /// Opt out by setting `false`.
     #[serde(default = "default_nat64_synthesis")]
     pub nat64_synthesis: bool,
+
+    /// Firewall-safe keep-alive interval policy (`[network] keep_alive_policy`:
+    /// `"path_adaptive"` or `"fixed"`). Unset defaults to `"path_adaptive"`.
+    #[serde(default)]
+    pub keep_alive_policy: Option<String>,
 
     /// Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`).
     ///
@@ -613,15 +622,26 @@ impl DaemonNetworkConfig {
         if let Some(ref mode) = self.relay_forward_mode {
             x0x::network::parse_relay_forward_mode(mode)?;
         }
+        if let Some(ref policy) = self.keep_alive_policy {
+            x0x::network::parse_keep_alive_policy(policy)?;
+        }
         Ok(())
     }
 
-    /// Resolve `[network] relay_forward_mode`, defaulting to `Stream`.
+    /// Resolve `[network] relay_forward_mode`, defaulting to `Hybrid`.
     pub fn resolved_relay_forward_mode(&self) -> ant_quic::masque::RelayForwardMode {
         self.relay_forward_mode
             .as_deref()
             .and_then(|s| x0x::network::parse_relay_forward_mode(s).ok())
-            .unwrap_or_default()
+            .unwrap_or(ant_quic::masque::RelayForwardMode::Hybrid)
+    }
+
+    /// Resolve `[network] keep_alive_policy`, defaulting to `PathAdaptive`.
+    pub fn resolved_keep_alive_policy(&self) -> ant_quic::KeepAlivePolicy {
+        self.keep_alive_policy
+            .as_deref()
+            .and_then(|s| x0x::network::parse_keep_alive_policy(s).ok())
+            .unwrap_or_else(ant_quic::KeepAlivePolicy::path_adaptive)
     }
 }
 
@@ -630,9 +650,10 @@ impl Default for DaemonNetworkConfig {
         Self {
             max_upload_mbps: None,
             relay_forward_mode: None,
-            auto_migrate: false,
-            standby_relay_failover: false,
+            auto_migrate: true,
+            standby_relay_failover: true,
             nat64_synthesis: true,
+            keep_alive_policy: None,
             auto_promote_public: true,
         }
     }
@@ -706,6 +727,14 @@ fn default_bootstrap_peers() -> Vec<SocketAddr> {
 }
 
 fn default_auto_promote_public() -> bool {
+    true
+}
+
+fn default_auto_migrate() -> bool {
+    true
+}
+
+fn default_standby_relay_failover() -> bool {
     true
 }
 
@@ -2524,37 +2553,64 @@ abort_on_stall = true
         assert_eq!(default_cfg.network.relay_forward_mode, None);
         assert_eq!(
             default_cfg.network.resolved_relay_forward_mode(),
-            ant_quic::masque::RelayForwardMode::Stream
+            ant_quic::masque::RelayForwardMode::Hybrid
         );
-        assert!(!default_cfg.network.auto_migrate);
-        assert!(!default_cfg.network.standby_relay_failover);
+        assert!(default_cfg.network.auto_migrate);
+        assert!(default_cfg.network.standby_relay_failover);
         assert!(default_cfg.network.nat64_synthesis);
+        assert_eq!(default_cfg.network.keep_alive_policy, None);
+        assert_eq!(
+            default_cfg.network.resolved_keep_alive_policy(),
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
         assert!(default_cfg.network.validate().is_ok());
 
         let (parsed, ignored) = super::super::config::parse_with_ignored_keys(
-            "[network]\nrelay_forward_mode = \"hybrid\"\nauto_migrate = true\nstandby_relay_failover = true\nnat64_synthesis = false\n",
+            "[network]\nrelay_forward_mode = \"stream\"\nauto_migrate = false\nstandby_relay_failover = false\nnat64_synthesis = false\nkeep_alive_policy = \"fixed\"\n",
         )
-        .expect("wave34 keys parse");
+        .expect("wave34 opt-out keys parse");
         assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
         assert!(parsed.network.validate().is_ok());
         assert_eq!(
             parsed.network.resolved_relay_forward_mode(),
-            ant_quic::masque::RelayForwardMode::Hybrid
+            ant_quic::masque::RelayForwardMode::Stream
         );
-        assert!(parsed.network.auto_migrate);
-        assert!(parsed.network.standby_relay_failover);
+        assert!(!parsed.network.auto_migrate);
+        assert!(!parsed.network.standby_relay_failover);
         assert!(!parsed.network.nat64_synthesis);
+        assert_eq!(
+            parsed.network.resolved_keep_alive_policy(),
+            ant_quic::KeepAlivePolicy::Fixed
+        );
 
         let partial: DaemonConfig =
-            toml::from_str("[network]\nauto_migrate = true\n").expect("partial parses");
+            toml::from_str("[network]\nauto_migrate = false\n").expect("partial parses");
+        assert!(!partial.network.auto_migrate);
+        assert!(partial.network.standby_relay_failover);
         assert!(partial.network.nat64_synthesis);
+        assert_eq!(
+            partial.network.resolved_relay_forward_mode(),
+            ant_quic::masque::RelayForwardMode::Hybrid
+        );
+        assert_eq!(
+            partial.network.resolved_keep_alive_policy(),
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
 
-        let invalid: DaemonConfig =
+        let invalid_mode: DaemonConfig =
             toml::from_str("[network]\nrelay_forward_mode = \"bogus\"\n").expect("parses");
-        let err = invalid.network.validate().unwrap_err();
+        let err = invalid_mode.network.validate().unwrap_err();
         assert!(
             err.contains("relay_forward_mode"),
             "error should name relay_forward_mode: {err}"
+        );
+
+        let invalid_ka: DaemonConfig =
+            toml::from_str("[network]\nkeep_alive_policy = \"bogus\"\n").expect("parses");
+        let err = invalid_ka.network.validate().unwrap_err();
+        assert!(
+            err.contains("keep_alive_policy"),
+            "error should name keep_alive_policy: {err}"
         );
     }
 
