@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-03
+
+### Added
+
+- **Phase 2 self-promoting community MASQUE relays, zero-STUN peer dial-back, pure-Rust PCP/NAT-PMP/IPv6 pinholes, and always-on NAT64 (`ant-quic 0.36.1`, `saorsa-gossip 0.7.7`, #2285, #2287).**
+  - Pins `ant-quic = "=0.36.1"` and all eleven `saorsa-gossip-*` crates to `=0.7.7` (adopting `saorsa-labs/ant-quic#401`–`#403`, ADR-024): runtime-toggleable `MasqueRelayServer` with `RelayServiceQuota` and `GlobalRelayRateLimiter`, zero-STUN AutoNAT-v2 peer `DIAL_BACK_PROBE` (`AQDB`/`AQDP`) and `probe_direct_reachability`, pure-Rust PCP (RFC 6887) + NAT-PMP (RFC 6886) + IPv6 pinholes + UPnP IGD port mapping, always-on `PREF64` / NAT64 synthesis, and heap-boxed `P2pEndpoint` dial/setup/probe futures.
+  - Dynamically enables bounded community MASQUE relay serving (`16` sessions, `256 KiB/s` per session, `1_000_000 B/s` global or `30%` of explicit `max_upload_mbps` floored at `64 KiB/s`, `120 s` idle timeout) on `PublicAutoPromoteTracker` `Promote` and disables/drains it on `Demote` without restarting when `relay_service_enabled` is unset; explicit `relay_service_enabled` always overrides auto-promotion.
+  - Triggers a bounded (5 s, shutdown-cancellable) lightweight identity/machine re-announcement (`Agent::reannounce_identity_lightweight()`) on `Promote`/`Demote` transitions so peers observe updated reachability and relay/coordinator capabilities immediately without waiting for the 300 s heartbeat or triggering revocation storms.
+  - Adds per-announcer salted BLAKE3 Tier 2 community relay/coordinator hint ranking, NAT64/6to4/Teredo prefix exclusion, and per-address `reachable_addresses` verification in `assist_snapshot`.
+  - Adds public `x0x::network` APIs `CommunityRelayQuotaPolicy` (+ `to_ant_quic_quota`), `compute_community_relay_quota`, `should_auto_enable_community_relay`, and `NetworkNode::{set_relay_service_enabled, set_relay_service_enabled_with_quota, relay_service_quota, probe_direct_reachability}`.
+  - Adds additive `port_mapping.ipv6_pinhole` field to `GET /diagnostics/connectivity`.
+  - Flips `NetworkConfig.nat64_synthesis` and `DaemonNetworkConfig.nat64_synthesis` default to `true` (opt-out preserved).
+
+### Fixed
+
+- **Plain-text CLI direct messages displayed cleanly in the web GUI (#2284, #2286).**
+  - Decodes both GUI JSON `{text, sender_name, ts}` envelopes and plain-text UTF-8 payloads from `x0x direct send` safely via `renderMd`/`esc`, while filtering internal daemon typed-DM control frames and non-`text` JSON control objects and keeping Unix-ms `received_at` timestamps accurate.
+
 ## [0.59.0] - 2026-12-02
 
 ### Added
