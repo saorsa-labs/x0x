@@ -1097,6 +1097,9 @@ function decodeDirectMessagePayload(s){
       return null;
     }
   }catch(e){}
+  // Reject internal daemon typed-DM protocol frames (NUL/control bytes or
+  // x0x/X0X protocol prefixes) so plumbing never surfaces as chat DMs.
+  if(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(raw)||/^(?:X0X[-/:A-Z0-9]|x0x[-/:])/.test(raw))return null;
   return {text:raw};
 }
 
@@ -1105,7 +1108,9 @@ function handleWsMsg(m){
   if(m.type==='direct_message'){
     const d=decodeDirectMessagePayload(m.payload);
     if(d){
-      if(!d.ts&&m.received_at)d.ts=m.received_at*1000;
+      if(typeof d.ts!=='number'||!Number.isFinite(d.ts)){
+        d.ts=(typeof m.received_at==='number'&&Number.isFinite(m.received_at))?m.received_at:Date.now();
+      }
       onDirectMessage(m.sender||'',d);
     }
     return;
