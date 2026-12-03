@@ -40,14 +40,14 @@
       "revision": 1,
       "path": "A05-r01-connectivity-discovery-and-names.md",
       "title": "Connectivity Discovery and Names",
-      "sha256": "440dd8af997871732153a8fc9b561193d0c9b77492111c12dbfbf59d5efbf8a8"
+      "sha256": "9be034371a336e7bd9202560be95655476c98c9642ceb84526236e5d9123fc42"
     },
     {
       "id": "A06",
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "8ccec7a613bd046b5706cd21e88e2096ec525967d620bd8ddc087a41b9f1bba2"
+      "sha256": "0dab265e27e3b0bc53e983daf3148f1f8225fec04b6ff500425cd452f1cf5b1e"
     },
     {
       "id": "A07",

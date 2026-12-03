@@ -586,8 +586,10 @@ pub struct DaemonNetworkConfig {
     #[serde(default)]
     pub standby_relay_failover: bool,
 
-    /// Opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `false`).
-    #[serde(default)]
+    /// PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `true`).
+    ///
+    /// Opt out by setting `false`.
+    #[serde(default = "default_nat64_synthesis")]
     pub nat64_synthesis: bool,
 
     /// Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`).
@@ -630,7 +632,7 @@ impl Default for DaemonNetworkConfig {
             relay_forward_mode: None,
             auto_migrate: false,
             standby_relay_failover: false,
-            nat64_synthesis: false,
+            nat64_synthesis: true,
             auto_promote_public: true,
         }
     }
@@ -704,6 +706,10 @@ fn default_bootstrap_peers() -> Vec<SocketAddr> {
 }
 
 fn default_auto_promote_public() -> bool {
+    true
+}
+
+fn default_nat64_synthesis() -> bool {
     true
 }
 
@@ -2522,11 +2528,11 @@ abort_on_stall = true
         );
         assert!(!default_cfg.network.auto_migrate);
         assert!(!default_cfg.network.standby_relay_failover);
-        assert!(!default_cfg.network.nat64_synthesis);
+        assert!(default_cfg.network.nat64_synthesis);
         assert!(default_cfg.network.validate().is_ok());
 
         let (parsed, ignored) = super::super::config::parse_with_ignored_keys(
-            "[network]\nrelay_forward_mode = \"hybrid\"\nauto_migrate = true\nstandby_relay_failover = true\nnat64_synthesis = true\n",
+            "[network]\nrelay_forward_mode = \"hybrid\"\nauto_migrate = true\nstandby_relay_failover = true\nnat64_synthesis = false\n",
         )
         .expect("wave34 keys parse");
         assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
@@ -2537,7 +2543,11 @@ abort_on_stall = true
         );
         assert!(parsed.network.auto_migrate);
         assert!(parsed.network.standby_relay_failover);
-        assert!(parsed.network.nat64_synthesis);
+        assert!(!parsed.network.nat64_synthesis);
+
+        let partial: DaemonConfig =
+            toml::from_str("[network]\nauto_migrate = true\n").expect("partial parses");
+        assert!(partial.network.nat64_synthesis);
 
         let invalid: DaemonConfig =
             toml::from_str("[network]\nrelay_forward_mode = \"bogus\"\n").expect("parses");

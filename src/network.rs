@@ -1282,9 +1282,85 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub standby_relay_failover: bool,
 
-    /// Opt-in PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `false`).
-    #[serde(default)]
+    /// PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `true`).
+    ///
+    /// Opt out by setting `false`.
+    #[serde(default = "default_nat64_synthesis")]
     pub nat64_synthesis: bool,
+}
+
+/// Bounded community MASQUE relay quota sizing for auto-promoted public nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommunityRelayQuotaPolicy {
+    /// Maximum concurrent MASQUE relay sessions.
+    pub max_sessions: usize,
+    /// Per-session bandwidth ceiling in bytes per second.
+    pub max_session_bytes_per_sec: u64,
+    /// Aggregate relay bandwidth ceiling across all sessions in bytes per second.
+    pub max_global_bytes_per_sec: u64,
+    /// Idle session eviction timeout in seconds.
+    pub session_idle_timeout_secs: u64,
+}
+
+/// Default bounded community relay quota parameters for auto-promoted public nodes.
+pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 16;
+/// Default per-session cap (256 KiB/s) for auto-promoted community relays.
+pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 256 * 1024;
+/// Default aggregate cap (~8 Mbps / 1 MB/s) when `max_upload_mbps` is unset or disabled.
+pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 1_000_000;
+/// Floor for positive explicit upload-cap derivations (64 KiB/s) unless the upload cap itself is smaller.
+pub const MIN_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 64 * 1024;
+/// Default idle session timeout (120 s) for auto-promoted community relays.
+pub const DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS: u64 = 120;
+
+/// Compute bounded community MASQUE relay quotas for an auto-promoted public node.
+///
+/// When `max_upload_mbps` is explicitly configured to a positive finite value, the
+/// aggregate relay budget is capped at 30% of that upload ceiling (floored at
+/// [`MIN_COMMUNITY_RELAY_GLOBAL_BPS`] without ever exceeding the configured upload
+/// ceiling). Otherwise [`DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS`] is used. Per-session
+/// throughput is always clamped to `<= max_global_bytes_per_sec`.
+#[must_use]
+pub fn compute_community_relay_quota(max_upload_mbps: Option<f64>) -> CommunityRelayQuotaPolicy {
+    let max_global_bytes_per_sec = match max_upload_mbps {
+        Some(mbps) if mbps.is_finite() && mbps > 0.0 => {
+            let total_bps = (mbps * 125_000.0).floor().max(1.0) as u64;
+            let thirty_pct = ((mbps * 125_000.0) * 0.30).floor() as u64;
+            thirty_pct
+                .max(MIN_COMMUNITY_RELAY_GLOBAL_BPS)
+                .min(total_bps)
+        }
+        _ => DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS,
+    };
+    let max_session_bytes_per_sec =
+        DEFAULT_COMMUNITY_RELAY_SESSION_BPS.min(max_global_bytes_per_sec);
+    CommunityRelayQuotaPolicy {
+        max_sessions: DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS,
+        max_session_bytes_per_sec,
+        max_global_bytes_per_sec,
+        session_idle_timeout_secs: DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS,
+    }
+}
+
+/// Whether an auto-promoted daemon should automatically enable bounded community
+/// MASQUE relay serving under `quota`.
+///
+/// An explicit operator `relay_service_enabled` setting (`Some(true)` or
+/// `Some(false)`) always wins over automatic promotion, and an explicit upload
+/// cap too small to meet [`MIN_COMMUNITY_RELAY_GLOBAL_BPS`] withholds automatic
+/// relay serving rather than advertising an unusable relay.
+#[must_use]
+pub fn should_auto_enable_community_relay(
+    explicit_relay_service_enabled: Option<bool>,
+    auto_promote_public: bool,
+    is_auto_promoted: bool,
+    quota: CommunityRelayQuotaPolicy,
+) -> bool {
+    explicit_relay_service_enabled.is_none()
+        && auto_promote_public
+        && is_auto_promoted
+        && quota.max_sessions > 0
+        && quota.max_global_bytes_per_sec >= MIN_COMMUNITY_RELAY_GLOBAL_BPS
 }
 
 /// Parse `[network] relay_forward_mode` (`"stream"` or `"hybrid"`).
@@ -1685,6 +1761,10 @@ fn default_relay_service_enabled() -> bool {
     true
 }
 
+fn default_nat64_synthesis() -> bool {
+    true
+}
+
 fn default_connection_timeout() -> Duration {
     DEFAULT_CONNECTION_TIMEOUT
 }
@@ -1736,7 +1816,7 @@ impl Default for NetworkConfig {
             relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
             auto_migrate: false,
             standby_relay_failover: false,
-            nat64_synthesis: false,
+            nat64_synthesis: true,
         }
     }
 }
@@ -15653,7 +15733,7 @@ async fn test_mesh_connections_are_bidirectional() {
             relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
             auto_migrate: false,
             standby_relay_failover: false,
-            nat64_synthesis: false,
+            nat64_synthesis: true,
         };
 
         let node = NetworkNode::new(config, None, None).await.unwrap();
@@ -16964,6 +17044,105 @@ mod message_tests {
             assert!(resolve_relay_service_enabled(Some(true), mode));
             assert!(!resolve_relay_service_enabled(Some(false), mode));
         }
+    }
+
+    #[test]
+    fn nat64_synthesis_defaults_on_and_supports_opt_out() {
+        assert!(default_nat64_synthesis());
+        assert!(NetworkConfig::default().nat64_synthesis);
+        let from_empty: NetworkConfig = serde_json::from_str("{}").expect("empty JSON parses");
+        assert!(from_empty.nat64_synthesis);
+        let opt_out: NetworkConfig =
+            serde_json::from_str(r#"{"nat64_synthesis": false}"#).expect("opt-out parses");
+        assert!(!opt_out.nat64_synthesis);
+    }
+
+    #[test]
+    fn community_relay_quota_respects_upload_cap_and_bounds() {
+        let uncapped = compute_community_relay_quota(None);
+        assert_eq!(uncapped.max_sessions, DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS);
+        assert_eq!(
+            uncapped.max_global_bytes_per_sec,
+            DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS
+        );
+        assert_eq!(
+            uncapped.max_session_bytes_per_sec,
+            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
+        );
+        assert_eq!(
+            uncapped.session_idle_timeout_secs,
+            DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS
+        );
+
+        let disabled = compute_community_relay_quota(Some(0.0));
+        assert_eq!(disabled, uncapped);
+
+        // 10 Mbps = 1_250_000 B/s -> 30% = 375_000 B/s; per-session stays 256 KiB/s.
+        let ten_mbps = compute_community_relay_quota(Some(10.0));
+        assert_eq!(ten_mbps.max_global_bytes_per_sec, 375_000);
+        assert_eq!(
+            ten_mbps.max_session_bytes_per_sec,
+            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
+        );
+
+        // 1 Mbps = 125_000 B/s -> 30% = 37_500 B/s -> floored to 64 KiB/s (65_536 <= 125_000).
+        let one_mbps = compute_community_relay_quota(Some(1.0));
+        assert_eq!(
+            one_mbps.max_global_bytes_per_sec,
+            MIN_COMMUNITY_RELAY_GLOBAL_BPS
+        );
+        assert_eq!(
+            one_mbps.max_session_bytes_per_sec,
+            MIN_COMMUNITY_RELAY_GLOBAL_BPS
+        );
+
+        // Tiny 0.1 Mbps = 12_500 B/s -> never exceeds configured upload cap.
+        let tiny = compute_community_relay_quota(Some(0.1));
+        assert_eq!(tiny.max_global_bytes_per_sec, 12_500);
+        assert_eq!(tiny.max_session_bytes_per_sec, 12_500);
+
+        // Non-finite / negative falls back safely to default bounded policy.
+        assert_eq!(compute_community_relay_quota(Some(f64::NAN)), uncapped);
+        assert_eq!(compute_community_relay_quota(Some(-5.0)), uncapped);
+    }
+
+    #[test]
+    fn should_auto_enable_community_relay_honours_explicit_override() {
+        let default_quota = compute_community_relay_quota(None);
+        let tiny_quota = compute_community_relay_quota(Some(0.1));
+        assert!(should_auto_enable_community_relay(
+            None,
+            true,
+            true,
+            default_quota
+        ));
+        assert!(!should_auto_enable_community_relay(
+            None,
+            true,
+            false,
+            default_quota
+        ));
+        assert!(!should_auto_enable_community_relay(
+            None,
+            false,
+            true,
+            default_quota
+        ));
+        assert!(!should_auto_enable_community_relay(
+            Some(false),
+            true,
+            true,
+            default_quota
+        ));
+        assert!(!should_auto_enable_community_relay(
+            Some(true),
+            true,
+            true,
+            default_quota
+        ));
+        assert!(!should_auto_enable_community_relay(
+            None, true, true, tiny_quota
+        ));
     }
 
     #[test]
