@@ -546,6 +546,7 @@ pub(in crate::server) async fn connectivity_diagnostics(
                 "port_mapping": {
                     "active": ns.port_mapping_active,
                     "external_addr": ns.port_mapping_addr.map(|a| a.to_string()),
+                    "ipv6_pinhole": ns.port_mapping_ipv6_pinhole.map(|a| a.to_string()),
                 },
                 "mdns": {
                     "browsing": ns.mdns_browsing,
