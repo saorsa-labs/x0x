@@ -1270,16 +1270,24 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
 
-    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`, default `Stream`).
-    #[serde(default)]
+    /// MASQUE relay forwarding mode (`[network] relay_forward_mode`, default `Hybrid`).
+    ///
+    /// Opt out to stream-only forwarding by setting `"stream"`.
+    #[serde(default = "default_relay_forward_mode")]
     pub relay_forward_mode: ant_quic::masque::RelayForwardMode,
 
-    /// Opt-in automatic relay-to-direct path migration (`[network] auto_migrate`, default `false`).
-    #[serde(default)]
+    /// Automatic relay-to-direct path migration (`[network] auto_migrate`, default `true`).
+    ///
+    /// Uses `AQPM` v1 coordinated hole-punching and `InConnectionMigrationV1` (`0x50C6`)
+    /// to upgrade live relayed connections to direct in place. Opt out by setting `false`.
+    #[serde(default = "default_auto_migrate")]
     pub auto_migrate: bool,
 
-    /// Opt-in standby MASQUE relay failover (`[network] standby_relay_failover`, default `false`).
-    #[serde(default)]
+    /// Standby MASQUE relay failover (`[network] standby_relay_failover`, default `true`).
+    ///
+    /// Retains a validated standby relay path (`0x50C7`) after migrating to direct.
+    /// Opt out by setting `false`.
+    #[serde(default = "default_standby_relay_failover")]
     pub standby_relay_failover: bool,
 
     /// PREF64 / NAT64 IPv4-to-IPv6 candidate synthesis (`[network] nat64_synthesis`, default `true`).
@@ -1287,6 +1295,16 @@ pub struct NetworkConfig {
     /// Opt out by setting `false`.
     #[serde(default = "default_nat64_synthesis")]
     pub nat64_synthesis: bool,
+
+    /// Firewall-safe keep-alive interval policy (`[network] keep_alive_policy`, default `PathAdaptive`).
+    ///
+    /// Uses 22 s keep-alives on unverified/translated paths and promotes global direct
+    /// paths to 55 s once confirmed by peer dial-back. Opt out to flat 15 s via `"fixed"`.
+    #[serde(
+        default = "default_keep_alive_policy",
+        with = "serde_keep_alive_policy"
+    )]
+    pub keep_alive_policy: ant_quic::KeepAlivePolicy,
 }
 
 /// Bounded community MASQUE relay quota sizing for auto-promoted public nodes.
@@ -1387,6 +1405,62 @@ pub fn parse_relay_forward_mode(value: &str) -> Result<ant_quic::masque::RelayFo
         other => Err(format!(
             "network.relay_forward_mode: unsupported value '{other}' (expected \"stream\" or \"hybrid\")"
         )),
+    }
+}
+
+/// Parse `[network] keep_alive_policy` (`"path_adaptive"` or `"fixed"`).
+///
+/// # Errors
+/// Returns a human-readable validation error for unknown values.
+pub fn parse_keep_alive_policy(value: &str) -> Result<ant_quic::KeepAlivePolicy, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "path_adaptive" => Ok(ant_quic::KeepAlivePolicy::path_adaptive()),
+        "fixed" => Ok(ant_quic::KeepAlivePolicy::Fixed),
+        _ => Err(format!(
+            "network.keep_alive_policy: unsupported value '{value}' (expected \"path_adaptive\" or \"fixed\")"
+        )),
+    }
+}
+
+mod serde_keep_alive_policy {
+    use super::parse_keep_alive_policy;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum KeepAlivePolicyRepr {
+        Name(String),
+        Policy(ant_quic::KeepAlivePolicy),
+    }
+
+    pub(super) fn serialize<S>(
+        policy: &ant_quic::KeepAlivePolicy,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        if *policy == ant_quic::KeepAlivePolicy::Fixed {
+            serializer.serialize_str("fixed")
+        } else if *policy == ant_quic::KeepAlivePolicy::path_adaptive() {
+            serializer.serialize_str("path_adaptive")
+        } else {
+            policy.serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<ant_quic::KeepAlivePolicy, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match KeepAlivePolicyRepr::deserialize(deserializer)? {
+            KeepAlivePolicyRepr::Name(name) => {
+                parse_keep_alive_policy(&name).map_err(serde::de::Error::custom)
+            }
+            KeepAlivePolicyRepr::Policy(policy) => Ok(policy),
+        }
     }
 }
 
@@ -1774,8 +1848,24 @@ fn default_relay_service_enabled() -> bool {
     true
 }
 
+fn default_relay_forward_mode() -> ant_quic::masque::RelayForwardMode {
+    ant_quic::masque::RelayForwardMode::Hybrid
+}
+
+fn default_auto_migrate() -> bool {
+    true
+}
+
+fn default_standby_relay_failover() -> bool {
+    true
+}
+
 fn default_nat64_synthesis() -> bool {
     true
+}
+
+fn default_keep_alive_policy() -> ant_quic::KeepAlivePolicy {
+    ant_quic::KeepAlivePolicy::path_adaptive()
 }
 
 fn default_connection_timeout() -> Duration {
@@ -1826,12 +1916,36 @@ impl Default for NetworkConfig {
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
-            relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
-            auto_migrate: false,
-            standby_relay_failover: false,
-            nat64_synthesis: true,
+            relay_forward_mode: default_relay_forward_mode(),
+            auto_migrate: default_auto_migrate(),
+            standby_relay_failover: default_standby_relay_failover(),
+            nat64_synthesis: default_nat64_synthesis(),
+            keep_alive_policy: default_keep_alive_policy(),
         }
     }
+}
+
+/// Snapshot of relay-to-direct migration and `AQPM` v1 hole-punch counters.
+///
+/// Fields are sampled with independent `Relaxed` atomic loads, so totals may
+/// lag one another briefly while a migration is completing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct MigrationDiagnosticsSnapshot {
+    /// Finished relay-to-direct migration attempts (`successful + failed`;
+    /// tasks cancelled by shutdown or connection close are excluded).
+    pub attempts: u64,
+    /// Successful migrations to direct paths.
+    pub successful: u64,
+    /// Failed migration attempts.
+    pub failed: u64,
+    /// Candidate direct paths probed.
+    pub paths_probed: u64,
+    /// Running average duration in milliseconds across successful migrations only.
+    pub avg_migration_time_ms: u64,
+    /// `AQPM` v1 coordinated hole-punch exchanges accepted by peers.
+    pub relay_punch_coordinated: u64,
+    /// `AQPM` v1 exchanges that fell back to unilateral probing.
+    pub relay_punch_fallbacks: u64,
 }
 
 /// Statistics for the network node.
@@ -3577,6 +3691,7 @@ impl NetworkNode {
         builder = builder.auto_migrate(config.auto_migrate);
         builder = builder.standby_relay_failover(config.standby_relay_failover);
         builder = builder.nat64_synthesis(config.nat64_synthesis);
+        builder = builder.keep_alive_policy(config.keep_alive_policy);
 
         // Single-cache architecture: the endpoint owns the bootstrap cache;
         // x0x borrows the same instance below instead of opening a second
@@ -3998,6 +4113,23 @@ impl NetworkNode {
     pub async fn gso_diagnostics(&self) -> Option<ant_quic::GsoDiagnosticsSnapshot> {
         let node = self.node.read().await.as_ref().cloned()?;
         Some(node.quic()?.gso_diagnostics())
+    }
+
+    /// Snapshot relay-to-direct migration and `AQPM` v1 coordinated punch diagnostics.
+    ///
+    /// Returns `None` when the network node is not yet initialised.
+    pub async fn migration_diagnostics(&self) -> Option<MigrationDiagnosticsSnapshot> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        let stats = node.quic()?.inner_endpoint().migration_stats();
+        Some(MigrationDiagnosticsSnapshot {
+            attempts: stats.attempts.load(Ordering::Relaxed),
+            successful: stats.successful.load(Ordering::Relaxed),
+            failed: stats.failed.load(Ordering::Relaxed),
+            paths_probed: stats.paths_probed.load(Ordering::Relaxed),
+            avg_migration_time_ms: stats.avg_migration_time_ms.load(Ordering::Relaxed),
+            relay_punch_coordinated: stats.relay_punch_coordinated.load(Ordering::Relaxed),
+            relay_punch_fallbacks: stats.relay_punch_fallbacks.load(Ordering::Relaxed),
+        })
     }
 
     /// Active liveness probe for a peer (ant-quic 0.27.2 #173).
@@ -15787,10 +15919,11 @@ async fn test_mesh_connections_are_bidirectional() {
             observed_prefix_enabled: false,
             relay_service_enabled: true,
             max_upload_mbps: None,
-            relay_forward_mode: ant_quic::masque::RelayForwardMode::Stream,
-            auto_migrate: false,
-            standby_relay_failover: false,
-            nat64_synthesis: true,
+            relay_forward_mode: default_relay_forward_mode(),
+            auto_migrate: default_auto_migrate(),
+            standby_relay_failover: default_standby_relay_failover(),
+            nat64_synthesis: default_nat64_synthesis(),
+            keep_alive_policy: default_keep_alive_policy(),
         };
 
         let node = NetworkNode::new(config, None, None).await.unwrap();
@@ -17112,6 +17245,71 @@ mod message_tests {
         let opt_out: NetworkConfig =
             serde_json::from_str(r#"{"nat64_synthesis": false}"#).expect("opt-out parses");
         assert!(!opt_out.nat64_synthesis);
+    }
+
+    #[test]
+    fn phase3_network_config_defaults_serde_and_keep_alive_policy_parser() {
+        let cfg = NetworkConfig::default();
+        assert_eq!(
+            cfg.relay_forward_mode,
+            ant_quic::masque::RelayForwardMode::Hybrid
+        );
+        assert!(cfg.auto_migrate);
+        assert!(cfg.standby_relay_failover);
+        assert!(cfg.nat64_synthesis);
+        assert_eq!(
+            cfg.keep_alive_policy,
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
+
+        let from_empty: NetworkConfig = serde_json::from_str("{}").expect("empty JSON parses");
+        assert_eq!(
+            from_empty.relay_forward_mode,
+            ant_quic::masque::RelayForwardMode::Hybrid
+        );
+        assert!(from_empty.auto_migrate);
+        assert!(from_empty.standby_relay_failover);
+        assert!(from_empty.nat64_synthesis);
+        assert_eq!(
+            from_empty.keep_alive_policy,
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
+
+        let opt_out: NetworkConfig = serde_json::from_str(
+            r#"{"relay_forward_mode":"stream","auto_migrate":false,"standby_relay_failover":false,"nat64_synthesis":false,"keep_alive_policy":"fixed"}"#,
+        )
+        .expect("opt-out JSON parses");
+        assert_eq!(
+            opt_out.relay_forward_mode,
+            ant_quic::masque::RelayForwardMode::Stream
+        );
+        assert!(!opt_out.auto_migrate);
+        assert!(!opt_out.standby_relay_failover);
+        assert!(!opt_out.nat64_synthesis);
+        assert_eq!(opt_out.keep_alive_policy, ant_quic::KeepAlivePolicy::Fixed);
+
+        let round_trip: NetworkConfig =
+            serde_json::from_str(&serde_json::to_string(&opt_out).expect("serialize"))
+                .expect("round-trip deserialize");
+        assert_eq!(
+            round_trip.keep_alive_policy,
+            ant_quic::KeepAlivePolicy::Fixed
+        );
+
+        assert_eq!(
+            parse_keep_alive_policy("path_adaptive").unwrap(),
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
+        assert_eq!(
+            parse_keep_alive_policy("PATH_ADAPTIVE").unwrap(),
+            ant_quic::KeepAlivePolicy::path_adaptive()
+        );
+        assert_eq!(
+            parse_keep_alive_policy("fixed").unwrap(),
+            ant_quic::KeepAlivePolicy::Fixed
+        );
+        let err = parse_keep_alive_policy("BadValue").unwrap_err();
+        assert!(err.contains("keep_alive_policy") && err.contains("BadValue"));
     }
 
     #[test]

@@ -93,17 +93,18 @@ These roles are set by `ant-quic`'s internal node status. At the top level, `rel
 
 ## Transport Tuning (`[network]`)
 
-Operators can opt in to additional `ant-quic` transport behaviour under `[network]` in the daemon TOML:
+Operators can tune or opt out of `ant-quic` transport behaviour under `[network]` in the daemon TOML:
 
 | Key | Type | Default | Behaviour |
 |---|---|---|---|
 | `max_upload_mbps` | float (`0.0` or `0.01..=100000.0`) | `3.0` on Leaf, unset (measure-only) on Full | Caps outbound daemon traffic across four priority classes; `0.0` disables enforcement. |
-| `relay_forward_mode` | `"stream"` \| `"hybrid"` | `"stream"` | Sets the MASQUE relay forwarding mode. Any other string fails daemon startup. |
-| `auto_migrate` | bool | `false` | Enables automatic migration from a relayed path to a direct path when direct reachability succeeds. |
-| `standby_relay_failover` | bool | `false` | Enables standby MASQUE relay failover when the active relay degrades. |
+| `relay_forward_mode` | `"hybrid"` \| `"stream"` | `"hybrid"` | Sets the MASQUE relay forwarding mode (`DatagramMuxV1` hybrid with automatic stream fallback; set `"stream"` to opt out). Any other string fails daemon startup. |
+| `auto_migrate` | bool | `true` | Enables automatic in-connection migration (`AQPM` v1 coordinated punch + `0x50C6`) from a relayed path to a direct path (set `false` to opt out). |
+| `standby_relay_failover` | bool | `true` | Retains a validated standby MASQUE relay path (`0x50C7`) after migrating to direct (set `false` to opt out). |
 | `nat64_synthesis` | bool | `true` | Enables RFC 7050 / PREF64 NAT64 IPv4-to-IPv6 candidate synthesis on IPv6-only networks (set `false` to opt out). |
+| `keep_alive_policy` | `"path_adaptive"` \| `"fixed"` | `"path_adaptive"` | Uses 22 s keep-alives on unverified/translated paths and promotes dial-back-verified global direct paths to 55 s; set `"fixed"` for flat 15 s. Any other string fails daemon startup. |
 
-`relay_forward_mode`, `auto_migrate`, and `standby_relay_failover` keep their conservative defaults (`"stream"` / `false`) until an operator opts in, while `nat64_synthesis` defaults to `true` (opt-out) so IPv6-only clients can reach IPv4-only peers over NAT64 automatically.
+All Phase 3 traversal defaults (`relay_forward_mode = "hybrid"`, `auto_migrate = true`, `standby_relay_failover = true`, `nat64_synthesis = true`, `keep_alive_policy = "path_adaptive"`) are enabled by default and can be individually opted out. `GET /diagnostics/connectivity` exposes the additive `migration` counter object (`attempts`, `successful`, `failed`, `paths_probed`, `avg_migration_time_ms`, `relay_punch_coordinated`, `relay_punch_fallbacks`).
 
 ## Public-Node Auto-Promotion
 
