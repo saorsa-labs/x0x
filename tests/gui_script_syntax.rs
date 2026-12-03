@@ -254,3 +254,95 @@ if (clicked !== evil) throw new Error('handler did not receive the raw key');
         );
     }
 }
+
+/// Issue #2284: plain-text DMs sent via `x0x direct send` base64-encode raw
+/// UTF-8 bytes rather than JSON `{text, sender_name, ts}`. `handleWsMsg` must
+/// deliver both JSON and plain-text DMs to `onDirectMessage`, ignore internal
+/// JSON control objects without a `text` string and invalid UTF-8 binary
+/// payloads, and escape HTML via `renderMd`/`esc` without innerHTML injection.
+#[test]
+fn issue2284_direct_message_accepts_plaintext_and_escapes_html() {
+    let script = extract_main_script(GUI_HTML);
+    let decode = extract_function(script, "decodeDirectMessagePayload");
+    let handle = extract_function(script, "handleWsMsg");
+    let esc = extract_function(script, "esc");
+    let render_md = extract_function(script, "renderMd");
+    let probe = format!(
+        r#"{esc}
+{render_md}
+{decode}
+{handle}
+const received = [];
+function onDirectMessage(sender, data) {{ received.push({{ sender, data }}); }}
+function b64(str) {{ return Buffer.from(str, 'utf8').toString('base64'); }}
+
+// 1. Plain-text CLI DM (ASCII + UTF-8 multibyte/emoji).
+handleWsMsg({{ type: 'direct_message', sender: 'alice', payload: b64('hello from CLI 🌍'), received_at: 1700000123 }});
+if (received.length !== 1) throw new Error('expected plain-text DM delivery');
+if (received[0].sender !== 'alice' || received[0].data.text !== 'hello from CLI 🌍') {{
+  throw new Error('wrong plain-text DM payload: ' + JSON.stringify(received[0]));
+}}
+if (received[0].data.ts !== 1700000123000) {{
+  throw new Error('expected received_at fallback ms timestamp, got ' + received[0].data.ts);
+}}
+
+// 2. Plain-text DM containing HTML/XSS must escape safely through renderMd/esc.
+const xss = '<img src=x onerror="alert(1)"> & \'quote\'';
+handleWsMsg({{ type: 'direct_message', sender: 'mallory', payload: b64(xss) }});
+if (received.length !== 2 || received[1].data.text !== xss) {{
+  throw new Error('expected raw XSS text delivered to onDirectMessage');
+}}
+const rendered = renderMd(received[1].data.text);
+if (rendered.includes('<img') || rendered.includes('onerror="')) {{
+  throw new Error('renderMd left unescaped HTML: ' + rendered);
+}}
+if (!rendered.includes('&lt;img') || !rendered.includes('&quot;alert(1)&quot;')) {{
+  throw new Error('renderMd did not escape expected entities: ' + rendered);
+}}
+
+// 3. GUI JSON DM preserves text, sender_name, and ts verbatim.
+const jsonDm = JSON.stringify({{ text: 'hi from gui', sender_name: 'Bob', ts: 1700000999000 }});
+handleWsMsg({{ type: 'direct_message', sender: 'bob', payload: b64(jsonDm), received_at: 1700000123 }});
+if (received.length !== 3) throw new Error('expected JSON DM delivery');
+if (received[2].data.text !== 'hi from gui' || received[2].data.sender_name !== 'Bob' || received[2].data.ts !== 1700000999000) {{
+  throw new Error('JSON DM fields altered: ' + JSON.stringify(received[2]));
+}}
+
+// 4. Plain-text JSON primitives (e.g. "42", "true", "[1,2]") still display as plain text.
+for (const prim of ['42', 'true', '[1,2]']) {{
+  const before = received.length;
+  handleWsMsg({{ type: 'direct_message', sender: 'cli', payload: b64(prim) }});
+  if (received.length !== before + 1 || received[received.length - 1].data.text !== prim) {{
+    throw new Error('JSON primitive plain-text DM dropped: ' + prim);
+  }}
+}}
+
+// 5. Internal JSON control objects without non-empty string `text`, empty payloads,
+//    invalid base64, and non-UTF-8 binary frames must be ignored.
+const countBeforeIgnored = received.length;
+for (const payload of [
+  b64(JSON.stringify({{ type: 'file_offer', filename: 'a.bin' }})),
+  b64(JSON.stringify({{ text: '' }})),
+  b64(JSON.stringify({{ text: 123 }})),
+  b64(''),
+  'not valid base64!!!',
+  Buffer.from([0xff, 0xfe, 0x00, 0x01]).toString('base64'),
+]) {{
+  handleWsMsg({{ type: 'direct_message', sender: 'sys', payload }});
+}}
+if (received.length !== countBeforeIgnored) {{
+  throw new Error('ignored DM payload unexpectedly triggered onDirectMessage');
+}}
+"#
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&probe)
+        .output()
+        .expect("node is required for the GUI script gates");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -1080,12 +1080,34 @@ function wsUnsub(topic){if(!wsSubs.delete(topic))return;wsSend({type:'unsubscrib
 function wsPub(topic,obj){wsSend({type:'publish',topic,payload:b64e(obj)})}
 function b64e(o){return btoa(unescape(encodeURIComponent(JSON.stringify(o))))}
 function b64d(s){try{return JSON.parse(decodeURIComponent(escape(atob(s))))}catch(e){return null}}
+function decodeDirectMessagePayload(s){
+  if(typeof s!=='string'||!s)return null;
+  let raw;
+  try{
+    const bin=atob(s);
+    const bytes=new Uint8Array(bin.length);
+    for(let i=0;i<bin.length;i++)bytes[i]=bin.charCodeAt(i);
+    raw=new TextDecoder('utf-8',{fatal:true}).decode(bytes);
+  }catch(e){return null}
+  if(!raw)return null;
+  try{
+    const parsed=JSON.parse(raw);
+    if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed)){
+      if(typeof parsed.text==='string'&&parsed.text.length>0)return parsed;
+      return null;
+    }
+  }catch(e){}
+  return {text:raw};
+}
 
 function handleWsMsg(m){
   if(m.type==='connected'){S.set('agentId',m.agent_id||'');wsSub('x0x-swarm/tasks');wsSub('x0x-swarm/results');return}
   if(m.type==='direct_message'){
-    const d=b64d(m.payload);
-    if(d&&d.text)onDirectMessage(m.sender||'',d);
+    const d=decodeDirectMessagePayload(m.payload);
+    if(d){
+      if(!d.ts&&m.received_at)d.ts=m.received_at*1000;
+      onDirectMessage(m.sender||'',d);
+    }
     return;
   }
   if(m.type==='mention'){
