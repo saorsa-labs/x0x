@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-03
+
+### Added
+
+- **Phase 3 native QUIC NAT traversal defaults, live relay-to-direct migration, standby relay failover, OS network-change recovery, and stateful IPv6 firewall-safe keep-alive (`ant-quic 0.37.1`, `saorsa-gossip 0.7.9`, #2289).**
+  - Pins `ant-quic = "=0.37.1"` and all eleven `saorsa-gossip-*` crates to `=0.7.9` (adopting `saorsa-labs/ant-quic#404`–`#406`, ADR-025): coordinated `AQPM` v1 relay-assisted hole-punching with live `0x50C6` direct-path migration and `0x50C7` standby relay failover, bounded Easy↔Hard symmetric port spray, cross-platform OS network-change & sleep/wake monitoring (`AF_NETLINK`/`PF_ROUTE` + poll fallback), stateful IPv6 firewall-safe `KeepAlivePolicy::PathAdaptive` (`22 s` unverified / `55 s` `AQDB` dial-back verified per family), and standardized `MIT OR Apache-2.0` SPDX headers across `ant-quic`.
+  - Enables Phase 3 traversal defaults across `NetworkConfig` and `DaemonNetworkConfig` (`relay_forward_mode = "hybrid"`, `auto_migrate = true`, `standby_relay_failover = true`, `keep_alive_policy = "path_adaptive"`) with full per-field opt-out (`"stream"`, `false`, `"fixed"`) and unified `serde_keep_alive_policy` TOML/JSON parsing.
+  - Adds public `x0x::network::{parse_keep_alive_policy, MigrationDiagnosticsSnapshot}` and `NetworkNode::migration_diagnostics()`, plus an additive `migration` counter object in `GET /diagnostics/connectivity`.
+  - Updates ADR A06 (`docs/adr/consolidated/A06-r01-gossip-relay-roles-and-resource-limits.md`), `docs/nat-traversal-strategy.md`, `docs/api-reference.md`, and `docs/skill/operations.md`.
+
+### Fixed
+
+- **Dual-stack IPv4-mapped IPv6 (`::ffff:`) QUIC path-validation matching (`ant-quic 0.37.1`, #406).**
+  - Normalizes IPv4-mapped IPv6 addresses across all QUIC path, off-path probe, `PATH_CHALLENGE`/`PATH_RESPONSE`, and standby-relay comparison sites on dual-stack `[::]` sockets, verified end-to-end across a live 3-droplet European WAN soak at `1,280 B` MTU + `tc netem` (MASQUE `Hybrid` relay → live `AQPM`/`0x50C6` direct migration with `0` re-handshakes → direct-path blackhole `0x50C7` standby relay failover).
+
 ## [0.60.0] - 2026-12-03
 
 ### Added
