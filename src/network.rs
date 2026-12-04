@@ -3409,6 +3409,12 @@ pub struct NetworkNode {
     /// read applies the queued events first ([`drain_plane_lifecycle`]), so
     /// a winner change cannot wait for the gatekeeper task.
     plane_lifecycle: Arc<Mutex<Option<PlaneLifecycleReceiver>>>,
+    /// Latest proactive MASQUE relay public address announced by ant-quic via
+    /// `P2pEvent::RelayEstablished`, normalized for discovery announcements.
+    relay_public_addr: Arc<Mutex<Option<SocketAddr>>>,
+    /// Notified whenever [`Self::relay_public_addr`] changes to a new address
+    /// so discovery heartbeats advertise it immediately.
+    relay_public_addr_notify: Arc<tokio::sync::Notify>,
     /// Handles to the background tasks spawned at construction (receiver, accept
     /// loop, connection-pool eviction).
     ///
@@ -3816,6 +3822,9 @@ impl NetworkNode {
                 .as_ref()
                 .map(|_| node.subscribe_all_peer_events()),
         ));
+        let raw_events = node.quic().map(ant_quic::Node::subscribe_raw);
+        let relay_public_addr = Arc::new(Mutex::new(None));
+        let relay_public_addr_notify = Arc::new(tokio::sync::Notify::new());
 
         let upload_cap = UploadCap::new(config.max_upload_mbps);
         let network_node = Self {
@@ -3875,6 +3884,8 @@ impl NetworkNode {
             plane_peers: Arc::new(Mutex::new(HashMap::new())),
             plane_cleared_at: Arc::new(Mutex::new(HashMap::new())),
             plane_lifecycle,
+            relay_public_addr,
+            relay_public_addr_notify,
             background_tasks: Arc::new(Mutex::new(Vec::new())),
             shutdown_state,
             #[cfg(test)]
@@ -3892,22 +3903,18 @@ impl NetworkNode {
         let eviction = network_node.spawn_connection_pool_eviction();
         let plane_gatekeeper = network_node.spawn_plane_gatekeeper();
         let ledger_watcher = network_node.spawn_session_ledger_watcher();
+        let mut spawned_tasks = vec![receiver, accept, eviction, plane_gatekeeper, ledger_watcher];
+        if let Some(raw_events) = raw_events {
+            spawned_tasks.push(network_node.spawn_relay_addr_watcher(raw_events));
+        }
         // Record the handles so `shutdown` can abort and join their endpoint
         // operations before consuming the node. This runs
         // at construction before the node is shared, so there is no contention;
         // if the lock is somehow poisoned, recover the guard rather than panic
         // (the handles are only used for clean teardown).
         match network_node.background_tasks.lock() {
-            Ok(mut tasks) => {
-                tasks.extend([receiver, accept, eviction, plane_gatekeeper, ledger_watcher])
-            }
-            Err(poisoned) => poisoned.into_inner().extend([
-                receiver,
-                accept,
-                eviction,
-                plane_gatekeeper,
-                ledger_watcher,
-            ]),
+            Ok(mut tasks) => tasks.extend(spawned_tasks),
+            Err(poisoned) => poisoned.into_inner().extend(spawned_tasks),
         }
 
         // #368 gate 2: pure-observation churn counters over ant-quic's
@@ -4894,6 +4901,147 @@ impl NetworkNode {
     /// A receiver for network events.
     pub fn subscribe(&self) -> broadcast::Receiver<NetworkEvent> {
         self.event_sender.subscribe()
+    }
+
+    /// Return this node's latest proactive MASQUE relay public address, if
+    /// ant-quic has established one via `P2pEvent::RelayEstablished`.
+    #[must_use]
+    pub fn relay_public_addr(&self) -> Option<SocketAddr> {
+        *self
+            .relay_public_addr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Return the cached proactive MASQUE relay public address only if the
+    /// underlying relay host is still connected and this node does not have
+    /// verified global direct reachability; clears stale entries immediately.
+    pub async fn active_relay_public_addr(&self) -> Option<SocketAddr> {
+        let cached = self.relay_public_addr()?;
+        let can_receive_direct_global = self.node_status().await.is_some_and(|status| {
+            status.can_receive_direct
+                && status.direct_reachability_scope == Some(ant_quic::ReachabilityScope::Global)
+        });
+        let connected_ips: Vec<std::net::IpAddr> = self
+            .connected_peer_origins()
+            .await
+            .into_iter()
+            .filter_map(|origin| origin.remote_addr.map(|a| normalize_v4_mapped_addr(a).ip()))
+            .collect();
+        if !Self::relay_public_addr_still_valid(cached, can_receive_direct_global, &connected_ips) {
+            if let Some(cleared) = Self::clear_relay_public_addr(
+                &self.relay_public_addr,
+                &self.relay_public_addr_notify,
+            ) {
+                tracing::info!(
+                    relay_public_addr = %cleared,
+                    can_receive_direct_global,
+                    "retracted stale MASQUE relay public address"
+                );
+            }
+            return None;
+        }
+        Some(cached)
+    }
+
+    /// Notifier woken whenever [`Self::relay_public_addr`] changes.
+    #[must_use]
+    pub fn relay_public_addr_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.relay_public_addr_notify)
+    }
+
+    fn relay_public_addr_still_valid(
+        cached: SocketAddr,
+        can_receive_direct_global: bool,
+        connected_remote_ips: &[std::net::IpAddr],
+    ) -> bool {
+        !can_receive_direct_global && connected_remote_ips.contains(&cached.ip())
+    }
+
+    fn record_relay_public_addr(
+        slot: &Mutex<Option<SocketAddr>>,
+        notify: &tokio::sync::Notify,
+        relay_addr: SocketAddr,
+    ) -> bool {
+        let normalized = normalize_v4_mapped_addr(relay_addr);
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard == Some(normalized) {
+            return false;
+        }
+        *guard = Some(normalized);
+        drop(guard);
+        notify.notify_one();
+        true
+    }
+
+    fn clear_relay_public_addr(
+        slot: &Mutex<Option<SocketAddr>>,
+        notify: &tokio::sync::Notify,
+    ) -> Option<SocketAddr> {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.take()?;
+        drop(guard);
+        notify.notify_one();
+        Some(prev)
+    }
+
+    fn spawn_relay_addr_watcher(
+        &self,
+        mut raw_events: tokio::sync::broadcast::Receiver<ant_quic::P2pEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        let node = Arc::clone(&self.node);
+        let slot = Arc::clone(&self.relay_public_addr);
+        let notify = Arc::clone(&self.relay_public_addr_notify);
+        let teardown = self.shutdown_state.teardown.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = teardown.cancelled() => break,
+                    event = raw_events.recv() => match event {
+                        Ok(ant_quic::P2pEvent::RelayEstablished { relay_addr }) => {
+                            if Self::record_relay_public_addr(&slot, &notify, relay_addr) {
+                                tracing::info!(
+                                    relay_public_addr = %normalize_v4_mapped_addr(relay_addr),
+                                    "recorded proactive MASQUE relay public address for discovery"
+                                );
+                            }
+                        }
+                        Ok(ant_quic::P2pEvent::PeerDisconnected { .. }) => {
+                            let cached = *slot.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(cached) = cached {
+                                let quic_node = {
+                                    let guard = node.read().await;
+                                    guard.as_ref().and_then(LinkNode::quic).cloned()
+                                };
+                                let still_connected = match quic_node {
+                                    Some(q) => q.connected_peers().await.into_iter().any(|p| {
+                                        matches!(
+                                            p.remote_addr,
+                                            TransportAddr::Udp(addr)
+                                                if normalize_v4_mapped_addr(addr).ip() == cached.ip()
+                                        )
+                                    }),
+                                    None => false,
+                                };
+                                if !still_connected {
+                                    if let Some(cleared) =
+                                        Self::clear_relay_public_addr(&slot, &notify)
+                                    {
+                                        tracing::info!(
+                                            relay_public_addr = %cleared,
+                                            "cleared MASQUE relay public address after relay host disconnected"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+        })
     }
 
     /// Emit a network event to all subscribers.
@@ -18426,5 +18574,61 @@ mod merge_peer_tests {
         }
 
         let _ = peer_b.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn record_relay_public_addr_normalizes_and_notifies_only_on_change() {
+        let slot = Mutex::new(None);
+        let notify = tokio::sync::Notify::new();
+
+        let mapped: SocketAddr = "[::ffff:198.52.3.10]:38454".parse().unwrap();
+        let canonical: SocketAddr = "198.52.3.10:38454".parse().unwrap();
+        assert!(NetworkNode::record_relay_public_addr(
+            &slot, &notify, mapped
+        ));
+        assert_eq!(*slot.lock().unwrap(), Some(canonical));
+        notify.notified().await;
+
+        assert!(!NetworkNode::record_relay_public_addr(
+            &slot, &notify, canonical
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), notify.notified())
+                .await
+                .is_err(),
+            "unchanged relay address must not spuriously re-notify"
+        );
+
+        let updated: SocketAddr = "198.52.3.10:39000".parse().unwrap();
+        assert!(NetworkNode::record_relay_public_addr(
+            &slot, &notify, updated
+        ));
+        assert_eq!(*slot.lock().unwrap(), Some(updated));
+        notify.notified().await;
+
+        assert!(NetworkNode::relay_public_addr_still_valid(
+            updated,
+            false,
+            &[updated.ip()]
+        ));
+        assert!(
+            !NetworkNode::relay_public_addr_still_valid(updated, true, &[updated.ip()]),
+            "globally directly reachable node must retract relay address"
+        );
+        assert!(
+            !NetworkNode::relay_public_addr_still_valid(
+                updated,
+                false,
+                &["198.52.9.10".parse().unwrap()]
+            ),
+            "disconnected relay host must retract relay address"
+        );
+        assert_eq!(
+            NetworkNode::clear_relay_public_addr(&slot, &notify),
+            Some(updated)
+        );
+        assert_eq!(*slot.lock().unwrap(), None);
+        notify.notified().await;
+        assert_eq!(NetworkNode::clear_relay_public_addr(&slot, &notify), None);
     }
 }
