@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.61.1] - 2026-12-04
+
+### Added
+
+- **Phase 4 automated Linux `netns` + `nftables` + `tc netem` `x0xd` NAT-matrix CI suite (`X1`–`X4`, #2291).**
+  - Adds `scripts/ci/nat-matrix-x0x.py`, `scripts/ci/test_nat_matrix_x0x.py`, and `.github/workflows/nat-matrix.yml` verifying Cone ↔ Cone direct punch (`X1`), `PublicAutoPromoteTracker` community MASQUE relay auto-promotion serving Hard ↔ Hard daemons over `1,280 B` MTU (`X2`), live MASQUE Hybrid Relay → Direct `0x50C6` migration → direct-blackhole `0x50C7` standby relay failover (`X3`), and IPv4-only ↔ IPv6-only dual-stack MASQUE bridging (`X4`).
+  - Adds `NetworkNode::{relay_public_addr, active_relay_public_addr, relay_public_addr_notifier}`.
+
+### Fixed
+
+- **Symmetric-NAT Hard ↔ Hard MASQUE relay discovery (#2291, caught by live Linux 6.8 `X2` testing):**
+  - Wires `ant-quic` `P2pEvent::RelayEstablished` into `NetworkNode::active_relay_public_addr()` with 5 s debounced heartbeat wakeups so symmetric-NAT daemons advertise their reachable MASQUE relay public address in signed gossip announcements, rendezvous summaries, and presence beacons.
+  - Suppresses relay advertising without clearing the slot while verified global direct reachability holds, retracts stale addresses on relay-host disconnect (with RFC 6052 `64:ff9b::/96` NAT64 matching), and excludes peers declaring `Symmetric` NAT or `can_receive_direct == false` from Tier 2 verified community helper selection even when reached via a community-relay UDP port.
+- **Easy ↔ Hard linear-delta symmetric port-spray fixes (`ant-quic 0.37.2`, `saorsa-gossip 0.7.10`, `ant-quic#407`):**
+  - Pins `ant-quic = "=0.37.2"` and all eleven `saorsa-gossip-*` crates to `=0.7.10`, bringing deterministic observed-port sorting, per-IP opener budget `16 -> 48`, relay-IP exclusion and ascending `>8`-port overflow capping in `local_punch_candidates`, and multi-port target IP selection on dual-stack symmetric peers.
+
 ## [0.61.0] - 2026-12-03
 
 ### Added
