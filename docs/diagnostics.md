@@ -318,8 +318,9 @@ abort_on_stall = true     # default: auto — see below
 
 `abort_on_stall` defaults to **auto**: resolved at arm time from the same
 supervision detection the upgrade path uses — `true` when the daemon runs
-under a supervisor (`INVOCATION_ID` set, parent process `systemd`, or
-`X0X_SUPERVISED=1`), `false` for terminal-launched daemons. A supervised
+under a supervisor (`INVOCATION_ID` set, parent process `systemd` outside a
+provably non-service cgroup, or `X0X_SUPERVISED=1`), `false` for
+terminal-launched daemons. A supervised
 `Restart=always` unit therefore self-heals the #384 wedge shape (process
 "active", `/health` accepts TCP and never answers, gossip producer 0/s);
 an unsupervised daemon only logs. The watchdog disarms itself the moment
