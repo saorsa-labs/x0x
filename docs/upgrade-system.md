@@ -893,7 +893,10 @@ the installed binaries untouched.
 
 - `SupervisedExit` — only when `[update] stop_on_upgrade = true` (the default)
   **and** one of three real signals is present: `INVOCATION_ID` is set
-  (systemd unit), the parent's `comm` is `systemd`, or `X0X_SUPERVISED=1`
+  (systemd unit), the parent's `comm` is `systemd` (when `/proc/self/cgroup`
+  does not positively place the process outside any `.service` unit, so
+  orphans adopted by `systemd --user` or PID 1 in a `.scope` remain
+  unsupervised), or `X0X_SUPERVISED=1`
   (explicit opt-in: launchd plist, Windows service). On macOS the marker
   alone is **not** enough: the resolver also reads back the **loaded**
   launchd job policy for this instance (`launchctl print`, never the plist

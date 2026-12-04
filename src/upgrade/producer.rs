@@ -774,27 +774,26 @@ fn observe_linux_peer(
         let proc_start = super::launcher_contract::process_start(pid)
             .map_err(|error| format!("peer {} process_start: {error}", anchored.instance_id))?;
         let identity_root = peer_identity_root(&raw_args, data_root);
-        let peer_systemd = peer_systemd_unit(pid, plan);
-        if let Some((unit_name, user_manager)) = &peer_systemd {
-            let files = HostProbe
-                .unit_files(unit_name, *user_manager)
-                .map_err(|error| format!("peer {} unit files: {error}", anchored.instance_id))?;
-            if files.need_daemon_reload {
-                return Err(format!(
-                    "peer {} unit {unit_name} needs systemd daemon-reload",
-                    anchored.instance_id
-                ));
-            }
-            if !files
-                .dropins
-                .iter()
-                .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(DROPIN_NAME))
-            {
-                return Err(format!(
-                    "peer {} unit {unit_name} has no {DROPIN_NAME} launcher drop-in",
-                    anchored.instance_id
-                ));
-            }
+        let (unit_name, user_manager) = peer_systemd_unit(pid, plan)
+            .map_err(|error| format!("peer {} systemd unit: {error}", anchored.instance_id))?;
+        let files = HostProbe
+            .unit_files(&unit_name, user_manager)
+            .map_err(|error| format!("peer {} unit files: {error}", anchored.instance_id))?;
+        if files.need_daemon_reload {
+            return Err(format!(
+                "peer {} unit {unit_name} needs systemd daemon-reload",
+                anchored.instance_id
+            ));
+        }
+        if !files
+            .dropins
+            .iter()
+            .any(|p| p.file_name().and_then(|n| n.to_str()) == Some(DROPIN_NAME))
+        {
+            return Err(format!(
+                "peer {} unit {unit_name} has no {DROPIN_NAME} launcher drop-in",
+                anchored.instance_id
+            ));
         }
         return Ok(Some(Participant {
             instance_id: anchored.instance_id.clone(),
@@ -809,16 +808,14 @@ fn observe_linux_peer(
                 supervised_exit_code: own.restart.supervised_exit_code,
                 supervision_signal: own.restart.supervision_signal.clone(),
                 launchd_verified: None,
-                systemd_verified: peer_systemd.map(|(unit, user_manager)| {
-                    journal::SystemdBinding {
-                        unit,
-                        user_manager,
-                        restart: "on-failure".into(),
-                        template_version: plan
-                            .systemd_verified
-                            .as_ref()
-                            .and_then(|u| u.template_version),
-                    }
+                systemd_verified: Some(journal::SystemdBinding {
+                    unit: unit_name,
+                    user_manager,
+                    restart: "on-failure".into(),
+                    template_version: plan
+                        .systemd_verified
+                        .as_ref()
+                        .and_then(|u| u.template_version),
                 }),
                 launcher: Some(journal::LauncherBinding {
                     executable: open.launcher.clone(),
@@ -928,24 +925,33 @@ fn peer_identity_root(argv: &[String], data_root: &Path) -> PathBuf {
     data_root.to_path_buf()
 }
 
-#[cfg(target_os = "linux")]
-fn peer_systemd_unit(pid: u32, plan: &RestartPlan) -> Option<(String, bool)> {
-    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
-    for line in text.lines() {
-        let Some(path) = line.rsplit(':').next() else {
-            continue;
-        };
-        let Some(unit) = path.rsplit('/').find(|seg| seg.ends_with(".service")) else {
-            continue;
-        };
-        let user_manager = path.contains("/user@")
-            || plan
-                .systemd_verified
-                .as_ref()
-                .is_some_and(|u| u.user_manager);
-        return Some((unit.to_string(), user_manager));
+#[cfg(any(test, target_os = "linux"))]
+fn peer_systemd_unit_from_cgroup(
+    cgroup: &str,
+    plan_user_manager: bool,
+) -> Result<(String, bool), String> {
+    match super::restart::classify_cgroup(cgroup) {
+        super::restart::CgroupUnit::Service { unit, user_manager } => {
+            Ok((unit, user_manager || plan_user_manager))
+        }
+        super::restart::CgroupUnit::UserManagerNonService { user_manager_unit } => Err(format!(
+            "cgroup is adopted by the user systemd manager (`{user_manager_unit}`), not a `.service` unit"
+        )),
+        super::restart::CgroupUnit::NonService | super::restart::CgroupUnit::Ambiguous => {
+            Err("cgroup does not name a systemd `.service` unit".to_string())
+        }
     }
-    None
+}
+
+#[cfg(target_os = "linux")]
+fn peer_systemd_unit(pid: u32, plan: &RestartPlan) -> Result<(String, bool), String> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .map_err(|error| format!("read /proc/{pid}/cgroup: {error}"))?;
+    let plan_user_manager = plan
+        .systemd_verified
+        .as_ref()
+        .is_some_and(|u| u.user_manager);
+    peer_systemd_unit_from_cgroup(&text, plan_user_manager)
 }
 
 /// Ask a running peer participant to write its M2 handoff record, flush its

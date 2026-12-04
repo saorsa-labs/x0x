@@ -111,7 +111,10 @@ pub struct SupervisionSignals {
     /// `X0X_SUPERVISED=1` — explicit operator opt-in (launchd plist,
     /// Windows service, any custom supervisor).
     pub x0x_supervised: bool,
-    /// `/proc/<ppid>/comm` of the parent process, when discoverable.
+    /// `/proc/<ppid>/comm` of the parent process, when discoverable. On Linux,
+    /// `systemd` is suppressed when `/proc/self/cgroup` parses cleanly and
+    /// places the process outside any `.service` unit (orphan adoption by
+    /// `systemd --user` or PID 1).
     pub parent_comm: Option<String>,
     /// Whether stdin is a TTY. Recorded for diagnosis only — **not-a-TTY is
     /// NOT supervision** (nohup/background launches must stay handoff).
@@ -141,6 +144,24 @@ impl SupervisionSignals {
     }
 }
 
+/// Filter a sampled Linux parent `comm` against `/proc/self/cgroup`.
+///
+/// An orphaned daemon (such as one backgrounded by `x0x start`) is reparented
+/// to `systemd --user` or PID 1 `systemd` without entering a `.service`
+/// cgroup. Only suppress `systemd` when `/proc/self/cgroup` parses cleanly
+/// and proves the process is outside any `.service` unit; unreadable or
+/// unparseable cgroup reads fail closed by keeping `Some("systemd")`.
+#[cfg(any(test, target_os = "linux"))]
+fn sampled_parent_comm_in(raw_comm: Option<String>, cgroup: Option<&str>) -> Option<String> {
+    let comm = raw_comm
+        .map(|c| c.trim().to_string())
+        .filter(|c| !c.is_empty())?;
+    if comm == "systemd" && cgroup.is_some_and(cgroup_is_provably_non_service) {
+        return None;
+    }
+    Some(comm)
+}
+
 /// Read the parent process's `comm` (Linux `/proc`). Non-Linux Unix has no
 /// `/proc`; those hosts classify via `INVOCATION_ID` / `X0X_SUPERVISED`
 /// instead. "Some ancestor is launchd" is deliberately NOT consulted — every
@@ -148,13 +169,13 @@ impl SupervisionSignals {
 #[cfg(target_os = "linux")]
 fn parent_comm() -> Option<String> {
     let ppid = unsafe { libc::getppid() };
-    let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
-    let comm = comm.trim().to_string();
-    if comm.is_empty() {
-        None
+    let raw_comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).ok()?;
+    let cgroup = if raw_comm.trim() == "systemd" {
+        std::fs::read_to_string("/proc/self/cgroup").ok()
     } else {
-        Some(comm)
-    }
+        None
+    };
+    sampled_parent_comm_in(Some(raw_comm), cgroup.as_deref())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1040,33 +1061,160 @@ fn systemd_signal_name(signals: &SupervisionSignals) -> Option<&'static str> {
     }
 }
 
-/// Extract `(unit, user_manager)` from a `/proc/<pid>/cgroup` read.
-///
-/// The cgroup path is systemd's own name for the unit holding the process
-/// (`man systemd.cgroup`): system units live under `/system.slice/…`, user
-/// units under `/user.slice/user-<uid>.slice/user@<uid>.service/…` — the
-/// `user@` component is what distinguishes the user manager. The unit is
-/// the LAST `.service` path component; anything else (a bare slice/scope
-/// tail, an empty path) cannot name this daemon's service and fails closed.
 #[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CgroupUnit {
+    Service { unit: String, user_manager: bool },
+    UserManagerNonService { user_manager_unit: String },
+    NonService,
+    Ambiguous,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_service_unit(segment: &str) -> bool {
+    segment.len() > ".service".len() && segment.ends_with(".service")
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_user_manager_unit(segment: &str) -> bool {
+    segment
+        .strip_prefix("user@")
+        .and_then(|rest| rest.strip_suffix(".service"))
+        .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn is_non_service_leaf_unit(segment: &str) -> bool {
+    const SUFFIXES: &[&str] = &[".scope", ".socket", ".mount", ".automount", ".swap"];
+    SUFFIXES
+        .iter()
+        .any(|suffix| segment.len() > suffix.len() && segment.ends_with(suffix))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn classify_cgroup_path(path: &str) -> CgroupUnit {
+    if !path.starts_with('/') || path == "/" || path.ends_with(" (deleted)") {
+        return CgroupUnit::Ambiguous;
+    }
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.is_empty()
+        || segments
+            .iter()
+            .any(|s| *s == "." || *s == ".." || *s == ".service" || s.ends_with(" (deleted)"))
+    {
+        return CgroupUnit::Ambiguous;
+    }
+    // `user@<uid>.service` is the system-manager container for `systemd --user`,
+    // never a user-manager service unit; only segments strictly below it can
+    // name a user `.service`.
+    let (scope_segments, user_manager_unit) =
+        match segments.iter().rposition(|s| is_user_manager_unit(s)) {
+            Some(idx) => {
+                if segments[..idx].iter().any(|s| is_service_unit(s)) {
+                    return CgroupUnit::Ambiguous;
+                }
+                (&segments[idx + 1..], Some(segments[idx]))
+            }
+            None => (&segments[..], None),
+        };
+    let mut saw_non_service_leaf = false;
+    for (offset, seg) in scope_segments.iter().enumerate().rev() {
+        if is_service_unit(seg) {
+            return CgroupUnit::Service {
+                unit: (*seg).to_string(),
+                user_manager: user_manager_unit.is_some(),
+            };
+        }
+        if is_non_service_leaf_unit(seg) {
+            if scope_segments[..offset].iter().any(|s| is_service_unit(s)) {
+                return CgroupUnit::Ambiguous;
+            }
+            saw_non_service_leaf = true;
+            break;
+        }
+    }
+    if let Some(unit) = user_manager_unit {
+        CgroupUnit::UserManagerNonService {
+            user_manager_unit: unit.to_string(),
+        }
+    } else if saw_non_service_leaf {
+        CgroupUnit::NonService
+    } else {
+        CgroupUnit::Ambiguous
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn classify_cgroup(cgroup: &str) -> CgroupUnit {
+    let mut unified: Option<&str> = None;
+    let mut named_systemd: Option<&str> = None;
+    for line in cgroup.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, ':');
+        let Some(hierarchy) = parts.next() else {
+            continue;
+        };
+        let Some(controllers) = parts.next() else {
+            continue;
+        };
+        let Some(path) = parts.next().map(str::trim) else {
+            continue;
+        };
+        if !path.starts_with('/') {
+            continue;
+        }
+        if hierarchy == "0" && controllers.is_empty() {
+            unified = Some(path);
+        } else if controllers.split(',').any(|c| c == "name=systemd") {
+            named_systemd = Some(path);
+        }
+    }
+    // Root `/` cannot distinguish an orphan from a cgroup-namespaced service
+    // (e.g. `ProtectControlGroups=private`); non-systemd v1 hierarchies are
+    // never consulted, and disagreeing `0::` and `name=systemd` paths fail closed.
+    let unified = unified.filter(|p| *p != "/");
+    let named_systemd = named_systemd.filter(|p| *p != "/");
+    match (unified, named_systemd) {
+        (Some(u), Some(s)) => {
+            let cu = classify_cgroup_path(u);
+            let cs = classify_cgroup_path(s);
+            if cu == cs {
+                cu
+            } else {
+                CgroupUnit::Ambiguous
+            }
+        }
+        (Some(p), None) | (None, Some(p)) => classify_cgroup_path(p),
+        (None, None) => CgroupUnit::Ambiguous,
+    }
+}
+
+/// Whether a `/proc/<pid>/cgroup` read positively proves the process is outside
+/// any `.service` unit on a systemd hierarchy (`0::` or `name=systemd`).
+///
+/// Unreadable, root (`/`), `/..`, deleted cgroups, bare slice/subgroup paths
+/// without a non-service leaf unit, disagreeing hybrid hierarchies, non-systemd
+/// v1 controllers, and non-service leaves nested under an ancestor `.service`
+/// all return `false` (fail closed).
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn cgroup_is_provably_non_service(cgroup: &str) -> bool {
+    matches!(
+        classify_cgroup(cgroup),
+        CgroupUnit::UserManagerNonService { .. } | CgroupUnit::NonService
+    )
+}
+
+#[cfg(test)]
 fn unit_from_cgroup(cgroup: &str) -> Option<(String, bool)> {
-    // Lines are `<hierarchy-id>:<controllers>:<path>` (cgroup v1) or
-    // `0::<path>` (unified v2); the last non-empty line is the most
-    // specific. Split on ':' taking everything after the second colon.
-    let path = cgroup
-        .lines()
-        .rev()
-        .find(|l| !l.trim().is_empty())
-        .and_then(|line| {
-            let mut parts = line.splitn(3, ':');
-            let _hierarchy = parts.next()?;
-            let _controllers = parts.next()?;
-            parts.next()
-        })?
-        .trim();
-    let user_manager = path.contains("/user@");
-    let unit = path.rsplit('/').find(|c| c.ends_with(".service"))?;
-    Some((unit.to_string(), user_manager))
+    match classify_cgroup(cgroup) {
+        CgroupUnit::Service { unit, user_manager } => Some((unit, user_manager)),
+        CgroupUnit::UserManagerNonService { .. }
+        | CgroupUnit::NonService
+        | CgroupUnit::Ambiguous => None,
+    }
 }
 
 /// One `key=value` line from `systemctl show` output, if present.
@@ -1335,11 +1483,20 @@ fn readback_systemd_observation_in(
     } = input;
     let refuse =
         |detail: String| SystemdObservation::from(SystemdPolicyReadback::NotGuaranteed { detail });
-    let Some((unit, user_manager)) = unit_from_cgroup(cgroup) else {
-        return refuse(format!(
-            "the process cgroup ({}) does not name a service unit for this instance",
-            cgroup.trim()
-        ));
+    let (unit, user_manager) = match classify_cgroup(cgroup) {
+        CgroupUnit::Service { unit, user_manager } => (unit, user_manager),
+        CgroupUnit::UserManagerNonService { user_manager_unit } => {
+            return refuse(format!(
+                "the process cgroup ({}) is adopted by the user systemd manager (`{user_manager_unit}`), not a managed `.service` unit for this instance",
+                cgroup.trim()
+            ));
+        }
+        CgroupUnit::NonService | CgroupUnit::Ambiguous => {
+            return refuse(format!(
+                "the process cgroup ({}) does not name a service unit for this instance",
+                cgroup.trim()
+            ));
+        }
     };
     let show_output = match show(user_manager, &unit) {
         Ok(Some(out)) => out,
@@ -7423,6 +7580,196 @@ mod tests {
         assert!(
             matches!(v, SystemdPolicyReadback::NotGuaranteed { detail: ref d } if d.contains("does not name a service unit"))
         );
+    }
+
+    #[test]
+    fn unit_from_cgroup_ignores_user_manager_container_and_scopes() {
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/x0xd.service"),
+            Some(("x0xd.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/x0xd.service/payload"),
+            Some(("x0xd.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service"
+            ),
+            Some(("x0xd.service".into(), true))
+        );
+        assert_eq!(
+            unit_from_cgroup(
+                "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service/worker"
+            ),
+            Some(("x0xd.service".into(), true))
+        );
+        assert_eq!(
+            unit_from_cgroup(
+                "0::/machine.slice/machine-dev.scope/payload/system.slice/x0xd.service"
+            ),
+            Some(("x0xd.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("12:memory:/\n1:name=systemd:/system.slice/x0xd.service\n0::/\n"),
+            Some(("x0xd.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/foo:bar.service"),
+            Some(("foo:bar.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/user@abc.service"),
+            Some(("user@abc.service".into(), false))
+        );
+
+        for non_service in [
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-abc123.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-kitty-4242.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole:123.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/init.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice",
+            "0::/user.slice/user-1000.slice/user@1000.service",
+            "0::/user.slice/user-1000.slice/session-2.scope",
+            "1:name=systemd:/user.slice/user-1000.slice/session-2.scope",
+            "0::/system.slice/x0xd.service/nested.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service/nested.scope",
+            "0::/system.slice/x0xd.service/user@1000.service/foo.scope",
+            "0::/system.slice/x0xd.socket",
+            "0::/init.scope",
+            "0::/",
+            "0::/../system.slice/x0xd.service",
+            "4:memory:/user.slice/session-2.scope",
+            "0::/system.slice/.service",
+            "",
+            "malformed-cgroup-line",
+        ] {
+            assert_eq!(
+                unit_from_cgroup(non_service),
+                None,
+                "expected no service unit for cgroup: {non_service:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_parent_comm_distinguishes_systemd_orphan_adoption_from_service() {
+        let desktop_scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-abc123.scope";
+        for non_service_orphan in [
+            desktop_scope,
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.kde.konsole:123.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/init.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service",
+            "0::/user.slice/user-1000.slice/session-2.scope",
+            "1:name=systemd:/user.slice/user-1000.slice/session-2.scope",
+            "0::/init.scope",
+        ] {
+            assert!(
+                cgroup_is_provably_non_service(non_service_orphan),
+                "expected provably non-service: {non_service_orphan}"
+            );
+            assert_eq!(
+                sampled_parent_comm_in(Some("systemd\n".into()), Some(non_service_orphan)),
+                None,
+                "expected orphan suppression for: {non_service_orphan}"
+            );
+        }
+
+        let orphan_signals = SupervisionSignals {
+            invocation_id: false,
+            x0x_supervised: false,
+            parent_comm: sampled_parent_comm_in(Some("systemd\n".into()), Some(desktop_scope)),
+            stdin_is_tty: false,
+        };
+        assert_eq!(
+            plan_restart_mode(true, &orphan_signals),
+            Ok(RestartMode::TransactionalHandoff)
+        );
+        assert!(!is_supervised(&orphan_signals));
+
+        for fail_closed_cgroup in [
+            "0::/system.slice/x0xd.service",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service",
+            "0::/system.slice/user@abc.service",
+            "0::/system.slice/x0xd.service/nested.scope",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service/nested.scope",
+            "0::/system.slice/x0xd.service/user@1000.service/foo.scope",
+            "0::/payload",
+            "0::/system.slice",
+            "0::/system.slice/.service",
+            "0::/system.slice/x0xd.service (deleted)",
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service (deleted)",
+            "0::/mygroup\n1:name=systemd:/system.slice/x0xd.service\n",
+            "0::/user.slice/user-1000.slice/session-2.scope\n1:name=systemd:/system.slice/x0xd.service\n",
+            "0::/",
+            "0::/../system.slice/x0xd.service",
+            "4:memory:/user.slice/session-2.scope",
+            "",
+            "garbage",
+        ] {
+            assert!(
+                !cgroup_is_provably_non_service(fail_closed_cgroup),
+                "must fail closed for: {fail_closed_cgroup:?}"
+            );
+            assert_eq!(
+                sampled_parent_comm_in(Some("systemd\n".into()), Some(fail_closed_cgroup)),
+                Some("systemd".into()),
+                "must keep systemd signal for: {fail_closed_cgroup:?}"
+            );
+        }
+
+        assert_eq!(
+            unit_from_cgroup(
+                "0::/system.slice/x0xd.service\n1:name=systemd:/system.slice/x0xd.service\n"
+            ),
+            Some(("x0xd.service".into(), false))
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/mygroup\n1:name=systemd:/system.slice/x0xd.service\n"),
+            None
+        );
+        assert_eq!(
+            unit_from_cgroup("0::/system.slice/x0xd.service (deleted)"),
+            None
+        );
+
+        assert_eq!(
+            sampled_parent_comm_in(Some("systemd\n".into()), None),
+            Some("systemd".into())
+        );
+        assert_eq!(
+            sampled_parent_comm_in(Some("zsh\n".into()), Some(desktop_scope)),
+            Some("zsh".into())
+        );
+    }
+
+    #[test]
+    fn systemd_readback_names_user_manager_adoption_clearly() {
+        let argv = real_fixture_argv("/opt/x0x/x0xd");
+        let desktop_scope = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-abc123.scope";
+        let v = run_readback(
+            desktop_scope,
+            4242,
+            Some("aa01aa01aa01aa01aa01aa01aa01aa01"),
+            &argv,
+            Ok(Some(healthy_show(
+                4242,
+                "aa01aa01aa01aa01aa01aa01aa01aa01",
+                "/opt/x0x/x0xd",
+                "always",
+            ))),
+            Some(101_000_000),
+        );
+        match v {
+            SystemdPolicyReadback::NotGuaranteed { detail } => {
+                assert!(
+                    detail.contains("adopted by the user systemd manager")
+                        && detail.contains("user@1000.service"),
+                    "unexpected refusal detail: {detail}"
+                );
+            }
+            other => panic!("expected NotGuaranteed refusal, got {other:?}"),
+        }
     }
 
     #[test]

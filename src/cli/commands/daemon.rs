@@ -74,6 +74,16 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     // Background: spawn and wait for health.
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // Clear any stale `INVOCATION_ID` inherited from a desktop launcher only
+    // when `/proc/self/cgroup` positively proves we are outside any `.service`
+    // unit, so a real systemd unit that invokes `x0x start` stays fail-closed.
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .is_some_and(|cg| crate::upgrade::restart::cgroup_is_provably_non_service(&cg))
+    {
+        cmd.env_remove("INVOCATION_ID");
+    }
 
     let _child = cmd.spawn().context("failed to spawn x0xd")?;
 

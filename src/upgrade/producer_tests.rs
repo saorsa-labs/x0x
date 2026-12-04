@@ -640,3 +640,42 @@ fn a_refused_restart_supersedes_the_journal_after_the_restore() {
     locks.binaries_restored();
     assert_eq!(journal_record(&install.root).phase, Phase::Superseded);
 }
+
+#[test]
+fn peer_systemd_unit_requires_service_cgroup_and_fails_closed() {
+    assert_eq!(
+        super::peer_systemd_unit_from_cgroup("0::/system.slice/x0xd-peer.service", false),
+        Ok(("x0xd-peer.service".into(), false))
+    );
+    assert_eq!(
+        super::peer_systemd_unit_from_cgroup(
+            "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd-peer.service",
+            false
+        ),
+        Ok(("x0xd-peer.service".into(), true))
+    );
+    assert_eq!(
+        super::peer_systemd_unit_from_cgroup("0::/system.slice/x0xd-peer.service", true),
+        Ok(("x0xd-peer.service".into(), true))
+    );
+
+    let err = super::peer_systemd_unit_from_cgroup(
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-org.gnome.Terminal.slice/vte-spawn-abc.scope",
+        true,
+    )
+    .expect_err("desktop scope peer must be refused, not left unchecked");
+    assert!(err.contains("user@1000.service"), "{err}");
+
+    for rejected in [
+        "0::/system.slice/x0xd.service/nested.scope",
+        "0::/user.slice/user-1000.slice/session-2.scope",
+        "0::/",
+        "0::/system.slice/x0xd.service (deleted)",
+        "",
+    ] {
+        assert!(
+            super::peer_systemd_unit_from_cgroup(rejected, false).is_err(),
+            "peer cgroup must fail closed: {rejected:?}"
+        );
+    }
+}
