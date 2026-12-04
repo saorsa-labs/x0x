@@ -657,7 +657,7 @@ def run_x1_cone_to_cone_direct(binary: Path, artifacts: Path) -> dict[str, Any]:
         _, pb_ns, _, _ = lab.add_nat_peer(core["wan"], "b", "port_restricted")
 
         # Coordinator C has relay disabled so A <-> B must punch directly.
-        lab.start_daemon(
+        coord = lab.start_daemon(
             "coord",
             core["rel"],
             bind_address="0.0.0.0:5483",
@@ -691,15 +691,24 @@ def run_x1_cone_to_cone_direct(binary: Path, artifacts: Path) -> dict[str, Any]:
             raise AssertionFailure(f"X1 /diagnostics/connectivity missing Phase 3 'migration' field: {diag_a}")
         conn_a = diag_a.get("connections", {})
         conn_b = diag_b.get("connections", {})
-        if int(conn_a.get("direct", 0)) < 2 or int(conn_a.get("relayed", 0)) != 0:
-            raise AssertionFailure(f"X1 peer_a expected >=2 direct and 0 relayed connections: {conn_a}")
-        if int(conn_b.get("direct", 0)) < 2 or int(conn_b.get("relayed", 0)) != 0:
-            raise AssertionFailure(f"X1 peer_b expected >=2 direct and 0 relayed connections: {conn_b}")
+        # A hole-punched inbound connection increments active/connected_peers without incrementing
+        # direct_connections; require >=2 active peers, >=1 direct, 0 relayed, and 0 bytes on coord.
+        for label, conn in (("peer_a", conn_a), ("peer_b", conn_b)):
+            if (
+                int(conn.get("connected_peers", 0)) < 2
+                or int(conn.get("direct", 0)) < 1
+                or int(conn.get("relayed", 0)) != 0
+            ):
+                raise AssertionFailure(f"X1 {label} expected >=2 peers, >=1 direct, 0 relayed: {conn}")
 
         dm_ab = da.send_dm(db.agent_id, "x1-direct-ab")
         dm_ba = db.send_dm(da.agent_id, "x1-direct-ba")
         assert_dm_raw_quic(dm_ab, "X1 direct DM A->B")
         assert_dm_raw_quic(dm_ba, "X1 direct DM B->A")
+
+        coord_relay = coord.diag().get("relay", {})
+        if int(coord_relay.get("sessions", 0)) != 0 or int(coord_relay.get("bytes_forwarded", 0)) != 0:
+            raise AssertionFailure(f"X1 coordinator unexpectedly relayed traffic: {coord_relay}")
 
         return {
             "dm_ab_path": dm_ab.get("path"),
