@@ -884,6 +884,8 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             raise AssertionFailure("X3 Stage 1 peer_a generation for peer_b was None")
 
         # Stage 2: Lift WAN direct block -> AQPM + 0x50C6 migrates live relayed connection to Direct!
+        # Note: connections.relayed is a cumulative establishment counter in ant-quic and does not
+        # decrement on in-place migration; prove direct delivery directly via WAN vs relay byte deltas.
         set_direct_block(False)
         wait_until(
             lambda: (da.diag().get("migration", {}).get("successful", 0) >= 1)
@@ -892,27 +894,35 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             interval_s=1.0,
             desc="x3 Stage 2 AQPM 0x50C6 relay->direct migration",
         )
-        wait_until(
-            lambda: int(da.diag().get("connections", {}).get("relayed", 0)) == 0
-            and int(db.diag().get("connections", {}).get("relayed", 0)) == 0,
-            10.0,
-            interval_s=0.5,
-            desc="x3 Stage 2 relayed count cleared after migration",
-        )
+        # Brief settle so both peers switch active TX path to the newly validated direct path.
+        time.sleep(0.5)
 
         wan_before = lab.dump_nft(core["wan"])
-        direct_ab_before, _ = parse_nft_counter(wan_before, "direct_allow_ab")
-        direct_ba_before, _ = parse_nft_counter(wan_before, "direct_allow_ba")
+        direct_ab_before, direct_ab_bytes_before = parse_nft_counter(wan_before, "direct_allow_ab")
+        direct_ba_before, direct_ba_bytes_before = parse_nft_counter(wan_before, "direct_allow_ba")
+        rel_bytes_s2_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
         for i in range(1, 3):
             assert_dm_raw_quic(da.send_dm(db.agent_id, f"x3-direct-ab-{i}-" + ("D" * 1500)), f"X3 Stage 2 DM A->B #{i}")
             assert_dm_raw_quic(db.send_dm(da.agent_id, f"x3-direct-ba-{i}-" + ("D" * 1500)), f"X3 Stage 2 DM B->A #{i}")
         wan_after = lab.dump_nft(core["wan"])
-        direct_ab_delta = parse_nft_counter(wan_after, "direct_allow_ab")[0] - direct_ab_before
-        direct_ba_delta = parse_nft_counter(wan_after, "direct_allow_ba")[0] - direct_ba_before
-        if direct_ab_delta < 2 or direct_ba_delta < 2:
+        direct_ab_after, direct_ab_bytes_after = parse_nft_counter(wan_after, "direct_allow_ab")
+        direct_ba_after, direct_ba_bytes_after = parse_nft_counter(wan_after, "direct_allow_ba")
+        direct_ab_delta = direct_ab_after - direct_ab_before
+        direct_ba_delta = direct_ba_after - direct_ba_before
+        direct_bytes_delta = (direct_ab_bytes_after - direct_ab_bytes_before) + (
+            direct_ba_bytes_after - direct_ba_bytes_before
+        )
+        rel_bytes_s2_delta = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0)) - rel_bytes_s2_before
+        if direct_ab_delta < 2 or direct_ba_delta < 2 or direct_bytes_delta < 5000:
             raise AssertionFailure(
                 f"X3 Stage 2 direct DMs did not traverse direct WAN path: "
-                f"ab_delta={direct_ab_delta}, ba_delta={direct_ba_delta}"
+                f"ab_delta={direct_ab_delta}, ba_delta={direct_ba_delta}, "
+                f"direct_bytes_delta={direct_bytes_delta}, rel_bytes_delta={rel_bytes_s2_delta}"
+            )
+        if rel_bytes_s2_delta >= direct_bytes_delta:
+            raise AssertionFailure(
+                f"X3 Stage 2 DMs still dominated by relay instead of migrated direct path: "
+                f"direct_bytes_delta={direct_bytes_delta}, rel_bytes_delta={rel_bytes_s2_delta}"
             )
 
         gen_a_mid = get_gen(da, db.machine_id)
@@ -952,6 +962,8 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             "stage1_relay_bytes_delta": rel_bytes_s1_delta,
             "stage2_direct_ab_delta": direct_ab_delta,
             "stage2_direct_ba_delta": direct_ba_delta,
+            "stage2_direct_bytes_delta": direct_bytes_delta,
+            "stage2_relay_bytes_delta": rel_bytes_s2_delta,
             "stage3_direct_block_delta": block_delta,
             "stage3_standby_relay_bytes_delta": rel_bytes_s3_delta,
             "migration_a": da.diag().get("migration"),
