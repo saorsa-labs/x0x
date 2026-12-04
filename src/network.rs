@@ -4913,11 +4913,17 @@ impl NetworkNode {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Return the cached proactive MASQUE relay public address only if the
-    /// underlying relay host is still connected and this node does not have
-    /// verified global direct reachability; clears stale entries immediately.
+    /// Return the cached proactive MASQUE relay public address when the relay
+    /// host is still connected and this node does not currently have verified
+    /// global direct reachability.
+    ///
+    /// Clears the slot only when the relay host is disconnected (where ant-quic
+    /// will re-emit `P2pEvent::RelayEstablished` after re-establishing); while
+    /// global direct reachability holds, advertising is suppressed without
+    /// clearing the slot so the live relay resumes automatically if direct
+    /// reachability expires.
     pub async fn active_relay_public_addr(&self) -> Option<SocketAddr> {
-        let cached = self.relay_public_addr()?;
+        let _ = self.relay_public_addr()?;
         let can_receive_direct_global = self.node_status().await.is_some_and(|status| {
             status.can_receive_direct
                 && status.direct_reachability_scope == Some(ant_quic::ReachabilityScope::Global)
@@ -4928,20 +4934,22 @@ impl NetworkNode {
             .into_iter()
             .filter_map(|origin| origin.remote_addr.map(|a| normalize_v4_mapped_addr(a).ip()))
             .collect();
-        if !Self::relay_public_addr_still_valid(cached, can_receive_direct_global, &connected_ips) {
-            if let Some(cleared) = Self::clear_relay_public_addr(
-                &self.relay_public_addr,
-                &self.relay_public_addr_notify,
-            ) {
+        let prev = self.relay_public_addr();
+        let active = Self::resolve_active_relay_public_addr(
+            &self.relay_public_addr,
+            &self.relay_public_addr_notify,
+            can_receive_direct_global,
+            &connected_ips,
+        );
+        if prev.is_some() && self.relay_public_addr().is_none() {
+            if let Some(cleared) = prev {
                 tracing::info!(
                     relay_public_addr = %cleared,
-                    can_receive_direct_global,
-                    "retracted stale MASQUE relay public address"
+                    "retracted stale MASQUE relay public address after relay disconnect"
                 );
             }
-            return None;
         }
-        Some(cached)
+        active
     }
 
     /// Notifier woken whenever [`Self::relay_public_addr`] changes.
@@ -4950,12 +4958,51 @@ impl NetworkNode {
         Arc::clone(&self.relay_public_addr_notify)
     }
 
-    fn relay_public_addr_still_valid(
-        cached: SocketAddr,
+    fn remote_ip_matches_relay_host(remote: std::net::IpAddr, relay_ip: std::net::IpAddr) -> bool {
+        if remote == relay_ip {
+            return true;
+        }
+        // Match RFC 6052 well-known NAT64 (64:ff9b::/96) synthesized IPv6 peers
+        // against the relay server's reported IPv4 public address.
+        if let (std::net::IpAddr::V6(v6), std::net::IpAddr::V4(v4)) = (remote, relay_ip) {
+            let segs = v6.segments();
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return embedded == v4;
+            }
+        }
+        false
+    }
+
+    fn resolve_active_relay_public_addr(
+        slot: &Mutex<Option<SocketAddr>>,
+        notify: &tokio::sync::Notify,
         can_receive_direct_global: bool,
         connected_remote_ips: &[std::net::IpAddr],
-    ) -> bool {
-        !can_receive_direct_global && connected_remote_ips.contains(&cached.ip())
+    ) -> Option<SocketAddr> {
+        let cached = (*slot.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let relay_connected = connected_remote_ips
+            .iter()
+            .any(|&remote| Self::remote_ip_matches_relay_host(remote, cached.ip()));
+        if !relay_connected {
+            let _ = Self::clear_relay_public_addr(slot, notify);
+            return None;
+        }
+        if can_receive_direct_global {
+            return None;
+        }
+        Some(cached)
     }
 
     fn record_relay_public_addr(
@@ -5018,7 +5065,10 @@ impl NetworkNode {
                                         matches!(
                                             p.remote_addr,
                                             TransportAddr::Udp(addr)
-                                                if normalize_v4_mapped_addr(addr).ip() == cached.ip()
+                                                if Self::remote_ip_matches_relay_host(
+                                                    normalize_v4_mapped_addr(addr).ip(),
+                                                    cached.ip(),
+                                                )
                                         )
                                     }),
                                     None => false,
@@ -18606,26 +18656,41 @@ mod merge_peer_tests {
         assert_eq!(*slot.lock().unwrap(), Some(updated));
         notify.notified().await;
 
-        assert!(NetworkNode::relay_public_addr_still_valid(
-            updated,
-            false,
-            &[updated.ip()]
-        ));
-        assert!(
-            !NetworkNode::relay_public_addr_still_valid(updated, true, &[updated.ip()]),
-            "globally directly reachable node must retract relay address"
+        assert_eq!(
+            NetworkNode::resolve_active_relay_public_addr(&slot, &notify, false, &[updated.ip()]),
+            Some(updated)
         );
-        assert!(
-            !NetworkNode::relay_public_addr_still_valid(
-                updated,
+        // NAT64 well-known prefix embedding 198.52.3.10 (0xc634:030a) matches the IPv4 relay host.
+        let nat64_relay_ip: std::net::IpAddr = "64:ff9b::c634:30a".parse().unwrap();
+        assert_eq!(
+            NetworkNode::resolve_active_relay_public_addr(&slot, &notify, false, &[nat64_relay_ip]),
+            Some(updated)
+        );
+        // Temporary global direct reachability suppresses advertising WITHOUT
+        // clearing the slot, so the relay resumes once direct evidence expires.
+        assert_eq!(
+            NetworkNode::resolve_active_relay_public_addr(&slot, &notify, true, &[updated.ip()]),
+            None
+        );
+        assert_eq!(
+            *slot.lock().unwrap(),
+            Some(updated),
+            "direct reachability suppression must not clear the cached relay slot"
+        );
+        assert_eq!(
+            NetworkNode::resolve_active_relay_public_addr(&slot, &notify, false, &[updated.ip()]),
+            Some(updated),
+            "relay address must resume advertising when direct reachability expires"
+        );
+        // Disconnecting from the relay host DOES clear the slot and notify.
+        assert_eq!(
+            NetworkNode::resolve_active_relay_public_addr(
+                &slot,
+                &notify,
                 false,
                 &["198.52.9.10".parse().unwrap()]
             ),
-            "disconnected relay host must retract relay address"
-        );
-        assert_eq!(
-            NetworkNode::clear_relay_public_addr(&slot, &notify),
-            Some(updated)
+            None
         );
         assert_eq!(*slot.lock().unwrap(), None);
         notify.notified().await;

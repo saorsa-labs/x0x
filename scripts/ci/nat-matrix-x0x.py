@@ -626,16 +626,22 @@ class X0xNetnsLab:
 def _wait_gossip_discover(src: X0xdHandle, target: X0xdHandle, timeout_s: float = 35.0) -> None:
     deadline = time.monotonic() + timeout_s
     step = 0
+    last_err: Exception | None = None
     while time.monotonic() < deadline:
-        if step % 3 == 0:
-            src.announce()
-            target.announce()
-        discovered = src.api_get("/agents/discovered").get("agents", [])
-        if any(a.get("agent_id") == target.agent_id for a in discovered):
-            return
+        try:
+            if step % 3 == 0:
+                src.announce()
+                target.announce()
+            discovered = src.api_get("/agents/discovered").get("agents", [])
+            if any(a.get("agent_id") == target.agent_id for a in discovered):
+                return
+            last_err = None
+        except InfraError as exc:
+            last_err = exc
         step += 1
         time.sleep(1.5)
-    raise AssertionFailure(f"{src.name} failed to discover {target.name} via gossip within {timeout_s}s")
+    extra = f" (last_err={last_err})" if last_err is not None else ""
+    raise AssertionFailure(f"{src.name} failed to discover {target.name} via gossip within {timeout_s}s{extra}")
 
 
 # ---------------------------------------------------------------------------
@@ -865,7 +871,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         assert_dm_raw_quic(pre_dm2, "X3 Stage 1 relayed DM B->A")
         rel_bytes_s1_delta = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0)) - rel_bytes_s1_before
         if rel_bytes_s1_delta <= 0:
-            raise AssertionFailure(f"X3 Stage 1 relay forwarded 0 bytes during relayed DMs")
+            raise AssertionFailure("X3 Stage 1 relay forwarded 0 bytes during relayed DMs")
 
         def get_gen(node: X0xdHandle, peer_machine: str) -> int | None:
             for row in node.diag().get("per_peer_transport", []):
@@ -998,7 +1004,7 @@ def run_x4_v4_only_to_v6_only_bridge(binary: Path, artifacts: Path) -> dict[str,
 
         rel_bytes_delta = int(ds_relay.diag().get("relay", {}).get("bytes_forwarded", 0)) - rel_bytes_before
         if rel_bytes_delta <= 0:
-            raise AssertionFailure(f"X4 dual-stack relay forwarded 0 bytes during v4<->v6 DMs")
+            raise AssertionFailure("X4 dual-stack relay forwarded 0 bytes during v4<->v6 DMs")
 
         return {
             "dm_v4_to_v6_path": dm_ab.get("path"),
