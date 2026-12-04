@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.61.2] - 2026-12-04
+
+### Fixed
+
+- **Linux desktop `x0x start` self-update refusal (#2293, #2294):**
+  - Stops treating orphaned background daemons reparented to `systemd --user` (or PID 1 `systemd`) inside a desktop or login `.scope` as systemd-supervised services in `SupervisionSignals::sample()`, allowing `x0x upgrade --apply --now` to complete via `TransactionalHandoff` without weakening fail-closed checks for real system/user `.service` units, `INVOCATION_ID`, `X0X_SUPERVISED=1`, or unreadable/ambiguous cgroups.
+  - Fixes cgroup parsing (`classify_cgroup`, shared by `src/upgrade/restart.rs` and `src/upgrade/producer.rs`) so `user@<uid>.service` is strictly treated as the user-manager boundary and never returned as a user service unit, failing closed on root `/`, `..`, deleted cgroups, bare non-unit paths, non-systemd v1 hierarchies, disagreeing hybrid hierarchies, and non-service leaves nested under an ancestor `.service`.
+  - Clears any stale inherited `INVOCATION_ID` on Linux background `x0x start` only when `/proc/self/cgroup` positively proves a non-service cgroup, emits a clear `user@<uid>.service` adoption refusal during systemd policy readback, and fails closed in `producer::observe_linux_peer` when a live peer's cgroup does not name a `.service` unit.
+
 ## [0.61.1] - 2026-12-04
 
 ### Added
