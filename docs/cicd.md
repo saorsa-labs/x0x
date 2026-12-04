@@ -13,6 +13,7 @@ The main workflows in `.github/workflows/`:
   and `workflow_dispatch` also build linux-x64-musl, linux-arm64-gnu, macos-x64, macos-arm64 and windows-x64
 - **sign-skill.yml**: GPG-signs `SKILL.md` (manual dispatch)
 - **integration.yml**: integration tests on pushes to `main` and on PRs to any base; the soak and timing suites run only on the weekly schedule
+- **nat-matrix.yml**: real Linux `netns` + `nftables` + `tc netem` `x0xd` daemon NAT-matrix suite (`scripts/ci/nat-matrix-x0x.py`, scenarios `x1`–`x4`: Cone ↔ Cone punch, community relay auto-promotion + Hard ↔ Hard 1,280 B MTU, live Relay → Direct `0x50C6` → standby failover `0x50C7`, and IPv4-only ↔ IPv6-only MASQUE bridge) on networking PRs, nightly schedule, and `workflow_dispatch`
 - **adr-governance.yml**: ADR checks on PRs touching `docs/adr/**` or `.adr-kit.yaml`
 - **claude.yml**: Claude Code responses to issue/PR review comments
 

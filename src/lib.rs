@@ -1825,6 +1825,17 @@ fn connect_stage_budget(
     (!budget.is_zero()).then_some(budget)
 }
 
+fn append_relay_public_addr(
+    addresses: &mut Vec<std::net::SocketAddr>,
+    relay_public_addr: Option<std::net::SocketAddr>,
+) {
+    if let Some(addr) = relay_public_addr.map(network::normalize_v4_mapped_addr) {
+        if !addresses.contains(&addr) {
+            addresses.push(addr);
+        }
+    }
+}
+
 /// Address hints for presence beacon metadata: observed external addresses
 /// plus bind-dialable interface hints on the bound port. Beacons propagate
 /// over global gossip, so only globally advertisable addresses survive; LAN
@@ -1833,8 +1844,10 @@ async fn collect_presence_addr_hints(net: &network::NetworkNode) -> Option<Vec<S
     let status = net.node_status().await?;
     let bound_addr = net.bound_addr().await.or_else(|| net.local_addr());
     let bound_port = bound_addr.map(|a| a.port());
+    let mut external_addrs = status.external_addrs;
+    append_relay_public_addr(&mut external_addrs, net.active_relay_public_addr().await);
     Some(build_presence_addr_hints(
-        status.external_addrs,
+        external_addrs,
         bound_port,
         |port| bind_dialable_interface_hints(bound_addr, port),
     ))
@@ -6421,6 +6434,14 @@ fn tier2_candidate_rank(
     *hasher.finalize().as_bytes()
 }
 
+fn machine_self_disqualified_from_tier2(machine: &DiscoveredMachine) -> bool {
+    machine.can_receive_direct == Some(false)
+        || machine
+            .nat_type
+            .as_deref()
+            .is_some_and(|nat| nat.eq_ignore_ascii_case("Symmetric"))
+}
+
 /// Pure coordinator / relay hint selection over two locally verified tiers,
 /// strictly ordered Operator then Verified Community:
 ///
@@ -6487,6 +6508,9 @@ fn select_capability_hints(
             operator_candidates.push(mid);
         } else if is_tier2_eligible_observed_addr(observed, bootstrap_ips)
             && verified_community_origins.contains(&(mid, observed))
+            && !cache
+                .get(&mid)
+                .is_some_and(machine_self_disqualified_from_tier2)
         {
             community_candidates.push(mid);
         }
@@ -6933,6 +6957,10 @@ impl HeartbeatContext {
                 addresses.push(addr);
             }
         }
+        append_relay_public_addr(
+            &mut addresses,
+            self.network.active_relay_public_addr().await,
+        );
 
         // Global bootstrap partitions must not ship LAN-scope addresses over
         // gossip: remote peers cannot reach them and each dead dial consumes
@@ -15892,6 +15920,9 @@ impl Agent {
                 addresses.push(addr);
             }
         }
+        if let Some(network) = self.network.as_ref() {
+            append_relay_public_addr(&mut addresses, network.active_relay_public_addr().await);
+        }
 
         let allow_local_scope = self
             .network
@@ -24687,12 +24718,27 @@ impl Agent {
             verified_cert_tx: std::sync::Arc::clone(&self.verified_cert_tx),
             revocation_seen: self.revocation_seen_sources(),
         };
+        let relay_notify = ctx.network.relay_public_addr_notifier();
         let handle = tokio::task::spawn(async move {
+            const MIN_RELAY_ANNOUNCE_INTERVAL: std::time::Duration =
+                std::time::Duration::from_secs(5);
             let mut ticker =
                 tokio::time::interval(std::time::Duration::from_secs(ctx.interval_secs));
             ticker.tick().await; // skip first immediate tick
+            let mut last_relay_announce: Option<std::time::Instant> = None;
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = ticker.tick() => {}
+                    _ = relay_notify.notified() => {
+                        if let Some(prev) = last_relay_announce {
+                            let elapsed = prev.elapsed();
+                            if elapsed < MIN_RELAY_ANNOUNCE_INTERVAL {
+                                tokio::time::sleep(MIN_RELAY_ANNOUNCE_INTERVAL - elapsed).await;
+                            }
+                        }
+                        last_relay_announce = Some(std::time::Instant::now());
+                    }
+                }
                 if let Err(e) = ctx.announce().await {
                     tracing::warn!("identity heartbeat announce failed: {e}");
                 }
@@ -24726,6 +24772,7 @@ impl Agent {
                 }
             }
         }
+        append_relay_public_addr(&mut addresses, network.active_relay_public_addr().await);
         filter_discovery_announcement_addrs(addresses, allow_local_scope)
     }
 
@@ -45277,6 +45324,25 @@ fn presence_addr_hints_skip_interface_hints_without_bound_port() {
 }
 
 #[test]
+fn append_relay_public_addr_normalizes_dedupes_and_survives_global_filter() {
+    let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+    let mut addrs = vec![sa("198.52.5.10:23841")];
+    append_relay_public_addr(&mut addrs, None);
+    assert_eq!(addrs, vec![sa("198.52.5.10:23841")]);
+
+    append_relay_public_addr(&mut addrs, Some(sa("[::ffff:198.52.3.10]:38454")));
+    append_relay_public_addr(&mut addrs, Some(sa("198.52.3.10:38454")));
+    assert_eq!(
+        addrs,
+        vec![sa("198.52.5.10:23841"), sa("198.52.3.10:38454")]
+    );
+    assert_eq!(
+        filter_discovery_announcement_addrs(addrs, false),
+        vec![sa("198.52.5.10:23841"), sa("198.52.3.10:38454")]
+    );
+}
+
+#[test]
 fn is_globally_routable_v6_global() {
     assert!(is_globally_routable(std::net::IpAddr::V6(
         std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)
@@ -48946,6 +49012,76 @@ mod peer_connected_handler_integration_tests {
             );
             assert_eq!(coordinators, vec![good_v6_peer]);
             assert_eq!(relays, vec![good_v6_peer]);
+        }
+
+        #[test]
+        fn phase2_community_tier_rejects_symmetric_peer_via_community_relay_port() {
+            let own = identity::MachineId([0x99; 32]);
+            let comm_relay = identity::MachineId([0x51; 32]);
+            let sym_via_comm = identity::MachineId([0x52; 32]);
+            let non_direct_via_comm = identity::MachineId([0x53; 32]);
+
+            let relay_addr: std::net::SocketAddr = "93.184.216.51:5483".parse().unwrap();
+            let sym_relay_port: std::net::SocketAddr = "93.184.216.51:38454".parse().unwrap();
+            let non_direct_port: std::net::SocketAddr = "93.184.216.51:38455".parse().unwrap();
+
+            // Even when ant-quic recorded a direct outbound dial to the peer's
+            // community-relay-allocated UDP port, a peer whose machine record
+            // declares Symmetric NAT or can_receive_direct == false must never
+            // be laundered into Tier 2 helper hints.
+            let verified: std::collections::HashSet<_> = [
+                (comm_relay, relay_addr),
+                (sym_via_comm, sym_relay_port),
+                (non_direct_via_comm, non_direct_port),
+            ]
+            .into_iter()
+            .collect();
+            let origins = vec![
+                issue1112_origin(comm_relay.0, "93.184.216.51:5483", true),
+                issue1112_origin(sym_via_comm.0, "93.184.216.51:38454", true),
+                issue1112_origin(non_direct_via_comm.0, "93.184.216.51:38455", true),
+            ];
+            let mk_machine = |mid, nat: Option<&str>, direct: Option<bool>| DiscoveredMachine {
+                machine_id: mid,
+                addresses: Vec::new(),
+                announced_at: 1,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: nat.map(str::to_string),
+                can_receive_direct: direct,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            };
+            let mut cache = std::collections::HashMap::new();
+            cache.insert(comm_relay, mk_machine(comm_relay, Some("None"), Some(true)));
+            cache.insert(
+                sym_via_comm,
+                mk_machine(sym_via_comm, Some("Symmetric"), None),
+            );
+            cache.insert(
+                non_direct_via_comm,
+                mk_machine(non_direct_via_comm, Some("PortRestricted"), Some(false)),
+            );
+
+            let skew = SelectionSkew::default();
+            let (coordinators, relays) = select_capability_hints(
+                &origins,
+                &cache,
+                own,
+                &bootstrap_ip_set(),
+                &bootstrap_seed_addrs(),
+                network::SEED_PEER_ID_PINS,
+                &verified,
+                &skew,
+            );
+            assert_eq!(coordinators, vec![comm_relay]);
+            assert_eq!(relays, vec![comm_relay]);
         }
 
         #[test]

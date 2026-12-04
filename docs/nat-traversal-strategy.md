@@ -110,6 +110,19 @@ All Phase 3 traversal defaults (`relay_forward_mode = "hybrid"`, `auto_migrate =
 
 When `[network] auto_promote_public = true` (the default), a Leaf daemon that proves sustained global direct inbound reachability (`ant-quic` `can_receive_direct` with `ReachabilityScope::Global`, including via `ant-quic`'s automatic zero-STUN peer dial-back) auto-promotes to Full gossip participation, including hosts with globally reachable IPv6 or PCP/NAT-PMP/UPnP port-mapped IPv4. The hysteresis thresholds are 2 consecutive positive 30 s checks (60 s) to promote and 10 consecutive negative checks (5 min) to demote. Static backbone Full nodes are never demoted. When the operator did not explicitly configure `max_upload_mbps`, upload-cap enforcement is bypassed during auto-promotion and restored on demotion. When `relay_service_enabled` is unset, auto-promotion dynamically enables bounded community MASQUE relay serving at runtime (`16` sessions, `256 KiB/s` per session, `1_000_000 B/s` global or `30%` of explicit `max_upload_mbps` floored at `64 KiB/s` — withholding automatic relay serving entirely when an explicit upload cap is below `64 KiB/s` — and `120 s` idle timeout) and disables/drains it on demotion without restarting; an explicit `relay_service_enabled = true` or `false` always wins. Operators opt out of auto-promotion with `[network] auto_promote_public = false`. `GET /diagnostics/gossip` exposes `participation.auto_promote_public`, `participation.auto_promoted`, and `leaf_protocol`; `GET /diagnostics/connectivity` exposes `services.relay_enabled` and `port_mapping.ipv6_pinhole`.
 
+When a symmetric-NAT daemon establishes a proactive MASQUE relay session (`ant-quic` `P2pEvent::RelayEstablished`), `NetworkNode` records its normalized relay public address and wakes the identity heartbeat (debounced to at most once every 5 s) so signed gossip announcements advertise it promptly; rendezvous summaries and presence beacons pick it up on their next refresh. `NetworkNode` retracts the cached relay address on relay-host disconnect and suppresses advertising it (without discarding the slot) while verified global direct reachability holds. Peers declaring `Symmetric` NAT or `can_receive_direct = false` remain excluded from Tier 2 verified community helper selection even when reached via a community-relay-allocated UDP port. That allows Hard ↔ Hard daemon pairs to establish authenticated QUIC sessions through an operator or auto-promoted community relay without manual port forwarding.
+
+## Automated Linux Kernel NAT-Matrix Testing
+
+Real Linux network-namespace (`ip netns` + `nftables` + `tc netem`) tests continuously verify the full daemon traversal stack in `.github/workflows/nat-matrix.yml` (`scripts/ci/nat-matrix-x0x.py`):
+
+- **X1** — Cone ↔ Cone `x0xd` gossip discovery, `/diagnostics/connectivity` schema (including `migration` counters), and bidirectional direct QUIC DMs.
+- **X2** — `PublicAutoPromoteTracker` community relay auto-promotion (`Leaf → Full` + bounded MASQUE relay) serving Hard ↔ Hard `x0xd` daemons over a `1,280 B` MTU WAN with `tc netem` delay/jitter/loss and zero MTU black holes.
+- **X3** — Live MASQUE Hybrid Relay → Direct migration (`0x50C6`) with connection generation preserved, followed by a direct WAN blackhole proving zero-drop standby relay failover (`0x50C7`).
+- **X4** — IPv4-only ↔ IPv6-only `x0xd` dual-stack MASQUE bridge with bidirectional `raw_quic_acked` DMs.
+
+Lower-layer transport topologies (T1–T9, including Happy Eyeballs v6 blackhole fallback, `AQDB` Full-Cone dial-back, IPv6 stateful-firewall idle keep-alive survival, Easy ↔ Hard linear `+1` and random EDM port spray, and RFC 7050 DNS64 + `tayga` NAT64) are verified in `ant-quic`'s companion `.github/workflows/nat-matrix.yml`.
+
 ## NAT Type Population
 
 NAT fields are populated asynchronously:
