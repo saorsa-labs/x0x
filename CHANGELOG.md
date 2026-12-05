@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.61.4] - 2026-12-05
+
+### Fixed
+
+- **Embedded web GUI `#general` channel preservation on create and load (`src/gui/x0x-gui.html`, #2297, #2298):**
+  - Ensures `createChannel()` always prepends `#general` before writing `channels_index` (and writes a best-effort `ch/general` key when `general` was absent so `0.61.2` peers recover via `ch/*` merge), preventing `#general` from disappearing from private space sidebars after creating the first channel.
+  - Rejects duplicate `#general` creation attempts with no writes, preserves existing `#general` metadata and foreign app channel names on both read and write, trims padded names, and filters malformed or duplicate entries cleanly via shared `withDefaultGeneral()`.
+  - Heals spaces with a legacy `channels_index` missing `#general` on load in `loadSpaceChannels()` without issuing reader writes, and resets `S.channel` to `general` in `mountSpace()` when switching spaces once the channel list (index, `/keys`, and eligible `ch/*` fetches) is authoritative.
+
 ## [0.61.3] - 2026-12-05
 
 ### Fixed
