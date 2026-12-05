@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.61.3] - 2026-12-05
+
+### Fixed
+
+- **Embedded web GUI usability fixes (`src/gui/x0x-gui.html`, #2283, contributed by Willie Fleming):**
+  - **Readable scrollbars:** Replaces 5 px low-contrast WebKit-only scrollbars with standard `scrollbar-color` (Firefox, Chrome 121+) and a 12 px `::-webkit-scrollbar` fallback with accessible contrast tokens in both light and dark themes plus a `prefers-contrast: more` override.
+  - **Pinned chat composer:** Switches chat views to a full-height flex column (via `@supports selector(:has(*))` and `100dvh`) so only `.chat-msgs` scrolls and the composer stays visible regardless of header height or short windows.
+  - **Name-sorted People & DM tie-breaking:** Sorts named contacts (label, then discovered `self_name`) case-insensitively A–Z before unnamed contacts across user groups, agents within groups, ungrouped agents, and Blocked lists, and breaks `last_seen` ties in the Direct Messages sidebar using the same order.
+  - **Dated timestamps:** Updates `fmtTime()` and the peer-events SSE log from `toLocaleTimeString()` to `toLocaleString()` so dates are shown alongside times.
+
 ## [0.61.2] - 2026-12-04
 
 ### Fixed
