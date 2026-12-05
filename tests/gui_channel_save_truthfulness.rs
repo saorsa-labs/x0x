@@ -414,6 +414,7 @@ globalThis.__done = loadLegacyPageImport('sid1','web').then(() => console.log(do
 const DRIVER_PREAMBLE: &str = r#"
 const CALLS = [];
 const CALL_BODIES = [];
+const CALL_RECORDS = [];
 const TOASTS = [];
 toast = (msg, type) => { TOASTS.push({ msg: String(msg), type: type || 'info' }); };
 let ROUTES = {};
@@ -421,6 +422,7 @@ api = async (path, opt) => {
     const method = (opt && opt.method) || 'GET';
     CALLS.push(method + ' ' + path);
     if (opt && opt.body) CALL_BODIES.push(opt.body);
+    CALL_RECORDS.push({ method, path, body: (opt && opt.body) || null });
     const key = method + ' ' + path;
     const r = (ROUTES[key] !== undefined) ? ROUTES[key] : { _http_ok: true, ok: true };
     return Object.assign({}, r);
@@ -526,14 +528,18 @@ ROUTES['PUT /stores/x0x-channels-sid1/channels_index'] = {{ _http_ok: true, ok: 
 S.set('agentId', 'aa');
 seedModal('launch', 'the launch channel');
 globalThis.__done = createChannel('sid1').then(() => {{
+    const idxPut = CALL_RECORDS.filter(r => r.method === 'PUT' && r.path.endsWith('/channels_index')).pop();
     const result = {{
         successToastShown: TOASTS.filter(t => t.type === 'success' && t.msg.indexOf('#launch') !== -1).length,
         modalClosed: __modalRemoved,
         channelCached: !!(channelCache['sid1'] || []).some(c => c.name === 'launch'),
+        cachedNames: (channelCache['sid1'] || []).map(c => c.name),
+        putNames: JSON.parse(u8decode(JSON.parse(idxPut.body).value)).map(c => c.name),
+        wroteChGeneral: CALLS.some(c => c === 'PUT /stores/x0x-channels-sid1/ch%2Fgeneral'),
         navigated: S.get('channel') === 'launch',
     }};
     console.log('RESULT ' + JSON.stringify(result));
-}}).catch(e => {{ console.log('DRIVER_THREW ' + e); process.exit(4); }});
+}});
 "#,
         DRIVER_PREAMBLE = DRIVER_PREAMBLE,
         routes = public_space_routes(),
@@ -553,6 +559,9 @@ globalThis.__done = createChannel('sid1').then(() => {{
     );
     assert_eq!(r["modalClosed"].as_bool(), Some(true));
     assert_eq!(r["channelCached"].as_bool(), Some(true));
+    assert_eq!(r["cachedNames"], serde_json::json!(["general", "launch"]));
+    assert_eq!(r["putNames"], serde_json::json!(["general", "launch"]));
+    assert_eq!(r["wroteChGeneral"].as_bool(), Some(true));
     assert_eq!(r["navigated"].as_bool(), Some(true));
 }
 
@@ -643,4 +652,257 @@ globalThis.__done = loadSpaceChannels('sid1').then(channels => {{
         Some(true),
         "the default #general must remain usable after a failed read"
     );
+}
+
+#[test]
+fn gui_channel_index_preserves_general_across_create_and_load() {
+    let driver = format!(
+        r#"
+{DRIVER_PREAMBLE}
+ROUTES['GET /groups/priv1'] = {{ _http_ok: true, ok: true, policy: {{ confidentiality: 'mls_encrypted' }} }};
+ROUTES['POST /groups/priv1/stores'] = {{ _http_ok: true, ok: true, id: 'x0x/group/p1/kv/channels', topic: 'x0x/group/p1/kv/channels' }};
+ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: false, _http_status: 404 }};
+ROUTES['PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: true, ok: true }};
+ROUTES['PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fsupport'] = {{ _http_ok: true, ok: true }};
+ROUTES['PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fgeneral'] = {{ _http_ok: true, ok: true }};
+ROUTES['PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fops'] = {{ _http_ok: true, ok: true }};
+ROUTES['PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fdev'] = {{ _http_ok: true, ok: true }};
+S.set('agentId', 'aa');
+seedModal('support', 'Help desk');
+
+globalThis.__done = (async () => {{
+    const lastIndexPut = () => {{
+        const rec = CALL_RECORDS.filter(r => r.method === 'PUT' && r.path.endsWith('/channels_index')).pop();
+        return JSON.parse(u8decode(JSON.parse(rec.body).value));
+    }};
+    await createChannel('priv1');
+    const firstPut = lastIndexPut();
+    const firstCached = (channelCache['priv1'] || []).map(c => c.name);
+    const firstWroteChGeneral = CALLS.includes('PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fgeneral');
+
+    const callsBeforeDup = CALLS.length;
+    seedModal('general', 'dup');
+    await createChannel('priv1');
+    const dup404Err = modalErrorText();
+    const dup404Puts = CALLS.slice(callsBeforeDup).filter(c => c.startsWith('PUT ')).length;
+
+    const legacySupport = u8encode(JSON.stringify([{{ name: 'support', description: '', creator: 'bb', topic: 'x0x.group.priv1.chat/support' }}]));
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: true, ok: true, value: legacySupport }};
+    const callsBeforeLegacyDup = CALLS.length;
+    seedModal('General', 'workaround');
+    await createChannel('priv1');
+    const dupLegacyErr = modalErrorText();
+    const dupLegacyPuts = CALLS.slice(callsBeforeLegacyDup).filter(c => c.startsWith('PUT ')).length;
+
+    const callsBeforeLegacyLoad = CALLS.length;
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/keys'] = {{ _http_ok: true, ok: true, keys: [] }};
+    const loadedLegacy = await loadSpaceChannels('priv1');
+    const legacyLoadPuts = CALLS.slice(callsBeforeLegacyLoad).filter(c => c.startsWith('PUT ')).length;
+
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: false, _http_status: 404 }};
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/keys'] = {{ _http_ok: true, ok: true, keys: ['ch/support'] }};
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fsupport'] = {{ _http_ok: true, ok: true, value: u8encode(JSON.stringify({{ name: 'support', description: 'from key' }})) }};
+    const loadedFromChKeys = await loadSpaceChannels('priv1');
+
+    const reorderedVal = u8encode(JSON.stringify([
+        {{ name: 'support', description: 'Help' }},
+        {{ name: 'general', description: 'Custom general', creator: 'alice', created_at: 1234, topic: 'wrong/topic' }},
+    ]));
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: true, ok: true, value: reorderedVal }};
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/keys'] = {{ _http_ok: true, ok: true, keys: [] }};
+    const loadedReordered = await loadSpaceChannels('priv1');
+
+    const callsBeforeExistingGeneralCreate = CALLS.length;
+    seedModal('dev', 'Engineering');
+    await createChannel('priv1');
+    const existingGeneralPut = lastIndexPut();
+    const existingGeneralWroteChGeneral = CALLS.slice(callsBeforeExistingGeneralCreate)
+        .includes('PUT /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/ch%2Fgeneral');
+
+    const malformedAndPadded = u8encode(JSON.stringify([
+        null, 42, {{}}, {{ name: '   ' }}, {{ name: ' support ' }}, {{ name: 'support' }},
+    ]));
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: true, ok: true, value: malformedAndPadded }};
+    const loadedMalformed = await loadSpaceChannels('priv1');
+    const callsBeforePaddedDup = CALLS.length;
+    seedModal('support', 'dup padded');
+    await createChannel('priv1');
+    const dupPaddedErr = modalErrorText();
+    const dupPaddedPuts = CALLS.slice(callsBeforePaddedDup).filter(c => c.startsWith('PUT ')).length;
+
+    const foreignVal = u8encode(JSON.stringify([{{ name: 'Gabfest_Meta', description: 'ext' }}]));
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp1%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: true, ok: true, value: foreignVal }};
+    const loadedForeign = await loadSpaceChannels('priv1');
+    seedModal('ops', '');
+    await createChannel('priv1');
+    const foreignPut = lastIndexPut().map(c => c.name);
+
+    console.log('RESULT ' + JSON.stringify({{
+        firstPutNames: firstPut.map(c => c.name),
+        firstPutGeneralTopic: firstPut[0].topic,
+        firstCached,
+        firstWroteChGeneral,
+        dup404Shown: dup404Err.shown && /already exists/i.test(dup404Err.text),
+        dup404Puts,
+        dupLegacyShown: dupLegacyErr.shown && /already exists/i.test(dupLegacyErr.text),
+        dupLegacyPuts,
+        loadedLegacyNames: loadedLegacy.map(c => c.name),
+        legacyLoadPuts,
+        loadedFromChKeyNames: loadedFromChKeys.map(c => c.name),
+        reorderedNames: loadedReordered.map(c => c.name),
+        reorderedGeneralDesc: loadedReordered[0].description,
+        reorderedGeneralCreator: loadedReordered[0].creator,
+        reorderedGeneralCreatedAt: loadedReordered[0].created_at,
+        reorderedGeneralTopic: loadedReordered[0].topic,
+        existingGeneralPutNames: existingGeneralPut.map(c => c.name),
+        existingGeneralPutDesc: existingGeneralPut[0].description,
+        existingGeneralPutCreator: existingGeneralPut[0].creator,
+        existingGeneralPutCreatedAt: existingGeneralPut[0].created_at,
+        existingGeneralWroteChGeneral,
+        loadedMalformedNames: loadedMalformed.map(c => c.name),
+        dupPaddedShown: dupPaddedErr.shown && /already exists/i.test(dupPaddedErr.text),
+        dupPaddedPuts,
+        loadedForeignNames: loadedForeign.map(c => c.name),
+        foreignPut,
+    }}));
+}})().catch(e => {{ console.log('DRIVER_THREW ' + e); process.exit(4); }});
+"#,
+        DRIVER_PREAMBLE = DRIVER_PREAMBLE,
+    );
+    let (ok, stdout) = run_driver(&driver, "preserve-general");
+    assert!(ok, "node driver failed; stdout:\n{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("RESULT "))
+        .unwrap_or_else(|| panic!("driver printed no RESULT; stdout:\n{stdout}"));
+    let r: serde_json::Value =
+        serde_json::from_str(line.trim_start_matches("RESULT ")).expect("RESULT json");
+    assert_eq!(
+        r["firstPutNames"],
+        serde_json::json!(["general", "support"])
+    );
+    assert_eq!(
+        r["firstPutGeneralTopic"].as_str(),
+        Some("x0x.group.priv1.chat/general")
+    );
+    assert_eq!(r["firstCached"], serde_json::json!(["general", "support"]));
+    assert_eq!(r["firstWroteChGeneral"].as_bool(), Some(true));
+    assert_eq!(r["dup404Shown"].as_bool(), Some(true));
+    assert_eq!(r["dup404Puts"].as_i64(), Some(0));
+    assert_eq!(r["dupLegacyShown"].as_bool(), Some(true));
+    assert_eq!(r["dupLegacyPuts"].as_i64(), Some(0));
+    assert_eq!(
+        r["loadedLegacyNames"],
+        serde_json::json!(["general", "support"])
+    );
+    assert_eq!(r["legacyLoadPuts"].as_i64(), Some(0));
+    assert_eq!(
+        r["loadedFromChKeyNames"],
+        serde_json::json!(["general", "support"])
+    );
+    assert_eq!(
+        r["reorderedNames"],
+        serde_json::json!(["general", "support"])
+    );
+    assert_eq!(r["reorderedGeneralDesc"].as_str(), Some("Custom general"));
+    assert_eq!(r["reorderedGeneralCreator"].as_str(), Some("alice"));
+    assert_eq!(r["reorderedGeneralCreatedAt"].as_i64(), Some(1234));
+    assert_eq!(
+        r["reorderedGeneralTopic"].as_str(),
+        Some("x0x.group.priv1.chat/general")
+    );
+    assert_eq!(
+        r["existingGeneralPutNames"],
+        serde_json::json!(["general", "support", "dev"])
+    );
+    assert_eq!(r["existingGeneralPutDesc"].as_str(), Some("Custom general"));
+    assert_eq!(r["existingGeneralPutCreator"].as_str(), Some("alice"));
+    assert_eq!(r["existingGeneralPutCreatedAt"].as_i64(), Some(1234));
+    assert_eq!(r["existingGeneralWroteChGeneral"].as_bool(), Some(false));
+    assert_eq!(
+        r["loadedMalformedNames"],
+        serde_json::json!(["general", "support"])
+    );
+    assert_eq!(r["dupPaddedShown"].as_bool(), Some(true));
+    assert_eq!(r["dupPaddedPuts"].as_i64(), Some(0));
+    assert_eq!(
+        r["loadedForeignNames"],
+        serde_json::json!(["general", "Gabfest_Meta"])
+    );
+    assert_eq!(
+        r["foreignPut"],
+        serde_json::json!(["general", "Gabfest_Meta", "ops"])
+    );
+}
+
+#[test]
+fn gui_mount_space_resets_missing_channel_only_when_list_is_authoritative() {
+    let driver = format!(
+        r#"
+{DRIVER_PREAMBLE}
+ROUTES['GET /groups/priv2'] = {{ _http_ok: true, ok: true, policy: {{ confidentiality: 'mls_encrypted' }}, members: [] }};
+ROUTES['POST /groups/priv2/stores'] = {{ _http_ok: true, ok: true, id: 'x0x/group/p2/kv/channels', topic: 'x0x/group/p2/kv/channels' }};
+ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: false, _http_status: 404 }};
+ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/keys'] = {{ _http_ok: true, ok: true, keys: [] }};
+S.set('view', 'space');
+S.set('spaceId', 'priv2');
+S.set('spaceApp', 'chat');
+
+globalThis.__done = (async () => {{
+    S.set('channel', 'other-space-chan');
+    await mountSpace();
+    const afterAuthoritative = S.get('channel');
+
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: false, _http_status: 500, error: 'backend down' }};
+    S.set('channel', 'keep-on-index-err');
+    await mountSpace();
+    const afterIndexErr = S.get('channel');
+
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/channels_index'] = {{ _http_ok: false, _http_status: 404 }};
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/keys'] = {{ _http_ok: false, _http_status: 500, error: 'keys down' }};
+    S.set('channel', 'keep-on-keys-err');
+    await mountSpace();
+    const afterKeysErr = S.get('channel');
+
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/keys'] = {{ _http_ok: true, ok: true, keys: ['ch/ops'] }};
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/ch%2Fops'] = {{ _http_ok: false, _http_status: 500, error: 'key read down' }};
+    S.set('channel', 'ops');
+    await mountSpace();
+    const afterSingleKeyErr = S.get('channel');
+
+    ROUTES['GET /stores/x0x%2Fgroup%2Fp2%2Fkv%2Fchannels/ch%2Fops'] = {{ _http_ok: true, ok: true, value: u8encode(JSON.stringify({{ name: 'ops', description: 'Ops' }})) }};
+    S.set('channel', 'ops');
+    await mountSpace();
+    const afterExistingRecovered = S.get('channel');
+
+    S.set('channel', 'gone-chan');
+    await mountSpace();
+    const afterRecoveryReset = S.get('channel');
+
+    console.log('RESULT ' + JSON.stringify({{
+        afterAuthoritative,
+        afterIndexErr,
+        afterKeysErr,
+        afterSingleKeyErr,
+        afterExistingRecovered,
+        afterRecoveryReset,
+    }}));
+}})().catch(e => {{ console.log('DRIVER_THREW ' + e); process.exit(4); }});
+"#,
+        DRIVER_PREAMBLE = DRIVER_PREAMBLE,
+    );
+    let (ok, stdout) = run_driver(&driver, "mount-space-reset");
+    assert!(ok, "node driver failed; stdout:\n{stdout}");
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with("RESULT "))
+        .unwrap_or_else(|| panic!("driver printed no RESULT; stdout:\n{stdout}"));
+    let r: serde_json::Value =
+        serde_json::from_str(line.trim_start_matches("RESULT ")).expect("RESULT json");
+    assert_eq!(r["afterAuthoritative"].as_str(), Some("general"));
+    assert_eq!(r["afterIndexErr"].as_str(), Some("keep-on-index-err"));
+    assert_eq!(r["afterKeysErr"].as_str(), Some("keep-on-keys-err"));
+    assert_eq!(r["afterSingleKeyErr"].as_str(), Some("ops"));
+    assert_eq!(r["afterExistingRecovered"].as_str(), Some("ops"));
+    assert_eq!(r["afterRecoveryReset"].as_str(), Some("general"));
 }
