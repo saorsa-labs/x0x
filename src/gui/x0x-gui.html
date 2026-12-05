@@ -712,6 +712,7 @@ const channelCache={};
 // #565: per-space channel-index load failures, shown in the chat header so a
 // failed read is never mistaken for "this space has no channels".
 const channelErrors={};
+const channelKeysIncomplete={};
 // Thread metadata cache: { msgId: { parent_msg_id, parent_text, reply_count, participants, topic } }
 const threadCache={};
 
@@ -1389,8 +1390,7 @@ function toggleSidebar(){
    ═══════════════════════════════════════════════════════════════════ */
 function getSpaceChannels(spaceId){
   if(channelCache[spaceId])return channelCache[spaceId];
-  // Default: just #general. Will be hydrated from KvStore.
-  return [{name:'general',description:'General discussion',creator:'',topic:getChannelTopic(spaceId,'general')}];
+  return defaultChannels(spaceId);
 }
 
 function getChannelTopic(spaceId,channelName){
@@ -1463,7 +1463,9 @@ async function createChannel(spaceId){
       return;
     }
   }
-  if(channels.some(c=>c&&c.name===name)){
+  const hadGeneral=channels.some(c=>c&&typeof c==='object'&&typeof c.name==='string'&&c.name.trim()==='general');
+  channels=withDefaultGeneral(spaceId,channels);
+  if(channels.some(c=>c.name===name)){
     channelModalError('A channel named #'+name+' already exists in this space.');
     return;
   }
@@ -1474,6 +1476,9 @@ async function createChannel(spaceId){
   if(!spacePageStoreCurrent(spaceId,st)){channelModalError(SPACE_POLICY_MOVED_AFTER_WRITE);return}
   // Best-effort per-channel key avoids LWW overwrite when two members create channels concurrently.
   api('/stores/'+encSeg(st.id)+'/'+encSeg('ch/'+name),{method:'PUT',body:JSON.stringify({value:u8encode(JSON.stringify(channel)),content_type:'application/json'})}).catch(()=>{});
+  if(!hadGeneral){
+    api('/stores/'+encSeg(st.id)+'/'+encSeg('ch/general'),{method:'PUT',body:JSON.stringify({value:u8encode(JSON.stringify(channels[0])),content_type:'application/json'})}).catch(()=>{});
+  }
   channelCache[spaceId]=channels;
   delete channelErrors[spaceId];
   document.querySelector('.modal-overlay').remove();
@@ -1529,14 +1534,16 @@ async function loadSpaceChannels(spaceId){
     channelCache[spaceId]=defaultChannels(spaceId);
     return channelCache[spaceId];
   }
-  if(kr&&kr._http_ok&&Array.isArray(kr.keys)){
-    const have=new Set(channels.map(c=>c&&c.name).filter(Boolean));
+  let keysComplete=!!(kr&&kr._http_ok&&Array.isArray(kr.keys));
+  if(keysComplete){
+    const have=new Set(channels.map(c=>c&&typeof c==='object'&&typeof c.name==='string'?c.name.trim():'').filter(Boolean));
     const chKeys=kr.keys.map(k=>typeof k==='string'?k:(k&&k.key)||'').filter(k=>k.startsWith('ch/'));
     const fetched=await Promise.all(chKeys.map(async ck=>{
       const cname=ck.slice(3);
       if(!cname||have.has(cname)||!/^[a-z0-9-]+$/.test(cname))return null;
       const cr=await api('/stores/'+encSeg(st.id)+'/'+encSeg(ck)).catch(()=>null);
-      if(cr&&cr._http_ok&&cr.value){
+      if(!cr||!cr._http_ok){keysComplete=false;return null}
+      if(cr.value){
         try{
           const parsed=JSON.parse(u8decode(cr.value));
           if(parsed&&typeof parsed.name==='string'&&/^[a-z0-9-]+$/.test(parsed.name))return parsed;
@@ -1553,8 +1560,10 @@ async function loadSpaceChannels(spaceId){
       if(parsed&&!have.has(parsed.name)){channels.push(parsed);have.add(parsed.name)}
     });
   }
+  if(keysComplete)delete channelKeysIncomplete[spaceId];
+  else channelKeysIncomplete[spaceId]=true;
   delete channelErrors[spaceId];
-  channelCache[spaceId]=channels.length?channels:defaultChannels(spaceId);
+  channelCache[spaceId]=withDefaultGeneral(spaceId,channels);
   return channelCache[spaceId];
 }
 
@@ -1562,6 +1571,28 @@ async function loadSpaceChannels(spaceId){
 /// when no index has ever been written.
 function defaultChannels(spaceId){
   return [{name:'general',description:'General discussion',creator:'',topic:getChannelTopic(spaceId,'general')}];
+}
+
+function withDefaultGeneral(spaceId,channels){
+  const seen=new Set();
+  const rest=[];
+  let general=null;
+  const fallback=defaultChannels(spaceId)[0];
+  if(Array.isArray(channels)){
+    for(const c of channels){
+      if(!c||typeof c!=='object'||typeof c.name!=='string')continue;
+      const nm=c.name.trim();
+      if(!nm)continue;
+      if(seen.has(nm))continue;
+      seen.add(nm);
+      if(nm==='general'){
+        general={...fallback,...c,name:'general',description:typeof c.description==='string'?c.description:fallback.description,topic:fallback.topic};
+      }else{
+        rest.push(c.name===nm?c:{...c,name:nm});
+      }
+    }
+  }
+  return [general||fallback,...rest];
 }
 
 
@@ -2722,8 +2753,10 @@ async function mountSpace(){
     currentSpaceMembers[sid]=map;
   }
   if(currentSpaceConfidentiality!=='signed_public'){
-    await loadSpaceChannels(sid);
+    const loaded=await loadSpaceChannels(sid);
     if(stale())return;
+    const curChan=S.get('channel')||'general';
+    if(!channelErrors[sid]&&!channelKeysIncomplete[sid]&&!loaded.some(c=>c.name===curChan))S.set('channel','general');
   }
   renderSidebar();
   if(signedPublicPollTimer){clearInterval(signedPublicPollTimer);signedPublicPollTimer=null}
