@@ -40,6 +40,37 @@ fn read_api_token_in(data_dir: &std::path::Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns `true` when `url` targets a loopback host (`127.0.0.0/8`, `::1`, `localhost`).
+pub(crate) fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(&host)
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
+}
+
+/// Build an HTTP client that bypasses ambient HTTP proxies for loopback targets
+/// so local bearer tokens never leave the machine and sandboxed agent shells
+/// can reach `127.0.0.1` even when `HTTP_PROXY` is set.
+pub(crate) fn build_http_client(
+    base_url: &str,
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client> {
+    let builder = if is_loopback_url(base_url) {
+        builder.no_proxy()
+    } else {
+        builder
+    };
+    builder.build().map_err(Into::into)
+}
+
 impl DaemonClient {
     /// Create a new client, discovering the daemon address and API token.
     ///
@@ -66,10 +97,11 @@ impl DaemonClient {
             .filter(|t| !t.is_empty())
             .or_else(|| read_api_token_in(&data_dir.join(&dir_name)));
 
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .build()
-            .context("failed to create HTTP client")?;
+        let client = build_http_client(
+            &base_url,
+            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+        )
+        .context("failed to create HTTP client")?;
 
         Ok(Self {
             client,
@@ -318,11 +350,12 @@ impl DaemonClient {
             // request timeout; clearing a Request timeout would still inherit
             // the normal client's 30-second default. Connection setup remains
             // bounded. The server owns eligibility, holds and cancellation.
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(30))
-                .build()
-                .context("failed to create upgrade HTTP client")?
-                .post(format!("{}{}", self.base_url, path))
+            build_http_client(
+                &self.base_url,
+                reqwest::Client::builder().connect_timeout(Duration::from_secs(30)),
+            )
+            .context("failed to create upgrade HTTP client")?
+            .post(format!("{}{}", self.base_url, path))
         } else {
             self.client
                 .post(format!("{}{}", self.base_url, path))
@@ -1050,6 +1083,18 @@ mod tests {
     fn print_value_text_array() {
         let val = serde_json::json!([{"a": 1}, {"b": 2}]);
         print_value(OutputFormat::Text, &val);
+    }
+
+    #[test]
+    fn loopback_url_detection_handles_v4_v6_localhost_and_remote() {
+        assert!(is_loopback_url("http://127.0.0.1:12700"));
+        assert!(is_loopback_url("http://127.0.0.2:12700"));
+        assert!(is_loopback_url("http://localhost:12700"));
+        assert!(is_loopback_url("http://LOCALHOST:12700/health"));
+        assert!(is_loopback_url("http://[::1]:12700"));
+        assert!(!is_loopback_url("http://192.168.1.1:12700"));
+        assert!(!is_loopback_url("https://example.com:12700"));
+        assert!(!is_loopback_url("not-a-url"));
     }
 
     #[test]

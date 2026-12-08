@@ -354,6 +354,21 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
         .as_ref()
         .and_then(|message| message.thread_parent.as_deref())
         .or(r.thread_parent.as_deref());
+    let mentions: &[String] = group_message
+        .as_ref()
+        .map(|message| message.mentions.as_slice())
+        .unwrap_or(&[]);
+    let rider_provenance = group_message
+        .as_ref()
+        .and_then(|message| message.rider_provenance.as_ref())
+        .map(|rp| {
+            serde_json::json!({
+                "sub_agent_id": rp.sub_agent_id,
+                "rider_token_id": rp.rider_token_id,
+                "scope": rp.scope,
+                "verified_at_ingest": true,
+            })
+        });
     let mut json = serde_json::json!({
         "id": row.id,
         "msg_id": msg_id,
@@ -370,6 +385,8 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
         "replace_key": r.replace_key,
         "thread_root": thread_root,
         "thread_parent": thread_parent,
+        "mentions": mentions,
+        "rider_provenance": rider_provenance,
     });
     if marker.is_some_and(|marker| fork_quarantined_at_ingest(marker, r.seen_at_ms)) {
         if let Some(obj) = json.as_object_mut() {
@@ -1502,6 +1519,104 @@ mod tests {
         assert_eq!(json["msg_id"], message.msg_id());
         assert_eq!(json["thread_root"], root);
         assert_eq!(json["thread_parent"], root);
+        assert_eq!(json["mentions"], serde_json::json!([]));
+        assert!(json["rider_provenance"].is_null());
+    }
+
+    #[test]
+    fn row_json_exposes_group_mentions_and_rider_provenance() {
+        let sub_id = "aa".repeat(32);
+        let mention_id = "bb".repeat(32);
+        let message = GroupPublicMessage {
+            group_id: "group-rider".to_string(),
+            state_hash_at_send: "state-1".to_string(),
+            revision_at_send: 1,
+            author_agent_id: "cc".repeat(32),
+            author_public_key: "dd".repeat(32),
+            author_user_id: None,
+            kind: GroupPublicMessageKind::Chat,
+            body: "hello from rider".to_string(),
+            timestamp: 99,
+            thread_root: None,
+            thread_parent: None,
+            mentions: vec![mention_id.clone()],
+            delegation_digest: None,
+            rider_provenance: Some(x0x::groups::RiderProvenance {
+                sub_agent_id: sub_id.clone(),
+                rider_token_id: 7,
+                rider_token_hash: "ee".repeat(32),
+                scope: "group-rider".to_string(),
+                delegation: x0x::groups::RiderDelegation {
+                    cert_b64: "Y2VydA==".to_string(),
+                    payload_b64: "cGF5bG9hZA==".to_string(),
+                    signature: "ff".repeat(32),
+                },
+            }),
+            signature: "sig-1".to_string(),
+        };
+        let artifact = serde_json::to_vec(&message).expect("serialize message");
+        let payload = message.body.as_bytes().to_vec();
+        let stored = StoredRecord {
+            id: 11,
+            record: HistoryRecord {
+                msg_id: HistoryRecord::compute_msg_id(Some(&artifact), &payload),
+                scope: Scope::Group(message.group_id.clone()),
+                author_agent: Some(message.author_agent_id.clone()),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 99,
+                seen_at_ms: 100,
+                direction: Direction::Outbound,
+                content_type: "text/plain".to_string(),
+                payload,
+                signed_artifact: Some(artifact),
+                signature: Some(vec![1]),
+                sig_context: Some("x0x.group.public-message.v3".to_string()),
+                provenance: Provenance::LocalSend,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+
+        let json = row_json(&stored, None);
+        assert_eq!(json["mentions"], serde_json::json!([mention_id]));
+        assert_eq!(json["rider_provenance"]["sub_agent_id"], sub_id);
+        assert_eq!(json["rider_provenance"]["rider_token_id"], 7);
+        assert_eq!(json["rider_provenance"]["scope"], "group-rider");
+        assert_eq!(json["rider_provenance"]["verified_at_ingest"], true);
+        assert!(json["rider_provenance"].get("rider_token_hash").is_none());
+        assert!(json["rider_provenance"].get("delegation").is_none());
+
+        let dm_stored = StoredRecord {
+            id: 12,
+            record: HistoryRecord {
+                msg_id: [2u8; 32],
+                scope: Scope::Dm("dd".repeat(32)),
+                author_agent: Some("cc".repeat(32)),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 101,
+                seen_at_ms: 101,
+                direction: Direction::Inbound,
+                content_type: "text/plain".to_string(),
+                payload: b"dm".to_vec(),
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+        let dm_json = row_json(&dm_stored, None);
+        assert_eq!(dm_json["mentions"], serde_json::json!([]));
+        assert!(dm_json["rider_provenance"].is_null());
     }
 
     #[test]
