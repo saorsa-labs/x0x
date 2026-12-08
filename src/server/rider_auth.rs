@@ -554,6 +554,7 @@ pub(super) struct RefreshLookup {
 #[derive(Debug)]
 pub(super) enum RotateRiderError {
     FamilyRevoked,
+    ConcurrentRotation,
     EnvelopeExhausted,
     ScopeWidening(String),
     GroupWidening(String),
@@ -942,14 +943,18 @@ impl RiderTokenStore {
     }
 
     /// Atomically rotate `family_id` into a new token with verified PoP
-    /// delegation, checking immutable ceilings, envelope, and rate limit.
+    /// delegation, verifying expected head under the same lock so concurrent
+    /// refreshes cannot double-rotate and accidentally trigger reuse revocation.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn rotate_family(
         &mut self,
         family_id: u64,
+        expected_head_id: u64,
+        expected_head_seq: u64,
         requested_groups: Vec<String>,
         requested_scopes: Vec<String>,
         ttl_secs: u64,
+        delegation_not_after: u64,
         delegation: crate::groups::RiderDelegation,
         now_unix: u64,
     ) -> Result<(String, RiderTokenRecord, u64), RotateRiderError> {
@@ -970,6 +975,9 @@ impl RiderTokenStore {
             .max_by_key(|r| r.token_id)
             .cloned()
             .ok_or(RotateRiderError::FamilyRevoked)?;
+        if head.token_id != expected_head_id || head.refresh_seq != expected_head_seq {
+            return Err(RotateRiderError::ConcurrentRotation);
+        }
 
         let envelope_cap = head
             .max_refresh_until
@@ -979,7 +987,6 @@ impl RiderTokenStore {
             return Err(RotateRiderError::EnvelopeExhausted);
         }
 
-        // Compare parsed group and scope sets against the immutable family ceiling.
         let allowed_groups: BTreeSet<&str> = head
             .effective_ceiling_groups()
             .iter()
@@ -1016,7 +1023,11 @@ impl RiderTokenStore {
         let prev_id = head.token_id;
         let new_expires = now_unix
             .saturating_add(ttl_secs.clamp(1, RIDER_MAX_TTL_SECS))
-            .min(envelope_cap);
+            .min(envelope_cap)
+            .min(delegation_not_after);
+        if new_expires <= now_unix {
+            return Err(RotateRiderError::EnvelopeExhausted);
+        }
 
         let new_record = RiderTokenRecord {
             token_id: new_id,
@@ -1113,6 +1124,16 @@ impl RiderTokenStore {
         };
         self.self_statuses.insert(token_id, status);
         Ok(status)
+    }
+
+    pub(super) fn family_exists(&self, sub_agent_id: &str, family_id: u64) -> bool {
+        self.records
+            .values()
+            .any(|r| r.sub_agent_id == sub_agent_id && r.effective_family_id() == family_id)
+    }
+
+    pub(super) fn record_by_id(&self, token_id: u64) -> Option<RiderTokenRecord> {
+        self.records.get(&token_id).cloned()
     }
 
     pub(super) fn self_status(&self, token_id: u64) -> Option<RiderSelfStatus> {
@@ -1870,9 +1891,12 @@ mod tests {
             store
                 .rotate_family(
                     rec1.effective_family_id(),
+                    rec1.token_id,
+                    rec1.refresh_seq,
                     vec!["g1".to_string(), "g3".to_string()],
                     vec![INBOX_READ_SCOPE.to_string()],
                     3_600,
+                    9_000,
                     del.clone(),
                     2_000,
                 )
@@ -1883,9 +1907,12 @@ mod tests {
             store
                 .rotate_family(
                     rec1.effective_family_id(),
+                    rec1.token_id,
+                    rec1.refresh_seq,
                     vec!["g1".to_string()],
                     vec![INBOX_READ_SCOPE.to_string(), DM_SEND_SCOPE.to_string()],
                     3_600,
+                    9_000,
                     del.clone(),
                     2_000,
                 )
@@ -1897,14 +1924,33 @@ mod tests {
         let (tok2, rec2, prev_id) = store
             .rotate_family(
                 rec1.effective_family_id(),
+                rec1.token_id,
+                rec1.refresh_seq,
                 vec!["g1".to_string()],
                 vec![INBOX_READ_SCOPE.to_string()],
                 3_600,
+                9_000,
                 del.clone(),
                 2_000,
             )
             .await
             .unwrap();
+        assert!(matches!(
+            store
+                .rotate_family(
+                    rec1.effective_family_id(),
+                    rec1.token_id,
+                    rec1.refresh_seq,
+                    vec!["g1".to_string()],
+                    vec![INBOX_READ_SCOPE.to_string()],
+                    3_600,
+                    9_000,
+                    del.clone(),
+                    2_000,
+                )
+                .await,
+            Err(RotateRiderError::ConcurrentRotation)
+        ));
         assert_eq!(prev_id, rec1.token_id);
         assert_eq!(rec2.refresh_seq, 1);
         assert_eq!(rec2.granted_at, 1_000);

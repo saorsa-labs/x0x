@@ -473,15 +473,36 @@ pub fn verify_rider_provenance(
     let payload = base64::engine::general_purpose::STANDARD
         .decode(&provenance.delegation.payload_b64)
         .map_err(|_| "delegation payload is not valid base64".to_string())?;
-    let claim = parse_rider_delegation_any(&payload)
-        .ok_or_else(|| "delegation payload does not parse".to_string())?;
-    if claim.sub_agent_id != provenance.sub_agent_id {
+    let (claim_sub, claim_daemon, claim_not_after, scope_authorized) =
+        if let Some(v2) = parse_rider_delegation_v2(&payload) {
+            let authorized = if scope.starts_with("dm:") {
+                v2.token_scopes.iter().any(|s| s == "dm:send")
+            } else {
+                v2.groups.iter().any(|s| s == scope)
+            };
+            (
+                v2.sub_agent_id,
+                v2.daemon_agent_id,
+                v2.not_after,
+                authorized,
+            )
+        } else if let Some(v1) = parse_rider_delegation(&payload) {
+            let authorized = v1.scopes.iter().any(|s| s == scope);
+            (
+                v1.sub_agent_id,
+                v1.daemon_agent_id,
+                v1.not_after,
+                authorized,
+            )
+        } else {
+            return Err("delegation payload does not parse".to_string());
+        };
+    if claim_sub != provenance.sub_agent_id {
         return Err("delegation subject differs from provenance".to_string());
     }
-    if claim.daemon_agent_id != author_agent_id {
+    if claim_daemon != author_agent_id {
         return Err(format!(
-            "delegation names daemon {daemon} but the message signer is {author_agent_id}",
-            daemon = claim.daemon_agent_id
+            "delegation names daemon {claim_daemon} but the message signer is {author_agent_id}"
         ));
     }
     let sig_bytes = hex::decode(&provenance.delegation.signature)
@@ -492,7 +513,7 @@ pub fn verify_rider_provenance(
         .map_err(|_| "certificate agent key does not parse".to_string())?;
     verify_with_ml_dsa(&agent_pub, &payload, &sig)
         .map_err(|_| "delegation is not signed by the sub-agent's key".to_string())?;
-    if now_unix >= claim.not_after {
+    if now_unix >= claim_not_after {
         return Err("delegation has expired".to_string());
     }
     // A signature-only `verify` does not check `not_after`.
@@ -502,8 +523,12 @@ pub fn verify_rider_provenance(
     if agent_revoked {
         return Err("sub-agent is revoked (ADR-0018)".to_string());
     }
-    if !claim.scopes.iter().any(|s| s == scope) {
-        return Err("target group is not in the delegation scopes".to_string());
+    if !scope_authorized {
+        return Err(if scope.starts_with("dm:") {
+            "delegation does not grant dm:send".to_string()
+        } else {
+            "target group is not in the delegation scopes".to_string()
+        });
     }
     Ok(certified_sub)
 }

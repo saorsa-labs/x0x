@@ -778,13 +778,18 @@ pub(in crate::server) async fn owner_riders_revoke(
             "token id must be a positive integer",
         );
     };
-    let revoked = state
-        .rider_tokens
-        .lock()
-        .await
-        .revoke(token_id, crate::server::rider_auth::unix_now_secs())
-        .await;
-    match revoked {
+    let now_unix = crate::server::rider_auth::unix_now_secs();
+    let family_revoke = {
+        let mut store = state.rider_tokens.lock().await;
+        match store.record_by_id(token_id) {
+            Some(rec) => store
+                .revoke_family(rec.effective_family_id(), now_unix)
+                .await
+                .map(|n| n > 0),
+            None => Ok(false),
+        }
+    };
+    match family_revoke {
         Ok(false) => api_error(StatusCode::NOT_FOUND, "unknown rider token id"),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -798,6 +803,52 @@ pub(in crate::server) async fn owner_riders_revoke(
                 "revoked": true,
             })),
         ),
+    }
+}
+
+/// `DELETE /owner/riders/:id/vetoes` — clear advisory peer-agent refresh vetoes
+/// for a rider token's family after owner review (A04, 8 Dec 2026).
+pub(in crate::server) async fn owner_riders_clear_vetoes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Path(token_id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !actor.is_durable_owner() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        );
+    }
+    if state.agent.identity().user_keypair().is_none() {
+        return owner_missing();
+    }
+    let Ok(token_id) = token_id.trim().parse::<u64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "token id must be a positive integer",
+        );
+    };
+    let record = state.rider_tokens.lock().await.record_by_id(token_id);
+    let Some(record) = record else {
+        return api_error(StatusCode::NOT_FOUND, "unknown rider token id");
+    };
+    let family_id = record.effective_family_id();
+    match state
+        .rider_inbox
+        .clear_vetoes(&record.sub_agent_id, family_id)
+    {
+        Ok(cleared) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "token_id": token_id,
+                "family_id": family_id,
+                "cleared": cleared,
+            })),
+        ),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

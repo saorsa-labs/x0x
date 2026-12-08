@@ -658,6 +658,9 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
     if is_legacy_mls_group_path(path) {
         return true;
     }
+    if path == "/owner/harnesses" || path.starts_with("/owner/harnesses/") {
+        return true;
+    }
     match *method {
         Method::POST => {
             matches!(
@@ -695,7 +698,11 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // DELETE /forwards/:local_addr removes the owner's persisted
         // forward. Session and rider tokens must not reach it. GET
         // /forwards stays readable.
-        Method::DELETE => is_sync_device_path(path) || is_forward_addr_path(path),
+        Method::DELETE => {
+            is_sync_device_path(path)
+                || is_forward_addr_path(path)
+                || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
+        }
         // ADR 0116 §3: the local history policy, with its counters and the
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.

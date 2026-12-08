@@ -1676,6 +1676,9 @@ pub(super) struct AppState {
     pub(super) rider_sse_counts: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,
     /// Lightweight internal wakeup channel for `/rider/events` SSE subscribers.
     pub(super) rider_wake_tx: tokio::sync::broadcast::Sender<()>,
+    /// Bundled in-process local harness wake registry (`harnesses.json`).
+    pub(super) harness_registry:
+        Arc<tokio::sync::Mutex<super::harness_supervisor::HarnessRegistry>>,
     /// Serializes ADR-0036 journal read-modify-write cycles performed
     /// by the ADR-0039 owner routes (review fix #5: issuance appends
     /// must not interleave).

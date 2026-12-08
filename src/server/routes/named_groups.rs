@@ -58701,6 +58701,12 @@ pub(in crate::server) mod tests {
             ),
             rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rider_wake_tx: tokio::sync::broadcast::channel(64).0,
+            harness_registry: Arc::new(tokio::sync::Mutex::new(
+                crate::server::harness_supervisor::HarnessRegistry::load(
+                    data_dir.join(crate::server::harness_supervisor::HARNESSES_FILE),
+                )
+                .await,
+            )),
             cert_journal_lock: tokio::sync::Mutex::new(()),
             exec_service,
             groups_diagnostics: Arc::new(x0x::groups::GroupsDiagnostics::new()),

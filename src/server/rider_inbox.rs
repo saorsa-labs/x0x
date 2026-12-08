@@ -190,10 +190,8 @@ impl RiderInboxStore {
             .query_map(params![sub_agent_id, lo, hi], |row| row.get::<_, String>(0))
             .map_err(|e| format!("query acked_msg_ids: {e}"))?;
         let mut set = HashSet::new();
-        for item in rows {
-            if let Ok(mid) = item {
-                set.insert(mid);
-            }
+        for mid in rows.flatten() {
+            set.insert(mid);
         }
         Ok(set)
     }
@@ -253,6 +251,26 @@ impl RiderInboxStore {
         Ok(())
     }
 
+    pub(super) fn veto_count_since(
+        &self,
+        vetoed_by: &str,
+        since_unix: u64,
+    ) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "rider_inbox mutex poisoned".to_string())?;
+        let since = i64::try_from(since_unix).unwrap_or(0);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM rider_vetoes WHERE vetoed_by = ?1 AND created_at_unix >= ?2",
+                params![vetoed_by, since],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("veto_count_since: {e}"))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     pub(super) fn has_veto(&self, sub_agent_id: &str, family_id: u64) -> Result<bool, String> {
         let conn = self
             .conn
@@ -299,10 +317,8 @@ impl RiderInboxStore {
             })
             .map_err(|e| format!("query list_vetoes: {e}"))?;
         let mut out = Vec::new();
-        for item in rows {
-            if let Ok(rec) = item {
-                out.push(rec);
-            }
+        for rec in rows.flatten() {
+            out.push(rec);
         }
         Ok(out)
     }

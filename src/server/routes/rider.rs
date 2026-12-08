@@ -166,13 +166,16 @@ fn row_id_u64(id: i64) -> u64 {
     u64::try_from(id).unwrap_or(0)
 }
 
+const MAX_VETOES_PER_CALLER_PER_HOUR: usize = 10;
+const MAX_SCAN_PAGES_PER_SCOPE: usize = 20;
+
 async fn visible_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
     after_id: u64,
     limit: usize,
     scope_filter: Option<&str>,
-) -> Result<(Vec<StoredRecord>, Option<u64>), String> {
+) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
     let Some(history) = state.agent.history() else {
         return Err("history store disabled".to_string());
     };
@@ -203,80 +206,153 @@ async fn visible_rows_for_rider(
     let store = Arc::clone(history.store());
     let per_scope_limit = limit.clamp(1, RIDER_HISTORY_MAX_LIMIT);
 
-    let (raw_rows, oldest_seen) = tokio::task::spawn_blocking(move || {
-        let mut collected: Vec<StoredRecord> = Vec::new();
-        let mut oldest: Option<u64> = None;
+    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
+        tokio::task::spawn_blocking(move || {
+            let mut collected: Vec<StoredRecord> = Vec::new();
+            let mut oldest: Option<u64> = None;
 
-        for scope in scopes {
-            let q = HistoryQuery {
-                scope: Some(scope),
-                scope_kind: None,
-                since_ms: Some(floor_ms),
-                until_ms: None,
-                limit: per_scope_limit,
-                before_id: None,
-            };
-            let rows = store.query(&q).map_err(|e| format!("history query: {e}"))?;
-            if let Some(last) = rows.last() {
-                let last_id = row_id_u64(last.id);
-                oldest = Some(oldest.map_or(last_id, |cur| cur.min(last_id)));
-            }
-            for row in rows {
-                if row_id_u64(row.id) > after_id {
-                    collected.push(row);
-                }
-            }
-        }
-
-        if dm_allowed {
-            let q = HistoryQuery {
-                scope: None,
-                scope_kind: Some(Scope::Dm(String::new()).kind()),
-                since_ms: Some(floor_ms),
-                until_ms: None,
-                limit: per_scope_limit,
-                before_id: None,
-            };
-            let rows = store
-                .query(&q)
-                .map_err(|e| format!("dm history query: {e}"))?;
-            for row in rows {
-                if row_id_u64(row.id) <= after_id {
-                    continue;
-                }
-                if let Some(env) = parse_rider_dm_envelope(&row.record.payload) {
-                    if env.target_sub_agent_id == sub_agent_id {
-                        collected.push(row);
+            for scope in scopes {
+                let is_dm_scope = matches!(scope, Scope::Dm(_));
+                let mut before_id: Option<i64> = None;
+                for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
+                    let q = HistoryQuery {
+                        scope: Some(scope.clone()),
+                        scope_kind: None,
+                        since_ms: Some(floor_ms),
+                        until_ms: None,
+                        limit: RIDER_HISTORY_MAX_LIMIT,
+                        before_id,
+                    };
+                    let rows = store.query(&q).map_err(|e| format!("history query: {e}"))?;
+                    if rows.is_empty() {
+                        break;
                     }
+                    let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+                    let page_last_id = rows.last().map(|r| r.id);
+                    if let Some(last_raw) = page_last_id {
+                        let last_u64 = row_id_u64(last_raw);
+                        if reached_end {
+                            oldest = Some(oldest.map_or(last_u64, |cur| cur.min(last_u64)));
+                        }
+                    }
+                    let mut hit_after = false;
+                    for row in rows {
+                        if row_id_u64(row.id) <= after_id {
+                            hit_after = true;
+                            continue;
+                        }
+                        if is_dm_scope {
+                            if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
+                                collected.push(row);
+                            }
+                        } else {
+                            collected.push(row);
+                        }
+                    }
+                    if reached_end || hit_after {
+                        break;
+                    }
+                    before_id = page_last_id;
                 }
             }
-        }
 
-        collected.sort_by_key(|r| r.id);
-        collected.dedup_by_key(|r| r.id);
-        if collected.len() > per_scope_limit {
-            collected.truncate(per_scope_limit);
-        }
-        Ok::<_, String>((collected, oldest))
-    })
-    .await
-    .map_err(|e| format!("join history query: {e}"))??;
+            if dm_allowed {
+                let mut before_id: Option<i64> = None;
+                for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
+                    let q = HistoryQuery {
+                        scope: None,
+                        scope_kind: Some(Scope::Dm(String::new()).kind()),
+                        since_ms: Some(floor_ms),
+                        until_ms: None,
+                        limit: RIDER_HISTORY_MAX_LIMIT,
+                        before_id,
+                    };
+                    let rows = store
+                        .query(&q)
+                        .map_err(|e| format!("dm history query: {e}"))?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+                    let page_last_id = rows.last().map(|r| r.id);
+                    let mut hit_after = false;
+                    for row in rows {
+                        if row_id_u64(row.id) <= after_id {
+                            hit_after = true;
+                            continue;
+                        }
+                        if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
+                            collected.push(row);
+                        }
+                    }
+                    if reached_end || hit_after {
+                        break;
+                    }
+                    before_id = page_last_id;
+                }
+            }
 
+            collected.sort_by_key(|r| r.id);
+            collected.dedup_by_key(|r| r.id);
+            let all_visible_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+            if collected.len() > per_scope_limit {
+                collected.truncate(per_scope_limit);
+            }
+            let batch_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+            Ok::<_, String>((collected, oldest, batch_max_id, all_visible_max_id))
+        })
+        .await
+        .map_err(|e| format!("join history query: {e}"))??;
+
+    let revocations = state.agent.revocation_records().await;
     let mut filtered = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
+        if matches!(row.record.scope, Scope::Dm(_)) {
+            if let Some(env) = parse_and_verify_rider_dm_envelope(&row, &record.sub_agent_id) {
+                let sender_revoked = revocations.iter().any(|rec| {
+                    rec.subject_kind() == "agent"
+                        && rec.subject_hex() == env.rider_provenance.sub_agent_id
+                });
+                if sender_revoked {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
         if !crate::server::delivery_gate::history_record_delivery_refused(state, &row.record).await
         {
             filtered.push(row);
         }
     }
-    Ok((filtered, oldest_seen))
+    Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
 }
 
-fn parse_rider_dm_envelope(payload: &[u8]) -> Option<RiderDmEnvelope> {
-    let env: RiderDmEnvelope = serde_json::from_slice(payload).ok()?;
+fn parse_and_verify_rider_dm_envelope(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+) -> Option<RiderDmEnvelope> {
+    let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload).ok()?;
     if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
         return None;
     }
+    if env.target_sub_agent_id != target_sub_agent_id {
+        return None;
+    }
+    let expected_scope = format!("dm:{target_sub_agent_id}");
+    if env.rider_provenance.scope != expected_scope {
+        return None;
+    }
+    let author_agent = row.record.author_agent.as_deref()?;
+    let sent_at_secs = u64::try_from(row.record.sent_at_ms.max(0)).unwrap_or(0) / 1_000;
+    x0x::groups::verify_rider_provenance(
+        &env.rider_provenance,
+        author_agent,
+        &expected_scope,
+        false,
+        sent_at_secs,
+    )
+    .ok()?;
     Some(env)
 }
 
@@ -320,7 +396,7 @@ async fn serialize_inbox_row(
         _ => None,
     };
     let dm_env = match &r.scope {
-        Scope::Dm(_) => parse_rider_dm_envelope(&r.payload),
+        Scope::Dm(_) => parse_and_verify_rider_dm_envelope(row, rider_sub_agent_id),
         _ => None,
     };
 
@@ -419,9 +495,19 @@ pub(in crate::server) async fn rider_inbox(
         Err(resp) => return resp,
     };
 
-    let cursor = match state.rider_inbox.get_cursor(&sub_agent_id) {
-        Ok(c) => c,
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    let inbox = Arc::clone(&state.rider_inbox);
+    let sub_for_cursor = sub_agent_id.clone();
+    let cursor = match tokio::task::spawn_blocking(move || inbox.get_cursor(&sub_for_cursor)).await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cursor task failed: {e}"),
+            )
+            .into_response();
+        }
     };
     let include_acked = params.include_acked.unwrap_or(false);
     let after_id = params
@@ -432,7 +518,7 @@ pub(in crate::server) async fn rider_inbox(
         .unwrap_or(RIDER_HISTORY_MAX_LIMIT)
         .clamp(1, RIDER_HISTORY_MAX_LIMIT);
 
-    let (rows, oldest_retained) =
+    let (rows, oldest_retained, _, _) =
         match visible_rows_for_rider(&state, &record, after_id, limit, params.scope.as_deref())
             .await
         {
@@ -448,10 +534,17 @@ pub(in crate::server) async fn rider_inbox(
         };
 
     let acked_ids = match (rows.first(), rows.last()) {
-        (Some(first), Some(last)) => state
-            .rider_inbox
-            .acked_msg_ids_in_range(&sub_agent_id, row_id_u64(first.id), row_id_u64(last.id))
-            .unwrap_or_default(),
+        (Some(first), Some(last)) => {
+            let inbox = Arc::clone(&state.rider_inbox);
+            let sub = sub_agent_id.clone();
+            let lo = row_id_u64(first.id);
+            let hi = row_id_u64(last.id);
+            tokio::task::spawn_blocking(move || inbox.acked_msg_ids_in_range(&sub, lo, hi))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default()
+        }
         _ => HashSet::new(),
     };
 
@@ -507,24 +600,42 @@ pub(in crate::server) async fn rider_inbox_ack(
     };
 
     let now_ms = x0x::dm::now_unix_ms();
-    let (visible, _) =
+    let (visible, _, _, all_visible_max_id) =
         match visible_rows_for_rider(&state, &record, 0, RIDER_HISTORY_MAX_LIMIT, None).await {
             Ok(v) => v,
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
-    let max_visible_id = visible.iter().map(|r| row_id_u64(r.id)).max().unwrap_or(0);
 
-    let mut cursor = match state.rider_inbox.get_cursor(&sub_agent_id) {
-        Ok(c) => c,
-        Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
-    };
+    let inbox = Arc::clone(&state.rider_inbox);
+    let sub_for_cursor = sub_agent_id.clone();
+    let mut cursor =
+        match tokio::task::spawn_blocking(move || inbox.get_cursor(&sub_for_cursor)).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("cursor task failed: {e}"),
+                )
+                .into_response();
+            }
+        };
     if let Some(requested_up_to) = req.up_to_id {
         // Clamp to the highest id visible inside this rider's grants so callers
         // cannot probe or skip past ungranted history ids.
-        let clamped = requested_up_to.min(max_visible_id);
-        match state.rider_inbox.ack_up_to(&sub_agent_id, clamped, now_ms) {
-            Ok(updated) => cursor = updated,
-            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        let clamped = requested_up_to.min(all_visible_max_id);
+        let inbox = Arc::clone(&state.rider_inbox);
+        let sub = sub_agent_id.clone();
+        match tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, clamped, now_ms)).await {
+            Ok(Ok(updated)) => cursor = updated,
+            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ack task failed: {e}"),
+                )
+                .into_response();
+            }
         }
     }
 
@@ -548,12 +659,18 @@ pub(in crate::server) async fn rider_inbox_ack(
                 matched.push((canonical, row_id_u64(row.id)));
             }
         }
-        match state
-            .rider_inbox
-            .ack_msg_ids(&sub_agent_id, &matched, now_ms)
-        {
-            Ok(n) => acked_count = n,
-            Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        let inbox = Arc::clone(&state.rider_inbox);
+        let sub = sub_agent_id.clone();
+        match tokio::task::spawn_blocking(move || inbox.ack_msg_ids(&sub, &matched, now_ms)).await {
+            Ok(Ok(n)) => acked_count = n,
+            Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("ack_msg_ids task failed: {e}"),
+                )
+                .into_response();
+            }
         }
     }
 
@@ -633,7 +750,15 @@ pub(in crate::server) async fn rider_events_sse(
         token_id,
     };
 
-    let initial_cursor = state.rider_inbox.get_cursor(&sub_agent_id).unwrap_or(0);
+    let initial_cursor = {
+        let inbox = Arc::clone(&state.rider_inbox);
+        let sub = sub_agent_id.clone();
+        tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(0)
+    };
     let mut high_water = params.after_id.unwrap_or(initial_cursor);
     let mut token_changes = state.rider_tokens.lock().await.subscribe_changes();
     let mut shutdown_rx = state.shutdown_notify.subscribe();
@@ -643,7 +768,7 @@ pub(in crate::server) async fn rider_events_sse(
     let stream = async_stream::stream! {
         let _guard = slot_guard;
         // Bounded initial replay strictly within granted scopes.
-        if let Ok((rows, _)) = visible_rows_for_rider(
+        if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
             &state_clone,
             &initial_record,
             high_water,
@@ -651,14 +776,21 @@ pub(in crate::server) async fn rider_events_sse(
             None,
         ).await {
             let acked = match (rows.first(), rows.last()) {
-                (Some(first), Some(last)) => state_clone
-                    .rider_inbox
-                    .acked_msg_ids_in_range(&sub_agent_id, row_id_u64(first.id), row_id_u64(last.id))
-                    .unwrap_or_default(),
+                (Some(first), Some(last)) => {
+                    let inbox = Arc::clone(&state_clone.rider_inbox);
+                    let sub = sub_agent_id.clone();
+                    let lo = row_id_u64(first.id);
+                    let hi = row_id_u64(last.id);
+                    tokio::task::spawn_blocking(move || inbox.acked_msg_ids_in_range(&sub, lo, hi))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .unwrap_or_default()
+                }
                 _ => HashSet::new(),
             };
+            high_water = high_water.max(batch_max_id);
             for row in rows {
-                high_water = high_water.max(row_id_u64(row.id));
                 let payload = serialize_inbox_row(
                     &state_clone,
                     &row,
@@ -692,8 +824,16 @@ pub(in crate::server) async fn rider_events_sse(
             let Ok(live_record) = resolve_live_rider_record(&state_clone, token_id, &sub_agent_id).await else {
                 break;
             };
-            let cursor = state_clone.rider_inbox.get_cursor(&sub_agent_id).unwrap_or(0);
-            if let Ok((rows, _)) = visible_rows_for_rider(
+            let cursor = {
+                let inbox = Arc::clone(&state_clone.rider_inbox);
+                let sub = sub_agent_id.clone();
+                tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .unwrap_or(0)
+            };
+            if let Ok((rows, _, batch_max_id, _)) = visible_rows_for_rider(
                 &state_clone,
                 &live_record,
                 high_water,
@@ -701,14 +841,21 @@ pub(in crate::server) async fn rider_events_sse(
                 None,
             ).await {
                 let acked = match (rows.first(), rows.last()) {
-                    (Some(first), Some(last)) => state_clone
-                        .rider_inbox
-                        .acked_msg_ids_in_range(&sub_agent_id, row_id_u64(first.id), row_id_u64(last.id))
-                        .unwrap_or_default(),
+                    (Some(first), Some(last)) => {
+                        let inbox = Arc::clone(&state_clone.rider_inbox);
+                        let sub = sub_agent_id.clone();
+                        let lo = row_id_u64(first.id);
+                        let hi = row_id_u64(last.id);
+                        tokio::task::spawn_blocking(move || inbox.acked_msg_ids_in_range(&sub, lo, hi))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .unwrap_or_default()
+                    }
                     _ => HashSet::new(),
                 };
+                high_water = high_water.max(batch_max_id);
                 for row in rows {
-                    high_water = high_water.max(row_id_u64(row.id));
                     let payload = serialize_inbox_row(
                         &state_clone,
                         &row,
@@ -799,15 +946,64 @@ pub(in crate::server) async fn rider_veto(
         )
         .into_response();
     }
+    let family_exists = state
+        .rider_tokens
+        .lock()
+        .await
+        .family_exists(&req.target_sub_agent_id, req.family_id);
+    if !family_exists {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "target rider family does not exist on this daemon",
+        )
+        .into_response();
+    }
     let now = unix_now_secs();
-    if let Err(e) = state.rider_inbox.record_veto(
-        &req.target_sub_agent_id,
-        req.family_id,
-        &sub_agent_id,
-        &req.reason,
-        now,
-    ) {
-        return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+    let inbox = Arc::clone(&state.rider_inbox);
+    let caller_sub = sub_agent_id.clone();
+    let cutoff = now.saturating_sub(3_600);
+    let recent_count = match tokio::task::spawn_blocking(move || {
+        inbox.veto_count_since(&caller_sub, cutoff)
+    })
+    .await
+    {
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("veto rate check failed: {e}"),
+            )
+            .into_response();
+        }
+    };
+    if recent_count >= MAX_VETOES_PER_CALLER_PER_HOUR {
+        return api_error_with_reason(
+            StatusCode::TOO_MANY_REQUESTS,
+            "peer veto rate limit exceeded",
+            "rate_limited",
+        )
+        .into_response();
+    }
+    let inbox = Arc::clone(&state.rider_inbox);
+    let target_sub = req.target_sub_agent_id.clone();
+    let family_id = req.family_id;
+    let caller_sub = sub_agent_id.clone();
+    let reason = req.reason.clone();
+    match tokio::task::spawn_blocking(move || {
+        inbox.record_veto(&target_sub, family_id, &caller_sub, &reason, now)
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("record_veto task failed: {e}"),
+            )
+            .into_response();
+        }
     }
     let _ = state.broadcast_tx.send(SseEvent {
         event_type: "rider:refresh_vetoed".to_string(),
@@ -886,11 +1082,16 @@ pub(in crate::server) async fn rider_refresh(
     }
 
     // Advisory peer-veto check: escalate to human owner if vetoed.
-    if state
-        .rider_inbox
-        .has_veto(&head.sub_agent_id, family_id)
-        .unwrap_or(false)
-    {
+    let has_veto = {
+        let inbox = Arc::clone(&state.rider_inbox);
+        let sub = head.sub_agent_id.clone();
+        tokio::task::spawn_blocking(move || inbox.has_veto(&sub, family_id))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false)
+    };
+    if has_veto {
         return api_error_with_reason(
             StatusCode::FORBIDDEN,
             "auto-refresh paused by peer anomaly veto; owner review required",
@@ -915,24 +1116,38 @@ pub(in crate::server) async fn rider_refresh(
     let requested_scopes = req.scopes.unwrap_or_else(|| head.scopes.clone());
     let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
 
-    let pop_result = verify_refresh_v2_pop(
-        &cert_b64,
-        &head.cert_digest,
-        &head.sub_agent_id,
-        &local_daemon_hex,
-        family_id,
-        lookup.presented.token_id,
-        head.refresh_seq,
-        &requested_groups,
-        &requested_scopes,
-        &req.delegation,
-        now,
-    );
-    let delegation = match pop_result {
-        Ok(del) => del,
+    let replayed_head_payload = lookup.was_rotated
+        && head
+            .delegation
+            .as_ref()
+            .is_some_and(|d| d.payload_b64 == req.delegation.payload_b64);
+    let min_prev_seq = if lookup.was_rotated {
+        lookup.presented.refresh_seq
+    } else {
+        head.refresh_seq
+    };
+    let pop_result = if replayed_head_payload {
+        Err("replayed rotated refresh delegation payload".to_string())
+    } else {
+        verify_refresh_v2_pop(
+            &cert_b64,
+            &head.cert_digest,
+            &head.sub_agent_id,
+            &local_daemon_hex,
+            family_id,
+            lookup.presented.token_id,
+            min_prev_seq,
+            &requested_groups,
+            &requested_scopes,
+            &req.delegation,
+            now,
+        )
+    };
+    let (delegation, delegation_not_after) = match pop_result {
+        Ok(pair) => pair,
         Err(reason) => {
-            // A rotated token presented with an invalid PoP triggers immediate
-            // family revocation and owner alert.
+            // A rotated token presented with an invalid or replayed PoP triggers
+            // immediate family revocation and owner alert.
             if lookup.was_rotated {
                 let _ = state
                     .rider_tokens
@@ -987,9 +1202,12 @@ pub(in crate::server) async fn rider_refresh(
         .await
         .rotate_family(
             family_id,
+            head.token_id,
+            head.refresh_seq,
             requested_groups,
             requested_scopes,
             ttl_secs,
+            delegation_not_after,
             delegation,
             now,
         )
@@ -1040,6 +1258,12 @@ pub(in crate::server) async fn rider_refresh(
             StatusCode::UNAUTHORIZED,
             "token family is revoked",
             "family_revoked",
+        )
+        .into_response(),
+        Err(RotateRiderError::ConcurrentRotation) => api_error_with_reason(
+            StatusCode::CONFLICT,
+            "rider token family was concurrently rotated; retry with current head",
+            "concurrent_rotation",
         )
         .into_response(),
         Err(RotateRiderError::EnvelopeExhausted) => api_error_with_reason(
@@ -1093,7 +1317,7 @@ fn verify_refresh_v2_pop(
     requested_scopes: &[String],
     wire: &RiderDelegationWire,
     now_unix: u64,
-) -> Result<x0x::groups::RiderDelegation, String> {
+) -> Result<(x0x::groups::RiderDelegation, u64), String> {
     let cert_bytes = BASE64
         .decode(cert_b64)
         .map_err(|_| "stored certificate is invalid base64".to_string())?;
@@ -1153,11 +1377,14 @@ fn verify_refresh_v2_pop(
     ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(&pub_key, &payload, &sig)
         .map_err(|_| "delegation v2 signature verification failed".to_string())?;
 
-    Ok(x0x::groups::RiderDelegation {
-        cert_b64: cert_b64.to_string(),
-        payload_b64: wire.payload_b64.clone(),
-        signature: wire.signature.clone(),
-    })
+    Ok((
+        x0x::groups::RiderDelegation {
+            cert_b64: cert_b64.to_string(),
+            payload_b64: wire.payload_b64.clone(),
+            signature: wire.signature.clone(),
+        },
+        claim.not_after,
+    ))
 }
 
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
@@ -1202,6 +1429,21 @@ pub(in crate::server) async fn rider_dm_send(
         scope: format!("dm:{}", req.target_sub_agent_id),
         delegation,
     };
+    let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+    if let Err(reason) = x0x::groups::verify_rider_provenance(
+        &provenance,
+        &local_daemon_hex,
+        &provenance.scope,
+        false,
+        unix_now_secs(),
+    ) {
+        return api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            format!("rider delegation does not authorize dm:send: {reason}"),
+            "delegation_dm_denied",
+        )
+        .into_response();
+    }
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
@@ -1347,28 +1589,96 @@ mod tests {
     }
 
     #[test]
-    fn rider_dm_envelope_roundtrips_and_rejects_plain_text() {
+    fn rider_dm_envelope_verifies_cryptographic_provenance_and_rejects_forgeries() {
+        let owner = x0x::identity::UserKeypair::generate().unwrap();
+        let sender_sub = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_daemon = x0x::identity::AgentKeypair::generate().unwrap();
+        let other_daemon = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_sub_hex = hex::encode(sender_sub.agent_id().as_bytes());
+        let sender_daemon_hex = hex::encode(sender_daemon.agent_id().as_bytes());
+        let other_daemon_hex = hex::encode(other_daemon.agent_id().as_bytes());
+        let target_sub_hex = "aa".repeat(32);
+
+        let cert = x0x::identity::AgentCertificate::issue(&owner, &sender_sub).unwrap();
+        let cert_b64 = BASE64.encode(cert.to_storage_bytes().unwrap());
+        let now = unix_now_secs();
+        let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+            &sender_sub,
+            &sender_daemon_hex,
+            &["g1".to_string()],
+            &["inbox:read".to_string(), "dm:send".to_string()],
+            1,
+            0,
+            0,
+            now + 3_600,
+        )
+        .unwrap();
+
         let env = RiderDmEnvelope {
             version: RIDER_DM_ENVELOPE_VERSION,
             content_type: RIDER_DM_CONTENT_TYPE.to_string(),
-            target_sub_agent_id: "aa".repeat(32),
-            body: "hello rider".to_string(),
+            target_sub_agent_id: target_sub_hex.clone(),
+            body: "hello verified rider".to_string(),
             rider_provenance: x0x::groups::RiderProvenance {
-                sub_agent_id: "bb".repeat(32),
+                sub_agent_id: sender_sub_hex.clone(),
                 rider_token_id: 4,
                 rider_token_hash: "cc".repeat(32),
-                scope: format!("dm:{}", "aa".repeat(32)),
+                scope: format!("dm:{target_sub_hex}"),
                 delegation: x0x::groups::RiderDelegation {
-                    cert_b64: "Y2VydA==".to_string(),
-                    payload_b64: "cGF5".to_string(),
-                    signature: "dd".repeat(32),
+                    cert_b64,
+                    payload_b64,
+                    signature,
                 },
             },
         };
         let bytes = serde_json::to_vec(&env).unwrap();
-        let parsed = parse_rider_dm_envelope(&bytes).unwrap();
-        assert_eq!(parsed.target_sub_agent_id, "aa".repeat(32));
-        assert_eq!(parsed.body, "hello rider");
-        assert!(parse_rider_dm_envelope(b"owner private dm text").is_none());
+
+        let make_row = |payload: Vec<u8>, author: Option<String>| StoredRecord {
+            id: 42,
+            record: x0x::history::HistoryRecord {
+                msg_id: [1u8; 32],
+                scope: Scope::Dm(sender_daemon_hex.clone()),
+                author_agent: author,
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: i64::try_from(now * 1_000).unwrap(),
+                seen_at_ms: i64::try_from(now * 1_000).unwrap(),
+                direction: x0x::history::Direction::Inbound,
+                content_type: "application/json".to_string(),
+                payload,
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: x0x::history::Provenance::VerifiedEnvelope,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+
+        // Authentic v2-delegated rider DM verifies for the addressed rider.
+        let valid_row = make_row(bytes.clone(), Some(sender_daemon_hex.clone()));
+        let parsed = parse_and_verify_rider_dm_envelope(&valid_row, &target_sub_hex).unwrap();
+        assert_eq!(parsed.body, "hello verified rider");
+
+        // Another rider on the same daemon cannot see it.
+        assert!(parse_and_verify_rider_dm_envelope(&valid_row, &"bb".repeat(32)).is_none());
+
+        // Plain owner DM is never exposed to riders.
+        let owner_dm = make_row(
+            b"owner private dm".to_vec(),
+            Some(sender_daemon_hex.clone()),
+        );
+        assert!(parse_and_verify_rider_dm_envelope(&owner_dm, &target_sub_hex).is_none());
+
+        // Forged envelope sent by a different daemon fails delegation verification.
+        let spoofed_daemon_row = make_row(bytes.clone(), Some(other_daemon_hex));
+        assert!(parse_and_verify_rider_dm_envelope(&spoofed_daemon_row, &target_sub_hex).is_none());
+
+        // Missing author_agent fails closed.
+        let missing_author_row = make_row(bytes, None);
+        assert!(parse_and_verify_rider_dm_envelope(&missing_author_row, &target_sub_hex).is_none());
     }
 }
