@@ -175,13 +175,13 @@ impl TaskListStorage {
                         ))
                     })?;
                 if sidecar.version != OWNERSHIP_SIDECAR_VERSION {
-                    return Err(crate::crdt::error::CrdtError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "unsupported task ownership sidecar version {}",
-                            sidecar.version
-                        ),
-                    )));
+                    tracing::warn!(
+                        list_id = %list_id,
+                        found_version = sidecar.version,
+                        expected_version = OWNERSHIP_SIDECAR_VERSION,
+                        "ignoring stale task ownership sidecar version; ownership will re-sync from peers"
+                    );
+                    return Ok(());
                 }
                 let mut parsed = HashMap::new();
                 for (tid_hex, chain) in sidecar.transfers {
@@ -952,21 +952,13 @@ mod tests {
 
         // Prefix extension: A -> B -> C always beats prefix A -> B.
         let chain_abc = reloaded.ownership_transfers_map().get(&t1).unwrap();
-        let roster = std::collections::HashSet::from([id_a, id_b, id_c, id_x]);
-        let merged_prefix = crate::crdt::merge_ownership_chains(
-            &list_id,
-            &t1,
-            id_a,
-            &chain_abc[..1],
-            chain_abc,
-            Some(&roster),
-        );
+        let merged_prefix =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &chain_abc[..1], chain_abc);
         assert_eq!(merged_prefix, *chain_abc);
 
-        // Finality against equivocating former owner: after A -> B -> C settles
-        // (2 distinct signers {A, B}), former owner A CANNOT roll it back with a
-        // solo equivocation A -> X even if X sorts lower than B AND is backdated
-        // to t=1.
+        // Finality against solo equivocating former owner: after A -> B -> C
+        // settles (2 distinct signers {A, B}), solo former owner A CANNOT roll
+        // it back with A -> X even if X sorts lower than B AND is backdated to t=1.
         let rollback_target = if id_x.as_bytes() < id_b.as_bytes() {
             id_x
         } else {
@@ -983,74 +975,77 @@ mod tests {
             1,
         )
         .unwrap()];
-        let m1 = crate::crdt::merge_ownership_chains(
-            &list_id,
-            &t1,
-            id_a,
-            chain_abc,
-            &rollback_attempt,
-            Some(&roster),
-        );
-        let m2 = crate::crdt::merge_ownership_chains(
-            &list_id,
-            &t1,
-            id_a,
-            &rollback_attempt,
-            chain_abc,
-            Some(&roster),
-        );
+        let m1 =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, chain_abc, &rollback_attempt);
+        let m2 =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &rollback_attempt, chain_abc);
+        let m_cold = crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &[], chain_abc);
         assert_eq!(
             m1, *chain_abc,
             "former owner solo equivocation must not roll back settled A -> B -> C"
         );
-        assert_eq!(m1, m2, "merge_ownership_chains must be commutative");
+        assert_eq!(
+            m1, m2,
+            "merge_ownership_chains must be strictly commutative (lagging replica on AX converges to ABC)"
+        );
+        assert_eq!(
+            m_cold, *chain_abc,
+            "cold replica with empty local state converges to ABC"
+        );
 
-        // Membership churn immunity: once B leaves the group after A -> B -> C
-        // settled, A -> B -> C remains valid locally and CANNOT be rolled back
-        // by A -> X, AND C can still extend to A -> B -> C -> X!
+        // Membership churn round-trip: save A -> B -> C, B leaves the group,
+        // reload into a replica whose active roster excludes B, verify ABC
+        // survives restart AND lagging/cold replicas converge identically, AND
+        // C can still transfer onward to X!
         let roster_without_b = std::collections::HashSet::from([id_a, id_c, id_x]);
-        let after_churn = crate::crdt::merge_ownership_chains(
-            &list_id,
-            &t1,
-            id_a,
-            chain_abc,
-            &rollback_attempt,
-            Some(&roster_without_b),
+        let mut post_churn_reloaded = storage.load_task_list(&list_id).await.unwrap();
+        post_churn_reloaded.set_authorized_agents(roster_without_b.clone());
+        post_churn_reloaded.load_verified_ownership_transfers(
+            post_churn_reloaded.ownership_transfers_map().clone(),
         );
         assert_eq!(
-            after_churn, *chain_abc,
-            "membership churn (B leaving) must not allow former owner A to roll back A -> B -> C"
+            post_churn_reloaded.owner_agent(&t1),
+            Some(id_c),
+            "settled A -> B -> C must survive save -> B leaves -> reload"
         );
+        // Lagging replica that saw A -> X first, with B already gone from roster,
+        // still converges to A -> B -> C when ABC arrives!
+        let mut lagging = create_test_list(list_id, "lagging");
+        lagging.set_authorized_agents(roster_without_b.clone());
+        lagging
+            .add_task(reloaded.get_task(&t1).unwrap().clone(), peer, 1)
+            .unwrap();
+        assert!(lagging.merge_remote_ownership_chains(vec![(t1, rollback_attempt.clone())]));
+        assert_eq!(lagging.owner_agent(&t1), Some(rollback_target));
+        assert!(lagging.merge_remote_ownership_chains(vec![(t1, chain_abc.clone())]));
+        assert_eq!(
+            lagging.owner_agent(&t1),
+            Some(id_c),
+            "lagging replica on AX must converge to ABC even after B left the roster"
+        );
+        // Cold pending replica receiving ABC BEFORE task t1 arrives, with B gone,
+        // still converges to C as soon as t1 lands!
+        let mut cold_pending = create_test_list(list_id, "cold-pending");
+        cold_pending.set_authorized_agents(roster_without_b);
+        let _ = cold_pending.merge_remote_ownership_chains(vec![(t1, chain_abc.clone())]);
+        cold_pending
+            .delta_upsert_task(reloaded.get_task(&t1).unwrap().clone(), peer, 1)
+            .unwrap();
+        assert_eq!(
+            cold_pending.owner_agent(&t1),
+            Some(id_c),
+            "pending chain arriving before TaskItem after churn must converge to C"
+        );
+        // Post-churn onward transfer C -> X succeeds.
         let sig_c = crate::gossip::SigningContext::from_keypair(&kp_c);
-        let c_to_x = crate::crdt::sign_ownership_transfer(
-            &sig_c,
-            &list_id,
-            &t1,
-            3,
-            crate::crdt::transfer_link_hash(&list_id, &t1, &chain_abc[1]),
-            id_c,
-            id_x,
-            4_000,
-        )
-        .unwrap();
-        let mut chain_abcx = chain_abc.clone();
-        chain_abcx.push(c_to_x);
-        let extended_after_churn = crate::crdt::merge_ownership_chains(
-            &list_id,
-            &t1,
-            id_a,
-            chain_abc,
-            &chain_abcx,
-            Some(&roster_without_b),
-        );
-        assert_eq!(
-            extended_after_churn, chain_abcx,
-            "post-churn extension C -> X must succeed even after intermediate owner B left"
-        );
+        post_churn_reloaded
+            .transfer_task_ownership(&t1, id_x, 4_000, &sig_c)
+            .unwrap();
+        assert_eq!(post_churn_reloaded.owner_agent(&t1), Some(id_x));
 
-        // Collusion boundary (documented in A12): two colluding roster members
-        // (A + X) can produce a 2-signer chain A -> X -> A that beats an
-        // un-progressed 1-signer chain A -> B.
+        // Collusion boundary (documented in A12): two colluding signers (A + X)
+        // can produce a 2-signer chain A -> X -> A that beats an un-progressed
+        // 1-signer chain A -> B.
         let collude_1 = crate::crdt::sign_ownership_transfer(
             &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_x, 2_000,
         )
@@ -1073,76 +1068,17 @@ mod tests {
             id_a,
             &chain_abc[..1],
             &colluding_2_signers,
-            Some(&roster),
         );
         assert_eq!(
             merged_collusion, colluding_2_signers,
-            "documented collusion bound: 2 distinct colluding roster signers beat 1-signer chain"
-        );
-
-        // Sybil-lengthening immunity: an un-admitted sybil key outside the group
-        // roster is rejected outright, so A cannot mint a multi-hop sybil fork.
-        let kp_sybil = crate::identity::AgentKeypair::generate().unwrap();
-        let sig_sybil = crate::gossip::SigningContext::from_keypair(&kp_sybil);
-        let id_sybil = kp_sybil.agent_id();
-        let sybil_hop1 = crate::crdt::sign_ownership_transfer(
-            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_sybil, 1,
-        )
-        .unwrap();
-        let sybil_h1_hash = crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_hop1);
-        let sybil_hop2 = crate::crdt::sign_ownership_transfer(
-            &sig_sybil,
-            &list_id,
-            &t1,
-            2,
-            sybil_h1_hash,
-            id_sybil,
-            id_x,
-            2,
-        )
-        .unwrap();
-        let sybil_h2_hash = crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_hop2);
-        let sybil_hop3 = crate::crdt::sign_ownership_transfer(
-            &sig_x,
-            &list_id,
-            &t1,
-            3,
-            sybil_h2_hash,
-            id_x,
-            id_c,
-            3,
-        )
-        .unwrap();
-        let sybil_fork = vec![sybil_hop1, sybil_hop2, sybil_hop3];
-        assert!(
-            crate::crdt::validate_ownership_chain(&list_id, &t1, id_a, &sybil_fork, Some(&roster))
-                .is_none(),
-            "sybil key outside group roster must be rejected"
-        );
-        assert_eq!(
-            crate::crdt::merge_ownership_chains(
-                &list_id,
-                &t1,
-                id_a,
-                chain_abc,
-                &sybil_fork,
-                Some(&roster),
-            ),
-            *chain_abc
+            "documented collusion bound: 2 distinct signers beat 1-signer chain"
         );
 
         // Broken prev_hash link is rejected outright.
         let mut tampered_chain = chain_abc.clone();
         tampered_chain[1].prev_hash = [0xFF; 32];
         assert!(
-            crate::crdt::validate_ownership_chain(
-                &list_id,
-                &t1,
-                id_a,
-                &tampered_chain,
-                Some(&roster),
-            )
-            .is_none(),
+            crate::crdt::validate_ownership_chain(&list_id, &t1, id_a, &tampered_chain).is_none(),
             "broken prev_hash link must fail validation"
         );
 
@@ -1174,8 +1110,7 @@ mod tests {
             cur_sig = next_sig;
         }
         assert!(
-            crate::crdt::validate_ownership_chain(&list_id, &t3, id_a, &overlong, Some(&roster))
-                .is_none(),
+            crate::crdt::validate_ownership_chain(&list_id, &t3, id_a, &overlong).is_none(),
             "chains exceeding MAX_OWNERSHIP_TRANSFERS must be rejected outright"
         );
     }

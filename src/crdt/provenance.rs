@@ -192,18 +192,19 @@ pub fn verify_ownership_transfer(
 /// Validate a contiguous, hash-chained ownership transfer chain starting from
 /// `created_by`.
 ///
-/// Fails closed (returns `None`) if the chain exceeds [`MAX_OWNERSHIP_TRANSFERS`],
-/// contains a self-transfer (`from_agent == to_agent`), has non-contiguous `seq`
-/// numbers, breaks `prev_hash` chaining, regresses in timestamp, names a
-/// `to_agent` outside `authorized_roster` (when provided), or contains any
-/// invalid ML-DSA-65 signature.
+/// Pure function of `(scope, task_id, created_by, chain)` — never depends on
+/// local state or mutable group membership so every replica agrees on validity
+/// across cold joins, restarts, and membership churn. Fails closed (`None`) if
+/// the chain exceeds [`MAX_OWNERSHIP_TRANSFERS`], contains a self-transfer
+/// (`from_agent == to_agent`), has non-contiguous `seq` numbers, breaks
+/// `prev_hash` chaining, regresses in timestamp, or contains any invalid
+/// ML-DSA-65 signature.
 #[must_use]
 pub fn validate_ownership_chain(
     scope: &TaskListId,
     task_id: &TaskId,
     created_by: AgentId,
     chain: &[TaskOwnershipTransfer],
-    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Option<Vec<TaskOwnershipTransfer>> {
     if chain.len() > MAX_OWNERSHIP_TRANSFERS {
         return None;
@@ -217,7 +218,6 @@ pub fn validate_ownership_chain(
         if tr.seq != expected_seq
             || tr.from_agent == tr.to_agent
             || tr.transferred_at_ms < prev_ts
-            || authorized_roster.is_some_and(|r| !r.contains(&tr.to_agent))
             || !verify_ownership_transfer(scope, task_id, tr, &cur_owner, &expected_prev)
         {
             return None;
@@ -240,13 +240,9 @@ pub fn validate_ownership_chain_unanchored(
     scope: &TaskListId,
     task_id: &TaskId,
     chain: &[TaskOwnershipTransfer],
-    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Option<Vec<TaskOwnershipTransfer>> {
     let first = chain.first()?;
-    if authorized_roster.is_some_and(|r| !r.contains(&first.from_agent)) {
-        return None;
-    }
-    validate_ownership_chain(scope, task_id, first.from_agent, chain, authorized_roster)
+    validate_ownership_chain(scope, task_id, first.from_agent, chain)
 }
 
 fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
@@ -258,28 +254,30 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
 }
 
 /// Deterministically merge two ownership transfer chains into a convergent
-/// join-semilattice with finality against a solo equivocating former owner:
+/// join-semilattice:
 ///
-/// 1. `local` is validated purely cryptographically (without re-checking
-///    `authorized_roster`), so membership churn (e.g. an intermediate owner `B`
-///    leaving the group after `A -> B -> C` settled) never invalidates or rolls
-///    back an already-accepted local chain.
-/// 2. `remote` is validated cryptographically (rejecting over-long `> 64`,
-///    broken `prev_hash`, self-transfer, or invalid signatures outright). When
-///    `authorized_roster` is present, every hop in `remote` beyond the common
-///    prefix with `local` must name a `to_agent` in `authorized_roster`,
-///    blocking un-admitted sybil chains while allowing post-churn extensions of
-///    already-accepted chains (`A -> B -> C -> D` after `B` left).
-/// 3. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
+/// 1. Both inputs are validated purely cryptographically via
+///    [`validate_ownership_chain`] (no dependence on local state or mutable
+///    current roster), guaranteeing commutativity, associativity, idempotency,
+///    and full convergence across cold joins, restarts, and membership churn.
+/// 2. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
 ///    once a recipient has signed an onward handoff (`A -> B -> C`, 2 distinct
-///    signers), a solo former owner `A` (at most 1 distinct signer) cannot roll
-///    back the chain by key-grinding or backdating `A -> X`. (Note: finality
-///    holds against a solo former owner; `k >= 2` colluding roster members can
-///    produce a competing `k`-signer chain.)
-/// 4. At equal distinct-signer count, chains are ordered lexicographically by
+///    signers), a solo non-sybil former owner `A` (1 signer) cannot roll back
+///    the chain by key-grinding `to_agent` or backdating `A -> X`.
+/// 3. At equal distinct-signer count, chains are ordered lexicographically by
 ///    `Reverse((to_agent, signature))` at each hop: prefix extensions always
 ///    win (`Some > None`), and true equivocations at earliest fork index `k`
 ///    resolve deterministically without timestamps or post-fork bounce length.
+///
+/// ## Documented boundary (v0.62.0)
+///
+/// Honest local transfers (`TaskList::transfer_task_ownership`) and gossip
+/// transport admission (`{topic}/ownership`) are gated by the live group
+/// roster. Because chains do not yet embed historical group-epoch membership
+/// proofs, a malicious active roster member generating offline sybil keys (or
+/// `k >= 2` colluding members) can still construct a higher distinct-signer
+/// fork; full sybil resistance across arbitrary membership churn requires
+/// signed epoch commitments in a future protocol revision.
 #[must_use]
 pub fn merge_ownership_chains(
     scope: &TaskListId,
@@ -287,31 +285,9 @@ pub fn merge_ownership_chains(
     created_by: AgentId,
     local: &[TaskOwnershipTransfer],
     remote: &[TaskOwnershipTransfer],
-    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Vec<TaskOwnershipTransfer> {
-    let a = validate_ownership_chain(scope, task_id, created_by, local, None).unwrap_or_default();
-    let b = match validate_ownership_chain(scope, task_id, created_by, remote, None) {
-        Some(valid_b) => {
-            if let Some(roster) = authorized_roster {
-                let common_prefix = a
-                    .iter()
-                    .zip(valid_b.iter())
-                    .take_while(|(ta, tb)| ta == tb)
-                    .count();
-                if valid_b[common_prefix..]
-                    .iter()
-                    .all(|tr| roster.contains(&tr.to_agent))
-                {
-                    valid_b
-                } else {
-                    Vec::new()
-                }
-            } else {
-                valid_b
-            }
-        }
-        None => Vec::new(),
-    };
+    let a = validate_ownership_chain(scope, task_id, created_by, local).unwrap_or_default();
+    let b = validate_ownership_chain(scope, task_id, created_by, remote).unwrap_or_default();
     if b.is_empty() {
         return a;
     }

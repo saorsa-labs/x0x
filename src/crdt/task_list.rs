@@ -603,8 +603,6 @@ impl TaskList {
         chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
     ) -> bool {
         let scope = self.id;
-        let roster = self.authorized_agents.clone();
-        let roster_ref = roster.as_deref();
         let mut changed = false;
         for (task_id, remote_chain) in chains {
             if remote_chain.is_empty() {
@@ -617,20 +615,14 @@ impl TaskList {
                     .get(&task_id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let merged = merge_ownership_chains(
-                    &scope,
-                    &task_id,
-                    created_by,
-                    local,
-                    &remote_chain,
-                    roster_ref,
-                );
+                let merged =
+                    merge_ownership_chains(&scope, &task_id, created_by, local, &remote_chain);
                 if !merged.is_empty() && merged.as_slice() != local {
                     self.ownership_transfers.insert(task_id, merged);
                     changed = true;
                 }
             } else if let Some(valid) =
-                validate_ownership_chain_unanchored(&scope, &task_id, &remote_chain, roster_ref)
+                validate_ownership_chain_unanchored(&scope, &task_id, &remote_chain)
             {
                 let root = valid[0].from_agent;
                 if !self.pending_ownership.contains_key(&task_id) {
@@ -648,9 +640,7 @@ impl TaskList {
                     .iter_mut()
                     .find(|c| c.first().map(|t| t.from_agent) == Some(root))
                 {
-                    *existing = merge_ownership_chains(
-                        &scope, &task_id, root, existing, &valid, roster_ref,
-                    );
+                    *existing = merge_ownership_chains(&scope, &task_id, root, existing, &valid);
                 } else {
                     if candidates.len() >= MAX_PENDING_CHAINS_PER_TASK {
                         candidates.remove(0);
@@ -693,8 +683,6 @@ impl TaskList {
         loaded: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
     ) {
         let scope = self.id;
-        let roster = self.authorized_agents.clone();
-        let roster_ref = roster.as_deref();
         for (task_id, remote_chain) in loaded {
             if let Some(task) = self.task_data.get(&task_id) {
                 let created_by = *task.created_by();
@@ -703,14 +691,8 @@ impl TaskList {
                     .get(&task_id)
                     .map(Vec::as_slice)
                     .unwrap_or(&[]);
-                let merged = merge_ownership_chains(
-                    &scope,
-                    &task_id,
-                    created_by,
-                    local,
-                    &remote_chain,
-                    roster_ref,
-                );
+                let merged =
+                    merge_ownership_chains(&scope, &task_id, created_by, local, &remote_chain);
                 if !merged.is_empty() {
                     self.ownership_transfers.insert(task_id, merged);
                 }
@@ -787,10 +769,10 @@ impl TaskList {
         )?;
         let mut candidate = existing.to_vec();
         candidate.push(transfer);
-        let validated = validate_ownership_chain(&self.id, task_id, created_by, &candidate, None)
+        let validated = validate_ownership_chain(&self.id, task_id, created_by, &candidate)
             .ok_or_else(|| {
-            CrdtError::Gossip("ownership transfer failed post-sign chain validation".into())
-        })?;
+                CrdtError::Gossip("ownership transfer failed post-sign chain validation".into())
+            })?;
         self.ownership_transfers.insert(*task_id, validated);
         self.version += 1;
         Ok(())
