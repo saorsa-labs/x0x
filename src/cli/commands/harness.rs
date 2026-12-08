@@ -340,6 +340,12 @@ impl RiderClient {
                     self.label
                 );
             }
+            if reason == "token_reuse_revoked" {
+                bail!(
+                    "rider token family revoked after superseded token reuse (for example, a dropped refresh response or stolen bearer) ({err}); run `x0x harness renew {}`",
+                    self.label
+                );
+            }
             bail!("POST /rider/refresh returned {status}: {err}");
         }
         let new_token = val["token"]

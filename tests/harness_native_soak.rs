@@ -219,9 +219,28 @@ async fn enrol_test_rider(
     (kp, sub_hex, token, token_id, family_id)
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "binds loopback sockets and runs a 40-round native harness soak against an isolated daemon"]
-async fn native_harness_end_to_end_soak_and_security_gates() {
+fn native_harness_end_to_end_soak_and_security_gates() {
+    // Debug builds of full daemon + QUIC + TreeKEM futures exceed the 2 MiB
+    // default thread stack on macOS; allocate a self-contained 16 MiB stack so
+    // the test runs directly without requiring `RUST_MIN_STACK`.
+    let handle = std::thread::Builder::new()
+        .name("harness-native-soak".to_string())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(16 * 1024 * 1024)
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(run_native_harness_soak());
+        })
+        .expect("spawn soak thread");
+    handle.join().expect("soak thread panicked");
+}
+
+async fn run_native_harness_soak() {
     let d = spawn_isolated_owned_daemon().await;
     let client = http_client();
 

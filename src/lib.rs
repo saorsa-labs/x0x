@@ -27821,7 +27821,7 @@ impl TaskListHandle {
         expected: Option<FenceToken>,
     ) -> error::Result<TaskMutationOutcome> {
         self.sync.ensure_durable().await.map_err(durability_err)?;
-        let (fence, delta, advisory) = {
+        let (fence, delta, ownership_chain, advisory) = {
             let mut list = self.sync.write().await;
             if let Some(expected) = expected {
                 let current = list.current_version();
@@ -27855,10 +27855,16 @@ impl TaskListHandle {
                 current_winner: winner,
             };
             let full_task = task.clone();
+            let ownership_chain = list
+                .ownership_transfers_map()
+                .get(&task_id)
+                .cloned()
+                .unwrap_or_default();
             let version = list.current_version();
             (
                 self.current_fence(version),
                 crdt::TaskListDelta::for_state_change(task_id, full_task, version),
+                ownership_chain,
                 advisory,
             )
         };
@@ -27870,6 +27876,15 @@ impl TaskListHandle {
         })?;
         if let Err(e) = self.sync.publish_delta(self.peer_id, delta).await {
             tracing::warn!("failed to publish transfer_task_ownership delta: {}", e);
+        }
+        if !ownership_chain.is_empty() {
+            if let Err(e) = self
+                .sync
+                .publish_ownership_transfers(self.peer_id, vec![(task_id, ownership_chain)])
+                .await
+            {
+                tracing::warn!("failed to publish ownership transfer chain: {}", e);
+            }
         }
         Ok(TaskMutationOutcome::Committed { fence, advisory })
     }

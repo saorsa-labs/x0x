@@ -155,38 +155,69 @@ pub fn verify_ownership_transfer(
     verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
 }
 
-/// Validate a contiguous ownership transfer chain starting from `created_by`
-/// (capped at [`MAX_OWNERSHIP_TRANSFERS`], enforcing monotonic timestamps).
+/// Validate a contiguous ownership transfer chain starting from `created_by`.
+///
+/// Fails closed (returns `None`) if the chain exceeds [`MAX_OWNERSHIP_TRANSFERS`],
+/// contains a self-transfer (`from_agent == to_agent`), has non-contiguous `seq`
+/// numbers, regresses in timestamp, or contains any invalid ML-DSA-65 signature.
 #[must_use]
 pub fn validate_ownership_chain(
     scope: &TaskListId,
     task_id: &TaskId,
     created_by: AgentId,
     chain: &[TaskOwnershipTransfer],
-) -> Vec<TaskOwnershipTransfer> {
-    let mut valid = Vec::new();
+) -> Option<Vec<TaskOwnershipTransfer>> {
+    if chain.len() > MAX_OWNERSHIP_TRANSFERS {
+        return None;
+    }
+    let mut valid = Vec::with_capacity(chain.len());
     let mut cur_owner = created_by;
     let mut prev_ts = 0u64;
-    for (idx, tr) in chain.iter().take(MAX_OWNERSHIP_TRANSFERS).enumerate() {
+    for (idx, tr) in chain.iter().enumerate() {
         let expected_seq = u64::try_from(idx).unwrap_or(0) + 1;
         if tr.seq != expected_seq
+            || tr.from_agent == tr.to_agent
             || tr.transferred_at_ms < prev_ts
             || !verify_ownership_transfer(scope, task_id, tr, &cur_owner)
         {
-            break;
+            return None;
         }
         cur_owner = tr.to_agent;
         prev_ts = tr.transferred_at_ms;
         valid.push(tr.clone());
     }
-    valid
+    Some(valid)
 }
 
-/// Deterministically merge two ownership transfer chains with finality:
-/// a longer valid chain strictly beats a shorter conflicting fork so a former
-/// owner cannot discard later handoffs by signing a backdated equivocation.
-/// Equal-length diverging chains tie-break by earliest fork timestamp, then
-/// `to_agent` bytes.
+/// Validate a non-empty ownership transfer chain internally (using
+/// `chain[0].from_agent` as the tentative root) before the corresponding
+/// `TaskItem` has arrived via delta sync. Before becoming active, callers MUST
+/// still anchor the chain against `task.created_by()` via
+/// [`validate_ownership_chain`].
+#[must_use]
+pub fn validate_ownership_chain_unanchored(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    chain: &[TaskOwnershipTransfer],
+) -> Option<Vec<TaskOwnershipTransfer>> {
+    let first = chain.first()?;
+    validate_ownership_chain(scope, task_id, first.from_agent, chain)
+}
+
+/// Deterministically merge two ownership transfer chains into a convergent
+/// join-semilattice:
+///
+/// 1. Invalid or over-long (`> MAX_OWNERSHIP_TRANSFERS`) chains are rejected
+///    outright (never truncated).
+/// 2. If one valid chain is a strict prefix of the other (normal non-equivocating
+///    handoffs `A -> B` extended to `A -> B -> C`), the extension always wins.
+/// 3. If the two valid chains diverge at an earliest index `k` (provable
+///    equivocation by the same `from_agent` at `seq = k + 1`), the winner is
+///    chosen solely at step `k` by `(to_agent.as_bytes(), signature)` ascending.
+///    Comparing strictly at fork step `k` without timestamps or post-fork length
+///    makes the merge immune to both sybil chain-lengthening and timestamp
+///    backdating, while forming a strict total order (commutative, associative,
+///    idempotent) across all replicas.
 #[must_use]
 pub fn merge_ownership_chains(
     scope: &TaskListId,
@@ -195,20 +226,21 @@ pub fn merge_ownership_chains(
     local: &[TaskOwnershipTransfer],
     remote: &[TaskOwnershipTransfer],
 ) -> Vec<TaskOwnershipTransfer> {
-    let a = validate_ownership_chain(scope, task_id, created_by, local);
-    let b = validate_ownership_chain(scope, task_id, created_by, remote);
-    if b.len() > a.len() {
-        return b;
-    }
-    if a.len() > b.len() {
+    let a = validate_ownership_chain(scope, task_id, created_by, local).unwrap_or_default();
+    let b = validate_ownership_chain(scope, task_id, created_by, remote).unwrap_or_default();
+    if b.is_empty() {
         return a;
+    }
+    if a.is_empty() {
+        return b;
     }
     for (ta, tb) in a.iter().zip(b.iter()) {
         if ta != tb {
             let cmp = ta
-                .transferred_at_ms
-                .cmp(&tb.transferred_at_ms)
-                .then_with(|| ta.to_agent.as_bytes().cmp(tb.to_agent.as_bytes()));
+                .to_agent
+                .as_bytes()
+                .cmp(tb.to_agent.as_bytes())
+                .then_with(|| ta.signature.as_slice().cmp(tb.signature.as_slice()));
             return if cmp == std::cmp::Ordering::Greater {
                 b
             } else {
@@ -216,7 +248,11 @@ pub fn merge_ownership_chains(
             };
         }
     }
-    a
+    if b.len() > a.len() {
+        b
+    } else {
+        a
+    }
 }
 
 /// The kind of operation an attestation covers. Determines the domain separator
