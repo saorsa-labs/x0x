@@ -498,6 +498,126 @@ enum Commands {
         #[command(subcommand)]
         sub: NamesSub,
     },
+    /// Manage and communicate between local AI agent harnesses bundled in x0x.
+    Harness {
+        #[command(subcommand)]
+        sub: HarnessSub,
+    },
+    /// Run a bundled stdio JSON-RPC 2.0 MCP server scoped to one enrolled harness rider.
+    Mcp {
+        /// Enrolled harness label whose rider token and keypair this MCP server uses.
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+    },
+}
+
+/// `x0x harness` sub-actions.
+#[derive(Subcommand)]
+enum HarnessSub {
+    /// Enrol a local AI harness (generates sub-agent key, mints v2 rider token, registers with x0xd supervisor).
+    Enrol {
+        /// Short harness label (e.g. claude, antigravity, gemini, grok).
+        label: String,
+        /// Target group id (defaults to the `harnesses` group, creating one if absent).
+        #[arg(long)]
+        group: Option<String>,
+        /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
+        #[arg(long)]
+        bin: Option<String>,
+        /// Working directory for headless wakes.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Rider token TTL in days (default: 30, max: 90).
+        #[arg(long, default_value_t = 30)]
+        ttl_days: u64,
+        /// Disable headless auto-wake for this harness.
+        #[arg(long)]
+        no_auto_wake: bool,
+        /// Allow cross-user messages to trigger headless auto-wake (OFF by default).
+        #[arg(long)]
+        allow_foreign_wake: bool,
+        /// Extra rider scopes to include in the delegation.
+        #[arg(long = "scope")]
+        scopes: Vec<String>,
+    },
+    /// Owner-signed renewal for a revoked or envelope-exhausted harness.
+    Renew {
+        label: String,
+        #[arg(long, default_value_t = 30)]
+        ttl_days: u64,
+    },
+    /// Unregister a harness from x0xd's supervisor and revoke its rider token family.
+    Remove { label: String },
+    /// List locally enrolled harnesses and known peers.
+    Who,
+    /// Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id.
+    Send {
+        /// Sender harness label.
+        #[arg(long = "as", value_name = "LABEL")]
+        from: String,
+        /// Override target group id.
+        #[arg(long)]
+        group: Option<String>,
+        /// Mark as an automated wake reply (`[auto]` single-hop loop guard).
+        #[arg(long)]
+        auto: bool,
+        /// Recipient label, `all`, or 64-hex sub_agent_id.
+        target: String,
+        /// Message text.
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+    },
+    /// Send an attributed rider direct message to a target harness on a daemon.
+    Dm {
+        /// Sender harness label.
+        #[arg(long = "as", value_name = "LABEL")]
+        from: String,
+        /// Destination daemon agent id (64-hex).
+        daemon_agent_id: String,
+        /// Destination rider sub_agent_id (64-hex).
+        target_sub_agent_id: String,
+        /// Message text.
+        #[arg(required = true, num_args = 1..)]
+        message: Vec<String>,
+    },
+    /// Read (and by default acknowledge) unread messages in a harness's scoped rider inbox.
+    Inbox {
+        /// Harness label.
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+        /// Do not advance the durable inbox cursor.
+        #[arg(long)]
+        peek: bool,
+        /// Maximum unread items to fetch (1..=200).
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Hook output mode: plain, claude, gemini, agy, grok.
+        #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
+        hook_format: String,
+    },
+    /// Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.
+    Refresh {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+    },
+    /// Record an advisory anomaly veto pausing auto-refresh for a peer rider family.
+    Veto {
+        /// Calling harness label.
+        #[arg(long = "as", value_name = "LABEL")]
+        from: String,
+        /// Target peer sub_agent_id (64-hex).
+        target_sub_agent_id: String,
+        /// Target token family id.
+        family_id: u64,
+        /// Closed-enum reason: anomalous_behavior, unexpected_scope, loop_detected, other.
+        reason: String,
+    },
+    /// Non-destructively merge `x0x harness inbox` hooks into local AI harness configs.
+    Setup {
+        /// Target harness: claude, antigravity, gemini, grok, or all.
+        #[arg(default_value = "all")]
+        target: String,
+    },
 }
 
 /// `x0x names` sub-actions.
@@ -2643,6 +2763,90 @@ async fn run(
                 return Ok(());
             }
         },
+        Commands::Mcp { label } => {
+            return commands::mcp::run_stdio(name, api, label).await;
+        }
+        Commands::Harness { sub } => match sub {
+            HarnessSub::Who => return commands::harness::who(name, format).await,
+            HarnessSub::Setup { target } => return commands::harness::setup(target),
+            HarnessSub::Send {
+                from,
+                group,
+                auto,
+                target,
+                message,
+            } => {
+                let text = message.join(" ");
+                return commands::harness::send(
+                    name,
+                    api,
+                    from,
+                    group.as_deref(),
+                    *auto,
+                    target,
+                    &text,
+                    format,
+                )
+                .await;
+            }
+            HarnessSub::Dm {
+                from,
+                daemon_agent_id,
+                target_sub_agent_id,
+                message,
+            } => {
+                let text = message.join(" ");
+                return commands::harness::dm(
+                    name,
+                    api,
+                    from,
+                    daemon_agent_id,
+                    target_sub_agent_id,
+                    &text,
+                    format,
+                )
+                .await;
+            }
+            HarnessSub::Inbox {
+                label,
+                peek,
+                limit,
+                hook_format,
+            } => {
+                return commands::harness::inbox(
+                    name,
+                    api,
+                    label,
+                    *peek,
+                    *limit,
+                    hook_format,
+                    format,
+                )
+                .await;
+            }
+            HarnessSub::Refresh { label } => {
+                return commands::harness::refresh(name, api, label, format).await;
+            }
+            HarnessSub::Veto {
+                from,
+                target_sub_agent_id,
+                family_id,
+                reason,
+            } => {
+                return commands::harness::veto(
+                    name,
+                    api,
+                    from,
+                    target_sub_agent_id,
+                    *family_id,
+                    reason,
+                    format,
+                )
+                .await;
+            }
+            // Owner-authenticated harness subcommands fall through to DaemonClient below.
+            HarnessSub::Enrol { .. } | HarnessSub::Renew { .. } | HarnessSub::Remove { .. } => {}
+        },
         _ => {}
     }
 
@@ -3904,7 +4108,41 @@ async fn run(
             };
             commands::onboard::run(&client, json, card).await
         }
+        Commands::Harness { sub } => match sub {
+            HarnessSub::Enrol {
+                label,
+                group,
+                bin,
+                cwd,
+                ttl_days,
+                no_auto_wake,
+                allow_foreign_wake,
+                scopes,
+            } => {
+                commands::harness::enrol(
+                    &client,
+                    name,
+                    &label,
+                    group.as_deref(),
+                    bin.as_deref(),
+                    cwd.as_deref(),
+                    ttl_days,
+                    !no_auto_wake,
+                    allow_foreign_wake,
+                    &scopes,
+                )
+                .await
+            }
+            HarnessSub::Renew { label, ttl_days } => {
+                commands::harness::renew(&client, name, &label, ttl_days).await
+            }
+            HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
+            _ => {
+                anyhow::bail!("harness subcommand dispatched earlier — dispatch table out of sync")
+            }
+        },
         Commands::Routes { .. }
+        | Commands::Mcp { .. }
         | Commands::Tree
         | Commands::Uninstall
         | Commands::Purge

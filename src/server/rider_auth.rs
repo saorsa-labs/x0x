@@ -892,6 +892,7 @@ impl RiderTokenStore {
     /// Validate a presented bearer token. `None` for unknown, expired,
     /// rotated, or revoked tokens — and for tokens whose bound certificate
     /// has expired.
+    #[cfg(test)]
     pub(super) fn validate(&self, token: &str, now_unix: u64) -> Option<ValidatedRider> {
         match self.validate_with_reuse(token, now_unix) {
             RiderValidateOutcome::Valid(v) => Some(v),
@@ -1146,6 +1147,7 @@ impl RiderTokenStore {
     /// everywhere and the caller reports failure (review fix #3:
     /// revocation is persist-or-fail, never fail-open across a
     /// restart).
+    #[cfg(test)]
     pub(super) async fn revoke(
         &mut self,
         token_id: u64,

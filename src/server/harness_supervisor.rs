@@ -414,14 +414,19 @@ async fn execute_headless_wake(
     if reply.is_empty() {
         return;
     }
-    if reply.len() > MAX_AUTO_REPLY_CHARS {
-        reply.truncate(MAX_AUTO_REPLY_CHARS.saturating_sub(16));
-        reply.push_str("\n...[truncated]");
+    if reply.chars().count() > MAX_AUTO_REPLY_CHARS {
+        let mut truncated: String = reply
+            .chars()
+            .take(MAX_AUTO_REPLY_CHARS.saturating_sub(16))
+            .collect();
+        truncated.push_str("\n...[truncated]");
+        reply = truncated;
     }
 
-    let _ = state
-        .rider_inbox
-        .ack_up_to(&entry.sub_agent_id, row_id, x0x::dm::now_unix_ms());
+    let inbox = Arc::clone(&state.rider_inbox);
+    let sub = entry.sub_agent_id.clone();
+    let now_ms = x0x::dm::now_unix_ms();
+    let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
 
     // Invoke `x0x harness send --as <label> --auto <sender> <reply>` using the
     // sibling `x0x` binary so the harness's own rider token posts the reply.
