@@ -128,7 +128,13 @@ By default, x0x identity keys are stored in:
 - `~/.x0x/user.key` (optional, opt-in)
 - `~/.x0x/agent.cert` (optional, only when user identity is configured)
 
-Named daemon instances can override identity paths internally, but the library defaults above remain the standard storage layout.
+A named instance keeps its keys in a sibling directory of the default one:
+
+- Named instance `alice`: `~/.x0x-alice/` (with `X0X_HOME` set, `.x0x-alice`
+  is next to the `X0X_HOME` directory)
+
+So each named instance has two directories: its keys in `~/.x0x-<name>/` and
+its data in the data directory `x0x-<name>/` (see above).
 
 ## PATH note
 
@@ -211,6 +217,27 @@ x0x --name alice health
 x0x --name bob status
 x0x instances
 ```
+
+Each named instance has **two** directories. Both belong to the identity:
+
+| Directory (Linux) | Contents |
+|---|---|
+| `~/.x0x-alice/` | Keys: `machine.key`, `agent.key`, and `agent.cert` if present |
+| `${XDG_DATA_HOME:-~/.local/share}/x0x-alice/` | Data: `api.port`, the API token, contacts, groups, stores, history |
+
+To back up, move or remove one instance:
+
+1. Stop it: `x0x stop --name alice`.
+2. Copy, move or delete **both** directories.
+
+If you delete only the data directory, the keys stay. The next
+`x0x start --name alice` starts with the **same** agent ID and empty data.
+To get a new agent ID, also delete the keys directory.
+
+`x0x purge` removes **all** instances on the machine: the default instance and
+every named instance, keys and data. It does not use `--name`, so
+`x0x --name alice purge` also removes `bob` and the default instance. To remove
+one instance, use the steps above.
 
 ## Next step
 
