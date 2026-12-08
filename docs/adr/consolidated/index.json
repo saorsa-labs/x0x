@@ -26,14 +26,14 @@
       "revision": 1,
       "path": "A03-r01-trust-permissions-sharing-and-revocation.md",
       "title": "Trust Permissions Sharing and Revocation",
-      "sha256": "deef0366a56a63af4a62793c65ed2c36022bbc15d4be13abd7000c628c30f77d"
+      "sha256": "28647d13374a2397345344f94d370c27b07110b417bdac8440b0f7d31a61d017"
     },
     {
       "id": "A04",
       "revision": 1,
       "path": "A04-r01-agent-attachment-and-inbound-events.md",
       "title": "Agent Attachment and Inbound Events",
-      "sha256": "b810de3be7293194a42da412a3aedd750518517f85e59ffe8a5c87140b60e6c4"
+      "sha256": "bac07da76769eb26654502657387c4ba17de24917321cb8a158bfa244359dfbc"
     },
     {
       "id": "A05",
@@ -82,7 +82,7 @@
       "revision": 1,
       "path": "A11-r01-local-api-applications-and-human-interface.md",
       "title": "Local API Applications and Human Interface",
-      "sha256": "e2932f06779c145317ba7203d9365373bdc48e6ec16a184098965bc57b936e5a"
+      "sha256": "de3ba3a8d36bbdd15acf3fa2c84b57f1cb390e50532438b88079afe511c9f664"
     },
     {
       "id": "A12",
