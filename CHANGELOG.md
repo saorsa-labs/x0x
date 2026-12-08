@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-08
+
+### Added
+
+- **Bundled multi-harness agent communications, silent PoP rider refresh, MCP server, and cross-user work sharing (#2301):**
+  - **Bundled `x0x harness` CLI & stdio MCP server (`src/cli/commands/harness.rs`, `src/cli/commands/mcp.rs`):** Adds `x0x harness setup|enrol|renew|remove|list|who|send|dm|inbox|ack|events|status|hook` with cross-process `refresh.lock` serialization, atomic setup, unified label validation, and TreeKEM KeyPackage admission, plus bundled stdio JSON-RPC 2.0 `x0x mcp --as <label>` (`x0x_who`, `x0x_inbox`, `x0x_ack`, `x0x_send`, `x0x_dm`, `x0x_status`, `x0x_veto`, `x0x_refresh`) — zero separate listener processes or external wrapper scripts.
+  - **In-process `x0xd` wake supervisor & scoped rider inbox/refresh/veto plane (`src/server/harness_supervisor.rs`, `src/server/routes/rider.rs`, `src/server/rider_inbox.rs`, `src/server/rider_auth.rs`):** Adds persistent SQLite per-rider inbox (`rider_inbox.db`), cursor acks, SSE stream (`/rider/events`), directory (`/rider/directory`), presence status (`/rider/status`), cryptographically authenticated rider DMs (`/rider/dm/send`), and `/owner/harnesses*` wake management (allowlisted binaries, `kill_on_drop`, `--` flag boundary, ack-after-send, foreign auto-wake OFF by default). Adds `x0x.rider-delegation.v2` silent ML-DSA-65 proof-of-possession auto-refresh (`POST /rider/refresh`) within immutable family ceilings, strict single-use rotation revoking the token family on superseded bearer reuse, and peer anomaly vetoes (`POST /rider/veto`, owner clear via `x0x owner riders clear-vetoes <id>` / `DELETE /owner/riders/:id/vetoes`). Keeps raw host-path `/files/*` rider-denied (403).
+  - **Cross-machine harness directory sync & encrypted private-group rider messaging (`src/owner_sync.rs`, `src/server/routes/named_groups.rs`):** Adds Owner Sync protocol v5 (`SyncKind::HarnessDirectory = 0x07`) to sync enrolled harness metadata across an owner's machines, and per-group TreeKEM `POST /groups/:id/secure/send` with ML-DSA-65 sender-daemon authentication (`x0x.group.secure-send.v1`) verified prior to decryption while `/secure/decrypt` remains rider-denied (403).
+  - **ADR-0040 task ownership transfers (`src/crdt/provenance.rs`, `src/crdt/task_list.rs`, `src/crdt/persistence.rs`, `src/crdt/sync.rs`):** Adds hash-chained (`prev_hash`) `x0x.task.transfer.v2` ownership transfers stored out-of-band in versioned `<id>.ownership.json` sidecars (v2) and replicated in chunked compact bincode frames (v2) over the additive TreeKEM-sealed `{topic}/ownership` side channel (keeping `TaskItem` and `TaskList` bincode snapshots 100% byte-identical to `v0.61.4`; signed historical group-epoch proofs tracked in #2300).
+  - **Onboarding docs & soak suite:** Updates `SKILL.md` and `docs/skill/owner.md` with initial human name/identity setup (`x0x user-id create` + `x0x profile set`) and bundled multi-harness workflows, amends consolidated ADRs `A02`, `A03`, `A04`, `A09`, `A11`, and `A12`, and adds `tests/harness_native_soak.rs` + `just harness-soak`.
+
 ## [0.61.4] - 2026-12-05
 
 ### Fixed
