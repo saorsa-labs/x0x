@@ -220,9 +220,13 @@ async fn call_list_tasks(
     state: &Arc<AppState>,
     id: &str,
 ) -> Result<(StatusCode, serde_json::Value)> {
-    let resp = list_tasks(State(Arc::clone(state)), Path(id.to_string()))
-        .await
-        .into_response();
+    let resp = list_tasks(
+        State(Arc::clone(state)),
+        Path(id.to_string()),
+        axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+    )
+    .await
+    .into_response();
     response_json(resp).await
 }
 

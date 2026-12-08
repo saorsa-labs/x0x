@@ -114,22 +114,23 @@ use routes::{
     recover_home_suite_sidecar_journals, recover_treekem_named_journals, reject_join_request,
     reject_unverified_direct_public_message, relay_diagnostics, remove_mls_member,
     remove_named_group_member, replay_pending_causal_approvals, requester_offer_step,
-    restore_treekem_groups, revoke_contact, rider_dm_send, rider_events_sse, rider_inbox,
-    rider_inbox_ack, rider_refresh, rider_status_update, rider_veto, run_direct_metadata_listener,
-    run_fallback_github_poll, run_gossip_update_listener, run_join_result_listener,
-    run_startup_update_check, save_named_groups_checked, save_named_groups_checked_unlocked,
-    save_predecessor_relay_outbox_unlocked, seal_group_state, secure_group_decrypt,
-    secure_group_encrypt, secure_group_reseal, secure_open_envelope_adversarial,
-    send_group_public_message, set_group_display_name, shutdown_handler,
-    spawn_directory_resubscribe, spawn_global_discovery_listener,
+    restore_treekem_groups, revoke_contact, rider_directory, rider_dm_send, rider_events_sse,
+    rider_inbox, rider_inbox_ack, rider_refresh, rider_status_update, rider_veto,
+    run_direct_metadata_listener, run_fallback_github_poll, run_gossip_update_listener,
+    run_join_result_listener, run_startup_update_check, save_named_groups_checked,
+    save_named_groups_checked_unlocked, save_predecessor_relay_outbox_unlocked, seal_group_state,
+    secure_group_decrypt, secure_group_encrypt, secure_group_reseal, secure_group_send,
+    secure_open_envelope_adversarial, send_group_public_message, set_group_display_name,
+    shutdown_handler, spawn_directory_resubscribe, spawn_global_discovery_listener,
     spawn_global_public_message_listener, spawn_listed_to_contacts_listener,
-    state_sync_diagnostics, status, store_named_group_info, streams_diagnostics, subscribe,
-    transport_diagnostics, unban_group_member, unenroll_device, unpin_machine, unsubscribe,
-    update_contact, update_group_policy, update_member_role, update_named_group, update_profile,
-    update_task, upgrade_diagnostics, withdraw_group_state, AtomicWriteOutcome, ControlBlobMessage,
-    ControlBlobState, KvStoreDirectDelta, NamedGroupMetadataEvent, PendingListenerAdmission,
-    PredecessorRelayObligation, PublicGroupBootstrap, SelfPublishedReleaseManifests,
-    StartupUpdateCheckRuntime, CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
+    spawn_secure_group_chat_listener, state_sync_diagnostics, status, store_named_group_info,
+    streams_diagnostics, subscribe, transport_diagnostics, unban_group_member, unenroll_device,
+    unpin_machine, unsubscribe, update_contact, update_group_policy, update_member_role,
+    update_named_group, update_profile, update_task, upgrade_diagnostics, withdraw_group_state,
+    AtomicWriteOutcome, ControlBlobMessage, ControlBlobState, KvStoreDirectDelta,
+    NamedGroupMetadataEvent, PendingListenerAdmission, PredecessorRelayObligation,
+    PublicGroupBootstrap, SelfPublishedReleaseManifests, StartupUpdateCheckRuntime,
+    CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
     CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP,
     CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP, CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP,
     DIRECTORY_DIGEST_INTERVAL_SECS, DIRECTORY_RESUBSCRIBE_JITTER_MS,
@@ -2039,6 +2040,7 @@ async fn serve_with_options_inner(
     crdt_subscriptions::load(&state).await;
     bg_tasks.extend(spawn_listed_to_contacts_listener(Arc::clone(&state)).await);
     bg_tasks.extend(spawn_global_public_message_listener(Arc::clone(&state)).await);
+    bg_tasks.extend(spawn_secure_group_chat_listener(Arc::clone(&state)).await);
     bg_tasks.extend(kv_change_events::spawn(Arc::clone(&state)));
 
     bg_tasks.push(tokio::spawn(supervise_member_certificate_bridge(
@@ -3883,6 +3885,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             delete(cancel_join_request),
         )
         .route("/groups/:id/secure/encrypt", post(secure_group_encrypt))
+        .route("/groups/:id/secure/send", post(secure_group_send))
         .route("/groups/:id/secure/decrypt", post(secure_group_decrypt))
         .route("/groups/:id/secure/reseal", post(secure_group_reseal))
         .route(
@@ -3964,6 +3967,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/history/search", get(history_search))
         .route("/history/stats", get(history_stats))
         .route("/history/policy", get(history_policy))
+        .route("/rider/directory", get(rider_directory))
         .route("/rider/inbox", get(rider_inbox))
         .route("/rider/inbox/ack", post(rider_inbox_ack))
         .route("/rider/events", get(rider_events_sse))

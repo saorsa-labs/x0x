@@ -174,6 +174,7 @@ pub(super) fn rider_route_allowed(
     if matches!(
         (method.as_str(), path),
         ("GET", "/rider/inbox")
+            | ("GET", "/rider/directory")
             | ("POST", "/rider/inbox/ack")
             | ("GET", "/rider/events")
             | ("POST", "/rider/status")
@@ -185,8 +186,22 @@ pub(super) fn rider_route_allowed(
     if *method == Method::POST && path == "/rider/dm/send" {
         return scopes_allow_dm_send(scopes);
     }
+    if is_task_read_path(method, path) {
+        return scopes_allow_tasks(scopes, false);
+    }
+    if is_task_write_path(method, path) {
+        return scopes_allow_tasks(scopes, true);
+    }
+    if is_file_read_path(method, path) {
+        return scopes_allow_files(scopes, false);
+    }
+    if is_file_write_path(method, path) {
+        return scopes_allow_files(scopes, true);
+    }
     match *method {
-        Method::POST => is_group_send_path(path) || is_secure_encrypt_path(path),
+        Method::POST => {
+            is_group_send_path(path) || is_secure_encrypt_path(path) || is_secure_send_path(path)
+        }
         Method::GET => path == "/history",
         _ => false,
     }
@@ -207,6 +222,64 @@ pub(super) fn scopes_allow_dm_read(scopes: &[String]) -> bool {
 
 pub(super) fn scopes_allow_dm_send(scopes: &[String]) -> bool {
     scopes.iter().any(|scope| scope == DM_SEND_SCOPE)
+}
+
+pub(super) fn scopes_allow_tasks(scopes: &[String], write: bool) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope == TASKS_WRITE_SCOPE || (!write && scope == TASKS_READ_SCOPE))
+}
+
+pub(super) fn scopes_allow_files(scopes: &[String], write: bool) -> bool {
+    scopes
+        .iter()
+        .any(|scope| scope == FILES_WRITE_SCOPE || (!write && scope == FILES_READ_SCOPE))
+}
+
+fn is_task_read_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::GET {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/task-lists/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    matches!(segs.as_slice(), [id, "tasks"] if !id.is_empty())
+}
+
+fn is_task_write_path(method: &axum::http::Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/task-lists/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    match (method.as_str(), segs.as_slice()) {
+        ("POST", [id, "tasks"]) if !id.is_empty() => true,
+        ("PATCH", [id, "tasks", task_id]) if !id.is_empty() && !task_id.is_empty() => true,
+        _ => false,
+    }
+}
+
+fn is_file_read_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::GET {
+        return false;
+    }
+    path == "/files/transfers"
+        || path
+            .strip_prefix("/files/transfers/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn is_file_write_path(method: &axum::http::Method, path: &str) -> bool {
+    if *method != axum::http::Method::POST {
+        return false;
+    }
+    path == "/files/send"
+        || path
+            .strip_prefix("/files/accept/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        || path
+            .strip_prefix("/files/reject/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// Accept only the defined scopes. An empty list is the default minimal token.
@@ -292,6 +365,20 @@ fn is_secure_encrypt_path(path: &str) -> bool {
             segs.next().is_some_and(|id| !id.is_empty())
                 && segs.next() == Some("secure")
                 && segs.next() == Some("encrypt")
+                && segs.next().is_none()
+        }
+        None => false,
+    }
+}
+
+/// `true` for exactly `/groups/<id>/secure/send`.
+fn is_secure_send_path(path: &str) -> bool {
+    match path.strip_prefix("/groups/") {
+        Some(rest) => {
+            let mut segs = rest.split('/');
+            segs.next().is_some_and(|id| !id.is_empty())
+                && segs.next() == Some("secure")
+                && segs.next() == Some("send")
                 && segs.next().is_none()
         }
         None => false,
@@ -1833,6 +1920,7 @@ mod tests {
     #[test]
     fn rider_inbox_and_dm_routes_require_matching_scopes() {
         for (method, path) in [
+            (Method::GET, "/rider/directory"),
             (Method::GET, "/rider/inbox"),
             (Method::POST, "/rider/inbox/ack"),
             (Method::GET, "/rider/events"),
@@ -1857,6 +1945,61 @@ mod tests {
             &Method::POST,
             "/rider/dm/send",
             &[DM_SEND_SCOPE.to_string()]
+        ));
+
+        // TreeKEM secure/send is admitted for riders while secure/decrypt stays denied.
+        assert!(rider_route_allowed(
+            &Method::POST,
+            "/groups/g1/secure/send",
+            &[]
+        ));
+        assert!(!rider_route_allowed(
+            &Method::POST,
+            "/groups/g1/secure/decrypt",
+            &[INBOX_READ_SCOPE.to_string()]
+        ));
+
+        // Task and file scopes gate only their exact read/write routes.
+        assert!(!rider_route_allowed(
+            &Method::GET,
+            "/task-lists/x0x.group.g1.symphony.l1/tasks",
+            &[]
+        ));
+        assert!(rider_route_allowed(
+            &Method::GET,
+            "/task-lists/x0x.group.g1.symphony.l1/tasks",
+            &[TASKS_READ_SCOPE.to_string()]
+        ));
+        assert!(!rider_route_allowed(
+            &Method::POST,
+            "/task-lists/x0x.group.g1.symphony.l1/tasks",
+            &[TASKS_READ_SCOPE.to_string()]
+        ));
+        assert!(rider_route_allowed(
+            &Method::POST,
+            "/task-lists/x0x.group.g1.symphony.l1/tasks",
+            &[TASKS_WRITE_SCOPE.to_string()]
+        ));
+        assert!(rider_route_allowed(
+            &Method::PATCH,
+            "/task-lists/x0x.group.g1.symphony.l1/tasks/deadbeef",
+            &[TASKS_WRITE_SCOPE.to_string()]
+        ));
+        assert!(!rider_route_allowed(&Method::GET, "/files/transfers", &[]));
+        assert!(rider_route_allowed(
+            &Method::GET,
+            "/files/transfers",
+            &[FILES_READ_SCOPE.to_string()]
+        ));
+        assert!(!rider_route_allowed(
+            &Method::POST,
+            "/files/send",
+            &[FILES_READ_SCOPE.to_string()]
+        ));
+        assert!(rider_route_allowed(
+            &Method::POST,
+            "/files/send",
+            &[FILES_WRITE_SCOPE.to_string()]
         ));
     }
 

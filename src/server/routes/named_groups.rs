@@ -41920,6 +41920,360 @@ pub(in crate::server) async fn secure_group_encrypt(
     .await
 }
 
+/// Content type tag for decrypted encrypted-group messages recorded into
+/// local history after cryptographic verification at ingest.
+pub(in crate::server) const SECURE_GROUP_MSG_CONTENT_TYPE: &str =
+    "application/x0x-secure-group-msg+json";
+
+/// Plaintext JSON envelope sealed inside an `MlsEncrypted` group message so
+/// mentions and rider provenance travel confidentially inside TreeKEM/GSS AEAD.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(in crate::server) struct SecureGroupMessageEnvelope {
+    pub version: u8,
+    pub content_type: String,
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+    pub sender_daemon_id: String,
+    pub sent_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rider_provenance: Option<x0x::groups::RiderProvenance>,
+}
+
+/// Wire frame published on `x0x.group.<stable_id>.secure.v1` carrying AEAD
+/// ciphertext produced by `POST /groups/:id/secure/send`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(in crate::server) struct SecureGroupWireFrame {
+    pub version: u8,
+    pub group_id: String,
+    pub secret_epoch: u64,
+    pub ciphertext_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nonce_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secure_plane: Option<String>,
+}
+
+/// Request body for `POST /groups/:id/secure/send`.
+#[derive(Debug, Deserialize)]
+pub(in crate::server) struct SecureSendRequest {
+    pub body: String,
+    #[serde(default)]
+    pub mentions: Vec<String>,
+}
+
+/// Gossip topic for encrypted group messages in `stable_group_id`.
+pub(in crate::server) fn group_secure_chat_topic(stable_group_id: &str) -> String {
+    format!("x0x.group.{stable_group_id}.secure.v1")
+}
+
+/// Global gossip topic carrying `SecureGroupWireFrame` ciphertexts for
+/// `MlsEncrypted` groups; only daemons holding the matching TreeKEM/GSS key
+/// can decrypt and ingest frames.
+pub(in crate::server) const GLOBAL_SECURE_GROUP_CHAT_TOPIC: &str = "x0x.groups.secure.v1";
+
+/// Spawn the daemon-wide listener for inbound encrypted group messages,
+/// decrypting and verifying rider provenance into local history.
+pub(in crate::server) async fn spawn_secure_group_chat_listener(
+    state: Arc<AppState>,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut shutdown_rx = state.shutdown_notify.subscribe();
+    vec![tokio::spawn(async move {
+        let mut sub = match state.agent.subscribe(GLOBAL_SECURE_GROUP_CHAT_TOPIC).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(
+                    topic = GLOBAL_SECURE_GROUP_CHAT_TOPIC,
+                    "failed to subscribe to secure group chat topic: {e}"
+                );
+                return;
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                maybe = sub.recv() => {
+                    let Some(gossip_msg) = maybe else { break; };
+                    if let Ok(frame) = serde_json::from_slice::<SecureGroupWireFrame>(&gossip_msg.payload) {
+                        let _ = ingest_secure_group_wire_frame(
+                            &state,
+                            &frame.group_id,
+                            &gossip_msg.payload,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    })]
+}
+
+/// `POST /groups/:id/secure/send` — AEAD-encrypt and publish a message to an
+/// `MlsEncrypted` (TreeKEM or GSS) group. Reuses `secure_group_encrypt`'s full
+/// ADR-0039 rider ladder, quarantine gates, and `record_mls_history` while
+/// keeping `/secure/decrypt` rider-forbidden.
+pub(in crate::server) async fn secure_group_send(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Json(req): Json<SecureSendRequest>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if req.body.is_empty() || req.body.len() > x0x::groups::MAX_PUBLIC_MESSAGE_BYTES {
+        return bad_request("message body must be non-empty and within MAX_PUBLIC_MESSAGE_BYTES");
+    }
+    for m in &req.mentions {
+        if crate::server::parse_agent_id_hex(m).is_err() {
+            return bad_request("mentions must be 64-hex agent ids");
+        }
+    }
+
+    let stable_group_id = {
+        let groups = state.named_groups.read().await;
+        match crate::server::resolve_group_entry_locked(&groups, &id) {
+            Some((_, info)) => info.stable_group_id().to_string(),
+            None => return not_found("group not found"),
+        }
+    };
+
+    let rider_provenance = match &actor {
+        crate::server::rider_auth::ActorContext::Rider {
+            sub_agent_id,
+            token_id,
+            token_hash,
+            ..
+        } => {
+            let delegation = state.rider_tokens.lock().await.delegation_of(*token_id);
+            delegation.map(|del| x0x::groups::RiderProvenance {
+                sub_agent_id: sub_agent_id.clone(),
+                rider_token_id: *token_id,
+                rider_token_hash: token_hash.clone(),
+                scope: stable_group_id.clone(),
+                delegation: del,
+            })
+        }
+        crate::server::rider_auth::ActorContext::Owner { .. } => None,
+    };
+
+    let sender_daemon_id = hex::encode(state.agent.agent_id().as_bytes());
+    let sent_at_ms = x0x::dm::now_unix_ms();
+    let envelope = SecureGroupMessageEnvelope {
+        version: 1,
+        content_type: SECURE_GROUP_MSG_CONTENT_TYPE.to_string(),
+        body: req.body,
+        mentions: req.mentions,
+        sender_daemon_id,
+        sent_at_ms,
+        rider_provenance,
+    };
+    let env_bytes = match serde_json::to_vec(&envelope) {
+        Ok(b) => b,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("serialize secure envelope: {e}"),
+            );
+        }
+    };
+
+    let encrypt_req = SecureEncryptRequest {
+        payload_b64: BASE64.encode(&env_bytes),
+    };
+    let (status, Json(enc_body)) = secure_group_encrypt(
+        State(Arc::clone(&state)),
+        Path(id),
+        axum::extract::Extension(actor),
+        Json(encrypt_req),
+    )
+    .await;
+    if status != StatusCode::OK {
+        return (status, Json(enc_body));
+    }
+
+    let ciphertext_b64 = enc_body["ciphertext_b64"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let nonce_b64 = enc_body["nonce_b64"].as_str().map(str::to_string);
+    let secret_epoch = enc_body["secret_epoch"].as_u64().unwrap_or(0);
+    let secure_plane = enc_body["secure_plane"].as_str().map(str::to_string);
+
+    let wire = SecureGroupWireFrame {
+        version: 1,
+        group_id: stable_group_id.clone(),
+        secret_epoch,
+        ciphertext_b64: ciphertext_b64.clone(),
+        nonce_b64,
+        secure_plane: secure_plane.clone(),
+    };
+    let topic = group_secure_chat_topic(&stable_group_id);
+    if let Ok(wire_bytes) = serde_json::to_vec(&wire) {
+        if let Err(e) = state.agent.publish(&topic, wire_bytes.clone()).await {
+            tracing::warn!(group_id = %stable_group_id, "secure group publish failed: {e}");
+        }
+        let _ = state
+            .agent
+            .publish(GLOBAL_SECURE_GROUP_CHAT_TOPIC, wire_bytes)
+            .await;
+    }
+    let _ = state.rider_wake_tx.send(());
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "group_id": stable_group_id,
+            "topic": topic,
+            "secret_epoch": secret_epoch,
+            "secure_plane": secure_plane,
+            "ciphertext_b64": ciphertext_b64,
+        })),
+    )
+}
+
+/// Receive-side decryption and cryptographic provenance verification for an
+/// inbound [`SecureGroupWireFrame`]. Persists verified plaintext into local
+/// `history.db` and wakes local rider inboxes without exposing `/secure/decrypt`.
+pub(in crate::server) async fn ingest_secure_group_wire_frame(
+    state: &Arc<AppState>,
+    expected_group_id: &str,
+    frame_bytes: &[u8],
+) -> Result<bool, String> {
+    let frame: SecureGroupWireFrame =
+        serde_json::from_slice(frame_bytes).map_err(|e| format!("decode wire frame: {e}"))?;
+    if frame.version != 1 || frame.group_id != expected_group_id {
+        return Err("wire frame version or group_id mismatch".to_string());
+    }
+
+    let (stable_group_id, plane, local_secret, local_epoch, group_key) = {
+        let groups = state.named_groups.read().await;
+        let Some((key, info)) =
+            crate::server::resolve_group_entry_locked(&groups, expected_group_id)
+        else {
+            return Err("unknown group".to_string());
+        };
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        if !info.has_active_member(&local_hex) {
+            return Err("local daemon is not an active member".to_string());
+        }
+        (
+            info.stable_group_id().to_string(),
+            info.secure_plane,
+            info.shared_secret.clone(),
+            info.secret_epoch,
+            key.to_string(),
+        )
+    };
+
+    let ciphertext = BASE64
+        .decode(&frame.ciphertext_b64)
+        .map_err(|_| "invalid ciphertext_b64".to_string())?;
+    let plaintext = if plane == x0x::mls::SecureGroupPlane::TreeKem {
+        let group = {
+            let map = state.treekem_groups.read().await;
+            map.get(&group_key)
+                .or_else(|| map.get(&stable_group_id))
+                .cloned()
+        }
+        .ok_or_else(|| "TreeKEM group state not loaded".to_string())?;
+        let mut guard = group.lock().await;
+        let pt = guard
+            .decrypt_message(&ciphertext)
+            .map_err(|e| format!("treekem decrypt failed: {e}"))?;
+        let _ = persist_treekem_snapshot_bound(state, &group_key, &guard).await;
+        pt
+    } else {
+        let Some(secret) = local_secret else {
+            return Err("no shared secret available".to_string());
+        };
+        if frame.secret_epoch != local_epoch {
+            return Err("epoch mismatch".to_string());
+        }
+        let nonce_b64 = frame
+            .nonce_b64
+            .as_deref()
+            .ok_or_else(|| "missing nonce_b64 for GSS frame".to_string())?;
+        let nonce_bytes = BASE64
+            .decode(nonce_b64)
+            .map_err(|_| "invalid nonce_b64".to_string())?;
+        if nonce_bytes.len() != 12 {
+            return Err("invalid nonce length".to_string());
+        }
+        let key = x0x::groups::GroupInfo::derive_message_key(
+            &secret,
+            frame.secret_epoch,
+            &stable_group_id,
+        );
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key)
+            .map_err(|_| "cipher init failed".to_string())?;
+        let aad = format!("x0x.group.secure|{stable_group_id}|{}", frame.secret_epoch);
+        cipher
+            .decrypt(
+                chacha20poly1305::Nonce::from_slice(&nonce_bytes),
+                chacha20poly1305::aead::Payload {
+                    msg: &ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .map_err(|_| "GSS decryption failed".to_string())?
+    };
+
+    let env: SecureGroupMessageEnvelope =
+        serde_json::from_slice(&plaintext).map_err(|e| format!("decode secure envelope: {e}"))?;
+    if env.version != 1 || env.content_type != SECURE_GROUP_MSG_CONTENT_TYPE {
+        return Err("invalid secure message envelope".to_string());
+    }
+    if let Some(ref prov) = env.rider_provenance {
+        let sub_revoked = state
+            .agent
+            .revocation_records()
+            .await
+            .iter()
+            .any(|rec| rec.subject_kind() == "agent" && rec.subject_hex() == prov.sub_agent_id);
+        x0x::groups::verify_rider_provenance(
+            prov,
+            &env.sender_daemon_id,
+            &stable_group_id,
+            sub_revoked,
+            env.sent_at_ms / 1_000,
+        )?;
+    }
+
+    if let Some(history) = state.agent.history() {
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX);
+        let msg_id = x0x::history::HistoryRecord::compute_epoch_msg_id(
+            &stable_group_id,
+            frame.secret_epoch,
+            &plaintext,
+        );
+        history.record(x0x::history::HistoryRecord {
+            msg_id,
+            scope: x0x::history::Scope::Group(stable_group_id),
+            author_agent: Some(env.sender_daemon_id),
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(env.sent_at_ms).unwrap_or(now_ms),
+            seen_at_ms: now_ms,
+            direction: x0x::history::Direction::Inbound,
+            content_type: SECURE_GROUP_MSG_CONTENT_TYPE.to_string(),
+            payload: plaintext,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        });
+    }
+    let _ = state.rider_wake_tx.send(());
+    Ok(true)
+}
+
 /// POST /groups/:id/secure/decrypt — AEAD-decrypt content using the group's
 /// shared secret at the given epoch.
 ///

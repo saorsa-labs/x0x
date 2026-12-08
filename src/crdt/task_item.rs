@@ -35,8 +35,9 @@
 //! ```
 
 use crate::crdt::{
-    purge_unattested_elements, sign_attestation, CheckboxState, CrdtError, OpAttestation, OpKind,
-    Result, TaskId, TaskListId, TaskMetadata,
+    purge_unattested_elements, sign_attestation, sign_ownership_transfer,
+    verify_ownership_transfer, CheckboxState, CrdtError, OpAttestation, OpKind, Result, TaskId,
+    TaskListId, TaskMetadata, TaskOwnershipTransfer,
 };
 use crate::gossip::SigningContext;
 use crate::identity::AgentId;
@@ -90,6 +91,12 @@ pub struct TaskItem {
     /// recovered positionally. New fields MUST be added after this one.
     #[serde(default, deserialize_with = "deserialize_attestations")]
     attestations: BTreeMap<CheckboxState, OpAttestation>,
+
+    /// Trailing ADR-0040 signed ownership transfer chain. Kept after
+    /// `attestations` with a tolerant deserializer so pre-existing bincode
+    /// blobs at stream-EOF decode to an empty chain (`owner_agent == created_by`).
+    #[serde(default, deserialize_with = "deserialize_ownership_transfers")]
+    ownership_transfers: Vec<TaskOwnershipTransfer>,
 }
 
 /// Tolerates the field's absence (a blob from a struct shape without it ends
@@ -103,6 +110,16 @@ where
 {
     use serde::Deserialize;
     Ok(BTreeMap::<CheckboxState, OpAttestation>::deserialize(deserializer).unwrap_or_default())
+}
+
+fn deserialize_ownership_transfers<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<TaskOwnershipTransfer>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(Vec::<TaskOwnershipTransfer>::deserialize(deserializer).unwrap_or_default())
 }
 
 impl TaskItem {
@@ -140,7 +157,77 @@ impl TaskItem {
             created_by: metadata.created_by,
             created_at: metadata.created_at,
             attestations: BTreeMap::new(),
+            ownership_transfers: Vec::new(),
         }
+    }
+
+    /// Current task owner (ADR-0040): starts as `created_by` and advances only
+    /// along cryptographically verified ownership transfers.
+    #[must_use]
+    pub fn owner_agent(&self) -> AgentId {
+        self.ownership_transfers
+            .last()
+            .map(|t| t.to_agent)
+            .unwrap_or(self.created_by)
+    }
+
+    /// Verified ownership transfer history.
+    #[must_use]
+    pub fn ownership_transfers(&self) -> &[TaskOwnershipTransfer] {
+        &self.ownership_transfers
+    }
+
+    /// Transfer ownership of this task to `to_agent`, signed by the current
+    /// `owner_agent` (ADR-0040).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrdtError::Gossip`] when `signing` does not match the current
+    /// `owner_agent` or signing fails.
+    pub fn transfer_ownership(
+        &mut self,
+        scope: TaskListId,
+        to_agent: AgentId,
+        transferred_at_ms: u64,
+        signing: &SigningContext,
+    ) -> Result<TaskOwnershipTransfer> {
+        let current_owner = self.owner_agent();
+        let next_seq = u64::try_from(self.ownership_transfers.len()).unwrap_or(0) + 1;
+        let transfer = sign_ownership_transfer(
+            signing,
+            &scope,
+            &self.id,
+            next_seq,
+            current_owner,
+            to_agent,
+            transferred_at_ms,
+        )?;
+        self.ownership_transfers.push(transfer.clone());
+        Ok(transfer)
+    }
+
+    /// Apply an externally signed ownership transfer after verifying it chains
+    /// from the current `owner_agent`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrdtError::Gossip`] when sequence or ML-DSA-65 signature fails.
+    pub fn apply_ownership_transfer(
+        &mut self,
+        scope: TaskListId,
+        transfer: TaskOwnershipTransfer,
+    ) -> Result<()> {
+        let expected_seq = u64::try_from(self.ownership_transfers.len()).unwrap_or(0) + 1;
+        let current_owner = self.owner_agent();
+        if transfer.seq != expected_seq
+            || !verify_ownership_transfer(&scope, &self.id, &transfer, &current_owner)
+        {
+            return Err(CrdtError::Gossip(
+                "invalid or unauthorized task ownership transfer".to_string(),
+            ));
+        }
+        self.ownership_transfers.push(transfer);
+        Ok(())
     }
 
     /// Get the task ID.
@@ -656,6 +743,31 @@ impl TaskItem {
         self.description.merge(&other.description);
         self.assignee.merge(&other.assignee);
         self.priority.merge(&other.priority);
+
+        // Merge verified ADR-0040 ownership transfers monotonically from created_by.
+        let mut candidates: Vec<&TaskOwnershipTransfer> = self
+            .ownership_transfers
+            .iter()
+            .chain(other.ownership_transfers.iter())
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.seq
+                .cmp(&b.seq)
+                .then_with(|| a.transferred_at_ms.cmp(&b.transferred_at_ms))
+                .then_with(|| a.to_agent.as_bytes().cmp(b.to_agent.as_bytes()))
+        });
+        let mut merged_chain: Vec<TaskOwnershipTransfer> = Vec::new();
+        let mut cur_owner = self.created_by;
+        let mut next_seq = 1u64;
+        for cand in candidates {
+            if cand.seq == next_seq && verify_ownership_transfer(&scope, &self.id, cand, &cur_owner)
+            {
+                cur_owner = cand.to_agent;
+                next_seq = next_seq.saturating_add(1);
+                merged_chain.push(cand.clone());
+            }
+        }
+        self.ownership_transfers = merged_chain;
 
         // The provenance admission gate runs last, so resolution only ever sees
         // authenticated elements.
@@ -1860,5 +1972,62 @@ mod tests {
         );
         assert_eq!(order1.claims().len(), 1, "forged element purged in order1");
         assert_eq!(order2.claims().len(), 1, "forged element purged in order2");
+    }
+
+    #[test]
+    fn ownership_transfer_verifies_persists_and_rejects_non_owner() {
+        let peer1 = peer(1);
+        let (owner_a, signing_a) = signing_for(10);
+        let (owner_b, signing_b) = signing_for(11);
+        let (impostor, signing_impostor) = signing_for(12);
+        let scope = item_scope();
+        let task_id = TaskId::from_bytes([42u8; 32]);
+        let metadata = TaskMetadata::new("Cross-user handoff", "Ship Slice 6", 128, owner_a, 1_000);
+
+        let mut task = TaskItem::new(task_id, metadata, peer1);
+        assert_eq!(task.owner_agent(), owner_a);
+
+        // Non-owner cannot transfer ownership.
+        assert!(task
+            .transfer_ownership(scope, owner_b, 2_000, &signing_impostor)
+            .is_err());
+        assert_eq!(task.owner_agent(), owner_a);
+
+        // Current owner transfers ownership to User B's agent.
+        let t1 = task
+            .transfer_ownership(scope, owner_b, 2_000, &signing_a)
+            .expect("owner A transfers to B");
+        assert_eq!(task.owner_agent(), owner_b);
+        assert_eq!(t1.seq, 1);
+
+        // Former owner A can no longer transfer once B owns the task.
+        assert!(task
+            .transfer_ownership(scope, impostor, 3_000, &signing_a)
+            .is_err());
+
+        // B can transfer to a third agent, and ownership survives bincode restart.
+        task.transfer_ownership(scope, impostor, 3_500, &signing_b)
+            .expect("owner B transfers");
+        assert_eq!(task.owner_agent(), impostor);
+
+        let wire = bincode::serialize(&task).expect("serialize");
+        let reloaded: TaskItem = bincode::deserialize(&wire).expect("deserialize");
+        assert_eq!(reloaded.owner_agent(), impostor);
+        assert_eq!(reloaded.ownership_transfers().len(), 2);
+
+        // Forged transfer on a remote replica is purged during merge.
+        let mut forged = reloaded.clone();
+        forged.ownership_transfers.push(TaskOwnershipTransfer {
+            seq: 3,
+            from_agent: impostor,
+            to_agent: owner_a,
+            transferred_at_ms: 4_000,
+            signer_public_key: signing_a.public_key_bytes.clone(),
+            signature: vec![0u8; 64],
+        });
+        let mut clean = reloaded.clone();
+        clean.merge(scope, &forged).expect("merge");
+        assert_eq!(clean.owner_agent(), impostor);
+        assert_eq!(clean.ownership_transfers().len(), 2);
     }
 }

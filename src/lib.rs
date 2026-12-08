@@ -27807,6 +27807,73 @@ impl TaskListHandle {
         Ok(TaskMutationOutcome::Committed { fence, advisory })
     }
 
+    /// Transfer ownership of a task to `to_agent` (ADR-0040), signed by this
+    /// daemon's agent key (must match the task's current `owner_agent`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the task is not owned by this agent, cannot be
+    /// persisted, or signing fails.
+    pub async fn transfer_task_ownership_versioned(
+        &self,
+        task_id: crdt::TaskId,
+        to_agent: identity::AgentId,
+        expected: Option<FenceToken>,
+    ) -> error::Result<TaskMutationOutcome> {
+        self.sync.ensure_durable().await.map_err(durability_err)?;
+        let (fence, delta, advisory) = {
+            let mut list = self.sync.write().await;
+            if let Some(expected) = expected {
+                let current = list.current_version();
+                if expected.epoch != self.replica_epoch || expected.revision != current {
+                    return Ok(TaskMutationOutcome::StaleLocalVersion {
+                        current: self.current_fence(current),
+                    });
+                }
+            }
+            if list.get_task(&task_id).is_none() {
+                return Ok(TaskMutationOutcome::TaskMissing {
+                    current: self.current_fence(list.current_version()),
+                });
+            }
+            let now_ms = crate::dm::now_unix_ms();
+            list.transfer_task_ownership(&task_id, to_agent, now_ms, &self.signing)
+                .map_err(|e| {
+                    error::IdentityError::Storage(std::io::Error::other(format!(
+                        "transfer_task_ownership failed: {e}"
+                    )))
+                })?;
+            let task = list.get_task(&task_id).ok_or_else(|| {
+                error::IdentityError::Storage(std::io::Error::other(
+                    "task disappeared after ownership transfer",
+                ))
+            })?;
+            let winner = task.claim_record();
+            let advisory = AdvisoryOwnership {
+                agent: to_agent,
+                locally_winning: winner.is_some_and(|(a, _)| a == to_agent),
+                current_winner: winner,
+            };
+            let full_task = task.clone();
+            let version = list.current_version();
+            (
+                self.current_fence(version),
+                crdt::TaskListDelta::for_state_change(task_id, full_task, version),
+                advisory,
+            )
+        };
+        self.sync.note_change(kv::KvChangeOrigin::Local);
+        self.sync.persist().await.map_err(|e| {
+            error::IdentityError::Storage(std::io::Error::other(format!(
+                "ownership transfer applied locally but snapshot persistence FAILED ({e})"
+            )))
+        })?;
+        if let Err(e) = self.sync.publish_delta(self.peer_id, delta).await {
+            tracing::warn!("failed to publish transfer_task_ownership delta: {}", e);
+        }
+        Ok(TaskMutationOutcome::Committed { fence, advisory })
+    }
+
     /// Complete a task in the list.
     ///
     /// # Arguments
@@ -27948,6 +28015,7 @@ impl TaskListHandle {
                     state: task.current_state(),
                     assignee: task.assignee().copied(),
                     owner: None,
+                    owner_agent: task.owner_agent(),
                     priority: task.priority(),
                     claimed_by: claim.map(|(agent, _)| agent),
                     claimed_at: claim.map(|(_, ts)| ts),
@@ -30369,6 +30437,9 @@ pub struct TaskSnapshot {
     pub assignee: Option<identity::AgentId>,
     /// Human owner of the agent that created this task (if known).
     pub owner: Option<identity::UserId>,
+    /// Current verified task owner agent (ADR-0040; starts at `created_by` and
+    /// advances only along signed ownership transfers).
+    pub owner_agent: identity::AgentId,
     /// Task priority (0-255, higher = more important).
     pub priority: u8,
     /// The agent whose claim won (deterministic OR-Set winner), if claimed.

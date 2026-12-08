@@ -911,6 +911,8 @@ Test old and new peers across activation. Check both confidentiality and progres
 
 Complete the legacy exit criteria and exact exclusion bounds. Reconcile the new record with the accepted and proposed membership rules before acceptance.
 
+**8 Dec 2026 (Encrypted group send/receive for riders, under David's 10 Nov 2026 delegation and 8 Dec 2026 rulings):** `POST /groups/:id/secure/send` encrypts a `SecureGroupMessageEnvelope` (carrying `body`, `mentions`, and verified `RiderProvenance`) through the same ADR-0039 and quarantine gates as `POST /groups/:id/secure/encrypt` and publishes the ciphertext frame on `x0x.group.<stable_id>.secure.v1`. Receiving daemons decrypt inside `x0xd`, verify rider provenance fail-closed, and record verified plaintext into local history for `/rider/inbox` while keeping `POST /groups/:id/secure/decrypt` forbidden to riders.
+
 ## Existing decision records
 
 Read the [design direction and rulings digest](../../design/x0x-direction.md)

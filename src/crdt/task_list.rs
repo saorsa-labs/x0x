@@ -525,6 +525,30 @@ impl TaskList {
         Ok(())
     }
 
+    /// Transfer ownership of a task to `to_agent`, signed by the current
+    /// `owner_agent` (ADR-0040).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrdtError::TaskNotFound`] if the task does not exist or
+    /// [`CrdtError::Gossip`] if `signing` is not the current `owner_agent`.
+    pub fn transfer_task_ownership(
+        &mut self,
+        task_id: &TaskId,
+        to_agent: AgentId,
+        transferred_at_ms: u64,
+        signing: &crate::gossip::SigningContext,
+    ) -> Result<()> {
+        let task = self
+            .task_data
+            .get_mut(task_id)
+            .ok_or(CrdtError::TaskNotFound(*task_id))?;
+
+        task.transfer_ownership(self.id, to_agent, transferred_at_ms, signing)?;
+        self.version += 1;
+        Ok(())
+    }
+
     /// Complete a task in the list.
     ///
     /// Delegates to the TaskItem's complete method.

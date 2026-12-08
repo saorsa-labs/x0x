@@ -90,6 +90,8 @@ restart. Report that evidence separately from CRDT claim convergence.
 
 Choose the first agent-team workflow used for acceptance. State its execution rule explicitly before calling the workflow safe for irreversible work.
 
+**8 Dec 2026 (Cross-user task ownership transfer and rider scopes, under David's 10 Nov 2026 delegation and 8 Dec 2026 rulings):** `TaskItem` carries a trailing bincode-tolerant `ownership_transfers` chain signed under `x0x.task.transfer.v1` (`TaskOwnershipTransfer`), advancing `owner_agent` monotonically from `created_by` only when signed by the current owner; unauthorized or forged transfers fail closed and are purged on CRDT merge, and `owner_agent` persists across restart. Scoped riders with `tasks:read`/`tasks:write` may access only explicitly granted group-scoped task lists (`x0x.group.<gid>.symphony.<lid>`), never personal lists; cross-user messages default to headless auto-wake OFF.
+
 ## Existing decision records
 
 Read the [design direction and rulings digest](../../design/x0x-direction.md)

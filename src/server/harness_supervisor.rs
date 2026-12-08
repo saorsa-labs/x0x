@@ -448,6 +448,106 @@ async fn execute_headless_wake(
         .await;
 }
 
+/// Publish this machine's enrolled harnesses into Owner Sync (protocol 5,
+/// `SyncKind::HarnessDirectory`) so every other machine owned by the same user
+/// discovers local harnesses and can address them as `<label>@<machine>`.
+pub(super) async fn publish_harness_directory_to_sync(state: &AppState) {
+    let Some(ref sync) = state.owner_sync else {
+        return;
+    };
+    let Some(owner_kp) = state.agent.identity().user_keypair() else {
+        return;
+    };
+    let machine_id = state.agent.machine_id();
+    let machine_hex = hex::encode(machine_id.as_bytes());
+    let daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let local_entries = state.harness_registry.lock().await.list();
+    let primary_group = local_entries
+        .first()
+        .map(|e| e.group_id.clone())
+        .unwrap_or_default();
+    let entries: Vec<x0x::owner_sync::HarnessDirectoryEntry> = local_entries
+        .into_iter()
+        .map(|e| x0x::owner_sync::HarnessDirectoryEntry {
+            label: e.label,
+            sub_agent_id: e.sub_agent_id,
+            group_id: e.group_id,
+        })
+        .collect();
+    let value = x0x::owner_sync::SyncValue::HarnessDirectory {
+        machine_id: machine_hex.clone(),
+        daemon_agent_id: daemon_hex,
+        group_id: primary_group,
+        entries,
+    };
+    if let Err(e) = sync
+        .store()
+        .mint(
+            x0x::owner_sync::SyncKind::HarnessDirectory,
+            &machine_hex,
+            &value,
+            owner_kp,
+            machine_id,
+        )
+        .await
+    {
+        tracing::warn!("failed to mint HarnessDirectory sync record: {e}");
+    } else {
+        sync.kick();
+    }
+}
+
+/// Merge locally registered harnesses with cross-machine `HarnessDirectory`
+/// entries replicated over Owner Sync for the same human owner.
+pub(super) async fn merged_harness_directory(state: &AppState) -> Vec<serde_json::Value> {
+    let local_machine_hex = hex::encode(state.agent.machine_id().as_bytes());
+    let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let local_short = &local_machine_hex[..8.min(local_machine_hex.len())];
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+
+    for e in state.harness_registry.lock().await.list() {
+        seen.insert((local_machine_hex.clone(), e.sub_agent_id.clone()));
+        rows.push(serde_json::json!({
+            "label": e.label,
+            "qualified_label": format!("{}@{local_short}", e.label),
+            "sub_agent_id": e.sub_agent_id,
+            "daemon_agent_id": local_daemon_hex,
+            "machine_id": local_machine_hex,
+            "group_id": e.group_id,
+            "local": true,
+        }));
+    }
+
+    if let Some(ref sync) = state.owner_sync {
+        for rec in sync.store().records_snapshot().await {
+            if let x0x::owner_sync::SyncValue::HarnessDirectory {
+                machine_id,
+                daemon_agent_id,
+                entries,
+                ..
+            } = rec.value
+            {
+                let short = &machine_id[..8.min(machine_id.len())];
+                for e in entries {
+                    if seen.insert((machine_id.clone(), e.sub_agent_id.clone())) {
+                        rows.push(serde_json::json!({
+                            "label": e.label,
+                            "qualified_label": format!("{}@{short}", e.label),
+                            "sub_agent_id": e.sub_agent_id,
+                            "daemon_agent_id": daemon_agent_id,
+                            "machine_id": machine_id,
+                            "group_id": e.group_id,
+                            "local": machine_id == local_machine_hex,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
 /// `GET /owner/harnesses` — list local harnesses registered with the bundled supervisor.
 pub(super) async fn owner_harnesses_list(
     State(state): State<Arc<AppState>>,
@@ -505,6 +605,7 @@ pub(super) async fn owner_harnesses_register(
             format!("failed to persist harness registry: {e}"),
         );
     }
+    publish_harness_directory_to_sync(&state).await;
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -527,10 +628,13 @@ pub(super) async fn owner_harnesses_remove(
         );
     }
     match state.harness_registry.lock().await.remove(&label).await {
-        Ok(true) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "ok": true, "removed": true, "label": label })),
-        ),
+        Ok(true) => {
+            publish_harness_directory_to_sync(&state).await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "ok": true, "removed": true, "label": label })),
+            )
+        }
         Ok(false) => api_error(StatusCode::NOT_FOUND, "unknown harness label"),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,

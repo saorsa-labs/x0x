@@ -116,6 +116,7 @@ pub(in crate::server) struct RiderDmSendRequest {
 
 /// Extracted from `ActorContext::Rider` for `/rider/*` routes that refuse owner
 /// and session tokens.
+#[allow(clippy::result_large_err)]
 fn require_rider_actor(actor: &ActorContext) -> Result<(u64, String, Vec<String>), Response> {
     match actor {
         ActorContext::Rider {
@@ -395,6 +396,21 @@ async fn serialize_inbox_row(
             .filter(|m| m.group_id == *gid && m.body.as_bytes() == r.payload),
         _ => None,
     };
+    let secure_env =
+        match &r.scope {
+            Scope::Group(_) if r.provenance == x0x::history::Provenance::LocalAppDecrypt => {
+                serde_json::from_slice::<
+                    crate::server::routes::named_groups::SecureGroupMessageEnvelope,
+                >(&r.payload)
+                .ok()
+                .filter(|e| {
+                    e.version == 1
+                        && e.content_type
+                            == crate::server::routes::named_groups::SECURE_GROUP_MSG_CONTENT_TYPE
+                })
+            }
+            _ => None,
+        };
     let dm_env = match &r.scope {
         Scope::Dm(_) => parse_and_verify_rider_dm_envelope(row, rider_sub_agent_id),
         _ => None,
@@ -408,11 +424,17 @@ async fn serialize_inbox_row(
     let mentions: Vec<String> = group_msg
         .as_ref()
         .map(|m| m.mentions.clone())
+        .or_else(|| secure_env.as_ref().map(|e| e.mentions.clone()))
         .unwrap_or_default();
 
     let rider_prov = group_msg
         .as_ref()
         .and_then(|m| m.rider_provenance.as_ref())
+        .or_else(|| {
+            secure_env
+                .as_ref()
+                .and_then(|e| e.rider_provenance.as_ref())
+        })
         .or_else(|| dm_env.as_ref().map(|e| &e.rider_provenance));
 
     let sender_sub_agent = rider_prov.map(|rp| rp.sub_agent_id.as_str());
@@ -448,9 +470,10 @@ async fn serialize_inbox_row(
         })
     });
 
-    let body_b64 = match &dm_env {
-        Some(env) => BASE64.encode(env.body.as_bytes()),
-        None => BASE64.encode(&r.payload),
+    let body_b64 = match (&dm_env, &secure_env) {
+        (Some(env), _) => BASE64.encode(env.body.as_bytes()),
+        (_, Some(env)) => BASE64.encode(env.body.as_bytes()),
+        (None, None) => BASE64.encode(&r.payload),
     };
 
     let mut obj = serde_json::json!({
@@ -475,6 +498,32 @@ async fn serialize_inbox_row(
         }
     }
     obj
+}
+
+/// `GET /rider/directory` — local + cross-machine same-owner harness directory.
+pub(in crate::server) async fn rider_directory(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
+) -> Response {
+    let (token_id, sub_agent_id, scopes) = match require_rider_actor(&actor) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if !scopes_allow_inbox(&scopes) {
+        return forbidden("rider token is missing scope inbox:read").into_response();
+    }
+    if let Err(resp) = resolve_live_rider_record(&state, token_id, &sub_agent_id).await {
+        return resp;
+    }
+    let harnesses = crate::server::harness_supervisor::merged_harness_directory(&state).await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "harnesses": harnesses,
+        })),
+    )
+        .into_response()
 }
 
 /// `GET /rider/inbox` — durable per-rider inbox within live granted scopes.

@@ -389,7 +389,7 @@ async fn resolve_or_create_harness_group(
             }),
         )
         .await
-        .or_else(|_| Err(anyhow::anyhow!("create harnesses group failed")));
+        .map_err(|_| anyhow::anyhow!("create harnesses group failed"));
     if let Ok(val) = created {
         if let Some(gid) = val["group_id"].as_str() {
             return Ok(gid.to_string());
@@ -671,6 +671,56 @@ pub async fn who(instance: Option<&str>, format: OutputFormat) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a recipient (`all`, `label`, `label@machine`, or 64-hex agent id)
+/// against live `/rider/directory` entries (plus local `peers.json` fallback).
+pub fn resolve_target_mentions_with_directory(
+    data_dir: &Path,
+    directory: &[serde_json::Value],
+    target: &str,
+) -> (String, Vec<String>) {
+    let bare = target.strip_prefix('@').unwrap_or(target);
+    if bare.eq_ignore_ascii_case("all") {
+        let mut ids: Vec<String> = directory
+            .iter()
+            .filter_map(|e| e["sub_agent_id"].as_str().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            ids = load_peers(data_dir)
+                .peers
+                .values()
+                .map(|p| p.sub_agent_id.clone())
+                .collect();
+        }
+        ids.sort();
+        ids.dedup();
+        return ("@all".to_string(), ids);
+    }
+    if let Some((lbl, machine_prefix)) = bare.split_once('@') {
+        let matches: Vec<String> = directory
+            .iter()
+            .filter(|e| {
+                e["label"].as_str() == Some(lbl)
+                    && e["machine_id"]
+                        .as_str()
+                        .is_some_and(|m| m.starts_with(machine_prefix))
+            })
+            .filter_map(|e| e["sub_agent_id"].as_str().map(str::to_string))
+            .collect();
+        if !matches.is_empty() {
+            return (format!("@{bare}"), matches);
+        }
+    }
+    let dir_matches: Vec<String> = directory
+        .iter()
+        .filter(|e| e["label"].as_str() == Some(bare))
+        .filter_map(|e| e["sub_agent_id"].as_str().map(str::to_string))
+        .collect();
+    if !dir_matches.is_empty() {
+        return (format!("@{bare}"), dir_matches);
+    }
+    resolve_target_mentions(data_dir, target)
+}
+
 /// Resolve a recipient (`all`, peer label, or 64-hex agent id) into mention ids.
 pub fn resolve_target_mentions(data_dir: &Path, target: &str) -> (String, Vec<String>) {
     let peers = load_peers(data_dir);
@@ -693,6 +743,7 @@ pub fn resolve_target_mentions(data_dir: &Path, target: &str) -> (String, Vec<St
 }
 
 /// `x0x harness send --as <label> [--group <id>] [--auto] <target> <text...>`
+#[allow(clippy::too_many_arguments)]
 pub async fn send(
     instance: Option<&str>,
     api_override: Option<&str>,
@@ -707,21 +758,31 @@ pub async fn send(
     let gid = group_override
         .map(str::to_string)
         .unwrap_or_else(|| rc.state.group_id.clone());
-    let (display_target, mentions) = resolve_target_mentions(rc.data_dir(), target);
+    let directory = rc
+        .get_json("/rider/directory")
+        .await
+        .ok()
+        .and_then(|v| v["harnesses"].as_array().cloned())
+        .unwrap_or_default();
+    let (display_target, mentions) =
+        resolve_target_mentions_with_directory(rc.data_dir(), &directory, target);
     let body = if auto_reply {
         format!("{from_label} → {display_target} [auto]: {message}")
     } else {
         format!("{from_label} → {display_target}: {message}")
     };
-    let resp = rc
-        .post_json(
-            &format!("/groups/{gid}/send"),
-            &serde_json::json!({
-                "body": body,
-                "mentions": mentions,
-            }),
-        )
-        .await?;
+    let payload = serde_json::json!({
+        "body": body,
+        "mentions": mentions,
+    });
+    let resp = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
+        Ok(v) => v,
+        Err(err) if err.to_string().contains("not SignedPublic") => {
+            rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
         OutputFormat::Text => {

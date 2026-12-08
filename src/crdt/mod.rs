@@ -47,8 +47,9 @@ pub use encrypted::EncryptedTaskListDelta;
 pub use error::{CrdtError, Result};
 pub use persistence::TaskListStorage;
 pub use provenance::{
-    canonical_op_bytes, purge_unattested_elements, sign_attestation, verify_attestation,
-    OpAttestation, OpKind, CLAIM_DOMAIN, COMPLETE_DOMAIN,
+    canonical_op_bytes, canonical_transfer_bytes, purge_unattested_elements, sign_attestation,
+    sign_ownership_transfer, verify_attestation, verify_ownership_transfer, OpAttestation, OpKind,
+    TaskOwnershipTransfer, CLAIM_DOMAIN, COMPLETE_DOMAIN, OWNERSHIP_TRANSFER_DOMAIN,
 };
 pub use sealed::{TaskDeltaProtector, TaskPublication, TaskPublicationPermit, TaskSealRejection};
 pub use sync::{

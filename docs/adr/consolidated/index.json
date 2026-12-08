@@ -19,7 +19,7 @@
       "revision": 1,
       "path": "A02-r01-identity-keys-and-device-enrollment.md",
       "title": "Identity Keys and Device Enrollment",
-      "sha256": "d2f7415e38ca895299cfaf9f9178982157e352a96b82f6e5ac22934f3fa2de0c"
+      "sha256": "c30356f3397f44b97714515b35f36e5d9a631e83061929f4fb2b889bae0f7d91"
     },
     {
       "id": "A03",
@@ -68,7 +68,7 @@
       "revision": 1,
       "path": "A09-r01-group-encryption-and-key-changes.md",
       "title": "Group Encryption and Key Changes",
-      "sha256": "4888a9f21febcea16913b03ce72c6d7e9eb4fd219c7b3c9f9862b6768d4afef4"
+      "sha256": "9a45516baa9b407c6907fee7681220f14a01fa07ccd289840b324aa608df65de"
     },
     {
       "id": "A10",
@@ -89,7 +89,7 @@
       "revision": 1,
       "path": "A12-r01-agent-teams-delegation-and-task-coordination.md",
       "title": "Agent Teams Delegation and Task Coordination",
-      "sha256": "6832f8bc4b1846a8702cdc0255114558680df39cf760d05e6c7d0ea84a76b715"
+      "sha256": "5f7734653865f06cfe760a31ba4b9537b171ad7dbf3af9f3b5ab55049efd5d4e"
     },
     {
       "id": "A13",

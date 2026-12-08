@@ -10,7 +10,7 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::cli::commands::harness::{resolve_target_mentions, RiderClient};
+use crate::cli::commands::harness::{resolve_target_mentions_with_directory, RiderClient};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -124,13 +124,8 @@ fn tool_text_result(text: String, is_error: bool) -> Value {
 /// Dispatch one JSON-RPC 2.0 request using a rider-only client.
 pub async fn handle_rpc(rc: &mut RiderClient, req: &Value) -> Option<Value> {
     let method = req["method"].as_str()?;
-    let id = req.get("id").cloned();
-
     // JSON-RPC notifications (no id) require no response.
-    if id.is_none() {
-        return None;
-    }
-    let id = id.unwrap_or(Value::Null);
+    let id = req.get("id").cloned()?;
 
     match method {
         "initialize" => Some(ok_response(
@@ -171,16 +166,25 @@ pub async fn handle_rpc(rc: &mut RiderClient, req: &Value) -> Option<Value> {
 
 async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result<Value> {
     match name {
-        "x0x_who" => Ok(json!({
-            "label": rc.state.label,
-            "sub_agent_id": rc.state.sub_agent_id,
-            "daemon_agent_id": rc.state.daemon_agent_id,
-            "group_id": rc.state.group_id,
-            "token_id": rc.state.token_id,
-            "family_id": rc.state.family_id,
-            "scopes": rc.state.scopes,
-            "expires_at_unix": rc.state.expires_at_unix,
-        })),
+        "x0x_who" => {
+            let directory = rc
+                .get_json("/rider/directory")
+                .await
+                .ok()
+                .and_then(|v| v["harnesses"].as_array().cloned())
+                .unwrap_or_default();
+            Ok(json!({
+                "label": rc.state.label,
+                "sub_agent_id": rc.state.sub_agent_id,
+                "daemon_agent_id": rc.state.daemon_agent_id,
+                "group_id": rc.state.group_id,
+                "token_id": rc.state.token_id,
+                "family_id": rc.state.family_id,
+                "scopes": rc.state.scopes,
+                "expires_at_unix": rc.state.expires_at_unix,
+                "directory": directory,
+            }))
+        }
         "x0x_send" => {
             let target = args["target"]
                 .as_str()
@@ -192,13 +196,24 @@ async fn dispatch_tool(rc: &mut RiderClient, name: &str, args: &Value) -> Result
                 .as_str()
                 .map(str::to_string)
                 .unwrap_or_else(|| rc.state.group_id.clone());
-            let (display_target, mentions) = resolve_target_mentions(rc.data_dir(), target);
+            let directory = rc
+                .get_json("/rider/directory")
+                .await
+                .ok()
+                .and_then(|v| v["harnesses"].as_array().cloned())
+                .unwrap_or_default();
+            let (display_target, mentions) =
+                resolve_target_mentions_with_directory(rc.data_dir(), &directory, target);
             let body = format!("{} → {display_target}: {message}", rc.state.label);
-            rc.post_json(
-                &format!("/groups/{gid}/send"),
-                &json!({ "body": body, "mentions": mentions }),
-            )
-            .await
+            let payload = json!({ "body": body, "mentions": mentions });
+            match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
+                Ok(v) => Ok(v),
+                Err(err) if err.to_string().contains("not SignedPublic") => {
+                    rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
+                        .await
+                }
+                Err(err) => Err(err),
+            }
         }
         "x0x_dm_send" => {
             let daemon_agent_id = args["daemon_agent_id"]

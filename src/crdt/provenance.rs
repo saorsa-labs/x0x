@@ -35,6 +35,122 @@ pub const CLAIM_DOMAIN: &[u8] = b"x0x.task.claim.v2";
 /// Domain separator for completion attestations. See [`CLAIM_DOMAIN`].
 pub const COMPLETE_DOMAIN: &[u8] = b"x0x.task.complete.v2";
 
+/// Domain separator for signed ADR-0040 task ownership transfers.
+pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v1";
+
+/// Signed ownership transfer record (ADR-0040): the current `owner_agent`
+/// signs a monotonic `seq` handing ownership of `task_id` in `scope` to
+/// `to_agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskOwnershipTransfer {
+    /// 1-based monotonic transfer sequence number starting from `created_by`.
+    pub seq: u64,
+    /// Current owner signing the handoff (`AgentId::from_public_key(signer_public_key)`).
+    pub from_agent: AgentId,
+    /// New owner receiving the task.
+    pub to_agent: AgentId,
+    /// Transfer timestamp in Unix milliseconds.
+    pub transferred_at_ms: u64,
+    /// ML-DSA-65 public key bytes whose hash equals `from_agent`.
+    pub signer_public_key: Vec<u8>,
+    /// ML-DSA-65 signature over [`canonical_transfer_bytes`].
+    pub signature: Vec<u8>,
+}
+
+/// Canonical signed bytes for a [`TaskOwnershipTransfer`].
+#[must_use]
+pub fn canonical_transfer_bytes(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    seq: u64,
+    from_agent: &AgentId,
+    to_agent: &AgentId,
+    transferred_at_ms: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(OWNERSHIP_TRANSFER_DOMAIN.len() + 32 + 32 + 8 + 32 + 32 + 8);
+    out.extend_from_slice(OWNERSHIP_TRANSFER_DOMAIN);
+    out.extend_from_slice(scope.as_bytes());
+    out.extend_from_slice(task_id.as_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(from_agent.as_bytes());
+    out.extend_from_slice(to_agent.as_bytes());
+    out.extend_from_slice(&transferred_at_ms.to_be_bytes());
+    out
+}
+
+/// Sign a [`TaskOwnershipTransfer`] using the current owner's [`SigningContext`].
+///
+/// # Errors
+///
+/// Returns [`CrdtError::Gossip`] if `signing.agent_id()` differs from
+/// `from_agent` or ML-DSA signing fails.
+pub fn sign_ownership_transfer(
+    signing: &SigningContext,
+    scope: &TaskListId,
+    task_id: &TaskId,
+    seq: u64,
+    from_agent: AgentId,
+    to_agent: AgentId,
+    transferred_at_ms: u64,
+) -> Result<TaskOwnershipTransfer> {
+    if signing.agent_id != from_agent {
+        return Err(CrdtError::Gossip(
+            "only the current task owner can sign an ownership transfer".to_string(),
+        ));
+    }
+    let bytes = canonical_transfer_bytes(
+        scope,
+        task_id,
+        seq,
+        &from_agent,
+        &to_agent,
+        transferred_at_ms,
+    );
+    let sig = signing
+        .sign(&bytes)
+        .map_err(|e| CrdtError::Gossip(format!("task ownership transfer sign failed: {e}")))?;
+    Ok(TaskOwnershipTransfer {
+        seq,
+        from_agent,
+        to_agent,
+        transferred_at_ms,
+        signer_public_key: signing.public_key_bytes.clone(),
+        signature: sig,
+    })
+}
+
+/// Verify a [`TaskOwnershipTransfer`] against `expected_from_agent`, `scope`,
+/// and `task_id`.
+#[must_use]
+pub fn verify_ownership_transfer(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    transfer: &TaskOwnershipTransfer,
+    expected_from_agent: &AgentId,
+) -> bool {
+    if transfer.from_agent != *expected_from_agent {
+        return false;
+    }
+    let Ok(pk) = MlDsaPublicKey::from_bytes(&transfer.signer_public_key) else {
+        return false;
+    };
+    if AgentId::from_public_key(&pk) != transfer.from_agent {
+        return false;
+    }
+    let Ok(sig) = MlDsaSignature::from_bytes(&transfer.signature) else {
+        return false;
+    };
+    let bytes = canonical_transfer_bytes(
+        scope,
+        task_id,
+        transfer.seq,
+        &transfer.from_agent,
+        &transfer.to_agent,
+        transfer.transferred_at_ms,
+    );
+    verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
+}
+
 /// The kind of operation an attestation covers. Determines the domain separator
 /// in [`canonical_op_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

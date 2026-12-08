@@ -102,9 +102,10 @@ const PROOF_MSG_PREFIX: &[u8] = b"x0x-adr0041-proof-v1";
 /// R2 (Hello carries a nonce; `Proof` frame added; vectors/records paged).
 /// Bumped to 3 for [`SyncKind::DeviceEnrollment`] (#1107; A02 paragraph of
 /// 13 Nov 2026). Bumped to 4 for [`SyncKind::IssuanceMode`] (#2182; A02
-/// paragraph of 24 Nov 2026). A session runs at the lower of the two
-/// `Hello` versions; see `negotiated_protocol`.
-pub const SYNC_PROTOCOL_VERSION: u32 = 4;
+/// paragraph of 24 Nov 2026). Bumped to 5 for [`SyncKind::HarnessDirectory`]
+/// (A02 / A08 / A15 amendment of 8 Dec 2026). A session runs at the lower of
+/// the two `Hello` versions; see `negotiated_protocol`.
+pub const SYNC_PROTOCOL_VERSION: u32 = 5;
 
 /// The oldest SyncV1 protocol version this node still completes a session
 /// with. A protocol-2 session carries only the four kinds protocol 2 knows.
@@ -118,6 +119,11 @@ pub const DEVICE_ENROLLMENT_PROTOCOL_VERSION: u32 = 3;
 /// (#2182). A session below it never sends or accepts a record of that
 /// kind.
 pub const ISSUANCE_MODE_PROTOCOL_VERSION: u32 = 4;
+
+/// The first protocol version that carries [`SyncKind::HarnessDirectory`]
+/// (8 Dec 2026). A session below it never sends or accepts a record of that
+/// kind.
+pub const HARNESS_DIRECTORY_PROTOCOL_VERSION: u32 = 5;
 
 /// The protocol version a session runs at, given the version this side sent
 /// in its `Hello` and the version the peer sent: the lower of the two. A
@@ -199,6 +205,10 @@ const ENROLLMENT_RECORDS_FILE: &str = "enrollment_records.json";
 /// [`ENROLLMENT_RECORDS_FILE`] so a binary built before kind 0x06 can still
 /// decode those files and start after a rollback.
 const MODE_RECORDS_FILE: &str = "issuance_mode_records.json";
+/// File holding the winning [`SyncKind::HarnessDirectory`] records, inside
+/// `<data_dir>/sync/`. Kept separate so a binary built before kind 0x07 can
+/// still decode older files cleanly after rollback.
+const HARNESS_DIRECTORY_RECORDS_FILE: &str = "harness_directory_records.json";
 /// File holding the `IssuanceJournal` records of a commit in progress,
 /// inside `<data_dir>/sync/` (#1542, see `recover_journal_commit`).
 const JOURNAL_INTENT_FILE: &str = "journal-intent.json";
@@ -240,18 +250,23 @@ pub enum SyncKind {
     /// ([`ISSUANCE_MODE_PROTOCOL_VERSION`]). Declared last so the encoding
     /// of the older kinds does not change.
     IssuanceMode = 0x06,
+    /// Per-machine enrolled harness directory and suite group pointer — key =
+    /// machine id hex. Carried only in a protocol-5 session
+    /// ([`HARNESS_DIRECTORY_PROTOCOL_VERSION`]).
+    HarnessDirectory = 0x07,
 }
 
 impl SyncKind {
-    /// All Tier-1 kinds. Length 6 is a load-bearing constant: Tier 3 states
+    /// All Tier-1 kinds. Length 7 is a load-bearing constant: Tier 3 states
     /// that no other state can be emitted.
-    pub const ALL: [SyncKind; 6] = [
+    pub const ALL: [SyncKind; 7] = [
         SyncKind::OwnerProfile,
         SyncKind::MachineNames,
         SyncKind::HomePointer,
         SyncKind::IssuanceJournal,
         SyncKind::DeviceEnrollment,
         SyncKind::IssuanceMode,
+        SyncKind::HarnessDirectory,
     ];
 
     /// Whether a session at protocol `version` carries this kind.
@@ -264,6 +279,7 @@ impl SyncKind {
             | SyncKind::IssuanceJournal => true,
             SyncKind::DeviceEnrollment => version >= DEVICE_ENROLLMENT_PROTOCOL_VERSION,
             SyncKind::IssuanceMode => version >= ISSUANCE_MODE_PROTOCOL_VERSION,
+            SyncKind::HarnessDirectory => version >= HARNESS_DIRECTORY_PROTOCOL_VERSION,
         }
     }
 
@@ -278,6 +294,7 @@ impl SyncKind {
             | SyncKind::IssuanceJournal => RECORDS_FILE,
             SyncKind::DeviceEnrollment => ENROLLMENT_RECORDS_FILE,
             SyncKind::IssuanceMode => MODE_RECORDS_FILE,
+            SyncKind::HarnessDirectory => HARNESS_DIRECTORY_RECORDS_FILE,
         }
     }
 
@@ -291,6 +308,7 @@ impl SyncKind {
             0x04 => Some(Self::IssuanceJournal),
             0x05 => Some(Self::DeviceEnrollment),
             0x06 => Some(Self::IssuanceMode),
+            0x07 => Some(Self::HarnessDirectory),
             _ => None,
         }
     }
@@ -362,6 +380,23 @@ pub enum SyncValue {
         mode: crate::profile::CertMode,
         label: Option<String>,
     },
+    /// Per-machine enrolled harness directory (key = machine id hex).
+    /// Carries only public identifiers (labels, sub_agent_ids, daemon id,
+    /// suite group id) — never tokens, private keys, or certificates.
+    HarnessDirectory {
+        machine_id: String,
+        daemon_agent_id: String,
+        group_id: String,
+        entries: Vec<HarnessDirectoryEntry>,
+    },
+}
+
+/// One harness rider entry advertised in [`SyncValue::HarnessDirectory`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessDirectoryEntry {
+    pub label: String,
+    pub sub_agent_id: String,
+    pub group_id: String,
 }
 
 /// The state a [`SyncValue::DeviceEnrollment`] record carries (#1107).
@@ -457,6 +492,7 @@ impl SyncValue {
             SyncValue::IssuanceJournal { .. } => SyncKind::IssuanceJournal,
             SyncValue::DeviceEnrollment { .. } => SyncKind::DeviceEnrollment,
             SyncValue::IssuanceMode { .. } => SyncKind::IssuanceMode,
+            SyncValue::HarnessDirectory { .. } => SyncKind::HarnessDirectory,
         }
     }
 }
@@ -1478,6 +1514,7 @@ impl OwnerSyncStore {
             RECORDS_FILE,
             ENROLLMENT_RECORDS_FILE,
             MODE_RECORDS_FILE,
+            HARNESS_DIRECTORY_RECORDS_FILE,
             DEVICES_FILE,
             APPLY_PENDING_FILE,
             TOMBSTONES_FILE,
@@ -1496,6 +1533,8 @@ impl OwnerSyncStore {
             Self::load_json(&dir.join(ENROLLMENT_RECORDS_FILE)).await?;
         let persisted_mode_records: PersistedRecords =
             Self::load_json(&dir.join(MODE_RECORDS_FILE)).await?;
+        let persisted_harness_records: PersistedRecords =
+            Self::load_json(&dir.join(HARNESS_DIRECTORY_RECORDS_FILE)).await?;
         let persisted_devices: PersistedDevices = Self::load_json(&dir.join(DEVICES_FILE)).await?;
         let pending_apply: PersistedPendingApplies =
             Self::load_json(&dir.join(APPLY_PENDING_FILE)).await?;
@@ -1518,6 +1557,7 @@ impl OwnerSyncStore {
             .into_iter()
             .chain(persisted_enrollment_records.records)
             .chain(persisted_mode_records.records)
+            .chain(persisted_harness_records.records)
         {
             let key = (record.kind, record.key.clone());
             let wins = records
@@ -1915,7 +1955,11 @@ impl OwnerSyncStore {
         };
         let bytes = encode(part(&next, RECORDS_FILE))?;
         let mut extras: Vec<(&'static str, PathBuf, Vec<u8>)> = Vec::new();
-        for file in [ENROLLMENT_RECORDS_FILE, MODE_RECORDS_FILE] {
+        for file in [
+            ENROLLMENT_RECORDS_FILE,
+            MODE_RECORDS_FILE,
+            HARNESS_DIRECTORY_RECORDS_FILE,
+        ] {
             let wanted = part(&next, file);
             if wanted != part(&records, file) {
                 extras.push((file, self.dir.join(file), encode(wanted)?));
@@ -5853,6 +5897,8 @@ pub(crate) fn local_names_of(
         SyncValue::DeviceEnrollment { .. } => None,
         // #2182: `commit_batch` writes mode lines to the journal file.
         SyncValue::IssuanceMode { .. } => None,
+        // HarnessDirectory is read on demand by `/rider/directory`.
+        SyncValue::HarnessDirectory { .. } => None,
     }
 }
 
@@ -6759,7 +6805,7 @@ mod tests {
         // every other kind tag is undecodable (deny-by-default allowlist).
         // #1107 added the fifth, `DeviceEnrollment`; #2182 the sixth,
         // `IssuanceMode`.
-        assert_eq!(SyncKind::ALL.len(), 6);
+        assert_eq!(SyncKind::ALL.len(), 7);
         for byte in 0u8..=255 {
             let decoded = SyncKind::from_u8(byte);
             let known = SyncKind::ALL.iter().any(|k| k.as_u8() == byte);
@@ -6809,6 +6855,19 @@ mod tests {
                         not_after: None,
                         mode: crate::profile::CertMode::Rider,
                         label: Some("l".into()),
+                    }
+                }
+                SyncKind::HarnessDirectory => {
+                    key = hex::encode(machine(4).0);
+                    SyncValue::HarnessDirectory {
+                        machine_id: hex::encode(machine(4).0),
+                        daemon_agent_id: "a".into(),
+                        group_id: "g".into(),
+                        entries: vec![HarnessDirectoryEntry {
+                            label: "claude".into(),
+                            sub_agent_id: "b".into(),
+                            group_id: "g".into(),
+                        }],
                     }
                 }
             };
