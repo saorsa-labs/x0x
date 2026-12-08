@@ -2203,10 +2203,11 @@ function renderSidebar(){
   });
   document.getElementById('sb-spaces').innerHTML=sh||'<div style="padding:4px 20px;font-size:11px;color:var(--tx3)">No spaces yet</div>';
 
-  // DMs — sort by last seen (most recent first), then by name when tied or unknown
+  // DMs — conversations first (open, unread, or with history), then the
+  // most recently seen contacts, up to DM_SIDEBAR_MIN rows in total.
   let dh='';
-  const sortedContacts=[...contacts].filter(c=>c.trust_level!=='Blocked').sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)||comparePeople(a,b)).slice(0,20);
-  sortedContacts.forEach(c=>{
+  const dmList=dmSidebarContacts(contacts,dmt);
+  dmList.shown.forEach(c=>{
     const active=S.get('view')==='dm'&&dmt===c.agent_id;
     const unread=LS.get('unread_'+c.agent_id,0);
     dh+='<div class="sb-item'+(active?' active':'')+'" onclick="navigateDm(\''+escJs(c.agent_id)+'\')" title="'+esc(c.label||c.agent_id)+'">';
@@ -2215,7 +2216,49 @@ function renderSidebar(){
     if(unread>0)dh+='<span class="badge-count">'+unread+'</span>';
     dh+='</div>';
   });
+  if(dmList.hidden>0){
+    dh+='<div class="sb-item" onclick="navigate(\'people\')" title="Open People to find any contact">';
+    dh+='<span class="icon">&#128101;</span><span>All contacts ('+dmList.hidden+' more)</span></div>';
+  }
   document.getElementById('sb-dms').innerHTML=dh||'<div style="padding:4px 20px;font-size:11px;color:var(--tx3)">No contacts</div>';
+}
+
+// Sidebar DM list. A contact with a conversation must stay reachable, even
+// when the operator has hundreds of contacts: before, only the 20 most
+// recently seen contacts were listed, so an older conversation (or a new
+// unread message from a quiet contact) had no way in except a #/dm/ link.
+var dmPartnerSet=null;
+function dmPartners(){
+  if(dmPartnerSet)return dmPartnerSet;
+  dmPartnerSet=new Set(Object.keys(dmHistory).filter(k=>(dmHistory[k]||[]).length));
+  try{
+    for(let i=0;i<localStorage.length;i++){
+      const k=localStorage.key(i);
+      if(k&&k.startsWith('x0x_v2_dm_'))dmPartnerSet.add(k.slice(10));
+    }
+  }catch(e){}
+  return dmPartnerSet;
+}
+function lastDmTime(agentId){
+  const h=dmHistory[agentId]||LS.get('dm_'+agentId,[]);
+  return h.length?(h[h.length-1].timestamp||0):0;
+}
+function dmSidebarContacts(contacts,openTarget){
+  const DM_SIDEBAR_MIN=20,DM_SIDEBAR_MAX_CONVERSATIONS=50;
+  const people=contacts.filter(c=>c.trust_level!=='Blocked');
+  const partners=dmPartners();
+  const convo=[],rest=[];
+  people.forEach(c=>{
+    const unread=LS.get('unread_'+c.agent_id,0);
+    if(c.agent_id===openTarget||unread>0||partners.has(c.agent_id))convo.push({c,unread,t:lastDmTime(c.agent_id)});
+    else rest.push(c);
+  });
+  // Unread first, then the most recent conversation, then by name.
+  convo.sort((a,b)=>(b.unread>0)-(a.unread>0)||b.t-a.t||comparePeople(a.c,b.c));
+  const shown=convo.slice(0,DM_SIDEBAR_MAX_CONVERSATIONS).map(x=>x.c);
+  rest.sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)||comparePeople(a,b));
+  rest.slice(0,Math.max(0,DM_SIDEBAR_MIN-shown.length)).forEach(c=>shown.push(c));
+  return {shown,hidden:people.length-shown.length};
 }
 
 function updateSidebarActive(){
@@ -4593,6 +4636,7 @@ function addDmMsg(agentId,msg){
   dmHistory[agentId].push(msg);
   if(dmHistory[agentId].length>200)dmHistory[agentId].splice(0,dmHistory[agentId].length-200);
   LS.set('dm_'+agentId,dmHistory[agentId]);
+  dmPartners().add(agentId);
   if(S.get('view')==='dm'&&S.get('dmTarget')===agentId){
     const msgs=document.getElementById('dm-msgs');
     if(msgs){appendChatMsg(msgs,msg);msgs.scrollTop=msgs.scrollHeight}
@@ -6247,6 +6291,7 @@ function renderAgentDetail(el,data){
       <div style="font:600 14px var(--sans)">${esc(name)}</div>
       <div style="margin:4px 0">${trustHtml(trust)}</div>
       <div class="aid" onclick="copyText('${aid}')" style="font-size:11px">${aid}</div>
+      ${trust!=='Blocked'?`<button class="pri" style="margin-top:8px" onclick="hideDetail();navigateDm('${aid}')" title="Open a direct message with this agent">&#9993; Message</button>`:''}
     </div>
     <h3>Identity Type</h3>
     <div class="card mb">
