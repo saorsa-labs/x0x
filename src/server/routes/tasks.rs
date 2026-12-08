@@ -265,13 +265,14 @@ async fn active_group_members(
 
 /// Build the issue #2300 signed group-epoch membership proof for a local
 /// ownership transfer, when this node can: the list is group-scoped, the
-/// group resolves, and a retained commit exists whose roster projection
-/// re-derives its signed root, whose committer is an Active `Owner`/`Admin`
-/// in that same roster, and which holds both `from` and `to` as Active
-/// members. The newest qualifying retained commit wins. Returns `None`
-/// otherwise — the hop then signs the v2 domain exactly as before, so plain
-/// lists, unresolved groups, alias-spelled topics and legacy groups with no
-/// retained log keep working.
+/// group resolves with a genesis record, and a retained commit exists that is
+/// signed by the genesis creator (the pure validator's creator anchor), not
+/// withdrawn, whose roster projection re-derives its signed root with the
+/// creator seated as an Active `Owner`/`Admin`, and which holds both `from`
+/// and `to` as Active members. The newest qualifying retained commit wins.
+/// Returns `None` otherwise — the hop then signs the v2 domain exactly as
+/// before, so plain lists, unresolved groups, alias-spelled topics and legacy
+/// groups with no genesis or retained log keep working.
 async fn build_transfer_membership_proof(
     state: &Arc<AppState>,
     id: &str,
@@ -285,22 +286,26 @@ async fn build_transfer_membership_proof(
     let scope = x0x::crdt::TaskListId::from_topic(id);
     let groups = state.named_groups.read().await;
     let (_, info) = crate::server::resolve_group_entry_locked(&groups, &scoped.group_id)?;
+    // The creator anchor needs the genesis record; a pre-D.3 group without a
+    // reconstructed genesis cannot mint proofs.
+    let genesis = info.genesis.clone()?;
     let mut retained: Vec<&x0x::groups::RetainedCommit> = info.commit_log.iter().collect();
     retained.sort_by_key(|rc| std::cmp::Reverse(rc.commit.revision));
     for rc in retained {
-        // Digest-only roster: certificate bytes are not hashed into the
-        // signed root and would bloat every hop on the wire.
+        // ProofRosterEntry carries no certificate bytes by construction.
         let roster: std::collections::BTreeMap<_, _> = rc
             .roster
             .iter()
             .map(|(member_id, snap)| {
-                let mut snap = snap.clone();
-                snap.certificate = None;
-                (member_id.clone(), snap)
+                (
+                    member_id.clone(),
+                    x0x::crdt::ProofRosterEntry::from_snapshot(snap),
+                )
             })
             .collect();
         let proof = x0x::crdt::TransferMembershipProof {
             topic: id.to_string(),
+            genesis: genesis.clone(),
             commit: rc.commit.clone(),
             roster,
         };

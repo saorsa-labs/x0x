@@ -160,11 +160,21 @@ pub struct TaskList {
     pending_ownership_order: VecDeque<TaskId>,
 }
 
-/// Cap on distinct tasks buffered awaiting their task add delta.
-const MAX_PENDING_OWNERSHIP_CHAINS: usize = 256;
+/// Cap on distinct tasks buffered awaiting their task add delta. Together
+/// with the per-task candidate cap and the per-chain byte cap this bounds the
+/// pending hold to ~32 MiB under unrostered flooding (issue #2300 review:
+/// proof-bearing hops are ~30 KB each, so the old 256-task cap alone allowed
+/// gigabytes).
+const MAX_PENDING_OWNERSHIP_CHAINS: usize = 64;
 
 /// Cap on distinct-root candidate chains held per pending task id.
 const MAX_PENDING_CHAINS_PER_TASK: usize = 4;
+
+/// Largest serialized candidate chain the pending hold will buffer. A chain
+/// over this (a long proven chain) is simply not buffered pre-add: once the
+/// task's add delta lands, the chain re-arrives through the periodic
+/// re-publish and cold-start `StateRequest` serves and merges normally.
+const PENDING_CHAIN_MAX_BYTES: u64 = 128 * 1024;
 
 impl TaskList {
     /// Create a new empty task list.
@@ -627,6 +637,9 @@ impl TaskList {
             } else if let Some(valid) =
                 validate_ownership_chain_unanchored(&scope, &task_id, &remote_chain)
             {
+                if bincode::serialized_size(&valid).unwrap_or(u64::MAX) > PENDING_CHAIN_MAX_BYTES {
+                    continue;
+                }
                 let root = valid[0].from_agent;
                 if !self.pending_ownership.contains_key(&task_id) {
                     while self.pending_ownership.len() >= MAX_PENDING_OWNERSHIP_CHAINS {

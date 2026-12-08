@@ -34,23 +34,25 @@ const STATE_SYNC_TOPIC_SUFFIX: &str = "/state-sync";
 /// groups.
 const OWNERSHIP_TOPIC_SUFFIX: &str = "/ownership";
 
-// v3 (issue #2300): transfers may embed a `TransferMembershipProof`, which
-// changes the bincode layout of `TaskOwnershipTransfer`. Peers on either side
-// of the version ignore the other's frames (version check + decode failure);
-// chains re-replicate once the fleet converges, and sidecars carry local state
-// across the upgrade.
-const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 3;
+// Frame versions on `{topic}/ownership`. A chain whose hops carry no
+// membership proof still travels in the v2 layout, so v2 and v3 peers stay
+// fully interoperable for plain lists and legacy groups during a rolling
+// upgrade; only proof-bearing chains (issue #2300) use the v3 layout, which
+// v2 peers ignore (version check + decode failure) until they upgrade — they
+// could not verify a v3 hop's signature domain anyway.
+const OWNERSHIP_SYNC_FRAME_VERSION_V2: u8 = 2;
+const OWNERSHIP_SYNC_FRAME_VERSION_V3: u8 = 3;
 
 /// Maximum number of individual ownership transfers packed into a single
 /// bincode `OwnershipSyncFrame`.
 const MAX_OWNERSHIP_TRANSFERS_PER_FRAME: usize = 64;
 
 /// Byte budget per encoded ownership frame. A proof-bearing hop can reach
-/// ~48 KB (ML-DSA signatures plus a capped 128-entry roster projection), so
+/// ~30 KB (ML-DSA signatures plus a capped 64-entry roster projection), so
 /// the transfer-count cap alone no longer keeps frames comfortably under the
 /// 4 MiB `MAX_LEAF_GOSSIP_FRAME_BYTES` limit; the encoder flushes a frame
 /// before this budget is crossed. One chain is never split: its worst case
-/// (64 proven hops, ~3 MB) still fits a single frame.
+/// (64 proven hops, ~2 MB) still fits a single frame.
 const OWNERSHIP_FRAME_BYTE_BUDGET: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,16 +62,64 @@ struct OwnershipSyncFrame {
     chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
 }
 
-fn encode_ownership_frames(
+/// The exact v2 wire layout of a transfer (pre-#2300, no `membership_proof`
+/// field), kept so unproven chains round-trip with v2 peers. Positional
+/// bincode cannot tolerate the new trailing `Option`, so this is a distinct
+/// struct, not a serde attribute.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TaskOwnershipTransferWireV2 {
+    seq: u64,
+    prev_hash: [u8; 32],
+    from_agent: crate::identity::AgentId,
+    to_agent: crate::identity::AgentId,
+    transferred_at_ms: u64,
+    signer_public_key: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnershipSyncFrameV2 {
+    version: u8,
     sender: PeerId,
-    chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+    chains: Vec<(TaskId, Vec<TaskOwnershipTransferWireV2>)>,
+}
+
+fn transfer_to_wire_v2(tr: &TaskOwnershipTransfer) -> TaskOwnershipTransferWireV2 {
+    TaskOwnershipTransferWireV2 {
+        seq: tr.seq,
+        prev_hash: tr.prev_hash,
+        from_agent: tr.from_agent,
+        to_agent: tr.to_agent,
+        transferred_at_ms: tr.transferred_at_ms,
+        signer_public_key: tr.signer_public_key.clone(),
+        signature: tr.signature.clone(),
+    }
+}
+
+fn transfer_from_wire_v2(tr: TaskOwnershipTransferWireV2) -> TaskOwnershipTransfer {
+    TaskOwnershipTransfer {
+        seq: tr.seq,
+        prev_hash: tr.prev_hash,
+        from_agent: tr.from_agent,
+        to_agent: tr.to_agent,
+        transferred_at_ms: tr.transferred_at_ms,
+        signer_public_key: tr.signer_public_key,
+        signature: tr.signature,
+        membership_proof: None,
+    }
+}
+
+/// Pack `(task_id, chain)` entries into encoded frames under both the
+/// transfer-count cap and the byte budget; a chain is never split.
+fn pack_ownership_frames<C: Serialize>(
+    entries: Vec<(TaskId, Vec<C>)>,
+    encode_frame: impl Fn(Vec<(TaskId, Vec<C>)>) -> Result<Vec<u8>>,
 ) -> Result<Vec<Vec<u8>>> {
     let mut frames: Vec<Vec<u8>> = Vec::new();
-    let mut batch: Vec<(TaskId, Vec<TaskOwnershipTransfer>)> = Vec::new();
+    let mut batch: Vec<(TaskId, Vec<C>)> = Vec::new();
     let mut batch_transfers: usize = 0;
     let mut batch_bytes: u64 = 0;
-
-    for (task_id, chain) in chains {
+    for (task_id, chain) in entries {
         if chain.is_empty() {
             continue;
         }
@@ -82,15 +132,7 @@ fn encode_ownership_frames(
             && (batch_transfers + n > MAX_OWNERSHIP_TRANSFERS_PER_FRAME
                 || batch_bytes + entry_bytes > OWNERSHIP_FRAME_BYTE_BUDGET)
         {
-            let frame = OwnershipSyncFrame {
-                version: OWNERSHIP_SYNC_FRAME_VERSION,
-                sender,
-                chains: std::mem::take(&mut batch),
-            };
-            let encoded = bincode::serialize(&frame).map_err(|e| {
-                crate::crdt::CrdtError::Gossip(format!("failed to serialize ownership frame: {e}"))
-            })?;
-            frames.push(encoded);
+            frames.push(encode_frame(std::mem::take(&mut batch))?);
             batch_transfers = 0;
             batch_bytes = 0;
         }
@@ -98,20 +140,79 @@ fn encode_ownership_frames(
         batch_bytes += entry_bytes;
         batch.push(entry);
     }
-
     if !batch.is_empty() {
-        let frame = OwnershipSyncFrame {
-            version: OWNERSHIP_SYNC_FRAME_VERSION,
+        frames.push(encode_frame(batch)?);
+    }
+    Ok(frames)
+}
+
+fn encode_ownership_frames(
+    sender: PeerId,
+    chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut v2_entries: Vec<(TaskId, Vec<TaskOwnershipTransferWireV2>)> = Vec::new();
+    let mut v3_entries: Vec<(TaskId, Vec<TaskOwnershipTransfer>)> = Vec::new();
+    for (task_id, chain) in chains {
+        if chain.is_empty() {
+            continue;
+        }
+        if chain.iter().all(|t| t.membership_proof.is_none()) {
+            v2_entries.push((task_id, chain.iter().map(transfer_to_wire_v2).collect()));
+        } else {
+            v3_entries.push((task_id, chain));
+        }
+    }
+    let serialize_err = |e: bincode::Error| {
+        crate::crdt::CrdtError::Gossip(format!("failed to serialize ownership frame: {e}"))
+    };
+    let mut frames = pack_ownership_frames(v2_entries, |batch| {
+        bincode::serialize(&OwnershipSyncFrameV2 {
+            version: OWNERSHIP_SYNC_FRAME_VERSION_V2,
             sender,
             chains: batch,
-        };
-        let encoded = bincode::serialize(&frame).map_err(|e| {
-            crate::crdt::CrdtError::Gossip(format!("failed to serialize ownership frame: {e}"))
-        })?;
-        frames.push(encoded);
-    }
-
+        })
+        .map_err(serialize_err)
+    })?;
+    frames.extend(pack_ownership_frames(v3_entries, |batch| {
+        bincode::serialize(&OwnershipSyncFrame {
+            version: OWNERSHIP_SYNC_FRAME_VERSION_V3,
+            sender,
+            chains: batch,
+        })
+        .map_err(serialize_err)
+    })?);
     Ok(frames)
+}
+
+type OwnershipChains = Vec<(TaskId, Vec<TaskOwnershipTransfer>)>;
+
+/// Decode one `{topic}/ownership` payload of either wire version into
+/// `(sender, chains)`; `None` for anything else.
+fn decode_ownership_frame(payload: &[u8]) -> Option<(PeerId, OwnershipChains)> {
+    if let Ok(frame) =
+        crate::wire_compat::decode_bincode::<OwnershipSyncFrame>("OwnershipSyncFrame", payload)
+    {
+        if frame.version == OWNERSHIP_SYNC_FRAME_VERSION_V3 {
+            return Some((frame.sender, frame.chains));
+        }
+    }
+    if let Ok(frame) =
+        crate::wire_compat::decode_bincode::<OwnershipSyncFrameV2>("OwnershipSyncFrameV2", payload)
+    {
+        if frame.version == OWNERSHIP_SYNC_FRAME_VERSION_V2 {
+            return Some((
+                frame.sender,
+                frame
+                    .chains
+                    .into_iter()
+                    .map(|(tid, chain)| {
+                        (tid, chain.into_iter().map(transfer_from_wire_v2).collect())
+                    })
+                    .collect(),
+            ));
+        }
+    }
+    None
 }
 
 const STATE_REQUEST_RETRY_SECS: [u64; 4] = [1, 5, 15, 30];
@@ -1595,16 +1696,10 @@ impl TaskListSync {
                         }
                     },
                 };
-                let Ok(frame) = crate::wire_compat::decode_bincode::<OwnershipSyncFrame>(
-                    "OwnershipSyncFrame",
-                    &payload,
-                ) else {
+                let Some((frame_sender, frame_chains)) = decode_ownership_frame(&payload) else {
                     continue;
                 };
-                if frame.version != OWNERSHIP_SYNC_FRAME_VERSION
-                    || frame.sender == ownership_local_peer
-                    || frame.chains.is_empty()
-                {
+                if frame_sender == ownership_local_peer || frame_chains.is_empty() {
                     continue;
                 }
                 let _section = ownership_lifecycle.lock().await;
@@ -1638,7 +1733,7 @@ impl TaskListSync {
                         list.set_authorized_agents(r);
                     }
                     if authorized {
-                        changed = list.merge_remote_ownership_chains(frame.chains);
+                        changed = list.merge_remote_ownership_chains(frame_chains);
                     }
                 }
                 if changed {
@@ -2181,6 +2276,81 @@ mod tests {
     use crate::identity::AgentId;
     use crate::network::{NetworkConfig, NetworkNode};
     use std::time::Duration;
+
+    /// Issue #2300 review blocker 3: `RosterMemberSnapshot`'s
+    /// `skip_serializing_if` fields cannot round-trip positional bincode, so
+    /// proven hops must survive encode/decode on the ownership wire — and
+    /// unproven chains must still travel in the exact v2 frame layout so v2
+    /// peers interoperate during a rolling upgrade.
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn ownership_frames_round_trip_proven_v3_and_legacy_v2() {
+        let g = crate::crdt::provenance::test_support::proven_group();
+        let proven_tid = TaskId::new("proven", &g.id_a, 1);
+        let proven_hop = crate::crdt::sign_ownership_transfer(
+            &g.signing_a,
+            &g.scope,
+            &proven_tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let plain_tid = TaskId::new("plain", &g.id_b, 1);
+        let plain_hop = crate::crdt::sign_ownership_transfer(
+            &g.signing_b,
+            &g.scope,
+            &plain_tid,
+            1,
+            [0u8; 32],
+            g.id_b,
+            g.id_a,
+            1_000,
+            None,
+        )
+        .unwrap();
+
+        let sender = PeerId::new([7u8; 32]);
+        let frames = encode_ownership_frames(
+            sender,
+            vec![
+                (proven_tid, vec![proven_hop.clone()]),
+                (plain_tid, vec![plain_hop.clone()]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(frames.len(), 2, "one v2 frame and one v3 frame");
+
+        let mut decoded: Vec<(TaskId, Vec<crate::crdt::TaskOwnershipTransfer>)> = Vec::new();
+        let mut legacy_frames = 0;
+        for frame in &frames {
+            if let Ok(v2) = crate::wire_compat::decode_bincode::<OwnershipSyncFrameV2>(
+                "OwnershipSyncFrameV2",
+                frame,
+            ) {
+                if v2.version == OWNERSHIP_SYNC_FRAME_VERSION_V2 {
+                    legacy_frames += 1;
+                }
+            }
+            let (from, chains) = decode_ownership_frame(frame).expect("decodes");
+            assert_eq!(from, sender);
+            decoded.extend(chains);
+        }
+        assert_eq!(
+            legacy_frames, 1,
+            "the unproven chain travels in the exact v2 wire layout"
+        );
+        decoded.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let mut expected = vec![(proven_tid, vec![proven_hop]), (plain_tid, vec![plain_hop])];
+        expected.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        assert_eq!(
+            decoded, expected,
+            "both chains round-trip bit-exactly, membership proof included"
+        );
+    }
 
     fn agent(n: u8) -> AgentId {
         AgentId([n; 32])

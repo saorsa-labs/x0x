@@ -50,10 +50,13 @@ pub const OWNERSHIP_TRANSFER_DOMAIN_V3: &[u8] = b"x0x.task.transfer.v3";
 /// Domain separator for [`transfer_membership_proof_digest`].
 pub const TRANSFER_MEMBERSHIP_PROOF_DOMAIN: &[u8] = b"x0x.task.transfer.proof.v1";
 
-/// Upper bound on roster entries one hop's membership proof may carry. Bounds
-/// wire-frame size and verification cost; enforced at signing AND at
-/// verification, so an oversized proof fails closed everywhere.
-pub const MAX_PROOF_ROSTER_ENTRIES: usize = 128;
+/// Upper bound on roster entries one hop's membership proof may carry (a
+/// group larger than this falls back to unproven v2 hops). Bounds wire-frame
+/// size and verification cost — a worst-case 64-hop chain of proven hops must
+/// stay well under the 4 MiB gossip frame cap, since one chain is never split
+/// across frames. Enforced at signing AND at verification, so an oversized
+/// proof fails closed everywhere.
+pub const MAX_PROOF_ROSTER_ENTRIES: usize = 64;
 
 /// Maximum length of an ownership transfer chain for a single task (bounds
 /// memory and signature verification cost).
@@ -67,28 +70,95 @@ pub const MAX_OWNERSHIP_TRANSFERS: usize = 64;
 ///
 /// 1. `TaskListId::from_topic(topic) == scope` binds the proof to this exact
 ///    list, and the `x0x.group.<group_id>.symphony.<list_id>` topic shape
-///    binds `commit.group_id` to the group that owns the list — so an admin of
-///    some OTHER group cannot mint a roster containing sybils and replay it
-///    here.
-/// 2. `commit.verify_structure()` checks the ML-DSA-65 signature and the
-///    state-hash consistency of the embedded [`crate::groups::GroupStateCommit`].
-/// 3. The digest-only roster projection must re-derive `commit.roster_root`
-///    (the root is covered by the signed state hash).
-/// 4. `commit.committed_by` must be an `Active` `Owner`/`Admin` in the
-///    embedded roster itself, and both `from_agent` and `to_agent` must be
-///    `Active` members at that committed epoch.
+///    binds the proof to the group that owns the list.
+/// 2. **Creator anchor**: the embedded [`crate::groups::GroupGenesis`] must
+///    re-derive its own `group_id` (`GroupGenesis::derive_group_id`), that id
+///    must equal both the topic's `<group_id>` and `commit.group_id`, and
+///    `commit.committed_by` must BE `genesis.creator_agent_id`. A
+///    `GroupStateCommit` is only internally consistent
+///    ([`crate::groups::GroupStateCommit::verify_structure`] checks signature
+///    and state-hash, not authority), so without this anchor any keypair could
+///    self-assert a roster of sybils under this group's id; the group id IS a
+///    BLAKE3 hash over `(creator, created_at, nonce)`, so forging a commit
+///    that passes requires the creator's signing key or a hash preimage.
+/// 3. `commit.verify_structure()` checks the ML-DSA-65 signature and the
+///    state-hash consistency, and withdrawn commits are rejected.
+/// 4. The digest-only roster projection must re-derive `commit.roster_root`
+///    (the root is covered by the signed state hash); entries carrying
+///    certificate bytes or oversized fields are rejected.
+/// 5. The committer must be an `Active` `Owner`/`Admin` in the embedded
+///    roster, and both `from_agent` and `to_agent` must be `Active` members
+///    at that committed epoch.
 ///
 /// No mutable current membership is consulted, so chain validity stays a pure
 /// join-semilattice input and replicas converge across cold joins, restarts,
-/// and membership churn.
+/// and membership churn. Residual boundary: a malicious group CREATOR can
+/// still mint proofs for rosters of their own choosing (they could already
+/// rewrite their group's roster), and only creator-signed commits qualify as
+/// anchors — groups whose current commits are signed by later admins fall back
+/// to unproven v2 hops until a delegation-chain anchor ships.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferMembershipProof {
     /// Full task-list topic string (`x0x.group.<group_id>.symphony.<list_id>`).
     pub topic: String,
+    /// The group's immutable genesis record; its derived id anchors
+    /// `commit.committed_by` to the group creator.
+    pub genesis: crate::groups::GroupGenesis,
     /// Signed group state commit at the membership epoch the hop was signed in.
     pub commit: crate::groups::GroupStateCommit,
     /// Digest-only roster projection re-deriving `commit.roster_root`.
-    pub roster: std::collections::BTreeMap<String, crate::groups::RosterMemberSnapshot>,
+    pub roster: std::collections::BTreeMap<String, ProofRosterEntry>,
+}
+
+/// One roster seat inside a [`TransferMembershipProof`].
+///
+/// A dedicated type rather than `RosterMemberSnapshot`, for two reasons:
+/// the snapshot's optional fields are `skip_serializing_if`, which the
+/// positional bincode `{topic}/ownership` frames cannot round-trip (serialize
+/// skips the field, deserialize still expects it), and it carries an optional
+/// `certificate` byte blob that a proof must never transport. Every field here
+/// is always encoded, and there is structurally no certificate to stuff.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofRosterEntry {
+    /// The seat's role at the committed epoch.
+    pub role: crate::groups::GroupRole,
+    /// The seat's membership state at the committed epoch.
+    pub state: crate::groups::GroupMemberState,
+    /// TreeKEM key-package incarnation hash, when the snapshot carried one.
+    pub treekem_key_package_hash: Option<String>,
+    /// ADR-0038 certificate digest, when the seat carried one (it feeds the
+    /// signed `roster_root`).
+    pub certificate_digest: Option<String>,
+}
+
+impl ProofRosterEntry {
+    /// Project a [`crate::groups::RosterMemberSnapshot`] into proof form,
+    /// dropping any carried certificate bytes.
+    #[must_use]
+    pub fn from_snapshot(snap: &crate::groups::RosterMemberSnapshot) -> Self {
+        Self {
+            role: snap.role,
+            state: snap.state,
+            treekem_key_package_hash: snap.treekem_key_package_hash.clone(),
+            certificate_digest: snap.certificate_digest.clone(),
+        }
+    }
+}
+
+/// Re-derive the signed roster root from a proof's entries, mirroring
+/// [`crate::groups::roster_root_of_projection`].
+#[must_use]
+fn roster_root_of_proof(roster: &std::collections::BTreeMap<String, ProofRosterEntry>) -> String {
+    let mut entries: Vec<(
+        &str,
+        crate::groups::GroupRole,
+        crate::groups::GroupMemberState,
+        Option<String>,
+    )> = roster
+        .iter()
+        .map(|(id, e)| (id.as_str(), e.role, e.state, e.certificate_digest.clone()))
+        .collect();
+    crate::groups::state_commit::roster_root_from_entries(&mut entries)
 }
 
 impl std::hash::Hash for TransferMembershipProof {
@@ -102,20 +172,63 @@ fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
+/// `None` and `Some("")` hash differently (presence byte), so a relay cannot
+/// toggle an optional field between the two without breaking the hop
+/// signature — `PartialEq` distinguishes them, and two unequal hops that both
+/// verify would break merge commutativity.
+fn update_opt_len_prefixed(hasher: &mut blake3::Hasher, value: Option<&str>) {
+    match value {
+        None => {
+            hasher.update(&[0u8]);
+        }
+        Some(s) => {
+            hasher.update(&[1u8]);
+            update_len_prefixed(hasher, s.as_bytes());
+        }
+    }
+}
+
 /// BLAKE3 digest binding a [`TransferMembershipProof`] into a v3 hop's signed
-/// bytes. Covers the topic and the commit's `state_hash` (which covers
-/// `group_id`, `revision` and `roster_root`, and the roster through the root),
-/// plus the commit's signer and signature so the exact signed commit instance
-/// is pinned, not merely its state.
+/// bytes. An explicit canonical field-by-field encoding covering EVERY field
+/// of the proof — topic, full genesis, full commit, and every roster entry
+/// including `treekem_key_package_hash` and `certificate_digest` (fields the
+/// signed `roster_root` does not pin). Any relay mutation of any proof byte
+/// therefore breaks the hop's ML-DSA-65 signature, which keeps
+/// [`merge_ownership_chains`] strictly commutative (two hops that compare
+/// unequal can never both verify). Field-by-field rather than a serialized
+/// struct so the digest stays reproducible across future serde layout changes.
 #[must_use]
 pub fn transfer_membership_proof_digest(proof: &TransferMembershipProof) -> [u8; 32] {
     let mut h = blake3::Hasher::new();
     h.update(TRANSFER_MEMBERSHIP_PROOF_DOMAIN);
     update_len_prefixed(&mut h, proof.topic.as_bytes());
+    update_len_prefixed(&mut h, proof.genesis.group_id.as_bytes());
+    update_len_prefixed(&mut h, proof.genesis.creator_agent_id.as_bytes());
+    h.update(&proof.genesis.created_at.to_le_bytes());
+    update_len_prefixed(&mut h, proof.genesis.creation_nonce.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.group_id.as_bytes());
+    h.update(&proof.commit.revision.to_le_bytes());
+    update_opt_len_prefixed(&mut h, proof.commit.prev_state_hash.as_deref());
+    update_len_prefixed(&mut h, proof.commit.roster_root.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.policy_hash.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.public_meta_hash.as_bytes());
+    update_opt_len_prefixed(&mut h, proof.commit.security_binding.as_deref());
+    h.update(&[u8::from(proof.commit.withdrawn)]);
     update_len_prefixed(&mut h, proof.commit.state_hash.as_bytes());
     update_len_prefixed(&mut h, proof.commit.committed_by.as_bytes());
+    h.update(&proof.commit.committed_at.to_le_bytes());
     update_len_prefixed(&mut h, proof.commit.signer_public_key.as_bytes());
     update_len_prefixed(&mut h, proof.commit.signature.as_bytes());
+    h.update(&(proof.roster.len() as u64).to_le_bytes());
+    for (member_id, entry) in &proof.roster {
+        update_len_prefixed(&mut h, member_id.as_bytes());
+        h.update(&[
+            crate::groups::state_commit::role_byte(entry.role),
+            crate::groups::state_commit::state_byte(entry.state),
+        ]);
+        update_opt_len_prefixed(&mut h, entry.treekem_key_package_hash.as_deref());
+        update_opt_len_prefixed(&mut h, entry.certificate_digest.as_deref());
+    }
     *h.finalize().as_bytes()
 }
 
@@ -126,11 +239,23 @@ pub fn transfer_membership_proof_digest(proof: &TransferMembershipProof) -> [u8;
 fn group_id_of_task_topic(topic: &str) -> Option<&str> {
     let rest = topic.strip_prefix("x0x.group.")?;
     let (group_id, list_id) = rest.split_once(".symphony.")?;
-    if group_id.is_empty() || list_id.is_empty() || group_id.contains('.') {
+    if group_id.is_empty() || list_id.is_empty() || group_id.contains('.') || list_id.contains('.')
+    {
         return None;
     }
     Some(group_id)
 }
+
+/// Longest string field accepted inside a proof (member ids, hashes, digests
+/// and nonces are 64-hex; roles/states are bytes). Bounds what a relay-visible
+/// proof can carry per field.
+const MAX_PROOF_FIELD_CHARS: usize = 128;
+
+/// Longest accepted proof topic (`x0x.group.<64-hex>.symphony.<list_id>`).
+const MAX_PROOF_TOPIC_CHARS: usize = 512;
+
+/// Longest accepted commit `security_binding` (a composite hash string).
+const MAX_PROOF_BINDING_CHARS: usize = 1024;
 
 /// Verify a [`TransferMembershipProof`] for one hop. Pure function of its
 /// arguments — see the type-level docs for the exact checks. Never panics.
@@ -141,8 +266,46 @@ pub fn verify_transfer_membership_proof(
     from_agent: &AgentId,
     to_agent: &AgentId,
 ) -> bool {
-    use crate::groups::{GroupMemberState, GroupRole};
+    use crate::groups::{GroupGenesis, GroupMemberState, GroupRole};
     if proof.roster.len() > MAX_PROOF_ROSTER_ENTRIES {
+        return false;
+    }
+    if proof.roster.iter().any(|(member_id, entry)| {
+        member_id.len() > MAX_PROOF_FIELD_CHARS
+            || entry
+                .treekem_key_package_hash
+                .as_ref()
+                .is_some_and(|s| s.len() > MAX_PROOF_FIELD_CHARS)
+            || entry
+                .certificate_digest
+                .as_ref()
+                .is_some_and(|s| s.len() > MAX_PROOF_FIELD_CHARS)
+    }) {
+        return false;
+    }
+    // Relay-visible string fields are bounded so a hop cannot be stuffed past
+    // the gossip frame cap without breaking its signature anyway.
+    if proof.topic.len() > MAX_PROOF_TOPIC_CHARS
+        || proof.genesis.group_id.len() > MAX_PROOF_FIELD_CHARS
+        || proof.genesis.creator_agent_id.len() > MAX_PROOF_FIELD_CHARS
+        || proof.genesis.creation_nonce.len() > MAX_PROOF_FIELD_CHARS
+        || proof.commit.group_id.len() > MAX_PROOF_FIELD_CHARS
+        || proof
+            .commit
+            .prev_state_hash
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_PROOF_FIELD_CHARS)
+        || proof.commit.roster_root.len() > MAX_PROOF_FIELD_CHARS
+        || proof.commit.policy_hash.len() > MAX_PROOF_FIELD_CHARS
+        || proof.commit.public_meta_hash.len() > MAX_PROOF_FIELD_CHARS
+        || proof
+            .commit
+            .security_binding
+            .as_ref()
+            .is_some_and(|s| s.len() > MAX_PROOF_BINDING_CHARS)
+        || proof.commit.state_hash.len() > MAX_PROOF_FIELD_CHARS
+        || proof.commit.committed_by.len() > MAX_PROOF_FIELD_CHARS
+    {
         return false;
     }
     if TaskListId::from_topic(&proof.topic) != *scope {
@@ -151,13 +314,29 @@ pub fn verify_transfer_membership_proof(
     let Some(group_id) = group_id_of_task_topic(&proof.topic) else {
         return false;
     };
-    if group_id != proof.commit.group_id {
+    // Creator anchor: group_id is a hash over the genesis fields, so only the
+    // creator's key can sign a commit that passes all three equalities.
+    if GroupGenesis::derive_group_id(
+        &proof.genesis.creator_agent_id,
+        proof.genesis.created_at,
+        &proof.genesis.creation_nonce,
+    ) != proof.genesis.group_id
+    {
+        return false;
+    }
+    if group_id != proof.genesis.group_id || proof.commit.group_id != proof.genesis.group_id {
+        return false;
+    }
+    if proof.commit.committed_by != proof.genesis.creator_agent_id {
+        return false;
+    }
+    if proof.commit.withdrawn {
         return false;
     }
     if proof.commit.verify_structure().is_err() {
         return false;
     }
-    if crate::groups::roster_root_of_projection(&proof.roster) != proof.commit.roster_root {
+    if roster_root_of_proof(&proof.roster) != proof.commit.roster_root {
         return false;
     }
     let committer_authorized = proof
@@ -454,20 +633,31 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
     seen.len()
 }
 
-fn proven_hop_count(chain: &[TaskOwnershipTransfer]) -> usize {
-    chain
-        .iter()
-        .filter(|tr| tr.membership_proof.is_some())
-        .count()
+/// DISTINCT signers of membership-proven hops — not raw proven hop count,
+/// which two colluding members could inflate without bound by bouncing a task
+/// between themselves (`A -> X -> A -> X …`), re-opening the post-fork
+/// bounce-length attack the distinct-signer rule closed.
+fn distinct_proven_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
+    let mut seen = std::collections::HashSet::with_capacity(chain.len());
+    for tr in chain {
+        if tr.membership_proof.is_some() {
+            seen.insert(tr.from_agent);
+        }
+    }
+    seen.len()
 }
 
 /// Deterministic chain strength used by merge and by the pending-candidate
-/// eviction in `TaskList`: membership-proven hops first (a sybil key that was
-/// never an admitted group member cannot appear in a proven hop), then
-/// distinct signers. Pure function of the chain contents.
+/// eviction in `TaskList`: distinct membership-proven signers first (a sybil
+/// key that was never an admitted group member cannot appear in a proven hop,
+/// and bouncing between colluders does not add distinct signers), then
+/// distinct signers overall. Pure function of the chain contents.
 #[must_use]
 pub(crate) fn chain_rank(chain: &[TaskOwnershipTransfer]) -> (usize, usize) {
-    (proven_hop_count(chain), distinct_signer_count(chain))
+    (
+        distinct_proven_signer_count(chain),
+        distinct_signer_count(chain),
+    )
 }
 
 /// Deterministically merge two ownership transfer chains into a convergent
@@ -477,12 +667,14 @@ pub(crate) fn chain_rank(chain: &[TaskOwnershipTransfer]) -> (usize, usize) {
 ///    [`validate_ownership_chain`] (no dependence on local state or mutable
 ///    current roster), guaranteeing commutativity, associativity, idempotency,
 ///    and full convergence across cold joins, restarts, and membership churn.
-/// 2. Higher membership-proven hop count strictly wins (issue #2300): a v3 hop
-///    carries a signed group-epoch membership proof binding BOTH `from_agent`
-///    and `to_agent` to `Active` seats at a committed epoch, so an offline
-///    sybil key (`A -> S1 -> S2 -> X`) can never appear in a proven hop — a
-///    settled proven chain cannot be outranked by any unproven sybil fork,
-///    however many throwaway signers it grinds.
+/// 2. Higher DISTINCT membership-proven signer count strictly wins (issue
+///    #2300): a v3 hop carries a signed group-epoch membership proof binding
+///    BOTH `from_agent` and `to_agent` to `Active` seats at a committed epoch,
+///    so an offline sybil key (`A -> S1 -> S2 -> X`) can never appear in a
+///    proven hop — a settled proven chain cannot be outranked by any unproven
+///    sybil fork, however many throwaway signers it grinds. Distinct signers,
+///    not hop count, so colluders bouncing a task between themselves gain
+///    nothing from chain length.
 /// 3. At equal proven-hop count, higher distinct-signer count
 ///    (`HashSet<from_agent>.len()`) strictly wins: once a recipient has signed
 ///    an onward handoff (`A -> B -> C`, 2 distinct signers), a solo non-sybil
@@ -755,6 +947,107 @@ pub fn purge_unattested_elements(
     }
 
     dropped
+}
+
+/// Shared fixtures for membership-proof tests here and in `crdt::sync`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::crdt::TaskListId;
+    use crate::gossip::SigningContext;
+    use crate::groups::{GroupGenesis, GroupMemberState, GroupRole, GroupStateCommit};
+    use crate::identity::AgentKeypair;
+    use std::collections::BTreeMap;
+
+    pub(crate) fn topic_for(group_id: &str) -> String {
+        format!("x0x.group.{group_id}.symphony.board")
+    }
+
+    pub(crate) fn active_entry(role: GroupRole) -> ProofRosterEntry {
+        ProofRosterEntry {
+            role,
+            state: GroupMemberState::Active,
+            treekem_key_package_hash: None,
+            certificate_digest: None,
+        }
+    }
+
+    pub(crate) fn proof_for(
+        topic: &str,
+        genesis: &GroupGenesis,
+        committer: &AgentKeypair,
+        withdrawn: bool,
+        members: &[(AgentId, GroupRole)],
+    ) -> TransferMembershipProof {
+        let mut roster = BTreeMap::new();
+        for (aid, role) in members {
+            roster.insert(hex::encode(aid.as_bytes()), active_entry(*role));
+        }
+        let mut entries: Vec<(&str, GroupRole, GroupMemberState, Option<String>)> = roster
+            .iter()
+            .map(|(id, e)| (id.as_str(), e.role, e.state, e.certificate_digest.clone()))
+            .collect();
+        let root = crate::groups::state_commit::roster_root_from_entries(&mut entries);
+        let commit = GroupStateCommit::sign(
+            genesis.group_id.clone(),
+            1,
+            None,
+            root,
+            "policy".to_string(),
+            "meta".to_string(),
+            None,
+            withdrawn,
+            1_000,
+            committer,
+        )
+        .unwrap();
+        TransferMembershipProof {
+            topic: topic.to_string(),
+            genesis: genesis.clone(),
+            commit,
+            roster,
+        }
+    }
+
+    pub(crate) struct ProvenGroup {
+        pub(crate) topic: String,
+        pub(crate) scope: TaskListId,
+        pub(crate) genesis: GroupGenesis,
+        pub(crate) kp_a: AgentKeypair,
+        pub(crate) signing_a: SigningContext,
+        pub(crate) id_a: AgentId,
+        pub(crate) signing_b: SigningContext,
+        pub(crate) id_b: AgentId,
+        pub(crate) proof: TransferMembershipProof,
+    }
+
+    pub(crate) fn proven_group() -> ProvenGroup {
+        let kp_a = AgentKeypair::generate().unwrap();
+        let kp_b = AgentKeypair::generate().unwrap();
+        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
+        let genesis = GroupGenesis::new(hex::encode(id_a.as_bytes()), 1_000);
+        let topic = topic_for(&genesis.group_id);
+        let scope = TaskListId::from_topic(&topic);
+        let proof = proof_for(
+            &topic,
+            &genesis,
+            &kp_a,
+            false,
+            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+        );
+        ProvenGroup {
+            topic,
+            scope,
+            genesis,
+            signing_a: SigningContext::from_keypair(&kp_a),
+            kp_a,
+            id_a,
+            signing_b: SigningContext::from_keypair(&kp_b),
+            id_b,
+            proof,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1049,90 +1342,13 @@ mod tests {
 
     // ---- issue #2300: v3 membership-proof hops ------------------------------
 
-    use crate::groups::{GroupMemberState, GroupRole, GroupStateCommit, RosterMemberSnapshot};
-
-    const GROUP_ID: &str = "deadbeef";
-
-    fn group_topic() -> String {
-        format!("x0x.group.{GROUP_ID}.symphony.board")
-    }
-
-    fn group_scope() -> TaskListId {
-        TaskListId::from_topic(&group_topic())
-    }
-
-    fn active_snapshot(role: GroupRole) -> RosterMemberSnapshot {
-        RosterMemberSnapshot {
-            role,
-            state: GroupMemberState::Active,
-            treekem_key_package_hash: None,
-            certificate_digest: None,
-            certificate: None,
-        }
-    }
-
-    fn proof_for(
-        topic: &str,
-        group_id: &str,
-        committer: &AgentKeypair,
-        members: &[(AgentId, GroupRole)],
-    ) -> TransferMembershipProof {
-        let mut roster = BTreeMap::new();
-        for (aid, role) in members {
-            roster.insert(hex::encode(aid.as_bytes()), active_snapshot(*role));
-        }
-        let root = crate::groups::roster_root_of_projection(&roster);
-        let commit = GroupStateCommit::sign(
-            group_id.to_string(),
-            1,
-            None,
-            root,
-            "policy".to_string(),
-            "meta".to_string(),
-            None,
-            false,
-            1_000,
-            committer,
-        )
-        .unwrap();
-        TransferMembershipProof {
-            topic: topic.to_string(),
-            commit,
-            roster,
-        }
-    }
-
-    struct ProvenGroup {
-        signing_a: SigningContext,
-        id_a: AgentId,
-        signing_b: SigningContext,
-        id_b: AgentId,
-        proof: TransferMembershipProof,
-    }
-
-    fn proven_group() -> ProvenGroup {
-        let kp_a = AgentKeypair::generate().unwrap();
-        let kp_b = AgentKeypair::generate().unwrap();
-        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
-        let proof = proof_for(
-            &group_topic(),
-            GROUP_ID,
-            &kp_a,
-            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
-        );
-        ProvenGroup {
-            signing_a: SigningContext::from_keypair(&kp_a),
-            id_a,
-            signing_b: SigningContext::from_keypair(&kp_b),
-            id_b,
-            proof,
-        }
-    }
+    use super::test_support::{active_entry, proof_for, proven_group, topic_for};
+    use crate::groups::{GroupGenesis, GroupRole};
 
     #[test]
     fn proven_hop_signs_v3_and_validates() {
         let g = proven_group();
-        let scope = group_scope();
+        let scope = g.scope;
         let tid = TaskId::new("t", &g.id_a, 1);
         assert!(verify_transfer_membership_proof(
             &scope, &g.proof, &g.id_a, &g.id_b
@@ -1156,7 +1372,7 @@ mod tests {
     #[test]
     fn stripping_or_swapping_the_proof_breaks_the_signature() {
         let g = proven_group();
-        let scope = group_scope();
+        let scope = g.scope;
         let tid = TaskId::new("t", &g.id_a, 1);
         let hop = sign_ownership_transfer(
             &g.signing_a,
@@ -1191,7 +1407,7 @@ mod tests {
     #[test]
     fn proven_chain_outranks_unproven_sybil_fork_with_more_signers() {
         let g = proven_group();
-        let scope = group_scope();
+        let scope = g.scope;
         let tid = TaskId::new("t", &g.id_a, 1);
         let honest_hop = sign_ownership_transfer(
             &g.signing_a,
@@ -1244,7 +1460,7 @@ mod tests {
     #[test]
     fn proof_rejects_non_member_endpoints_and_refuses_to_sign() {
         let g = proven_group();
-        let scope = group_scope();
+        let scope = g.scope;
         let tid = TaskId::new("t", &g.id_a, 1);
         let outsider = AgentKeypair::generate().unwrap().agent_id();
         assert!(
@@ -1305,63 +1521,280 @@ mod tests {
     }
 
     #[test]
-    fn proof_committer_must_be_active_admin_in_its_own_roster() {
-        let kp_a = AgentKeypair::generate().unwrap();
-        let kp_b = AgentKeypair::generate().unwrap();
-        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
-        // Commit signed by a plain Member.
-        let proof = proof_for(
-            &group_topic(),
-            GROUP_ID,
-            &kp_b,
-            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+    fn proof_committer_must_be_the_genesis_creator_and_seated_admin() {
+        let g = proven_group();
+        // Commit signed by B (a real Member, but not the genesis creator):
+        // the creator anchor rejects it even though B is in the roster.
+        let kp_b_proof = {
+            let kp_b = AgentKeypair::generate().unwrap();
+            let id_b = kp_b.agent_id();
+            let genesis = GroupGenesis::new(hex::encode(g.id_a.as_bytes()), 1_000);
+            let topic = topic_for(&genesis.group_id);
+            let proof = proof_for(
+                &topic,
+                &genesis,
+                &kp_b,
+                false,
+                &[(g.id_a, GroupRole::Owner), (id_b, GroupRole::Admin)],
+            );
+            (TaskListId::from_topic(&topic), proof, id_b)
+        };
+        let (scope, proof, id_b) = kp_b_proof;
+        assert!(
+            !verify_transfer_membership_proof(&scope, &proof, &g.id_a, &id_b),
+            "a committer other than the genesis creator must not anchor a proof"
+        );
+        // Creator-signed commit, but the creator is seated as a plain Member
+        // in its own roster: seat gating still applies.
+        let demoted = proof_for(
+            &g.topic,
+            &g.genesis,
+            &g.kp_a,
+            false,
+            &[(g.id_a, GroupRole::Member), (g.id_b, GroupRole::Member)],
         );
         assert!(
-            !verify_transfer_membership_proof(&group_scope(), &proof, &id_a, &id_b),
-            "a non-admin committer must not anchor a membership proof"
+            !verify_transfer_membership_proof(&g.scope, &demoted, &g.id_a, &g.id_b),
+            "a creator seated below Admin must not anchor a proof"
         );
-        // Commit signed by a key absent from the roster entirely.
-        let outsider = AgentKeypair::generate().unwrap();
-        let proof = proof_for(
-            &group_topic(),
-            GROUP_ID,
-            &outsider,
-            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+    }
+
+    /// The review blocker for the first cut of #2300: any keypair could mint
+    /// an internally-consistent `GroupStateCommit` with a self-asserted
+    /// roster under this group's id. The creator anchor closes it: the group
+    /// id is a hash over the genesis fields, so an attacker can neither claim
+    /// this group's id with their own genesis nor forge a genesis that
+    /// derives it.
+    #[test]
+    fn self_attested_commit_without_the_creator_key_is_rejected() {
+        let g = proven_group();
+        let attacker = AgentKeypair::generate().unwrap();
+        let attacker_id = attacker.agent_id();
+        let sybil = AgentKeypair::generate().unwrap().agent_id();
+
+        // Attacker's own (valid) genesis derives a DIFFERENT group id, so a
+        // proof built from it cannot bind to this group's topic.
+        let own_genesis = GroupGenesis::new(hex::encode(attacker_id.as_bytes()), 1_000);
+        let mut proof = proof_for(
+            &own_genesis.group_id.clone(),
+            &own_genesis,
+            &attacker,
+            false,
+            &[
+                (attacker_id, GroupRole::Owner),
+                (g.id_a, GroupRole::Member),
+                (sybil, GroupRole::Member),
+            ],
         );
-        assert!(!verify_transfer_membership_proof(
-            &group_scope(),
-            &proof,
-            &id_a,
-            &id_b
-        ));
+        proof.topic = g.topic.clone();
+        proof.commit.group_id = g.genesis.group_id.clone();
+        assert!(
+            !verify_transfer_membership_proof(&g.scope, &proof, &g.id_a, &sybil),
+            "an attacker genesis cannot bind to this group's topic"
+        );
+
+        // Forged genesis claiming this group's id with the attacker as
+        // creator fails the derive check.
+        let mut forged = own_genesis.clone();
+        forged.group_id = g.genesis.group_id.clone();
+        let mut proof = proof_for(
+            &g.topic,
+            &forged,
+            &attacker,
+            false,
+            &[
+                (attacker_id, GroupRole::Owner),
+                (g.id_a, GroupRole::Member),
+                (sybil, GroupRole::Member),
+            ],
+        );
+        proof.commit.group_id = g.genesis.group_id.clone();
+        assert!(
+            !verify_transfer_membership_proof(&g.scope, &proof, &g.id_a, &sybil),
+            "a genesis that does not re-derive its group id is rejected"
+        );
     }
 
     #[test]
-    fn oversized_proof_roster_fails_closed() {
-        let kp_a = AgentKeypair::generate().unwrap();
-        let kp_b = AgentKeypair::generate().unwrap();
-        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
-        let mut proof = proof_for(
-            &group_topic(),
-            GROUP_ID,
-            &kp_a,
-            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+    fn withdrawn_commit_is_rejected() {
+        let g = proven_group();
+        let withdrawn = proof_for(
+            &g.topic,
+            &g.genesis,
+            &g.kp_a,
+            true,
+            &[(g.id_a, GroupRole::Owner), (g.id_b, GroupRole::Member)],
         );
+        assert!(!verify_transfer_membership_proof(
+            &g.scope, &withdrawn, &g.id_a, &g.id_b
+        ));
+    }
+
+    /// A relay mutating proof fields the signed `roster_root` does not pin
+    /// (e.g. `treekem_key_package_hash`) must break the hop signature — this
+    /// is what keeps `merge_ownership_chains` strictly commutative: two hops
+    /// that compare unequal can never both verify.
+    #[test]
+    fn relay_mutation_of_unpinned_roster_fields_breaks_the_hop_signature() {
+        let g = proven_group();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        let hop = sign_ownership_transfer(
+            &g.signing_a,
+            &g.scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let mut mutated = hop.clone();
+        if let Some(proof) = &mut mutated.membership_proof {
+            if let Some(snap) = proof.roster.values_mut().next() {
+                snap.treekem_key_package_hash = Some("relay-injected".to_string());
+            }
+        }
+        assert_ne!(hop, mutated, "the mutation is visible to PartialEq");
+        assert!(
+            validate_ownership_chain(&g.scope, &tid, g.id_a, &[mutated]).is_none(),
+            "a mutated proof must fail the hop signature (roster_root does not pin this field)"
+        );
+    }
+
+    #[test]
+    fn oversized_proof_roster_or_fields_fail_closed() {
+        let g = proven_group();
+        let mut proof = g.proof.clone();
         for i in 0..=MAX_PROOF_ROSTER_ENTRIES {
             proof
                 .roster
-                .insert(format!("{i:064x}"), active_snapshot(GroupRole::Member));
+                .insert(format!("{i:064x}"), active_entry(GroupRole::Member));
         }
         assert!(
-            !verify_transfer_membership_proof(&group_scope(), &proof, &id_a, &id_b),
+            !verify_transfer_membership_proof(&g.scope, &proof, &g.id_a, &g.id_b),
             "an oversized roster must fail before any crypto runs"
+        );
+        let mut stuffed = g.proof.clone();
+        if let Some(snap) = stuffed.roster.values_mut().next() {
+            snap.treekem_key_package_hash = Some("x".repeat(MAX_PROOF_FIELD_CHARS + 1));
+        }
+        assert!(
+            !verify_transfer_membership_proof(&g.scope, &stuffed, &g.id_a, &g.id_b),
+            "an oversized per-entry field must fail closed"
+        );
+    }
+
+    /// Two colluding proven members bouncing a task between themselves must
+    /// not outrank a settled proven chain with more DISTINCT proven signers —
+    /// the rank counts signers, not hops, or the post-fork bounce-length
+    /// attack the distinct-signer rule closed would return.
+    #[test]
+    fn proven_bounce_between_two_colluders_does_not_outrank_more_proven_signers() {
+        let kp: Vec<AgentKeypair> = (0..4).map(|_| AgentKeypair::generate().unwrap()).collect();
+        let ids: Vec<AgentId> = kp.iter().map(AgentKeypair::agent_id).collect();
+        let signing: Vec<SigningContext> = kp.iter().map(SigningContext::from_keypair).collect();
+        let genesis = GroupGenesis::new(hex::encode(ids[0].as_bytes()), 1_000);
+        let topic = topic_for(&genesis.group_id);
+        let scope = TaskListId::from_topic(&topic);
+        let members: Vec<(AgentId, GroupRole)> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| {
+                (
+                    *id,
+                    if i == 0 {
+                        GroupRole::Owner
+                    } else {
+                        GroupRole::Member
+                    },
+                )
+            })
+            .collect();
+        let proof = proof_for(&topic, &genesis, &kp[0], false, &members);
+        let tid = TaskId::new("t", &ids[0], 1);
+
+        let hop = |signer: usize, seq: u64, prev: [u8; 32], from: usize, to: usize, ts: u64| {
+            sign_ownership_transfer(
+                &signing[signer],
+                &scope,
+                &tid,
+                seq,
+                prev,
+                ids[from],
+                ids[to],
+                ts,
+                Some(proof.clone()),
+            )
+            .unwrap()
+        };
+
+        // Colluders A and X bounce: A -> X -> A -> X -> A -> X (6 proven hops,
+        // 2 distinct proven signers).
+        let mut bounce = Vec::new();
+        let mut prev = [0u8; 32];
+        for seq in 1..=6u64 {
+            let (from, to) = if seq % 2 == 1 { (0, 1) } else { (1, 0) };
+            let h = hop(from, seq, prev, from, to, 1_000 + seq);
+            prev = transfer_link_hash(&scope, &tid, &h);
+            bounce.push(h);
+        }
+
+        // Honest handoffs A -> B -> C -> D (3 proven hops, 3 distinct signers).
+        let mut honest = Vec::new();
+        let mut prev = [0u8; 32];
+        for (seq, (from, to)) in [(0usize, 2usize), (2, 3), (3, 1)].iter().enumerate() {
+            let h = hop(*from, seq as u64 + 1, prev, *from, *to, 1_000 + seq as u64);
+            prev = transfer_link_hash(&scope, &tid, &h);
+            honest.push(h);
+        }
+
+        assert!(validate_ownership_chain(&scope, &tid, ids[0], &bounce).is_some());
+        assert!(validate_ownership_chain(&scope, &tid, ids[0], &honest).is_some());
+        assert!(chain_rank(&honest) > chain_rank(&bounce));
+        let m1 = merge_ownership_chains(&scope, &tid, ids[0], &honest, &bounce);
+        let m2 = merge_ownership_chains(&scope, &tid, ids[0], &bounce, &honest);
+        assert_eq!(m1, honest, "more distinct proven signers must win");
+        assert_eq!(m1, m2, "merge must stay commutative");
+    }
+
+    /// `None` and `Some("")` in optional proof fields must digest differently:
+    /// `PartialEq` distinguishes them, so if both verified under one signature
+    /// a relay could mint unequal-but-valid hops and break merge
+    /// commutativity.
+    #[test]
+    fn proof_digest_distinguishes_none_from_empty_string() {
+        let g = proven_group();
+        let base = transfer_membership_proof_digest(&g.proof);
+        let mut empty = g.proof.clone();
+        if let Some(entry) = empty.roster.values_mut().next() {
+            assert!(entry.treekem_key_package_hash.is_none());
+            entry.treekem_key_package_hash = Some(String::new());
+        }
+        assert_ne!(
+            base,
+            transfer_membership_proof_digest(&empty),
+            "None and Some(\"\") must not collide in the signed digest"
+        );
+    }
+
+    #[test]
+    fn dotted_list_id_topic_is_rejected_like_the_server_parser() {
+        let g = proven_group();
+        let mut proof = g.proof.clone();
+        proof.topic = format!("x0x.group.{}.symphony.a.b", g.genesis.group_id);
+        let scope = TaskListId::from_topic(&proof.topic);
+        assert!(
+            !verify_transfer_membership_proof(&scope, &proof, &g.id_a, &g.id_b),
+            "a dotted list id is a plain (ungated) list to the server parser and must not prove"
         );
     }
 
     #[test]
     fn mixed_chain_v2_extension_of_a_proven_prefix_validates() {
         let g = proven_group();
-        let scope = group_scope();
+        let scope = g.scope;
         let tid = TaskId::new("t", &g.id_a, 1);
         let hop1 = sign_ownership_transfer(
             &g.signing_a,
