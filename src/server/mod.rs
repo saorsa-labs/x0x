@@ -34,6 +34,7 @@ mod legacy_store_migration;
 mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
+mod rider_inbox;
 mod routes;
 mod sse;
 mod state;
@@ -112,9 +113,10 @@ use routes::{
     recover_home_suite_sidecar_journals, recover_treekem_named_journals, reject_join_request,
     reject_unverified_direct_public_message, relay_diagnostics, remove_mls_member,
     remove_named_group_member, replay_pending_causal_approvals, requester_offer_step,
-    restore_treekem_groups, revoke_contact, run_direct_metadata_listener, run_fallback_github_poll,
-    run_gossip_update_listener, run_join_result_listener, run_startup_update_check,
-    save_named_groups_checked, save_named_groups_checked_unlocked,
+    restore_treekem_groups, revoke_contact, rider_dm_send, rider_events_sse, rider_inbox,
+    rider_inbox_ack, rider_refresh, rider_status_update, rider_veto, run_direct_metadata_listener,
+    run_fallback_github_poll, run_gossip_update_listener, run_join_result_listener,
+    run_startup_update_check, save_named_groups_checked, save_named_groups_checked_unlocked,
     save_predecessor_relay_outbox_unlocked, seal_group_state, secure_group_decrypt,
     secure_group_encrypt, secure_group_reseal, secure_open_envelope_adversarial,
     send_group_public_message, set_group_display_name, shutdown_handler,
@@ -1456,6 +1458,14 @@ async fn serve_with_options_inner(
             rider_auth::RiderTokenStore::load(config.data_dir.join(rider_auth::RIDER_TOKENS_FILE))
                 .await,
         ),
+        rider_inbox: Arc::new(
+            rider_inbox::RiderInboxStore::open(
+                &config.data_dir.join(rider_inbox::RIDER_INBOX_DB_FILE),
+            )
+            .map_err(|e| anyhow::anyhow!("failed to open rider inbox store: {e}"))?,
+        ),
+        rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        rider_wake_tx: tokio::sync::broadcast::channel(256).0,
         cert_journal_lock: tokio::sync::Mutex::new(()),
         exec_service: Arc::clone(&exec_service),
         groups_diagnostics: Arc::new(x0x::groups::GroupsDiagnostics::new()),
@@ -3938,6 +3948,13 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/history/search", get(history_search))
         .route("/history/stats", get(history_stats))
         .route("/history/policy", get(history_policy))
+        .route("/rider/inbox", get(rider_inbox))
+        .route("/rider/inbox/ack", post(rider_inbox_ack))
+        .route("/rider/events", get(rider_events_sse))
+        .route("/rider/status", post(rider_status_update))
+        .route("/rider/refresh", post(rider_refresh))
+        .route("/rider/veto", post(rider_veto))
+        .route("/rider/dm/send", post(rider_dm_send))
         .route(
             "/history/retain",
             post(history_retain).layer(axum::extract::DefaultBodyLimit::max(

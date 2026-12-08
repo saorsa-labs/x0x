@@ -27,19 +27,25 @@
 //! middleware validates against the live store on every call, no
 //! restart, no cache.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 /// Upper bound on granted named-group ids per rider token.
 pub(super) const RIDER_MAX_GROUPS: usize = 32;
-/// Default rider-token lifetime: 7 days.
-pub(super) const RIDER_DEFAULT_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default rider-token lifetime: 30 days (A04 amendment, 8 Dec 2026).
+pub(super) const RIDER_DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
 /// Maximum rider-token lifetime: 90 days.
 pub(super) const RIDER_MAX_TTL_SECS: u64 = 90 * 24 * 60 * 60;
-/// Maximum rows a rider may pull from `GET /history` per request
-/// (owners keep the store-wide 500 cap).
+/// Default PoP auto-refresh envelope: 365 days (always capped by `cert_not_after`).
+pub(super) const RIDER_DEFAULT_REFRESH_ENVELOPE_SECS: u64 = 365 * 24 * 60 * 60;
+/// Maximum PoP refreshes allowed per token family per rolling hour.
+pub(super) const RIDER_MAX_REFRESHES_PER_HOUR: usize = 10;
+/// Minimum interval between self-reported adapter status updates per token.
+pub(super) const RIDER_STATUS_MIN_INTERVAL_SECS: u64 = 2;
+/// Maximum rows a rider may pull from `GET /history` or `GET /rider/inbox` per request.
 pub(super) const RIDER_HISTORY_MAX_LIMIT: usize = 100;
 
 /// The first defined rider-token scope (ADR 0083 slice 2).
@@ -52,6 +58,21 @@ pub(super) const SCRATCH_READ_SCOPE: &str = "scratch:read";
 /// Scratch read-write scope (issue #1094, ADR 0075 decision 5): the token
 /// may read, write and open the `scratch` store of its granted groups.
 pub(super) const SCRATCH_READ_WRITE_SCOPE: &str = "scratch:read_write";
+
+/// Durable per-rider inbox, SSE, status, PoP refresh, and peer veto scope (A04, 8 Dec 2026).
+pub(super) const INBOX_READ_SCOPE: &str = "inbox:read";
+/// Scoped rider DM read (filtered strictly to DMs targeting this rider's `sub_agent_id`).
+pub(super) const DM_READ_SCOPE: &str = "dm:read";
+/// Scoped rider DM send (embeds verified `RiderProvenance` inside the signed envelope).
+pub(super) const DM_SEND_SCOPE: &str = "dm:send";
+/// Group-scoped CRDT task read.
+pub(super) const TASKS_READ_SCOPE: &str = "tasks:read";
+/// Group-scoped CRDT task write (ownership transfer remains gated separately).
+pub(super) const TASKS_WRITE_SCOPE: &str = "tasks:write";
+/// Group-scoped file read.
+pub(super) const FILES_READ_SCOPE: &str = "files:read";
+/// Group-scoped file write.
+pub(super) const FILES_WRITE_SCOPE: &str = "files:write";
 
 /// The one rider-reachable group store name (ADR 0075 decision 4).
 pub(in crate::server) const SCRATCH_STORE_NAME: &str = "scratch";
@@ -150,6 +171,20 @@ pub(super) fn rider_route_allowed(
     if *method == Method::POST && path == "/gui/show" {
         return scopes_allow_gui_show(scopes);
     }
+    if matches!(
+        (method.as_str(), path),
+        ("GET", "/rider/inbox")
+            | ("POST", "/rider/inbox/ack")
+            | ("GET", "/rider/events")
+            | ("POST", "/rider/status")
+            | ("POST", "/rider/refresh")
+            | ("POST", "/rider/veto")
+    ) {
+        return scopes_allow_inbox(scopes);
+    }
+    if *method == Method::POST && path == "/rider/dm/send" {
+        return scopes_allow_dm_send(scopes);
+    }
     match *method {
         Method::POST => is_group_send_path(path) || is_secure_encrypt_path(path),
         Method::GET => path == "/history",
@@ -162,12 +197,34 @@ pub(super) fn scopes_allow_gui_show(scopes: &[String]) -> bool {
     scopes.iter().any(|scope| scope == GUI_SHOW_SCOPE)
 }
 
-/// Accept only the defined scopes (`gui:show`, `scratch:read`,
-/// `scratch:read_write`). An empty list is the default token.
+pub(super) fn scopes_allow_inbox(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == INBOX_READ_SCOPE)
+}
+
+pub(super) fn scopes_allow_dm_read(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == DM_READ_SCOPE)
+}
+
+pub(super) fn scopes_allow_dm_send(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == DM_SEND_SCOPE)
+}
+
+/// Accept only the defined scopes. An empty list is the default minimal token.
 /// Duplicates collapse to a single entry.
 /// `Err` is the rejected scope text, with no added words.
 pub(super) fn parse_rider_scopes(scopes: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 3] = [GUI_SHOW_SCOPE, SCRATCH_READ_SCOPE, SCRATCH_READ_WRITE_SCOPE];
+    const KNOWN: [&str; 10] = [
+        GUI_SHOW_SCOPE,
+        SCRATCH_READ_SCOPE,
+        SCRATCH_READ_WRITE_SCOPE,
+        INBOX_READ_SCOPE,
+        DM_READ_SCOPE,
+        DM_SEND_SCOPE,
+        TASKS_READ_SCOPE,
+        TASKS_WRITE_SCOPE,
+        FILES_READ_SCOPE,
+        FILES_WRITE_SCOPE,
+    ];
     let mut parsed = Vec::new();
     for scope in scopes {
         let Some(known) = KNOWN.iter().find(|known| *known == scope) else {
@@ -356,6 +413,23 @@ pub(super) fn rider_scratch_route_allowed(
     is_granted_scratch_topic(&store_id, groups)
 }
 
+/// Closed enum for self-reported adapter runtime state (`POST /rider/status`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RiderAdapterState {
+    Idle,
+    Busy,
+    Error,
+}
+
+/// Self-reported adapter status (untrusted, rate-limited, in-memory only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(super) struct RiderSelfStatus {
+    pub state: RiderAdapterState,
+    pub updated_at_unix: u64,
+    pub self_reported: bool,
+}
+
 /// One persisted rider token. The token SECRET is never stored — only
 /// its SHA-256 hex digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,7 +440,7 @@ pub(super) struct RiderTokenRecord {
     pub token_hash: String,
     /// Hex `AgentId` of the registered sub-agent this token acts as.
     pub sub_agent_id: String,
-    /// Granted named-group ids (in addition to Home).
+    /// Granted named-group ids.
     pub groups: Vec<String>,
     /// Rider-token scopes. Absent on a pre-change record, which loads
     /// as an empty list and therefore has no `gui:show`.
@@ -394,6 +468,98 @@ pub(super) struct RiderTokenRecord {
     /// Unix seconds when the token was revoked, if it was.
     #[serde(default)]
     pub revoked_at: Option<u64>,
+    /// Stable family id across PoP rotations (`0` on legacy records -> `token_id`).
+    #[serde(default)]
+    pub family_id: u64,
+    /// Monotonic rotation counter within `family_id` (`0` at initial issue).
+    #[serde(default)]
+    pub refresh_seq: u64,
+    /// Immutable refresh envelope ceiling set at initial issue.
+    #[serde(default)]
+    pub max_refresh_until: Option<u64>,
+    /// Immutable group ceiling set at initial issue (`empty` on legacy -> `groups`).
+    #[serde(default)]
+    pub ceiling_groups: Vec<String>,
+    /// Immutable scope ceiling set at initial issue (`empty` on legacy -> `scopes`).
+    #[serde(default)]
+    pub ceiling_scopes: Vec<String>,
+    /// Unix seconds when this token was cleanly rotated out (distinct from `revoked_at`).
+    #[serde(default)]
+    pub rotated_at: Option<u64>,
+    /// Replacement `token_id` when rotated.
+    #[serde(default)]
+    pub superseded_by: Option<u64>,
+    /// Floor timestamp (unix seconds) for inbox history visibility (`0` on legacy -> `issued_at`).
+    #[serde(default)]
+    pub granted_at: u64,
+}
+
+impl RiderTokenRecord {
+    pub(super) fn effective_family_id(&self) -> u64 {
+        if self.family_id == 0 {
+            self.token_id
+        } else {
+            self.family_id
+        }
+    }
+
+    pub(super) fn effective_granted_at(&self) -> u64 {
+        if self.granted_at == 0 {
+            self.issued_at
+        } else {
+            self.granted_at
+        }
+    }
+
+    pub(super) fn effective_ceiling_groups(&self) -> &[String] {
+        if self.ceiling_groups.is_empty() && !self.groups.is_empty() {
+            &self.groups
+        } else {
+            &self.ceiling_groups
+        }
+    }
+
+    pub(super) fn effective_ceiling_scopes(&self) -> &[String] {
+        if self.ceiling_scopes.is_empty() && !self.scopes.is_empty() {
+            &self.scopes
+        } else {
+            &self.ceiling_scopes
+        }
+    }
+}
+
+/// Outcome of validating a bearer token on a normal (non-refresh) route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum RiderValidateOutcome {
+    Valid(ValidatedRider),
+    /// A rotated-out token was presented on a normal route: triggers immediate
+    /// family revocation and owner alert.
+    RotatedReuse {
+        family_id: u64,
+        token_id: u64,
+        sub_agent_id: String,
+    },
+    Invalid,
+}
+
+/// Outcome of resolving a bearer token on `POST /rider/refresh`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RefreshLookup {
+    pub presented: RiderTokenRecord,
+    pub family_head: RiderTokenRecord,
+    pub was_rotated: bool,
+}
+
+/// Errors returned by [`RiderTokenStore::rotate_family`].
+#[derive(Debug)]
+pub(super) enum RotateRiderError {
+    FamilyRevoked,
+    EnvelopeExhausted,
+    ScopeWidening(String),
+    GroupWidening(String),
+    UnknownScope(String),
+    RateLimited,
+    Persist(std::io::Error),
 }
 
 /// A validated rider credential — the data the middleware puts into
@@ -467,6 +633,9 @@ pub(super) struct RiderTokenStore {
     path: PathBuf,
     next_id: u64,
     records: BTreeMap<u64, RiderTokenRecord>,
+    changes_tx: watch::Sender<u64>,
+    self_statuses: BTreeMap<u64, RiderSelfStatus>,
+    refresh_history: BTreeMap<u64, Vec<u64>>,
 }
 
 /// STRICT typed probe of the persisted rider-token file, returning every
@@ -516,6 +685,7 @@ impl RiderTokenStore {
                 .ok(),
             Err(_) => None,
         };
+        let (changes_tx, _) = watch::channel(0u64);
         match parsed {
             Some(file) => {
                 let records = file
@@ -527,14 +697,29 @@ impl RiderTokenStore {
                     path,
                     next_id: file.next_id.max(1),
                     records,
+                    changes_tx,
+                    self_statuses: BTreeMap::new(),
+                    refresh_history: BTreeMap::new(),
                 }
             }
             None => Self {
                 path,
                 next_id: 1,
                 records: BTreeMap::new(),
+                changes_tx,
+                self_statuses: BTreeMap::new(),
+                refresh_history: BTreeMap::new(),
             },
         }
+    }
+
+    fn notify_change(&self) {
+        let next = self.changes_tx.borrow().saturating_add(1);
+        let _ = self.changes_tx.send(next);
+    }
+
+    pub(super) fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changes_tx.subscribe()
     }
 
     /// Persist the current state atomically. Failures are returned to
@@ -568,6 +753,39 @@ impl RiderTokenStore {
         now_unix: u64,
         scopes: Vec<String>,
     ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
+        let default_envelope = now_unix.saturating_add(RIDER_DEFAULT_REFRESH_ENVELOPE_SECS);
+        let max_refresh_until = Some(
+            cert_not_after.map_or(default_envelope, |cert_exp| default_envelope.min(cert_exp)),
+        );
+        self.issue_with_envelope(
+            sub_agent_id,
+            groups,
+            label,
+            ttl_secs,
+            cert_digest,
+            cert_not_after,
+            delegation,
+            now_unix,
+            scopes,
+            max_refresh_until,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn issue_with_envelope(
+        &mut self,
+        sub_agent_id: String,
+        groups: Vec<String>,
+        label: Option<String>,
+        ttl_secs: u64,
+        cert_digest: String,
+        cert_not_after: Option<u64>,
+        delegation: Option<crate::groups::RiderDelegation>,
+        now_unix: u64,
+        scopes: Vec<String>,
+        max_refresh_until: Option<u64>,
+    ) -> Result<(String, RiderTokenRecord), IssueRiderError> {
         let scopes = match parse_rider_scopes(&scopes) {
             Ok(scopes) => scopes,
             Err(scope) => return Err(IssueRiderError::UnknownScope(scope)),
@@ -578,11 +796,15 @@ impl RiderTokenStore {
         let token = hex::encode(secret);
         let token_id = self.next_id;
         self.next_id = self.next_id.saturating_add(1);
+        let max_refresh_until =
+            max_refresh_until.map(|cap| cert_not_after.map_or(cap, |cert_exp| cap.min(cert_exp)));
         let record = RiderTokenRecord {
             token_id,
             token_hash: token_hash_hex(&token),
             sub_agent_id,
+            ceiling_groups: groups.clone(),
             groups,
+            ceiling_scopes: scopes.clone(),
             scopes,
             label,
             issued_at: now_unix,
@@ -591,58 +813,310 @@ impl RiderTokenStore {
             cert_not_after,
             delegation,
             revoked_at: None,
+            family_id: token_id,
+            refresh_seq: 0,
+            max_refresh_until,
+            rotated_at: None,
+            superseded_by: None,
+            granted_at: now_unix,
         };
         self.records.insert(token_id, record.clone());
         if let Err(e) = self.persist().await {
-            // Roll back the in-memory insert: the token was never
-            // durably issued and must not validate.
             self.records.remove(&token_id);
             return Err(IssueRiderError::Persist(e));
         }
+        self.notify_change();
         Ok((token, record))
     }
 
-    /// The delegation capability stored for a live token (send path,
-    /// review r3). `None` when the token is unknown or predates the
-    /// capability requirement — the send handler refuses those.
     pub(super) fn delegation_of(&self, token_id: u64) -> Option<crate::groups::RiderDelegation> {
         let record = self.records.get(&token_id)?;
-        if record.revoked_at.is_some() {
+        if record.revoked_at.is_some() || record.rotated_at.is_some() {
             return None;
         }
         record.delegation.clone()
     }
 
-    /// Validate a presented bearer token. `None` for unknown, expired,
-    /// or revoked tokens — and (review fix #2) for tokens whose bound
-    /// certificate has expired, so a token can never outlive its cert.
-    /// The middleware additionally checks ADR-0018 agent revocation on
-    /// every request.
-    pub(super) fn validate(&self, token: &str, now_unix: u64) -> Option<ValidatedRider> {
+    pub(super) fn get_live_record(&self, token_id: u64, now_unix: u64) -> Option<RiderTokenRecord> {
+        let record = self.records.get(&token_id)?;
+        if record.revoked_at.is_some()
+            || record.rotated_at.is_some()
+            || now_unix >= record.expires_at
+            || record
+                .cert_not_after
+                .is_some_and(|not_after| now_unix >= not_after)
+        {
+            return None;
+        }
+        Some(record.clone())
+    }
+
+    pub(super) fn validate_with_reuse(&self, token: &str, now_unix: u64) -> RiderValidateOutcome {
         let hash = token_hash_hex(token);
-        let record = self
+        let Some(record) = self
             .records
             .values()
-            .find(|r| constant_time_hex_eq(&r.token_hash, &hash))?;
+            .find(|r| constant_time_hex_eq(&r.token_hash, &hash))
+        else {
+            return RiderValidateOutcome::Invalid;
+        };
+        if record.revoked_at.is_some() {
+            return RiderValidateOutcome::Invalid;
+        }
+        if record.rotated_at.is_some() {
+            return RiderValidateOutcome::RotatedReuse {
+                family_id: record.effective_family_id(),
+                token_id: record.token_id,
+                sub_agent_id: record.sub_agent_id.clone(),
+            };
+        }
         if now_unix >= record.expires_at {
-            return None;
+            return RiderValidateOutcome::Invalid;
         }
         if record
             .cert_not_after
             .is_some_and(|not_after| now_unix >= not_after)
         {
-            return None;
+            return RiderValidateOutcome::Invalid;
         }
-        if record.revoked_at.is_some() {
-            return None;
-        }
-        Some(ValidatedRider {
+        RiderValidateOutcome::Valid(ValidatedRider {
             token_id: record.token_id,
             sub_agent_id: record.sub_agent_id.clone(),
             token_hash: record.token_hash.clone(),
             groups: record.groups.clone(),
             scopes: record.scopes.clone(),
         })
+    }
+
+    /// Validate a presented bearer token. `None` for unknown, expired,
+    /// rotated, or revoked tokens — and for tokens whose bound certificate
+    /// has expired.
+    pub(super) fn validate(&self, token: &str, now_unix: u64) -> Option<ValidatedRider> {
+        match self.validate_with_reuse(token, now_unix) {
+            RiderValidateOutcome::Valid(v) => Some(v),
+            RiderValidateOutcome::RotatedReuse { .. } | RiderValidateOutcome::Invalid => None,
+        }
+    }
+
+    /// Resolve a token presented to `POST /rider/refresh` (accepts either the
+    /// active family head or a rotated predecessor for crash-safe PoP retry,
+    /// rejecting any revoked or expired family).
+    pub(super) fn lookup_for_refresh(&self, token: &str, now_unix: u64) -> Option<RefreshLookup> {
+        let hash = token_hash_hex(token);
+        let presented = self
+            .records
+            .values()
+            .find(|r| constant_time_hex_eq(&r.token_hash, &hash))?
+            .clone();
+        if presented.revoked_at.is_some() {
+            return None;
+        }
+        let family_id = presented.effective_family_id();
+        // If any token in the family has been revoked, the whole family is dead.
+        if self
+            .records
+            .values()
+            .any(|r| r.effective_family_id() == family_id && r.revoked_at.is_some())
+        {
+            return None;
+        }
+        let family_head = self
+            .records
+            .values()
+            .filter(|r| r.effective_family_id() == family_id && r.rotated_at.is_none())
+            .max_by_key(|r| r.token_id)?
+            .clone();
+        if family_head.revoked_at.is_some()
+            || now_unix >= family_head.expires_at
+            || family_head
+                .cert_not_after
+                .is_some_and(|not_after| now_unix >= not_after)
+        {
+            return None;
+        }
+        Some(RefreshLookup {
+            was_rotated: presented.rotated_at.is_some(),
+            presented,
+            family_head,
+        })
+    }
+
+    /// Atomically rotate `family_id` into a new token with verified PoP
+    /// delegation, checking immutable ceilings, envelope, and rate limit.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn rotate_family(
+        &mut self,
+        family_id: u64,
+        requested_groups: Vec<String>,
+        requested_scopes: Vec<String>,
+        ttl_secs: u64,
+        delegation: crate::groups::RiderDelegation,
+        now_unix: u64,
+    ) -> Result<(String, RiderTokenRecord, u64), RotateRiderError> {
+        let parsed_scopes =
+            parse_rider_scopes(&requested_scopes).map_err(RotateRiderError::UnknownScope)?;
+
+        if self
+            .records
+            .values()
+            .any(|r| r.effective_family_id() == family_id && r.revoked_at.is_some())
+        {
+            return Err(RotateRiderError::FamilyRevoked);
+        }
+        let head = self
+            .records
+            .values()
+            .filter(|r| r.effective_family_id() == family_id && r.rotated_at.is_none())
+            .max_by_key(|r| r.token_id)
+            .cloned()
+            .ok_or(RotateRiderError::FamilyRevoked)?;
+
+        let envelope_cap = head
+            .max_refresh_until
+            .unwrap_or(head.expires_at)
+            .min(head.cert_not_after.unwrap_or(u64::MAX));
+        if now_unix >= envelope_cap {
+            return Err(RotateRiderError::EnvelopeExhausted);
+        }
+
+        // Compare parsed group and scope sets against the immutable family ceiling.
+        let allowed_groups: BTreeSet<&str> = head
+            .effective_ceiling_groups()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for g in &requested_groups {
+            if !allowed_groups.contains(g.as_str()) {
+                return Err(RotateRiderError::GroupWidening(g.clone()));
+            }
+        }
+        let allowed_scopes: BTreeSet<&str> = head
+            .effective_ceiling_scopes()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for s in &parsed_scopes {
+            if !allowed_scopes.contains(s.as_str()) {
+                return Err(RotateRiderError::ScopeWidening(s.clone()));
+            }
+        }
+
+        let cutoff = now_unix.saturating_sub(3_600);
+        let hist = self.refresh_history.entry(family_id).or_default();
+        hist.retain(|&ts| ts >= cutoff);
+        if hist.len() >= RIDER_MAX_REFRESHES_PER_HOUR {
+            return Err(RotateRiderError::RateLimited);
+        }
+
+        use rand::RngCore;
+        let mut secret = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let token = hex::encode(secret);
+        let new_id = self.next_id;
+        let prev_id = head.token_id;
+        let new_expires = now_unix
+            .saturating_add(ttl_secs.clamp(1, RIDER_MAX_TTL_SECS))
+            .min(envelope_cap);
+
+        let new_record = RiderTokenRecord {
+            token_id: new_id,
+            token_hash: token_hash_hex(&token),
+            sub_agent_id: head.sub_agent_id.clone(),
+            groups: requested_groups,
+            scopes: parsed_scopes,
+            label: head.label.clone(),
+            issued_at: now_unix,
+            expires_at: new_expires,
+            cert_digest: head.cert_digest.clone(),
+            cert_not_after: head.cert_not_after,
+            delegation: Some(delegation),
+            revoked_at: None,
+            family_id,
+            refresh_seq: head.refresh_seq.saturating_add(1),
+            max_refresh_until: head.max_refresh_until,
+            ceiling_groups: head.effective_ceiling_groups().to_vec(),
+            ceiling_scopes: head.effective_ceiling_scopes().to_vec(),
+            rotated_at: None,
+            superseded_by: None,
+            granted_at: head.effective_granted_at(),
+        };
+
+        self.next_id = self.next_id.saturating_add(1);
+        if let Some(prev) = self.records.get_mut(&prev_id) {
+            prev.rotated_at = Some(now_unix);
+            prev.superseded_by = Some(new_id);
+        }
+        self.records.insert(new_id, new_record.clone());
+
+        if let Err(e) = self.persist().await {
+            self.records.remove(&new_id);
+            if let Some(prev) = self.records.get_mut(&prev_id) {
+                prev.rotated_at = None;
+                prev.superseded_by = None;
+            }
+            self.next_id = new_id;
+            return Err(RotateRiderError::Persist(e));
+        }
+
+        self.refresh_history
+            .entry(family_id)
+            .or_default()
+            .push(now_unix);
+        self.notify_change();
+        Ok((token, new_record, prev_id))
+    }
+
+    /// Atomically revoke every token in `family_id` (persist-or-fail).
+    pub(super) async fn revoke_family(
+        &mut self,
+        family_id: u64,
+        now_unix: u64,
+    ) -> Result<usize, std::io::Error> {
+        let mut revoked_ids = Vec::new();
+        for record in self.records.values_mut() {
+            if record.effective_family_id() == family_id && record.revoked_at.is_none() {
+                record.revoked_at = Some(now_unix);
+                revoked_ids.push(record.token_id);
+            }
+        }
+        if revoked_ids.is_empty() {
+            return Ok(0);
+        }
+        if let Err(e) = self.persist().await {
+            for id in revoked_ids {
+                if let Some(record) = self.records.get_mut(&id) {
+                    record.revoked_at = None;
+                }
+            }
+            return Err(e);
+        }
+        self.notify_change();
+        Ok(revoked_ids.len())
+    }
+
+    pub(super) fn set_self_status(
+        &mut self,
+        token_id: u64,
+        state: RiderAdapterState,
+        now_unix: u64,
+    ) -> Result<RiderSelfStatus, u64> {
+        if let Some(prev) = self.self_statuses.get(&token_id) {
+            let elapsed = now_unix.saturating_sub(prev.updated_at_unix);
+            if elapsed < RIDER_STATUS_MIN_INTERVAL_SECS {
+                return Err(RIDER_STATUS_MIN_INTERVAL_SECS - elapsed);
+            }
+        }
+        let status = RiderSelfStatus {
+            state,
+            updated_at_unix: now_unix,
+            self_reported: true,
+        };
+        self.self_statuses.insert(token_id, status);
+        Ok(status)
+    }
+
+    pub(super) fn self_status(&self, token_id: u64) -> Option<RiderSelfStatus> {
+        self.self_statuses.get(&token_id).copied()
     }
 
     /// Revoke one token by id. `Ok(false)` when the id is unknown;
@@ -671,6 +1145,7 @@ impl RiderTokenStore {
             }
             return Err(e);
         }
+        self.notify_change();
         Ok(true)
     }
 
@@ -704,6 +1179,7 @@ impl RiderTokenStore {
             }
             return Err(e);
         }
+        self.notify_change();
         Ok(revoked_ids.len())
     }
 
@@ -1329,5 +1805,131 @@ mod tests {
         let validated = store.validate(&token, 1_010).unwrap();
         assert!(validated.scopes.is_empty());
         assert_eq!(validated.groups, vec!["g1".to_string()]);
+    }
+
+    #[test]
+    fn rider_inbox_and_dm_routes_require_matching_scopes() {
+        for (method, path) in [
+            (Method::GET, "/rider/inbox"),
+            (Method::POST, "/rider/inbox/ack"),
+            (Method::GET, "/rider/events"),
+            (Method::POST, "/rider/status"),
+            (Method::POST, "/rider/refresh"),
+            (Method::POST, "/rider/veto"),
+        ] {
+            assert!(!rider_route_allowed(&method, path, &[]));
+            assert!(rider_route_allowed(
+                &method,
+                path,
+                &[INBOX_READ_SCOPE.to_string()]
+            ));
+        }
+        assert!(!rider_route_allowed(&Method::POST, "/rider/dm/send", &[]));
+        assert!(!rider_route_allowed(
+            &Method::POST,
+            "/rider/dm/send",
+            &[INBOX_READ_SCOPE.to_string()]
+        ));
+        assert!(rider_route_allowed(
+            &Method::POST,
+            "/rider/dm/send",
+            &[DM_SEND_SCOPE.to_string()]
+        ));
+    }
+
+    #[tokio::test]
+    async fn family_rotation_enforces_ceilings_and_detects_reuse() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RIDER_TOKENS_FILE);
+        let mut store = RiderTokenStore::load(path).await;
+        let sub = "aa".repeat(32);
+        let del = crate::groups::RiderDelegation {
+            cert_b64: "Y2VydA==".to_string(),
+            payload_b64: "cGF5".to_string(),
+            signature: "11".repeat(32),
+        };
+        let (tok1, rec1) = store
+            .issue_with_envelope(
+                sub.clone(),
+                vec!["g1".to_string(), "g2".to_string()],
+                Some("claude".to_string()),
+                3_600,
+                "dd".repeat(32),
+                Some(20_000),
+                Some(del.clone()),
+                1_000,
+                vec![INBOX_READ_SCOPE.to_string(), SCRATCH_READ_SCOPE.to_string()],
+                Some(10_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rec1.effective_family_id(), rec1.token_id);
+
+        // Widening groups or scopes is refused.
+        assert!(matches!(
+            store
+                .rotate_family(
+                    rec1.effective_family_id(),
+                    vec!["g1".to_string(), "g3".to_string()],
+                    vec![INBOX_READ_SCOPE.to_string()],
+                    3_600,
+                    del.clone(),
+                    2_000,
+                )
+                .await,
+            Err(RotateRiderError::GroupWidening(_))
+        ));
+        assert!(matches!(
+            store
+                .rotate_family(
+                    rec1.effective_family_id(),
+                    vec!["g1".to_string()],
+                    vec![INBOX_READ_SCOPE.to_string(), DM_SEND_SCOPE.to_string()],
+                    3_600,
+                    del.clone(),
+                    2_000,
+                )
+                .await,
+            Err(RotateRiderError::ScopeWidening(_))
+        ));
+
+        // Same-or-narrower subset rotates cleanly; old token is marked rotated (NOT revoked).
+        let (tok2, rec2, prev_id) = store
+            .rotate_family(
+                rec1.effective_family_id(),
+                vec!["g1".to_string()],
+                vec![INBOX_READ_SCOPE.to_string()],
+                3_600,
+                del.clone(),
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prev_id, rec1.token_id);
+        assert_eq!(rec2.refresh_seq, 1);
+        assert_eq!(rec2.granted_at, 1_000);
+        assert!(store.validate(&tok2, 2_100).is_some());
+
+        // Presenting rotated tok1 on a normal route triggers RotatedReuse!
+        assert!(matches!(
+            store.validate_with_reuse(&tok1, 2_100),
+            RiderValidateOutcome::RotatedReuse { family_id, .. } if family_id == rec1.token_id
+        ));
+
+        // Presenting rotated tok1 to lookup_for_refresh is accepted for crash-safe PoP retry.
+        let retry = store.lookup_for_refresh(&tok1, 2_100).unwrap();
+        assert!(retry.was_rotated);
+        assert_eq!(retry.family_head.token_id, rec2.token_id);
+
+        // Revoking the family kills both tokens and prevents future rotation.
+        assert_eq!(
+            store
+                .revoke_family(rec1.effective_family_id(), 2_200)
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(store.validate(&tok2, 2_201).is_none());
+        assert!(store.lookup_for_refresh(&tok2, 2_201).is_none());
     }
 }

@@ -31,6 +31,7 @@ mod owner;
 mod presence;
 mod profile;
 pub(crate) mod public_group_bootstrap_outbox;
+pub(in crate::server) mod rider;
 mod sidecar_quarantine;
 pub(super) mod status;
 pub(super) mod stores;
@@ -148,6 +149,10 @@ pub(super) use presence::{
     presence, presence_find, presence_foaf, presence_online, presence_status,
 };
 pub(super) use profile::{get_profile, owner_agents, update_profile};
+pub(super) use rider::{
+    rider_dm_send, rider_events_sse, rider_inbox, rider_inbox_ack, rider_refresh,
+    rider_status_update, rider_veto,
+};
 pub(super) use sidecar_quarantine::sidecar_quarantine_diagnostics;
 pub(super) use status::{
     get_constitution, get_constitution_json, health, shutdown_handler, status,

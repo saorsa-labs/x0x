@@ -25211,6 +25211,7 @@ fn record_group_public_history(state: &AppState, msg: &x0x::groups::GroupPublicM
         return;
     };
     history.record(record);
+    let _ = state.rider_wake_tx.send(());
 }
 
 /// Durably commit a group public message's history row and WAIT for the
@@ -58692,6 +58693,14 @@ pub(in crate::server) mod tests {
                 )
                 .await,
             ),
+            rider_inbox: Arc::new(
+                crate::server::rider_inbox::RiderInboxStore::open(
+                    &data_dir.join(crate::server::rider_inbox::RIDER_INBOX_DB_FILE),
+                )
+                .expect("open test rider_inbox.db"),
+            ),
+            rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            rider_wake_tx: tokio::sync::broadcast::channel(64).0,
             cert_journal_lock: tokio::sync::Mutex::new(()),
             exec_service,
             groups_diagnostics: Arc::new(x0x::groups::GroupsDiagnostics::new()),

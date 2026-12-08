@@ -339,6 +339,7 @@ pub(in crate::server) async fn owner_agents_revoke(
             );
         }
     };
+    let _ = state.rider_inbox.purge_agent(&target_hex);
 
     if let Some(e) = durability_error {
         return api_error(
@@ -414,7 +415,7 @@ fn verify_delegation_wire(
     let payload = BASE64
         .decode(del.payload_b64.trim())
         .map_err(|_| "delegation payload_b64 is invalid base64".to_string())?;
-    let claim = crate::groups::parse_rider_delegation(&payload)
+    let claim = crate::groups::parse_rider_delegation_any(&payload)
         .ok_or_else(|| "delegation payload does not parse".to_string())?;
     if claim.sub_agent_id != target_hex {
         return Err("delegation subject differs from sub_agent_id".to_string());
@@ -690,7 +691,7 @@ fn parse_delegation_claim(
 ) -> Option<crate::groups::RiderDelegationClaim> {
     use base64::Engine as _;
     let payload = BASE64.decode(&delegation.payload_b64).ok()?;
-    crate::groups::parse_rider_delegation(&payload)
+    crate::groups::parse_rider_delegation_any(&payload)
 }
 
 /// GET /owner/riders — list rider-token records (no secrets). Durable
@@ -711,22 +712,41 @@ pub(in crate::server) async fn owner_riders_list(
     if state.agent.identity().user_keypair().is_none() {
         return owner_missing();
     }
-    let riders = state.rider_tokens.lock().await.list();
+    let (riders, statuses): (Vec<_>, Vec<_>) = {
+        let store = state.rider_tokens.lock().await;
+        let list = store.list();
+        let stats = list.iter().map(|r| store.self_status(r.token_id)).collect();
+        (list, stats)
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
-            "riders": riders.iter().map(|record| serde_json::json!({
-                "token_id": record.token_id,
-                "sub_agent_id": record.sub_agent_id,
-                "groups": record.groups,
-                "scopes": record.scopes,
-                "label": record.label,
-                "issued_at_unix": record.issued_at,
-                "expires_at_unix": record.expires_at,
-                "cert_digest": record.cert_digest,
-                "revoked_at_unix": record.revoked_at,
-            })).collect::<Vec<_>>(),
+            "riders": riders.iter().zip(statuses.into_iter()).map(|(record, adapter_status)| {
+                let family_id = record.effective_family_id();
+                let vetoes = state
+                    .rider_inbox
+                    .list_vetoes_for(&record.sub_agent_id, family_id)
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "token_id": record.token_id,
+                    "family_id": family_id,
+                    "refresh_seq": record.refresh_seq,
+                    "sub_agent_id": record.sub_agent_id,
+                    "groups": record.groups,
+                    "scopes": record.scopes,
+                    "label": record.label,
+                    "issued_at_unix": record.issued_at,
+                    "expires_at_unix": record.expires_at,
+                    "max_refresh_until": record.max_refresh_until,
+                    "cert_digest": record.cert_digest,
+                    "rotated_at_unix": record.rotated_at,
+                    "superseded_by": record.superseded_by,
+                    "revoked_at_unix": record.revoked_at,
+                    "adapter_status": adapter_status,
+                    "active_vetoes": vetoes,
+                })
+            }).collect::<Vec<_>>(),
         })),
     )
 }

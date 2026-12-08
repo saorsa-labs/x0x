@@ -195,8 +195,12 @@ pub struct RiderDelegation {
     pub signature: String,
 }
 
-/// Domain-separation tag for delegation capabilities.
+/// Domain-separation tag for v1 delegation capabilities.
 pub const RIDER_DELEGATION_DOMAIN: &[u8] = b"x0x.rider-delegation.v1";
+
+/// Domain-separation tag for v2 delegation capabilities with explicit token
+/// scopes, family binding, and monotonic refresh sequence (A04, 8 Dec 2026).
+pub const RIDER_DELEGATION_V2_DOMAIN: &[u8] = b"x0x.rider-delegation.v2";
 
 /// Canonical delegation bytes:
 /// `domain || len(sub_agent_id) || sub_agent_id || len(daemon_agent_id)
@@ -270,6 +274,152 @@ pub fn parse_rider_delegation(payload: &[u8]) -> Option<RiderDelegationClaim> {
     })
 }
 
+/// The parsed v2 delegation claim binding both group grants and token scopes,
+/// plus the token family and monotonic refresh sequence for PoP rotation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RiderDelegationV2Claim {
+    pub sub_agent_id: String,
+    pub daemon_agent_id: String,
+    pub groups: Vec<String>,
+    pub token_scopes: Vec<String>,
+    pub family_id: u64,
+    pub prev_token_id: u64,
+    pub refresh_seq: u64,
+    pub not_after: u64,
+}
+
+/// Canonical v2 delegation bytes:
+/// `domain || sub_agent_id || daemon_agent_id || groups || token_scopes ||
+/// family_id(LE u64) || prev_token_id(LE u64) || refresh_seq(LE u64) ||
+/// not_after(LE u64)`.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn rider_delegation_v2_bytes(
+    sub_agent_id: &str,
+    daemon_agent_id: &str,
+    groups: &[String],
+    token_scopes: &[String],
+    family_id: u64,
+    prev_token_id: u64,
+    refresh_seq: u64,
+    not_after: u64,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(128 + sub_agent_id.len() + daemon_agent_id.len());
+    buf.extend_from_slice(RIDER_DELEGATION_V2_DOMAIN);
+    push_len_prefixed_str(&mut buf, sub_agent_id);
+    push_len_prefixed_str(&mut buf, daemon_agent_id);
+    buf.extend_from_slice(&(groups.len() as u32).to_le_bytes());
+    for group in groups {
+        push_len_prefixed_str(&mut buf, group);
+    }
+    buf.extend_from_slice(&(token_scopes.len() as u32).to_le_bytes());
+    for scope in token_scopes {
+        push_len_prefixed_str(&mut buf, scope);
+    }
+    buf.extend_from_slice(&family_id.to_le_bytes());
+    buf.extend_from_slice(&prev_token_id.to_le_bytes());
+    buf.extend_from_slice(&refresh_seq.to_le_bytes());
+    buf.extend_from_slice(&not_after.to_le_bytes());
+    buf
+}
+
+/// Parse canonical v2 delegation bytes (rejects trailing bytes).
+#[must_use]
+pub fn parse_rider_delegation_v2(payload: &[u8]) -> Option<RiderDelegationV2Claim> {
+    let mut rest = payload;
+    if rest.len() < RIDER_DELEGATION_V2_DOMAIN.len()
+        || &rest[..RIDER_DELEGATION_V2_DOMAIN.len()] != RIDER_DELEGATION_V2_DOMAIN
+    {
+        return None;
+    }
+    rest = &rest[RIDER_DELEGATION_V2_DOMAIN.len()..];
+    let sub_agent_id = take_len_prefixed_str(&mut rest)?;
+    let daemon_agent_id = take_len_prefixed_str(&mut rest)?;
+    let group_count = u32::from_le_bytes(take_fixed(&mut rest, 4)?.try_into().ok()?) as usize;
+    if group_count > 64 {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(group_count);
+    for _ in 0..group_count {
+        groups.push(take_len_prefixed_str(&mut rest)?);
+    }
+    let scope_count = u32::from_le_bytes(take_fixed(&mut rest, 4)?.try_into().ok()?) as usize;
+    if scope_count > 64 {
+        return None;
+    }
+    let mut token_scopes = Vec::with_capacity(scope_count);
+    for _ in 0..scope_count {
+        token_scopes.push(take_len_prefixed_str(&mut rest)?);
+    }
+    let family_id = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
+    let prev_token_id = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
+    let refresh_seq = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
+    let not_after = u64::from_le_bytes(take_fixed(&mut rest, 8)?.try_into().ok()?);
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(RiderDelegationV2Claim {
+        sub_agent_id,
+        daemon_agent_id,
+        groups,
+        token_scopes,
+        family_id,
+        prev_token_id,
+        refresh_seq,
+        not_after,
+    })
+}
+
+/// Parse either v1 or v2 delegation bytes into the common [`RiderDelegationClaim`]
+/// view used by provenance verification.
+#[must_use]
+pub fn parse_rider_delegation_any(payload: &[u8]) -> Option<RiderDelegationClaim> {
+    parse_rider_delegation(payload).or_else(|| {
+        parse_rider_delegation_v2(payload).map(|v2| RiderDelegationClaim {
+            sub_agent_id: v2.sub_agent_id,
+            daemon_agent_id: v2.daemon_agent_id,
+            scopes: v2.groups,
+            not_after: v2.not_after,
+        })
+    })
+}
+
+/// Sign a v2 delegation capability with the sub-agent's ML-DSA-65 key.
+///
+/// # Errors
+///
+/// Returns [`ApplyError::InvalidSignature`] when ML-DSA signing fails.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_rider_delegation_v2(
+    sub_kp: &AgentKeypair,
+    daemon_agent_id: &str,
+    groups: &[String],
+    token_scopes: &[String],
+    family_id: u64,
+    prev_token_id: u64,
+    refresh_seq: u64,
+    not_after: u64,
+) -> Result<(String, String), ApplyError> {
+    use base64::Engine as _;
+    let sub_agent_id = hex::encode(sub_kp.agent_id().as_bytes());
+    let payload = rider_delegation_v2_bytes(
+        &sub_agent_id,
+        daemon_agent_id,
+        groups,
+        token_scopes,
+        family_id,
+        prev_token_id,
+        refresh_seq,
+        not_after,
+    );
+    let sig = sign_with_ml_dsa(sub_kp.secret_key(), &payload)
+        .map_err(|e| ApplyError::InvalidSignature(format!("delegation v2 sign: {e:?}")))?;
+    Ok((
+        base64::engine::general_purpose::STANDARD.encode(&payload),
+        hex::encode(sig.as_bytes()),
+    ))
+}
+
 fn take_fixed<'a>(rest: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
     if rest.len() < n {
         return None;
@@ -323,7 +473,7 @@ pub fn verify_rider_provenance(
     let payload = base64::engine::general_purpose::STANDARD
         .decode(&provenance.delegation.payload_b64)
         .map_err(|_| "delegation payload is not valid base64".to_string())?;
-    let claim = parse_rider_delegation(&payload)
+    let claim = parse_rider_delegation_any(&payload)
         .ok_or_else(|| "delegation payload does not parse".to_string())?;
     if claim.sub_agent_id != provenance.sub_agent_id {
         return Err("delegation subject differs from provenance".to_string());
@@ -2139,5 +2289,68 @@ mod tests {
             validate_public_message(&ctx, &rej2),
             Err(IngestError::InvalidDelegationEnvelope(_))
         ));
+    }
+
+    #[test]
+    fn rider_delegation_v2_roundtrip_and_provenance_verify() {
+        use base64::Engine as _;
+        let owner = crate::identity::UserKeypair::generate().unwrap();
+        let sub = AgentKeypair::generate().unwrap();
+        let daemon = AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub.agent_id().as_bytes());
+        let daemon_hex = hex::encode(daemon.agent_id().as_bytes());
+        let cert = crate::identity::AgentCertificate::issue(&owner, &sub).unwrap();
+        let cert_b64 =
+            base64::engine::general_purpose::STANDARD.encode(cert.to_storage_bytes().unwrap());
+
+        let groups = vec!["g-harness".to_string()];
+        let token_scopes = vec!["inbox:read".to_string(), "dm:send".to_string()];
+        let now = crate::dm::now_unix_ms() / 1_000;
+        let not_after = now + 3_600;
+        let (payload_b64, sig) = sign_rider_delegation_v2(
+            &sub,
+            &daemon_hex,
+            &groups,
+            &token_scopes,
+            42,
+            7,
+            3,
+            not_after,
+        )
+        .unwrap();
+        let payload = base64::engine::general_purpose::STANDARD
+            .decode(&payload_b64)
+            .unwrap();
+        let claim = parse_rider_delegation_v2(&payload).unwrap();
+        assert_eq!(claim.sub_agent_id, sub_hex);
+        assert_eq!(claim.daemon_agent_id, daemon_hex);
+        assert_eq!(claim.groups, groups);
+        assert_eq!(claim.token_scopes, token_scopes);
+        assert_eq!(claim.family_id, 42);
+        assert_eq!(claim.prev_token_id, 7);
+        assert_eq!(claim.refresh_seq, 3);
+        assert_eq!(claim.not_after, not_after);
+
+        // Trailing bytes are rejected.
+        let mut padded = payload.clone();
+        padded.push(0);
+        assert!(parse_rider_delegation_v2(&padded).is_none());
+
+        // `verify_rider_provenance` transparently accepts v2 delegations.
+        let prov = RiderProvenance {
+            sub_agent_id: sub_hex.clone(),
+            rider_token_id: 7,
+            rider_token_hash: "aa".repeat(32),
+            scope: "g-harness".to_string(),
+            delegation: RiderDelegation {
+                cert_b64,
+                payload_b64,
+                signature: sig,
+            },
+        };
+        let verified = verify_rider_provenance(&prov, &daemon_hex, "g-harness", false, now)
+            .expect("v2 provenance must verify");
+        assert_eq!(verified, sub_hex);
+        assert!(verify_rider_provenance(&prov, &daemon_hex, "other-group", false, now).is_err());
     }
 }
