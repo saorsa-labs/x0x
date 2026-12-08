@@ -43,12 +43,15 @@ pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v1";
 pub const MAX_OWNERSHIP_TRANSFERS: usize = 64;
 
 /// Signed ownership transfer record (ADR-0040): the current `owner_agent`
-/// signs a monotonic `seq` handing ownership of `task_id` in `scope` to
-/// `to_agent`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// signs a monotonic `seq` chained via `prev_hash` handing ownership of
+/// `task_id` in `scope` to `to_agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TaskOwnershipTransfer {
     /// 1-based monotonic transfer sequence number starting from `created_by`.
     pub seq: u64,
+    /// BLAKE3 link hash of the immediately preceding transfer (`[0u8; 32]` for `seq == 1`).
+    #[serde(default)]
+    pub prev_hash: [u8; 32],
     /// Current owner signing the handoff (`AgentId::from_public_key(signer_public_key)`).
     pub from_agent: AgentId,
     /// New owner receiving the task.
@@ -67,19 +70,44 @@ pub fn canonical_transfer_bytes(
     scope: &TaskListId,
     task_id: &TaskId,
     seq: u64,
+    prev_hash: &[u8; 32],
     from_agent: &AgentId,
     to_agent: &AgentId,
     transferred_at_ms: u64,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(OWNERSHIP_TRANSFER_DOMAIN.len() + 32 + 32 + 8 + 32 + 32 + 8);
+    let mut out =
+        Vec::with_capacity(OWNERSHIP_TRANSFER_DOMAIN.len() + 32 + 32 + 8 + 32 + 32 + 32 + 8);
     out.extend_from_slice(OWNERSHIP_TRANSFER_DOMAIN);
     out.extend_from_slice(scope.as_bytes());
     out.extend_from_slice(task_id.as_bytes());
     out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(prev_hash);
     out.extend_from_slice(from_agent.as_bytes());
     out.extend_from_slice(to_agent.as_bytes());
     out.extend_from_slice(&transferred_at_ms.to_be_bytes());
     out
+}
+
+/// Cryptographic link hash binding a successor [`TaskOwnershipTransfer`] to its
+/// exact predecessor (`blake3(canonical_transfer_bytes || signature)`).
+#[must_use]
+pub fn transfer_link_hash(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    transfer: &TaskOwnershipTransfer,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&canonical_transfer_bytes(
+        scope,
+        task_id,
+        transfer.seq,
+        &transfer.prev_hash,
+        &transfer.from_agent,
+        &transfer.to_agent,
+        transfer.transferred_at_ms,
+    ));
+    hasher.update(&transfer.signature);
+    *hasher.finalize().as_bytes()
 }
 
 /// Sign a [`TaskOwnershipTransfer`] using the current owner's [`SigningContext`].
@@ -88,11 +116,13 @@ pub fn canonical_transfer_bytes(
 ///
 /// Returns [`CrdtError::Gossip`] if `signing.agent_id` differs from
 /// `from_agent` or ML-DSA signing fails.
+#[allow(clippy::too_many_arguments)]
 pub fn sign_ownership_transfer(
     signing: &SigningContext,
     scope: &TaskListId,
     task_id: &TaskId,
     seq: u64,
+    prev_hash: [u8; 32],
     from_agent: AgentId,
     to_agent: AgentId,
     transferred_at_ms: u64,
@@ -106,6 +136,7 @@ pub fn sign_ownership_transfer(
         scope,
         task_id,
         seq,
+        &prev_hash,
         &from_agent,
         &to_agent,
         transferred_at_ms,
@@ -115,6 +146,7 @@ pub fn sign_ownership_transfer(
         .map_err(|e| CrdtError::Gossip(format!("task ownership transfer sign failed: {e}")))?;
     Ok(TaskOwnershipTransfer {
         seq,
+        prev_hash,
         from_agent,
         to_agent,
         transferred_at_ms,
@@ -123,16 +155,17 @@ pub fn sign_ownership_transfer(
     })
 }
 
-/// Verify a [`TaskOwnershipTransfer`] against `expected_from_agent`, `scope`,
-/// and `task_id`.
+/// Verify a [`TaskOwnershipTransfer`] against `expected_from_agent`,
+/// `expected_prev_hash`, `scope`, and `task_id`.
 #[must_use]
 pub fn verify_ownership_transfer(
     scope: &TaskListId,
     task_id: &TaskId,
     transfer: &TaskOwnershipTransfer,
     expected_from_agent: &AgentId,
+    expected_prev_hash: &[u8; 32],
 ) -> bool {
-    if transfer.from_agent != *expected_from_agent {
+    if transfer.from_agent != *expected_from_agent || transfer.prev_hash != *expected_prev_hash {
         return false;
     }
     let Ok(pk) = MlDsaPublicKey::from_bytes(&transfer.signer_public_key) else {
@@ -148,6 +181,7 @@ pub fn verify_ownership_transfer(
         scope,
         task_id,
         transfer.seq,
+        &transfer.prev_hash,
         &transfer.from_agent,
         &transfer.to_agent,
         transfer.transferred_at_ms,
@@ -155,33 +189,40 @@ pub fn verify_ownership_transfer(
     verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
 }
 
-/// Validate a contiguous ownership transfer chain starting from `created_by`.
+/// Validate a contiguous, hash-chained ownership transfer chain starting from
+/// `created_by`.
 ///
 /// Fails closed (returns `None`) if the chain exceeds [`MAX_OWNERSHIP_TRANSFERS`],
 /// contains a self-transfer (`from_agent == to_agent`), has non-contiguous `seq`
-/// numbers, regresses in timestamp, or contains any invalid ML-DSA-65 signature.
+/// numbers, breaks `prev_hash` chaining, regresses in timestamp, names a
+/// `to_agent` outside `authorized_roster` (when provided), or contains any
+/// invalid ML-DSA-65 signature.
 #[must_use]
 pub fn validate_ownership_chain(
     scope: &TaskListId,
     task_id: &TaskId,
     created_by: AgentId,
     chain: &[TaskOwnershipTransfer],
+    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Option<Vec<TaskOwnershipTransfer>> {
     if chain.len() > MAX_OWNERSHIP_TRANSFERS {
         return None;
     }
     let mut valid = Vec::with_capacity(chain.len());
     let mut cur_owner = created_by;
+    let mut expected_prev = [0u8; 32];
     let mut prev_ts = 0u64;
     for (idx, tr) in chain.iter().enumerate() {
         let expected_seq = u64::try_from(idx).unwrap_or(0) + 1;
         if tr.seq != expected_seq
             || tr.from_agent == tr.to_agent
             || tr.transferred_at_ms < prev_ts
-            || !verify_ownership_transfer(scope, task_id, tr, &cur_owner)
+            || authorized_roster.is_some_and(|r| !r.contains(&tr.to_agent))
+            || !verify_ownership_transfer(scope, task_id, tr, &cur_owner, &expected_prev)
         {
             return None;
         }
+        expected_prev = transfer_link_hash(scope, task_id, tr);
         cur_owner = tr.to_agent;
         prev_ts = tr.transferred_at_ms;
         valid.push(tr.clone());
@@ -199,25 +240,41 @@ pub fn validate_ownership_chain_unanchored(
     scope: &TaskListId,
     task_id: &TaskId,
     chain: &[TaskOwnershipTransfer],
+    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Option<Vec<TaskOwnershipTransfer>> {
     let first = chain.first()?;
-    validate_ownership_chain(scope, task_id, first.from_agent, chain)
+    if authorized_roster.is_some_and(|r| !r.contains(&first.from_agent)) {
+        return None;
+    }
+    validate_ownership_chain(scope, task_id, first.from_agent, chain, authorized_roster)
+}
+
+fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
+    let mut seen = std::collections::HashSet::with_capacity(chain.len());
+    for tr in chain {
+        seen.insert(tr.from_agent);
+    }
+    seen.len()
 }
 
 /// Deterministically merge two ownership transfer chains into a convergent
-/// join-semilattice:
+/// join-semilattice with finality against equivocating former owners:
 ///
-/// 1. Invalid or over-long (`> MAX_OWNERSHIP_TRANSFERS`) chains are rejected
+/// 1. Invalid, broken-`prev_hash`, non-roster (when `authorized_roster` is
+///    present), or over-long (`> MAX_OWNERSHIP_TRANSFERS`) chains are rejected
 ///    outright (never truncated).
-/// 2. If one valid chain is a strict prefix of the other (normal non-equivocating
-///    handoffs `A -> B` extended to `A -> B -> C`), the extension always wins.
-/// 3. If the two valid chains diverge at an earliest index `k` (provable
-///    equivocation by the same `from_agent` at `seq = k + 1`), the winner is
-///    chosen solely at step `k` by `(to_agent.as_bytes(), signature)` ascending.
-///    Comparing strictly at fork step `k` without timestamps or post-fork length
-///    makes the merge immune to both sybil chain-lengthening and timestamp
-///    backdating, while forming a strict total order (commutative, associative,
-///    idempotent) across all replicas.
+/// 2. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
+///    once a recipient has signed an onward handoff (`A -> B -> C`, 2 distinct
+///    signers), former owner `A` alone (at most 1 distinct signer on a
+///    roster-enforced list) cannot roll back the chain by key-grinding or
+///    backdating an equivocation `A -> X`.
+/// 3. At equal distinct-signer count, chains are ordered lexicographically by
+///    `Reverse((to_agent, signature))` at each hop: prefix extensions always
+///    win (`Some > None`), and true equivocations at earliest fork index `k`
+///    resolve deterministically without timestamps or post-fork bounce length.
+///
+/// Because this defines a strict total order over valid chains, merging is
+/// commutative, associative, and idempotent across all replicas.
 #[must_use]
 pub fn merge_ownership_chains(
     scope: &TaskListId,
@@ -225,14 +282,22 @@ pub fn merge_ownership_chains(
     created_by: AgentId,
     local: &[TaskOwnershipTransfer],
     remote: &[TaskOwnershipTransfer],
+    authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Vec<TaskOwnershipTransfer> {
-    let a = validate_ownership_chain(scope, task_id, created_by, local).unwrap_or_default();
-    let b = validate_ownership_chain(scope, task_id, created_by, remote).unwrap_or_default();
+    let a = validate_ownership_chain(scope, task_id, created_by, local, authorized_roster)
+        .unwrap_or_default();
+    let b = validate_ownership_chain(scope, task_id, created_by, remote, authorized_roster)
+        .unwrap_or_default();
     if b.is_empty() {
         return a;
     }
     if a.is_empty() {
         return b;
+    }
+    match distinct_signer_count(&a).cmp(&distinct_signer_count(&b)) {
+        std::cmp::Ordering::Greater => return a,
+        std::cmp::Ordering::Less => return b,
+        std::cmp::Ordering::Equal => {}
     }
     for (ta, tb) in a.iter().zip(b.iter()) {
         if ta != tb {

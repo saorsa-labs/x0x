@@ -947,80 +947,155 @@ mod tests {
 
         // Prefix extension: A -> B -> C always beats prefix A -> B.
         let chain_abc = reloaded.ownership_transfers_map().get(&t1).unwrap();
-        let merged_prefix =
-            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &chain_abc[..1], chain_abc);
+        let roster = std::collections::HashSet::from([id_a, id_b, id_c, id_x]);
+        let merged_prefix = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            &chain_abc[..1],
+            chain_abc,
+            Some(&roster),
+        );
         assert_eq!(merged_prefix, *chain_abc);
 
-        // Sybil-lengthening & backdating immunity: pick whichever of (id_b, id_x)
-        // sorts lower at fork step 0, then verify that appending extra sybil hops
-        // or backdating timestamps on the losing branch NEVER overrides the
-        // fork-point winner, and that merge is commutative.
-        let kp_y = crate::identity::AgentKeypair::generate().unwrap();
-        let sig_y = crate::gossip::SigningContext::from_keypair(&kp_y);
-        let id_y = kp_y.agent_id();
-        let (low_id, high_id, high_sig) = if id_b.as_bytes() < id_x.as_bytes() {
-            (id_b, id_x, &sig_x)
+        // Finality against equivocating former owner: after A -> B -> C settles
+        // (2 distinct signers {A, B}), former owner A CANNOT roll it back with a
+        // solo equivocation A -> X even if X sorts lower than B AND is backdated
+        // to t=1.
+        let rollback_target = if id_x.as_bytes() < id_b.as_bytes() {
+            id_x
         } else {
-            (id_x, id_b, &sig_b)
+            id_c
         };
-        let short_winner = vec![crate::crdt::sign_ownership_transfer(
-            &sig_a, &list_id, &t2, 1, id_a, low_id, 5_000,
+        let rollback_attempt = vec![crate::crdt::sign_ownership_transfer(
+            &sig_a,
+            &list_id,
+            &t1,
+            1,
+            [0u8; 32],
+            id_a,
+            rollback_target,
+            1,
         )
         .unwrap()];
-        let backdated_sybil_fork = vec![
-            crate::crdt::sign_ownership_transfer(&sig_a, &list_id, &t2, 1, id_a, high_id, 1)
-                .unwrap(),
-            crate::crdt::sign_ownership_transfer(high_sig, &list_id, &t2, 2, high_id, id_y, 2)
-                .unwrap(),
-            crate::crdt::sign_ownership_transfer(&sig_y, &list_id, &t2, 3, id_y, id_c, 3).unwrap(),
-        ];
         let m1 = crate::crdt::merge_ownership_chains(
             &list_id,
-            &t2,
+            &t1,
             id_a,
-            &short_winner,
-            &backdated_sybil_fork,
+            chain_abc,
+            &rollback_attempt,
+            Some(&roster),
         );
         let m2 = crate::crdt::merge_ownership_chains(
             &list_id,
-            &t2,
+            &t1,
             id_a,
-            &backdated_sybil_fork,
-            &short_winner,
+            &rollback_attempt,
+            chain_abc,
+            Some(&roster),
         );
         assert_eq!(
-            m1, short_winner,
-            "sybil lengthening + backdating must not override fork winner"
+            m1, *chain_abc,
+            "former owner solo equivocation must not roll back settled A -> B -> C"
         );
         assert_eq!(m1, m2, "merge_ownership_chains must be commutative");
+
+        // Sybil-lengthening immunity: an un-admitted sybil key outside the group
+        // roster is rejected outright, so A cannot mint a multi-hop sybil fork.
+        let kp_sybil = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_sybil = crate::gossip::SigningContext::from_keypair(&kp_sybil);
+        let id_sybil = kp_sybil.agent_id();
+        let sybil_hop1 = crate::crdt::sign_ownership_transfer(
+            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_sybil, 1,
+        )
+        .unwrap();
+        let sybil_h1_hash = crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_hop1);
+        let sybil_hop2 = crate::crdt::sign_ownership_transfer(
+            &sig_sybil,
+            &list_id,
+            &t1,
+            2,
+            sybil_h1_hash,
+            id_sybil,
+            id_x,
+            2,
+        )
+        .unwrap();
+        let sybil_h2_hash = crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_hop2);
+        let sybil_hop3 = crate::crdt::sign_ownership_transfer(
+            &sig_x,
+            &list_id,
+            &t1,
+            3,
+            sybil_h2_hash,
+            id_x,
+            id_c,
+            3,
+        )
+        .unwrap();
+        let sybil_fork = vec![sybil_hop1, sybil_hop2, sybil_hop3];
+        assert!(
+            crate::crdt::validate_ownership_chain(&list_id, &t1, id_a, &sybil_fork, Some(&roster))
+                .is_none(),
+            "sybil key outside group roster must be rejected"
+        );
+        assert_eq!(
+            crate::crdt::merge_ownership_chains(
+                &list_id,
+                &t1,
+                id_a,
+                chain_abc,
+                &sybil_fork,
+                Some(&roster),
+            ),
+            *chain_abc
+        );
+
+        // Broken prev_hash link is rejected outright.
+        let mut tampered_chain = chain_abc.clone();
+        tampered_chain[1].prev_hash = [0xFF; 32];
+        assert!(
+            crate::crdt::validate_ownership_chain(
+                &list_id,
+                &t1,
+                id_a,
+                &tampered_chain,
+                Some(&roster),
+            )
+            .is_none(),
+            "broken prev_hash link must fail validation"
+        );
 
         // Over-long chains (> MAX_OWNERSHIP_TRANSFERS) are rejected outright, not truncated.
         let mut overlong = Vec::with_capacity(crate::crdt::MAX_OWNERSHIP_TRANSFERS + 1);
         let mut cur_sig = &sig_a;
         let mut cur_id = id_a;
+        let mut prev_hash = [0u8; 32];
         for seq in 1..=(crate::crdt::MAX_OWNERSHIP_TRANSFERS as u64 + 1) {
             let (next_id, next_sig) = if cur_id == id_a {
                 (id_b, &sig_b)
             } else {
                 (id_a, &sig_a)
             };
-            overlong.push(
-                crate::crdt::sign_ownership_transfer(
-                    cur_sig,
-                    &list_id,
-                    &t3,
-                    seq,
-                    cur_id,
-                    next_id,
-                    10_000 + seq,
-                )
-                .unwrap(),
-            );
+            let tr = crate::crdt::sign_ownership_transfer(
+                cur_sig,
+                &list_id,
+                &t3,
+                seq,
+                prev_hash,
+                cur_id,
+                next_id,
+                10_000 + seq,
+            )
+            .unwrap();
+            prev_hash = crate::crdt::transfer_link_hash(&list_id, &t3, &tr);
+            overlong.push(tr);
             cur_id = next_id;
             cur_sig = next_sig;
         }
         assert!(
-            crate::crdt::validate_ownership_chain(&list_id, &t3, id_a, &overlong).is_none(),
+            crate::crdt::validate_ownership_chain(&list_id, &t3, id_a, &overlong, Some(&roster))
+                .is_none(),
             "chains exceeding MAX_OWNERSHIP_TRANSFERS must be rejected outright"
         );
     }
