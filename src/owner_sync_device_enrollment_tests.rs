@@ -150,9 +150,10 @@ fn new_kind_and_value_go_last_so_the_old_encodings_do_not_change() {
 }
 
 #[test]
-fn protocol_negotiation_runs_at_the_lower_version_and_accepts_only_2_to_4() {
-    // #2182 moved the current version to 4.
-    assert_eq!(SYNC_PROTOCOL_VERSION, 4);
+fn protocol_negotiation_runs_at_the_lower_version_and_accepts_only_2_to_5() {
+    assert_eq!(SYNC_PROTOCOL_VERSION, 5);
+    assert_eq!(negotiated_protocol(5, 5), Some(5));
+    assert_eq!(negotiated_protocol(5, 4), Some(4));
     assert_eq!(negotiated_protocol(4, 4), Some(4));
     assert_eq!(negotiated_protocol(4, 3), Some(3));
     assert_eq!(negotiated_protocol(4, 2), Some(2));
@@ -160,14 +161,19 @@ fn protocol_negotiation_runs_at_the_lower_version_and_accepts_only_2_to_4() {
     assert_eq!(negotiated_protocol(3, 2), Some(2));
     assert_eq!(negotiated_protocol(2, 3), Some(2));
     assert_eq!(negotiated_protocol(2, 2), Some(2));
-    assert_eq!(negotiated_protocol(4, 1), None);
-    assert_eq!(negotiated_protocol(4, 5), None);
+    assert_eq!(negotiated_protocol(5, 1), None);
+    assert_eq!(negotiated_protocol(5, 6), None);
     assert!(SyncKind::DeviceEnrollment.carried_at(3));
     assert!(!SyncKind::DeviceEnrollment.carried_at(2));
     assert!(SyncKind::IssuanceMode.carried_at(4));
     assert!(!SyncKind::IssuanceMode.carried_at(3));
+    assert!(SyncKind::HarnessDirectory.carried_at(5));
+    assert!(!SyncKind::HarnessDirectory.carried_at(4));
     for kind in SyncKind::ALL {
-        if !matches!(kind, SyncKind::DeviceEnrollment | SyncKind::IssuanceMode) {
+        if !matches!(
+            kind,
+            SyncKind::DeviceEnrollment | SyncKind::IssuanceMode | SyncKind::HarnessDirectory
+        ) {
             assert!(kind.carried_at(2), "{kind:?} stays in protocol 2");
         }
     }

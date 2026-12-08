@@ -1125,21 +1125,18 @@ pub async fn instances() -> Result<()> {
     let name_width = found.iter().map(|(n, _)| n.len()).max().unwrap_or(4).max(4);
     println!("{:<name_width$}  {:<21}  {:<10}", "NAME", "API", "STATUS");
 
-    let http_client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
-
     for (name, port_file) in &found {
         let addr = std::fs::read_to_string(port_file)
             .unwrap_or_default()
             .trim()
             .to_string();
         let status = if !addr.is_empty() {
-            match http_client
-                .get(format!("http://{addr}/health"))
-                .send()
-                .await
-            {
+            let url = format!("http://{addr}/health");
+            let http_client = crate::cli::build_http_client(
+                &url,
+                reqwest::Client::builder().timeout(Duration::from_secs(2)),
+            )?;
+            match http_client.get(url).send().await {
                 Ok(r) if r.status().is_success() => "running",
                 _ => "stale",
             }

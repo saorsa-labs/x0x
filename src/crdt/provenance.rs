@@ -35,6 +35,291 @@ pub const CLAIM_DOMAIN: &[u8] = b"x0x.task.claim.v2";
 /// Domain separator for completion attestations. See [`CLAIM_DOMAIN`].
 pub const COMPLETE_DOMAIN: &[u8] = b"x0x.task.complete.v2";
 
+/// Domain separator for signed ADR-0040 task ownership transfers (v2 binds
+/// `prev_hash` to hash-chain each hop to its exact predecessor).
+pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v2";
+
+/// Maximum length of an ownership transfer chain for a single task (bounds
+/// memory and signature verification cost).
+pub const MAX_OWNERSHIP_TRANSFERS: usize = 64;
+
+/// Signed ownership transfer record (ADR-0040): the current `owner_agent`
+/// signs a monotonic `seq` chained via `prev_hash` handing ownership of
+/// `task_id` in `scope` to `to_agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TaskOwnershipTransfer {
+    /// 1-based monotonic transfer sequence number starting from `created_by`.
+    pub seq: u64,
+    /// BLAKE3 link hash of the immediately preceding transfer (`[0u8; 32]` for `seq == 1`).
+    pub prev_hash: [u8; 32],
+    /// Current owner signing the handoff (`AgentId::from_public_key(signer_public_key)`).
+    pub from_agent: AgentId,
+    /// New owner receiving the task.
+    pub to_agent: AgentId,
+    /// Transfer timestamp in Unix milliseconds.
+    pub transferred_at_ms: u64,
+    /// ML-DSA-65 public key bytes whose hash equals `from_agent`.
+    pub signer_public_key: Vec<u8>,
+    /// ML-DSA-65 signature over [`canonical_transfer_bytes`].
+    pub signature: Vec<u8>,
+}
+
+/// Canonical signed bytes for a [`TaskOwnershipTransfer`].
+#[must_use]
+pub fn canonical_transfer_bytes(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    seq: u64,
+    prev_hash: &[u8; 32],
+    from_agent: &AgentId,
+    to_agent: &AgentId,
+    transferred_at_ms: u64,
+) -> Vec<u8> {
+    let mut out =
+        Vec::with_capacity(OWNERSHIP_TRANSFER_DOMAIN.len() + 32 + 32 + 8 + 32 + 32 + 32 + 8);
+    out.extend_from_slice(OWNERSHIP_TRANSFER_DOMAIN);
+    out.extend_from_slice(scope.as_bytes());
+    out.extend_from_slice(task_id.as_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(prev_hash);
+    out.extend_from_slice(from_agent.as_bytes());
+    out.extend_from_slice(to_agent.as_bytes());
+    out.extend_from_slice(&transferred_at_ms.to_be_bytes());
+    out
+}
+
+/// Cryptographic link hash binding a successor [`TaskOwnershipTransfer`] to its
+/// exact predecessor (`blake3(canonical_transfer_bytes || signature)`).
+#[must_use]
+pub fn transfer_link_hash(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    transfer: &TaskOwnershipTransfer,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&canonical_transfer_bytes(
+        scope,
+        task_id,
+        transfer.seq,
+        &transfer.prev_hash,
+        &transfer.from_agent,
+        &transfer.to_agent,
+        transfer.transferred_at_ms,
+    ));
+    hasher.update(&transfer.signature);
+    *hasher.finalize().as_bytes()
+}
+
+/// Sign a [`TaskOwnershipTransfer`] using the current owner's [`SigningContext`].
+///
+/// # Errors
+///
+/// Returns [`CrdtError::Gossip`] if `signing.agent_id` differs from
+/// `from_agent` or ML-DSA signing fails.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_ownership_transfer(
+    signing: &SigningContext,
+    scope: &TaskListId,
+    task_id: &TaskId,
+    seq: u64,
+    prev_hash: [u8; 32],
+    from_agent: AgentId,
+    to_agent: AgentId,
+    transferred_at_ms: u64,
+) -> Result<TaskOwnershipTransfer> {
+    if signing.agent_id != from_agent {
+        return Err(CrdtError::Gossip(
+            "only the current task owner can sign an ownership transfer".to_string(),
+        ));
+    }
+    let bytes = canonical_transfer_bytes(
+        scope,
+        task_id,
+        seq,
+        &prev_hash,
+        &from_agent,
+        &to_agent,
+        transferred_at_ms,
+    );
+    let sig = signing
+        .sign(&bytes)
+        .map_err(|e| CrdtError::Gossip(format!("task ownership transfer sign failed: {e}")))?;
+    Ok(TaskOwnershipTransfer {
+        seq,
+        prev_hash,
+        from_agent,
+        to_agent,
+        transferred_at_ms,
+        signer_public_key: signing.public_key_bytes.clone(),
+        signature: sig,
+    })
+}
+
+/// Verify a [`TaskOwnershipTransfer`] against `expected_from_agent`,
+/// `expected_prev_hash`, `scope`, and `task_id`.
+#[must_use]
+pub fn verify_ownership_transfer(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    transfer: &TaskOwnershipTransfer,
+    expected_from_agent: &AgentId,
+    expected_prev_hash: &[u8; 32],
+) -> bool {
+    if transfer.from_agent != *expected_from_agent || transfer.prev_hash != *expected_prev_hash {
+        return false;
+    }
+    let Ok(pk) = MlDsaPublicKey::from_bytes(&transfer.signer_public_key) else {
+        return false;
+    };
+    if AgentId::from_public_key(&pk) != transfer.from_agent {
+        return false;
+    }
+    let Ok(sig) = MlDsaSignature::from_bytes(&transfer.signature) else {
+        return false;
+    };
+    let bytes = canonical_transfer_bytes(
+        scope,
+        task_id,
+        transfer.seq,
+        &transfer.prev_hash,
+        &transfer.from_agent,
+        &transfer.to_agent,
+        transfer.transferred_at_ms,
+    );
+    verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
+}
+
+/// Validate a contiguous, hash-chained ownership transfer chain starting from
+/// `created_by`.
+///
+/// Pure function of `(scope, task_id, created_by, chain)` — never depends on
+/// local state or mutable group membership so every replica agrees on validity
+/// across cold joins, restarts, and membership churn. Fails closed (`None`) if
+/// the chain exceeds [`MAX_OWNERSHIP_TRANSFERS`], contains a self-transfer
+/// (`from_agent == to_agent`), has non-contiguous `seq` numbers, breaks
+/// `prev_hash` chaining, regresses in timestamp, or contains any invalid
+/// ML-DSA-65 signature.
+#[must_use]
+pub fn validate_ownership_chain(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    created_by: AgentId,
+    chain: &[TaskOwnershipTransfer],
+) -> Option<Vec<TaskOwnershipTransfer>> {
+    if chain.len() > MAX_OWNERSHIP_TRANSFERS {
+        return None;
+    }
+    let mut valid = Vec::with_capacity(chain.len());
+    let mut cur_owner = created_by;
+    let mut expected_prev = [0u8; 32];
+    let mut prev_ts = 0u64;
+    for (idx, tr) in chain.iter().enumerate() {
+        let expected_seq = u64::try_from(idx).unwrap_or(0) + 1;
+        if tr.seq != expected_seq
+            || tr.from_agent == tr.to_agent
+            || tr.transferred_at_ms < prev_ts
+            || !verify_ownership_transfer(scope, task_id, tr, &cur_owner, &expected_prev)
+        {
+            return None;
+        }
+        expected_prev = transfer_link_hash(scope, task_id, tr);
+        cur_owner = tr.to_agent;
+        prev_ts = tr.transferred_at_ms;
+        valid.push(tr.clone());
+    }
+    Some(valid)
+}
+
+/// Validate a non-empty ownership transfer chain internally (using
+/// `chain[0].from_agent` as the tentative root) before the corresponding
+/// `TaskItem` has arrived via delta sync. Before becoming active, callers MUST
+/// still anchor the chain against `task.created_by()` via
+/// [`validate_ownership_chain`].
+#[must_use]
+pub fn validate_ownership_chain_unanchored(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    chain: &[TaskOwnershipTransfer],
+) -> Option<Vec<TaskOwnershipTransfer>> {
+    let first = chain.first()?;
+    validate_ownership_chain(scope, task_id, first.from_agent, chain)
+}
+
+fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
+    let mut seen = std::collections::HashSet::with_capacity(chain.len());
+    for tr in chain {
+        seen.insert(tr.from_agent);
+    }
+    seen.len()
+}
+
+/// Deterministically merge two ownership transfer chains into a convergent
+/// join-semilattice:
+///
+/// 1. Both inputs are validated purely cryptographically via
+///    [`validate_ownership_chain`] (no dependence on local state or mutable
+///    current roster), guaranteeing commutativity, associativity, idempotency,
+///    and full convergence across cold joins, restarts, and membership churn.
+/// 2. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
+///    once a recipient has signed an onward handoff (`A -> B -> C`, 2 distinct
+///    signers), a solo non-sybil former owner `A` (1 signer) cannot roll back
+///    the chain by key-grinding `to_agent` or backdating `A -> X`.
+/// 3. At equal distinct-signer count, chains are ordered lexicographically by
+///    `Reverse((to_agent, signature))` at each hop: prefix extensions always
+///    win (`Some > None`), and true equivocations at earliest fork index `k`
+///    resolve deterministically without timestamps or post-fork bounce length.
+///
+/// ## Documented boundary (v0.62.0)
+///
+/// Honest local transfers (`TaskList::transfer_task_ownership`) and gossip
+/// transport admission (`{topic}/ownership`) are gated by the live group
+/// roster. Because chains do not yet embed historical group-epoch membership
+/// proofs, a malicious active roster member generating offline sybil keys (or
+/// `k >= 2` colluding members) can still construct a higher distinct-signer
+/// fork; full sybil resistance across arbitrary membership churn requires
+/// signed epoch commitments in a future protocol revision.
+#[must_use]
+pub fn merge_ownership_chains(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    created_by: AgentId,
+    local: &[TaskOwnershipTransfer],
+    remote: &[TaskOwnershipTransfer],
+) -> Vec<TaskOwnershipTransfer> {
+    let a = validate_ownership_chain(scope, task_id, created_by, local).unwrap_or_default();
+    let b = validate_ownership_chain(scope, task_id, created_by, remote).unwrap_or_default();
+    if b.is_empty() {
+        return a;
+    }
+    if a.is_empty() {
+        return b;
+    }
+    match distinct_signer_count(&a).cmp(&distinct_signer_count(&b)) {
+        std::cmp::Ordering::Greater => return a,
+        std::cmp::Ordering::Less => return b,
+        std::cmp::Ordering::Equal => {}
+    }
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        if ta != tb {
+            let cmp = ta
+                .to_agent
+                .as_bytes()
+                .cmp(tb.to_agent.as_bytes())
+                .then_with(|| ta.signature.as_slice().cmp(tb.signature.as_slice()));
+            return if cmp == std::cmp::Ordering::Greater {
+                b
+            } else {
+                a
+            };
+        }
+    }
+    if b.len() > a.len() {
+        b
+    } else {
+        a
+    }
+}
+
 /// The kind of operation an attestation covers. Determines the domain separator
 /// in [`canonical_op_bytes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

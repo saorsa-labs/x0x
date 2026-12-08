@@ -122,10 +122,11 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 
 | A rider token CAN | A rider token CANNOT (403) |
 |---|---|
-| `POST /groups/:id/send` — SignedPublic groups in its grant list | `/agent/sign`, `/agent/verify`-write paths |
-| `POST /groups/:id/secure/encrypt` — MlsEncrypted groups in its grant list (Home only if its gid was granted explicitly) | `/exec/*` (never an exec oracle) |
-| `GET /history` — granted `group:` scopes only, limit clamped to 100 | `/owner/*`, `/identity/*`, `/sync/*` |
-| | `/announce`, `/home/rename`, `/shutdown`, all diagnostics/admin |
+| `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
+| `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
+| `/rider/dm/send` (`dm:send`), group-scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+
+Riders auto-refresh smoothly via `POST /rider/refresh` with fresh ML-DSA-65 v2 PoP signatures within immutable family ceilings; rotated-token reuse revokes the family (run `x0x harness renew <label>` to recover after a dropped refresh response), and peer riders can pause auto-refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).
 
 Rider sends are signed by the daemon's key but carry a provenance envelope **inside the signed bytes** (sub_agent_id, token id/hash, scope, and the sub-agent-signed delegation capability, ~10 KB) — receivers verify the embedded owner certificate and capability signature, then enforce policy against the **sub-agent**. A daemon can only speak for sub-agents that explicitly authorized it. For Home (`MlsEncrypted`/TreeKEM) the sub-agent must also hold a roster role; TreeKEM member adds need a `treekem_key_package_b64` from the target (an ACP-attached instance provides one).
 

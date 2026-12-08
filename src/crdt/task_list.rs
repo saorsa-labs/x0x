@@ -14,12 +14,16 @@
 //!
 //! This provides eventual consistency with deterministic conflict resolution.
 
-use crate::crdt::{CrdtError, Result, TaskId, TaskItem, TaskListDelta};
+use crate::crdt::{
+    merge_ownership_chains, sign_ownership_transfer, transfer_link_hash, validate_ownership_chain,
+    validate_ownership_chain_unanchored, CrdtError, Result, TaskId, TaskItem, TaskListDelta,
+    TaskOwnershipTransfer, MAX_OWNERSHIP_TRANSFERS,
+};
 use crate::identity::AgentId;
 use saorsa_gossip_crdt_sync::{LwwRegister, OrSet};
 use saorsa_gossip_types::PeerId;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -131,7 +135,33 @@ pub struct TaskList {
     /// serialized; set at runtime from the group service.
     #[serde(skip, default)]
     authorized_agents: Option<Arc<HashSet<AgentId>>>,
+
+    /// Verified ADR-0040 signed ownership transfer chains per task. Kept
+    /// `#[serde(skip)]` so `TaskList` and `TaskItem` bincode snapshots remain
+    /// 100% byte-identical to v0.61.4; persisted in the versioned
+    /// `<id>.ownership.json` sidecar by [`crate::crdt::TaskListStorage`] and
+    /// replicated over the additive `{topic}/ownership` side channel.
+    #[serde(skip, default)]
+    ownership_transfers: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
+
+    /// Bounded FIFO-evicting in-memory hold for cryptographically verified
+    /// ownership chains that arrived over `{topic}/ownership` before the task's
+    /// add delta landed on `{topic}`. Up to `MAX_PENDING_CHAINS_PER_TASK`
+    /// distinct-root candidates are retained per task so a wrong-root message
+    /// cannot squat or block the real `created_by`-rooted chain; oldest task
+    /// entries are evicted FIFO once `MAX_PENDING_OWNERSHIP_CHAINS` is reached.
+    #[serde(skip, default)]
+    pending_ownership: HashMap<TaskId, Vec<Vec<TaskOwnershipTransfer>>>,
+
+    #[serde(skip, default)]
+    pending_ownership_order: VecDeque<TaskId>,
 }
+
+/// Cap on distinct tasks buffered awaiting their task add delta.
+const MAX_PENDING_OWNERSHIP_CHAINS: usize = 256;
+
+/// Cap on distinct-root candidate chains held per pending task id.
+const MAX_PENDING_CHAINS_PER_TASK: usize = 4;
 
 impl TaskList {
     /// Create a new empty task list.
@@ -157,6 +187,9 @@ impl TaskList {
             seq_counter: Arc::new(AtomicU64::new(0)),
             known_removed: HashSet::new(),
             authorized_agents: None,
+            ownership_transfers: HashMap::new(),
+            pending_ownership: HashMap::new(),
+            pending_ownership_order: VecDeque::new(),
         }
     }
 
@@ -223,6 +256,11 @@ impl TaskList {
             task.claim_record().hash(&mut hasher);
             task.completion_record().hash(&mut hasher);
             task.assignee().hash(&mut hasher);
+            if let Some(chain) = self.ownership_transfers.get(*id) {
+                if !chain.is_empty() {
+                    chain.hash(&mut hasher);
+                }
+            }
         }
         for tid in self.ordering.get() {
             hasher.write(tid.as_bytes());
@@ -404,13 +442,19 @@ impl TaskList {
         peer_id: PeerId,
         seq: u64,
     ) -> Result<()> {
-        self.add_task_core(task, peer_id, seq)
+        let task_id = *task.id();
+        self.add_task_core(task, peer_id, seq)?;
+        self.drain_pending_ownership_no_bump(&task_id);
+        Ok(())
     }
 
     /// No-op if the task does not exist locally, but the id is still recorded as
     /// observed-removed evidence so this replica's later serves forward it.
     pub(crate) fn delta_remove_task(&mut self, task_id: &TaskId) {
         self.known_removed.insert(*task_id);
+        self.ownership_transfers.remove(task_id);
+        self.pending_ownership.remove(task_id);
+        self.pending_ownership_order.retain(|id| id != task_id);
         if self.task_data.contains_key(task_id) {
             let _ = self.tasks.remove(task_id);
             self.task_data.remove(task_id);
@@ -521,6 +565,215 @@ impl TaskList {
             .ok_or(CrdtError::TaskNotFound(*task_id))?;
 
         task.claim(self.id, agent_id, peer_id, seq, signing)?;
+        self.version += 1;
+        Ok(())
+    }
+
+    /// Current verified task owner (ADR-0040): starts at `task.created_by()`
+    /// and advances only along verified ownership transfers.
+    #[must_use]
+    pub fn owner_agent(&self, task_id: &TaskId) -> Option<AgentId> {
+        let task = self.task_data.get(task_id)?;
+        Some(
+            self.ownership_transfers
+                .get(task_id)
+                .and_then(|chain| chain.last())
+                .map(|t| t.to_agent)
+                .unwrap_or(*task.created_by()),
+        )
+    }
+
+    /// Read-only view of verified ownership transfer chains for sidecar persistence.
+    #[must_use]
+    pub fn ownership_transfers_map(&self) -> &HashMap<TaskId, Vec<TaskOwnershipTransfer>> {
+        &self.ownership_transfers
+    }
+
+    fn drain_pending_ownership_no_bump(&mut self, task_id: &TaskId) {
+        self.pending_ownership_order.retain(|id| id != task_id);
+        if let Some(candidates) = self.pending_ownership.remove(task_id) {
+            let chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)> =
+                candidates.into_iter().map(|c| (*task_id, c)).collect();
+            let _ = self.apply_remote_ownership_chains_no_bump(chains);
+        }
+    }
+
+    fn apply_remote_ownership_chains_no_bump(
+        &mut self,
+        chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+    ) -> bool {
+        let scope = self.id;
+        let mut changed = false;
+        for (task_id, remote_chain) in chains {
+            if remote_chain.is_empty() {
+                continue;
+            }
+            if let Some(task) = self.task_data.get(&task_id) {
+                let created_by = *task.created_by();
+                let local = self
+                    .ownership_transfers
+                    .get(&task_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let merged =
+                    merge_ownership_chains(&scope, &task_id, created_by, local, &remote_chain);
+                if !merged.is_empty() && merged.as_slice() != local {
+                    self.ownership_transfers.insert(task_id, merged);
+                    changed = true;
+                }
+            } else if let Some(valid) =
+                validate_ownership_chain_unanchored(&scope, &task_id, &remote_chain)
+            {
+                let root = valid[0].from_agent;
+                if !self.pending_ownership.contains_key(&task_id) {
+                    while self.pending_ownership.len() >= MAX_PENDING_OWNERSHIP_CHAINS {
+                        if let Some(oldest) = self.pending_ownership_order.pop_front() {
+                            self.pending_ownership.remove(&oldest);
+                        } else {
+                            break;
+                        }
+                    }
+                    self.pending_ownership_order.push_back(task_id);
+                }
+                let candidates = self.pending_ownership.entry(task_id).or_default();
+                if let Some(existing) = candidates
+                    .iter_mut()
+                    .find(|c| c.first().map(|t| t.from_agent) == Some(root))
+                {
+                    *existing = merge_ownership_chains(&scope, &task_id, root, existing, &valid);
+                } else {
+                    if candidates.len() >= MAX_PENDING_CHAINS_PER_TASK {
+                        candidates.remove(0);
+                    }
+                    candidates.push(valid);
+                }
+            }
+        }
+        changed
+    }
+
+    /// Merge remote ADR-0040 ownership transfer chains received on the
+    /// `{topic}/ownership` side channel. Returns `true` if any active task's
+    /// ownership chain changed (advancing `self.version`).
+    pub fn merge_remote_ownership_chains(
+        &mut self,
+        chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+    ) -> bool {
+        let changed = self.apply_remote_ownership_chains_no_bump(chains);
+        if changed {
+            self.version += 1;
+        }
+        changed
+    }
+
+    /// Snapshot of all active verified ownership chains for wire sync.
+    #[must_use]
+    pub fn ownership_transfers_snapshot(&self) -> Vec<(TaskId, Vec<TaskOwnershipTransfer>)> {
+        self.ownership_transfers
+            .iter()
+            .filter(|(_, c)| !c.is_empty())
+            .map(|(id, c)| (*id, c.clone()))
+            .collect()
+    }
+
+    /// Re-verify and install ownership transfers loaded from the versioned sidecar
+    /// (failing closed per chain: invalid or over-long chains are rejected).
+    pub fn load_verified_ownership_transfers(
+        &mut self,
+        loaded: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
+    ) {
+        let scope = self.id;
+        for (task_id, remote_chain) in loaded {
+            if let Some(task) = self.task_data.get(&task_id) {
+                let created_by = *task.created_by();
+                let local = self
+                    .ownership_transfers
+                    .get(&task_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let merged =
+                    merge_ownership_chains(&scope, &task_id, created_by, local, &remote_chain);
+                if !merged.is_empty() {
+                    self.ownership_transfers.insert(task_id, merged);
+                }
+            }
+        }
+    }
+
+    /// Transfer ownership of a task to `to_agent`, signed by the current
+    /// `owner_agent` (ADR-0040).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrdtError::TaskNotFound`] if the task does not exist or
+    /// [`CrdtError::Gossip`] if `signing` is not the current `owner_agent`,
+    /// `to_agent` equals the current owner or is not an authorized group member,
+    /// the transfer cap is reached, or timestamp is non-monotonic.
+    pub fn transfer_task_ownership(
+        &mut self,
+        task_id: &TaskId,
+        to_agent: AgentId,
+        transferred_at_ms: u64,
+        signing: &crate::gossip::SigningContext,
+    ) -> Result<()> {
+        if let Some(roster) = &self.authorized_agents {
+            if !roster.contains(&to_agent) {
+                return Err(CrdtError::Gossip(
+                    "cannot transfer task ownership to an agent outside the group roster"
+                        .to_string(),
+                ));
+            }
+        }
+        let task = self
+            .task_data
+            .get(task_id)
+            .ok_or(CrdtError::TaskNotFound(*task_id))?;
+        let created_by = *task.created_by();
+        let existing = self
+            .ownership_transfers
+            .get(task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if existing.len() >= MAX_OWNERSHIP_TRANSFERS {
+            return Err(CrdtError::Gossip(
+                "task ownership transfer chain limit reached".to_string(),
+            ));
+        }
+        let current_owner = existing.last().map(|t| t.to_agent).unwrap_or(created_by);
+        if to_agent == current_owner {
+            return Err(CrdtError::Gossip(
+                "cannot transfer task ownership to the current owner".to_string(),
+            ));
+        }
+        let prev_hash = existing
+            .last()
+            .map(|prev| transfer_link_hash(&self.id, task_id, prev))
+            .unwrap_or([0u8; 32]);
+        if let Some(prev) = existing.last() {
+            if transferred_at_ms < prev.transferred_at_ms {
+                return Err(CrdtError::Gossip(
+                    "ownership transfer timestamp must be monotonic".to_string(),
+                ));
+            }
+        }
+        let next_seq = u64::try_from(existing.len()).unwrap_or(0) + 1;
+        let transfer = sign_ownership_transfer(
+            signing,
+            &self.id,
+            task_id,
+            next_seq,
+            prev_hash,
+            current_owner,
+            to_agent,
+            transferred_at_ms,
+        )?;
+        let mut candidate = existing.to_vec();
+        candidate.push(transfer);
+        let validated = validate_ownership_chain(&self.id, task_id, created_by, &candidate)
+            .ok_or_else(|| {
+                CrdtError::Gossip("ownership transfer failed post-sign chain validation".into())
+            })?;
+        self.ownership_transfers.insert(*task_id, validated);
         self.version += 1;
         Ok(())
     }
@@ -683,7 +936,13 @@ impl TaskList {
                     );
                 }
                 self.task_data.insert(*task_id, new_task);
+                self.drain_pending_ownership_no_bump(task_id);
             }
+        }
+
+        let other_chains = other.ownership_transfers_snapshot();
+        if !other_chains.is_empty() {
+            let _ = self.apply_remote_ownership_chains_no_bump(other_chains);
         }
 
         self.ordering.merge(&other.ordering);

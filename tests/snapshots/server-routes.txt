@@ -3,7 +3,9 @@ METHOD  PATH                                                CLI COMMAND         
 GET  /health                                             health                                                  Health check
 GET  /status                                             status                                                  Runtime status with uptime
 POST  /shutdown                                           stop                                                    Gracefully stop the daemon
-POST  /report                                             report                    body: deliver_to              Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354); one per minute; with deliver_to (an owner device), also queue a sent copy without log lines or file names on the durable direct-send outbox
+POST  /report                                             report                    body: deliver_to,deliver_to_maintainer  Authenticated (durable owner): build a redacted problem-report bundle and store it under the data directory's reports/ (#1354, #2157); one per minute; with deliver_to (an owner device) or opt-in deliver_to_maintainer, also queue a sent copy without log lines or file names on the durable direct-send outbox
+GET  /reports                                            report list                                             List verified problem reports received over direct messaging (#2157)
+GET  /reports/:id                                        report get                                              Inspect a single received problem report by report_id (#2157)
 POST  /auth/session                                       auth session                                            Exchange the durable API token for a short-lived browser session token
 POST  /auth/session/refresh                               auth refresh              body: idle_ms                 Swap a session token, live or lapsed, for a fresh one; refused once the session is idle past its timeout
 POST  /auth/session/revoke                                auth revoke                                             End the caller's own browser session (session token only)
@@ -47,9 +49,21 @@ GET  /owner/machines                                     owner machines         
 POST  /owner/devices/:machine_id/lose                     owner lose-device         body: reason,force            Lost-device action: binding tombstones for the owner's agents on that machine, revocation of agents pinned to it, removal from the device set (#1108)
 POST  /owner/agents/issue                                 owner agents issue        body: agent_public_key,mode,label,not_after  Owner-sign an AgentCertificate over a harness-submitted agent public key (ADR-0039)
 DELETE  /owner/agents/:id                                   owner agents revoke       body: reason                  ADR-0018 owner issuer-revocation of a registered sub-agent
-POST  /owner/riders                                       owner riders issue        body: sub_agent_id,groups,scopes,label,ttl_secs,delegation  Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)
+POST  /owner/riders                                       owner riders issue        body: sub_agent_id,groups,scopes,label,ttl_secs,delegation  Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)
 GET  /owner/riders                                       owner riders                                            List rider-token records (no secrets; hashed identifiers only)
-DELETE  /owner/riders/:id                                   owner riders revoke                                     Revoke a rider token; it fails on the next request
+DELETE  /owner/riders/:id                                   owner riders revoke                                     Revoke a rider token family; all tokens in the family fail on the next request
+DELETE  /owner/riders/:id/vetoes                            owner riders clear-vetoes                                Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)
+GET  /owner/harnesses                                    harness list                                            List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)
+POST  /owner/harnesses                                    harness enrol             passthrough                   Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)
+DELETE  /owner/harnesses/:label                             harness remove                                          Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)
+GET  /rider/directory                                    harness who                                             Local and cross-machine same-owner harness directory for scoped riders (inbox:read)
+GET  /rider/inbox                                        harness inbox                                           Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)
+POST  /rider/inbox/ack                                    harness ack               passthrough                   Monotonically acknowledge processed rider inbox rows (inbox:read)
+GET  /rider/events                                       harness events                                          Scoped per-rider SSE event stream with live revocation termination (inbox:read)
+POST  /rider/status                                       harness status            passthrough                   Self-reported closed-enum adapter state for wake suppression (inbox:read)
+POST  /rider/refresh                                      harness refresh           passthrough                   ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings
+POST  /rider/veto                                         harness veto              passthrough                   Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family
+POST  /rider/dm/send                                      harness dm                passthrough                   Attributed rider direct message with verified RiderProvenance (dm:send)
 POST  /owner/groups/:id/recovery-mandate                  owner groups recovery-mandate  body: promoted_agent_id       ADR 0110 §4b(1): owner-sign an OwnerRecoveryMandateV1 promoting one certified member when every admin of an OwnerCertified group is revoked
 GET  /sync/devices                                       sync devices                                            ADR-0041 Tier-1: enrolled owner devices + last-sync status
 POST  /sync/devices/enroll                                sync enroll               body: machine_id,ttl_secs     Owner-key-sign a DeviceEnrollment for a machine (ADR-0041 Tier-1; owner-gated)
@@ -80,6 +94,7 @@ GET  /diagnostics/history                                diagnostics history    
 GET  /diagnostics/state-sync                             diagnostics state-sync                                  Local state-sync counters for currently open KV stores
 GET  /diagnostics/ws                                     diagnostics ws                                          WebSocket outbound-queue health: capacity and drop/slow-consumer-close counters
 GET  /diagnostics/sidecar-quarantine                     diagnostics sidecar-quarantine                                Read-only list of each quarantined sidecar copy (ADR 0108 §5a) with its size (D148)
+GET  /diagnostics/webhooks                               diagnostics webhooks                                    Outbound webhook push status, secret presence flags, and delivery counters (durable owner only)
 POST  /peers/:peer_id/probe                               peer probe                query: timeout_ms             Active ant-quic probe_peer liveness + RTT (ant-quic 0.27.2 #173)
 GET  /peers/:peer_id/health                              peer health                                             Connection health snapshot for a peer (ant-quic 0.27.1 #170)
 GET  /peers/events                                       peer events                                             SSE stream of peer lifecycle events (ant-quic 0.27.1 #171)
@@ -187,6 +202,7 @@ DELETE  /groups/discover/subscribe/:kind/:shard             group discover-unsub
 GET  /groups/cards/:id                                   group card                                              Fetch a single group card
 POST  /groups/cards/import                                group card-import         passthrough                   Import a group card into local cache
 POST  /groups/:id/secure/encrypt                          group secure-encrypt      body: payload_b64             Encrypt content with the group's shared secret (member-only)
+POST  /groups/:id/secure/send                             harness send              passthrough                   Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group
 POST  /groups/:id/secure/decrypt                          group secure-decrypt      body: ciphertext_b64,nonce_b64,secret_epoch  Decrypt content with the group's shared secret (member-only, epoch must match)
 POST  /groups/:id/secure/reseal                           group secure-reseal       body: recipient               Re-seal the current group shared secret to a named recipient (produces a real SecureShareDelivered-format envelope)
 POST  /groups/secure/open-envelope                        group secure-open-envelope  body: group_id,recipient,secret_epoch,kem_ciphertext_b64,aead_nonce_b64,aead_ciphertext_b64  Attempt to open a SecureShareDelivered envelope with this daemon's KEM key (adversarial test)
@@ -234,4 +250,4 @@ DELETE  /names/pins/:name                                   names unpin         
 POST  /names/accept                                       names accept              body: label                   Apply a pending grant-names suggestion (ADR 0079)
 DELETE  /names/suggestions/:label                           names dismiss                                           Drop a pending grant-names suggestion
 
-233 endpoints total
+249 endpoints total

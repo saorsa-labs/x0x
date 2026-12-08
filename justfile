@@ -223,6 +223,11 @@ convergence-soak RUNS="10":
 convergence-soak-quick:
     python3 tests/convergence/convergence_soak.py --runs 1
 
+# 40-round real-daemon soak test for bundled multi-harness comms, PoP refresh,
+# peer vetoes, TreeKEM secure/send, and rider security gates.
+harness-soak:
+    NO_PROXY=127.0.0.1,localhost cargo test --all-features --test harness_native_soak -- --ignored --nocapture
+
 # Authoritative RELEASE convergence recipe. Self-contained: builds the daemon
 # AND the in-repo hostile gossip injector (x0xd-forge-injector) so the
 # forged-first-seen admission gate runs for real — no undocumented external

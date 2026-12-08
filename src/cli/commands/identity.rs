@@ -563,6 +563,13 @@ pub async fn owner_riders_revoke(client: &DaemonClient, token_id: u64) -> Result
         .await
 }
 
+/// `x0x owner riders clear-vetoes TOKEN_ID` — DELETE /owner/riders/:id/vetoes.
+pub async fn owner_riders_clear_vetoes(client: &DaemonClient, token_id: u64) -> Result<()> {
+    client
+        .run_delete(&format!("/owner/riders/{token_id}/vetoes"))
+        .await
+}
+
 // ── ADR-0043 agent key-move ceremony ─────────────────────────────────────────
 
 /// `x0x owner placement` — GET /owner/placement (mints lazily; shows the

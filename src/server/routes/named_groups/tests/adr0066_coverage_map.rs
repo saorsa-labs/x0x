@@ -533,6 +533,7 @@ const ROUTE_CLASSIFICATION: &[(&str, RouteClass)] = &[
     ("POST /mls/groups/:id/encrypt", RouteClass::Covered(&[2])),
     ("POST /mls/groups/:id/decrypt", RouteClass::Covered(&[3])),
     ("POST /groups/:id/secure/encrypt", RouteClass::Covered(&[4])),
+    ("POST /groups/:id/secure/send", RouteClass::Covered(&[4])),
     ("POST /groups/:id/secure/decrypt", RouteClass::Covered(&[5])),
     ("POST /groups/:id/secure/reseal", RouteClass::Covered(&[6])),
     // ── §1 rows 7–12: the KV / store surface ────────────────────────────

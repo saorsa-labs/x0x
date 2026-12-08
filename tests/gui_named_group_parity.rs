@@ -118,6 +118,11 @@ const DEFERRED: &[(Method, &str, &str)] = &[
         "/groups/:id/recovery",
         "operator/ops endpoint; exposed via CLI + REST, GUI ops panel deferred (ADR 0109)",
     ),
+    (
+        Method::Post,
+        "/groups/:id/secure/send",
+        "rider/harness encrypted group send; exposed via CLI + MCP + REST, GUI composer wiring deferred",
+    ),
 ];
 
 /// One observed daemon call: the path expression text (including

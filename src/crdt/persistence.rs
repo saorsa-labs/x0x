@@ -3,9 +3,18 @@
 //! Provides local storage for `TaskList` instances with atomic writes,
 //! automatic directory creation, and graceful error handling for corrupted files.
 
-use crate::crdt::{TaskId, TaskList, TaskListId};
+use crate::crdt::{TaskId, TaskList, TaskListId, TaskOwnershipTransfer};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use tokio::fs;
+
+const OWNERSHIP_SIDECAR_VERSION: u32 = 2;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct OwnershipSidecarFile {
+    version: u32,
+    transfers: BTreeMap<String, Vec<TaskOwnershipTransfer>>,
+}
 
 /// Storage backend for task lists with atomic writes and error recovery.
 ///
@@ -65,7 +74,34 @@ impl TaskListStorage {
 
         write_snapshot_atomic(&self.list_file_path(list_id), &serialized)?;
 
+        let transfers = task_list.ownership_transfers_map();
+        let mut keyed = BTreeMap::new();
+        for (tid, chain) in transfers {
+            if !chain.is_empty() {
+                keyed.insert(hex::encode(tid.as_bytes()), chain.clone());
+            }
+        }
+        if !keyed.is_empty() {
+            let sidecar = OwnershipSidecarFile {
+                version: OWNERSHIP_SIDECAR_VERSION,
+                transfers: keyed,
+            };
+            let bytes = serde_json::to_vec_pretty(&sidecar).map_err(|e| {
+                crate::crdt::error::CrdtError::Io(std::io::Error::other(format!(
+                    "serialize ownership sidecar: {e}"
+                )))
+            })?;
+            write_snapshot_atomic(&self.ownership_sidecar_path(list_id), &bytes)?;
+        }
+
         Ok(())
+    }
+
+    fn ownership_sidecar_path(&self, list_id: &TaskListId) -> PathBuf {
+        self.storage_path.join(format!(
+            "{}.ownership.json",
+            hex::encode(list_id.as_bytes())
+        ))
     }
 
     /// Load a task list snapshot, distinguishing "nothing on disk" from
@@ -115,7 +151,63 @@ impl TaskListStorage {
             );
         }
 
+        self.load_ownership_sidecar(list_id, &mut list).await?;
+
         Ok(Some(list))
+    }
+
+    async fn load_ownership_sidecar(
+        &self,
+        list_id: &TaskListId,
+        list: &mut TaskList,
+    ) -> crate::crdt::error::Result<()> {
+        let sidecar_path = self.ownership_sidecar_path(list_id);
+        match fs::read(&sidecar_path).await {
+            Ok(bytes) => {
+                let sidecar: OwnershipSidecarFile =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        crate::crdt::error::CrdtError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "corrupt task ownership sidecar {}: {e}",
+                                sidecar_path.display()
+                            ),
+                        ))
+                    })?;
+                if sidecar.version < OWNERSHIP_SIDECAR_VERSION {
+                    tracing::warn!(
+                        list_id = %list_id,
+                        found_version = sidecar.version,
+                        expected_version = OWNERSHIP_SIDECAR_VERSION,
+                        "ignoring stale task ownership sidecar version; ownership will re-sync from peers"
+                    );
+                    return Ok(());
+                }
+                if sidecar.version > OWNERSHIP_SIDECAR_VERSION {
+                    return Err(crate::crdt::error::CrdtError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "unsupported newer task ownership sidecar version {} (supported: {}); refusing to load or overwrite",
+                            sidecar.version, OWNERSHIP_SIDECAR_VERSION
+                        ),
+                    )));
+                }
+                let mut parsed = HashMap::new();
+                for (tid_hex, chain) in sidecar.transfers {
+                    if let Ok(raw) = hex::decode(&tid_hex) {
+                        if raw.len() == 32 {
+                            let mut arr = [0u8; 32];
+                            arr.copy_from_slice(&raw);
+                            parsed.insert(TaskId::from_bytes(arr), chain);
+                        }
+                    }
+                }
+                list.load_verified_ownership_transfers(parsed);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Load a task list from persistent storage.
@@ -150,6 +242,8 @@ impl TaskListStorage {
                 "purged unauthenticated checkbox elements during persistence load"
             );
         }
+
+        self.load_ownership_sidecar(list_id, &mut list).await?;
 
         Ok(list)
     }
@@ -207,6 +301,7 @@ impl TaskListStorage {
         let file_path = self.list_file_path(list_id);
 
         fs::remove_file(file_path).await?;
+        let _ = fs::remove_file(self.ownership_sidecar_path(list_id)).await;
 
         Ok(())
     }
@@ -800,5 +895,281 @@ mod tests {
 
         let lists = storage.list_task_lists().await.unwrap();
         assert_eq!(lists.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ownership_transfer_sidecar_persists_multi_task_and_enforces_finality() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = TaskListStorage::new(dir.path().to_path_buf());
+        let list_id = test_list_id(0x77);
+        let peer = PeerId::new([1u8; 32]);
+
+        let kp_a = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_b = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_c = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_x = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_a = crate::gossip::SigningContext::from_keypair(&kp_a);
+        let sig_b = crate::gossip::SigningContext::from_keypair(&kp_b);
+        let sig_x = crate::gossip::SigningContext::from_keypair(&kp_x);
+        let id_a = kp_a.agent_id();
+        let id_b = kp_b.agent_id();
+        let id_c = kp_c.agent_id();
+        let id_x = kp_x.agent_id();
+
+        let mut list = create_test_list(list_id, "multi-task-ownership");
+        let t1 = TaskId::from_bytes([1u8; 32]);
+        let t2 = TaskId::from_bytes([2u8; 32]);
+        let t3 = TaskId::from_bytes([3u8; 32]);
+        for (idx, tid) in [t1, t2, t3].into_iter().enumerate() {
+            let meta = crate::crdt::TaskMetadata::new(
+                format!("task-{idx}"),
+                "desc",
+                128,
+                id_a,
+                1_000 + idx as u64,
+            );
+            list.add_task(
+                crate::crdt::TaskItem::new(tid, meta, peer),
+                peer,
+                idx as u64 + 1,
+            )
+            .unwrap();
+        }
+
+        // Failed local transfer must NOT leave an empty chain or mutate fingerprint.
+        let fp_before_fail = list.state_fingerprint();
+        assert!(list
+            .transfer_task_ownership(&t1, id_b, 2_000, &sig_x)
+            .is_err());
+        assert_eq!(list.owner_agent(&t1), Some(id_a));
+        assert!(list.ownership_transfers_map().get(&t1).is_none());
+        assert_eq!(list.state_fingerprint(), fp_before_fail);
+
+        // Legitimate handoffs: A -> B (t=2000) -> C (t=3000).
+        list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a)
+            .unwrap();
+        list.transfer_task_ownership(&t1, id_c, 3_000, &sig_b)
+            .unwrap();
+        assert_eq!(list.owner_agent(&t1), Some(id_c));
+
+        // Save and reload across simulated restart; all 3 tasks & ownership persist.
+        storage.save_task_list(&list_id, &list).await.unwrap();
+        let reloaded = storage.load_task_list(&list_id).await.unwrap();
+        assert_eq!(reloaded.tasks_ordered().len(), 3);
+        assert_eq!(reloaded.owner_agent(&t1), Some(id_c));
+        assert_eq!(reloaded.owner_agent(&t2), Some(id_a));
+
+        // Prefix extension: A -> B -> C always beats prefix A -> B.
+        let chain_abc = reloaded.ownership_transfers_map().get(&t1).unwrap();
+        let merged_prefix =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &chain_abc[..1], chain_abc);
+        assert_eq!(merged_prefix, *chain_abc);
+
+        // Finality against solo equivocating former owner: after A -> B -> C
+        // settles (2 distinct signers {A, B}), solo former owner A CANNOT roll
+        // it back with A -> X even if X sorts lower than B AND is backdated to t=1.
+        let rollback_target = if id_x.as_bytes() < id_b.as_bytes() {
+            id_x
+        } else {
+            id_c
+        };
+        let rollback_attempt = vec![crate::crdt::sign_ownership_transfer(
+            &sig_a,
+            &list_id,
+            &t1,
+            1,
+            [0u8; 32],
+            id_a,
+            rollback_target,
+            1,
+        )
+        .unwrap()];
+        let m1 =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, chain_abc, &rollback_attempt);
+        let m2 =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &rollback_attempt, chain_abc);
+        let m_cold = crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, &[], chain_abc);
+        assert_eq!(
+            m1, *chain_abc,
+            "former owner solo equivocation must not roll back settled A -> B -> C"
+        );
+        assert_eq!(
+            m1, m2,
+            "merge_ownership_chains must be strictly commutative (lagging replica on AX converges to ABC)"
+        );
+        assert_eq!(
+            m_cold, *chain_abc,
+            "cold replica with empty local state converges to ABC"
+        );
+
+        // Membership churn round-trip: save A -> B -> C, B leaves the group,
+        // reload into a replica whose active roster excludes B, verify ABC
+        // survives restart AND lagging/cold replicas converge identically, AND
+        // C can still transfer onward to X!
+        let roster_without_b = std::collections::HashSet::from([id_a, id_c, id_x]);
+        let mut post_churn_reloaded = storage.load_task_list(&list_id).await.unwrap();
+        post_churn_reloaded.set_authorized_agents(roster_without_b.clone());
+        post_churn_reloaded.load_verified_ownership_transfers(
+            post_churn_reloaded.ownership_transfers_map().clone(),
+        );
+        assert_eq!(
+            post_churn_reloaded.owner_agent(&t1),
+            Some(id_c),
+            "settled A -> B -> C must survive save -> B leaves -> reload"
+        );
+        // Lagging replica that saw A -> X first, with B already gone from roster,
+        // still converges to A -> B -> C when ABC arrives!
+        let mut lagging = create_test_list(list_id, "lagging");
+        lagging.set_authorized_agents(roster_without_b.clone());
+        lagging
+            .add_task(reloaded.get_task(&t1).unwrap().clone(), peer, 1)
+            .unwrap();
+        assert!(lagging.merge_remote_ownership_chains(vec![(t1, rollback_attempt.clone())]));
+        assert_eq!(lagging.owner_agent(&t1), Some(rollback_target));
+        assert!(lagging.merge_remote_ownership_chains(vec![(t1, chain_abc.clone())]));
+        assert_eq!(
+            lagging.owner_agent(&t1),
+            Some(id_c),
+            "lagging replica on AX must converge to ABC even after B left the roster"
+        );
+        // Cold pending replica receiving ABC BEFORE task t1 arrives, with B gone,
+        // still converges to C as soon as t1 lands!
+        let mut cold_pending = create_test_list(list_id, "cold-pending");
+        cold_pending.set_authorized_agents(roster_without_b);
+        let _ = cold_pending.merge_remote_ownership_chains(vec![(t1, chain_abc.clone())]);
+        cold_pending
+            .delta_upsert_task(reloaded.get_task(&t1).unwrap().clone(), peer, 1)
+            .unwrap();
+        assert_eq!(
+            cold_pending.owner_agent(&t1),
+            Some(id_c),
+            "pending chain arriving before TaskItem after churn must converge to C"
+        );
+        // Post-churn onward transfer C -> X succeeds.
+        let sig_c = crate::gossip::SigningContext::from_keypair(&kp_c);
+        post_churn_reloaded
+            .transfer_task_ownership(&t1, id_x, 4_000, &sig_c)
+            .unwrap();
+        assert_eq!(post_churn_reloaded.owner_agent(&t1), Some(id_x));
+
+        // Collusion boundary (documented in A12): two colluding signers (A + X)
+        // can produce a 2-signer chain A -> X -> A that beats an un-progressed
+        // 1-signer chain A -> B.
+        let collude_1 = crate::crdt::sign_ownership_transfer(
+            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_x, 2_000,
+        )
+        .unwrap();
+        let collude_2 = crate::crdt::sign_ownership_transfer(
+            &sig_x,
+            &list_id,
+            &t1,
+            2,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &collude_1),
+            id_x,
+            id_a,
+            2_001,
+        )
+        .unwrap();
+        let colluding_2_signers = vec![collude_1, collude_2];
+        let merged_collusion = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            &chain_abc[..1],
+            &colluding_2_signers,
+        );
+        assert_eq!(
+            merged_collusion, colluding_2_signers,
+            "documented collusion bound: 2 distinct signers beat 1-signer chain"
+        );
+
+        // Documented v0.62.0 sybil boundary (A12): without historical group-epoch
+        // membership proofs embedded in each hop, an active roster member holding
+        // `id_a` who generates offline throwaway keys S1, S2 can form a 3-signer
+        // chain that beats settled 2-signer A -> B -> C on pure CRDT merge.
+        let kp_s1 = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_s2 = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_s1 = crate::gossip::SigningContext::from_keypair(&kp_s1);
+        let sig_s2 = crate::gossip::SigningContext::from_keypair(&kp_s2);
+        let sybil_1 = crate::crdt::sign_ownership_transfer(
+            &sig_a,
+            &list_id,
+            &t1,
+            1,
+            [0u8; 32],
+            id_a,
+            kp_s1.agent_id(),
+            2_000,
+        )
+        .unwrap();
+        let sybil_2 = crate::crdt::sign_ownership_transfer(
+            &sig_s1,
+            &list_id,
+            &t1,
+            2,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_1),
+            kp_s1.agent_id(),
+            kp_s2.agent_id(),
+            2_001,
+        )
+        .unwrap();
+        let sybil_3 = crate::crdt::sign_ownership_transfer(
+            &sig_s2,
+            &list_id,
+            &t1,
+            3,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_2),
+            kp_s2.agent_id(),
+            id_x,
+            2_002,
+        )
+        .unwrap();
+        let sybil_3_signers = vec![sybil_1, sybil_2, sybil_3];
+        let merged_sybil =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, chain_abc, &sybil_3_signers);
+        assert_eq!(
+            merged_sybil, sybil_3_signers,
+            "documented v0.62.0 boundary: offline sybil chain beats 2-signer chain until epoch proofs land"
+        );
+
+        // Broken prev_hash link is rejected outright.
+        let mut tampered_chain = chain_abc.clone();
+        tampered_chain[1].prev_hash = [0xFF; 32];
+        assert!(
+            crate::crdt::validate_ownership_chain(&list_id, &t1, id_a, &tampered_chain).is_none(),
+            "broken prev_hash link must fail validation"
+        );
+
+        // Over-long chains (> MAX_OWNERSHIP_TRANSFERS) are rejected outright, not truncated.
+        let mut overlong = Vec::with_capacity(crate::crdt::MAX_OWNERSHIP_TRANSFERS + 1);
+        let mut cur_sig = &sig_a;
+        let mut cur_id = id_a;
+        let mut prev_hash = [0u8; 32];
+        for seq in 1..=(crate::crdt::MAX_OWNERSHIP_TRANSFERS as u64 + 1) {
+            let (next_id, next_sig) = if cur_id == id_a {
+                (id_b, &sig_b)
+            } else {
+                (id_a, &sig_a)
+            };
+            let tr = crate::crdt::sign_ownership_transfer(
+                cur_sig,
+                &list_id,
+                &t3,
+                seq,
+                prev_hash,
+                cur_id,
+                next_id,
+                10_000 + seq,
+            )
+            .unwrap();
+            prev_hash = crate::crdt::transfer_link_hash(&list_id, &t3, &tr);
+            overlong.push(tr);
+            cur_id = next_id;
+            cur_sig = next_sig;
+        }
+        assert!(
+            crate::crdt::validate_ownership_chain(&list_id, &t3, id_a, &overlong).is_none(),
+            "chains exceeding MAX_OWNERSHIP_TRANSFERS must be rejected outright"
+        );
     }
 }

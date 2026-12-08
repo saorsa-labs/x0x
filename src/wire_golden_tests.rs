@@ -936,8 +936,8 @@ fn closed_sets_stay_closed() {
             "{byte:#x}"
         );
     }
-    // 0x05 is `DeviceEnrollment` (#1107) and 0x06 is `IssuanceMode`
-    // (#2182); the first free kind byte is 0x07.
+    // 0x05 is `DeviceEnrollment` (#1107), 0x06 is `IssuanceMode` (#2182),
+    // and 0x07 is `HarnessDirectory` (v0.62.0); the first free kind byte is 0x08.
     assert_eq!(
         crate::owner_sync::SyncKind::from_u8(0x05),
         Some(crate::owner_sync::SyncKind::DeviceEnrollment)
@@ -946,7 +946,11 @@ fn closed_sets_stay_closed() {
         crate::owner_sync::SyncKind::from_u8(0x06),
         Some(crate::owner_sync::SyncKind::IssuanceMode)
     );
-    for byte in [0x00u8, 0x07, 0xff] {
+    assert_eq!(
+        crate::owner_sync::SyncKind::from_u8(0x07),
+        Some(crate::owner_sync::SyncKind::HarnessDirectory)
+    );
+    for byte in [0x00u8, 0x08, 0xff] {
         assert_eq!(
             crate::owner_sync::SyncKind::from_u8(byte),
             None,

@@ -140,6 +140,66 @@ const COVERED: &[CoveredEndpoint] = &[
         rider_revoked_token_fails_on_next_request
     ),
     covered!(
+        Delete,
+        "/owner/riders/:id/vetoes",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Get,
+        "/owner/harnesses",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/owner/harnesses",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Delete,
+        "/owner/harnesses/:label",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Get,
+        "/rider/directory",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Get,
+        "/rider/inbox",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/rider/inbox/ack",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Get,
+        "/rider/events",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/rider/status",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/rider/refresh",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/rider/veto",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
+        "/rider/dm/send",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
         Post,
         "/owner/groups/:id/recovery-mandate",
         owner_group_recovery_mandate_signs_only_when_every_admin_is_revoked
@@ -563,6 +623,11 @@ const COVERED: &[CoveredEndpoint] = &[
     ),
     covered!(
         Post,
+        "/groups/:id/secure/send",
+        native_harness_end_to_end_soak_and_security_gates
+    ),
+    covered!(
+        Post,
         "/groups/:id/secure/decrypt",
         "/groups/$GID_D2_REMOTE/secure/decrypt"
     ),
@@ -909,6 +974,10 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "tests/delegation_spaces.rs",
         include_str!("delegation_spaces.rs"),
+    ),
+    (
+        "tests/harness_native_soak.rs",
+        include_str!("harness_native_soak.rs"),
     ),
 ];
 

@@ -10,7 +10,7 @@ use crate::crdt::sealed::{
     decode_sealed_task_record, encode_sealed_task_record, SealedTaskRecordBody, TaskDeltaProtector,
     TaskPublication, TaskSealRejection,
 };
-use crate::crdt::{Result, TaskList, TaskListDelta, TaskListId};
+use crate::crdt::{Result, TaskId, TaskList, TaskListDelta, TaskListId, TaskOwnershipTransfer};
 use crate::gossip::wire::{decode_delta, encode_delta};
 use crate::gossip::PubSubManager;
 use crate::identity::AgentId;
@@ -26,6 +26,71 @@ use tokio::sync::RwLock;
 /// existing `(PeerId, TaskListDelta)` wire format — peers that predate this
 /// channel simply never subscribe to it and are unaffected.
 const STATE_SYNC_TOPIC_SUFFIX: &str = "/state-sync";
+
+/// Suffix appended to a task-list topic to form its ADR-0040 ownership-transfer
+/// replication side channel. Travels on its own topic so the main `(PeerId,
+/// TaskListDelta)` and `TaskItem` wire formats stay 100% byte-compatible with
+/// v0.61.4; sealed under the group's TreeKEM `TaskDeltaProtector` on private
+/// groups.
+const OWNERSHIP_TOPIC_SUFFIX: &str = "/ownership";
+
+const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 2;
+
+/// Maximum number of individual ownership transfers packed into a single
+/// bincode `OwnershipSyncFrame` (~320 KB worst case, well below the 4 MiB
+/// `MAX_LEAF_GOSSIP_FRAME_BYTES` limit).
+const MAX_OWNERSHIP_TRANSFERS_PER_FRAME: usize = 64;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OwnershipSyncFrame {
+    version: u8,
+    sender: PeerId,
+    chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+}
+
+fn encode_ownership_frames(
+    sender: PeerId,
+    chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+) -> Result<Vec<Vec<u8>>> {
+    let mut frames: Vec<Vec<u8>> = Vec::new();
+    let mut batch: Vec<(TaskId, Vec<TaskOwnershipTransfer>)> = Vec::new();
+    let mut batch_transfers: usize = 0;
+
+    for (task_id, chain) in chains {
+        if chain.is_empty() {
+            continue;
+        }
+        let n = chain.len();
+        if !batch.is_empty() && batch_transfers + n > MAX_OWNERSHIP_TRANSFERS_PER_FRAME {
+            let frame = OwnershipSyncFrame {
+                version: OWNERSHIP_SYNC_FRAME_VERSION,
+                sender,
+                chains: std::mem::take(&mut batch),
+            };
+            let encoded = bincode::serialize(&frame).map_err(|e| {
+                crate::crdt::CrdtError::Gossip(format!("failed to serialize ownership frame: {e}"))
+            })?;
+            frames.push(encoded);
+            batch_transfers = 0;
+        }
+        batch_transfers += n;
+        batch.push((task_id, chain));
+    }
+
+    if !batch.is_empty() {
+        let frame = OwnershipSyncFrame {
+            version: OWNERSHIP_SYNC_FRAME_VERSION,
+            sender,
+            chains: batch,
+        };
+        let encoded = bincode::serialize(&frame).map_err(|e| {
+            crate::crdt::CrdtError::Gossip(format!("failed to serialize ownership frame: {e}"))
+        })?;
+        frames.push(encoded);
+    }
+
+    Ok(frames)
+}
 
 const STATE_REQUEST_RETRY_SECS: [u64; 4] = [1, 5, 15, 30];
 
@@ -1188,6 +1253,10 @@ impl TaskListSync {
         format!("{}{}", self.topic, STATE_SYNC_TOPIC_SUFFIX)
     }
 
+    fn ownership_topic(&self) -> String {
+        format!("{}{}", self.topic, OWNERSHIP_TOPIC_SUFFIX)
+    }
+
     /// Start background synchronization.
     ///
     /// Subscribes to the gossip topic and begins receiving remote deltas.
@@ -1454,10 +1523,120 @@ impl TaskListSync {
             }
         }));
 
+        let mut ownership_sub = self.pubsub.subscribe(self.ownership_topic()).await;
+        let ownership_list = Arc::clone(&self.task_list);
+        let ownership_cancel = self.cancel.clone();
+        let ownership_lifecycle = Arc::clone(&self.lifecycle);
+        let ownership_gate = Arc::clone(&self.ingest_gate);
+        let ownership_persist = self.persist_ctx();
+        let ownership_changes = Arc::clone(&self.change_sink);
+        let ownership_protector = self.protector.get().cloned();
+        let ownership_local_peer = self.local_peer_id;
+        spawn(Box::pin(async move {
+            loop {
+                let msg = tokio::select! {
+                    biased;
+                    () = ownership_cancel.cancelled() => return,
+                    msg = ownership_sub.recv() => msg,
+                };
+                let Some(msg) = msg else {
+                    return;
+                };
+                let Some(sender_agent) = msg.sender else {
+                    continue;
+                };
+                let payload: std::borrow::Cow<'_, [u8]> = match &ownership_protector {
+                    None => std::borrow::Cow::Borrowed(&msg.payload[..]),
+                    Some(protector) => match decode_sealed_task_record(&msg.payload) {
+                        None => {
+                            if !admit_plaintext(protector).await {
+                                continue;
+                            }
+                            std::borrow::Cow::Borrowed(&msg.payload[..])
+                        }
+                        Some((peer, _))
+                            if peer == ownership_local_peer
+                                && msg.sender == protector.local_agent() =>
+                        {
+                            continue;
+                        }
+                        Some((_, body)) => {
+                            if let Some(gate) = ownership_gate.gate() {
+                                if gate.suspended().await {
+                                    continue;
+                                }
+                            }
+                            match open_sealed(protector, &body, msg.sender.as_ref()).await {
+                                Some(opened) => std::borrow::Cow::Owned(opened),
+                                None => continue,
+                            }
+                        }
+                    },
+                };
+                let Ok(frame) = crate::wire_compat::decode_bincode::<OwnershipSyncFrame>(
+                    "OwnershipSyncFrame",
+                    &payload,
+                ) else {
+                    continue;
+                };
+                if frame.version != OWNERSHIP_SYNC_FRAME_VERSION
+                    || frame.sender == ownership_local_peer
+                    || frame.chains.is_empty()
+                {
+                    continue;
+                }
+                let _section = ownership_lifecycle.lock().await;
+                if ownership_cancel.is_cancelled() {
+                    return;
+                }
+                if let Some(gate) = ownership_gate.gate() {
+                    if gate.suspended().await {
+                        continue;
+                    }
+                }
+                let mut changed = false;
+                {
+                    let mut list = ownership_list.write().await;
+                    let mut authorized = true;
+                    let mut pinned_roster: Option<std::collections::HashSet<AgentId>> = None;
+                    if let Some(gate) = ownership_gate.gate() {
+                        let mut allowed = false;
+                        let mut check = |roster: Option<&AuthorizedRoster>| {
+                            if let Some(r) = roster {
+                                allowed = r.agents.contains(&sender_agent);
+                                pinned_roster = Some(r.agents.clone());
+                            }
+                        };
+                        gate.with_pinned_roster(&mut check).await;
+                        authorized = allowed;
+                    } else if !list.is_authorized_content_writer(&sender_agent) {
+                        authorized = false;
+                    }
+                    if let Some(r) = pinned_roster {
+                        list.set_authorized_agents(r);
+                    }
+                    if authorized {
+                        changed = list.merge_remote_ownership_chains(frame.chains);
+                    }
+                }
+                if changed {
+                    ownership_changes.note(crate::kv::KvChangeOrigin::Remote);
+                    if let Some(ctx) = &ownership_persist {
+                        if let Err(e) = persist_snapshot(&ownership_list, ctx).await {
+                            tracing::warn!(
+                                "failed to persist merged task ownership transfers: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+        }));
+
         let mut sync_sub = self.pubsub.subscribe(self.state_sync_topic()).await;
         let responder_list = Arc::clone(&self.task_list);
         let responder_pubsub = Arc::clone(&self.pubsub);
         let responder_topic = self.topic.clone();
+        let responder_ownership_topic = self.ownership_topic();
         let sync_topic = self.state_sync_topic();
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
@@ -1521,12 +1700,13 @@ impl TaskListSync {
                             }
                             // One snapshot for the full delta and the digest, so the
                             // declaration commits to exactly what was broadcast.
-                            let (full, digest, count) = {
+                            let (full, digest, count, ownership_snapshot) = {
                                 let list = responder_list.read().await;
                                 (
                                     list.full_delta(),
                                     list.served_digest(),
                                     list.task_count() as u32,
+                                    list.ownership_transfers_snapshot(),
                                 )
                             };
                             let Ok(plain) = encode_delta(local_peer_id, &full) else {
@@ -1544,6 +1724,28 @@ impl TaskListSync {
                             {
                                 tracing::warn!("TaskList state-response seal/publish failed: {e}");
                                 continue;
+                            }
+                            if !ownership_snapshot.is_empty() {
+                                if let Ok(chunks) =
+                                    encode_ownership_frames(local_peer_id, ownership_snapshot)
+                                {
+                                    for ownership_plain in chunks {
+                                        if let Err(e) = seal_and_publish(
+                                            responder_protector.as_ref(),
+                                            &responder_pubsub,
+                                            &responder_ownership_topic,
+                                            local_peer_id,
+                                            KvMutationKind::FullState,
+                                            ownership_plain,
+                                        )
+                                        .await
+                                        {
+                                            tracing::warn!(
+                                                "TaskList ownership state-response publish failed: {e}"
+                                            );
+                                        }
+                                    }
+                                }
                             }
                             last_full_response = Some(tokio::time::Instant::now());
                             markers.push(TaskListSyncMessage::StateServed {
@@ -1692,6 +1894,7 @@ impl TaskListSync {
         self.cancel_sync();
         self.pubsub.unsubscribe(&self.topic).await;
         self.pubsub.unsubscribe(&self.state_sync_topic()).await;
+        self.pubsub.unsubscribe(&self.ownership_topic()).await;
         Ok(())
     }
 
@@ -1822,6 +2025,32 @@ impl TaskListSync {
             plain,
         )
         .await
+    }
+
+    /// Publish verified ADR-0040 ownership transfer chains on the additive
+    /// `{topic}/ownership` side channel (sealed under TreeKEM when the list is
+    /// bound to an encrypted group).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization or publishing fails.
+    pub async fn publish_ownership_transfers(
+        &self,
+        local_peer_id: PeerId,
+        chains: Vec<(TaskId, Vec<TaskOwnershipTransfer>)>,
+    ) -> Result<()> {
+        for plain in encode_ownership_frames(local_peer_id, chains)? {
+            seal_and_publish(
+                self.protector.get(),
+                &self.pubsub,
+                &self.ownership_topic(),
+                local_peer_id,
+                KvMutationKind::Delta,
+                plain,
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Arm on-disk snapshot persistence for this list.
@@ -4384,5 +4613,407 @@ mod tests {
             !list.is_authorized_content_writer(&agent(5)),
             "the stale captured set was replaced, not merged"
         );
+    }
+
+    #[tokio::test]
+    async fn ownership_transfers_replicate_live_and_enable_onward_handoff() {
+        let kp_a = crate::identity::AgentKeypair::generate().expect("kp_a");
+        let agent_a_id = kp_a.agent_id();
+        let kp_b = crate::identity::AgentKeypair::generate().expect("kp_b");
+        let agent_b_id = kp_b.agent_id();
+        let kp_c = crate::identity::AgentKeypair::generate().expect("kp_c");
+        let agent_c_id = kp_c.agent_id();
+
+        let signing_a = crate::gossip::SigningContext::from_keypair(&kp_a);
+        let signing_b = crate::gossip::SigningContext::from_keypair(&kp_b);
+
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub"),
+        );
+
+        let topic = "tasks/adr0040-ownership-replication";
+        let lid = list_id(77);
+        let members = std::collections::HashSet::from([agent_a_id, agent_b_id, agent_c_id]);
+
+        let mut list_a = TaskList::new(lid, "Handoff Board".to_string(), peer(1));
+        list_a.set_authorized_agents(members.clone());
+        let mut list_b = TaskList::new(lid, "Handoff Board".to_string(), peer(2));
+        list_b.set_authorized_agents(members);
+
+        let sync_a = TaskListSync::new(list_a, Arc::clone(&pubsub), topic.to_string(), peer(1))
+            .expect("sync_a");
+        let sync_b = TaskListSync::new(list_b, Arc::clone(&pubsub), topic.to_string(), peer(2))
+            .expect("sync_b");
+
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        sync_b.set_persistence(TaskListStorage::new(dir_b.path().to_path_buf()), lid);
+        let storage_b = TaskListStorage::new(dir_b.path().to_path_buf());
+
+        sync_a.start().await.expect("start_a");
+        sync_b.start().await.expect("start_b");
+
+        let task_id = TaskId::from_bytes([0x42; 32]);
+        let task = TaskItem::new(
+            task_id,
+            crate::crdt::TaskMetadata::new(
+                "Cross-daemon task",
+                "Replicate ownership A -> B -> C",
+                100,
+                agent_a_id,
+                1_000,
+            ),
+            peer(1),
+        );
+        let add_delta = {
+            let mut l = sync_a.write().await;
+            let seq = l.next_seq();
+            l.add_task(task.clone(), peer(1), seq).expect("add task");
+            TaskListDelta::for_add(task_id, task, (peer(1), seq), l.current_version())
+        };
+        sync_a
+            .publish_delta(peer(1), add_delta)
+            .await
+            .expect("publish add");
+
+        // Replica A transfers ownership A -> B and publishes on `{topic}/ownership`.
+        let chain_ab = {
+            let mut l = sync_a.write().await;
+            l.transfer_task_ownership(&task_id, agent_b_id, 2_000, &signing_a)
+                .expect("transfer A -> B");
+            l.ownership_transfers_map()
+                .get(&task_id)
+                .cloned()
+                .expect("chain_ab")
+        };
+        sync_a
+            .publish_ownership_transfers(peer(1), vec![(task_id, chain_ab)])
+            .await
+            .expect("publish A -> B");
+
+        // Wait for replica B to receive both task and ownership transfer.
+        let mut replicated_ab = false;
+        for _ in 0..40 {
+            if sync_b.read().await.owner_agent(&task_id) == Some(agent_b_id) {
+                replicated_ab = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            replicated_ab,
+            "replica B must learn it is the new owner over {{topic}}/ownership"
+        );
+
+        // Replica B now signs an onward transfer B -> C!
+        let chain_abc = {
+            let mut l = sync_b.write().await;
+            l.transfer_task_ownership(&task_id, agent_c_id, 3_000, &signing_b)
+                .expect("recipient B must be able to transfer onward to C");
+            l.ownership_transfers_map()
+                .get(&task_id)
+                .cloned()
+                .expect("chain_abc")
+        };
+        sync_b
+            .publish_ownership_transfers(peer(2), vec![(task_id, chain_abc)])
+            .await
+            .expect("publish B -> C");
+
+        // Replica A must converge on C as well.
+        let mut replicated_abc = false;
+        for _ in 0..40 {
+            if sync_a.read().await.owner_agent(&task_id) == Some(agent_c_id) {
+                replicated_abc = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            replicated_abc,
+            "replica A must converge on onward handoff B -> C"
+        );
+
+        // Verify replica B persisted the ownership sidecar across restart.
+        sync_b.persist().await.expect("persist_b");
+        let reloaded_b = storage_b.load_task_list(&lid).await.expect("reload_b");
+        assert_eq!(reloaded_b.owner_agent(&task_id), Some(agent_c_id));
+
+        // Cold-start replica C joins after transfers completed and receives
+        // both the task and the ownership chain via StateRequest.
+        let mut list_c = TaskList::new(lid, "Handoff Board".to_string(), peer(3));
+        list_c.set_authorized_agents(std::collections::HashSet::from([
+            agent_a_id, agent_b_id, agent_c_id,
+        ]));
+        let sync_c = TaskListSync::new(list_c, Arc::clone(&pubsub), topic.to_string(), peer(3))
+            .expect("sync_c");
+        sync_c.start().await.expect("start_c");
+
+        let mut cold_synced = false;
+        for _ in 0..80 {
+            if sync_c.read().await.owner_agent(&task_id) == Some(agent_c_id) {
+                cold_synced = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            cold_synced,
+            "cold-start joiner must receive verified ownership chain via StateRequest"
+        );
+
+        sync_a.cancel_sync();
+        sync_b.cancel_sync();
+        sync_c.cancel_sync();
+    }
+
+    #[tokio::test]
+    async fn ownership_transfers_enforce_roster_and_treekem_sealing() {
+        let kp_a = crate::identity::AgentKeypair::generate().expect("kp_a");
+        let kp_b = crate::identity::AgentKeypair::generate().expect("kp_b");
+        let kp_outsider = crate::identity::AgentKeypair::generate().expect("kp_outsider");
+        let agent_a = kp_a.agent_id();
+        let agent_b = kp_b.agent_id();
+        let agent_outsider = kp_outsider.agent_id();
+        let signing_a = crate::gossip::SigningContext::from_keypair(&kp_a);
+
+        // 1. Non-member gossip sender is rejected by the receive roster check.
+        let topic_plain = "tasks/adr0040-nonmember-reject";
+        let lid = list_id(78);
+        let members = std::collections::HashSet::from([agent_a, agent_b]);
+        let pubsub_outsider = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_outsider)),
+            )
+            .expect("pubsub_outsider"),
+        );
+        let mut list_recv = TaskList::new(lid, "Roster Board".to_string(), peer(2));
+        list_recv.set_authorized_agents(members.clone());
+        let task_id = TaskId::from_bytes([0x55; 32]);
+        list_recv
+            .add_task(
+                TaskItem::new(
+                    task_id,
+                    crate::crdt::TaskMetadata::new("Guarded", "desc", 50, agent_a, 1_000),
+                    peer(1),
+                ),
+                peer(1),
+                1,
+            )
+            .expect("add");
+        let sync_recv = TaskListSync::new(
+            list_recv,
+            Arc::clone(&pubsub_outsider),
+            topic_plain.to_string(),
+            peer(2),
+        )
+        .expect("sync_recv");
+        sync_recv.start().await.expect("start_recv");
+
+        // Even a validly-signed transfer A -> B relayed by non-member outsider is rejected.
+        let valid_tr = crate::crdt::sign_ownership_transfer(
+            &signing_a, &lid, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000,
+        )
+        .expect("sign");
+        let frames =
+            encode_ownership_frames(peer(9), vec![(task_id, vec![valid_tr.clone()])]).unwrap();
+        pubsub_outsider
+            .publish(
+                format!("{topic_plain}{OWNERSHIP_TOPIC_SUFFIX}"),
+                bytes::Bytes::from(frames[0].clone()),
+            )
+            .await
+            .expect("outsider publish");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            sync_recv.read().await.owner_agent(&task_id),
+            Some(agent_a),
+            "ownership frame from non-member gossip sender must be rejected"
+        );
+        // Transfer to an outsider also fails locally when roster is set.
+        assert!(sync_recv
+            .write()
+            .await
+            .transfer_task_ownership(&task_id, agent_outsider, 2_500, &signing_a)
+            .is_err());
+        sync_recv.cancel_sync();
+
+        // Positive control: the exact same setup & frame published by an
+        // authorized member IS accepted (proves the negative check above is not vacuous).
+        let pubsub_member = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_member"),
+        );
+        let mut list_pos = TaskList::new(lid, "Roster Board".to_string(), peer(2));
+        list_pos.set_authorized_agents(members.clone());
+        list_pos
+            .add_task(
+                TaskItem::new(
+                    task_id,
+                    crate::crdt::TaskMetadata::new("Guarded", "desc", 50, agent_a, 1_000),
+                    peer(1),
+                ),
+                peer(1),
+                1,
+            )
+            .expect("add_pos");
+        let sync_pos = TaskListSync::new(
+            list_pos,
+            Arc::clone(&pubsub_member),
+            topic_plain.to_string(),
+            peer(2),
+        )
+        .expect("sync_pos");
+        sync_pos.start().await.expect("start_pos");
+        pubsub_member
+            .publish(
+                format!("{topic_plain}{OWNERSHIP_TOPIC_SUFFIX}"),
+                bytes::Bytes::from(frames[0].clone()),
+            )
+            .await
+            .expect("member publish");
+        let mut member_ok = false;
+        for _ in 0..40 {
+            if sync_pos.read().await.owner_agent(&task_id) == Some(agent_b) {
+                member_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            member_ok,
+            "positive control: authorized member publish of identical frame must be accepted"
+        );
+        sync_pos.cancel_sync();
+
+        // 2. TreeKEM-sealed ownership path refuses plaintext and opens sealed frames.
+        let topic_sealed = "tasks/adr0040-sealed-ownership";
+        let lid_s = list_id(79);
+        let group_info = crate::groups::GroupInfo::new(
+            "Sealed Group".to_string(),
+            "test".to_string(),
+            agent_a,
+            topic_sealed.to_string(),
+        );
+        let pubsub_a = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_a"),
+        );
+        let protector_a = GssFixtureProtector::new(group_info.clone(), topic_sealed, &kp_a);
+        let protector_b = GssFixtureProtector::new(group_info, topic_sealed, &kp_b);
+
+        let mut list_a = TaskList::new(lid_s, "Sealed Board".to_string(), peer(1));
+        list_a.set_authorized_agents(members.clone());
+        let mut list_b = TaskList::new(lid_s, "Sealed Board".to_string(), peer(2));
+        list_b.set_authorized_agents(members);
+        let task_s = TaskItem::new(
+            task_id,
+            crate::crdt::TaskMetadata::new("Secret task", "desc", 50, agent_a, 1_000),
+            peer(1),
+        );
+        list_a.add_task(task_s.clone(), peer(1), 1).expect("add_a");
+        list_b.add_task(task_s, peer(1), 1).expect("add_b");
+
+        let sync_a = TaskListSync::new(
+            list_a,
+            Arc::clone(&pubsub_a),
+            topic_sealed.to_string(),
+            peer(1),
+        )
+        .expect("sync_a");
+        let sync_b = TaskListSync::new(
+            list_b,
+            Arc::clone(&pubsub_a),
+            topic_sealed.to_string(),
+            peer(2),
+        )
+        .expect("sync_b");
+        sync_a.install_protector(Arc::clone(&protector_a) as Arc<dyn TaskDeltaProtector>);
+        sync_b.install_protector(Arc::clone(&protector_b) as Arc<dyn TaskDeltaProtector>);
+        sync_a.start().await.expect("start_a");
+        sync_b.start().await.expect("start_b");
+
+        // Plaintext ownership frame on a sealed list MUST be refused.
+        let plain_tr = crate::crdt::sign_ownership_transfer(
+            &signing_a, &lid_s, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000,
+        )
+        .expect("sign_s");
+        let plain_frames =
+            encode_ownership_frames(peer(1), vec![(task_id, vec![plain_tr])]).unwrap();
+        pubsub_a
+            .publish(
+                format!("{topic_sealed}{OWNERSHIP_TOPIC_SUFFIX}"),
+                bytes::Bytes::from(plain_frames[0].clone()),
+            )
+            .await
+            .expect("plain publish");
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert_eq!(
+            sync_b.read().await.owner_agent(&task_id),
+            Some(agent_a),
+            "plaintext ownership frame must be refused on a sealed list"
+        );
+        assert!(
+            protector_b.rejected() >= 1,
+            "protector must record PlaintextRefused"
+        );
+
+        // Sealed publish through `publish_ownership_transfers` replicates A -> B.
+        let sealed_chain = {
+            let mut l = sync_a.write().await;
+            l.transfer_task_ownership(&task_id, agent_b, 2_500, &signing_a)
+                .expect("sealed A -> B");
+            l.ownership_transfers_map()
+                .get(&task_id)
+                .cloned()
+                .expect("chain")
+        };
+        sync_a
+            .publish_ownership_transfers(peer(1), vec![(task_id, sealed_chain)])
+            .await
+            .expect("sealed publish");
+
+        let mut sealed_ok = false;
+        for _ in 0..40 {
+            if sync_b.read().await.owner_agent(&task_id) == Some(agent_b) {
+                sealed_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            sealed_ok,
+            "TreeKEM-sealed ownership transfer must replicate cleanly to member B"
+        );
+
+        // Chunking sanity: >64 transfers splits into multiple compact bincode frames.
+        let mut many = Vec::new();
+        for i in 0u8..70 {
+            let tid = TaskId::from_bytes([i; 32]);
+            let tr = crate::crdt::sign_ownership_transfer(
+                &signing_a, &lid_s, &tid, 1, [0u8; 32], agent_a, agent_b, 3_000,
+            )
+            .expect("sign_many");
+            many.push((tid, vec![tr]));
+        }
+        let chunked = encode_ownership_frames(peer(1), many).expect("encode_many");
+        assert_eq!(
+            chunked.len(),
+            2,
+            "70 transfers must split into 2 chunks (<=64 each)"
+        );
+
+        sync_a.cancel_sync();
+        sync_b.cancel_sync();
     }
 }

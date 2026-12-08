@@ -293,6 +293,11 @@ pub(in crate::server) static GROUP_PLANE_ROUTES: &[RouteAccess] = &[
     },
     RouteAccess {
         method: Method::POST,
+        path: "/groups/:id/secure/send",
+        level: AccessLevel::SessionBearer,
+    },
+    RouteAccess {
+        method: Method::POST,
         path: "/groups/:id/secure/decrypt",
         level: AccessLevel::SessionBearer,
     },
@@ -1936,6 +1941,11 @@ mod tests {
             (
                 Method::POST,
                 "/groups/:id/secure/encrypt",
+                AccessLevel::SessionBearer,
+            ),
+            (
+                Method::POST,
+                "/groups/:id/secure/send",
                 AccessLevel::SessionBearer,
             ),
             (

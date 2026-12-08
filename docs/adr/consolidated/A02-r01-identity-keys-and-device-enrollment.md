@@ -115,6 +115,8 @@ The owner must be able to identify which keys exist, which process holds them, a
 
 Choose the owner-key storage and recovery policy before replacing the current operating-system protection rule. Do not reopen roaming as part of this documentation reset.
 
+**8 Dec 2026 (Owner Sync protocol v5 — `HarnessDirectory`, under David's 10 Nov 2026 delegation and 8 Dec 2026 rulings):** Owner Sync bumps `SYNC_PROTOCOL_VERSION` to 5 and adds `SyncKind::HarnessDirectory` (`0x07`), persisted in its own `harness_directory_records.json` file so older binaries negotiate v2–v4 and roll back cleanly without touching `HomePointer`. Records carry only public harness directory identifiers (`label`, `sub_agent_id`, `daemon_agent_id`, `machine_id`, `group_id`) — never tokens, certificates, or private keys — allowing riders on any machine owned by the same human to resolve `<label>@<machine>` via `GET /rider/directory`.
+
 ## Existing decision records
 
 Read the [design direction and rulings digest](../../design/x0x-direction.md)

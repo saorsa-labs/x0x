@@ -986,6 +986,9 @@ pub(in crate::server) struct UpdateTaskRequest {
     /// mutation runs; invalid ⇒ 403 and nothing changes.
     #[serde(default)]
     pub(in crate::server) delegation: Option<String>,
+    /// Destination agent id (64-hex) for `action: "transfer"` (ADR-0040).
+    #[serde(default)]
+    pub(in crate::server) to_agent: Option<String>,
 }
 
 /// Task list entry.
@@ -1015,6 +1018,8 @@ pub(in crate::server) struct TaskEntry {
     /// Kept for backward compatibility — prefer the structured fields below.
     pub(in crate::server) state: String,
     pub(in crate::server) assignee: Option<String>,
+    /// Current verified task owner agent id (ADR-0040).
+    pub(in crate::server) owner_agent: String,
     pub(in crate::server) priority: u8,
     /// Hex AgentId of the deterministic claim winner; null if never claimed.
     pub(in crate::server) claimed_by: Option<String>,
@@ -1185,7 +1190,14 @@ pub(in crate::server) async fn create_task_list(
                 })),
             )
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1379,11 +1391,44 @@ async fn retire_legacy_space_board(state: &AppState, legacy: &str) {
     }
 }
 
+/// Enforce that a rider bearer can only access group-scoped task lists
+/// (`x0x.group.<gid>.symphony.<lid>`) belonging to one of its granted groups.
+/// Plain (personal) task lists are always denied to riders.
+fn ensure_rider_task_list_scope(
+    id: &str,
+    actor: &crate::server::rider_auth::ActorContext,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if matches!(actor, crate::server::rider_auth::ActorContext::Owner { .. }) {
+        return Ok(());
+    }
+    let Some(scoped) = parse_group_scoped_task_list_id(id) else {
+        return Err(forbidden(
+            "rider tokens may only access explicitly granted group-scoped task lists",
+        ));
+    };
+    // Task-list routes parse the group id out of `:id`, so they cannot go
+    // through the `/groups/:id` chokepoint in `server/group_access.rs`.
+    #[allow(clippy::disallowed_methods)]
+    let group_granted = !scoped.is_malformed() && actor.rider_allows_group(&scoped.group_id);
+    if !group_granted {
+        return Err(forbidden(
+            "rider token is not granted access to this task list's group",
+        ));
+    }
+    Ok(())
+}
+
 /// GET /task-lists/:id/tasks
 pub(in crate::server) async fn list_tasks(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
 ) -> impl IntoResponse {
+    if let Err(denied) = ensure_rider_task_list_scope(&id, &actor) {
+        return denied;
+    }
     // #153: group-scoped task lists require local-agent membership.
     if let Err(denied) = ensure_task_list_access(&state, &id).await {
         return denied;
@@ -1409,6 +1454,7 @@ pub(in crate::server) async fn list_tasks(
                     description: t.description,
                     state: format!("{}", t.state),
                     assignee: t.assignee.map(|a| hex::encode(a.as_bytes())),
+                    owner_agent: hex::encode(t.owner_agent.as_bytes()),
                     priority: t.priority,
                     claimed_by: t.claimed_by.map(|a| hex::encode(a.as_bytes())),
                     claimed_at: t.claimed_at,
@@ -1454,7 +1500,14 @@ pub(in crate::server) async fn list_tasks(
             }
             (StatusCode::OK, Json(body))
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1474,6 +1527,9 @@ pub(in crate::server) async fn add_task(
     // not hold, where the ungated path returns 404.
     if let Some(refused) = reject_quarantined_task_mutation(&state, &id, &actor).await {
         return refused;
+    }
+    if let Err(denied) = ensure_rider_task_list_scope(&id, &actor) {
+        return denied;
     }
     // #153: group-scoped task lists require local-agent membership (write too).
     if let Err(denied) = ensure_task_list_access(&state, &id).await {
@@ -1497,7 +1553,14 @@ pub(in crate::server) async fn add_task(
                 "committed": "local",
             })),
         ),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1522,6 +1585,9 @@ pub(in crate::server) async fn update_task(
     // for the case where a future change narrows row 20's scope.
     if let Some(refused) = reject_quarantined_task_mutation(&state, &id, &actor).await {
         return refused;
+    }
+    if let Err(denied) = ensure_rider_task_list_scope(&id, &actor) {
+        return denied;
     }
     // #153: group-scoped task lists require local-agent membership (write too).
     if let Err(denied) = ensure_task_list_access(&state, &id).await {
@@ -1573,6 +1639,11 @@ pub(in crate::server) async fn update_task(
     // surfaced as `authorized_via` in the response.
     let mut authorized_via: Option<String> = None;
     if req.delegation.is_some() {
+        if req.action == "transfer" {
+            return bad_request(
+                "ownership transfer cannot cite a claim/complete delegation; current owner must sign directly",
+            );
+        }
         let digest = req.delegation.clone().unwrap_or_default();
         let Some(scoped) = parse_group_scoped_task_list_id(&id) else {
             return bad_request(
@@ -1647,8 +1718,20 @@ pub(in crate::server) async fn update_task(
     let result = match req.action.as_str() {
         "claim" => handle.claim_task_versioned(task_id, expected).await,
         "complete" => handle.complete_task_versioned(task_id, expected).await,
+        "transfer" => {
+            let Some(ref to_hex) = req.to_agent else {
+                return bad_request("transfer action requires to_agent (64-hex agent id)");
+            };
+            let to_agent = match crate::server::parse_agent_id_hex(to_hex) {
+                Ok(a) => a,
+                Err(e) => return bad_request(e),
+            };
+            handle
+                .transfer_task_ownership_versioned(task_id, to_agent, expected)
+                .await
+        }
         _ => {
-            return bad_request("action must be 'claim' or 'complete'");
+            return bad_request("action must be 'claim', 'complete', or 'transfer'");
         }
     };
 
@@ -1724,7 +1807,14 @@ pub(in crate::server) async fn update_task(
                 "cas": { "scope": "local_replica" },
             })),
         ),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
