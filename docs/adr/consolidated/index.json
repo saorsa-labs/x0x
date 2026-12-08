@@ -68,7 +68,7 @@
       "revision": 1,
       "path": "A09-r01-group-encryption-and-key-changes.md",
       "title": "Group Encryption and Key Changes",
-      "sha256": "9a45516baa9b407c6907fee7681220f14a01fa07ccd289840b324aa608df65de"
+      "sha256": "903658b47cc232705f18ff2a1d116bb9e6f1f1595843125f9f40fe2aa5893e3a"
     },
     {
       "id": "A10",
@@ -89,7 +89,7 @@
       "revision": 1,
       "path": "A12-r01-agent-teams-delegation-and-task-coordination.md",
       "title": "Agent Teams Delegation and Task Coordination",
-      "sha256": "5f7734653865f06cfe760a31ba4b9537b171ad7dbf3af9f3b5ab55049efd5d4e"
+      "sha256": "6fb7b2ed2ee1cc4ae7360ecc7b8496b3bf58f0bfc77b5e430e2616cb0eb5c38e"
     },
     {
       "id": "A13",

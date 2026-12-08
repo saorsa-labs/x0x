@@ -608,7 +608,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
     EndpointDef {
         method: Method::Get,
         path: "/owner/harnesses",
-        cli_name: "harness who",
+        cli_name: "harness list",
         description: "List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
         request: RequestSpec::None,
@@ -648,7 +648,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
     EndpointDef {
         method: Method::Post,
         path: "/rider/inbox/ack",
-        cli_name: "harness inbox",
+        cli_name: "harness ack",
         description: "Monotonically acknowledge processed rider inbox rows (inbox:read)",
         category: "identity",
         request: RequestSpec::Passthrough,
@@ -656,7 +656,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
     EndpointDef {
         method: Method::Get,
         path: "/rider/events",
-        cli_name: "harness inbox",
+        cli_name: "harness events",
         description: "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
         category: "identity",
         request: RequestSpec::None,
@@ -664,7 +664,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
     EndpointDef {
         method: Method::Post,
         path: "/rider/status",
-        cli_name: "harness inbox",
+        cli_name: "harness status",
         description: "Self-reported closed-enum adapter state for wake suppression (inbox:read)",
         category: "identity",
         request: RequestSpec::Passthrough,

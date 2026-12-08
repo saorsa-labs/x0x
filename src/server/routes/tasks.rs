@@ -1190,7 +1190,14 @@ pub(in crate::server) async fn create_task_list(
                 })),
             )
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1493,7 +1500,14 @@ pub(in crate::server) async fn list_tasks(
             }
             (StatusCode::OK, Json(body))
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1539,7 +1553,14 @@ pub(in crate::server) async fn add_task(
                 "committed": "local",
             })),
         ),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -1618,6 +1639,11 @@ pub(in crate::server) async fn update_task(
     // surfaced as `authorized_via` in the response.
     let mut authorized_via: Option<String> = None;
     if req.delegation.is_some() {
+        if req.action == "transfer" {
+            return bad_request(
+                "ownership transfer cannot cite a claim/complete delegation; current owner must sign directly",
+            );
+        }
         let digest = req.delegation.clone().unwrap_or_default();
         let Some(scoped) = parse_group_scoped_task_list_id(&id) else {
             return bad_request(
@@ -1705,7 +1731,7 @@ pub(in crate::server) async fn update_task(
                 .await
         }
         _ => {
-            return bad_request("action must be 'claim' or 'complete'");
+            return bad_request("action must be 'claim', 'complete', or 'transfer'");
         }
     };
 
@@ -1781,7 +1807,14 @@ pub(in crate::server) async fn update_task(
                 "cas": { "scope": "local_replica" },
             })),
         ),
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")),
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("only the current task owner") {
+                forbidden(msg)
+            } else {
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, msg)
+            }
+        }
     }
 }
 

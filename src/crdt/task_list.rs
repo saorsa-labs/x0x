@@ -14,7 +14,10 @@
 //!
 //! This provides eventual consistency with deterministic conflict resolution.
 
-use crate::crdt::{CrdtError, Result, TaskId, TaskItem, TaskListDelta};
+use crate::crdt::{
+    merge_ownership_chains, sign_ownership_transfer, validate_ownership_chain, CrdtError, Result,
+    TaskId, TaskItem, TaskListDelta, TaskOwnershipTransfer, MAX_OWNERSHIP_TRANSFERS,
+};
 use crate::identity::AgentId;
 use saorsa_gossip_crdt_sync::{LwwRegister, OrSet};
 use saorsa_gossip_types::PeerId;
@@ -131,6 +134,13 @@ pub struct TaskList {
     /// serialized; set at runtime from the group service.
     #[serde(skip, default)]
     authorized_agents: Option<Arc<HashSet<AgentId>>>,
+
+    /// Verified ADR-0040 signed ownership transfer chains per task. Kept
+    /// `#[serde(skip)]` so `TaskList` and `TaskItem` bincode snapshots remain
+    /// 100% byte-identical to v0.61.4; persisted in the versioned
+    /// `<id>.ownership.json` sidecar by [`crate::crdt::TaskListStorage`].
+    #[serde(skip, default)]
+    ownership_transfers: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
 }
 
 impl TaskList {
@@ -157,6 +167,7 @@ impl TaskList {
             seq_counter: Arc::new(AtomicU64::new(0)),
             known_removed: HashSet::new(),
             authorized_agents: None,
+            ownership_transfers: HashMap::new(),
         }
     }
 
@@ -525,13 +536,59 @@ impl TaskList {
         Ok(())
     }
 
+    /// Current verified task owner (ADR-0040): starts at `task.created_by()`
+    /// and advances only along verified ownership transfers.
+    #[must_use]
+    pub fn owner_agent(&self, task_id: &TaskId) -> Option<AgentId> {
+        let task = self.task_data.get(task_id)?;
+        Some(
+            self.ownership_transfers
+                .get(task_id)
+                .and_then(|chain| chain.last())
+                .map(|t| t.to_agent)
+                .unwrap_or(*task.created_by()),
+        )
+    }
+
+    /// Read-only view of verified ownership transfer chains for sidecar persistence.
+    #[must_use]
+    pub fn ownership_transfers_map(&self) -> &HashMap<TaskId, Vec<TaskOwnershipTransfer>> {
+        &self.ownership_transfers
+    }
+
+    /// Re-verify and install ownership transfers loaded from the versioned sidecar
+    /// (failing closed per chain: invalid entries are dropped, chains are capped
+    /// at [`MAX_OWNERSHIP_TRANSFERS`]).
+    pub fn load_verified_ownership_transfers(
+        &mut self,
+        loaded: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
+    ) {
+        let scope = self.id;
+        for (task_id, remote_chain) in loaded {
+            if let Some(task) = self.task_data.get(&task_id) {
+                let created_by = *task.created_by();
+                let local = self
+                    .ownership_transfers
+                    .get(&task_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let merged =
+                    merge_ownership_chains(&scope, &task_id, created_by, local, &remote_chain);
+                if !merged.is_empty() {
+                    self.ownership_transfers.insert(task_id, merged);
+                }
+            }
+        }
+    }
+
     /// Transfer ownership of a task to `to_agent`, signed by the current
     /// `owner_agent` (ADR-0040).
     ///
     /// # Errors
     ///
     /// Returns [`CrdtError::TaskNotFound`] if the task does not exist or
-    /// [`CrdtError::Gossip`] if `signing` is not the current `owner_agent`.
+    /// [`CrdtError::Gossip`] if `signing` is not the current `owner_agent`,
+    /// the transfer cap is reached, or timestamp is non-monotonic.
     pub fn transfer_task_ownership(
         &mut self,
         task_id: &TaskId,
@@ -541,10 +598,36 @@ impl TaskList {
     ) -> Result<()> {
         let task = self
             .task_data
-            .get_mut(task_id)
+            .get(task_id)
             .ok_or(CrdtError::TaskNotFound(*task_id))?;
-
-        task.transfer_ownership(self.id, to_agent, transferred_at_ms, signing)?;
+        let created_by = *task.created_by();
+        let chain = self.ownership_transfers.entry(*task_id).or_default();
+        if chain.len() >= MAX_OWNERSHIP_TRANSFERS {
+            return Err(CrdtError::Gossip(
+                "task ownership transfer chain limit reached".to_string(),
+            ));
+        }
+        let current_owner = chain.last().map(|t| t.to_agent).unwrap_or(created_by);
+        if let Some(prev) = chain.last() {
+            if transferred_at_ms < prev.transferred_at_ms {
+                return Err(CrdtError::Gossip(
+                    "ownership transfer timestamp must be monotonic".to_string(),
+                ));
+            }
+        }
+        let next_seq = u64::try_from(chain.len()).unwrap_or(0) + 1;
+        let transfer = sign_ownership_transfer(
+            signing,
+            &self.id,
+            task_id,
+            next_seq,
+            current_owner,
+            to_agent,
+            transferred_at_ms,
+        )?;
+        chain.push(transfer);
+        let validated = validate_ownership_chain(&self.id, task_id, created_by, chain);
+        *chain = validated;
         self.version += 1;
         Ok(())
     }

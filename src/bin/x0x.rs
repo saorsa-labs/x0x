@@ -548,6 +548,8 @@ enum HarnessSub {
     },
     /// Unregister a harness from x0xd's supervisor and revoke its rider token family.
     Remove { label: String },
+    /// List harnesses registered with x0xd's bundled wake supervisor (owner token).
+    List,
     /// List locally enrolled harnesses and known peers.
     Who,
     /// Send a message as an enrolled harness rider to a peer label, `all`, or 64-hex id.
@@ -599,6 +601,29 @@ enum HarnessSub {
     Refresh {
         #[arg(long = "as", value_name = "LABEL")]
         label: String,
+    },
+    /// Acknowledge processed inbox rows (`POST /rider/inbox/ack`).
+    Ack {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+        #[arg(long)]
+        up_to_id: Option<u64>,
+        #[arg(long = "msg-id")]
+        msg_ids: Vec<String>,
+    },
+    /// Stream scoped rider inbox events via SSE (`GET /rider/events`).
+    Events {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+        #[arg(long)]
+        after_id: Option<u64>,
+    },
+    /// Report closed-enum adapter state (`idle`, `busy`, `error`) to `POST /rider/status`.
+    Status {
+        #[arg(long = "as", value_name = "LABEL")]
+        label: String,
+        /// Adapter state: idle, busy, or error.
+        state: String,
     },
     /// Record an advisory anomaly veto pausing auto-refresh for a peer rider family.
     Veto {
@@ -1159,6 +1184,12 @@ enum OwnerRidersSub {
     },
     /// Revoke a rider token by id; it fails on the next request.
     Revoke {
+        /// Numeric rider-token id from `x0x owner riders`.
+        #[arg(value_name = "TOKEN_ID")]
+        token_id: u64,
+    },
+    /// Clear advisory peer-agent refresh vetoes on a rider token family.
+    ClearVetoes {
         /// Numeric rider-token id from `x0x owner riders`.
         #[arg(value_name = "TOKEN_ID")]
         token_id: u64,
@@ -2827,6 +2858,19 @@ async fn run(
             HarnessSub::Refresh { label } => {
                 return commands::harness::refresh(name, api, label, format).await;
             }
+            HarnessSub::Ack {
+                label,
+                up_to_id,
+                msg_ids,
+            } => {
+                return commands::harness::ack(name, api, label, *up_to_id, msg_ids, format).await;
+            }
+            HarnessSub::Events { label, after_id } => {
+                return commands::harness::events(name, api, label, *after_id).await;
+            }
+            HarnessSub::Status { label, state } => {
+                return commands::harness::status(name, api, label, state, format).await;
+            }
             HarnessSub::Veto {
                 from,
                 target_sub_agent_id,
@@ -2845,7 +2889,10 @@ async fn run(
                 .await;
             }
             // Owner-authenticated harness subcommands fall through to DaemonClient below.
-            HarnessSub::Enrol { .. } | HarnessSub::Renew { .. } | HarnessSub::Remove { .. } => {}
+            HarnessSub::Enrol { .. }
+            | HarnessSub::Renew { .. }
+            | HarnessSub::Remove { .. }
+            | HarnessSub::List => {}
         },
         _ => {}
     }
@@ -2992,6 +3039,9 @@ async fn run(
             Some(OwnerSub::Riders {
                 sub: Some(OwnerRidersSub::Revoke { token_id }),
             }) => commands::identity::owner_riders_revoke(&client, token_id).await,
+            Some(OwnerSub::Riders {
+                sub: Some(OwnerRidersSub::ClearVetoes { token_id }),
+            }) => commands::identity::owner_riders_clear_vetoes(&client, token_id).await,
             Some(OwnerSub::Placement) => commands::identity::owner_placement(&client).await,
             Some(OwnerSub::Machines) => commands::identity::owner_machines(&client).await,
             Some(OwnerSub::LoseDevice {
@@ -4137,6 +4187,7 @@ async fn run(
                 commands::harness::renew(&client, name, &label, ttl_days).await
             }
             HarnessSub::Remove { label } => commands::harness::remove(&client, name, &label).await,
+            HarnessSub::List => commands::harness::list(&client).await,
             _ => {
                 anyhow::bail!("harness subcommand dispatched earlier — dispatch table out of sync")
             }

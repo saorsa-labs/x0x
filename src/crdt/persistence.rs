@@ -3,9 +3,18 @@
 //! Provides local storage for `TaskList` instances with atomic writes,
 //! automatic directory creation, and graceful error handling for corrupted files.
 
-use crate::crdt::{TaskId, TaskList, TaskListId};
+use crate::crdt::{TaskId, TaskList, TaskListId, TaskOwnershipTransfer};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use tokio::fs;
+
+const OWNERSHIP_SIDECAR_VERSION: u32 = 1;
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct OwnershipSidecarFile {
+    version: u32,
+    transfers: BTreeMap<String, Vec<TaskOwnershipTransfer>>,
+}
 
 /// Storage backend for task lists with atomic writes and error recovery.
 ///
@@ -65,7 +74,32 @@ impl TaskListStorage {
 
         write_snapshot_atomic(&self.list_file_path(list_id), &serialized)?;
 
+        let transfers = task_list.ownership_transfers_map();
+        if !transfers.is_empty() {
+            let mut keyed = BTreeMap::new();
+            for (tid, chain) in transfers {
+                keyed.insert(hex::encode(tid.as_bytes()), chain.clone());
+            }
+            let sidecar = OwnershipSidecarFile {
+                version: OWNERSHIP_SIDECAR_VERSION,
+                transfers: keyed,
+            };
+            let bytes = serde_json::to_vec_pretty(&sidecar).map_err(|e| {
+                crate::crdt::error::CrdtError::Io(std::io::Error::other(format!(
+                    "serialize ownership sidecar: {e}"
+                )))
+            })?;
+            write_snapshot_atomic(&self.ownership_sidecar_path(list_id), &bytes)?;
+        }
+
         Ok(())
+    }
+
+    fn ownership_sidecar_path(&self, list_id: &TaskListId) -> PathBuf {
+        self.storage_path.join(format!(
+            "{}.ownership.json",
+            hex::encode(list_id.as_bytes())
+        ))
     }
 
     /// Load a task list snapshot, distinguishing "nothing on disk" from
@@ -115,7 +149,54 @@ impl TaskListStorage {
             );
         }
 
+        self.load_ownership_sidecar(list_id, &mut list).await?;
+
         Ok(Some(list))
+    }
+
+    async fn load_ownership_sidecar(
+        &self,
+        list_id: &TaskListId,
+        list: &mut TaskList,
+    ) -> crate::crdt::error::Result<()> {
+        let sidecar_path = self.ownership_sidecar_path(list_id);
+        match fs::read(&sidecar_path).await {
+            Ok(bytes) => {
+                let sidecar: OwnershipSidecarFile =
+                    serde_json::from_slice(&bytes).map_err(|e| {
+                        crate::crdt::error::CrdtError::Io(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "corrupt task ownership sidecar {}: {e}",
+                                sidecar_path.display()
+                            ),
+                        ))
+                    })?;
+                if sidecar.version != OWNERSHIP_SIDECAR_VERSION {
+                    return Err(crate::crdt::error::CrdtError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "unsupported task ownership sidecar version {}",
+                            sidecar.version
+                        ),
+                    )));
+                }
+                let mut parsed = HashMap::new();
+                for (tid_hex, chain) in sidecar.transfers {
+                    if let Ok(raw) = hex::decode(&tid_hex) {
+                        if raw.len() == 32 {
+                            let mut arr = [0u8; 32];
+                            arr.copy_from_slice(&raw);
+                            parsed.insert(TaskId::from_bytes(arr), chain);
+                        }
+                    }
+                }
+                list.load_verified_ownership_transfers(parsed);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Load a task list from persistent storage.
@@ -150,6 +231,8 @@ impl TaskListStorage {
                 "purged unauthenticated checkbox elements during persistence load"
             );
         }
+
+        self.load_ownership_sidecar(list_id, &mut list).await?;
 
         Ok(list)
     }
@@ -207,6 +290,7 @@ impl TaskListStorage {
         let file_path = self.list_file_path(list_id);
 
         fs::remove_file(file_path).await?;
+        let _ = fs::remove_file(self.ownership_sidecar_path(list_id)).await;
 
         Ok(())
     }
@@ -800,5 +884,80 @@ mod tests {
 
         let lists = storage.list_task_lists().await.unwrap();
         assert_eq!(lists.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ownership_transfer_sidecar_persists_multi_task_and_enforces_finality() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = TaskListStorage::new(dir.path().to_path_buf());
+        let list_id = test_list_id(0x77);
+        let peer = PeerId::new([1u8; 32]);
+
+        let kp_a = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_b = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_c = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_x = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_a = crate::gossip::SigningContext::from_keypair(&kp_a);
+        let sig_b = crate::gossip::SigningContext::from_keypair(&kp_b);
+        let sig_x = crate::gossip::SigningContext::from_keypair(&kp_x);
+        let id_a = kp_a.agent_id();
+        let id_b = kp_b.agent_id();
+        let id_c = kp_c.agent_id();
+        let id_x = kp_x.agent_id();
+
+        let mut list = create_test_list(list_id, "multi-task-ownership");
+        let t1 = TaskId::from_bytes([1u8; 32]);
+        let t2 = TaskId::from_bytes([2u8; 32]);
+        let t3 = TaskId::from_bytes([3u8; 32]);
+        for (idx, tid) in [t1, t2, t3].into_iter().enumerate() {
+            let meta = crate::crdt::TaskMetadata::new(
+                format!("task-{idx}"),
+                "desc",
+                128,
+                id_a,
+                1_000 + idx as u64,
+            );
+            list.add_task(
+                crate::crdt::TaskItem::new(tid, meta, peer),
+                peer,
+                idx as u64 + 1,
+            )
+            .unwrap();
+        }
+
+        // Non-owner transfer fails closed.
+        assert!(list
+            .transfer_task_ownership(&t1, id_b, 2_000, &sig_x)
+            .is_err());
+        assert_eq!(list.owner_agent(&t1), Some(id_a));
+
+        // Legitimate handoffs: A -> B (t=2000) -> C (t=3000).
+        list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a)
+            .unwrap();
+        list.transfer_task_ownership(&t1, id_c, 3_000, &sig_b)
+            .unwrap();
+        assert_eq!(list.owner_agent(&t1), Some(id_c));
+
+        // Save and reload across simulated restart; all 3 tasks & ownership persist.
+        storage.save_task_list(&list_id, &list).await.unwrap();
+        let reloaded = storage.load_task_list(&list_id).await.unwrap();
+        assert_eq!(reloaded.tasks_ordered().len(), 3);
+        assert_eq!(reloaded.owner_agent(&t1), Some(id_c));
+        assert_eq!(reloaded.owner_agent(&t2), Some(id_a));
+
+        // Finality: former owner A signs a backdated equivocation A -> X (t=1000).
+        // The progressed chain A -> B -> C (len 2) strictly beats A -> X (len 1).
+        let backdated =
+            crate::crdt::sign_ownership_transfer(&sig_a, &list_id, &t1, 1, id_a, id_x, 1_000)
+                .unwrap();
+        let merged = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            reloaded.ownership_transfers_map().get(&t1).unwrap(),
+            &[backdated],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged.last().unwrap().to_agent, id_c);
     }
 }

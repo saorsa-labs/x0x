@@ -38,6 +38,10 @@ pub const COMPLETE_DOMAIN: &[u8] = b"x0x.task.complete.v2";
 /// Domain separator for signed ADR-0040 task ownership transfers.
 pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v1";
 
+/// Maximum length of an ownership transfer chain for a single task (bounds
+/// memory and signature verification cost).
+pub const MAX_OWNERSHIP_TRANSFERS: usize = 64;
+
 /// Signed ownership transfer record (ADR-0040): the current `owner_agent`
 /// signs a monotonic `seq` handing ownership of `task_id` in `scope` to
 /// `to_agent`.
@@ -82,7 +86,7 @@ pub fn canonical_transfer_bytes(
 ///
 /// # Errors
 ///
-/// Returns [`CrdtError::Gossip`] if `signing.agent_id()` differs from
+/// Returns [`CrdtError::Gossip`] if `signing.agent_id` differs from
 /// `from_agent` or ML-DSA signing fails.
 pub fn sign_ownership_transfer(
     signing: &SigningContext,
@@ -149,6 +153,70 @@ pub fn verify_ownership_transfer(
         transfer.transferred_at_ms,
     );
     verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
+}
+
+/// Validate a contiguous ownership transfer chain starting from `created_by`
+/// (capped at [`MAX_OWNERSHIP_TRANSFERS`], enforcing monotonic timestamps).
+#[must_use]
+pub fn validate_ownership_chain(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    created_by: AgentId,
+    chain: &[TaskOwnershipTransfer],
+) -> Vec<TaskOwnershipTransfer> {
+    let mut valid = Vec::new();
+    let mut cur_owner = created_by;
+    let mut prev_ts = 0u64;
+    for (idx, tr) in chain.iter().take(MAX_OWNERSHIP_TRANSFERS).enumerate() {
+        let expected_seq = u64::try_from(idx).unwrap_or(0) + 1;
+        if tr.seq != expected_seq
+            || tr.transferred_at_ms < prev_ts
+            || !verify_ownership_transfer(scope, task_id, tr, &cur_owner)
+        {
+            break;
+        }
+        cur_owner = tr.to_agent;
+        prev_ts = tr.transferred_at_ms;
+        valid.push(tr.clone());
+    }
+    valid
+}
+
+/// Deterministically merge two ownership transfer chains with finality:
+/// a longer valid chain strictly beats a shorter conflicting fork so a former
+/// owner cannot discard later handoffs by signing a backdated equivocation.
+/// Equal-length diverging chains tie-break by earliest fork timestamp, then
+/// `to_agent` bytes.
+#[must_use]
+pub fn merge_ownership_chains(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    created_by: AgentId,
+    local: &[TaskOwnershipTransfer],
+    remote: &[TaskOwnershipTransfer],
+) -> Vec<TaskOwnershipTransfer> {
+    let a = validate_ownership_chain(scope, task_id, created_by, local);
+    let b = validate_ownership_chain(scope, task_id, created_by, remote);
+    if b.len() > a.len() {
+        return b;
+    }
+    if a.len() > b.len() {
+        return a;
+    }
+    for (ta, tb) in a.iter().zip(b.iter()) {
+        if ta != tb {
+            let cmp = ta
+                .transferred_at_ms
+                .cmp(&tb.transferred_at_ms)
+                .then_with(|| ta.to_agent.as_bytes().cmp(tb.to_agent.as_bytes()));
+            return if cmp == std::cmp::Ordering::Greater {
+                b
+            } else {
+                a
+            };
+        }
+    }
+    a
 }
 
 /// The kind of operation an attestation covers. Determines the domain separator

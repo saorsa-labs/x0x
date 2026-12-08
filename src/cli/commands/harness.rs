@@ -72,12 +72,15 @@ fn unix_now_secs() -> u64 {
 
 fn validate_label(label: &str) -> Result<()> {
     if label.is_empty()
-        || label.len() > 48
+        || label.len() > 32
+        || label == "all"
         || !label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
     {
-        bail!("invalid harness label {label:?}: use 1..=48 ASCII alphanumeric, '-', or '_' chars");
+        bail!(
+            "invalid harness label {label:?}: use 1..=32 lowercase ASCII alphanumeric, '-', or '_' chars (not 'all')"
+        );
     }
     Ok(())
 }
@@ -229,9 +232,18 @@ impl RiderClient {
         &self.data_dir
     }
 
+    /// Reload the latest persisted rider token and state from disk so long-lived
+    /// callers (like `x0x mcp`) never present a token rotated by another process.
+    pub fn reload_from_disk(&mut self) -> Result<()> {
+        self.state = load_local_state(&self.data_dir, &self.label)?;
+        self.token = load_rider_token(&self.data_dir, &self.label)?;
+        Ok(())
+    }
+
     /// Transparently rotate the rider token via PoP when within `REFRESH_LEAD_SECS`
     /// of expiry. Silent on success so healthy riders never interrupt the user.
     pub async fn maybe_auto_refresh(&mut self) -> Result<()> {
+        let _ = self.reload_from_disk();
         let now = unix_now_secs();
         if now.saturating_add(REFRESH_LEAD_SECS) < self.state.expires_at_unix {
             return Ok(());
@@ -242,8 +254,36 @@ impl RiderClient {
         Ok(())
     }
 
-    /// Perform an explicit ML-DSA-65 proof-of-possession token rotation.
+    /// Perform an explicit ML-DSA-65 proof-of-possession token rotation,
+    /// serialized across concurrent hook/MCP processes via an advisory file lock.
     pub async fn refresh_now(&mut self) -> Result<serde_json::Value> {
+        let lock_path = harness_dir(&self.data_dir, &self.label).join("refresh.lock");
+        if let Some(parent) = lock_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .context("open refresh.lock")?;
+        lock_file.lock().context("acquire exclusive refresh.lock")?;
+
+        let prev_token_id = self.state.token_id;
+        self.reload_from_disk()?;
+        if self.state.token_id != prev_token_id
+            && unix_now_secs().saturating_add(REFRESH_LEAD_SECS) < self.state.expires_at_unix
+        {
+            let _ = lock_file.unlock();
+            return Ok(serde_json::json!({
+                "ok": true,
+                "token_id": self.state.token_id,
+                "refresh_seq": self.state.refresh_seq,
+                "already_rotated": true,
+            }));
+        }
+
         let kp = load_or_generate_keypair(&self.data_dir, &self.label)?;
         let now = unix_now_secs();
         let ttl_secs = DEFAULT_TTL_DAYS * 86_400;
@@ -277,10 +317,18 @@ impl RiderClient {
             .json(&body)
             .send()
             .await
-            .context("POST /rider/refresh failed")?;
+            .context("POST /rider/refresh failed");
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = lock_file.unlock();
+                return Err(e);
+            }
+        };
         let status = resp.status();
         let val: serde_json::Value = resp.json().await.unwrap_or_default();
         if !status.is_success() {
+            let _ = lock_file.unlock();
             let reason = val["reason"].as_str().unwrap_or("");
             let err = val["error"].as_str().unwrap_or("refresh rejected");
             if reason == "refresh_vetoed" {
@@ -310,6 +358,7 @@ impl RiderClient {
             self.state.max_refresh_until = Some(cap);
         }
         save_local_state(&self.data_dir, &self.state)?;
+        let _ = lock_file.unlock();
         Ok(val)
     }
 
@@ -435,13 +484,13 @@ pub async fn enrol(
 
     let kp = load_or_generate_keypair(&data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
-    let pub_key_b64 = BASE64.encode(kp.public_key().as_bytes());
+    let pub_key_hex = hex::encode(kp.public_key().as_bytes());
 
     let _ = client
         .post(
             "/owner/agents/issue",
             &serde_json::json!({
-                "agent_public_key": pub_key_b64,
+                "agent_public_key": pub_key_hex,
                 "mode": "rider",
                 "label": format!("harness:{label}"),
             }),
@@ -449,15 +498,23 @@ pub async fn enrol(
         .await
         .context("POST /owner/agents/issue failed")?;
 
-    // Admit the sub-agent to the harness group (idempotent if already present).
+    // Admit the sub-agent to the harness group (idempotent if already present);
+    // supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`) groups
+    // admit the sub-agent cleanly too.
+    let tk_seed =
+        *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
+    let tk_kp_b64 = crate::mls::TreeKemMlsGroup::prepare_member(kp.agent_id(), &tk_seed)
+        .ok()
+        .map(|pm| BASE64.encode(pm.key_package_bytes()));
+    let mut member_body = serde_json::json!({
+        "agent_id": sub_agent_id,
+        "display_name": label,
+    });
+    if let Some(kp_b64) = tk_kp_b64 {
+        member_body["treekem_key_package_b64"] = serde_json::Value::String(kp_b64);
+    }
     let _ = client
-        .post(
-            &format!("/groups/{gid}/members"),
-            &serde_json::json!({
-                "agent_id": sub_agent_id,
-                "display_name": label,
-            }),
-        )
+        .post(&format!("/groups/{gid}/members"), &member_body)
         .await;
 
     let mut scopes: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_string()).collect();
@@ -572,6 +629,8 @@ pub async fn enrol(
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
+/// Preserves existing supervisor `auto_wake`/`allow_foreign_wake` settings and
+/// revokes the superseded token family after issuing the new token.
 pub async fn renew(
     client: &DaemonClient,
     instance: Option<&str>,
@@ -581,6 +640,23 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
+    let (auto_wake, allow_foreign_wake) = client
+        .get("/owner/harnesses")
+        .await
+        .ok()
+        .and_then(|v| {
+            v["harnesses"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|h| h["label"].as_str() == Some(label))
+                    .map(|h| {
+                        (
+                            h["auto_wake"].as_bool().unwrap_or(false),
+                            h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                        )
+                    })
+            })
+        })
+        .unwrap_or((false, false));
     enrol(
         client,
         instance,
@@ -589,11 +665,94 @@ pub async fn renew(
         Some(&prev.bin),
         prev.cwd.as_deref(),
         ttl_days,
-        true,
-        false,
+        auto_wake,
+        allow_foreign_wake,
         &prev.scopes,
     )
-    .await
+    .await?;
+    if prev.token_id > 0 {
+        let _ = client
+            .delete(&format!("/owner/riders/{}", prev.token_id))
+            .await;
+    }
+    Ok(())
+}
+
+/// `x0x harness list` — list local harnesses registered with x0xd's supervisor (`GET /owner/harnesses`).
+pub async fn list(client: &DaemonClient) -> Result<()> {
+    let resp = client.get("/owner/harnesses").await?;
+    crate::cli::print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x harness ack --as <label> [--up-to <id>] [--msg-id <id>...]`
+pub async fn ack(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    label: &str,
+    up_to_id: Option<u64>,
+    msg_ids: &[String],
+    format: OutputFormat,
+) -> Result<()> {
+    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let resp = rc
+        .post_json(
+            "/rider/inbox/ack",
+            &serde_json::json!({
+                "up_to_id": up_to_id,
+                "msg_ids": msg_ids,
+            }),
+        )
+        .await?;
+    crate::cli::print_value(format, &resp);
+    Ok(())
+}
+
+/// `x0x harness status --as <label> <idle|busy|error>`
+pub async fn status(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    label: &str,
+    state: &str,
+    format: OutputFormat,
+) -> Result<()> {
+    let mut rc = RiderClient::open(instance, api_override, label)?;
+    let resp = rc
+        .post_json("/rider/status", &serde_json::json!({ "state": state }))
+        .await?;
+    crate::cli::print_value(format, &resp);
+    Ok(())
+}
+
+/// `x0x harness events --as <label> [--after-id <id>]` — tail `/rider/events` SSE stream.
+pub async fn events(
+    instance: Option<&str>,
+    api_override: Option<&str>,
+    label: &str,
+    after_id: Option<u64>,
+) -> Result<()> {
+    let mut rc = RiderClient::open(instance, api_override, label)?;
+    rc.maybe_auto_refresh().await?;
+    let mut url = format!("{}/rider/events", rc.base_url);
+    if let Some(after) = after_id {
+        url.push_str(&format!("?after_id={after}"));
+    }
+    let mut resp = rc
+        .http
+        .get(url)
+        .bearer_auth(&rc.token)
+        .send()
+        .await
+        .context("GET /rider/events failed")?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("GET /rider/events returned {status}: {text}");
+    }
+    while let Some(chunk) = resp.chunk().await? {
+        print!("{}", String::from_utf8_lossy(&chunk));
+    }
+    Ok(())
 }
 
 /// `x0x harness remove <label>` — unregister from supervisor and revoke token family.
@@ -913,7 +1072,7 @@ pub fn format_inbox_output(
             .map(String::as_str)
             .unwrap_or(sender_sub);
         let trust_tag = if it["same_owner"].as_bool() == Some(true) {
-            "owner"
+            "same-owner-agent"
         } else {
             "FOREIGN/UNTRUSTED"
         };
@@ -921,7 +1080,8 @@ pub fn format_inbox_output(
             .as_str()
             .and_then(|b| BASE64.decode(b).ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .replace(['\r', '\n'], " ");
         lines.push(format!("- [{trust_tag}] {sender_name}: {body}"));
     }
     lines.push(format!(
@@ -1051,8 +1211,14 @@ pub fn merge_hook_json(
 
 fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u64) -> Result<()> {
     let existing: serde_json::Value = if path.exists() {
-        let raw = std::fs::read_to_string(path)?;
-        serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "refusing to overwrite unparseable JSON config {}",
+                path.display()
+            )
+        })?
     } else {
         serde_json::json!({})
     };
@@ -1064,7 +1230,9 @@ fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u
         std::fs::create_dir_all(parent)?;
     }
     let bytes = serde_json::to_vec_pretty(&updated)?;
-    std::fs::write(path, bytes)?;
+    let tmp = path.with_extension("x0x-tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

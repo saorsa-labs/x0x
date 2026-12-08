@@ -33,6 +33,13 @@ const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
 const MAX_AUTO_REPLY_CHARS: usize = 4_000;
+/// Closed allowlist of bare harness executable names so `POST /owner/harnesses`
+/// never becomes arbitrary binary execution outside the exec ACL.
+const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
+
+fn validate_harness_bin(bin: &str) -> bool {
+    ALLOWED_HARNESS_BINS.contains(&bin)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct LocalHarnessEntry {
@@ -317,20 +324,38 @@ pub(super) fn spawn_harness_supervisor(
                     let row_id_u64 = u64::try_from(row.id).unwrap_or(0);
                     tokio::spawn(async move {
                         tokio::time::sleep(Duration::from_secs(entry_c.wake_delay_secs)).await;
-                        if state_c
-                            .rider_inbox
-                            .get_cursor(&entry_c.sub_agent_id)
-                            .unwrap_or(0)
-                            >= row_id_u64
-                        {
-                            return;
-                        }
-                        let acquired = reg_c
-                            .lock()
-                            .await
-                            .try_acquire_wake(&entry_c, unix_now_secs());
-                        if !acquired {
-                            return;
+                        // Retry briefly if another wake for this harness is already active so
+                        // mentions arriving mid-wake are not silently dropped.
+                        let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+                        loop {
+                            let inbox = Arc::clone(&state_c.rider_inbox);
+                            let sub = entry_c.sub_agent_id.clone();
+                            let cur = tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                                .unwrap_or(0);
+                            if cur >= row_id_u64 {
+                                return;
+                            }
+                            let acquired = {
+                                let mut reg = reg_c.lock().await;
+                                if reg.active.contains(&entry_c.label) {
+                                    None
+                                } else {
+                                    Some(reg.try_acquire_wake(&entry_c, unix_now_secs()))
+                                }
+                            };
+                            match acquired {
+                                Some(true) => break,
+                                Some(false) => return,
+                                None => {
+                                    if tokio::time::Instant::now() >= deadline {
+                                        return;
+                                    }
+                                    tokio::time::sleep(Duration::from_secs(5)).await;
+                                }
+                            }
                         }
                         execute_headless_wake(
                             &state_c,
@@ -381,6 +406,10 @@ async fn execute_headless_wake(
     body: &str,
     same_owner: bool,
 ) {
+    if !validate_harness_bin(&entry.bin) {
+        tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
+        return;
+    }
     let prompt = build_wake_prompt(&entry.label, sender_label, body, same_owner);
     let mut cmd = tokio::process::Command::new(&entry.bin);
     cmd.arg("-p")
@@ -390,25 +419,27 @@ async fn execute_headless_wake(
         .env_remove("CLAUDE_CODE_ENTRYPOINT")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     if let Some(ref cwd) = entry.cwd {
         if Path::new(cwd).is_dir() {
             cmd.current_dir(cwd);
         }
     }
 
-    let output =
-        match tokio::time::timeout(Duration::from_secs(WAKE_TIMEOUT_SECS), cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                tracing::warn!(harness = %entry.label, "bundled harness wake spawn failed: {e}");
-                return;
-            }
-            Err(_) => {
-                tracing::warn!(harness = %entry.label, "bundled harness wake timed out");
-                return;
-            }
-        };
+    let output = match tokio::time::timeout(Duration::from_secs(WAKE_TIMEOUT_SECS), cmd.output())
+        .await
+    {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            tracing::warn!(harness = %entry.label, "bundled harness wake spawn failed: {e}");
+            return;
+        }
+        Err(_) => {
+            tracing::warn!(harness = %entry.label, "bundled harness wake timed out (child killed)");
+            return;
+        }
+    };
 
     let mut reply = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if reply.is_empty() {
@@ -423,29 +454,46 @@ async fn execute_headless_wake(
         reply = truncated;
     }
 
-    let inbox = Arc::clone(&state.rider_inbox);
-    let sub = entry.sub_agent_id.clone();
-    let now_ms = x0x::dm::now_unix_ms();
-    let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
-
-    // Invoke `x0x harness send --as <label> --auto <sender> <reply>` using the
-    // sibling `x0x` binary so the harness's own rider token posts the reply.
+    // Invoke `x0x harness send --as <label> --auto -- <sender> <reply>` BEFORE
+    // acking so a send failure never silently drops the reply, and `--` stops
+    // replies starting with `-` from being parsed as clap flags.
     let x0x_bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("x0x")))
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("x0x"));
-    let _ = tokio::process::Command::new(x0x_bin)
+    match tokio::process::Command::new(x0x_bin)
         .arg("harness")
         .arg("send")
         .arg("--as")
         .arg(&entry.label)
         .arg("--auto")
+        .arg("--")
         .arg(sender_label)
         .arg(&reply)
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
-        .await;
+        .await
+    {
+        Ok(out) if out.status.success() => {
+            let inbox = Arc::clone(&state.rider_inbox);
+            let sub = entry.sub_agent_id.clone();
+            let now_ms = x0x::dm::now_unix_ms();
+            let _ =
+                tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
+        }
+        Ok(out) => {
+            tracing::warn!(
+                harness = %entry.label,
+                code = ?out.status.code(),
+                "bundled harness auto-reply send failed; leaving row unacked"
+            );
+        }
+        Err(e) => {
+            tracing::warn!(harness = %entry.label, "failed to invoke x0x harness send: {e}");
+        }
+    }
 }
 
 /// Publish this machine's enrolled harnesses into Owner Sync (protocol 5,
@@ -587,10 +635,13 @@ pub(super) async fn owner_harnesses_register(
     if crate::server::parse_agent_id_hex(&entry.sub_agent_id).is_err() {
         return api_error(StatusCode::BAD_REQUEST, "invalid sub_agent_id");
     }
-    if entry.bin.trim().is_empty() {
+    if !validate_harness_bin(&entry.bin) {
         return api_error(
             StatusCode::BAD_REQUEST,
-            "harness binary name cannot be empty",
+            format!(
+                "harness bin must be one of the allowlisted bare names: {:?}",
+                ALLOWED_HARNESS_BINS
+            ),
         );
     }
     if let Err(e) = state
@@ -627,7 +678,8 @@ pub(super) async fn owner_harnesses_remove(
             "owner-admin endpoints require the durable API token",
         );
     }
-    match state.harness_registry.lock().await.remove(&label).await {
+    let removed = state.harness_registry.lock().await.remove(&label).await;
+    match removed {
         Ok(true) => {
             publish_harness_directory_to_sync(&state).await;
             (

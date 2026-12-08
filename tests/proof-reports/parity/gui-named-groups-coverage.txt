@@ -1,4 +1,4 @@
-# GUI named-groups parity report — 45 endpoints total
+# GUI named-groups parity report — 46 endpoints total
   WIRED     POST /groups
   WIRED     GET /groups
   WIRED     GET /groups/:id
@@ -41,8 +41,9 @@
   WIRED     GET /groups/cards/:id
   WIRED     POST /groups/cards/import
   WIRED     POST /groups/:id/secure/encrypt
+  DEFERRED  POST /groups/:id/secure/send  // rider/harness encrypted group send; exposed via CLI + MCP + REST, GUI composer wiring deferred
   WIRED     POST /groups/:id/secure/decrypt
   DEFERRED  POST /groups/:id/secure/reseal  // secure-plane primitive; server-side rekey on approve/ban
   DEFERRED  POST /groups/secure/open-envelope  // adversarial test endpoint, not a user-facing action
 
-Coverage: 33/45 wired; 12 deferred; 0 missing
+Coverage: 33/46 wired; 13 deferred; 0 missing

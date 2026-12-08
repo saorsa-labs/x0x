@@ -28015,7 +28015,7 @@ impl TaskListHandle {
                     state: task.current_state(),
                     assignee: task.assignee().copied(),
                     owner: None,
-                    owner_agent: task.owner_agent(),
+                    owner_agent: list.owner_agent(task.id()).unwrap_or(*task.created_by()),
                     priority: task.priority(),
                     claimed_by: claim.map(|(agent, _)| agent),
                     claimed_at: claim.map(|(_, ts)| ts),
