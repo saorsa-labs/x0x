@@ -17,7 +17,7 @@
 use crate::crdt::{
     merge_ownership_chains, sign_ownership_transfer, transfer_link_hash, validate_ownership_chain,
     validate_ownership_chain_unanchored, CrdtError, Result, TaskId, TaskItem, TaskListDelta,
-    TaskOwnershipTransfer, MAX_OWNERSHIP_TRANSFERS,
+    TaskOwnershipTransfer, TransferMembershipProof, MAX_OWNERSHIP_TRANSFERS,
 };
 use crate::identity::AgentId;
 use saorsa_gossip_crdt_sync::{LwwRegister, OrSet};
@@ -144,12 +144,15 @@ pub struct TaskList {
     #[serde(skip, default)]
     ownership_transfers: HashMap<TaskId, Vec<TaskOwnershipTransfer>>,
 
-    /// Bounded FIFO-evicting in-memory hold for cryptographically verified
-    /// ownership chains that arrived over `{topic}/ownership` before the task's
-    /// add delta landed on `{topic}`. Up to `MAX_PENDING_CHAINS_PER_TASK`
-    /// distinct-root candidates are retained per task so a wrong-root message
-    /// cannot squat or block the real `created_by`-rooted chain; oldest task
-    /// entries are evicted FIFO once `MAX_PENDING_OWNERSHIP_CHAINS` is reached.
+    /// Bounded in-memory hold for cryptographically verified ownership chains
+    /// that arrived over `{topic}/ownership` before the task's add delta landed
+    /// on `{topic}`. Up to `MAX_PENDING_CHAINS_PER_TASK` distinct-root
+    /// candidates are retained per task so a wrong-root message cannot squat or
+    /// block the real `created_by`-rooted chain; per-task candidates are kept
+    /// by deterministic content rank (issue #2300: proven hops, then distinct
+    /// signers, then root/head bytes) rather than arrival order, so the held
+    /// set is arrival-order independent. Oldest task entries are evicted FIFO
+    /// once `MAX_PENDING_OWNERSHIP_CHAINS` distinct tasks is reached.
     #[serde(skip, default)]
     pending_ownership: HashMap<TaskId, Vec<Vec<TaskOwnershipTransfer>>>,
 
@@ -642,10 +645,33 @@ impl TaskList {
                 {
                     *existing = merge_ownership_chains(&scope, &task_id, root, existing, &valid);
                 } else {
-                    if candidates.len() >= MAX_PENDING_CHAINS_PER_TASK {
-                        candidates.remove(0);
-                    }
                     candidates.push(valid);
+                    if candidates.len() > MAX_PENDING_CHAINS_PER_TASK {
+                        // Deterministic content-keyed retention (issue #2300):
+                        // keep the strongest candidates regardless of arrival
+                        // order — unlike FIFO, an unrostered flooder cannot
+                        // push out a stronger (e.g. membership-proven) chain
+                        // by arriving later.
+                        let rank = |c: &Vec<TaskOwnershipTransfer>| {
+                            let (proven, signers) = crate::crdt::provenance::chain_rank(c);
+                            let root_bytes = c
+                                .first()
+                                .map(|t| *t.from_agent.as_bytes())
+                                .unwrap_or([0u8; 32]);
+                            let head = c
+                                .last()
+                                .map(|t| transfer_link_hash(&scope, &task_id, t))
+                                .unwrap_or([0u8; 32]);
+                            (
+                                std::cmp::Reverse(proven),
+                                std::cmp::Reverse(signers),
+                                root_bytes,
+                                head,
+                            )
+                        };
+                        candidates.sort_by_key(rank);
+                        candidates.truncate(MAX_PENDING_CHAINS_PER_TASK);
+                    }
                 }
             }
         }
@@ -703,18 +729,25 @@ impl TaskList {
     /// Transfer ownership of a task to `to_agent`, signed by the current
     /// `owner_agent` (ADR-0040).
     ///
+    /// When `membership_proof` is `Some`, the hop is signed under the v3
+    /// domain with the proof digest bound in (issue #2300), so pure CRDT
+    /// validation on every replica can verify both ends of the hop were
+    /// `Active` group members at the proof's committed epoch.
+    ///
     /// # Errors
     ///
     /// Returns [`CrdtError::TaskNotFound`] if the task does not exist or
     /// [`CrdtError::Gossip`] if `signing` is not the current `owner_agent`,
     /// `to_agent` equals the current owner or is not an authorized group member,
-    /// the transfer cap is reached, or timestamp is non-monotonic.
+    /// the transfer cap is reached, the membership proof fails verification,
+    /// or timestamp is non-monotonic.
     pub fn transfer_task_ownership(
         &mut self,
         task_id: &TaskId,
         to_agent: AgentId,
         transferred_at_ms: u64,
         signing: &crate::gossip::SigningContext,
+        membership_proof: Option<TransferMembershipProof>,
     ) -> Result<()> {
         if let Some(roster) = &self.authorized_agents {
             if !roster.contains(&to_agent) {
@@ -766,6 +799,7 @@ impl TaskList {
             current_owner,
             to_agent,
             transferred_at_ms,
+            membership_proof,
         )?;
         let mut candidate = existing.to_vec();
         candidate.push(transfer);
@@ -1069,6 +1103,63 @@ mod tests {
             1000,
         );
         TaskItem::new(task_id, metadata, peer)
+    }
+
+    /// Issue #2300: the per-task pending-candidate hold must retain the same
+    /// set of chains regardless of arrival order (the old FIFO
+    /// `candidates.remove(0)` let an unrostered flooder evict the real
+    /// `created_by`-rooted chain by arriving after it).
+    #[test]
+    fn pending_candidate_retention_is_arrival_order_independent() {
+        let id = list_id(7);
+        let task_id = TaskId::from_bytes([0x77; 32]);
+
+        // Six distinct-root single-hop candidate chains for a task whose add
+        // delta has not arrived yet.
+        let mut roots: Vec<(AgentId, crate::gossip::SigningContext)> =
+            (0..6).map(signing_for).collect();
+        roots.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        let (real_creator, _) = &roots[0]; // smallest root: retained by rank
+        let real_creator = *real_creator;
+        let (recipient, _) = signing_for(99);
+        let chains: Vec<Vec<TaskOwnershipTransfer>> = roots
+            .iter()
+            .map(|(aid, signing)| {
+                vec![crate::crdt::sign_ownership_transfer(
+                    signing, &id, &task_id, 1, [0u8; 32], *aid, recipient, 1_000, None,
+                )
+                .expect("sign candidate hop")]
+            })
+            .collect();
+
+        let feed = |order: &[usize]| -> Option<Vec<TaskOwnershipTransfer>> {
+            let mut list = TaskList::new(id, "L".to_string(), peer(1));
+            for &i in order {
+                list.merge_remote_ownership_chains(vec![(task_id, chains[i].clone())]);
+            }
+            // The task arrives; pending candidates drain against its creator.
+            let task = TaskItem::new(
+                task_id,
+                TaskMetadata::new("t", "d", 128, real_creator, 1_000),
+                peer(1),
+            );
+            list.delta_upsert_task(task, peer(1), 1).expect("upsert");
+            list.ownership_transfers_map().get(&task_id).cloned()
+        };
+
+        let forward = feed(&[0, 1, 2, 3, 4, 5]);
+        let reverse = feed(&[5, 4, 3, 2, 1, 0]);
+        let shuffled = feed(&[3, 0, 5, 1, 4, 2]);
+        assert_eq!(forward, reverse, "retained set must not depend on order");
+        assert_eq!(forward, shuffled, "retained set must not depend on order");
+        assert_eq!(
+            forward
+                .as_ref()
+                .and_then(|c| c.first())
+                .map(|t| t.from_agent),
+            Some(real_creator),
+            "the created_by-rooted chain must survive flooding in every order"
+        );
     }
 
     #[test]

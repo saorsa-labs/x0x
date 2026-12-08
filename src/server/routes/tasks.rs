@@ -263,6 +263,54 @@ async fn active_group_members(
     Some(active_members_of(info))
 }
 
+/// Build the issue #2300 signed group-epoch membership proof for a local
+/// ownership transfer, when this node can: the list is group-scoped, the
+/// group resolves, and a retained commit exists whose roster projection
+/// re-derives its signed root, whose committer is an Active `Owner`/`Admin`
+/// in that same roster, and which holds both `from` and `to` as Active
+/// members. The newest qualifying retained commit wins. Returns `None`
+/// otherwise — the hop then signs the v2 domain exactly as before, so plain
+/// lists, unresolved groups, alias-spelled topics and legacy groups with no
+/// retained log keep working.
+async fn build_transfer_membership_proof(
+    state: &Arc<AppState>,
+    id: &str,
+    from: &x0x::identity::AgentId,
+    to: &x0x::identity::AgentId,
+) -> Option<x0x::crdt::TransferMembershipProof> {
+    let scoped = parse_group_scoped_task_list_id(id)?;
+    if scoped.is_malformed() {
+        return None;
+    }
+    let scope = x0x::crdt::TaskListId::from_topic(id);
+    let groups = state.named_groups.read().await;
+    let (_, info) = crate::server::resolve_group_entry_locked(&groups, &scoped.group_id)?;
+    let mut retained: Vec<&x0x::groups::RetainedCommit> = info.commit_log.iter().collect();
+    retained.sort_by_key(|rc| std::cmp::Reverse(rc.commit.revision));
+    for rc in retained {
+        // Digest-only roster: certificate bytes are not hashed into the
+        // signed root and would bloat every hop on the wire.
+        let roster: std::collections::BTreeMap<_, _> = rc
+            .roster
+            .iter()
+            .map(|(member_id, snap)| {
+                let mut snap = snap.clone();
+                snap.certificate = None;
+                (member_id.clone(), snap)
+            })
+            .collect();
+        let proof = x0x::crdt::TransferMembershipProof {
+            topic: id.to_string(),
+            commit: rc.commit.clone(),
+            roster,
+        };
+        if x0x::crdt::verify_transfer_membership_proof(&scope, &proof, from, to) {
+            return Some(proof);
+        }
+    }
+    None
+}
+
 /// The active members of one already-resolved record, as CRDT writer
 /// identities. Split out so the roster read and the ADR-0067 token read in
 /// [`TaskQuarantineIngestGate::with_pinned_roster`] happen under ONE guard
@@ -1726,8 +1774,14 @@ pub(in crate::server) async fn update_task(
                 Ok(a) => a,
                 Err(e) => return bad_request(e),
             };
+            // Issue #2300: bind a signed group-epoch membership proof into the
+            // hop when this node can produce one; `None` falls back to a v2
+            // hop (plain lists, unresolved groups, no qualifying commit).
+            let membership_proof =
+                build_transfer_membership_proof(&state, &id, &state.agent.agent_id(), &to_agent)
+                    .await;
             handle
-                .transfer_task_ownership_versioned(task_id, to_agent, expected)
+                .transfer_task_ownership_versioned(task_id, to_agent, expected, membership_proof)
                 .await
         }
         _ => {

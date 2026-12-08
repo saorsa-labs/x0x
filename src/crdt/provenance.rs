@@ -39,9 +39,142 @@ pub const COMPLETE_DOMAIN: &[u8] = b"x0x.task.complete.v2";
 /// `prev_hash` to hash-chain each hop to its exact predecessor).
 pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v2";
 
+/// Domain separator for v3 ownership-transfer hops that embed a signed
+/// historical group-epoch membership proof (issue #2300). The proof digest is
+/// appended to the canonical signed bytes, so a relay cannot strip or swap a
+/// hop's proof without breaking its ML-DSA-65 signature. Hops without a proof
+/// keep signing under [`OWNERSHIP_TRANSFER_DOMAIN`], so existing v2 chains and
+/// non-group lists are unaffected.
+pub const OWNERSHIP_TRANSFER_DOMAIN_V3: &[u8] = b"x0x.task.transfer.v3";
+
+/// Domain separator for [`transfer_membership_proof_digest`].
+pub const TRANSFER_MEMBERSHIP_PROOF_DOMAIN: &[u8] = b"x0x.task.transfer.proof.v1";
+
+/// Upper bound on roster entries one hop's membership proof may carry. Bounds
+/// wire-frame size and verification cost; enforced at signing AND at
+/// verification, so an oversized proof fails closed everywhere.
+pub const MAX_PROOF_ROSTER_ENTRIES: usize = 128;
+
 /// Maximum length of an ownership transfer chain for a single task (bounds
 /// memory and signature verification cost).
 pub const MAX_OWNERSHIP_TRANSFERS: usize = 64;
+
+/// Signed historical group-epoch membership proof embedded in a v3 ownership
+/// transfer hop (issue #2300).
+///
+/// Verification ([`verify_transfer_membership_proof`]) is a pure function of
+/// `(scope, proof, from_agent, to_agent)`:
+///
+/// 1. `TaskListId::from_topic(topic) == scope` binds the proof to this exact
+///    list, and the `x0x.group.<group_id>.symphony.<list_id>` topic shape
+///    binds `commit.group_id` to the group that owns the list — so an admin of
+///    some OTHER group cannot mint a roster containing sybils and replay it
+///    here.
+/// 2. `commit.verify_structure()` checks the ML-DSA-65 signature and the
+///    state-hash consistency of the embedded [`crate::groups::GroupStateCommit`].
+/// 3. The digest-only roster projection must re-derive `commit.roster_root`
+///    (the root is covered by the signed state hash).
+/// 4. `commit.committed_by` must be an `Active` `Owner`/`Admin` in the
+///    embedded roster itself, and both `from_agent` and `to_agent` must be
+///    `Active` members at that committed epoch.
+///
+/// No mutable current membership is consulted, so chain validity stays a pure
+/// join-semilattice input and replicas converge across cold joins, restarts,
+/// and membership churn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferMembershipProof {
+    /// Full task-list topic string (`x0x.group.<group_id>.symphony.<list_id>`).
+    pub topic: String,
+    /// Signed group state commit at the membership epoch the hop was signed in.
+    pub commit: crate::groups::GroupStateCommit,
+    /// Digest-only roster projection re-deriving `commit.roster_root`.
+    pub roster: std::collections::BTreeMap<String, crate::groups::RosterMemberSnapshot>,
+}
+
+impl std::hash::Hash for TransferMembershipProof {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write(&transfer_membership_proof_digest(self));
+    }
+}
+
+fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u32).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// BLAKE3 digest binding a [`TransferMembershipProof`] into a v3 hop's signed
+/// bytes. Covers the topic and the commit's `state_hash` (which covers
+/// `group_id`, `revision` and `roster_root`, and the roster through the root),
+/// plus the commit's signer and signature so the exact signed commit instance
+/// is pinned, not merely its state.
+#[must_use]
+pub fn transfer_membership_proof_digest(proof: &TransferMembershipProof) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(TRANSFER_MEMBERSHIP_PROOF_DOMAIN);
+    update_len_prefixed(&mut h, proof.topic.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.state_hash.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.committed_by.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.signer_public_key.as_bytes());
+    update_len_prefixed(&mut h, proof.commit.signature.as_bytes());
+    *h.finalize().as_bytes()
+}
+
+/// Parse the `<group_id>` out of a group-scoped task-list topic
+/// (`x0x.group.<group_id>.symphony.<list_id>`). Mirrors the server-side
+/// parser: the group id is a single dot-free segment.
+#[must_use]
+fn group_id_of_task_topic(topic: &str) -> Option<&str> {
+    let rest = topic.strip_prefix("x0x.group.")?;
+    let (group_id, list_id) = rest.split_once(".symphony.")?;
+    if group_id.is_empty() || list_id.is_empty() || group_id.contains('.') {
+        return None;
+    }
+    Some(group_id)
+}
+
+/// Verify a [`TransferMembershipProof`] for one hop. Pure function of its
+/// arguments — see the type-level docs for the exact checks. Never panics.
+#[must_use]
+pub fn verify_transfer_membership_proof(
+    scope: &TaskListId,
+    proof: &TransferMembershipProof,
+    from_agent: &AgentId,
+    to_agent: &AgentId,
+) -> bool {
+    use crate::groups::{GroupMemberState, GroupRole};
+    if proof.roster.len() > MAX_PROOF_ROSTER_ENTRIES {
+        return false;
+    }
+    if TaskListId::from_topic(&proof.topic) != *scope {
+        return false;
+    }
+    let Some(group_id) = group_id_of_task_topic(&proof.topic) else {
+        return false;
+    };
+    if group_id != proof.commit.group_id {
+        return false;
+    }
+    if proof.commit.verify_structure().is_err() {
+        return false;
+    }
+    if crate::groups::roster_root_of_projection(&proof.roster) != proof.commit.roster_root {
+        return false;
+    }
+    let committer_authorized = proof
+        .roster
+        .get(&proof.commit.committed_by)
+        .is_some_and(|s| {
+            s.state == GroupMemberState::Active
+                && matches!(s.role, GroupRole::Owner | GroupRole::Admin)
+        });
+    let is_active = |agent: &AgentId| {
+        proof
+            .roster
+            .get(&hex::encode(agent.as_bytes()))
+            .is_some_and(|s| s.state == GroupMemberState::Active)
+    };
+    committer_authorized && is_active(from_agent) && is_active(to_agent)
+}
 
 /// Signed ownership transfer record (ADR-0040): the current `owner_agent`
 /// signs a monotonic `seq` chained via `prev_hash` handing ownership of
@@ -60,8 +193,15 @@ pub struct TaskOwnershipTransfer {
     pub transferred_at_ms: u64,
     /// ML-DSA-65 public key bytes whose hash equals `from_agent`.
     pub signer_public_key: Vec<u8>,
-    /// ML-DSA-65 signature over [`canonical_transfer_bytes`].
+    /// ML-DSA-65 signature over this hop's canonical bytes
+    /// ([`canonical_transfer_bytes`] for a v2 hop, [`canonical_transfer_bytes_v3`]
+    /// for a hop carrying a membership proof).
     pub signature: Vec<u8>,
+    /// Signed group-epoch membership proof for this hop (issue #2300). `None`
+    /// on v2 hops and on lists not scoped to a group. Its digest is inside the
+    /// signed bytes when present.
+    #[serde(default)]
+    pub membership_proof: Option<TransferMembershipProof>,
 }
 
 /// Canonical signed bytes for a [`TaskOwnershipTransfer`].
@@ -88,8 +228,71 @@ pub fn canonical_transfer_bytes(
     out
 }
 
+/// Canonical signed bytes for a v3 [`TaskOwnershipTransfer`] hop carrying a
+/// membership proof: the v2 layout under [`OWNERSHIP_TRANSFER_DOMAIN_V3`] with
+/// the 32-byte [`transfer_membership_proof_digest`] appended.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn canonical_transfer_bytes_v3(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    seq: u64,
+    prev_hash: &[u8; 32],
+    from_agent: &AgentId,
+    to_agent: &AgentId,
+    transferred_at_ms: u64,
+    proof_digest: &[u8; 32],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        OWNERSHIP_TRANSFER_DOMAIN_V3.len() + 32 + 32 + 8 + 32 + 32 + 32 + 8 + 32,
+    );
+    out.extend_from_slice(OWNERSHIP_TRANSFER_DOMAIN_V3);
+    out.extend_from_slice(scope.as_bytes());
+    out.extend_from_slice(task_id.as_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(prev_hash);
+    out.extend_from_slice(from_agent.as_bytes());
+    out.extend_from_slice(to_agent.as_bytes());
+    out.extend_from_slice(&transferred_at_ms.to_be_bytes());
+    out.extend_from_slice(proof_digest);
+    out
+}
+
+/// The bytes a hop's signature covers: v2 canonical bytes for a hop without a
+/// proof, v3 canonical bytes (proof digest appended) for a hop with one.
+#[must_use]
+fn hop_signable_bytes(
+    scope: &TaskListId,
+    task_id: &TaskId,
+    transfer: &TaskOwnershipTransfer,
+) -> Vec<u8> {
+    match &transfer.membership_proof {
+        None => canonical_transfer_bytes(
+            scope,
+            task_id,
+            transfer.seq,
+            &transfer.prev_hash,
+            &transfer.from_agent,
+            &transfer.to_agent,
+            transfer.transferred_at_ms,
+        ),
+        Some(proof) => canonical_transfer_bytes_v3(
+            scope,
+            task_id,
+            transfer.seq,
+            &transfer.prev_hash,
+            &transfer.from_agent,
+            &transfer.to_agent,
+            transfer.transferred_at_ms,
+            &transfer_membership_proof_digest(proof),
+        ),
+    }
+}
+
 /// Cryptographic link hash binding a successor [`TaskOwnershipTransfer`] to its
-/// exact predecessor (`blake3(canonical_transfer_bytes || signature)`).
+/// exact predecessor (`blake3(hop signable bytes || signature)`). A v2 hop
+/// hashes exactly as before this field existed, so existing chains keep their
+/// link hashes.
 #[must_use]
 pub fn transfer_link_hash(
     scope: &TaskListId,
@@ -97,25 +300,23 @@ pub fn transfer_link_hash(
     transfer: &TaskOwnershipTransfer,
 ) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(&canonical_transfer_bytes(
-        scope,
-        task_id,
-        transfer.seq,
-        &transfer.prev_hash,
-        &transfer.from_agent,
-        &transfer.to_agent,
-        transfer.transferred_at_ms,
-    ));
+    hasher.update(&hop_signable_bytes(scope, task_id, transfer));
     hasher.update(&transfer.signature);
     *hasher.finalize().as_bytes()
 }
 
 /// Sign a [`TaskOwnershipTransfer`] using the current owner's [`SigningContext`].
 ///
+/// When `membership_proof` is `Some`, the hop signs the v3 canonical bytes
+/// with the proof digest bound in; the proof is verified against
+/// `(scope, from_agent, to_agent)` before signing so an invalid proof can
+/// never be minted locally.
+///
 /// # Errors
 ///
 /// Returns [`CrdtError::Gossip`] if `signing.agent_id` differs from
-/// `from_agent` or ML-DSA signing fails.
+/// `from_agent`, the membership proof fails verification, or ML-DSA signing
+/// fails.
 #[allow(clippy::too_many_arguments)]
 pub fn sign_ownership_transfer(
     signing: &SigningContext,
@@ -126,33 +327,35 @@ pub fn sign_ownership_transfer(
     from_agent: AgentId,
     to_agent: AgentId,
     transferred_at_ms: u64,
+    membership_proof: Option<TransferMembershipProof>,
 ) -> Result<TaskOwnershipTransfer> {
     if signing.agent_id != from_agent {
         return Err(CrdtError::Gossip(
             "only the current task owner can sign an ownership transfer".to_string(),
         ));
     }
-    let bytes = canonical_transfer_bytes(
-        scope,
-        task_id,
-        seq,
-        &prev_hash,
-        &from_agent,
-        &to_agent,
-        transferred_at_ms,
-    );
-    let sig = signing
-        .sign(&bytes)
-        .map_err(|e| CrdtError::Gossip(format!("task ownership transfer sign failed: {e}")))?;
-    Ok(TaskOwnershipTransfer {
+    if let Some(proof) = &membership_proof {
+        if !verify_transfer_membership_proof(scope, proof, &from_agent, &to_agent) {
+            return Err(CrdtError::Gossip(
+                "transfer membership proof failed verification at signing".to_string(),
+            ));
+        }
+    }
+    let mut transfer = TaskOwnershipTransfer {
         seq,
         prev_hash,
         from_agent,
         to_agent,
         transferred_at_ms,
         signer_public_key: signing.public_key_bytes.clone(),
-        signature: sig,
-    })
+        signature: Vec::new(),
+        membership_proof,
+    };
+    let bytes = hop_signable_bytes(scope, task_id, &transfer);
+    transfer.signature = signing
+        .sign(&bytes)
+        .map_err(|e| CrdtError::Gossip(format!("task ownership transfer sign failed: {e}")))?;
+    Ok(transfer)
 }
 
 /// Verify a [`TaskOwnershipTransfer`] against `expected_from_agent`,
@@ -168,6 +371,12 @@ pub fn verify_ownership_transfer(
     if transfer.from_agent != *expected_from_agent || transfer.prev_hash != *expected_prev_hash {
         return false;
     }
+    if let Some(proof) = &transfer.membership_proof {
+        if !verify_transfer_membership_proof(scope, proof, &transfer.from_agent, &transfer.to_agent)
+        {
+            return false;
+        }
+    }
     let Ok(pk) = MlDsaPublicKey::from_bytes(&transfer.signer_public_key) else {
         return false;
     };
@@ -177,15 +386,7 @@ pub fn verify_ownership_transfer(
     let Ok(sig) = MlDsaSignature::from_bytes(&transfer.signature) else {
         return false;
     };
-    let bytes = canonical_transfer_bytes(
-        scope,
-        task_id,
-        transfer.seq,
-        &transfer.prev_hash,
-        &transfer.from_agent,
-        &transfer.to_agent,
-        transfer.transferred_at_ms,
-    );
+    let bytes = hop_signable_bytes(scope, task_id, transfer);
     verify_with_ml_dsa(&pk, &bytes, &sig).is_ok()
 }
 
@@ -253,6 +454,22 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
     seen.len()
 }
 
+fn proven_hop_count(chain: &[TaskOwnershipTransfer]) -> usize {
+    chain
+        .iter()
+        .filter(|tr| tr.membership_proof.is_some())
+        .count()
+}
+
+/// Deterministic chain strength used by merge and by the pending-candidate
+/// eviction in `TaskList`: membership-proven hops first (a sybil key that was
+/// never an admitted group member cannot appear in a proven hop), then
+/// distinct signers. Pure function of the chain contents.
+#[must_use]
+pub(crate) fn chain_rank(chain: &[TaskOwnershipTransfer]) -> (usize, usize) {
+    (proven_hop_count(chain), distinct_signer_count(chain))
+}
+
 /// Deterministically merge two ownership transfer chains into a convergent
 /// join-semilattice:
 ///
@@ -260,24 +477,30 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
 ///    [`validate_ownership_chain`] (no dependence on local state or mutable
 ///    current roster), guaranteeing commutativity, associativity, idempotency,
 ///    and full convergence across cold joins, restarts, and membership churn.
-/// 2. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
-///    once a recipient has signed an onward handoff (`A -> B -> C`, 2 distinct
-///    signers), a solo non-sybil former owner `A` (1 signer) cannot roll back
-///    the chain by key-grinding `to_agent` or backdating `A -> X`.
-/// 3. At equal distinct-signer count, chains are ordered lexicographically by
+/// 2. Higher membership-proven hop count strictly wins (issue #2300): a v3 hop
+///    carries a signed group-epoch membership proof binding BOTH `from_agent`
+///    and `to_agent` to `Active` seats at a committed epoch, so an offline
+///    sybil key (`A -> S1 -> S2 -> X`) can never appear in a proven hop — a
+///    settled proven chain cannot be outranked by any unproven sybil fork,
+///    however many throwaway signers it grinds.
+/// 3. At equal proven-hop count, higher distinct-signer count
+///    (`HashSet<from_agent>.len()`) strictly wins: once a recipient has signed
+///    an onward handoff (`A -> B -> C`, 2 distinct signers), a solo non-sybil
+///    former owner `A` (1 signer) cannot roll back the chain by key-grinding
+///    `to_agent` or backdating `A -> X`.
+/// 4. At equal rank, chains are ordered lexicographically by
 ///    `Reverse((to_agent, signature))` at each hop: prefix extensions always
 ///    win (`Some > None`), and true equivocations at earliest fork index `k`
 ///    resolve deterministically without timestamps or post-fork bounce length.
 ///
-/// ## Documented boundary (v0.62.0)
+/// ## Documented boundary (v0.63.0)
 ///
-/// Honest local transfers (`TaskList::transfer_task_ownership`) and gossip
-/// transport admission (`{topic}/ownership`) are gated by the live group
-/// roster. Because chains do not yet embed historical group-epoch membership
-/// proofs, a malicious active roster member generating offline sybil keys (or
-/// `k >= 2` colluding members) can still construct a higher distinct-signer
-/// fork; full sybil resistance across arbitrary membership churn requires
-/// signed epoch commitments in a future protocol revision.
+/// A proof pins membership at its signing epoch, not authority over this task:
+/// `k >= 2` colluding ACTIVE roster members can still construct a competing
+/// proven chain among themselves, and a malicious `Owner`/`Admin` can commit
+/// (and prove) rosters of their own group. Proofs eliminate the offline-sybil
+/// and non-member `to_agent` boundaries of v0.62.0; collusion among genuinely
+/// admitted members remains out of scope.
 #[must_use]
 pub fn merge_ownership_chains(
     scope: &TaskListId,
@@ -294,7 +517,7 @@ pub fn merge_ownership_chains(
     if a.is_empty() {
         return b;
     }
-    match distinct_signer_count(&a).cmp(&distinct_signer_count(&b)) {
+    match chain_rank(&a).cmp(&chain_rank(&b)) {
         std::cmp::Ordering::Greater => return a,
         std::cmp::Ordering::Less => return b,
         std::cmp::Ordering::Equal => {}
@@ -822,5 +1045,353 @@ mod tests {
             attestations.is_empty(),
             "cross-scope attestation entry is removed (not restored)"
         );
+    }
+
+    // ---- issue #2300: v3 membership-proof hops ------------------------------
+
+    use crate::groups::{GroupMemberState, GroupRole, GroupStateCommit, RosterMemberSnapshot};
+
+    const GROUP_ID: &str = "deadbeef";
+
+    fn group_topic() -> String {
+        format!("x0x.group.{GROUP_ID}.symphony.board")
+    }
+
+    fn group_scope() -> TaskListId {
+        TaskListId::from_topic(&group_topic())
+    }
+
+    fn active_snapshot(role: GroupRole) -> RosterMemberSnapshot {
+        RosterMemberSnapshot {
+            role,
+            state: GroupMemberState::Active,
+            treekem_key_package_hash: None,
+            certificate_digest: None,
+            certificate: None,
+        }
+    }
+
+    fn proof_for(
+        topic: &str,
+        group_id: &str,
+        committer: &AgentKeypair,
+        members: &[(AgentId, GroupRole)],
+    ) -> TransferMembershipProof {
+        let mut roster = BTreeMap::new();
+        for (aid, role) in members {
+            roster.insert(hex::encode(aid.as_bytes()), active_snapshot(*role));
+        }
+        let root = crate::groups::roster_root_of_projection(&roster);
+        let commit = GroupStateCommit::sign(
+            group_id.to_string(),
+            1,
+            None,
+            root,
+            "policy".to_string(),
+            "meta".to_string(),
+            None,
+            false,
+            1_000,
+            committer,
+        )
+        .unwrap();
+        TransferMembershipProof {
+            topic: topic.to_string(),
+            commit,
+            roster,
+        }
+    }
+
+    struct ProvenGroup {
+        signing_a: SigningContext,
+        id_a: AgentId,
+        signing_b: SigningContext,
+        id_b: AgentId,
+        proof: TransferMembershipProof,
+    }
+
+    fn proven_group() -> ProvenGroup {
+        let kp_a = AgentKeypair::generate().unwrap();
+        let kp_b = AgentKeypair::generate().unwrap();
+        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
+        let proof = proof_for(
+            &group_topic(),
+            GROUP_ID,
+            &kp_a,
+            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+        );
+        ProvenGroup {
+            signing_a: SigningContext::from_keypair(&kp_a),
+            id_a,
+            signing_b: SigningContext::from_keypair(&kp_b),
+            id_b,
+            proof,
+        }
+    }
+
+    #[test]
+    fn proven_hop_signs_v3_and_validates() {
+        let g = proven_group();
+        let scope = group_scope();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        assert!(verify_transfer_membership_proof(
+            &scope, &g.proof, &g.id_a, &g.id_b
+        ));
+        let hop = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let chain = validate_ownership_chain(&scope, &tid, g.id_a, std::slice::from_ref(&hop));
+        assert!(chain.is_some(), "a proven v3 hop must validate");
+    }
+
+    #[test]
+    fn stripping_or_swapping_the_proof_breaks_the_signature() {
+        let g = proven_group();
+        let scope = group_scope();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        let hop = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+
+        let mut stripped = hop.clone();
+        stripped.membership_proof = None;
+        assert!(
+            validate_ownership_chain(&scope, &tid, g.id_a, &[stripped]).is_none(),
+            "a relay stripping the proof must break the hop signature"
+        );
+
+        let mut swapped = hop;
+        let mut other = g.proof.clone();
+        other.commit.committed_at = 2_000; // different signed commit instance
+        swapped.membership_proof = Some(other);
+        assert!(
+            validate_ownership_chain(&scope, &tid, g.id_a, &[swapped]).is_none(),
+            "swapping in a different proof must break the hop signature"
+        );
+    }
+
+    #[test]
+    fn proven_chain_outranks_unproven_sybil_fork_with_more_signers() {
+        let g = proven_group();
+        let scope = group_scope();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        let honest_hop = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let honest = vec![honest_hop];
+
+        // Offline sybil fork A -> S1 -> S2 -> S3: more distinct signers, no
+        // proofs (sybils were never admitted members, so none can be proven).
+        let mut sybil = Vec::new();
+        let mut cur_owner = g.id_a;
+        let mut cur_signing = g.signing_a;
+        let mut prev_hash = [0u8; 32];
+        for seq in 1..=3u64 {
+            let next_kp = AgentKeypair::generate().unwrap();
+            let next_id = next_kp.agent_id();
+            let hop = sign_ownership_transfer(
+                &cur_signing,
+                &scope,
+                &tid,
+                seq,
+                prev_hash,
+                cur_owner,
+                next_id,
+                1_000 + seq,
+                None,
+            )
+            .unwrap();
+            prev_hash = transfer_link_hash(&scope, &tid, &hop);
+            sybil.push(hop);
+            cur_owner = next_id;
+            cur_signing = SigningContext::from_keypair(&next_kp);
+        }
+        assert!(validate_ownership_chain(&scope, &tid, g.id_a, &sybil).is_some());
+
+        let m1 = merge_ownership_chains(&scope, &tid, g.id_a, &honest, &sybil);
+        let m2 = merge_ownership_chains(&scope, &tid, g.id_a, &sybil, &honest);
+        assert_eq!(m1, honest, "proven chain must beat the unproven sybil fork");
+        assert_eq!(m1, m2, "merge must stay commutative");
+    }
+
+    #[test]
+    fn proof_rejects_non_member_endpoints_and_refuses_to_sign() {
+        let g = proven_group();
+        let scope = group_scope();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        let outsider = AgentKeypair::generate().unwrap().agent_id();
+        assert!(
+            !verify_transfer_membership_proof(&scope, &g.proof, &g.id_a, &outsider),
+            "a non-member to_agent must fail the proof"
+        );
+        assert!(
+            !verify_transfer_membership_proof(&scope, &g.proof, &outsider, &g.id_b),
+            "a non-member from_agent must fail the proof"
+        );
+        let res = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            outsider,
+            1_000,
+            Some(g.proof.clone()),
+        );
+        assert!(
+            res.is_err(),
+            "signing must refuse a proof that does not cover both endpoints"
+        );
+    }
+
+    #[test]
+    fn proof_is_bound_to_group_topic_and_scope() {
+        let g = proven_group();
+        // Same roster/commit, replayed under a topic naming a different group.
+        let mut foreign = g.proof.clone();
+        foreign.topic = "x0x.group.0badf00d.symphony.board".to_string();
+        let foreign_scope = TaskListId::from_topic(&foreign.topic);
+        assert!(
+            !verify_transfer_membership_proof(&foreign_scope, &foreign, &g.id_a, &g.id_b),
+            "commit.group_id must match the group named in the topic"
+        );
+        // Correct topic, wrong scope (a different list).
+        assert!(
+            !verify_transfer_membership_proof(
+                &TaskListId::from_topic("x0x.group.deadbeef.symphony.other"),
+                &g.proof,
+                &g.id_a,
+                &g.id_b
+            ),
+            "the proof topic must hash to the validated scope"
+        );
+        // Non-group topic shapes never verify.
+        let mut plain = g.proof.clone();
+        plain.topic = "team-sprint".to_string();
+        assert!(!verify_transfer_membership_proof(
+            &TaskListId::from_topic("team-sprint"),
+            &plain,
+            &g.id_a,
+            &g.id_b
+        ));
+    }
+
+    #[test]
+    fn proof_committer_must_be_active_admin_in_its_own_roster() {
+        let kp_a = AgentKeypair::generate().unwrap();
+        let kp_b = AgentKeypair::generate().unwrap();
+        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
+        // Commit signed by a plain Member.
+        let proof = proof_for(
+            &group_topic(),
+            GROUP_ID,
+            &kp_b,
+            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+        );
+        assert!(
+            !verify_transfer_membership_proof(&group_scope(), &proof, &id_a, &id_b),
+            "a non-admin committer must not anchor a membership proof"
+        );
+        // Commit signed by a key absent from the roster entirely.
+        let outsider = AgentKeypair::generate().unwrap();
+        let proof = proof_for(
+            &group_topic(),
+            GROUP_ID,
+            &outsider,
+            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+        );
+        assert!(!verify_transfer_membership_proof(
+            &group_scope(),
+            &proof,
+            &id_a,
+            &id_b
+        ));
+    }
+
+    #[test]
+    fn oversized_proof_roster_fails_closed() {
+        let kp_a = AgentKeypair::generate().unwrap();
+        let kp_b = AgentKeypair::generate().unwrap();
+        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
+        let mut proof = proof_for(
+            &group_topic(),
+            GROUP_ID,
+            &kp_a,
+            &[(id_a, GroupRole::Owner), (id_b, GroupRole::Member)],
+        );
+        for i in 0..=MAX_PROOF_ROSTER_ENTRIES {
+            proof
+                .roster
+                .insert(format!("{i:064x}"), active_snapshot(GroupRole::Member));
+        }
+        assert!(
+            !verify_transfer_membership_proof(&group_scope(), &proof, &id_a, &id_b),
+            "an oversized roster must fail before any crypto runs"
+        );
+    }
+
+    #[test]
+    fn mixed_chain_v2_extension_of_a_proven_prefix_validates() {
+        let g = proven_group();
+        let scope = group_scope();
+        let tid = TaskId::new("t", &g.id_a, 1);
+        let hop1 = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let back = sign_ownership_transfer(
+            &g.signing_b,
+            &scope,
+            &tid,
+            2,
+            transfer_link_hash(&scope, &tid, &hop1),
+            g.id_b,
+            g.id_a,
+            2_000,
+            None,
+        )
+        .unwrap();
+        let chain = vec![hop1, back];
+        assert!(
+            validate_ownership_chain(&scope, &tid, g.id_a, &chain).is_some(),
+            "a v2 hop may extend a proven prefix (member without group state)"
+        );
+        assert_eq!(chain_rank(&chain), (1, 2));
     }
 }

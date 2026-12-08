@@ -34,12 +34,24 @@ const STATE_SYNC_TOPIC_SUFFIX: &str = "/state-sync";
 /// groups.
 const OWNERSHIP_TOPIC_SUFFIX: &str = "/ownership";
 
-const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 2;
+// v3 (issue #2300): transfers may embed a `TransferMembershipProof`, which
+// changes the bincode layout of `TaskOwnershipTransfer`. Peers on either side
+// of the version ignore the other's frames (version check + decode failure);
+// chains re-replicate once the fleet converges, and sidecars carry local state
+// across the upgrade.
+const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 3;
 
 /// Maximum number of individual ownership transfers packed into a single
-/// bincode `OwnershipSyncFrame` (~320 KB worst case, well below the 4 MiB
-/// `MAX_LEAF_GOSSIP_FRAME_BYTES` limit).
+/// bincode `OwnershipSyncFrame`.
 const MAX_OWNERSHIP_TRANSFERS_PER_FRAME: usize = 64;
+
+/// Byte budget per encoded ownership frame. A proof-bearing hop can reach
+/// ~48 KB (ML-DSA signatures plus a capped 128-entry roster projection), so
+/// the transfer-count cap alone no longer keeps frames comfortably under the
+/// 4 MiB `MAX_LEAF_GOSSIP_FRAME_BYTES` limit; the encoder flushes a frame
+/// before this budget is crossed. One chain is never split: its worst case
+/// (64 proven hops, ~3 MB) still fits a single frame.
+const OWNERSHIP_FRAME_BYTE_BUDGET: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OwnershipSyncFrame {
@@ -55,13 +67,21 @@ fn encode_ownership_frames(
     let mut frames: Vec<Vec<u8>> = Vec::new();
     let mut batch: Vec<(TaskId, Vec<TaskOwnershipTransfer>)> = Vec::new();
     let mut batch_transfers: usize = 0;
+    let mut batch_bytes: u64 = 0;
 
     for (task_id, chain) in chains {
         if chain.is_empty() {
             continue;
         }
         let n = chain.len();
-        if !batch.is_empty() && batch_transfers + n > MAX_OWNERSHIP_TRANSFERS_PER_FRAME {
+        let entry = (task_id, chain);
+        let entry_bytes = bincode::serialized_size(&entry).map_err(|e| {
+            crate::crdt::CrdtError::Gossip(format!("failed to size ownership chain: {e}"))
+        })?;
+        if !batch.is_empty()
+            && (batch_transfers + n > MAX_OWNERSHIP_TRANSFERS_PER_FRAME
+                || batch_bytes + entry_bytes > OWNERSHIP_FRAME_BYTE_BUDGET)
+        {
             let frame = OwnershipSyncFrame {
                 version: OWNERSHIP_SYNC_FRAME_VERSION,
                 sender,
@@ -72,9 +92,11 @@ fn encode_ownership_frames(
             })?;
             frames.push(encoded);
             batch_transfers = 0;
+            batch_bytes = 0;
         }
         batch_transfers += n;
-        batch.push((task_id, chain));
+        batch_bytes += entry_bytes;
+        batch.push(entry);
     }
 
     if !batch.is_empty() {
@@ -4682,7 +4704,7 @@ mod tests {
         // Replica A transfers ownership A -> B and publishes on `{topic}/ownership`.
         let chain_ab = {
             let mut l = sync_a.write().await;
-            l.transfer_task_ownership(&task_id, agent_b_id, 2_000, &signing_a)
+            l.transfer_task_ownership(&task_id, agent_b_id, 2_000, &signing_a, None)
                 .expect("transfer A -> B");
             l.ownership_transfers_map()
                 .get(&task_id)
@@ -4711,7 +4733,7 @@ mod tests {
         // Replica B now signs an onward transfer B -> C!
         let chain_abc = {
             let mut l = sync_b.write().await;
-            l.transfer_task_ownership(&task_id, agent_c_id, 3_000, &signing_b)
+            l.transfer_task_ownership(&task_id, agent_c_id, 3_000, &signing_b, None)
                 .expect("recipient B must be able to transfer onward to C");
             l.ownership_transfers_map()
                 .get(&task_id)
@@ -4816,7 +4838,7 @@ mod tests {
 
         // Even a validly-signed transfer A -> B relayed by non-member outsider is rejected.
         let valid_tr = crate::crdt::sign_ownership_transfer(
-            &signing_a, &lid, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000,
+            &signing_a, &lid, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000, None,
         )
         .expect("sign");
         let frames =
@@ -4838,7 +4860,7 @@ mod tests {
         assert!(sync_recv
             .write()
             .await
-            .transfer_task_ownership(&task_id, agent_outsider, 2_500, &signing_a)
+            .transfer_task_ownership(&task_id, agent_outsider, 2_500, &signing_a, None)
             .is_err());
         sync_recv.cancel_sync();
 
@@ -4945,7 +4967,7 @@ mod tests {
 
         // Plaintext ownership frame on a sealed list MUST be refused.
         let plain_tr = crate::crdt::sign_ownership_transfer(
-            &signing_a, &lid_s, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000,
+            &signing_a, &lid_s, &task_id, 1, [0u8; 32], agent_a, agent_b, 2_000, None,
         )
         .expect("sign_s");
         let plain_frames =
@@ -4971,7 +4993,7 @@ mod tests {
         // Sealed publish through `publish_ownership_transfers` replicates A -> B.
         let sealed_chain = {
             let mut l = sync_a.write().await;
-            l.transfer_task_ownership(&task_id, agent_b, 2_500, &signing_a)
+            l.transfer_task_ownership(&task_id, agent_b, 2_500, &signing_a, None)
                 .expect("sealed A -> B");
             l.ownership_transfers_map()
                 .get(&task_id)
@@ -5001,7 +5023,7 @@ mod tests {
         for i in 0u8..70 {
             let tid = TaskId::from_bytes([i; 32]);
             let tr = crate::crdt::sign_ownership_transfer(
-                &signing_a, &lid_s, &tid, 1, [0u8; 32], agent_a, agent_b, 3_000,
+                &signing_a, &lid_s, &tid, 1, [0u8; 32], agent_a, agent_b, 3_000, None,
             )
             .expect("sign_many");
             many.push((tid, vec![tr]));
