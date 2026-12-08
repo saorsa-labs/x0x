@@ -174,7 +174,7 @@ impl TaskListStorage {
                             ),
                         ))
                     })?;
-                if sidecar.version != OWNERSHIP_SIDECAR_VERSION {
+                if sidecar.version < OWNERSHIP_SIDECAR_VERSION {
                     tracing::warn!(
                         list_id = %list_id,
                         found_version = sidecar.version,
@@ -182,6 +182,15 @@ impl TaskListStorage {
                         "ignoring stale task ownership sidecar version; ownership will re-sync from peers"
                     );
                     return Ok(());
+                }
+                if sidecar.version > OWNERSHIP_SIDECAR_VERSION {
+                    return Err(crate::crdt::error::CrdtError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "unsupported newer task ownership sidecar version {} (supported: {}); refusing to load or overwrite",
+                            sidecar.version, OWNERSHIP_SIDECAR_VERSION
+                        ),
+                    )));
                 }
                 let mut parsed = HashMap::new();
                 for (tid_hex, chain) in sidecar.transfers {
@@ -1072,6 +1081,55 @@ mod tests {
         assert_eq!(
             merged_collusion, colluding_2_signers,
             "documented collusion bound: 2 distinct signers beat 1-signer chain"
+        );
+
+        // Documented v0.62.0 sybil boundary (A12): without historical group-epoch
+        // membership proofs embedded in each hop, an active roster member holding
+        // `id_a` who generates offline throwaway keys S1, S2 can form a 3-signer
+        // chain that beats settled 2-signer A -> B -> C on pure CRDT merge.
+        let kp_s1 = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_s2 = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_s1 = crate::gossip::SigningContext::from_keypair(&kp_s1);
+        let sig_s2 = crate::gossip::SigningContext::from_keypair(&kp_s2);
+        let sybil_1 = crate::crdt::sign_ownership_transfer(
+            &sig_a,
+            &list_id,
+            &t1,
+            1,
+            [0u8; 32],
+            id_a,
+            kp_s1.agent_id(),
+            2_000,
+        )
+        .unwrap();
+        let sybil_2 = crate::crdt::sign_ownership_transfer(
+            &sig_s1,
+            &list_id,
+            &t1,
+            2,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_1),
+            kp_s1.agent_id(),
+            kp_s2.agent_id(),
+            2_001,
+        )
+        .unwrap();
+        let sybil_3 = crate::crdt::sign_ownership_transfer(
+            &sig_s2,
+            &list_id,
+            &t1,
+            3,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &sybil_2),
+            kp_s2.agent_id(),
+            id_x,
+            2_002,
+        )
+        .unwrap();
+        let sybil_3_signers = vec![sybil_1, sybil_2, sybil_3];
+        let merged_sybil =
+            crate::crdt::merge_ownership_chains(&list_id, &t1, id_a, chain_abc, &sybil_3_signers);
+        assert_eq!(
+            merged_sybil, sybil_3_signers,
+            "documented v0.62.0 boundary: offline sybil chain beats 2-signer chain until epoch proofs land"
         );
 
         // Broken prev_hash link is rejected outright.
