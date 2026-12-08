@@ -35,8 +35,9 @@ pub const CLAIM_DOMAIN: &[u8] = b"x0x.task.claim.v2";
 /// Domain separator for completion attestations. See [`CLAIM_DOMAIN`].
 pub const COMPLETE_DOMAIN: &[u8] = b"x0x.task.complete.v2";
 
-/// Domain separator for signed ADR-0040 task ownership transfers.
-pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v1";
+/// Domain separator for signed ADR-0040 task ownership transfers (v2 binds
+/// `prev_hash` to hash-chain each hop to its exact predecessor).
+pub const OWNERSHIP_TRANSFER_DOMAIN: &[u8] = b"x0x.task.transfer.v2";
 
 /// Maximum length of an ownership transfer chain for a single task (bounds
 /// memory and signature verification cost).
@@ -50,7 +51,6 @@ pub struct TaskOwnershipTransfer {
     /// 1-based monotonic transfer sequence number starting from `created_by`.
     pub seq: u64,
     /// BLAKE3 link hash of the immediately preceding transfer (`[0u8; 32]` for `seq == 1`).
-    #[serde(default)]
     pub prev_hash: [u8; 32],
     /// Current owner signing the handoff (`AgentId::from_public_key(signer_public_key)`).
     pub from_agent: AgentId,
@@ -258,23 +258,28 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
 }
 
 /// Deterministically merge two ownership transfer chains into a convergent
-/// join-semilattice with finality against equivocating former owners:
+/// join-semilattice with finality against a solo equivocating former owner:
 ///
-/// 1. Invalid, broken-`prev_hash`, non-roster (when `authorized_roster` is
-///    present), or over-long (`> MAX_OWNERSHIP_TRANSFERS`) chains are rejected
-///    outright (never truncated).
-/// 2. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
+/// 1. `local` is validated purely cryptographically (without re-checking
+///    `authorized_roster`), so membership churn (e.g. an intermediate owner `B`
+///    leaving the group after `A -> B -> C` settled) never invalidates or rolls
+///    back an already-accepted local chain.
+/// 2. `remote` is validated cryptographically (rejecting over-long `> 64`,
+///    broken `prev_hash`, self-transfer, or invalid signatures outright). When
+///    `authorized_roster` is present, every hop in `remote` beyond the common
+///    prefix with `local` must name a `to_agent` in `authorized_roster`,
+///    blocking un-admitted sybil chains while allowing post-churn extensions of
+///    already-accepted chains (`A -> B -> C -> D` after `B` left).
+/// 3. Higher distinct-signer count (`HashSet<from_agent>.len()`) strictly wins:
 ///    once a recipient has signed an onward handoff (`A -> B -> C`, 2 distinct
-///    signers), former owner `A` alone (at most 1 distinct signer on a
-///    roster-enforced list) cannot roll back the chain by key-grinding or
-///    backdating an equivocation `A -> X`.
-/// 3. At equal distinct-signer count, chains are ordered lexicographically by
+///    signers), a solo former owner `A` (at most 1 distinct signer) cannot roll
+///    back the chain by key-grinding or backdating `A -> X`. (Note: finality
+///    holds against a solo former owner; `k >= 2` colluding roster members can
+///    produce a competing `k`-signer chain.)
+/// 4. At equal distinct-signer count, chains are ordered lexicographically by
 ///    `Reverse((to_agent, signature))` at each hop: prefix extensions always
 ///    win (`Some > None`), and true equivocations at earliest fork index `k`
 ///    resolve deterministically without timestamps or post-fork bounce length.
-///
-/// Because this defines a strict total order over valid chains, merging is
-/// commutative, associative, and idempotent across all replicas.
 #[must_use]
 pub fn merge_ownership_chains(
     scope: &TaskListId,
@@ -284,10 +289,29 @@ pub fn merge_ownership_chains(
     remote: &[TaskOwnershipTransfer],
     authorized_roster: Option<&std::collections::HashSet<AgentId>>,
 ) -> Vec<TaskOwnershipTransfer> {
-    let a = validate_ownership_chain(scope, task_id, created_by, local, authorized_roster)
-        .unwrap_or_default();
-    let b = validate_ownership_chain(scope, task_id, created_by, remote, authorized_roster)
-        .unwrap_or_default();
+    let a = validate_ownership_chain(scope, task_id, created_by, local, None).unwrap_or_default();
+    let b = match validate_ownership_chain(scope, task_id, created_by, remote, None) {
+        Some(valid_b) => {
+            if let Some(roster) = authorized_roster {
+                let common_prefix = a
+                    .iter()
+                    .zip(valid_b.iter())
+                    .take_while(|(ta, tb)| ta == tb)
+                    .count();
+                if valid_b[common_prefix..]
+                    .iter()
+                    .all(|tr| roster.contains(&tr.to_agent))
+                {
+                    valid_b
+                } else {
+                    Vec::new()
+                }
+            } else {
+                valid_b
+            }
+        }
+        None => Vec::new(),
+    };
     if b.is_empty() {
         return a;
     }

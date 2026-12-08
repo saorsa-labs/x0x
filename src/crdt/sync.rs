@@ -34,7 +34,7 @@ const STATE_SYNC_TOPIC_SUFFIX: &str = "/state-sync";
 /// groups.
 const OWNERSHIP_TOPIC_SUFFIX: &str = "/ownership";
 
-const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 1;
+const OWNERSHIP_SYNC_FRAME_VERSION: u8 = 2;
 
 /// Maximum number of individual ownership transfers packed into a single
 /// bincode `OwnershipSyncFrame` (~320 KB worst case, well below the 4 MiB
@@ -4841,6 +4841,57 @@ mod tests {
             .transfer_task_ownership(&task_id, agent_outsider, 2_500, &signing_a)
             .is_err());
         sync_recv.cancel_sync();
+
+        // Positive control: the exact same setup & frame published by an
+        // authorized member IS accepted (proves the negative check above is not vacuous).
+        let pubsub_member = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_member"),
+        );
+        let mut list_pos = TaskList::new(lid, "Roster Board".to_string(), peer(2));
+        list_pos.set_authorized_agents(members.clone());
+        list_pos
+            .add_task(
+                TaskItem::new(
+                    task_id,
+                    crate::crdt::TaskMetadata::new("Guarded", "desc", 50, agent_a, 1_000),
+                    peer(1),
+                ),
+                peer(1),
+                1,
+            )
+            .expect("add_pos");
+        let sync_pos = TaskListSync::new(
+            list_pos,
+            Arc::clone(&pubsub_member),
+            topic_plain.to_string(),
+            peer(2),
+        )
+        .expect("sync_pos");
+        sync_pos.start().await.expect("start_pos");
+        pubsub_member
+            .publish(
+                format!("{topic_plain}{OWNERSHIP_TOPIC_SUFFIX}"),
+                bytes::Bytes::from(frames[0].clone()),
+            )
+            .await
+            .expect("member publish");
+        let mut member_ok = false;
+        for _ in 0..40 {
+            if sync_pos.read().await.owner_agent(&task_id) == Some(agent_b) {
+                member_ok = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            member_ok,
+            "positive control: authorized member publish of identical frame must be accepted"
+        );
+        sync_pos.cancel_sync();
 
         // 2. TreeKEM-sealed ownership path refuses plaintext and opens sealed frames.
         let topic_sealed = "tasks/adr0040-sealed-ownership";

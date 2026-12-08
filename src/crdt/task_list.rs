@@ -257,7 +257,9 @@ impl TaskList {
             task.completion_record().hash(&mut hasher);
             task.assignee().hash(&mut hasher);
             if let Some(chain) = self.ownership_transfers.get(*id) {
-                chain.hash(&mut hasher);
+                if !chain.is_empty() {
+                    chain.hash(&mut hasher);
+                }
             }
         }
         for tid in self.ordering.get() {
@@ -745,31 +747,34 @@ impl TaskList {
             .get(task_id)
             .ok_or(CrdtError::TaskNotFound(*task_id))?;
         let created_by = *task.created_by();
-        let roster = self.authorized_agents.clone();
-        let chain = self.ownership_transfers.entry(*task_id).or_default();
-        if chain.len() >= MAX_OWNERSHIP_TRANSFERS {
+        let existing = self
+            .ownership_transfers
+            .get(task_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if existing.len() >= MAX_OWNERSHIP_TRANSFERS {
             return Err(CrdtError::Gossip(
                 "task ownership transfer chain limit reached".to_string(),
             ));
         }
-        let current_owner = chain.last().map(|t| t.to_agent).unwrap_or(created_by);
+        let current_owner = existing.last().map(|t| t.to_agent).unwrap_or(created_by);
         if to_agent == current_owner {
             return Err(CrdtError::Gossip(
                 "cannot transfer task ownership to the current owner".to_string(),
             ));
         }
-        let prev_hash = chain
+        let prev_hash = existing
             .last()
             .map(|prev| transfer_link_hash(&self.id, task_id, prev))
             .unwrap_or([0u8; 32]);
-        if let Some(prev) = chain.last() {
+        if let Some(prev) = existing.last() {
             if transferred_at_ms < prev.transferred_at_ms {
                 return Err(CrdtError::Gossip(
                     "ownership transfer timestamp must be monotonic".to_string(),
                 ));
             }
         }
-        let next_seq = u64::try_from(chain.len()).unwrap_or(0) + 1;
+        let next_seq = u64::try_from(existing.len()).unwrap_or(0) + 1;
         let transfer = sign_ownership_transfer(
             signing,
             &self.id,
@@ -780,14 +785,13 @@ impl TaskList {
             to_agent,
             transferred_at_ms,
         )?;
-        let mut candidate = chain.clone();
+        let mut candidate = existing.to_vec();
         candidate.push(transfer);
-        let validated =
-            validate_ownership_chain(&self.id, task_id, created_by, &candidate, roster.as_deref())
-                .ok_or_else(|| {
-                    CrdtError::Gossip("ownership transfer failed post-sign chain validation".into())
-                })?;
-        *chain = validated;
+        let validated = validate_ownership_chain(&self.id, task_id, created_by, &candidate, None)
+            .ok_or_else(|| {
+            CrdtError::Gossip("ownership transfer failed post-sign chain validation".into())
+        })?;
+        self.ownership_transfers.insert(*task_id, validated);
         self.version += 1;
         Ok(())
     }

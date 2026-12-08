@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use tokio::fs;
 
-const OWNERSHIP_SIDECAR_VERSION: u32 = 1;
+const OWNERSHIP_SIDECAR_VERSION: u32 = 2;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct OwnershipSidecarFile {
@@ -75,11 +75,13 @@ impl TaskListStorage {
         write_snapshot_atomic(&self.list_file_path(list_id), &serialized)?;
 
         let transfers = task_list.ownership_transfers_map();
-        if !transfers.is_empty() {
-            let mut keyed = BTreeMap::new();
-            for (tid, chain) in transfers {
+        let mut keyed = BTreeMap::new();
+        for (tid, chain) in transfers {
+            if !chain.is_empty() {
                 keyed.insert(hex::encode(tid.as_bytes()), chain.clone());
             }
+        }
+        if !keyed.is_empty() {
             let sidecar = OwnershipSidecarFile {
                 version: OWNERSHIP_SIDECAR_VERSION,
                 transfers: keyed,
@@ -925,11 +927,14 @@ mod tests {
             .unwrap();
         }
 
-        // Non-owner transfer fails closed.
+        // Failed local transfer must NOT leave an empty chain or mutate fingerprint.
+        let fp_before_fail = list.state_fingerprint();
         assert!(list
             .transfer_task_ownership(&t1, id_b, 2_000, &sig_x)
             .is_err());
         assert_eq!(list.owner_agent(&t1), Some(id_a));
+        assert!(list.ownership_transfers_map().get(&t1).is_none());
+        assert_eq!(list.state_fingerprint(), fp_before_fail);
 
         // Legitimate handoffs: A -> B (t=2000) -> C (t=3000).
         list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a)
@@ -999,6 +1004,81 @@ mod tests {
             "former owner solo equivocation must not roll back settled A -> B -> C"
         );
         assert_eq!(m1, m2, "merge_ownership_chains must be commutative");
+
+        // Membership churn immunity: once B leaves the group after A -> B -> C
+        // settled, A -> B -> C remains valid locally and CANNOT be rolled back
+        // by A -> X, AND C can still extend to A -> B -> C -> X!
+        let roster_without_b = std::collections::HashSet::from([id_a, id_c, id_x]);
+        let after_churn = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            chain_abc,
+            &rollback_attempt,
+            Some(&roster_without_b),
+        );
+        assert_eq!(
+            after_churn, *chain_abc,
+            "membership churn (B leaving) must not allow former owner A to roll back A -> B -> C"
+        );
+        let sig_c = crate::gossip::SigningContext::from_keypair(&kp_c);
+        let c_to_x = crate::crdt::sign_ownership_transfer(
+            &sig_c,
+            &list_id,
+            &t1,
+            3,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &chain_abc[1]),
+            id_c,
+            id_x,
+            4_000,
+        )
+        .unwrap();
+        let mut chain_abcx = chain_abc.clone();
+        chain_abcx.push(c_to_x);
+        let extended_after_churn = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            chain_abc,
+            &chain_abcx,
+            Some(&roster_without_b),
+        );
+        assert_eq!(
+            extended_after_churn, chain_abcx,
+            "post-churn extension C -> X must succeed even after intermediate owner B left"
+        );
+
+        // Collusion boundary (documented in A12): two colluding roster members
+        // (A + X) can produce a 2-signer chain A -> X -> A that beats an
+        // un-progressed 1-signer chain A -> B.
+        let collude_1 = crate::crdt::sign_ownership_transfer(
+            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_x, 2_000,
+        )
+        .unwrap();
+        let collude_2 = crate::crdt::sign_ownership_transfer(
+            &sig_x,
+            &list_id,
+            &t1,
+            2,
+            crate::crdt::transfer_link_hash(&list_id, &t1, &collude_1),
+            id_x,
+            id_a,
+            2_001,
+        )
+        .unwrap();
+        let colluding_2_signers = vec![collude_1, collude_2];
+        let merged_collusion = crate::crdt::merge_ownership_chains(
+            &list_id,
+            &t1,
+            id_a,
+            &chain_abc[..1],
+            &colluding_2_signers,
+            Some(&roster),
+        );
+        assert_eq!(
+            merged_collusion, colluding_2_signers,
+            "documented collusion bound: 2 distinct colluding roster signers beat 1-signer chain"
+        );
 
         // Sybil-lengthening immunity: an un-admitted sybil key outside the group
         // roster is rejected outright, so A cannot mint a multi-hop sybil fork.
