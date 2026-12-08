@@ -339,6 +339,7 @@ pub(in crate::server) async fn owner_agents_revoke(
             );
         }
     };
+    let _ = state.rider_inbox.purge_agent(&target_hex);
 
     if let Some(e) = durability_error {
         return api_error(
@@ -414,7 +415,7 @@ fn verify_delegation_wire(
     let payload = BASE64
         .decode(del.payload_b64.trim())
         .map_err(|_| "delegation payload_b64 is invalid base64".to_string())?;
-    let claim = crate::groups::parse_rider_delegation(&payload)
+    let claim = crate::groups::parse_rider_delegation_any(&payload)
         .ok_or_else(|| "delegation payload does not parse".to_string())?;
     if claim.sub_agent_id != target_hex {
         return Err("delegation subject differs from sub_agent_id".to_string());
@@ -690,7 +691,7 @@ fn parse_delegation_claim(
 ) -> Option<crate::groups::RiderDelegationClaim> {
     use base64::Engine as _;
     let payload = BASE64.decode(&delegation.payload_b64).ok()?;
-    crate::groups::parse_rider_delegation(&payload)
+    crate::groups::parse_rider_delegation_any(&payload)
 }
 
 /// GET /owner/riders — list rider-token records (no secrets). Durable
@@ -711,22 +712,41 @@ pub(in crate::server) async fn owner_riders_list(
     if state.agent.identity().user_keypair().is_none() {
         return owner_missing();
     }
-    let riders = state.rider_tokens.lock().await.list();
+    let (riders, statuses): (Vec<_>, Vec<_>) = {
+        let store = state.rider_tokens.lock().await;
+        let list = store.list();
+        let stats = list.iter().map(|r| store.self_status(r.token_id)).collect();
+        (list, stats)
+    };
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
-            "riders": riders.iter().map(|record| serde_json::json!({
-                "token_id": record.token_id,
-                "sub_agent_id": record.sub_agent_id,
-                "groups": record.groups,
-                "scopes": record.scopes,
-                "label": record.label,
-                "issued_at_unix": record.issued_at,
-                "expires_at_unix": record.expires_at,
-                "cert_digest": record.cert_digest,
-                "revoked_at_unix": record.revoked_at,
-            })).collect::<Vec<_>>(),
+            "riders": riders.iter().zip(statuses.into_iter()).map(|(record, adapter_status)| {
+                let family_id = record.effective_family_id();
+                let vetoes = state
+                    .rider_inbox
+                    .list_vetoes_for(&record.sub_agent_id, family_id)
+                    .unwrap_or_default();
+                serde_json::json!({
+                    "token_id": record.token_id,
+                    "family_id": family_id,
+                    "refresh_seq": record.refresh_seq,
+                    "sub_agent_id": record.sub_agent_id,
+                    "groups": record.groups,
+                    "scopes": record.scopes,
+                    "label": record.label,
+                    "issued_at_unix": record.issued_at,
+                    "expires_at_unix": record.expires_at,
+                    "max_refresh_until": record.max_refresh_until,
+                    "cert_digest": record.cert_digest,
+                    "rotated_at_unix": record.rotated_at,
+                    "superseded_by": record.superseded_by,
+                    "revoked_at_unix": record.revoked_at,
+                    "adapter_status": adapter_status,
+                    "active_vetoes": vetoes,
+                })
+            }).collect::<Vec<_>>(),
         })),
     )
 }
@@ -758,13 +778,18 @@ pub(in crate::server) async fn owner_riders_revoke(
             "token id must be a positive integer",
         );
     };
-    let revoked = state
-        .rider_tokens
-        .lock()
-        .await
-        .revoke(token_id, crate::server::rider_auth::unix_now_secs())
-        .await;
-    match revoked {
+    let now_unix = crate::server::rider_auth::unix_now_secs();
+    let family_revoke = {
+        let mut store = state.rider_tokens.lock().await;
+        match store.record_by_id(token_id) {
+            Some(rec) => store
+                .revoke_family(rec.effective_family_id(), now_unix)
+                .await
+                .map(|n| n > 0),
+            None => Ok(false),
+        }
+    };
+    match family_revoke {
         Ok(false) => api_error(StatusCode::NOT_FOUND, "unknown rider token id"),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -778,6 +803,52 @@ pub(in crate::server) async fn owner_riders_revoke(
                 "revoked": true,
             })),
         ),
+    }
+}
+
+/// `DELETE /owner/riders/:id/vetoes` — clear advisory peer-agent refresh vetoes
+/// for a rider token's family after owner review (A04, 8 Dec 2026).
+pub(in crate::server) async fn owner_riders_clear_vetoes(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    Path(token_id): Path<String>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !actor.is_durable_owner() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        );
+    }
+    if state.agent.identity().user_keypair().is_none() {
+        return owner_missing();
+    }
+    let Ok(token_id) = token_id.trim().parse::<u64>() else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "token id must be a positive integer",
+        );
+    };
+    let record = state.rider_tokens.lock().await.record_by_id(token_id);
+    let Some(record) = record else {
+        return api_error(StatusCode::NOT_FOUND, "unknown rider token id");
+    };
+    let family_id = record.effective_family_id();
+    match state
+        .rider_inbox
+        .clear_vetoes(&record.sub_agent_id, family_id)
+    {
+        Ok(cleared) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "token_id": token_id,
+                "family_id": family_id,
+                "cleared": cleared,
+            })),
+        ),
+        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 

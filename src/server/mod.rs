@@ -24,6 +24,7 @@ mod group_access;
 #[cfg(test)]
 mod gui_show_pair;
 mod gui_show_remote;
+mod harness_supervisor;
 /// M1 structured `/health` verdict (#1380). `pub` because the `x0xd`
 /// binary installs [`health_verdict::ErrorCountLayer`] in its tracing
 /// registry — the ERROR-event count is the verdict's log input.
@@ -34,6 +35,7 @@ mod legacy_store_migration;
 mod report;
 pub(crate) mod reseat_scope;
 mod rider_auth;
+mod rider_inbox;
 mod routes;
 mod sse;
 mod state;
@@ -105,28 +107,30 @@ use routes::{
     migrate_unsplit_home_suite_store_if_needed, mls_decrypt, mls_encrypt,
     named_group_metadata_event_group_id, network_status, now_millis_u64, open_join_named_group,
     owner_agents, owner_agents_issue, owner_agents_revoke, owner_device_lose,
-    owner_group_recovery_mandate, owner_machines, owner_riders_issue, owner_riders_list,
-    owner_riders_revoke, peer_health_handler, peers, pin_machine, presence, presence_find,
-    presence_foaf, presence_online, presence_status, probe_peer_handler, publish,
+    owner_group_recovery_mandate, owner_machines, owner_riders_clear_vetoes, owner_riders_issue,
+    owner_riders_list, owner_riders_revoke, peer_health_handler, peers, pin_machine, presence,
+    presence_find, presence_foaf, presence_online, presence_status, probe_peer_handler, publish,
     publish_group_card_to_discovery, put_kv_value, quick_trust, rebind_member_certificate,
     recover_home_suite_sidecar_journals, recover_treekem_named_journals, reject_join_request,
     reject_unverified_direct_public_message, relay_diagnostics, remove_mls_member,
     remove_named_group_member, replay_pending_causal_approvals, requester_offer_step,
-    restore_treekem_groups, revoke_contact, run_direct_metadata_listener, run_fallback_github_poll,
-    run_gossip_update_listener, run_join_result_listener, run_startup_update_check,
-    save_named_groups_checked, save_named_groups_checked_unlocked,
-    save_predecessor_relay_outbox_unlocked, seal_group_state, secure_group_decrypt,
-    secure_group_encrypt, secure_group_reseal, secure_open_envelope_adversarial,
-    send_group_public_message, set_group_display_name, shutdown_handler,
-    spawn_directory_resubscribe, spawn_global_discovery_listener,
+    restore_treekem_groups, revoke_contact, rider_directory, rider_dm_send, rider_events_sse,
+    rider_inbox, rider_inbox_ack, rider_refresh, rider_status_update, rider_veto,
+    run_direct_metadata_listener, run_fallback_github_poll, run_gossip_update_listener,
+    run_join_result_listener, run_startup_update_check, save_named_groups_checked,
+    save_named_groups_checked_unlocked, save_predecessor_relay_outbox_unlocked, seal_group_state,
+    secure_group_decrypt, secure_group_encrypt, secure_group_reseal, secure_group_send,
+    secure_open_envelope_adversarial, send_group_public_message, set_group_display_name,
+    shutdown_handler, spawn_directory_resubscribe, spawn_global_discovery_listener,
     spawn_global_public_message_listener, spawn_listed_to_contacts_listener,
-    state_sync_diagnostics, status, store_named_group_info, streams_diagnostics, subscribe,
-    transport_diagnostics, unban_group_member, unenroll_device, unpin_machine, unsubscribe,
-    update_contact, update_group_policy, update_member_role, update_named_group, update_profile,
-    update_task, upgrade_diagnostics, withdraw_group_state, AtomicWriteOutcome, ControlBlobMessage,
-    ControlBlobState, KvStoreDirectDelta, NamedGroupMetadataEvent, PendingListenerAdmission,
-    PredecessorRelayObligation, PublicGroupBootstrap, SelfPublishedReleaseManifests,
-    StartupUpdateCheckRuntime, CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
+    spawn_secure_group_chat_listener, state_sync_diagnostics, status, store_named_group_info,
+    streams_diagnostics, subscribe, transport_diagnostics, unban_group_member, unenroll_device,
+    unpin_machine, unsubscribe, update_contact, update_group_policy, update_member_role,
+    update_named_group, update_profile, update_task, upgrade_diagnostics, withdraw_group_state,
+    AtomicWriteOutcome, ControlBlobMessage, ControlBlobState, KvStoreDirectDelta,
+    NamedGroupMetadataEvent, PendingListenerAdmission, PredecessorRelayObligation,
+    PublicGroupBootstrap, SelfPublishedReleaseManifests, StartupUpdateCheckRuntime,
+    CAUSAL_ENVELOPE_MAX_BYTES, CAUSAL_RELAY_OUTBOX_PER_DAEMON_BYTE_CAP,
     CAUSAL_RELAY_OUTBOX_PER_DAEMON_CAP, CAUSAL_RELAY_OUTBOX_PER_GROUP_BYTE_CAP,
     CAUSAL_RELAY_OUTBOX_PER_GROUP_CAP, CAUSAL_RELAY_TARGETS_PER_DAEMON_CAP,
     DIRECTORY_DIGEST_INTERVAL_SECS, DIRECTORY_RESUBSCRIBE_JITTER_MS,
@@ -1456,6 +1460,20 @@ async fn serve_with_options_inner(
             rider_auth::RiderTokenStore::load(config.data_dir.join(rider_auth::RIDER_TOKENS_FILE))
                 .await,
         ),
+        rider_inbox: Arc::new(
+            rider_inbox::RiderInboxStore::open(
+                &config.data_dir.join(rider_inbox::RIDER_INBOX_DB_FILE),
+            )
+            .map_err(|e| anyhow::anyhow!("failed to open rider inbox store: {e}"))?,
+        ),
+        rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        rider_wake_tx: tokio::sync::broadcast::channel(256).0,
+        harness_registry: Arc::new(tokio::sync::Mutex::new(
+            harness_supervisor::HarnessRegistry::load(
+                config.data_dir.join(harness_supervisor::HARNESSES_FILE),
+            )
+            .await,
+        )),
         cert_journal_lock: tokio::sync::Mutex::new(()),
         exec_service: Arc::clone(&exec_service),
         groups_diagnostics: Arc::new(x0x::groups::GroupsDiagnostics::new()),
@@ -2022,6 +2040,7 @@ async fn serve_with_options_inner(
     crdt_subscriptions::load(&state).await;
     bg_tasks.extend(spawn_listed_to_contacts_listener(Arc::clone(&state)).await);
     bg_tasks.extend(spawn_global_public_message_listener(Arc::clone(&state)).await);
+    bg_tasks.extend(spawn_secure_group_chat_listener(Arc::clone(&state)).await);
     bg_tasks.extend(kv_change_events::spawn(Arc::clone(&state)));
 
     bg_tasks.push(tokio::spawn(supervise_member_certificate_bridge(
@@ -3484,6 +3503,11 @@ async fn serve_with_options_inner(
         webhooks.start(Arc::clone(&state)).await;
     }
 
+    bg_tasks.push(harness_supervisor::spawn_harness_supervisor(
+        Arc::clone(&state),
+        Arc::clone(&state.harness_registry),
+    ));
+
     let app = build_api_router(&state);
 
     // Lifecycle: a CancellationToken drives library-initiated shutdown
@@ -3732,6 +3756,10 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         )
         .route("/owner/riders/:id", delete(owner_riders_revoke))
         .route(
+            "/owner/riders/:id/vetoes",
+            delete(owner_riders_clear_vetoes),
+        )
+        .route(
             "/owner/groups/:id/recovery-mandate",
             post(owner_group_recovery_mandate),
         )
@@ -3857,6 +3885,7 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             delete(cancel_join_request),
         )
         .route("/groups/:id/secure/encrypt", post(secure_group_encrypt))
+        .route("/groups/:id/secure/send", post(secure_group_send))
         .route("/groups/:id/secure/decrypt", post(secure_group_decrypt))
         .route("/groups/:id/secure/reseal", post(secure_group_reseal))
         .route(
@@ -3938,6 +3967,23 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/history/search", get(history_search))
         .route("/history/stats", get(history_stats))
         .route("/history/policy", get(history_policy))
+        .route("/rider/directory", get(rider_directory))
+        .route("/rider/inbox", get(rider_inbox))
+        .route("/rider/inbox/ack", post(rider_inbox_ack))
+        .route("/rider/events", get(rider_events_sse))
+        .route("/rider/status", post(rider_status_update))
+        .route("/rider/refresh", post(rider_refresh))
+        .route("/rider/veto", post(rider_veto))
+        .route("/rider/dm/send", post(rider_dm_send))
+        .route(
+            "/owner/harnesses",
+            get(harness_supervisor::owner_harnesses_list)
+                .post(harness_supervisor::owner_harnesses_register),
+        )
+        .route(
+            "/owner/harnesses/:label",
+            delete(harness_supervisor::owner_harnesses_remove),
+        )
         .route(
             "/history/retain",
             post(history_retain).layer(axum::extract::DefaultBodyLimit::max(

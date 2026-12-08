@@ -484,7 +484,7 @@ async fn a_protocol_3_peer_still_syncs_and_never_receives_kind_0x06() {
             rb,
             Err(SyncError::ProtocolVersion {
                 local: 3,
-                remote: 4
+                remote: SYNC_PROTOCOL_VERSION
             })
         ),
         "{rb:?}"

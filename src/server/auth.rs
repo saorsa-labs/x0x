@@ -266,60 +266,113 @@ pub(super) async fn auth_middleware(
     // Rider fallback: bearer header only, never a query string.
     if let Some(token) = header_token.as_deref() {
         let now_unix = super::rider_auth::unix_now_secs();
-        let rider = {
+        // `POST /rider/refresh` accepts rotated tokens in an unrevoked family
+        // so the handler can perform crash-safe ML-DSA-65 PoP verification
+        // (and revoke the family if PoP fails).
+        if method == Method::POST && path == "/rider/refresh" {
+            let refresh_candidate = {
+                let store = state.rider_tokens.lock().await;
+                store.lookup_for_refresh(token, now_unix)
+            };
+            if let Some(lookup) = refresh_candidate {
+                let head = lookup.family_head;
+                let actor = super::rider_auth::ActorContext::Rider {
+                    sub_agent_id: head.sub_agent_id,
+                    token_id: head.token_id,
+                    token_hash: head.token_hash,
+                    groups: head.groups,
+                    scopes: head.scopes,
+                };
+                let mut req = req;
+                req.extensions_mut().insert(actor);
+                return next.run(req).await;
+            }
+        }
+        let outcome = {
             let store = state.rider_tokens.lock().await;
-            store.validate(token, now_unix)
+            store.validate_with_reuse(token, now_unix)
         };
-        if let Some(rider) = rider {
-            // Review fix #2: the sub-agent's ADR-0018 revocation is
-            // checked on EVERY request, not only at token revocation
-            // time — a rider token cannot survive revocation of its
-            // agent even if the token-sweep write failed.
-            let agent_revoked = state.agent.revocation_records().await.iter().any(|record| {
-                record.subject_kind() == "agent" && record.subject_hex() == rider.sub_agent_id
-            });
-            if agent_revoked {
+        match outcome {
+            super::rider_auth::RiderValidateOutcome::RotatedReuse {
+                family_id,
+                token_id,
+                sub_agent_id,
+            } => {
+                let _ = state
+                    .rider_tokens
+                    .lock()
+                    .await
+                    .revoke_family(family_id, now_unix)
+                    .await;
+                let _ = state.broadcast_tx.send(super::sse::SseEvent {
+                    event_type: "rider:token_reuse_revoked".to_string(),
+                    data: serde_json::json!({
+                        "family_id": family_id,
+                        "presented_token_id": token_id,
+                        "sub_agent_id": sub_agent_id,
+                        "at_unix": now_unix,
+                    }),
+                });
                 return (
                     StatusCode::UNAUTHORIZED,
                     Json(serde_json::json!({
-                        "error": "rider token rejected: sub-agent is revoked"
+                        "error": "rotated rider token presented; token family revoked"
                     })),
                 )
                     .into_response();
             }
-            let allowed = super::rider_auth::rider_route_allowed(&method, &path, &rider.scopes)
-                || (super::rider_auth::rider_scratch_route_allowed(
-                    &method,
-                    &path,
-                    &rider.scopes,
-                    &rider.groups,
-                ) && scratch_store_group_bound(&state, &path).await);
-            if !allowed {
-                if method == axum::http::Method::POST && path == "/gui/show" {
+            super::rider_auth::RiderValidateOutcome::Valid(rider) => {
+                // Review fix #2: the sub-agent's ADR-0018 revocation is
+                // checked on EVERY request, not only at token revocation
+                // time — a rider token cannot survive revocation of its
+                // agent even if the token-sweep write failed.
+                let agent_revoked = state.agent.revocation_records().await.iter().any(|record| {
+                    record.subject_kind() == "agent" && record.subject_hex() == rider.sub_agent_id
+                });
+                if agent_revoked {
                     return (
-                        StatusCode::FORBIDDEN,
-                        Json(super::rider_auth::missing_gui_show_scope_body()),
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({
+                            "error": "rider token rejected: sub-agent is revoked"
+                        })),
                     )
                         .into_response();
                 }
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "rider tokens are denied on this route (ADR-0039 deny-by-default)"
-                    })),
-                )
-                    .into_response();
+                let allowed = super::rider_auth::rider_route_allowed(&method, &path, &rider.scopes)
+                    || (super::rider_auth::rider_scratch_route_allowed(
+                        &method,
+                        &path,
+                        &rider.scopes,
+                        &rider.groups,
+                    ) && scratch_store_group_bound(&state, &path).await);
+                if !allowed {
+                    if method == axum::http::Method::POST && path == "/gui/show" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(super::rider_auth::missing_gui_show_scope_body()),
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "rider tokens are denied on this route (ADR-0039 deny-by-default)"
+                        })),
+                    )
+                        .into_response();
+                }
+                let actor = super::rider_auth::ActorContext::Rider {
+                    sub_agent_id: rider.sub_agent_id,
+                    token_id: rider.token_id,
+                    token_hash: rider.token_hash,
+                    groups: rider.groups,
+                    scopes: rider.scopes,
+                };
+                let mut req = req;
+                req.extensions_mut().insert(actor);
+                return next.run(req).await;
             }
-            let actor = super::rider_auth::ActorContext::Rider {
-                sub_agent_id: rider.sub_agent_id,
-                token_id: rider.token_id,
-                token_hash: rider.token_hash,
-                groups: rider.groups,
-                scopes: rider.scopes,
-            };
-            let mut req = req;
-            req.extensions_mut().insert(actor);
-            return next.run(req).await;
+            super::rider_auth::RiderValidateOutcome::Invalid => {}
         }
     }
 
@@ -605,6 +658,9 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
     if is_legacy_mls_group_path(path) {
         return true;
     }
+    if path == "/owner/harnesses" || path.starts_with("/owner/harnesses/") {
+        return true;
+    }
     match *method {
         Method::POST => {
             matches!(
@@ -642,7 +698,11 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         // DELETE /forwards/:local_addr removes the owner's persisted
         // forward. Session and rider tokens must not reach it. GET
         // /forwards stays readable.
-        Method::DELETE => is_sync_device_path(path) || is_forward_addr_path(path),
+        Method::DELETE => {
+            is_sync_device_path(path)
+                || is_forward_addr_path(path)
+                || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
+        }
         // ADR 0116 §3: the local history policy, with its counters and the
         // fork-quarantine pins, is an owner-only read.
         // Outbound webhook diagnostics are also durable-owner only.

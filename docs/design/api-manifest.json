@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 236,
+  "endpoint_count": 249,
   "endpoints": [
     {
       "category": "status",
@@ -740,7 +740,7 @@
     {
       "category": "identity",
       "cli_name": "owner riders issue",
-      "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+      "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
       "method": "POST",
       "path": "/owner/riders",
       "request": {
@@ -798,11 +798,131 @@
     {
       "category": "identity",
       "cli_name": "owner riders revoke",
-      "description": "Revoke a rider token; it fails on the next request",
+      "description": "Revoke a rider token family; all tokens in the family fail on the next request",
       "method": "DELETE",
       "path": "/owner/riders/:id",
       "request": {
         "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "owner riders clear-vetoes",
+      "description": "Clear advisory peer-agent refresh vetoes on a rider token family (durable owner only)",
+      "method": "DELETE",
+      "path": "/owner/riders/:id/vetoes",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness list",
+      "description": "List local harnesses registered with x0xd's bundled in-process wake supervisor (durable owner only)",
+      "method": "GET",
+      "path": "/owner/harnesses",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness enrol",
+      "description": "Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
+      "method": "POST",
+      "path": "/owner/harnesses",
+      "request": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness remove",
+      "description": "Unregister a local harness from x0xd's bundled in-process wake supervisor (durable owner only)",
+      "method": "DELETE",
+      "path": "/owner/harnesses/:label",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness who",
+      "description": "Local and cross-machine same-owner harness directory for scoped riders (inbox:read)",
+      "method": "GET",
+      "path": "/rider/directory",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness inbox",
+      "description": "Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
+      "method": "GET",
+      "path": "/rider/inbox",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness ack",
+      "description": "Monotonically acknowledge processed rider inbox rows (inbox:read)",
+      "method": "POST",
+      "path": "/rider/inbox/ack",
+      "request": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness events",
+      "description": "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
+      "method": "GET",
+      "path": "/rider/events",
+      "request": {
+        "kind": "none"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness status",
+      "description": "Self-reported closed-enum adapter state for wake suppression (inbox:read)",
+      "method": "POST",
+      "path": "/rider/status",
+      "request": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness refresh",
+      "description": "ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
+      "method": "POST",
+      "path": "/rider/refresh",
+      "request": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness veto",
+      "description": "Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
+      "method": "POST",
+      "path": "/rider/veto",
+      "request": {
+        "kind": "passthrough"
+      }
+    },
+    {
+      "category": "identity",
+      "cli_name": "harness dm",
+      "description": "Attributed rider direct message with verified RiderProvenance (dm:send)",
+      "method": "POST",
+      "path": "/rider/dm/send",
+      "request": {
+        "kind": "passthrough"
       }
     },
     {
@@ -3007,6 +3127,16 @@
           }
         ],
         "kind": "fields"
+      }
+    },
+    {
+      "category": "named-groups",
+      "cli_name": "harness send",
+      "description": "Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
+      "method": "POST",
+      "path": "/groups/:id/secure/send",
+      "request": {
+        "kind": "passthrough"
       }
     },
     {

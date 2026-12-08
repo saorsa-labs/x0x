@@ -19,21 +19,21 @@
       "revision": 1,
       "path": "A02-r01-identity-keys-and-device-enrollment.md",
       "title": "Identity Keys and Device Enrollment",
-      "sha256": "d2f7415e38ca895299cfaf9f9178982157e352a96b82f6e5ac22934f3fa2de0c"
+      "sha256": "c30356f3397f44b97714515b35f36e5d9a631e83061929f4fb2b889bae0f7d91"
     },
     {
       "id": "A03",
       "revision": 1,
       "path": "A03-r01-trust-permissions-sharing-and-revocation.md",
       "title": "Trust Permissions Sharing and Revocation",
-      "sha256": "deef0366a56a63af4a62793c65ed2c36022bbc15d4be13abd7000c628c30f77d"
+      "sha256": "28647d13374a2397345344f94d370c27b07110b417bdac8440b0f7d31a61d017"
     },
     {
       "id": "A04",
       "revision": 1,
       "path": "A04-r01-agent-attachment-and-inbound-events.md",
       "title": "Agent Attachment and Inbound Events",
-      "sha256": "b810de3be7293194a42da412a3aedd750518517f85e59ffe8a5c87140b60e6c4"
+      "sha256": "bac07da76769eb26654502657387c4ba17de24917321cb8a158bfa244359dfbc"
     },
     {
       "id": "A05",
@@ -68,7 +68,7 @@
       "revision": 1,
       "path": "A09-r01-group-encryption-and-key-changes.md",
       "title": "Group Encryption and Key Changes",
-      "sha256": "4888a9f21febcea16913b03ce72c6d7e9eb4fd219c7b3c9f9862b6768d4afef4"
+      "sha256": "903658b47cc232705f18ff2a1d116bb9e6f1f1595843125f9f40fe2aa5893e3a"
     },
     {
       "id": "A10",
@@ -82,14 +82,14 @@
       "revision": 1,
       "path": "A11-r01-local-api-applications-and-human-interface.md",
       "title": "Local API Applications and Human Interface",
-      "sha256": "e2932f06779c145317ba7203d9365373bdc48e6ec16a184098965bc57b936e5a"
+      "sha256": "de3ba3a8d36bbdd15acf3fa2c84b57f1cb390e50532438b88079afe511c9f664"
     },
     {
       "id": "A12",
       "revision": 1,
       "path": "A12-r01-agent-teams-delegation-and-task-coordination.md",
       "title": "Agent Teams Delegation and Task Coordination",
-      "sha256": "6832f8bc4b1846a8702cdc0255114558680df39cf760d05e6c7d0ea84a76b715"
+      "sha256": "1d56199213a65ae1caad3dfa6491768c981bb64faf59e67849053668d2d4c09f"
     },
     {
       "id": "A13",

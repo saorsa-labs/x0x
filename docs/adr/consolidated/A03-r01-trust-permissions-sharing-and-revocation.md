@@ -86,6 +86,8 @@ Revocation must reach every applicable gate, including group key delivery and li
 
 A lost-device action must revoke the applicable machine or agent authority, end live access, and create any required group exclusion work under [A09](A09-r01-group-encryption-and-key-changes.md).
 
+Rider token family rotation and reuse revocation (amendment of 8 Dec 2026; authority: David Irvine 8 Dec 2026, coordinated with [A04](A04-r01-agent-attachment-and-inbound-events.md)). Rider token records track an immutable `family_id`, `rotated_at`, and `superseded_by` separately from `revoked_at`. A token rotated via `POST /rider/refresh` is no longer valid on any normal route, while historical provenance referencing its `token_id` remains distinct from revocation. If a rotated token is presented on any non-refresh route (without a fresh sub-agent ML-DSA-65 proof-of-possession), `x0xd` atomically revokes the entire `family_id` (`persist-or-fail`), closes active `/rider/events` streams for that family, and emits an owner-visible alert. Revoking a rider token or sub-agent immediately terminates open `/rider/events` streams, refuses future refreshes for the family, and purges `rider_inbox.db` state on sub-agent revocation.
+
 ## Consequences
 
 Applications share one permission model. They must handle denial and revocation during long operations. A network partition can delay delivery of a revocation; it does not justify a claim of instant global removal.
