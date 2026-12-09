@@ -1,0 +1,26 @@
+[package]
+name = "x0x-client"
+version.workspace = true
+edition = "2021"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "HTTP, SSE, and rider client library for the x0xd daemon"
+repository = "https://github.com/saorsa-labs/x0x"
+homepage = "https://saorsalabs.com"
+documentation = "https://docs.rs/x0x-client"
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+
+[dependencies]
+anyhow = "1.0"
+dirs = "5.0"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+tracing = "0.1"
+x0x-api = { path = "../x0x-api", version = "=0.62.1" }
+x0x-identity = { path = "../x0x-identity", version = "=0.62.1" }
+
+[dev-dependencies]
+http = "1"
+tempfile = "3.14"
+tokio = { version = "1", features = ["full", "test-util"] }
