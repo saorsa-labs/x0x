@@ -1,6 +1,6 @@
 //! Pending ordinary GUI upgrade apply (#1535).
 //!
-//! Executes the banner and `applyUpgrade` from `src/gui/x0x-gui.html`.
+//! Executes the banner and `applyUpgrade` from `crates/x0x-gui/assets/x0x-gui.html`.
 //! While `POST /upgrade/apply` is in flight, the control stays disabled and
 //! the page says the request can wait for the rollout window. The text gives
 //! no phase, progress percentage, or ETA. The same check then settles the
@@ -12,7 +12,10 @@ use std::process::Command;
 
 #[test]
 fn gui_ordinary_apply_explains_rollout_wait_then_settles() {
-    let html = concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/x0x-gui.html");
+    let html = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/crates/x0x-gui/assets/x0x-gui.html"
+    );
     let output = Command::new("node")
         .arg("-e")
         .arg(NODE_PROGRAM)
