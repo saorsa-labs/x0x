@@ -1327,8 +1327,9 @@ fn route_set_matches_registry() {
         .collect();
 
     // Routes intentionally outside the CLI-mapped ENDPOINTS registry:
-    // `/gui/` (static UI) and the A2A well-known discovery URI (ADR-0017),
-    // which is a standards-mandated discovery path, not a CLI command.
+    // `/gui/` (static UI), the A2A well-known discovery URI (ADR-0017),
+    // which is a standards-mandated discovery path, and the `/v1`
+    // inference gateway, whose shapes follow external client APIs.
     let known_extras: HashSet<(String, String)> = [
         (String::from("GET"), String::from("/gui/")),
         (
@@ -1337,6 +1338,11 @@ fn route_set_matches_registry() {
         ),
     ]
     .into_iter()
+    .chain(
+        x0x_api::ai_openai::V1_ROUTES
+            .iter()
+            .map(|(method, path)| (method.to_string(), path.to_string())),
+    )
     .collect();
 
     let missing_from_registry: Vec<String> = routes

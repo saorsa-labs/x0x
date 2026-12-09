@@ -9,6 +9,9 @@ pub mod ai_catalogue;
 /// Built-in local-model catalogue, `models.lock` IO, and streaming file verification.
 pub mod ai_store;
 
+/// OpenAI- and Anthropic-shaped `/v1` inference gateway types and validators.
+pub mod ai_openai;
+
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
 pub mod api;
 

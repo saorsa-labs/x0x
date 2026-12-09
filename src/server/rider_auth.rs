@@ -73,6 +73,8 @@ pub(super) const TASKS_WRITE_SCOPE: &str = "tasks:write";
 pub(super) const FILES_READ_SCOPE: &str = "files:read";
 /// Group-scoped file write.
 pub(super) const FILES_WRITE_SCOPE: &str = "files:write";
+/// Use of the loopback `/v1` inference gateway (E3a, D12).
+pub(super) const INFER_USE_SCOPE: &str = "infer:use";
 
 /// The one rider-reachable group store name (ADR 0075 decision 4).
 pub(in crate::server) const SCRATCH_STORE_NAME: &str = "scratch";
@@ -157,6 +159,7 @@ impl ActorContext {
 /// - `GET /history` — bounded read (scope restricted to granted groups
 ///   in the handler, limit clamped to [`RIDER_HISTORY_MAX_LIMIT`]).
 /// - `POST /gui/show` — only when `scopes` contains [`GUI_SHOW_SCOPE`].
+/// - The `/v1` inference routes — only with [`INFER_USE_SCOPE`].
 ///   The send, encrypt, and history rows ignore `scopes`.
 ///
 /// The scratch rows (#1094, ADR 0075 decision 5) live in
@@ -170,6 +173,9 @@ pub(super) fn rider_route_allowed(
     use axum::http::Method;
     if *method == Method::POST && path == "/gui/show" {
         return scopes_allow_gui_show(scopes);
+    }
+    if x0x_api::ai_openai::is_v1_route(method.as_str(), path) {
+        return scopes_allow_infer(scopes);
     }
     if matches!(
         (method.as_str(), path),
@@ -206,6 +212,10 @@ pub(super) fn rider_route_allowed(
 /// Shared predicate for `POST /gui/show`: the token lists `gui:show`.
 pub(super) fn scopes_allow_gui_show(scopes: &[String]) -> bool {
     scopes.iter().any(|scope| scope == GUI_SHOW_SCOPE)
+}
+
+pub(super) fn scopes_allow_infer(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == INFER_USE_SCOPE)
 }
 
 pub(super) fn scopes_allow_inbox(scopes: &[String]) -> bool {
@@ -253,7 +263,7 @@ fn is_task_write_path(method: &axum::http::Method, path: &str) -> bool {
 /// Duplicates collapse to a single entry.
 /// `Err` is the rejected scope text, with no added words.
 pub(super) fn parse_rider_scopes(scopes: &[String]) -> Result<Vec<String>, String> {
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 11] = [
         GUI_SHOW_SCOPE,
         SCRATCH_READ_SCOPE,
         SCRATCH_READ_WRITE_SCOPE,
@@ -264,6 +274,7 @@ pub(super) fn parse_rider_scopes(scopes: &[String]) -> Result<Vec<String>, Strin
         TASKS_WRITE_SCOPE,
         FILES_READ_SCOPE,
         FILES_WRITE_SCOPE,
+        INFER_USE_SCOPE,
     ];
     let mut parsed = Vec::new();
     for scope in scopes {
@@ -290,6 +301,14 @@ pub(super) fn scopes_allow_scratch(scopes: &[String], write: bool) -> bool {
 pub(super) fn missing_gui_show_scope_body() -> serde_json::Value {
     serde_json::json!({
         "error": format!("rider token is missing scope {GUI_SHOW_SCOPE}"),
+        "reason": "missing_scope",
+    })
+}
+
+/// JSON body for a rider that reached a `/v1` route without `infer:use`.
+pub(super) fn missing_infer_scope_body() -> serde_json::Value {
+    serde_json::json!({
+        "error": format!("rider token is missing scope {INFER_USE_SCOPE}"),
         "reason": "missing_scope",
     })
 }

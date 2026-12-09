@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
+use std::sync::RwLock as StdRwLock;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -1032,6 +1033,9 @@ impl Default for DaemonConfig {
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
+    /// The `/v1` inference backend and its gate. `None` (the default) makes
+    /// every `/v1` route answer `503 inference_disabled`.
+    pub(super) inference: StdRwLock<Option<Arc<crate::ai::InferenceGate>>>,
     /// ADR-0043 review-r4 scope decision: the roaming-move ceremony is
     /// **experimental in v1 and OFF by default** (`[key_move]
     /// ceremony_enabled = false`). With the flag off, the `/agent/move*`
@@ -1785,6 +1789,31 @@ pub(super) struct AppState {
 }
 
 impl AppState {
+    /// The current `/v1` inference gate, if a backend is installed.
+    pub(super) fn inference_gate(&self) -> Option<Arc<crate::ai::InferenceGate>> {
+        self.inference
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Install or remove the `/v1` inference backend. Requests already
+    /// admitted keep the gate they started with.
+    // The E2a sidecar supervisor is the production caller; until it lands
+    // only tests install a backend.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_inference_backend(
+        &self,
+        backend: Option<Arc<dyn crate::ai::InferenceBackend>>,
+        limits: crate::ai::GateLimits,
+    ) {
+        let gate = backend.map(|backend| Arc::new(crate::ai::InferenceGate::new(backend, limits)));
+        *self
+            .inference
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = gate;
+    }
+
     /// #1269: spawn `task` and register it in [`AppState::detached_tasks`],
     /// so the shutdown tail drains it (grace, then abort). Once shutdown has
     /// closed admission, `task` is dropped unrun and `false` is returned.

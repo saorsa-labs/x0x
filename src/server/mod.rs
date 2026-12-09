@@ -1264,6 +1264,7 @@ async fn serve_with_options_inner(
 
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
+        inference: std::sync::RwLock::new(None),
         key_move_ceremony_enabled: config.key_move.ceremony_enabled,
         history_record_topics: config.history.record_topics.clone(),
         history_config: config.history.clone(),
@@ -4125,6 +4126,25 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
         .route("/auth/session", post(auth::create_session))
         .route("/auth/session/refresh", post(auth::refresh_session))
         .route("/auth/session/revoke", post(auth::revoke_session))
+        .route("/v1/models", get(routes::ai_v1::v1_models))
+        .route(
+            "/v1/chat/completions",
+            post(routes::ai_v1::v1_chat_completions).layer(axum::extract::DefaultBodyLimit::max(
+                x0x_api::ai_openai::MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/v1/messages",
+            post(routes::ai_v1::v1_messages).layer(axum::extract::DefaultBodyLimit::max(
+                x0x_api::ai_openai::MAX_BODY_BYTES,
+            )),
+        )
+        .route(
+            "/v1/embeddings",
+            post(routes::ai_v1::v1_embeddings).layer(axum::extract::DefaultBodyLimit::max(
+                x0x_api::ai_openai::MAX_BODY_BYTES,
+            )),
+        )
         .layer(axum::extract::DefaultBodyLimit::max(1024 * 1024))
         .layer({
             // Restrict CORS to exact loopback origins only.

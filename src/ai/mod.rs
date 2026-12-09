@@ -1,7 +1,13 @@
-//! Local-model signed catalogue verification and re-exports of `models.lock` store helpers.
+//! Local-model signed catalogue verification, `models.lock` store re-exports,
+//! and the inference backend seam of the `/v1` gateway.
 
+pub mod backend;
 mod catalogue;
 
+pub use backend::{
+    BackendError, ChatOutput, ChunkStream, GateLimits, GatePermit, GateRejection, InferenceBackend,
+    InferenceGate,
+};
 pub use catalogue::{
     catalogue_signing_payload, verify_signed_catalogue, verify_signed_catalogue_with_release_key,
     CATALOGUE_SIGNING_DOMAIN,

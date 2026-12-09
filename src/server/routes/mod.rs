@@ -6,6 +6,7 @@
 //! registry category; the router wiring stays in the parent module.
 
 mod acl;
+pub(in crate::server) mod ai_v1;
 pub(super) mod calls;
 pub(super) mod connect;
 pub(in crate::server) mod contacts;

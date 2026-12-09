@@ -58996,6 +58996,7 @@ pub(in crate::server) mod tests {
             x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
 
         let state = Arc::new(AppState {
+            inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
             // the move-route wiring tests exercise real behavior; the
             // default-off posture is covered by key_move::tests gate tests.
