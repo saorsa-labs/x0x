@@ -5,3 +5,10 @@ src/bin/x0x.rs x0x::VERSION
 src/bin/x0x.rs x0x::server::run_cli_runtime
 src/cli/commands/mcp.rs crate::VERSION
 src/cli/commands/upgrade.rs crate::VERSION
+# Temporary: the standalone lifecycle fallbacks (crate split PR 7/9). Removed,
+# together with src/cli/commands/lifecycle_fallback.rs, in the release after the
+# one that ships PR 7 (the release after 0.63).
+src/cli/commands/lifecycle_fallback.rs crate::lifecycle::admin::rebuild_revocation_store
+src/cli/commands/lifecycle_fallback.rs crate::lifecycle::doctor
+src/cli/commands/lifecycle_fallback.rs crate::lifecycle::service::autostart_remove
+src/cli/commands/lifecycle_fallback.rs crate::lifecycle::service::instances

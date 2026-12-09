@@ -30,9 +30,10 @@ states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
 ## Finding x0xd
 
 The CLI looks for `x0xd` (`x0xd.exe` first on Windows) in the directory of
-the running `x0x`, then on `PATH`. If it finds none, the command fails with
+the running `x0x`, then on `PATH`. If it finds none, `start` and `autostart`
+(also `--repair`) fail with
 `error: x0xd not found. Install it or ensure it's in the same directory as x0x.`
-and exit code 1.
+and exit code 1. The other commands use the standalone fallback (see below).
 
 ## Version probe
 
@@ -52,6 +53,10 @@ The CLI then acts as follows:
 | plain `x0xd <version>` | Fail, exit 1: `error: x0xd <v> at <path> is too old for this x0x <v>: it has no `service` subcommand, ...`. The lifecycle command does not run. |
 | another contract number | Fail, exit 1: `... speaks service contract <n>; this x0x <v> needs contract 1 ...`. |
 | other output, non-zero exit, no exit in 10 s, or the file cannot run | Fail, exit 1, with a message that names the path. |
+
+The three failure rows apply to `start` and `autostart` (also `--repair`).
+For the four fallback commands, each failure row, and a missing `x0xd`, give
+the standalone fallback.
 
 The probe line is built and parsed by `x0x_api::service_contract`, so both
 sides use one definition.
@@ -98,39 +103,62 @@ object on stdout:
 `status` is `ok`, `warn` or `fail`. `evidence` is optional. `ok` is false
 when any check is `fail`.
 
-## Minimal doctor in the CLI
+## Standalone fallbacks (one release only)
 
-`x0x doctor` diagnoses `x0xd` itself before it delegates. When `x0xd` is
-missing, cannot run, is too old or speaks another contract, the CLI prints a
-one-check summary and exits 1 with `error: doctor detected failures`.
+Decision: David, 9 Dec 2026: "Keep standalone fallbacks for one release,
+then remove them".
 
-Text:
+`x0x instances`, `x0x autostart --remove`, `x0x doctor` and
+`x0x identity rebuild-revocation-store` keep a built-in copy of the
+commands for one release. The fallbacks ship in the release that contains
+crate split PR 7 (planned x0x 0.63). The next release removes them. When
+the CLI finds no usable `x0xd` (none found, or the probe fails for any
+reason in the table above), the CLI:
 
-```text
-Running diagnostics...
+1. Prints one line to stderr:
+   `warning: no usable x0xd found (<reason>); using the built-in x0x <command> fallback. This fallback will be removed in the next release.`
+   `<reason>` is the error from finding or probing `x0xd`, on one line (for
+   example `x0xd not found. Install it or ensure it's in the same directory
+   as x0x.`). `<command>` is `instances`, `autostart --remove`, `doctor` or
+   `identity rebuild-revocation-store`.
+2. Runs the same code that `x0xd service` and `x0xd admin` run
+   (`src/lifecycle/service.rs`, `src/lifecycle/admin.rs`) in its own
+   process. Stdout and the exit code are those of the CLI before the split.
+   Stderr is the warning line, then the stderr of the CLI before the split.
 
-x0xd: FAIL — <detail>
+A too-old `x0xd` gets the fallback and not the refusal, because these four
+commands do not use `x0xd`: before the split, the CLI ran them in its own
+process with any `x0xd` installed. `start` and `autostart` (also
+`--repair`) start `x0xd` or record it in a service definition, so they keep
+the refusal.
 
-Diagnostics complete with failures.
-```
+The fallbacks are in `src/cli/commands/lifecycle_fallback.rs`. Their four
+paths in `scripts/crate-direction-allowlist.txt` are a separate, temporary
+group.
 
-JSON (`--json`):
+### Removal (the release after the one that contains PR 7)
 
-```json
-{
-  "ok": false,
-  "x0xd": { "status": "fail", "detail": "<detail>" }
-}
-```
+The removal lands with crate split PR 8 (CLI move). It does this work:
 
-With `--bundle`, the CLI also prints
-`--bundle: no usable x0xd, so no bundle was written` to stderr.
+- Delete `src/cli/commands/lifecycle_fallback.rs` and its group in
+  `scripts/crate-direction-allowlist.txt`.
+- Restore the minimal CLI `doctor` summary for a missing or unusable
+  `x0xd` (`x0xd_doctor_failure` in commit 9551dece4).
+- Remove this section. `instances`, `autostart --remove` and
+  `identity rebuild-revocation-store` then fail as `start` does when
+  `x0xd` is not usable.
+
+PR 8 also moves `cli::commands::test_support::start_mock_server` to its new
+home and corrects the stale `src/cli/commands/daemon.rs` path in
+`docs/adr/consolidated/A14-r01-health-updates-and-recovery.md`.
 
 ## Tests
 
 - `tests/lifecycle_shim_contract.rs` runs the real `x0x` against a fake
   `x0xd` script: argv mapping, stdout and stderr passthrough, exit codes,
-  the old-`x0xd` refusal, the older-version warning and the minimal doctor.
+  the old-`x0xd` refusal, the older-version warning and the four standalone
+  fallbacks (stdout, exit code and the stderr warning, with no `x0xd` and
+  with an unusable `x0xd`).
 - `tests/lifecycle_service_argv.rs` runs the real `x0xd`: the probe line,
   the help goldens and the usage-error exit code.
 - `tests/golden/lifecycle/` holds the `--help` goldens of the shimmed CLI

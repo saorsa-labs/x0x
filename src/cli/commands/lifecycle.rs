@@ -3,16 +3,20 @@
 //! `x0x stop` talks to the daemon over HTTP. The other lifecycle commands
 //! run in the sibling `x0xd` (`x0xd service ...`, `x0xd admin ...`) through
 //! the argv, stdout, stderr and exit-code contract in
-//! `docs/x0xd-service-contract.md`.
+//! `docs/x0xd-service-contract.md`. For one release, `instances`,
+//! `autostart --remove`, `doctor` and `identity rebuild-revocation-store`
+//! run the built-in code in `lifecycle_fallback.rs` when no usable
+//! `x0xd` is found.
 
 use anyhow::{Context, Result};
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use x0x_api::service_contract::{self, ProbeLine};
 
+use super::lifecycle_fallback;
 use crate::cli::{DaemonClient, OutputFormat};
 
 const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,18 +61,31 @@ pub async fn autostart_repair(launcher: bool, dry_run: bool) -> Result<()> {
     .await
 }
 
-/// `x0x autostart --remove` — `x0xd service autostart-remove`.
+/// `x0x autostart --remove` — `x0xd service autostart-remove`, or the
+/// built-in fallback when no usable `x0xd` is found.
 pub async fn autostart_remove() -> Result<()> {
-    run_x0xd(service_args("autostart-remove", None)).await
+    run_x0xd_or_fallback(
+        service_args("autostart-remove", None),
+        "autostart --remove",
+        lifecycle_fallback::autostart_remove(),
+    )
+    .await
 }
 
-/// `x0x instances` — `x0xd service instances`.
+/// `x0x instances` — `x0xd service instances`, or the built-in fallback
+/// when no usable `x0xd` is found.
 pub async fn instances() -> Result<()> {
-    run_x0xd(service_args("instances", None)).await
+    run_x0xd_or_fallback(
+        service_args("instances", None),
+        "instances",
+        lifecycle_fallback::instances(),
+    )
+    .await
 }
 
 /// `x0x identity rebuild-revocation-store` —
-/// `x0xd admin identity install-revocation-store`.
+/// `x0xd admin identity install-revocation-store`, or the built-in fallback
+/// when no usable `x0xd` is found.
 pub async fn rebuild_revocation_store(
     instance: Option<&str>,
     carrier: &str,
@@ -76,20 +93,16 @@ pub async fn rebuild_revocation_store(
     empty: bool,
     confirm_empty: bool,
 ) -> Result<()> {
-    run_x0xd(install_revocation_store_args(
-        instance,
-        carrier,
-        from,
-        empty,
-        confirm_empty,
-    ))
+    run_x0xd_or_fallback(
+        install_revocation_store_args(instance, carrier, from, empty, confirm_empty),
+        "identity rebuild-revocation-store",
+        lifecycle_fallback::rebuild_revocation_store(instance, carrier, from, empty, confirm_empty),
+    )
     .await
 }
 
-/// `x0x doctor` — `x0xd service doctor`.
-///
-/// When no usable `x0xd` is found, prints a one-check summary (`x0xd`) in
-/// the same text or JSON form as the full report and fails.
+/// `x0x doctor` — `x0xd service doctor`, or the built-in fallback when no
+/// usable `x0xd` is found.
 pub async fn doctor(
     name: Option<&str>,
     api: Option<&str>,
@@ -97,36 +110,12 @@ pub async fn doctor(
     dump_request: bool,
     bundle: Option<Option<&Path>>,
 ) -> Result<()> {
-    let x0xd = match locate_x0xd().await {
-        Ok(x0xd) => x0xd,
-        Err(err) => {
-            if bundle.is_some() {
-                eprintln!("--bundle: no usable x0xd, so no bundle was written");
-            }
-            return x0xd_doctor_failure(format, &format!("{err:#}"), &mut std::io::stdout());
-        }
-    };
-    exec_x0xd(&x0xd, doctor_args(name, api, format, dump_request, bundle))
-}
-
-fn x0xd_doctor_failure(format: OutputFormat, detail: &str, out: &mut dyn Write) -> Result<()> {
-    match format {
-        OutputFormat::Json => {
-            let value = serde_json::json!({
-                "ok": false,
-                "x0xd": { "status": "fail", "detail": detail },
-            });
-            let text = serde_json::to_string_pretty(&value).context("serialize doctor JSON")?;
-            writeln!(out, "{text}")?;
-        }
-        OutputFormat::Text => {
-            writeln!(out, "Running diagnostics...\n")?;
-            writeln!(out, "x0xd: FAIL — {detail}")?;
-            writeln!(out)?;
-            writeln!(out, "Diagnostics complete with failures.")?;
-        }
-    }
-    anyhow::bail!("doctor detected failures")
+    run_x0xd_or_fallback(
+        doctor_args(name, api, format, dump_request, bundle),
+        "doctor",
+        lifecycle_fallback::doctor(name, api, format, dump_request, bundle),
+    )
+    .await
 }
 
 fn current_cli() -> Option<PathBuf> {
@@ -241,6 +230,20 @@ async fn run_x0xd(args: Vec<OsString>) -> Result<()> {
     exec_x0xd(&x0xd, args)
 }
 
+async fn run_x0xd_or_fallback(
+    args: Vec<OsString>,
+    command: &str,
+    fallback: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    match locate_x0xd().await {
+        Ok(x0xd) => exec_x0xd(&x0xd, args),
+        Err(err) => {
+            eprintln!("{}", lifecycle_fallback::deprecation_note(command, &err));
+            fallback.await
+        }
+    }
+}
+
 /// Find the sibling `x0xd` and check that it has the service contract.
 async fn locate_x0xd() -> Result<PathBuf> {
     let x0xd = find_x0xd()?;
@@ -294,7 +297,7 @@ fn probe_verdict(x0xd: &Path, stdout: &str) -> Result<String> {
             service_contract::CONTRACT_VERSION
         ),
         ProbeLine::Legacy { x0xd_version } => anyhow::bail!(
-            "x0xd {x0xd_version} at {} is too old for this x0x {CLI_VERSION}: it has no `service` subcommand, which x0x start, autostart, instances, doctor and identity rebuild-revocation-store need. Install x0x and x0xd from the same release",
+            "x0xd {x0xd_version} at {} is too old for this x0x {CLI_VERSION}: it has no `service` subcommand, which x0x start and autostart need. Install x0x and x0xd from the same release",
             x0xd.display()
         ),
         ProbeLine::Unrecognised => anyhow::bail!(
@@ -537,29 +540,6 @@ mod tests {
         assert_eq!(older_x0xd_warning(x0xd, CLI_VERSION), None);
         assert_eq!(older_x0xd_warning(x0xd, "999.0.0"), None);
         assert_eq!(older_x0xd_warning(x0xd, "not-a-version"), None);
-    }
-
-    #[test]
-    fn missing_x0xd_doctor_summary_keeps_the_doctor_forms() {
-        let mut text = Vec::new();
-        let err =
-            x0xd_doctor_failure(OutputFormat::Text, "x0xd not found.", &mut text).unwrap_err();
-        assert_eq!(format!("{err:#}"), "doctor detected failures");
-        assert_eq!(
-            String::from_utf8(text).unwrap(),
-            "Running diagnostics...\n\nx0xd: FAIL — x0xd not found.\n\nDiagnostics complete with failures.\n"
-        );
-
-        let mut json = Vec::new();
-        x0xd_doctor_failure(OutputFormat::Json, "x0xd not found.", &mut json).unwrap_err();
-        let value: serde_json::Value = serde_json::from_slice(&json).unwrap();
-        assert_eq!(
-            value,
-            serde_json::json!({
-                "ok": false,
-                "x0xd": { "status": "fail", "detail": "x0xd not found." }
-            })
-        );
     }
 
     use crate::cli::commands::test_support::start_mock_server;

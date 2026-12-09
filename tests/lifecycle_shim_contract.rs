@@ -253,16 +253,7 @@ fn old_x0xd_without_service_is_refused_before_any_lifecycle_argv() {
         &["start"][..],
         &["start", "--foreground"],
         &["autostart"],
-        &["autostart", "--remove"],
-        &["instances"],
-        &[
-            "identity",
-            "rebuild-revocation-store",
-            "--carrier",
-            "v3",
-            "--empty",
-            "--confirm-empty",
-        ],
+        &["autostart", "--repair", "--dry-run"],
     ] {
         let output = fixture.run(args, "x0xd 0.62.1", &[]);
         assert_eq!(output.status.code(), Some(1), "{args:?}");
@@ -284,19 +275,39 @@ fn old_x0xd_without_service_is_refused_before_any_lifecycle_argv() {
 }
 
 #[test]
-fn old_x0xd_doctor_prints_the_minimal_summary() {
+fn unusable_x0xd_sends_the_fallback_commands_to_the_built_in_code() {
     let fixture = Fixture::new(true);
-    let output = fixture.run(&["doctor", "--json"], "x0xd 0.62.1", &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(text(&output.stderr), "error: doctor detected failures\n");
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["x0xd"]["status"], "fail");
-    assert!(report["x0xd"]["detail"]
-        .as_str()
-        .unwrap()
-        .contains("is too old for this x0x"));
-    assert!(fixture.recorded_argv().is_none());
+    let x0xd = fixture.root.join("x0xd");
+    let x0xd = x0xd.display();
+    let cli = env!("CARGO_PKG_VERSION");
+    for (probe, envs, reason) in [
+        (
+            "x0xd 0.62.1",
+            &[][..],
+            format!("x0xd 0.62.1 at {x0xd} is too old for this x0x {cli}: it has no `service` subcommand, which x0x start and autostart need. Install x0x and x0xd from the same release"),
+        ),
+        (
+            "x0xd 9.9.9 service-contract 2",
+            &[],
+            format!("x0xd 9.9.9 at {x0xd} speaks service contract 2; this x0x {cli} needs contract 1. Install x0x and x0xd from the same release"),
+        ),
+        (
+            "not a version line",
+            &[],
+            format!("x0xd at {x0xd} gave an unrecognised answer to `x0xd service --version`"),
+        ),
+        (
+            "",
+            &[("FAKE_PROBE_EXIT", "3")],
+            format!("x0xd at {x0xd} failed `x0xd service --version` (exit status: 3)"),
+        ),
+    ] {
+        let output = fixture.run(&["instances"], probe, envs);
+        assert_eq!(output.status.code(), Some(0), "{probe:?}");
+        assert_eq!(text(&output.stdout), "No running instances found.\n");
+        assert_eq!(text(&output.stderr), fallback_note("instances", &reason));
+        assert!(fixture.recorded_argv().is_none(), "{probe:?}");
+    }
 }
 
 #[test]
@@ -322,63 +333,184 @@ fn older_x0xd_with_the_contract_warns_and_runs() {
 #[test]
 fn other_contract_revision_is_refused() {
     let fixture = Fixture::new(true);
-    let output = fixture.run(&["instances"], "x0xd 9.9.9 service-contract 2", &[]);
+    let output = fixture.run(&["start"], "x0xd 9.9.9 service-contract 2", &[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("speaks service contract 2"));
     assert!(fixture.recorded_argv().is_none());
 }
 
 #[test]
-fn missing_x0xd_fails_and_doctor_prints_the_minimal_summary() {
+fn missing_x0xd_fails_start() {
     let fixture = Fixture::new(false);
-    let not_found = "x0xd not found. Install it or ensure it's in the same directory as x0x.";
-
     let output = fixture.run(&["start"], "", &[]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(text(&output.stdout), "");
-    assert_eq!(text(&output.stderr), format!("error: {not_found}\n"));
-
-    let output = fixture.run(&["doctor"], "", &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert_eq!(
-        text(&output.stdout),
-        format!(
-            "Running diagnostics...\n\nx0xd: FAIL — {not_found}\n\nDiagnostics complete with failures.\n"
-        )
-    );
-    assert_eq!(text(&output.stderr), "error: doctor detected failures\n");
-
-    let output = fixture.run(&["--json", "doctor", "--bundle"], "", &[]);
-    assert_eq!(output.status.code(), Some(1));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
-    assert_eq!(
-        report,
-        serde_json::json!({"ok": false, "x0xd": {"status": "fail", "detail": not_found}})
-    );
     assert_eq!(
         text(&output.stderr),
-        "--bundle: no usable x0xd, so no bundle was written\nerror: doctor detected failures\n"
+        "error: x0xd not found. Install it or ensure it's in the same directory as x0x.\n"
     );
 }
 
 #[test]
-fn broken_x0xd_is_diagnosed() {
+fn broken_x0xd_is_refused_for_start() {
     let fixture = Fixture::new(true);
-    let output = fixture.run(&["doctor"], "", &[("FAKE_PROBE_EXIT", "3")]);
+    let output = fixture.run(&["start"], "", &[("FAKE_PROBE_EXIT", "3")]);
     assert_eq!(output.status.code(), Some(1));
-    let stdout = text(&output.stdout);
     assert!(
-        stdout.contains(&format!(
-            "x0xd: FAIL — x0xd at {} failed `x0xd service --version`",
+        text(&output.stderr).contains(&format!(
+            "x0xd at {} failed `x0xd service --version`",
             fixture.root.join("x0xd").display()
         )),
-        "{stdout}"
+        "{output:?}"
     );
 
-    let output = fixture.run(&["instances"], "not a version line", &[]);
+    let output = fixture.run(&["start"], "not a version line", &[]);
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("gave an unrecognised answer"));
     assert!(fixture.recorded_argv().is_none());
+}
+
+const NOT_FOUND: &str = "x0xd not found. Install it or ensure it's in the same directory as x0x.";
+
+fn fallback_note(command: &str, reason: &str) -> String {
+    format!(
+        "warning: no usable x0xd found ({reason}); using the built-in x0x {command} fallback. This fallback will be removed in the next release.\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+const DATA_DIR: &str = "Library/Application Support";
+#[cfg(target_os = "linux")]
+const DATA_DIR: &str = ".local/share";
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn instances_fallback_without_x0xd() {
+    let fixture = Fixture::new(false);
+    let output = fixture.run(&["instances"], "", &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(text(&output.stdout), "No running instances found.\n");
+    assert_eq!(text(&output.stderr), fallback_note("instances", NOT_FOUND));
+
+    let ghost = fixture.root.join("home").join(DATA_DIR).join("x0x-ghost");
+    std::fs::create_dir_all(&ghost).expect("instance dir");
+    std::fs::write(ghost.join("api.port"), "").expect("empty api.port");
+    let output = fixture.run(&["instances"], "", &[]);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        text(&output.stdout),
+        "NAME   API                    STATUS    \nghost                         stale     \n"
+    );
+    assert_eq!(text(&output.stderr), fallback_note("instances", NOT_FOUND));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn autostart_remove_fallback_without_x0xd() {
+    let fixture = Fixture::new(false);
+    #[cfg(target_os = "linux")]
+    {
+        let fake = fixture.root.join("empty-path/systemctl");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("write fake systemctl");
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake systemctl");
+    }
+    let output = fixture.run(&["autostart", "--remove"], "", &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    #[cfg(target_os = "macos")]
+    assert_eq!(text(&output.stdout), "Autostart removed (launchd)\n");
+    #[cfg(target_os = "linux")]
+    assert_eq!(text(&output.stdout), "Autostart removed (systemd)\n");
+    assert_eq!(
+        text(&output.stderr),
+        fallback_note("autostart --remove", NOT_FOUND)
+    );
+}
+
+#[test]
+fn rebuild_revocation_store_fallback_without_x0xd() {
+    let fixture = Fixture::new(false);
+    let note = fallback_note("identity rebuild-revocation-store", NOT_FOUND);
+    let rebuild = [
+        "identity",
+        "rebuild-revocation-store",
+        "--carrier",
+        "v3",
+        "--empty",
+        "--confirm-empty",
+    ];
+
+    let output = fixture.run(&rebuild[..5], "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        format!("{note}error: --empty needs --confirm-empty. That flag is the operator's evidence that the set is complete\n")
+    );
+
+    let home = fixture.root.join("home/.x0x");
+    let output = fixture.run(&rebuild, "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(text(&output.stdout), "");
+    assert_eq!(
+        text(&output.stderr),
+        format!(
+            "{note}error: identity directory {} does not exist\n",
+            home.display()
+        )
+    );
+
+    std::fs::create_dir(&home).expect("identity dir");
+    let output = fixture.run(&rebuild, "", &[]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "Validated and installed an empty revocations-v3.bin in {}.\nThe operator confirmed that this empty set is complete.\nThe quarantine file was left in place. Start x0xd again.\n",
+            home.display()
+        )
+    );
+    assert_eq!(text(&output.stderr), note);
+    assert!(home.join("revocations-v3.bin").is_file());
+}
+
+#[test]
+fn doctor_fallback_without_x0xd() {
+    let fixture = Fixture::new(false);
+    let note = fallback_note("doctor", NOT_FOUND);
+    let unreachable = "daemon not reachable: Named instance 'nobody' is not running. Start it with: x0x --name nobody start";
+
+    let output = fixture.run(&["--name", "nobody", "--json", "doctor"], "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
+    let skipped = serde_json::json!({"detail": "skipped: daemon unreachable", "status": "fail"});
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "connectivity": {"detail": unreachable, "status": "fail"},
+            "key_health": skipped,
+            "ok": false,
+            "store_integrity": skipped,
+            "upgrade": skipped,
+        })
+    );
+    assert_eq!(
+        text(&output.stderr),
+        format!("{note}error: doctor detected failures\n")
+    );
+
+    let output = fixture.run(&["--name", "nobody", "doctor"], "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "Running diagnostics...\n\nConnectivity: FAIL — {unreachable}\nKey health: FAIL — skipped: daemon unreachable\nStore integrity: FAIL — skipped: daemon unreachable\nUpgrade: FAIL — skipped: daemon unreachable\n\nDiagnostics complete with failures.\n"
+        )
+    );
+    assert_eq!(
+        text(&output.stderr),
+        format!("{note}error: doctor detected failures\n")
+    );
 }
 
 #[test]
