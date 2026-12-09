@@ -147,7 +147,8 @@ tempfile = "3.14"
 "#,
     )
     .expect("fixture build script");
-    let verifier = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/upgrade/signature.rs");
+    let verifier =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/x0x-release/src/signature.rs");
     std::fs::write(
         root.join("src/main.rs"),
         format!(

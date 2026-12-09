@@ -23,31 +23,9 @@ use super::{UpgradeError, UpgradeResult, Upgrader};
 pub(crate) const HTTP_DEFERRED_RESTART_DELAY: std::time::Duration =
     std::time::Duration::from_millis(750);
 
-/// CLI-only reinstall for a binary this apply did not replace (#1104).
-///
-/// `scripts/install.sh` has no CLI-only mode: it stops the daemon and
-/// installs `x0xd` as well. This command installs only the `x0x` binary.
-pub(crate) const CLI_REINSTALL_HINT: &str = "\
-This command installs only the x0x CLI. It does not replace x0xd:
-  cargo install x0x --bin x0x --force";
-
-/// Packaged CLI file name for this platform.
-pub(crate) fn cli_file_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "x0x.exe"
-    } else {
-        "x0x"
-    }
-}
-
-/// Packaged daemon file name for this platform.
-pub(crate) fn daemon_file_name() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "x0xd.exe"
-    } else {
-        "x0xd"
-    }
-}
+pub(crate) use x0x_release::cli_file_name;
+#[cfg(test)]
+use x0x_release::{daemon_file_name, CLI_REINSTALL_HINT};
 
 /// Sibling `x0x` beside the daemon path apply is replacing.
 ///

@@ -16,9 +16,9 @@ use std::time::Duration;
 use anyhow::Result;
 
 use crate::cli::DaemonClient;
-use crate::upgrade::apply::{self, CLI_REINSTALL_HINT};
-use crate::upgrade::monitor::UpgradeMonitor;
-use crate::upgrade::UpgradeError;
+use x0x_release::monitor::UpgradeMonitor;
+use x0x_release::ReleaseError;
+use x0x_release::{daemon_file_name, CLI_REINSTALL_HINT};
 
 const REPO: &str = "saorsa-labs/x0x";
 
@@ -311,7 +311,7 @@ fn applied_release_version(response: &serde_json::Value) -> Option<&str> {
 /// True when `release` is a strictly newer semver than `current`.
 /// An unparseable version is not an update (#1104).
 pub(crate) fn release_is_newer(current: &str, release: &str) -> bool {
-    crate::upgrade::manifest::is_newer(release, current)
+    x0x_release::manifest::is_newer(release, current)
 }
 
 /// Check releases without installing; refuse standalone installation.
@@ -443,7 +443,7 @@ pub(crate) fn running_daemon_executable(
     }
     let exe = exe_for_pid(pid, instance.as_deref())?;
     exe.file_name()
-        .is_some_and(|file| file == apply::daemon_file_name())
+        .is_some_and(|file| file == daemon_file_name())
         .then_some(exe)
 }
 
@@ -730,7 +730,7 @@ fn exe_if_this_instance(
     let exe = strip_deleted_suffix(exe);
     if exe
         .file_name()
-        .is_none_or(|file| file != apply::daemon_file_name())
+        .is_none_or(|file| file != daemon_file_name())
     {
         return None;
     }
@@ -900,7 +900,7 @@ fn argv_from_procargs2(buf: &[u8]) -> Option<Vec<String>> {
 #[cfg(target_os = "linux")]
 fn linux_process_executable(pid: u32, instance: Option<&str>) -> Option<PathBuf> {
     let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
-    if comm.trim() != apply::daemon_file_name() {
+    if comm.trim() != daemon_file_name() {
         return None;
     }
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
@@ -992,8 +992,8 @@ That command installs only the x0x CLI. It does not replace x0xd.\n"
 
 /// If the error is a signature verification failure, print recovery instructions
 /// so users on older builds with a mismatched signing key can still upgrade.
-fn print_signature_recovery_hint(err: &UpgradeError, current: &str) {
-    if !matches!(err, UpgradeError::ManifestSignatureInvalid) {
+fn print_signature_recovery_hint(err: &ReleaseError, current: &str) {
+    if !matches!(err, ReleaseError::ManifestSignatureInvalid) {
         return;
     }
     eprintln!("{}", signature_recovery_hint(current));
@@ -1002,8 +1002,8 @@ fn print_signature_recovery_hint(err: &UpgradeError, current: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::upgrade::UpgradeError;
     use std::path::PathBuf;
+    use x0x_release::cli_file_name;
 
     fn write_bin(dir: &Path, name: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
@@ -1040,13 +1040,13 @@ mod tests {
         );
         assert!(!hint.contains("install.sh"), "{hint}");
         assert!(!hint.contains("cargo install x0x --force\n"), "{hint}");
-        print_signature_recovery_hint(&UpgradeError::ManifestSignatureInvalid, "0.19.42");
+        print_signature_recovery_hint(&ReleaseError::ManifestSignatureInvalid, "0.19.42");
     }
 
     #[test]
     fn print_signature_recovery_hint_skips_for_other_errors() {
         print_signature_recovery_hint(
-            &UpgradeError::ManifestFetchFailed("network error".to_string()),
+            &ReleaseError::ManifestFetchFailed("network error".to_string()),
             "0.19.42",
         );
     }
@@ -1153,9 +1153,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cargo = root.path().join(".cargo/bin");
         let local = root.path().join("usr/local/bin");
-        let cli = write_bin(&cargo, apply::cli_file_name());
-        write_bin(&cargo, apply::daemon_file_name());
-        let daemon = write_bin(&local, apply::daemon_file_name());
+        let cli = write_bin(&cargo, cli_file_name());
+        write_bin(&cargo, daemon_file_name());
+        let daemon = write_bin(&local, daemon_file_name());
         assert_eq!(
             split_relation(&cli, Some(&daemon)),
             SplitView::Apart,
@@ -1183,10 +1183,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("usr/local/bin");
         let link_dir = root.path().join("home/bin");
-        let real_cli = write_bin(&bin, apply::cli_file_name());
-        let daemon = write_bin(&bin, apply::daemon_file_name());
+        let real_cli = write_bin(&bin, cli_file_name());
+        let daemon = write_bin(&bin, daemon_file_name());
         std::fs::create_dir_all(&link_dir).unwrap();
-        let link = link_dir.join(apply::cli_file_name());
+        let link = link_dir.join(cli_file_name());
         symlink(&real_cli, &link).unwrap();
         assert_eq!(split_relation(&link, Some(&daemon)), SplitView::Beside);
         let report = check_report(&CheckFacts {
@@ -1210,8 +1210,8 @@ mod tests {
     fn issue1104_unknown_daemon_executable_does_not_warn_a_current_cli() {
         let root = tempfile::tempdir().unwrap();
         let cargo = root.path().join(".cargo/bin");
-        let cli = write_bin(&cargo, apply::cli_file_name());
-        write_bin(&cargo, apply::daemon_file_name());
+        let cli = write_bin(&cargo, cli_file_name());
+        write_bin(&cargo, daemon_file_name());
         assert_eq!(split_relation(&cli, None), SplitView::Unknown);
         let report = check_report(&CheckFacts {
             cli_version: "2.0.0",
@@ -1297,8 +1297,8 @@ mod tests {
     #[test]
     fn issue1104_apply_notice_when_split_cli_is_older() {
         let root = tempfile::tempdir().unwrap();
-        let cli = write_bin(&root.path().join("B"), apply::cli_file_name());
-        let daemon = write_bin(&root.path().join("A"), apply::daemon_file_name());
+        let cli = write_bin(&root.path().join("B"), cli_file_name());
+        let daemon = write_bin(&root.path().join("A"), daemon_file_name());
         let response = serde_json::json!({"applied": true, "version": "1.4.0"});
         let applied = applied_release_version(&response).expect("version");
         let notice = split_cli_notice(Some(&cli), Some(&daemon), "1.0.0", applied).expect("notice");
@@ -1313,7 +1313,7 @@ mod tests {
         );
         assert!(split_cli_notice(Some(&cli), Some(&daemon), "1.4.0", applied).is_none());
         assert!(split_cli_notice(Some(&cli), Some(&daemon), "2.0.0", applied).is_none());
-        let beside = write_bin(daemon.parent().unwrap(), apply::cli_file_name());
+        let beside = write_bin(daemon.parent().unwrap(), cli_file_name());
         assert!(split_cli_notice(Some(&beside), Some(&daemon), "1.0.0", applied).is_none());
         let unknown = split_cli_notice(Some(&cli), None, "1.0.0", applied).expect("cannot tell");
         assert!(unknown.contains(CANNOT_TELL_SPLIT), "{unknown}");
@@ -1342,8 +1342,8 @@ mod tests {
         std::fs::write(alice_dir.join("instance.lock"), "22").unwrap();
         let local = root.path().join("usr/local/bin");
         let cargo = root.path().join(".cargo/bin");
-        let local_daemon = write_bin(&local, apply::daemon_file_name());
-        let cargo_daemon = write_bin(&cargo, apply::daemon_file_name());
+        let local_daemon = write_bin(&local, daemon_file_name());
+        let cargo_daemon = write_bin(&cargo, daemon_file_name());
 
         let named = DaemonClient::resolve_base_url(Some("alice"), None, root.path()).unwrap();
         assert_eq!(named, "http://127.0.0.1:13999");
@@ -1578,8 +1578,8 @@ mod tests {
     fn issue1104_deleted_cli_suffix_is_still_beside_the_daemon() {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
-        let cli = write_bin(&bin, apply::cli_file_name());
-        let daemon = write_bin(&bin, apply::daemon_file_name());
+        let cli = write_bin(&bin, cli_file_name());
+        let daemon = write_bin(&bin, daemon_file_name());
         let deleted = PathBuf::from(format!("{} (deleted)", cli.display()));
         assert_eq!(
             split_relation(&deleted, Some(&daemon)),
@@ -1596,8 +1596,8 @@ mod tests {
     #[test]
     fn issue1104_missing_path_is_unknown_and_does_not_claim_a_split() {
         let root = tempfile::tempdir().unwrap();
-        let missing = root.path().join("missing").join(apply::cli_file_name());
-        let daemon = write_bin(&root.path().join("bin"), apply::daemon_file_name());
+        let missing = root.path().join("missing").join(cli_file_name());
+        let daemon = write_bin(&root.path().join("bin"), daemon_file_name());
         assert_eq!(split_relation(&missing, Some(&daemon)), SplitView::Unknown);
         let report = check_report(&CheckFacts {
             cli_version: "1.0.0",
@@ -1642,7 +1642,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("api.port"), "127.0.0.1:12700\n").unwrap();
         std::fs::write(dir.join("instance.lock"), "11").unwrap();
-        let daemon = write_bin(&root.path().join("bin"), apply::daemon_file_name());
+        let daemon = write_bin(&root.path().join("bin"), daemon_file_name());
         for api in [
             "localhost:12700",
             "http://LOCALHOST:12700",
@@ -1675,7 +1675,7 @@ mod tests {
         std::fs::write(second.join("api.port"), "localhost:12700\n").unwrap();
         std::fs::write(first.join("instance.lock"), "11").unwrap();
         std::fs::write(second.join("instance.lock"), "22").unwrap();
-        let daemon = write_bin(&root.path().join("bin"), apply::daemon_file_name());
+        let daemon = write_bin(&root.path().join("bin"), daemon_file_name());
         assert!(
             running_daemon_executable(root.path(), None, Some("127.0.0.1:12700"), |_, _| {
                 Some(daemon.clone())
@@ -1714,13 +1714,10 @@ mod tests {
         assert!(!argv_names_instance(&default_args, Some("alice"), None));
         assert!(!argv_names_instance(&[], None, None));
 
-        let daemon = PathBuf::from(format!("/usr/local/bin/{}", apply::daemon_file_name()));
+        let daemon = PathBuf::from(format!("/usr/local/bin/{}", daemon_file_name()));
         assert!(exe_if_this_instance(daemon.clone(), &alice, Some("alice"), None).is_some());
         assert!(exe_if_this_instance(daemon.clone(), &bob, Some("alice"), None).is_none());
-        let deleted = PathBuf::from(format!(
-            "/usr/local/bin/{} (deleted)",
-            apply::daemon_file_name()
-        ));
+        let deleted = PathBuf::from(format!("/usr/local/bin/{} (deleted)", daemon_file_name()));
         assert_eq!(
             exe_if_this_instance(deleted, &default_args, None, None).as_deref(),
             Some(daemon.as_path())
@@ -1922,7 +1919,7 @@ mod tests {
         let dir = root.path().join("x0x");
         std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("instance.lock"), std::process::id().to_string()).unwrap();
-        let daemon = write_bin(&root.path().join("bin"), apply::daemon_file_name());
+        let daemon = write_bin(&root.path().join("bin"), daemon_file_name());
         let found = running_daemon_executable(root.path(), None, None, |pid, instance| {
             assert_eq!(pid, std::process::id());
             assert_eq!(instance, None);
@@ -1943,7 +1940,7 @@ mod tests {
         file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();
         drop(file);
-        let daemon = write_bin(&root.path().join("bin"), apply::daemon_file_name());
+        let daemon = write_bin(&root.path().join("bin"), daemon_file_name());
         assert!(
             running_daemon_executable(root.path(), None, None, |_, _| Some(daemon.clone()))
                 .is_none(),
@@ -1955,8 +1952,8 @@ mod tests {
     fn issue1104_apply_notice_retries_across_the_restart_window() {
         let root = tempfile::tempdir().unwrap();
         let bin = root.path().join("bin");
-        let cli = write_bin(&bin, apply::cli_file_name());
-        let daemon = write_bin(&bin, apply::daemon_file_name());
+        let cli = write_bin(&bin, cli_file_name());
+        let daemon = write_bin(&bin, daemon_file_name());
         let calls = std::cell::Cell::new(0u32);
         let notice = notice_for_applied_version(
             Some(&cli),

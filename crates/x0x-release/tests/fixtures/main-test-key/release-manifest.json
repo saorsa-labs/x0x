@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "version": "0.62.1",
+  "channel": "stable",
+  "timestamp": 1796774400,
+  "assets": [
+    {
+      "target": "aarch64-apple-darwin",
+      "archive_url": "https://example.invalid/x0x-macos-arm64.tar.gz",
+      "archive_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "signature_url": "https://example.invalid/x0x-macos-arm64.tar.gz.sig"
+    }
+  ],
+  "skill_url": "",
+  "skill_sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+}

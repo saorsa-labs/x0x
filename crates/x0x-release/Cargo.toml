@@ -1,0 +1,38 @@
+[package]
+name = "x0x-release"
+version.workspace = true
+edition = "2021"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "Release manifests, ML-DSA-65 release signature verification and the GitHub release check for x0x"
+repository = "https://github.com/saorsa-labs/x0x"
+homepage = "https://saorsalabs.com"
+documentation = "https://docs.rs/x0x-release"
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+
+[lib]
+name = "x0x_release"
+
+[dependencies]
+anyhow = "1.0"
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+saorsa-pqc = "0.5"
+semver = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0"
+tracing = "0.1"
+
+[features]
+# Private debug fixtures only; never permitted in a non-debug build.
+upgrade-test-signing = ["dep:fips204"]
+test-api-base-override = []
+
+[build-dependencies]
+# Reuse the existing fips204 graph; no keypair is retained or committed.
+fips204 = { version = "0.4.6", optional = true, default-features = false, features = ["ml-dsa-65", "default-rng"] }
+
+[dev-dependencies]
+tempfile = "3.14"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }

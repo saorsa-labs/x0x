@@ -26,8 +26,8 @@ mod inventory_systemd_lists;
 pub(crate) mod journal;
 pub mod launcher_contract;
 pub(crate) mod log_flush;
-pub mod manifest;
-pub mod monitor;
+pub use x0x_release::manifest;
+pub use x0x_release::monitor;
 pub(crate) mod pair;
 #[cfg(unix)]
 pub(crate) mod plan_binding;
@@ -43,11 +43,13 @@ pub mod restart;
 pub mod rollout;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) mod shutdown_flush;
-pub mod signature;
+pub use x0x_release::signature;
 pub(crate) mod staging;
 pub(crate) mod staging_runtime;
 pub(crate) mod staging_selection;
-pub mod verification_probe;
+pub use x0x_release::verification_probe;
+#[cfg(test)]
+mod release_tests;
 
 #[cfg(unix)]
 mod inventory_argv;
@@ -759,6 +761,27 @@ pub enum UpgradeError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl From<x0x_release::ReleaseError> for UpgradeError {
+    fn from(error: x0x_release::ReleaseError) -> Self {
+        match error {
+            x0x_release::ReleaseError::InvalidManifest(reason) => Self::InvalidManifest(reason),
+            x0x_release::ReleaseError::ManifestTimestampInFuture {
+                timestamp,
+                now,
+                max_future_skew_secs,
+            } => Self::ManifestTimestampInFuture {
+                timestamp,
+                now,
+                max_future_skew_secs,
+            },
+            x0x_release::ReleaseError::ManifestSignatureInvalid => Self::ManifestSignatureInvalid,
+            x0x_release::ReleaseError::ManifestFetchFailed(reason) => {
+                Self::ManifestFetchFailed(reason)
+            }
+        }
+    }
 }
 
 #[cfg(test)]

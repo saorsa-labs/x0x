@@ -2640,7 +2640,7 @@ fn reset_sigpipe_to_default() {
 }
 
 fn main() -> ExitCode {
-    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested() {
+    if let Some(result) = x0x_release::verification_probe::run_if_requested(x0x::VERSION) {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {

@@ -3,7 +3,6 @@
 # This list only shrinks. Regenerate: python3 scripts/check-crate-direction.py --write-allowlist
 src/bin/x0x.rs x0x::VERSION
 src/bin/x0x.rs x0x::server::run_cli_runtime
-src/bin/x0x.rs x0x::upgrade::verification_probe::run_if_requested
 src/cli/commands/daemon.rs crate::VERSION
 src/cli/commands/daemon.rs crate::upgrade::companion_failure::RECORD
 src/cli/commands/daemon.rs crate::upgrade::companion_failure::backoff_secs
@@ -35,8 +34,3 @@ src/cli/commands/identity.rs crate::revocation::RevocationSet::new
 src/cli/commands/identity.rs crate::storage::install_operator_revocation_carrier
 src/cli/commands/mcp.rs crate::VERSION
 src/cli/commands/upgrade.rs crate::VERSION
-src/cli/commands/upgrade.rs crate::upgrade::UpgradeError
-src/cli/commands/upgrade.rs crate::upgrade::apply
-src/cli/commands/upgrade.rs crate::upgrade::apply::CLI_REINSTALL_HINT
-src/cli/commands/upgrade.rs crate::upgrade::manifest::is_newer
-src/cli/commands/upgrade.rs crate::upgrade::monitor::UpgradeMonitor

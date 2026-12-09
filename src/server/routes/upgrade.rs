@@ -1808,6 +1808,7 @@ pub(in crate::server) async fn run_fallback_github_poll(
                         .with_include_prereleases(config.include_prereleases)
                         .check_for_updates()
                         .await
+                        .map_err(x0x::upgrade::UpgradeError::from)
                 }
                 .await;
                 observe_upgrade(&observations, |record| {
@@ -2346,7 +2347,10 @@ async fn broadcast_fetch_current_manifest(
 ) -> Result<Option<crate::upgrade::monitor::VerifiedRelease>, x0x::upgrade::UpgradeError> {
     match broadcast_feed_seam::take() {
         Some(injected) => injected,
-        None => monitor.fetch_current_manifest().await,
+        None => monitor
+            .fetch_current_manifest()
+            .await
+            .map_err(x0x::upgrade::UpgradeError::from),
     }
 }
 
@@ -2354,7 +2358,10 @@ async fn broadcast_fetch_current_manifest(
 async fn broadcast_fetch_current_manifest(
     monitor: &UpgradeMonitor,
 ) -> Result<Option<crate::upgrade::monitor::VerifiedRelease>, x0x::upgrade::UpgradeError> {
-    monitor.fetch_current_manifest().await
+    monitor
+        .fetch_current_manifest()
+        .await
+        .map_err(x0x::upgrade::UpgradeError::from)
 }
 
 /// The update-monitor answer for a route: the injected test answer when
@@ -2366,7 +2373,10 @@ async fn monitor_check(
 ) -> Result<Option<crate::upgrade::monitor::VerifiedRelease>, x0x::upgrade::UpgradeError> {
     match upgrade_check_feed_seam::take() {
         Some(injected) => Ok(injected),
-        None => monitor.check_for_updates().await,
+        None => monitor
+            .check_for_updates()
+            .await
+            .map_err(x0x::upgrade::UpgradeError::from),
     }
 }
 
@@ -2374,7 +2384,10 @@ async fn monitor_check(
 async fn monitor_check(
     monitor: &UpgradeMonitor,
 ) -> Result<Option<crate::upgrade::monitor::VerifiedRelease>, x0x::upgrade::UpgradeError> {
-    monitor.check_for_updates().await
+    monitor
+        .check_for_updates()
+        .await
+        .map_err(x0x::upgrade::UpgradeError::from)
 }
 
 /// GET /upgrade — check for available updates.

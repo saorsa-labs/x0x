@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::UpgradeError;
+use super::ReleaseError;
 
 /// Well-known gossip topic for release notifications.
 pub const RELEASE_TOPIC: &str = "x0x/release";
@@ -57,15 +57,15 @@ impl ReleaseManifest {
 
 /// Verify original signed bytes, then enforce eligibility before accepting a manifest.
 /// The production and test-key paths differ only in the trusted public key.
-pub(crate) fn verify_eligible_manifest(
+pub fn verify_eligible_manifest(
     json: &[u8],
     signature: &[u8],
     trusted_key: &[u8],
-) -> Result<ReleaseManifest, UpgradeError> {
+) -> Result<ReleaseManifest, ReleaseError> {
     super::signature::verify_bytes_signature_with_key(json, signature, trusted_key)
-        .map_err(|_| UpgradeError::ManifestSignatureInvalid)?;
+        .map_err(|_| ReleaseError::ManifestSignatureInvalid)?;
     let manifest = serde_json::from_slice(json)
-        .map_err(|error| UpgradeError::InvalidManifest(error.to_string()))?;
+        .map_err(|error| ReleaseError::InvalidManifest(error.to_string()))?;
     super::monitor::validate_manifest_timestamp(&manifest)?;
     Ok(manifest)
 }
@@ -83,23 +83,23 @@ pub fn encode_signed_manifest(manifest_json: &[u8], signature: &[u8]) -> Vec<u8>
 }
 
 /// Decode gossip payload into (manifest JSON, signature) slices.
-pub fn decode_signed_manifest(payload: &[u8]) -> Result<(&[u8], &[u8]), UpgradeError> {
+pub fn decode_signed_manifest(payload: &[u8]) -> Result<(&[u8], &[u8]), ReleaseError> {
     if payload.len() < 4 {
-        return Err(UpgradeError::InvalidManifest("payload too short".into()));
+        return Err(ReleaseError::InvalidManifest("payload too short".into()));
     }
     let len_bytes: [u8; 4] = payload[..4]
         .try_into()
-        .map_err(|_| UpgradeError::InvalidManifest("length prefix not 4 bytes".into()))?;
+        .map_err(|_| ReleaseError::InvalidManifest("length prefix not 4 bytes".into()))?;
     let len = u32::from_be_bytes(len_bytes) as usize;
     if payload.len() < 4 + len {
-        return Err(UpgradeError::InvalidManifest(
+        return Err(ReleaseError::InvalidManifest(
             "payload truncated: manifest length exceeds payload size".into(),
         ));
     }
     let manifest_json = &payload[4..4 + len];
     let signature = &payload[4 + len..];
     if signature.is_empty() {
-        return Err(UpgradeError::InvalidManifest(
+        return Err(ReleaseError::InvalidManifest(
             "missing signature after manifest".into(),
         ));
     }
