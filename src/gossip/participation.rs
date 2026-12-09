@@ -324,8 +324,8 @@ enum AutoPromoteState {
     Promoted,
 }
 
-/// Hysteresis-protected auto-promotion from `Leaf` to `Full` when
-/// `ant-quic` proves sustained global direct inbound reachability.
+/// Hysteresis-protected auto-promotion of a `Leaf` node to bounded relay
+/// duty when `ant-quic` proves sustained global direct inbound reachability.
 #[derive(Debug)]
 pub struct PublicAutoPromoteTracker {
     enabled: bool,
@@ -769,8 +769,8 @@ mod tests {
     #[test]
     fn participation_snapshot_includes_auto_promote_fields() {
         let snap = ParticipationSnapshot {
-            mode: ParticipationMode::Full,
-            reason: "auto_promoted_public".to_string(),
+            mode: ParticipationMode::Leaf,
+            reason: "auto_promoted_relay".to_string(),
             passthrough_refresh_runs: 0,
             passthrough_refresh_ran: false,
             unsubscribed_refused_frames: 0,
@@ -787,6 +787,7 @@ mod tests {
         let json = serde_json::to_value(&snap).expect("serialize");
         assert_eq!(json["auto_promote_public"], true);
         assert_eq!(json["auto_promoted"], true);
-        assert_eq!(json["mode"], "full");
+        assert_eq!(json["mode"], "leaf");
+        assert_eq!(json["reason"], "auto_promoted_relay");
     }
 }

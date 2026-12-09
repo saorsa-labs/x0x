@@ -1334,11 +1334,12 @@ impl CommunityRelayQuotaPolicy {
 }
 
 /// Default bounded community relay quota parameters for auto-promoted public nodes.
-pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 16;
-/// Default per-session cap (256 KiB/s) for auto-promoted community relays.
-pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 256 * 1024;
-/// Default aggregate cap (~8 Mbps / 1 MB/s) when `max_upload_mbps` is unset or disabled.
-pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 1_000_000;
+pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 8;
+/// Per-session cap (62,500 B/s, a quarter of the aggregate) so at least four
+/// sessions share an auto-promoted community relay.
+pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 62_500;
+/// Aggregate relay ceiling (2 Mbit/s) for auto-promoted community relays.
+pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 250_000;
 /// Floor for positive explicit upload-cap derivations (64 KiB/s) unless the upload cap itself is smaller.
 pub const MIN_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 64 * 1024;
 /// Default idle session timeout (120 s) for auto-promoted community relays.
@@ -1346,11 +1347,11 @@ pub const DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS: u64 = 120;
 
 /// Compute bounded community MASQUE relay quotas for an auto-promoted public node.
 ///
+/// The aggregate relay budget never exceeds [`DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS`].
 /// When `max_upload_mbps` is explicitly configured to a positive finite value, the
-/// aggregate relay budget is capped at 30% of that upload ceiling (floored at
+/// budget is also capped at 30% of that upload ceiling (floored at
 /// [`MIN_COMMUNITY_RELAY_GLOBAL_BPS`] without ever exceeding the configured upload
-/// ceiling). Otherwise [`DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS`] is used. Per-session
-/// throughput is always clamped to `<= max_global_bytes_per_sec`.
+/// ceiling). Per-session throughput is always clamped to `<= max_global_bytes_per_sec`.
 #[must_use]
 pub fn compute_community_relay_quota(max_upload_mbps: Option<f64>) -> CommunityRelayQuotaPolicy {
     let max_global_bytes_per_sec = match max_upload_mbps {
@@ -1360,6 +1361,7 @@ pub fn compute_community_relay_quota(max_upload_mbps: Option<f64>) -> CommunityR
             thirty_pct
                 .max(MIN_COMMUNITY_RELAY_GLOBAL_BPS)
                 .min(total_bps)
+                .min(DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS)
         }
         _ => DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS,
     };
@@ -17658,10 +17660,10 @@ mod message_tests {
             uncapped.max_global_bytes_per_sec,
             DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS
         );
-        assert_eq!(
-            uncapped.max_session_bytes_per_sec,
-            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
-        );
+        assert_eq!(uncapped.max_sessions, 8);
+        assert_eq!(uncapped.max_global_bytes_per_sec, 250_000);
+        assert_eq!(uncapped.max_session_bytes_per_sec, 62_500);
+        assert!(uncapped.max_global_bytes_per_sec / uncapped.max_session_bytes_per_sec >= 4);
         assert_eq!(
             uncapped.session_idle_timeout_secs,
             DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS
@@ -17670,13 +17672,13 @@ mod message_tests {
         let disabled = compute_community_relay_quota(Some(0.0));
         assert_eq!(disabled, uncapped);
 
-        // 10 Mbps = 1_250_000 B/s -> 30% = 375_000 B/s; per-session stays 256 KiB/s.
         let ten_mbps = compute_community_relay_quota(Some(10.0));
-        assert_eq!(ten_mbps.max_global_bytes_per_sec, 375_000);
-        assert_eq!(
-            ten_mbps.max_session_bytes_per_sec,
-            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
-        );
+        assert_eq!(ten_mbps.max_global_bytes_per_sec, 250_000);
+        assert_eq!(ten_mbps.max_session_bytes_per_sec, 62_500);
+
+        let five_mbps = compute_community_relay_quota(Some(5.0));
+        assert_eq!(five_mbps.max_global_bytes_per_sec, 187_500);
+        assert_eq!(five_mbps.max_session_bytes_per_sec, 62_500);
 
         // 1 Mbps = 125_000 B/s -> 30% = 37_500 B/s -> floored to 64 KiB/s (65_536 <= 125_000).
         let one_mbps = compute_community_relay_quota(Some(1.0));
@@ -17684,10 +17686,7 @@ mod message_tests {
             one_mbps.max_global_bytes_per_sec,
             MIN_COMMUNITY_RELAY_GLOBAL_BPS
         );
-        assert_eq!(
-            one_mbps.max_session_bytes_per_sec,
-            MIN_COMMUNITY_RELAY_GLOBAL_BPS
-        );
+        assert_eq!(one_mbps.max_session_bytes_per_sec, 62_500);
 
         // Tiny 0.1 Mbps = 12_500 B/s -> never exceeds configured upload cap.
         let tiny = compute_community_relay_quota(Some(0.1));

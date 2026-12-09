@@ -544,7 +544,6 @@ pub struct UploadCap {
     burst_bytes: u64,
     bucket: Mutex<BucketState>,
     degraded_flag: AtomicBool,
-    enforcement_bypass: AtomicBool,
     sent_bytes: [AtomicU64; CLASS_COUNT],
     brief_wait_events: AtomicU64,
     brief_wait_ms_total: AtomicU64,
@@ -582,7 +581,6 @@ impl UploadCap {
             burst_bytes,
             bucket: Mutex::new(BucketState::new(burst_bytes, Instant::now())),
             degraded_flag: AtomicBool::new(false),
-            enforcement_bypass: AtomicBool::new(false),
             sent_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             brief_wait_events: AtomicU64::new(0),
             brief_wait_ms_total: AtomicU64::new(0),
@@ -602,32 +600,17 @@ impl UploadCap {
         Self::new(None)
     }
 
-    /// Bypass enforcement at runtime (auto-promotion Leaf → Full).
-    ///
-    /// When `true`, all enforcement methods behave as if no cap was
-    /// configured (measure-only). Setting back to `false` restores the
-    /// cap that was set at construction (Leaf → Full → Leaf round-trip).
-    pub fn set_enforcement_bypass(&self, bypass: bool) {
-        self.enforcement_bypass.store(bypass, Ordering::Relaxed);
-        if bypass {
-            self.degraded_flag.store(false, Ordering::Relaxed);
-        }
-    }
-
     fn active_cap(&self) -> Option<u64> {
-        if self.enforcement_bypass.load(Ordering::Relaxed) {
-            return None;
-        }
         self.cap_bytes_per_sec
     }
 
-    /// Whether enforcement is active (respects runtime bypass).
+    /// Whether enforcement is active.
     #[must_use]
     pub fn is_enabled(&self) -> bool {
         self.active_cap().is_some()
     }
 
-    /// Effective cap in bytes per second (respects runtime bypass).
+    /// Effective cap in bytes per second.
     #[must_use]
     pub fn cap_bytes_per_sec(&self) -> Option<u64> {
         self.active_cap()
@@ -916,10 +899,9 @@ impl UploadCap {
             .tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let bypassed = self.enforcement_bypass.load(Ordering::Relaxed);
         UploadCapStatus {
             enabled: self.active_cap().is_some(),
-            max_upload_mbps: if bypassed { None } else { self.max_upload_mbps },
+            max_upload_mbps: self.max_upload_mbps,
             cap_bytes_per_sec: cap_bps,
             forwarded_gossip_degraded: degraded,
             sent_bytes: UploadClassBytes::from_counts(totals),
@@ -1328,41 +1310,5 @@ mod tests {
         let mut raw_batch = SG_CONTROL_BATCH_MARKER.to_vec();
         raw_batch.extend_from_slice(&legacy);
         assert!(decode_pubsub_message_header(&raw_batch).is_none());
-    }
-
-    #[test]
-    fn enforcement_bypass_lifts_cap_and_restores_on_clear() {
-        let cap = UploadCap::new(Some(3.0));
-        assert!(cap.is_enabled());
-        assert_eq!(cap.cap_bytes_per_sec(), Some(375_000));
-
-        cap.set_enforcement_bypass(true);
-        assert!(!cap.is_enabled());
-        assert_eq!(cap.cap_bytes_per_sec(), None);
-        assert!(!cap.should_degrade_forwarded_gossip());
-
-        cap.set_enforcement_bypass(false);
-        assert!(cap.is_enabled());
-        assert_eq!(cap.cap_bytes_per_sec(), Some(375_000));
-    }
-
-    #[test]
-    fn enforcement_bypass_clears_degraded_flag() {
-        let cap = UploadCap::new(Some(3.0));
-        cap.record_sent(UploadClass::NeverWait, 500_000);
-        assert!(cap.should_degrade_forwarded_gossip());
-
-        cap.set_enforcement_bypass(true);
-        assert!(!cap.should_degrade_forwarded_gossip());
-    }
-
-    #[test]
-    fn measure_only_cap_bypass_is_noop() {
-        let cap = UploadCap::measure_only();
-        assert!(!cap.is_enabled());
-        cap.set_enforcement_bypass(true);
-        assert!(!cap.is_enabled());
-        cap.set_enforcement_bypass(false);
-        assert!(!cap.is_enabled());
     }
 }
