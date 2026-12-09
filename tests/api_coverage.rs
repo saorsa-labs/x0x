@@ -1421,7 +1421,7 @@ fn categories_are_valid() {
 /// Verifies the GUI HTML calls only endpoints that exist in ENDPOINTS.
 #[test]
 fn gui_api_calls_match_endpoints() {
-    let gui_html = include_str!("../src/gui/x0x-gui.html");
+    let gui_html = x0x_gui::INDEX_HTML;
     let endpoints: HashSet<(String, &str)> = ENDPOINTS
         .iter()
         .map(|e| (format!("{}", e.method), e.path))

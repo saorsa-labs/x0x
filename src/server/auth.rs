@@ -2979,6 +2979,11 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("frame-ancestors 'none'")
         );
+        let body = axum::body::to_bytes(bare.into_body(), usize::MAX)
+            .await
+            .expect("gui response body");
+        let expected = x0x_gui::INDEX_HTML.replace("<!-- X0X_TOKEN_INJECTION_POINT -->", "");
+        assert_eq!(body.as_ref(), expected.as_bytes());
 
         let non_bearer = app
             .clone()

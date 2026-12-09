@@ -166,14 +166,14 @@ coverage-clean RUN:
 
 # ── GUI coverage (API-surface, not line coverage) ─────────────────────────
 
-# Build the coverage tool and run it against src/gui/x0x-gui.html.
+# Build the coverage tool and run it against crates/x0x-gui/assets/x0x-gui.html.
 gui-coverage:
-    cargo build --release --bin gui-coverage
+    cargo build --release -p x0x-gui --bin gui-coverage
     ./target/release/gui-coverage
 
 # Same but emit JSON for CI consumption.
 gui-coverage-json:
-    cargo build --release --bin gui-coverage
+    cargo build --release -p x0x-gui --bin gui-coverage
     ./target/release/gui-coverage --json
 
 # ── Routes inspection ─────────────────────────────────────────────────────

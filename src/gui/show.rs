@@ -2289,7 +2289,7 @@ exit 1
 
     #[test]
     fn origin_banner_can_be_hidden_after_three_seconds_without_blocking() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         assert!(
             html.contains("id=\"gui-show-banner-dismiss\""),
             "the banner needs a hide control that is not the block control"
@@ -2387,7 +2387,7 @@ exit 1
             "local Stop does not use the block file: {local}"
         );
 
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let on_show = fn_source(html, "function onGuiShow(m){", "function hideGuiShowBanner");
         assert!(
             on_show.contains("!!m.rider"),
@@ -2454,7 +2454,7 @@ exit 1
 
     #[test]
     fn hidden_tab_does_not_advertise_a_live_gui() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let ws_url = fn_source(html, "function wsUrl()", "let ws=");
         assert!(
             ws_url.contains("liveGuiTab()"),
@@ -2509,7 +2509,7 @@ exit 1
 
     #[test]
     fn expired_gui_session_stops_advertising_a_live_tab() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let live = fn_source(html, "function liveGuiTab()", "function wsUrl()");
         assert!(
             live.contains("!sessionExpired"),
@@ -2681,7 +2681,7 @@ let sessionClockKnown = true;
 
     #[test]
     fn delayed_bootstrap_does_not_advertise_an_expired_token() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let source = format!(
             "{}\n{}\n{}",
             r#"
@@ -2795,7 +2795,7 @@ async function apiWith(token, path) {
 
     #[test]
     fn gui_session_ends_after_idle_and_lives_while_active() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let source = format!(
             "{}\n{}\n{}",
             r#"
@@ -2988,7 +2988,7 @@ async function load(token) {
     /// any other close reconnects while the session lives.
     #[test]
     fn a_policy_close_ends_the_session_and_does_not_reconnect() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let source = format!(
             "{}\n{}\n{}",
             r#"

@@ -11,7 +11,7 @@ use x0x::api::ENDPOINTS;
 /// Verify the GUI HTML file contains expected content.
 #[test]
 fn gui_html_contains_brand() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     assert!(
         html.contains("x0x"),
         "GUI HTML should contain the brand name 'x0x'"
@@ -21,7 +21,7 @@ fn gui_html_contains_brand() {
 /// Verify the GUI HTML is valid (starts with doctype or html tag).
 #[test]
 fn gui_html_is_valid() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     let lower = html.trim().to_lowercase();
     assert!(
         lower.starts_with("<!doctype") || lower.starts_with("<html"),
@@ -36,7 +36,7 @@ fn gui_html_is_valid() {
 /// `require_ack_ms` on the `/direct/send` body.
 #[test]
 fn gui_dm_composer_exposes_require_ack_toggle() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     assert!(
         html.contains(r#"id="dm-require-ack""#),
         "DM composer should include the require_ack checkbox (id=dm-require-ack)"
@@ -53,7 +53,7 @@ fn gui_dm_composer_exposes_require_ack_toggle() {
 /// the first contact in the address book.
 #[test]
 fn gui_files_requires_explicit_recipient_selection() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     assert!(
         html.contains(r#"id="file-recipient""#),
         "Files app should expose an explicit recipient select"
@@ -75,7 +75,7 @@ fn gui_files_requires_explicit_recipient_selection() {
 /// Verify named-group roster role controls can both promote and demote.
 #[test]
 fn gui_named_group_roster_exposes_demote_role_binding() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     assert!(
         html.contains("Demote to member"),
         "Roster actions should expose a Demote to member control"
@@ -108,7 +108,7 @@ fn gui_named_group_roster_exposes_demote_role_binding() {
 /// Verify named-group roster management controls are hidden on the caller row.
 #[test]
 fn gui_named_group_roster_hides_self_management_actions() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     let compact = compact_html(html);
     assert!(
         compact.contains("constisSelf=m.agent_id===myAid;"),
@@ -127,7 +127,7 @@ fn gui_named_group_roster_hides_self_management_actions() {
 /// that were removed or renamed.
 #[test]
 fn gui_api_paths_exist_in_registry() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     let endpoint_paths: HashSet<&str> = ENDPOINTS.iter().map(|e| e.path).collect();
 
     let unmatched = unmatched_gui_api_paths(html, &endpoint_paths);
@@ -143,7 +143,7 @@ fn gui_api_paths_exist_in_registry() {
 /// Verify the GUI HTML has a reasonable size (not empty, not truncated).
 #[test]
 fn gui_html_reasonable_size() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     assert!(
         html.len() > 1000,
         "GUI HTML is suspiciously small ({} bytes)",
@@ -159,7 +159,7 @@ fn gui_html_reasonable_size() {
 /// Verify the GUI HTML contains key UI elements.
 #[test]
 fn gui_has_key_elements() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
 
     // Should have a script section (it's a single-page app)
     assert!(html.contains("<script"), "GUI should contain <script> tags");
@@ -521,7 +521,7 @@ const cases=[
 "#)
         .env(
             "X0X_GUI_HTML_PATH",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/x0x-gui.html"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
         )
         .output()
         .expect("Node is required for the offline GUI behavior check");
@@ -535,7 +535,7 @@ const cases=[
 
 #[test]
 fn gui_spaces_community_hardening_invariants() {
-    let html = include_str!("../src/gui/x0x-gui.html");
+    let html = x0x_gui::INDEX_HTML;
     // P0 XSS: Space description and DM contact label are HTML-escaped.
     assert!(
         html.contains("${esc(g.description||'No description')}"),
@@ -786,7 +786,7 @@ function makeElem(tag){
 "#)
         .env(
             "X0X_GUI_HTML_PATH",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/src/gui/x0x-gui.html"),
+            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
         )
         .output()
         .expect("Node is required for the offline GUI behavior check");

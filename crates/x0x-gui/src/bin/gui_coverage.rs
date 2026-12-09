@@ -1,8 +1,8 @@
 //! GUI endpoint coverage checker.
 //!
 //! Compares every `api(...)` / `ownerApi(...)` call in
-//! `src/gui/x0x-gui.html` against the authoritative endpoint registry in
-//! `src/api/mod.rs`. Emits a coverage report and exits non-zero when
+//! `crates/x0x-gui/assets/x0x-gui.html` against the authoritative endpoint registry in
+//! `crates/x0x-api/src/api/mod.rs`. Emits a coverage report and exits non-zero when
 //! coverage falls below the configured threshold (default 95 %) or when
 //! the GUI calls a path the daemon does not expose.
 //!
@@ -17,8 +17,8 @@ use std::process::ExitCode;
 
 use x0x_api::api::{self, EndpointDef, Method};
 
-const DEFAULT_GUI: &str = "src/gui/x0x-gui.html";
-const DEFAULT_WHITELIST: &str = "src/gui/coverage-whitelist.txt";
+const DEFAULT_GUI: &str = "crates/x0x-gui/assets/x0x-gui.html";
+const DEFAULT_WHITELIST: &str = "crates/x0x-gui/assets/coverage-whitelist.txt";
 const DEFAULT_THRESHOLD_PCT: f64 = 95.0;
 
 #[derive(Debug, Clone)]

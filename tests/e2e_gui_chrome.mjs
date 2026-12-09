@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Chrome/Playwright E2E for the x0x embedded HTML GUI.
 //
-// Drives src/gui/x0x-gui.html via a real Chrome instance, asserts every
+// Drives crates/x0x-gui/assets/x0x-gui.html via a real Chrome instance, asserts every
 // capability reachable in the parity matrix round-trips against the live
 // x0xd daemon, and captures console + network logs for post-hoc analysis.
 //
@@ -335,7 +335,7 @@ async function main() {
 
     // -----------------------------------------------------------------
     // Parity-matrix GUI cells — these exercise UI flows that already
-    // exist in src/gui/x0x-gui.html but were previously untested by
+    // exist in crates/x0x-gui/assets/x0x-gui.html but were previously untested by
     // the harness, so the matrix carried 🟡 in the GUI column. The
     // assertions below drive each surface from the page origin and
     // round-trip through the live daemon so a pass means "the GUI

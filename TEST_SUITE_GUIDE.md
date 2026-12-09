@@ -202,7 +202,7 @@ Related load-isolation harnesses in the same family:
 **Path:** `tests/e2e_gui_chrome.mjs` (driver) + `tests/e2e_gui_chrome.sh`
 (wrapper)
 
-Drives `src/gui/x0x-gui.html` via real Chrome and asserts every GUI-wired
+Drives `crates/x0x-gui/assets/x0x-gui.html` via real Chrome and asserts every GUI-wired
 capability round-trips against the live `x0xd` daemon — same-origin via
 the daemon's `/gui` route.
 

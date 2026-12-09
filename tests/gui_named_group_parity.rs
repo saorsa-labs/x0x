@@ -21,7 +21,7 @@
 use std::collections::HashSet;
 use x0x::api::{EndpointDef, FieldLocation, Method, RequestSpec, ENDPOINTS};
 
-const GUI_HTML: &str = include_str!("../src/gui/x0x-gui.html");
+const GUI_HTML: &str = x0x_gui::INDEX_HTML;
 
 /// Named-groups endpoints we have consciously chosen NOT to wire into
 /// the embedded HTML GUI, with an explicit reason. Anything in this
@@ -572,7 +572,7 @@ fn gui_named_group_parity_against_manifest() {
         missing.is_empty(),
         "\n\nEmbedded GUI is missing API call sites for {} named-groups \
          endpoint(s) that are not listed in DEFERRED. Either wire the \
-         endpoint in src/gui/x0x-gui.html or add a DEFERRED entry with \
+         endpoint in crates/x0x-gui/assets/x0x-gui.html or add a DEFERRED entry with \
          an explicit reason (and reflect it in the signoff doc):\n{}\n",
         missing.len(),
         missing

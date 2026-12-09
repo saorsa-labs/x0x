@@ -21,7 +21,7 @@
 
 use std::process::Command;
 
-const GUI_HTML: &str = include_str!("../src/gui/x0x-gui.html");
+const GUI_HTML: &str = x0x_gui::INDEX_HTML;
 
 /// Run the GUI script plus `driver` (appended in the same classic-script
 /// scope, so it can observe and reassign the script's own globals) inside a
