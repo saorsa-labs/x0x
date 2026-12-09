@@ -50,6 +50,7 @@ pub const FORBIDDEN_SIDECAR_FLAGS: &[&str] = &[
 
 const BEARER_KEY_BYTES: usize = 32;
 const SHUTDOWN_REAP_POLL: Duration = Duration::from_millis(20);
+const DEFAULT_HEALTHY_RESET_PERIOD: Duration = Duration::from_secs(600);
 
 #[cfg(target_os = "macos")]
 const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
@@ -229,7 +230,7 @@ pub enum SidecarMode {
         base_url: String,
         /// Current child OS PID.
         pid: u32,
-        /// Number of crash restarts completed since [`SidecarSupervisor::start`].
+        /// Number of crash restarts since start or the last [`SidecarConfig::healthy_reset_period`] reset.
         restart_count: u32,
     },
     /// Healthy pre-existing shared router discovered via `FAE_LLAMA_SHARED_SERVER_URL`.
@@ -270,6 +271,13 @@ pub struct SidecarConfig {
     pub max_restart_backoff: Duration,
     /// Maximum crash restarts before stopping (daemon remains unaffected).
     pub max_restarts: u32,
+    /// Continuous healthy uptime after which `restart_count` and restart backoff reset to zero.
+    ///
+    /// If a managed child stays up for at least this duration before exiting unexpectedly,
+    /// `restart_count` (and therefore the exponential backoff) resets to `0` before the next
+    /// restart is scheduled. Spaced-out crashes therefore never exhaust `max_restarts`,
+    /// while rapid crash loops still hit the cap. Defaults to 10 minutes.
+    pub healthy_reset_period: Duration,
     /// Grace period between `SIGTERM` and `SIGKILL` on shutdown or orphan reclaim.
     pub shutdown_grace_period: Duration,
     /// Optional idle duration after which the idle-unload hook fires.
@@ -279,6 +287,8 @@ pub struct SidecarConfig {
     /// - `Some(Some(url))`: probe `url` instead of reading the environment.
     /// - `Some(None)`: disable shared-router discovery.
     pub shared_router_override: Option<Option<String>>,
+    #[cfg(test)]
+    pub(crate) fixed_port: Option<u16>,
 }
 
 impl SidecarConfig {
@@ -301,9 +311,12 @@ impl SidecarConfig {
             initial_restart_backoff: Duration::from_millis(250),
             max_restart_backoff: Duration::from_secs(30),
             max_restarts: 5,
+            healthy_reset_period: DEFAULT_HEALTHY_RESET_PERIOD,
             shutdown_grace_period: Duration::from_secs(3),
             idle_unload_timeout: Some(Duration::from_secs(300)),
             shared_router_override: None,
+            #[cfg(test)]
+            fixed_port: None,
         }
     }
 
@@ -336,9 +349,12 @@ impl SidecarConfig {
             initial_restart_backoff: Duration::from_millis(250),
             max_restart_backoff: Duration::from_secs(30),
             max_restarts: 5,
+            healthy_reset_period: DEFAULT_HEALTHY_RESET_PERIOD,
             shutdown_grace_period: Duration::from_secs(3),
             idle_unload_timeout: Some(Duration::from_secs(300)),
             shared_router_override: None,
+            #[cfg(test)]
+            fixed_port: None,
         }
     }
 }
@@ -515,13 +531,14 @@ impl SidecarSupervisor {
             child: spawned.child,
             current_pid: spawned.pid,
             current_pgid: spawned.pgid,
+            healthy_since: Instant::now(),
         }));
         self.task = Some(task);
 
         Ok(initial_mode)
     }
 
-    /// Perform an explicit `/health` probe against the active endpoint.
+    /// Perform an explicit unauthenticated `/health` probe against the active endpoint.
     pub async fn probe_health(&self) -> Result<(), SidecarError> {
         let Some(base_url) = self.base_url() else {
             return Err(SidecarError::NotRunning);
@@ -529,7 +546,6 @@ impl SidecarSupervisor {
         probe_health_once(
             &self.http_client,
             &base_url,
-            self.bearer_key.as_ref(),
             self.config.health_probe_timeout,
         )
         .await
@@ -584,6 +600,7 @@ struct SupervisorLoopCtx {
     child: Child,
     current_pid: u32,
     current_pgid: Option<u32>,
+    healthy_since: Instant,
 }
 
 async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
@@ -640,11 +657,21 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
                 ctx.active_pgid.store(0, Ordering::Release);
                 let _ = remove_pidfile(&ctx.config.pidfile);
 
+                if ctx.healthy_since.elapsed() >= ctx.config.healthy_reset_period && restart_count > 0 {
+                    debug!(
+                        previous_restarts = restart_count,
+                        healthy_secs = ctx.healthy_since.elapsed().as_secs(),
+                        "sidecar stayed healthy past reset period; resetting restart count and backoff"
+                    );
+                    restart_count = 0;
+                }
+
                 match restart_with_backoff(&mut ctx, &mut restart_count).await {
                     RestartOutcome::Restarted(spawned) => {
                         ctx.child = spawned.child;
                         ctx.current_pid = spawned.pid;
                         ctx.current_pgid = spawned.pgid;
+                        ctx.healthy_since = Instant::now();
                         ctx.active_pgid.store(spawned.pgid.unwrap_or(0), Ordering::Release);
                         if let Ok(mut guard) = ctx.last_activity.lock() {
                             *guard = Instant::now();
@@ -802,6 +829,12 @@ async fn spawn_and_wait_healthy(
         .await
         .map_err(|e| SidecarError::Internal(format!("binary hash check task failed: {e}")))??;
 
+    #[cfg(test)]
+    let port = match config.fixed_port {
+        Some(p) => p,
+        None => allocate_loopback_port()?,
+    };
+    #[cfg(not(test))]
     let port = allocate_loopback_port()?;
     let args = build_sidecar_args(port, &config.models_dir)?;
     let base_url = format!("http://127.0.0.1:{port}");
@@ -877,16 +910,45 @@ async fn spawn_and_wait_healthy(
         }
 
         let probe_timeout = config.health_probe_timeout.min(remaining);
-        if probe_health_once(http_client, &base_url, Some(bearer_key), probe_timeout)
+        if probe_health_once(http_client, &base_url, probe_timeout)
             .await
             .is_ok()
         {
-            return Ok(SpawnedChild {
-                child,
-                pid,
-                pgid,
-                base_url,
-            });
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|e| SidecarError::Internal(format!("failed checking child status: {e}")))?
+            {
+                terminate_owned_process_group(pgid, Duration::from_millis(100)).await;
+                let _ = remove_pidfile(&config.pidfile);
+                return Err(SidecarError::ChildExitedEarly {
+                    status: status.to_string(),
+                });
+            }
+
+            let owns_port =
+                tokio::task::spawn_blocking(move || process_owns_listening_port(pid, port))
+                    .await
+                    .map_err(|e| {
+                        SidecarError::Internal(format!("port ownership check failed: {e}"))
+                    })?;
+
+            if owns_port != Some(false) {
+                if let Some(status) = child.try_wait().map_err(|e| {
+                    SidecarError::Internal(format!("failed checking child status: {e}"))
+                })? {
+                    terminate_owned_process_group(pgid, Duration::from_millis(100)).await;
+                    let _ = remove_pidfile(&config.pidfile);
+                    return Err(SidecarError::ChildExitedEarly {
+                        status: status.to_string(),
+                    });
+                }
+                return Ok(SpawnedChild {
+                    child,
+                    pid,
+                    pgid,
+                    base_url,
+                });
+            }
         }
 
         let sleep_dur = config
@@ -906,18 +968,14 @@ async fn spawn_and_wait_healthy(
 async fn probe_health_once(
     http_client: &reqwest::Client,
     base_url: &str,
-    bearer_key: Option<&SidecarBearerKey>,
     timeout: Duration,
 ) -> Result<(), SidecarError> {
     let url = format!("{base_url}/health");
-    let mut req = http_client.get(&url).timeout(timeout);
-    if let Some(key) = bearer_key {
-        req = req.header(
-            reqwest::header::AUTHORIZATION,
-            format!("Bearer {}", key.expose()),
-        );
-    }
-    let response = req
+    // Upstream llama-server serves `/health` unauthenticated; never attach the bearer
+    // key to readiness probes so a rogue port holder can never harvest it.
+    let response = http_client
+        .get(&url)
+        .timeout(timeout)
         .send()
         .await
         .map_err(|e| SidecarError::HealthProbeFailed(e.to_string()))?;
@@ -929,6 +987,96 @@ async fn probe_health_once(
             response.status()
         )))
     }
+}
+
+/// Check whether `pid` owns a TCP listening socket bound to `port`.
+///
+/// Returns `Some(true)` when confirmed, `Some(false)` when the OS inspection succeeded and
+/// `pid` does not own a listener on `port`, or `None` when OS inspection is unavailable.
+#[cfg(target_os = "macos")]
+fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
+    let output = std::process::Command::new("/usr/sbin/lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            &format!("-iTCP:{port}"),
+            "-sTCP:LISTEN",
+            "-F",
+            "p",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let expected = format!("p{pid}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Some(stdout.lines().any(|line| line == expected))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_net_tcp_listening_inodes(content: &str, port: u16) -> Vec<u64> {
+    let mut inodes = Vec::new();
+    for line in content.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let _slot = fields.next();
+        let Some(local_addr) = fields.next() else {
+            continue;
+        };
+        let _rem_addr = fields.next();
+        let Some(state) = fields.next() else {
+            continue;
+        };
+        // Linux TCP_LISTEN state is 0x0A.
+        if !state.eq_ignore_ascii_case("0A") {
+            continue;
+        }
+        let Some((_, hex_port)) = local_addr.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(parsed_port) = u16::from_str_radix(hex_port, 16) else {
+            continue;
+        };
+        if parsed_port != port {
+            continue;
+        }
+        // Remaining fields after state: tx_queue:rx_queue, tr:tm->when, retrnsmt, uid, timeout, inode.
+        if let Some(inode_str) = fields.nth(5) {
+            if let Ok(inode) = inode_str.parse::<u64>() {
+                inodes.push(inode);
+            }
+        }
+    }
+    inodes
+}
+
+#[cfg(target_os = "linux")]
+fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
+    let fd_entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut owned_inodes = std::collections::HashSet::new();
+    for entry in fd_entries.flatten() {
+        if let Ok(target) = std::fs::read_link(entry.path()) {
+            if let Some(s) = target.to_str() {
+                if let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) {
+                    if let Ok(inode) = inner.parse::<u64>() {
+                        owned_inodes.insert(inode);
+                    }
+                }
+            }
+        }
+    }
+    let tcp = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    let mut listening = parse_linux_proc_net_tcp_listening_inodes(&tcp, port);
+    if let Ok(tcp6) = std::fs::read_to_string("/proc/net/tcp6") {
+        listening.extend(parse_linux_proc_net_tcp_listening_inodes(&tcp6, port));
+    }
+    Some(listening.iter().any(|inode| owned_inodes.contains(inode)))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn process_owns_listening_port(_pid: u32, _port: u16) -> Option<bool> {
+    None
 }
 
 fn allocate_loopback_port() -> Result<u16, SidecarError> {
@@ -1160,14 +1308,18 @@ if not api_key or len(api_key) != 64:
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
+            self.send_response({health_status})
+            self.end_headers()
+            self.wfile.write(b'{{"status":"ok"}}')
+        elif self.path == "/v1/models":
             auth = self.headers.get("Authorization", "")
             if auth != "Bearer " + api_key:
                 self.send_response(401)
                 self.end_headers()
                 return
-            self.send_response({health_status})
+            self.send_response(200)
             self.end_headers()
-            self.wfile.write(b'{{"status":"ok"}}')
+            self.wfile.write(b'{{"object":"list","data":[]}}')
         else:
             self.send_response(404)
             self.end_headers()
@@ -1905,6 +2057,188 @@ server.serve_forever()
             "tampered binary must never be executed on restart"
         );
         assert!(!pidfile.exists());
+        sup.shutdown().await.unwrap();
+    }
+
+    #[test]
+    fn parse_linux_proc_net_tcp_listening_inodes_filters_port_and_state() {
+        let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0 100 0 0 10 0
+   1: 0100007F:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 99999 1 0 100 0 0 10 0
+   2: 0100007F:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 54321 1 0 100 0 0 10 0
+";
+        assert_eq!(
+            parse_linux_proc_net_tcp_listening_inodes(sample, 0x1F90),
+            vec![12345]
+        );
+        assert_eq!(
+            parse_linux_proc_net_tcp_listening_inodes(sample, 0x1F91),
+            vec![54321]
+        );
+        assert!(parse_linux_proc_net_tcp_listening_inodes(sample, 80).is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn rogue_port_holder_never_receives_bearer_key_or_managed_status() {
+        use axum::http::HeaderMap;
+        use std::os::unix::fs::PermissionsExt;
+
+        let seen_auth_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_for_handler = Arc::clone(&seen_auth_headers);
+        let rogue_app = Router::new().route(
+            "/health",
+            get(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen_for_handler);
+                async move {
+                    let auth = headers
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    seen.lock().unwrap().push(auth);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_port = listener.local_addr().unwrap().port();
+        let rogue_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, rogue_app).await;
+        });
+
+        let dir = TempDir::new().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let pidfile = dir.path().join("sidecar.pid");
+
+        // Case 1: real-like fake child tries to bind the already-occupied port and exits.
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
+        let mut cfg = fast_test_config(fake_exe, models_dir.clone(), pidfile.clone());
+        cfg.fixed_port = Some(rogue_port);
+        cfg.startup_health_timeout = Duration::from_secs(2);
+        let mut sup = SidecarSupervisor::new(cfg).unwrap();
+        let err = sup.start().await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SidecarError::ChildExitedEarly { .. } | SidecarError::StartupHealthTimeout { .. }
+            ),
+            "expected startup failure against rogue port holder, got {err:?}"
+        );
+        assert!(matches!(
+            sup.mode(),
+            SidecarMode::Stopped { reason: Some(_) }
+        ));
+
+        // Case 2: a child that stays alive without binding the port must still not be reported
+        // Managed when a rogue listener answers `/health` on that port.
+        let sleepy_exe = dir.path().join("sleepy-sidecar");
+        std::fs::write(&sleepy_exe, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&sleepy_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut cfg2 = fast_test_config(sleepy_exe, models_dir, pidfile);
+        cfg2.fixed_port = Some(rogue_port);
+        cfg2.startup_health_timeout = Duration::from_millis(400);
+        let mut sup2 = SidecarSupervisor::new(cfg2).unwrap();
+        let err2 = sup2.start().await.unwrap_err();
+        assert!(
+            matches!(err2, SidecarError::StartupHealthTimeout { .. }),
+            "expected StartupHealthTimeout when rogue listener holds port, got {err2:?}"
+        );
+        assert!(matches!(
+            sup2.mode(),
+            SidecarMode::Stopped { reason: Some(_) }
+        ));
+
+        let observed = seen_auth_headers.lock().unwrap().clone();
+        assert!(
+            !observed.is_empty(),
+            "expected rogue listener to observe at least one /health probe"
+        );
+        assert!(
+            observed.iter().all(Option::is_none),
+            "bearer key / Authorization header must never be sent on /health probes: {observed:?}"
+        );
+
+        rogue_server.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_resets_restart_cap_and_backoff_after_healthy_period() {
+        let dir = TempDir::new().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let pidfile = dir.path().join("sidecar.pid");
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
+
+        let mut cfg = fast_test_config(fake_exe, models_dir, pidfile);
+        cfg.max_restarts = 1;
+        cfg.healthy_reset_period = Duration::from_millis(180);
+        cfg.initial_restart_backoff = Duration::from_millis(30);
+        cfg.max_restart_backoff = Duration::from_millis(500);
+
+        let mut sup = SidecarSupervisor::new(cfg).unwrap();
+        let mut mode_rx = sup.subscribe_mode();
+
+        let mut current_pid = match sup.start().await.unwrap() {
+            SidecarMode::Managed { pid, .. } => pid,
+            other => panic!("expected Managed, got {other:?}"),
+        };
+
+        // Three crashes spaced further apart than `healthy_reset_period` must all recover
+        // even though `max_restarts` is 1.
+        for cycle in 0..3 {
+            tokio::time::sleep(Duration::from_millis(230)).await;
+            unsafe {
+                libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
+            }
+            let next_pid = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    mode_rx.changed().await.unwrap();
+                    if let SidecarMode::Managed {
+                        pid,
+                        restart_count,
+                        ..
+                    } = mode_rx.borrow().clone()
+                    {
+                        if pid != current_pid {
+                            assert_eq!(
+                                restart_count, 1,
+                                "restart_count should reset to 0 before restarting on spaced cycle {cycle}"
+                            );
+                            break pid;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("spaced crash should recover after healthy reset period");
+            current_pid = next_pid;
+        }
+
+        // An immediate crash within `healthy_reset_period` must still hit `max_restarts = 1`.
+        unsafe {
+            libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let reason = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                mode_rx.changed().await.unwrap();
+                if let SidecarMode::Stopped {
+                    reason: Some(reason),
+                } = mode_rx.borrow().clone()
+                {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .expect("rapid crash should still exhaust restart cap");
+        assert!(
+            reason.contains("restart cap"),
+            "unexpected stop reason: {reason}"
+        );
+
         sup.shutdown().await.unwrap();
     }
 }
