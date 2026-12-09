@@ -1427,14 +1427,26 @@ identity roots, flushes the captured logs, and only then publishes a receipt
 (`upgrade-flush.json` with a `receipt_id`). A fired shutdown hook,
 cancellation or a port release is never proof of flush (ADR 0094 §4).
 
-The flush budget is fixed at 30 seconds (engineer ruling, 23 Oct 2026). It
-is an internal constant, not configuration; only tests override it. A
-follow-up issue proposes making it operator-configurable — the public
-config surface needs David's go. When the budget expires, the daemon's
-`EX_TEMPFAIL` exit can cut the flush worker mid-write (inside a store's
-`sync_tree` or the log flush), so every durable store the flush walks must
-already be crash-safe: a torn or missing final write must recover to a
-consistent state at the next start.
+The flush budget is fixed at 30 seconds on the suspend-inclusive clock
+(engineer ruling, 23 Oct 2026). It is an internal constant, not
+configuration; only tests override it. Alongside that budget, the flush
+tracks awake time (`Instant`) and its current phase (`prepare`, `hook`,
+`wait_shutdown`, `sync_tree <root>` with the count of entries synced so far,
+`flush_logs`, or `write_receipt`).
+An overrun error starts with `shutdown flush exceeded its fixed deadline`
+and appends one line naming the phase, awake seconds, and suspended seconds
+(`boot_elapsed - awake_elapsed`, saturating), with the `: host suspended`
+marker when awake time stayed below the budget and suspended time was at
+least 1 s. On Windows, `Instant` may count time spent suspended as awake
+time, so the suspend retry is only certain on macOS and Linux. On macOS,
+arming a flush spawns `/usr/bin/caffeinate -i -w <pid>`
+as a best-effort child (spawn failures are warned and ignored) so the host
+does not idle-sleep during the flush window. A follow-up issue proposes
+making the budget operator-configurable — the public config surface needs
+David's go. When the budget expires, the daemon's `EX_TEMPFAIL` exit can cut
+the flush worker mid-write (inside a store's `sync_tree` or the log flush),
+so every durable store the flush walks must already be crash-safe: a torn or
+missing final write must recover to a consistent state at the next start.
 
 Failure behaviour (engineer ruling, 23 Oct 2026, refusal handling revised
 24 Oct 2026): a flush that started and then failed or overran its budget
@@ -1464,19 +1476,22 @@ no longer waits for the server shutdown tail to reach the flush finish, so
 a shutdown that hangs behind an already-stopped daemon cannot park the
 process with the supervisor waiting forever.
 
-A started failure caused **only** by unfinished producers at the drain
-bound — the receipt refusal `finish` reports when an HTTP request, a grace
-straggler or a shielded apply missed its bound — is transient, so it draws
-a fixed bounded retry budget before the per-release hold (issue #1595,
-Claude #1565 finding 4): two retries per release, counted in
+A started failure caused by a transient condition — unfinished producers at
+the drain bound (the receipt refusal `finish` reports when an HTTP request,
+a grace straggler or a shielded apply missed its bound; issue #1595, Claude
+#1565 finding 4) or a host-suspend-caused deadline overrun (awake elapsed
+time stayed below the 30 s budget and suspended time was at least 1 s; issue
+#2326) — draws a fixed bounded retry budget before the per-release hold: two
+retries per release, counted in
 `<data_dir>/upgrade-flush-producer-retries.json`, a constant, not
 configuration. Each such failure still restores and exits `EX_TEMPFAIL`;
 the difference is that no hold is written for the first two, so the
 service-manager restart retries the release instead of parking the host on
-one slow request. The third failure of the same release writes the hold.
-A failure of a different release resets the count; any other failure
-cause never touches the budget and holds immediately, as does a count
-that cannot be persisted.
+one slow request or host sleep. The third failure of the same release writes
+the hold. A failure of a different release resets the count; an awake
+deadline overrun (a genuinely slow flush) or any other failure cause never
+touches the budget and holds immediately, as does a count that cannot be
+persisted.
 
 Before either exit, the flush waits one short fixed window (2 s) for the
 flush worker's completion message after a started failure: receiving it
@@ -1579,7 +1594,7 @@ instance data-root lock, which proves the flush's owning process is gone —
 the daemon clears this debris, logs the recorded cause, and treats that
 upgrade as failed; a later apply is not refused by these records. A record
 that carries a receipt proves a completed flush and is preserved. Like the
-failed-upgrade hold, the producer-drain retry count
+failed-upgrade hold, the transient flush retry count
 (`upgrade-flush-producer-retries.json`) is not debris: it survives the
 restarts that spend it.
 
@@ -1589,11 +1604,11 @@ A flush that started (the daemon stopped behind the hook) and then failed
 writes `<data_dir>/upgrade-flush-hold.json` before it restores and exits
 `EX_TEMPFAIL`. The record names the held release and the failure cause.
 Without it, every service-manager restart would re-apply the same release
-and fail the same way — the endless exit loop ADR 0094 §4 forbids. The one
-exception is the producers-only drain failure above, which retries its
-release twice (counted in
-`<data_dir>/upgrade-flush-producer-retries.json`) before this hold
-applies.
+and fail the same way — the endless exit loop ADR 0094 §4 forbids. The two
+transient exceptions above — unfinished producers at the drain bound and a
+host-suspend-caused deadline overrun — retry their release twice (counted in
+`<data_dir>/upgrade-flush-producer-retries.json`) before this hold applies;
+an awake deadline overrun still holds immediately.
 
 The hold is deliberately **not** debris: the startup stale-record cleanup
 above never removes it, and every apply path — the startup check, the

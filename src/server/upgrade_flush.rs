@@ -129,16 +129,24 @@ impl FlushOwner {
                 // cancellation lock. A timed-out refusal cannot stop later.
                 deadline.commit_stop(stopped)?;
                 stop();
-                receive
-                    .lock()
-                    .map_err(|_| io::Error::other("shutdown acknowledgement poisoned"))?
-                    .recv_timeout(deadline.instant.saturating_duration_since(Instant::now()))
-                    .map_err(io::Error::other)??;
+                {
+                    let receive = receive
+                        .lock()
+                        .map_err(|_| io::Error::other("shutdown acknowledgement poisoned"))?;
+                    wait_shutdown(&receive, &deadline)?;
+                }
                 for root in &roots {
                     sync_tree(root, &deadline)?;
                 }
                 deadline.check()?;
-                log_flush::flush_captured(&hook_logs, deadline.instant)
+                deadline.set_phase(shutdown_flush::FlushPhase::FlushLogs);
+                if let Err(error) = log_flush::flush_captured(&hook_logs, deadline.instant()) {
+                    if error.kind() == io::ErrorKind::TimedOut {
+                        deadline.check()?;
+                    }
+                    return Err(error);
+                }
+                Ok(())
             }),
             Arc::new(move || scan_flush_state(&preflight_roots)),
         )?;
@@ -242,8 +250,8 @@ impl FlushOwner {
                 if producers_finished {
                     Ok(())
                 } else {
-                    // The shared marker names the one transient started-flush
-                    // cause that draws the bounded retry budget instead of an
+                    // The shared marker names a transient started-flush cause
+                    // that draws the bounded retry budget instead of an
                     // immediate hold (issue #1595).
                     Err(io::Error::other(shutdown_flush::PRODUCERS_UNFINISHED))
                 }
@@ -551,13 +559,17 @@ fn arm(state: &ControlContext, root: &Path, bytes: &[u8]) -> Result<ArmedFlush, 
         Err(shutdown_flush::FlushFailure::NotOwned(error)) => Err(ArmFailure::Refused(error)),
         Err(failure @ shutdown_flush::FlushFailure::Started(_)) => {
             // The flush started and the daemon stopped behind the hook. Hold
-            // the failed release first — or spend one of the bounded
-            // producer-drain retries (engineer ruling, 23 Oct 2026;
-            // issue #1595) — so the restart this exit creates cannot
-            // re-apply a release that fails deterministically, then restore
-            // every binary the transaction swapped and leave the EX_TEMPFAIL
-            // exit to the control loop after its reply.
-            shutdown_flush::hold_or_retry_started_failure(root, &plan.candidate_version, &failure);
+            // the failed release first — or spend one of the bounded transient
+            // retries (engineer ruling, 23 Oct 2026; issues #1595, #2326) — so
+            // the restart this exit creates cannot re-apply a release that
+            // fails deterministically, then restore every binary the
+            // transaction swapped and leave the EX_TEMPFAIL exit to the
+            // control loop after its reply.
+            let held = shutdown_flush::hold_or_retry_started_failure(
+                root,
+                &plan.candidate_version,
+                &failure,
+            );
             let recovery_complete = match restore_arm(
                 root,
                 *journal,
@@ -586,11 +598,13 @@ fn arm(state: &ControlContext, root: &Path, bytes: &[u8]) -> Result<ArmedFlush, 
                 error = %failure,
                 installed_bytes = true,
                 recovery_complete,
+                held,
                 restart = "not_started",
                 recovery = "exited_tempfail",
                 "acknowledged shutdown flush failed after the daemon stopped; \
-                 release {} is held and the process exits EX_TEMPFAIL",
-                plan.candidate_version
+                 release {} {} and the process exits EX_TEMPFAIL",
+                plan.candidate_version,
+                if held { "is held" } else { "will be retried" }
             );
             Err(ArmFailure::FlushFailed(failure))
         }
@@ -707,6 +721,38 @@ fn restore_arm(
     journal::open_for_sync(root, true)?.sync_all()
 }
 
+fn wait_shutdown(
+    receive: &mpsc::Receiver<io::Result<()>>,
+    deadline: &shutdown_flush::Deadline,
+) -> io::Result<()> {
+    wait_shutdown_with(receive, deadline, &mut mpsc::Receiver::recv_timeout)
+}
+
+fn wait_shutdown_with(
+    receive: &mpsc::Receiver<io::Result<()>>,
+    deadline: &shutdown_flush::Deadline,
+    recv: &mut impl FnMut(
+        &mpsc::Receiver<io::Result<()>>,
+        Duration,
+    ) -> Result<io::Result<()>, mpsc::RecvTimeoutError>,
+) -> io::Result<()> {
+    deadline.set_phase(shutdown_flush::FlushPhase::WaitShutdown);
+    loop {
+        deadline.check()?;
+        let remaining = deadline
+            .instant()
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        match recv(receive, remaining) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("shutdown acknowledgement disconnected"));
+            }
+        }
+    }
+}
+
 fn sync_tree(path: &Path, deadline: &shutdown_flush::Deadline) -> io::Result<()> {
     sync_tree_with(path, deadline, &mut std::fs::File::sync_all)
 }
@@ -736,6 +782,10 @@ fn sync_tree_with(
     deadline: &shutdown_flush::Deadline,
     sync: &mut impl FnMut(&std::fs::File) -> io::Result<()>,
 ) -> io::Result<()> {
+    deadline.set_phase(shutdown_flush::FlushPhase::SyncTree {
+        root: path.to_path_buf(),
+        entries: 0,
+    });
     sync_tree_under(path, path, deadline, sync)
 }
 
@@ -803,6 +853,7 @@ fn sync_tree_under(
         };
         deadline.check()?;
         sync(&file)?;
+        deadline.note_synced_entry();
         deadline.check()?;
     } else {
         // Only the Unix control socket is accepted. The Windows control pipe
@@ -1772,5 +1823,65 @@ mod prepare_round_trip {
             .expect("preflight accepts held instance.lock");
         let deadline = shutdown_flush::Deadline::preflight().expect("deadline");
         sync_tree(&root, &deadline).expect("flush sync accepts held instance.lock");
+    }
+}
+
+#[cfg(test)]
+mod wait_shutdown_regressions {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn early_recv_timeout_loops_until_ack_or_budget_overrun() {
+        let boot_ms = Arc::new(AtomicU64::new(10_000));
+        let clock_ms = Arc::clone(&boot_ms);
+        let deadline = shutdown_flush::Deadline::for_test_with_clock(
+            Duration::from_secs(30),
+            Arc::new(move || Ok(("test-boot".to_string(), clock_ms.load(Ordering::SeqCst)))),
+        )
+        .expect("deadline");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0usize;
+        wait_shutdown_with(&rx, &deadline, &mut |receiver, timeout| {
+            polls += 1;
+            assert!(timeout <= Duration::from_millis(50));
+            if polls == 1 {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            tx.try_send(Ok(())).expect("send ack");
+            receiver.recv_timeout(timeout)
+        })
+        .expect("early recv timeout must loop until shutdown ack arrives");
+        assert_eq!(polls, 2);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0usize;
+        let error = wait_shutdown_with(&rx, &deadline, &mut |_, _| {
+            polls += 1;
+            if polls == 2 {
+                boot_ms.fetch_add(251_400, Ordering::SeqCst);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+        })
+        .expect_err("overrun after looping must fail through budget check");
+        assert_eq!(polls, 2);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(shutdown_flush::host_suspended(&error), "{error}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(shutdown_flush::DEADLINE_EXCEEDED),
+            "{text}"
+        );
+        assert!(text.contains("phase wait_shutdown"), "{text}");
+        let suspended_secs: f64 = text
+            .split(", suspended ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(" s)"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("missing suspended seconds in {text}"));
+        assert!(
+            (220.0..=251.5).contains(&suspended_secs),
+            "unexpected suspended seconds {suspended_secs} in {text}"
+        );
     }
 }

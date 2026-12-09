@@ -66,7 +66,7 @@ macro_rules! flush_receipt_regression_tests {
                         // This hook represents the flush owner from the stop
                         // onward: everything it does runs behind the hook.
                         stopped.store(true, Ordering::Release);
-                        log_flush::flush_captured(&hook_callback, deadline.instant)?;
+                        log_flush::flush_captured(&hook_callback, deadline.instant())?;
                         observed.store(true, Ordering::SeqCst);
                         match failure {
                             AfterHookFailure::ReceiptWrite => {
@@ -77,7 +77,7 @@ macro_rules! flush_receipt_regression_tests {
                             }
                             AfterHookFailure::Deadline => {
                                 std::thread::sleep(
-                                    deadline.instant.saturating_duration_since(Instant::now())
+                                    deadline.instant().saturating_duration_since(Instant::now())
                                         + Duration::from_millis(20),
                                 );
                                 Ok(())

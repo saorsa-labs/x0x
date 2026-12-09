@@ -32,12 +32,21 @@ pub(crate) const RETRY_RECORD: &str = "upgrade-flush-producer-retries.json";
 /// Claude #1565 finding 4). The producer and the classifier share this
 /// constant so the marker cannot drift.
 pub(crate) const PRODUCERS_UNFINISHED: &str = "shutdown producers remain unfinished";
-/// Fixed bounded retries for a started-flush failure caused only by
-/// unfinished producers at the drain bound (issue #1595): one slow request
-/// at upgrade time must not hold a release forever. After this many
-/// producer-drain failures of one release, the per-release hold applies. A
-/// constant, not configuration (same ruling as `LIMIT`).
+/// Fixed bounded retries for a transient started-flush failure — unfinished
+/// producers at the drain bound (issue #1595) or a host suspend during the
+/// flush window (issue #2326): a single transient event at upgrade time must
+/// not hold a release forever. After this many transient failures of one
+/// release, the per-release hold applies. A constant, not configuration
+/// (same ruling as `LIMIT`).
 pub(crate) const PRODUCER_DRAIN_RETRIES: u32 = 2;
+pub(crate) const DEADLINE_EXCEEDED: &str = "shutdown flush exceeded its fixed deadline";
+pub(crate) const HOST_SUSPENDED: &str =
+    "shutdown flush exceeded its fixed deadline: host suspended";
+const SUSPEND_MIN: Duration = Duration::from_secs(1);
+#[cfg(any(target_os = "macos", test))]
+const CAFFEINATE_BIN: &str = "/usr/bin/caffeinate";
+#[cfg(all(target_os = "macos", test))]
+const TEST_CAFFEINATE_BIN: &str = "/nonexistent-x0x-test-caffeinate";
 /// Fixed bounded wait for the flush worker's completion message after a
 /// started failure (issue #1595): the caller's `EX_TEMPFAIL` exit gives the
 /// worker this long to finish its last durable write, then exits anyway —
@@ -112,16 +121,170 @@ impl From<io::Error> for FlushFailure {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FlushPhase {
+    Prepare,
+    Hook,
+    WaitShutdown,
+    SyncTree { root: PathBuf, entries: usize },
+    FlushLogs,
+    WriteReceipt,
+}
+
+impl FlushPhase {
+    fn describe(&self) -> String {
+        match self {
+            Self::Prepare => "prepare".into(),
+            Self::Hook => "hook".into(),
+            Self::WaitShutdown => "wait_shutdown".into(),
+            Self::SyncTree { root, entries } => {
+                let unit = if *entries == 1 { "entry" } else { "entries" };
+                format!(
+                    "sync_tree {}, {entries} {unit}",
+                    single_line(&root.display().to_string())
+                )
+            }
+            Self::FlushLogs => "flush_logs".into(),
+            Self::WriteReceipt => "write_receipt".into(),
+        }
+    }
+}
+
+fn single_line(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+#[cfg(test)]
+pub(crate) type ClockFn = Arc<dyn Fn() -> io::Result<(String, u64)> + Send + Sync>;
+
+#[derive(Clone)]
+struct Budget {
+    started_at: Instant,
+    instant: Instant,
+    limit: Duration,
+    boot_id: String,
+    start_ms: u64,
+    deadline_ms: u64,
+    phase: Arc<Mutex<FlushPhase>>,
+    #[cfg(test)]
+    clock_override: Option<ClockFn>,
+}
+
+impl Budget {
+    fn new(
+        started_at: Instant,
+        limit: Duration,
+        boot_id: String,
+        start_ms: u64,
+        phase: Arc<Mutex<FlushPhase>>,
+        #[cfg(test)] clock_override: Option<ClockFn>,
+    ) -> Self {
+        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        Self {
+            started_at,
+            instant: started_at + limit,
+            limit,
+            boot_id,
+            start_ms,
+            deadline_ms: start_ms.saturating_add(limit_ms),
+            phase,
+            #[cfg(test)]
+            clock_override,
+        }
+    }
+
+    fn set_phase(&self, phase: FlushPhase) {
+        *self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
+    }
+
+    fn note_synced_entry(&self) {
+        let mut phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let FlushPhase::SyncTree { entries, .. } = &mut *phase {
+            *entries = entries.saturating_add(1);
+        }
+    }
+
+    fn read_clock(&self) -> io::Result<(String, u64)> {
+        #[cfg(test)]
+        if let Some(clock_fn) = &self.clock_override {
+            return clock_fn();
+        }
+        clock()
+    }
+
+    fn check(&self) -> io::Result<()> {
+        let (boot, now_ms) = self.read_clock()?;
+        self.check_at(&boot, now_ms, Instant::now())
+    }
+
+    fn check_at(&self, boot: &str, now_ms: u64, awake_now: Instant) -> io::Result<()> {
+        let boot_changed = boot != self.boot_id;
+        if awake_now < self.instant && !boot_changed && now_ms < self.deadline_ms {
+            return Ok(());
+        }
+        let awake_elapsed = awake_now.saturating_duration_since(self.started_at);
+        let suspended = if boot_changed {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(now_ms.saturating_sub(self.start_ms))
+                .saturating_sub(awake_elapsed)
+        };
+        let is_suspend = !boot_changed && awake_elapsed < self.limit && suspended >= SUSPEND_MIN;
+        let phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .describe();
+        let prefix = if is_suspend {
+            HOST_SUSPENDED
+        } else {
+            DEADLINE_EXCEEDED
+        };
+        let message = if boot_changed {
+            format!(
+                "{prefix} (phase {phase}, boot changed, awake {:.1} s, suspended {:.1} s)",
+                awake_elapsed.as_secs_f64(),
+                suspended.as_secs_f64(),
+            )
+        } else {
+            format!(
+                "{prefix} (phase {phase}, awake {:.1} s, suspended {:.1} s)",
+                awake_elapsed.as_secs_f64(),
+                suspended.as_secs_f64(),
+            )
+        };
+        Err(io::Error::new(io::ErrorKind::TimedOut, message))
+    }
+}
+
 /// The original transaction budget, including time spent suspended.
 pub(crate) struct Deadline {
-    pub(crate) instant: Instant,
-    boot_id: String,
-    deadline_ms: u64,
+    budget: Budget,
     cancelled: Arc<Mutex<bool>>,
 }
 impl Deadline {
+    pub(crate) fn instant(&self) -> Instant {
+        self.budget.instant
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
-        check_clock(&self.boot_id, self.deadline_ms, self.instant)
+        self.budget.check()
+    }
+
+    pub(crate) fn set_phase(&self, phase: FlushPhase) {
+        self.budget.set_phase(phase);
+    }
+
+    pub(crate) fn note_synced_entry(&self) {
+        self.budget.note_synced_entry();
     }
 
     /// Serialize the stop commit with timeout cancellation. Once the waiter
@@ -149,10 +312,33 @@ impl Deadline {
     #[cfg(test)]
     pub(crate) fn for_test(limit: Duration) -> io::Result<Self> {
         let (boot_id, now) = clock()?;
-        Ok(Self {
-            instant: Instant::now() + limit,
+        let budget = Budget::new(
+            Instant::now(),
+            limit,
             boot_id,
-            deadline_ms: now.saturating_add(limit.as_millis() as u64),
+            now,
+            Arc::new(Mutex::new(FlushPhase::Hook)),
+            None,
+        );
+        Ok(Self {
+            budget,
+            cancelled: Arc::new(Mutex::new(false)),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_clock(limit: Duration, clock_fn: ClockFn) -> io::Result<Self> {
+        let (boot_id, now) = clock_fn()?;
+        let budget = Budget::new(
+            Instant::now(),
+            limit,
+            boot_id,
+            now,
+            Arc::new(Mutex::new(FlushPhase::Hook)),
+            Some(clock_fn),
+        );
+        Ok(Self {
+            budget,
             cancelled: Arc::new(Mutex::new(false)),
         })
     }
@@ -166,10 +352,17 @@ impl Deadline {
     pub(crate) fn preflight() -> io::Result<Self> {
         let limit = LIMIT.saturating_mul(4);
         let (boot_id, now) = clock()?;
-        Ok(Self {
-            instant: Instant::now() + limit,
+        let budget = Budget::new(
+            Instant::now(),
+            limit,
             boot_id,
-            deadline_ms: now.saturating_add(limit.as_millis() as u64),
+            now,
+            Arc::new(Mutex::new(FlushPhase::Prepare)),
+            #[cfg(test)]
+            None,
+        );
+        Ok(Self {
+            budget,
             cancelled: Arc::new(Mutex::new(false)),
         })
     }
@@ -603,10 +796,17 @@ pub(crate) fn release_is_held(root: &Path, target: &semver::Version) -> io::Resu
 
 /// True when a started-flush failure was caused only by unfinished
 /// producers at the drain bound — the exact refusal `finish` reports
-/// through the receipt channel. Every other cause (a refused symlink, a
-/// stalled fsync, an overrun) keeps the immediate hold.
+/// through the receipt channel.
 pub(crate) fn producers_unfinished(error: &io::Error) -> bool {
     error.to_string() == PRODUCERS_UNFINISHED
+}
+
+pub(crate) fn host_suspended(error: &io::Error) -> bool {
+    error.to_string().starts_with(HOST_SUSPENDED)
+}
+
+fn transient_started_failure(error: &io::Error) -> bool {
+    producers_unfinished(error) || host_suspended(error)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -620,9 +820,7 @@ struct RetryRecord {
 
 fn validate_retry(bytes: &[u8]) -> io::Result<()> {
     if bytes.len() > 1024 * 1024 {
-        return Err(io::Error::other(
-            "producer-drain retry record exceeds size limit",
-        ));
+        return Err(io::Error::other("flush retry record exceeds size limit"));
     }
     let record: RetryRecord = serde_json::from_slice(bytes)?;
     if record.schema_version != 1
@@ -630,18 +828,18 @@ fn validate_retry(bytes: &[u8]) -> io::Result<()> {
         || semver::Version::parse(&record.retried_version).is_err()
         || record.failures == 0
     {
-        return Err(io::Error::other("unknown producer-drain retry record"));
+        return Err(io::Error::other("unknown flush retry record"));
     }
     Ok(())
 }
 
-/// Count one more producer-drain failure of `version` and say whether the
-/// per-release hold must apply (issue #1595). A failure of a different
-/// release resets the count — a release that later applied never carries
-/// another release's budget. The count persists across the `EX_TEMPFAIL`
-/// restarts that retry the release; it is private durability state, not
-/// configuration, and nothing but a producers-only failure reads it.
-fn note_producer_drain_failure(root: &Path, version: &str) -> io::Result<bool> {
+/// Count one more transient started-flush failure of `version` and say whether
+/// the per-release hold must apply (issues #1595, #2326). A failure of a
+/// different release resets the count — a release that later applied never
+/// carries another release's budget. The count persists across the
+/// `EX_TEMPFAIL` restarts that retry the release; it is private durability
+/// state, not configuration, and only transient failures read it.
+fn note_transient_failure(root: &Path, version: &str) -> io::Result<bool> {
     let failures = match super::journal::read_auxiliary_record(&root.join(RETRY_RECORD)) {
         Ok(bytes) => {
             validate_retry(&bytes)?;
@@ -665,26 +863,28 @@ fn note_producer_drain_failure(root: &Path, version: &str) -> io::Result<bool> {
     Ok(failures > PRODUCER_DRAIN_RETRIES)
 }
 
-/// Apply the failure policy of a started-flush failure (issue #1595): a
-/// failure caused only by unfinished producers at the drain bound draws
-/// the bounded retry budget — the restart retries the release, no hold —
-/// while every other cause, a spent budget, or a count that cannot be
-/// persisted holds the release. Returns true when the hold was written.
-/// `error` is the failure's cause; it is named in the hold record.
+/// Apply the failure policy of a started-flush failure (issues #1595, #2326):
+/// a transient failure (unfinished producers at the drain bound or a host
+/// suspend during the flush window) draws the bounded retry budget — the
+/// restart retries the release, no hold — while every other cause (including
+/// an awake overrun), a spent budget, or a count that cannot be persisted
+/// holds the release. Returns true when the hold was written. `error` is the
+/// failure's cause; it is named in the hold record.
 pub(crate) fn hold_or_retry_started_failure(
     root: &Path,
     version: &str,
     failure: &FlushFailure,
 ) -> bool {
     let error = failure.error();
-    if producers_unfinished(error) {
-        match note_producer_drain_failure(root, version) {
+    if transient_started_failure(error) {
+        match note_transient_failure(root, version) {
             Ok(false) => {
                 tracing::warn!(
                     held_release = %version,
                     retries = PRODUCER_DRAIN_RETRIES,
-                    "started flush failed only because producers missed the drain \
-                     bound; the restart retries this release instead of holding it"
+                    cause = %error,
+                    "started flush failed for a transient cause; the restart retries \
+                     this release instead of holding it"
                 );
                 return false;
             }
@@ -693,7 +893,7 @@ pub(crate) fn hold_or_retry_started_failure(
                 tracing::error!(
                     %count_error,
                     held_release = %version,
-                    "cannot persist the producer-drain retry count; holding the release"
+                    "cannot persist the transient flush retry count; holding the release"
                 );
             }
         }
@@ -905,36 +1105,91 @@ pub(crate) fn boot_identity() -> io::Result<String> {
     clock().map(|(boot, _)| boot)
 }
 
-fn check_deadline(record: &Record, deadline: Instant) -> io::Result<()> {
-    check_clock(&record.boot_id, record.deadline_ms, deadline)
+#[cfg(any(target_os = "macos", test))]
+fn caffeinate_command(program: &str, pid: u32) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("-i")
+        .arg("-w")
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
 }
 
-fn check_clock(boot_id: &str, deadline_ms: u64, deadline: Instant) -> io::Result<()> {
-    let (boot, now) = clock()?;
-    if Instant::now() >= deadline || boot != boot_id || now >= deadline_ms {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "shutdown flush exceeded its fixed deadline",
-        ));
+#[cfg(any(target_os = "macos", test))]
+struct KeepAwake(Option<std::process::Child>);
+
+#[cfg(any(target_os = "macos", test))]
+impl KeepAwake {
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn arm(pid: u32) -> Self {
+        Self::arm_with(CAFFEINATE_BIN, pid)
     }
-    Ok(())
+
+    fn arm_with(program: &str, pid: u32) -> Self {
+        match caffeinate_command(program, pid).spawn() {
+            Ok(child) => Self(Some(child)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    program,
+                    pid,
+                    "cannot spawn caffeinate to keep macOS awake during shutdown flush; continuing"
+                );
+                Self(None)
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            for _ in 0..20 {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn arm_keep_awake(override_bin: Option<&str>, pid: u32) -> KeepAwake {
+    KeepAwake::arm_with(override_bin.unwrap_or(TEST_CAFFEINATE_BIN), pid)
+}
+
+#[cfg(all(not(target_os = "macos"), test))]
+fn arm_keep_awake(override_bin: Option<&str>, pid: u32) -> Option<KeepAwake> {
+    override_bin.map(|program| KeepAwake::arm_with(program, pid))
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestOverrides {
+    clock: Option<ClockFn>,
+    caffeinate_bin: Option<String>,
 }
 
 fn wait_receipt(
     receive: &mpsc::Receiver<(io::Result<Receipt>, bool)>,
-    boot_id: &str,
-    deadline_ms: u64,
-    deadline: Instant,
+    budget: &Budget,
 ) -> io::Result<(io::Result<Receipt>, bool)> {
     loop {
-        check_clock(boot_id, deadline_ms, deadline)?;
+        budget.check()?;
         match receive.recv_timeout(
-            deadline
+            budget
+                .instant
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(50)),
         ) {
             Ok(reported) => {
-                check_clock(boot_id, deadline_ms, deadline)?;
+                budget.check()?;
                 return Ok(reported);
             }
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -952,7 +1207,15 @@ pub(crate) fn acknowledge(
     binding: Binding,
     prepare: impl FnOnce() -> io::Result<()> + Send + 'static,
 ) -> Result<Receipt, FlushFailure> {
-    acknowledge_inner(root, binding, prepare, None, None)
+    acknowledge_inner(
+        root,
+        binding,
+        prepare,
+        None,
+        None,
+        #[cfg(test)]
+        TestOverrides::default(),
+    )
 }
 
 #[cfg(test)]
@@ -962,7 +1225,14 @@ pub(crate) fn acknowledge_with_limit(
     prepare: impl FnOnce() -> io::Result<()> + Send + 'static,
     limit: Duration,
 ) -> Result<Receipt, FlushFailure> {
-    acknowledge_inner(root, binding, prepare, Some(limit), None)
+    acknowledge_inner(
+        root,
+        binding,
+        prepare,
+        Some(limit),
+        None,
+        TestOverrides::default(),
+    )
 }
 
 pub(crate) fn acknowledge_reserved(
@@ -971,7 +1241,15 @@ pub(crate) fn acknowledge_reserved(
     prepare: impl FnOnce() -> io::Result<()> + Send + 'static,
     reservation: &Reservation,
 ) -> Result<Receipt, FlushFailure> {
-    acknowledge_inner(root, binding, prepare, None, Some(reservation))
+    acknowledge_inner(
+        root,
+        binding,
+        prepare,
+        None,
+        Some(reservation),
+        #[cfg(test)]
+        TestOverrides::default(),
+    )
 }
 
 fn acknowledge_inner(
@@ -980,6 +1258,7 @@ fn acknowledge_inner(
     prepare: impl FnOnce() -> io::Result<()> + Send + 'static,
     limit: Option<Duration>,
     reservation: Option<&Reservation>,
+    #[cfg(test)] overrides: TestOverrides,
 ) -> Result<Receipt, FlushFailure> {
     let hooks = HOOKS
         .lock()
@@ -989,8 +1268,14 @@ fn acknowledge_inner(
         .cloned()
         .ok_or_else(|| io::Error::other("acknowledged shutdown owner unavailable"))?;
     let limit = limit.unwrap_or(entry.limit).min(entry.limit);
-    let deadline = Instant::now() + limit;
+    #[cfg(test)]
+    let (boot_id, now) = match &overrides.clock {
+        Some(clock_fn) => clock_fn()?,
+        None => clock()?,
+    };
+    #[cfg(not(test))]
     let (boot_id, now) = clock()?;
+    let started_at = Instant::now();
     if let Some(reservation) = reservation {
         if !Arc::ptr_eq(&entry, &reservation.state.entry)
             || !reservation.state.active.load(Ordering::Acquire)
@@ -1011,13 +1296,26 @@ fn acknowledge_inner(
     // This call now owns acknowledgement. Only the hook's stop marker
     // distinguishes a pre-stop refusal from a started flush failure.
     drop(hooks);
+    #[cfg(all(target_os = "macos", not(test)))]
+    let _keep_awake = KeepAwake::arm(std::process::id());
+    #[cfg(test)]
+    let _keep_awake = arm_keep_awake(overrides.caffeinate_bin.as_deref(), std::process::id());
     let root = entry.root.clone();
+    let budget = Budget::new(
+        started_at,
+        limit,
+        boot_id,
+        now,
+        Arc::new(Mutex::new(FlushPhase::Prepare)),
+        #[cfg(test)]
+        overrides.clock,
+    );
     let record = Record {
         schema_version: 1,
         record_kind: "shutdown_flush".into(),
         binding,
-        boot_id,
-        deadline_ms: now.saturating_add(limit.as_millis() as u64),
+        boot_id: budget.boot_id.clone(),
+        deadline_ms: budget.deadline_ms,
         receipt_id: None,
         rollback_reason: None,
     };
@@ -1031,33 +1329,34 @@ fn acknowledge_inner(
     let worker_stopped = Arc::clone(&stopped);
     let cancelled = Arc::new(Mutex::new(false));
     let worker_cancelled = Arc::clone(&cancelled);
+    let worker_budget = budget.clone();
     let spawn = std::thread::Builder::new()
         .name("x0x-upgrade-flush".into())
         .spawn(move || {
             let mut record = record;
             let stopped = worker_stopped;
             let hook_deadline = Deadline {
-                instant: deadline,
-                boot_id: record.boot_id.clone(),
-                deadline_ms: record.deadline_ms,
+                budget: worker_budget.clone(),
                 cancelled: worker_cancelled,
             };
             let outcome = (|| {
-                check_deadline(&record, deadline)?;
+                worker_budget.check()?;
                 let path = root.join(RECORD);
                 hook_deadline.before_stop(|| {
                     check_previous(&root)?;
                     super::journal::write_auxiliary_record(&path, &record, validate)
                 })?;
                 prepare()?;
-                check_deadline(&record, deadline)?;
+                worker_budget.check()?;
+                worker_budget.set_phase(FlushPhase::Hook);
                 hook(hook_deadline, &stopped)?;
                 stopped.store(true, Ordering::Release);
-                check_deadline(&record, deadline)?;
+                worker_budget.set_phase(FlushPhase::WriteReceipt);
+                worker_budget.check()?;
                 let receipt_id = uuid::Uuid::new_v4().to_string();
                 record.receipt_id = Some(receipt_id.clone());
                 super::journal::write_auxiliary_record(&path, &record, validate)?;
-                check_deadline(&record, deadline)?;
+                worker_budget.check()?;
                 Ok(Receipt {
                     binding: record.binding.clone(),
                     receipt_id,
@@ -1072,7 +1371,7 @@ fn acknowledge_inner(
             entry.workers.lock().expect("flush workers").push(worker);
             #[cfg(not(test))]
             drop(worker);
-            match wait_receipt(&receive, &rollback_boot, rollback_deadline, deadline) {
+            match wait_receipt(&receive, &budget) {
                 Ok((Ok(receipt), _)) => Ok(receipt),
                 Ok((Err(error), started)) => Err(FlushFailure::owned(error, started)),
                 Err(error) => {
@@ -1607,6 +1906,286 @@ mod reservation_release_regressions {
 }
 
 #[cfg(test)]
+mod suspend_overrun_regressions {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn fixture() -> tempfile::TempDir {
+        let root = std::env::var_os("X0X_UPGRADE_FLUSH_EVIDENCE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/upgrade-flush-fixtures")
+            });
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new()
+            .prefix("suspend-")
+            .tempdir_in(root)
+            .unwrap()
+    }
+
+    #[test]
+    fn suspend_overrun_reports_marker_phase_and_suspended_seconds() {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let boot_ms = Arc::new(AtomicU64::new(100_000));
+        let hook_ms = Arc::clone(&boot_ms);
+        let clock_ms = Arc::clone(&boot_ms);
+        let clock_fn: ClockFn =
+            Arc::new(move || Ok(("test-boot".to_string(), clock_ms.load(Ordering::SeqCst))));
+        let owner = register(
+            root.clone(),
+            Arc::new(move |deadline, stopped| {
+                deadline.commit_stop(stopped)?;
+                deadline.set_phase(FlushPhase::WaitShutdown);
+                hook_ms.fetch_add(251_400, Ordering::SeqCst);
+                deadline.check()
+            }),
+        )
+        .unwrap();
+        let binding = Binding::new(uuid::Uuid::new_v4().to_string(), 1, &"plan").unwrap();
+        let failure = acknowledge_inner(
+            &root,
+            binding,
+            || Ok(()),
+            None,
+            None,
+            TestOverrides {
+                clock: Some(clock_fn),
+                caffeinate_bin: None,
+            },
+        )
+        .unwrap_err();
+        owner.join_workers();
+        assert!(failure.started());
+        assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+        assert!(host_suspended(failure.error()));
+        let text = failure.to_string();
+        assert!(text.starts_with(DEADLINE_EXCEEDED), "{text}");
+        assert!(text.starts_with(HOST_SUSPENDED), "{text}");
+        assert!(text.contains("phase wait_shutdown"), "{text}");
+        assert!(text.contains("awake "), "{text}");
+        let suspended_secs: f64 = text
+            .split(", suspended ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(" s)"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("missing suspended seconds in {text}"));
+        assert!(
+            (220.0..=251.5).contains(&suspended_secs),
+            "unexpected suspended seconds {suspended_secs} in {text}"
+        );
+        assert!(!text.contains('\n'), "{text}");
+
+        let started_at = Instant::now();
+        let phase = Arc::new(Mutex::new(FlushPhase::SyncTree {
+            root: PathBuf::from("/var/lib/x0x"),
+            entries: 2,
+        }));
+        let budget = Budget::new(started_at, LIMIT, "boot-1".into(), 10_000, phase, None);
+        let error = budget
+            .check_at(
+                "boot-1",
+                10_000 + 254_500,
+                started_at + Duration::from_millis(3_100),
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(host_suspended(&error));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{HOST_SUSPENDED} (phase sync_tree /var/lib/x0x, 2 entries, awake 3.1 s, suspended 251.4 s)"
+            )
+        );
+
+        budget.set_phase(FlushPhase::FlushLogs);
+        let subsecond = budget
+            .check_at(
+                "boot-1",
+                10_000 + 30_100,
+                started_at + Duration::from_millis(29_600),
+            )
+            .unwrap_err();
+        assert!(!host_suspended(&subsecond), "{subsecond}");
+        assert!(subsecond.to_string().contains("phase flush_logs"));
+
+        let reboot = budget
+            .check_at(
+                "boot-2",
+                10_000 + 254_500,
+                started_at + Duration::from_millis(100),
+            )
+            .unwrap_err();
+        assert_eq!(reboot.kind(), io::ErrorKind::TimedOut);
+        assert!(!host_suspended(&reboot), "{reboot}");
+        assert!(reboot.to_string().starts_with(DEADLINE_EXCEEDED));
+    }
+
+    #[test]
+    fn suspend_overrun_retries_twice_holds_on_third_and_resets_per_release() {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let started_at = Instant::now();
+        let budget = Budget::new(
+            started_at,
+            LIMIT,
+            "boot-1".into(),
+            10_000,
+            Arc::new(Mutex::new(FlushPhase::WaitShutdown)),
+            None,
+        );
+        let make_suspend_failure = || {
+            let error = budget
+                .check_at(
+                    "boot-1",
+                    10_000 + 181_500,
+                    started_at + Duration::from_millis(1_500),
+                )
+                .unwrap_err();
+            assert!(host_suspended(&error));
+            FlushFailure::Started(error)
+        };
+
+        for attempt in 1..=(PRODUCER_DRAIN_RETRIES + 1) {
+            let held = hold_or_retry_started_failure(&root, "2.0.0", &make_suspend_failure());
+            assert_eq!(
+                held,
+                attempt > PRODUCER_DRAIN_RETRIES,
+                "attempt {attempt} of 2.0.0"
+            );
+            assert_eq!(
+                failed_release_hold(&root).unwrap().is_some(),
+                attempt > PRODUCER_DRAIN_RETRIES,
+                "hold presence at attempt {attempt}"
+            );
+        }
+        let hold = failed_release_hold(&root).unwrap().expect("hold record");
+        assert_eq!(hold.held_version, "2.0.0");
+        assert!(hold.reason.starts_with(DEADLINE_EXCEEDED));
+        assert!(hold.reason.starts_with(HOST_SUSPENDED));
+        assert!(hold.reason.contains("phase wait_shutdown"));
+        assert!(hold.reason.contains("suspended 180.0 s"));
+
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        for _ in 0..PRODUCER_DRAIN_RETRIES {
+            assert!(!hold_or_retry_started_failure(
+                &root,
+                "2.0.0",
+                &make_suspend_failure()
+            ));
+        }
+        for _ in 0..PRODUCER_DRAIN_RETRIES {
+            assert!(!hold_or_retry_started_failure(
+                &root,
+                "3.0.0",
+                &make_suspend_failure()
+            ));
+        }
+        assert!(failed_release_hold(&root).unwrap().is_none());
+        assert!(hold_or_retry_started_failure(
+            &root,
+            "3.0.0",
+            &make_suspend_failure()
+        ));
+        assert_eq!(
+            release_is_held(&root, &semver::Version::new(3, 0, 0))
+                .unwrap()
+                .as_deref(),
+            Some("3.0.0")
+        );
+
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(RETRY_RECORD), b"not a record").unwrap();
+        assert!(hold_or_retry_started_failure(
+            &root,
+            "2.0.0",
+            &make_suspend_failure()
+        ));
+    }
+
+    #[test]
+    fn awake_overrun_holds_immediately_without_suspend_marker() {
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let owner = register(
+            root.clone(),
+            Arc::new(|deadline, stopped| {
+                deadline.set_phase(FlushPhase::FlushLogs);
+                deadline.commit_stop(stopped)?;
+                std::thread::sleep(Duration::from_millis(600));
+                deadline.check()
+            }),
+        )
+        .unwrap();
+        let binding = Binding::new(uuid::Uuid::new_v4().to_string(), 1, &"plan").unwrap();
+        let failure = acknowledge_with_limit(&root, binding, || Ok(()), Duration::from_millis(500))
+            .unwrap_err();
+        owner.join_workers();
+        assert!(failure.started());
+        assert_eq!(failure.kind(), io::ErrorKind::TimedOut);
+        assert!(!host_suspended(failure.error()));
+        assert!(failure.to_string().starts_with(DEADLINE_EXCEEDED));
+        assert!(failure.to_string().contains("phase flush_logs"));
+
+        assert!(hold_or_retry_started_failure(&root, "2.0.0", &failure));
+        let hold = failed_release_hold(&root).unwrap().expect("immediate hold");
+        assert_eq!(hold.held_version, "2.0.0");
+        assert!(hold.reason.starts_with(DEADLINE_EXCEEDED));
+        assert!(!hold.reason.starts_with(HOST_SUSPENDED));
+
+        let started_at = Instant::now();
+        let budget = Budget::new(
+            started_at,
+            LIMIT,
+            "boot-1".into(),
+            10_000,
+            Arc::new(Mutex::new(FlushPhase::WaitShutdown)),
+            None,
+        );
+        let slow_and_slept = budget
+            .check_at(
+                "boot-1",
+                10_000 + 32_500,
+                started_at + Duration::from_millis(30_200),
+            )
+            .unwrap_err();
+        assert!(!host_suspended(&slow_and_slept), "{slow_and_slept}");
+    }
+
+    #[test]
+    fn caffeinate_command_line_and_spawn_failure_do_not_fail_flush() {
+        let command = caffeinate_command(CAFFEINATE_BIN, 4242);
+        assert_eq!(command.get_program(), "/usr/bin/caffeinate");
+        let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
+        assert_eq!(args, ["-i", "-w", "4242"]);
+        #[cfg(target_os = "macos")]
+        assert!(arm_keep_awake(None, std::process::id()).0.is_none());
+
+        let dir = fixture();
+        let root = dir.path().canonicalize().unwrap();
+        let missing = root.join("missing-caffeinate-binary");
+        let owner = register(root.clone(), Arc::new(|_, _| Ok(()))).unwrap();
+        let binding = Binding::new(uuid::Uuid::new_v4().to_string(), 1, &"plan").unwrap();
+        let receipt = acknowledge_inner(
+            &root,
+            binding.clone(),
+            || Ok(()),
+            None,
+            None,
+            TestOverrides {
+                clock: None,
+                caffeinate_bin: Some(missing.to_string_lossy().into_owned()),
+            },
+        )
+        .expect("missing caffeinate must not fail the flush");
+        owner.join_workers();
+        receipt.authorize(&binding).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod windows_clock_regressions {
     use super::*;
 
@@ -1677,9 +2256,11 @@ mod windows_exec_regressions {
         preflight
             .check()
             .expect("a fresh preflight has not expired");
-        assert_eq!(deadline.boot_id, preflight.boot_id);
-        let other_boot = format!("{}-other", deadline.boot_id);
-        let refused = check_clock(&other_boot, deadline.deadline_ms, deadline.instant)
+        assert_eq!(deadline.budget.boot_id, preflight.budget.boot_id);
+        let other_boot = format!("{}-other", deadline.budget.boot_id);
+        let refused = deadline
+            .budget
+            .check_at(&other_boot, deadline.budget.start_ms, Instant::now())
             .expect_err("a different boot must refuse");
         assert_eq!(refused.kind(), io::ErrorKind::TimedOut);
     }
