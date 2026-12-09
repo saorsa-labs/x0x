@@ -3070,33 +3070,45 @@ async fn serve_with_options_inner(
                     }
                 }
             }));
+        } else {
+            tracing::debug!(
+                "direct-send worker: network unavailable, PeerConnected wakes disabled"
+            );
         }
-        if let Ok(mut presence_events) = state.agent.subscribe_presence().await {
-            let presence_tx = wake_tx.clone();
-            let presence_shutdown = state.shutdown_started.clone();
-            bg_tasks.push(spawn_built(move || async move {
-                loop {
-                    let recv = tokio::select! {
-                        biased;
-                        () = presence_shutdown.cancelled() => break,
-                        recv = presence_events.recv() => recv,
-                    };
-                    match recv {
-                        Ok(x0x::presence::PresenceEvent::AgentOnline { agent_id, .. }) => {
-                            if presence_tx
-                                .send(DirectSendWake::AgentOnline(agent_id))
-                                .await
-                                .is_err()
-                            {
-                                break;
+        match state.agent.subscribe_presence().await {
+            Ok(mut presence_events) => {
+                let presence_tx = wake_tx.clone();
+                let presence_shutdown = state.shutdown_started.clone();
+                bg_tasks.push(spawn_built(move || async move {
+                    loop {
+                        let recv = tokio::select! {
+                            biased;
+                            () = presence_shutdown.cancelled() => break,
+                            recv = presence_events.recv() => recv,
+                        };
+                        match recv {
+                            Ok(x0x::presence::PresenceEvent::AgentOnline { agent_id, .. }) => {
+                                if presence_tx
+                                    .send(DirectSendWake::AgentOnline(agent_id))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
+                            Ok(x0x::presence::PresenceEvent::AgentOffline { .. })
+                            | Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
                         }
-                        Ok(x0x::presence::PresenceEvent::AgentOffline { .. })
-                        | Err(RecvError::Lagged(_)) => {}
-                        Err(RecvError::Closed) => break,
                     }
-                }
-            }));
+                }));
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "direct-send worker: presence subscription unavailable, AgentOnline wakes disabled"
+                );
+            }
         }
         drop(wake_tx);
         let send_state = Arc::clone(&state);

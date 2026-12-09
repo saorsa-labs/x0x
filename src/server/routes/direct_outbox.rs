@@ -100,13 +100,10 @@ pub(in crate::server) fn restart_spread_ms(request_id: &str) -> u64 {
     raw % DIRECT_SEND_RESTART_SPREAD_MS.saturating_add(1)
 }
 
-fn peer_likely_offline_code() -> &'static str {
-    super::direct::dm_error_status_code(&DmError::PeerLikelyOffline {
-        phi: 0.0,
-        last_seen_ms_ago: None,
-    })
-    .1
-}
+/// Matches the `DmError::PeerLikelyOffline` code in `routes::direct::dm_error_status_code`.
+const PEER_LIKELY_OFFLINE_CODE: &str = "peer_likely_offline";
+
+const DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT: usize = 32;
 
 /// How often the worker runs a pass.
 pub(in crate::server) const DIRECT_SEND_TICK: Duration = Duration::from_secs(2);
@@ -777,7 +774,12 @@ pub(in crate::server) trait DirectSendTransport: Send + Sync {
         Box::pin(async { false })
     }
 
-    fn agents_on_machine(&self, _machine: MachineId) -> TransportFuture<'_, Vec<AgentId>> {
+    fn agents_on_machine(
+        &self,
+        _machine: MachineId,
+        _held: &HashSet<AgentId>,
+        _limit: usize,
+    ) -> TransportFuture<'_, Vec<AgentId>> {
         Box::pin(async { Vec::new() })
     }
 
@@ -817,15 +819,22 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
         })
     }
 
-    fn agents_on_machine(&self, machine: MachineId) -> TransportFuture<'_, Vec<AgentId>> {
+    fn agents_on_machine(
+        &self,
+        machine: MachineId,
+        held: &HashSet<AgentId>,
+        limit: usize,
+    ) -> TransportFuture<'_, Vec<AgentId>> {
+        let mut candidates: Vec<AgentId> = held.iter().copied().collect();
+        candidates.sort_by_key(|a| a.0);
         Box::pin(async move {
-            const LIMIT: usize = 32;
-            self.0
-                .agent
-                .authenticated_machine_bindings()
-                .read()
-                .await
-                .agents_on_machine(machine, LIMIT)
+            let bindings = self.0.agent.authenticated_machine_bindings();
+            let cache = bindings.read().await;
+            candidates
+                .into_iter()
+                .filter(|agent| cache.peek(agent).is_some_and(|b| b.machine_id == machine))
+                .take(limit)
+                .collect()
         })
     }
 
@@ -938,6 +947,12 @@ type Outcome = ([u8; 16], DirectSendTerminal, [u8; 32]);
 /// the digest of the bytes it is about.
 type UnwrittenOutcomes = HashMap<[u8; 16], (DirectSendTerminal, [u8; 32])>;
 
+#[derive(Debug, Clone, Copy)]
+struct UnresponsiveState {
+    gate_ms: u64,
+    probe_retries: u32,
+}
+
 /// The durable send outbox: the store, its sidecar path, the locks and
 /// the terminal-outcome ledger.
 ///
@@ -968,8 +983,9 @@ pub(in crate::server) struct DirectSendOutbox {
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
     /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
-    unresponsive: std::sync::Mutex<HashMap<String, u64>>,
+    unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
     last_real_attempt: std::sync::Mutex<HashMap<String, u64>>,
+    woken: std::sync::Mutex<HashSet<String>>,
 }
 
 impl DirectSendOutbox {
@@ -990,6 +1006,7 @@ impl DirectSendOutbox {
             nudged: std::sync::Mutex::new(HashMap::new()),
             unresponsive: std::sync::Mutex::new(HashMap::new()),
             last_real_attempt: std::sync::Mutex::new(HashMap::new()),
+            woken: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -1005,7 +1022,7 @@ impl DirectSendOutbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn unresponsive(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+    fn unresponsive(&self) -> std::sync::MutexGuard<'_, HashMap<String, UnresponsiveState>> {
         self.unresponsive
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1013,6 +1030,12 @@ impl DirectSendOutbox {
 
     fn last_real_attempt(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.last_real_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn woken(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.woken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1183,12 +1206,20 @@ impl DirectSendOutbox {
             let mut unresponsive = self.unresponsive();
             unresponsive.clear();
             for (recipient, list) in entries.iter() {
-                if list.iter().any(|o| o.retry_count > 0) {
-                    unresponsive.insert(recipient.clone(), 0);
+                let max_retries = list.iter().map(|o| o.retry_count).max().unwrap_or(0);
+                if max_retries > 0 {
+                    unresponsive.insert(
+                        recipient.clone(),
+                        UnresponsiveState {
+                            gate_ms: 0,
+                            probe_retries: max_retries,
+                        },
+                    );
                 }
             }
         }
         self.last_real_attempt().clear();
+        self.woken().clear();
         let errors: Vec<String> = [loaded, outcomes, reconciled]
             .into_iter()
             .filter_map(Result::err)
@@ -1310,6 +1341,7 @@ impl DirectSendOutbox {
 
     async fn mark_recipient_responsive(&self, recipient_hex: &str, due_mono_ms: u64) {
         self.unresponsive().remove(recipient_hex);
+        self.woken().remove(recipient_hex);
         if let Some(list) = self.entries.write().await.get_mut(recipient_hex) {
             for obligation in list.iter_mut() {
                 obligation.retry_count = 0;
@@ -1327,11 +1359,22 @@ impl DirectSendOutbox {
             .is_some_and(|list| !list.is_empty())
     }
 
+    pub(in crate::server) async fn held_recipients(&self) -> HashSet<AgentId> {
+        self.entries
+            .read()
+            .await
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .filter_map(|(hex_id, _)| crate::server::parse_agent_id_hex(hex_id).ok())
+            .collect()
+    }
+
     /// #1109 S2 / D20 G1: a wake (`Advert`, `PeerConnected`, or `AgentOnline`)
     /// arrived for `recipient`. Its held obligations become due at `now` (in
-    /// memory; `retry_count` is unchanged) and its unresponsive head-of-line
-    /// gate is lowered to `now`. Returns whether any matched. A recipient
-    /// nudged less than [`DIRECT_SEND_NUDGE_MIN_MS`] ago is not nudged again.
+    /// memory; `retry_count` is unchanged), its unresponsive head-of-line
+    /// gate is lowered to `now`, and its next pass bypasses the offline gate
+    /// once. Returns whether any matched. A recipient nudged less than
+    /// [`DIRECT_SEND_NUDGE_MIN_MS`] ago is not nudged again.
     pub(in crate::server) async fn nudge_recipient(
         &self,
         recipient: &AgentId,
@@ -1351,10 +1394,8 @@ impl DirectSendOutbox {
             // Only recent nudges are kept, so the map stays small.
             nudged.retain(|_, at| nudged_recently(*at));
         }
-        // Wakes make held sends due now without resetting `retry_count`:
-        // PeerConnected/AgentOnline churn while a peer keeps failing with a
-        // retryable error would otherwise pin the schedule at its first step.
-        // Only a delivery or late ACK resets backoff for remaining held sends.
+        // Keep `retry_count` on wakes: connection/presence churn while a peer
+        // keeps failing would otherwise pin backoff at step 1.
         let mut matched = false;
         if let Some(list) = self.entries.write().await.get_mut(&recipient_hex) {
             for obligation in list.iter_mut() {
@@ -1363,9 +1404,10 @@ impl DirectSendOutbox {
             }
         }
         if matched {
-            if let Some(gate) = self.unresponsive().get_mut(&recipient_hex) {
-                *gate = (*gate).min(now.mono_ms);
+            if let Some(state) = self.unresponsive().get_mut(&recipient_hex) {
+                state.gate_ms = state.gate_ms.min(now.mono_ms);
             }
+            self.woken().insert(recipient_hex.clone());
             self.nudged().insert(recipient_hex, now.mono_ms);
         }
         matched
@@ -1626,6 +1668,8 @@ impl DirectSendOutbox {
             .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
         self.last_real_attempt()
             .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
+        self.woken()
+            .retain(|recipient| held.get(recipient).is_some_and(|list| !list.is_empty()));
     }
 
     async fn settle_pass(
@@ -1634,8 +1678,9 @@ impl DirectSendOutbox {
         resolved: &[DirectSendObligation],
         rescheduled: &[(DirectSendObligation, Option<u64>)],
         delivered_recipients: &HashSet<String>,
-    ) -> HashMap<String, u64> {
-        let mut newly_unresponsive: HashMap<String, u64> = HashMap::new();
+        prev_unresponsive: &HashMap<String, UnresponsiveState>,
+    ) -> HashMap<String, UnresponsiveState> {
+        let mut newly_unresponsive: HashMap<String, UnresponsiveState> = HashMap::new();
         let _guard = self.persist_lock.lock().await;
         let snapshot = self.entries.read().await.clone();
         let mut next = snapshot.clone();
@@ -1661,23 +1706,35 @@ impl DirectSendOutbox {
             };
             live.record_attempt(entry);
             let retry_count = live.retry_count.saturating_add(1);
+            let prev_retries = prev_unresponsive
+                .get(&live.recipient)
+                .map_or(0, |s| s.probe_retries);
+            let backoff_step = prev_retries.saturating_add(1).max(retry_count);
             let delay_ms = live
                 .request_id_bytes()
-                .map(|id| retry_delay_ms(&id, retry_count))
+                .map(|id| retry_delay_ms(&id, backoff_step))
                 .unwrap_or_else(|| {
-                    crate::storage::outbox::retry_delay_secs(DIRECT_SEND_RETRY_SECS, retry_count)
+                    crate::storage::outbox::retry_delay_secs(DIRECT_SEND_RETRY_SECS, backoff_step)
                         .saturating_mul(1000)
                 });
             let mut next_at = schedule_next_retry_at_ms(now, live.deliver_until_ms, delay_ms);
+            let mut gate_ms = now.mono_ms.saturating_add(delay_ms);
             if let Some(cap_ms) = probe_cap_ms {
                 next_at = next_at.min(*cap_ms);
+                gate_ms = gate_ms.min(*cap_ms);
             }
             live.set_schedule(retry_count, next_at);
             rescheduled_ids.insert(live.request_id.clone());
             newly_unresponsive
                 .entry(live.recipient.clone())
-                .and_modify(|gate| *gate = (*gate).min(next_at))
-                .or_insert(next_at);
+                .and_modify(|state| {
+                    state.gate_ms = state.gate_ms.min(gate_ms);
+                    state.probe_retries = state.probe_retries.max(backoff_step);
+                })
+                .or_insert(UnresponsiveState {
+                    gate_ms,
+                    probe_retries: backoff_step,
+                });
             changed = true;
         }
 
@@ -1827,6 +1884,8 @@ impl DirectSendOutbox {
             return;
         }
         let unresponsive_snapshot = self.unresponsive().clone();
+        let woken_snapshot = self.woken().clone();
+        let mut consumed_woken: HashSet<String> = HashSet::new();
         due.sort_by(|a, b| {
             let a_unresp = unresponsive_snapshot.contains_key(&a.recipient);
             let b_unresp = unresponsive_snapshot.contains_key(&b.recipient);
@@ -1909,8 +1968,8 @@ impl DirectSendOutbox {
                 if unresponsive_probed.contains(&obligation.recipient) {
                     continue;
                 }
-                if let Some(&gate_ms) = unresponsive_snapshot.get(&obligation.recipient) {
-                    if now.mono_ms < gate_ms {
+                if let Some(state) = unresponsive_snapshot.get(&obligation.recipient) {
+                    if now.mono_ms < state.gate_ms {
                         continue;
                     }
                 }
@@ -1922,27 +1981,26 @@ impl DirectSendOutbox {
                         o
                     }
                 };
-                if offline {
-                    let anchor_ms = {
-                        let mut attempts = self.last_real_attempt();
-                        match attempts.get(&obligation.recipient).copied() {
-                            Some(last_ms) => last_ms,
-                            None => {
-                                attempts.insert(obligation.recipient.clone(), now.mono_ms);
-                                now.mono_ms
-                            }
+                let was_woken = woken_snapshot.contains(&obligation.recipient);
+                if offline && !was_woken {
+                    let last_attempt_ms =
+                        self.last_real_attempt().get(&obligation.recipient).copied();
+                    if let Some(anchor_ms) = last_attempt_ms {
+                        if now.mono_ms.saturating_sub(anchor_ms) < DIRECT_SEND_OFFLINE_PROBE_MS {
+                            unresponsive_probed.insert(obligation.recipient.clone());
+                            obligation.last_error = Some(PEER_LIKELY_OFFLINE_CODE.to_string());
+                            let probe_cap_ms =
+                                anchor_ms.saturating_add(DIRECT_SEND_OFFLINE_PROBE_MS);
+                            rescheduled.push((obligation, Some(probe_cap_ms)));
+                            continue;
                         }
-                    };
-                    if now.mono_ms.saturating_sub(anchor_ms) < DIRECT_SEND_OFFLINE_PROBE_MS {
-                        unresponsive_probed.insert(obligation.recipient.clone());
-                        obligation.last_error = Some(peer_likely_offline_code().to_string());
-                        let probe_cap_ms = anchor_ms.saturating_add(DIRECT_SEND_OFFLINE_PROBE_MS);
-                        rescheduled.push((obligation, Some(probe_cap_ms)));
-                        continue;
                     }
                 }
                 if to_send.len() >= DIRECT_SEND_PASS_BUDGET {
                     continue;
+                }
+                if was_woken {
+                    consumed_woken.insert(obligation.recipient.clone());
                 }
                 if unresponsive_snapshot.contains_key(&obligation.recipient) || offline {
                     unresponsive_probed.insert(obligation.recipient.clone());
@@ -1968,9 +2026,17 @@ impl DirectSendOutbox {
                 tracing::error!("#1109: attempts not recorded; no sends this pass: {e}");
                 to_send.clear();
             } else {
-                let mut attempts = self.last_real_attempt();
-                for (obligation, _, _) in &to_send {
-                    attempts.insert(obligation.recipient.clone(), now.mono_ms);
+                {
+                    let mut attempts = self.last_real_attempt();
+                    for (obligation, _, _) in &to_send {
+                        attempts.insert(obligation.recipient.clone(), now.mono_ms);
+                    }
+                }
+                if !consumed_woken.is_empty() {
+                    let mut woken = self.woken();
+                    for recipient in &consumed_woken {
+                        woken.remove(recipient);
+                    }
                 }
             }
         }
@@ -2074,16 +2140,22 @@ impl DirectSendOutbox {
             }
         }
         let newly_unresponsive = self
-            .settle_pass(now, &resolved, &rescheduled, &delivered_recipients)
+            .settle_pass(
+                now,
+                &resolved,
+                &rescheduled,
+                &delivered_recipients,
+                &unresponsive_snapshot,
+            )
             .await;
         {
             let mut unresponsive = self.unresponsive();
             for recipient in &delivered_recipients {
                 unresponsive.remove(recipient);
             }
-            for (recipient, gate_ms) in newly_unresponsive {
+            for (recipient, state) in newly_unresponsive {
                 if !delivered_recipients.contains(&recipient) {
-                    unresponsive.insert(recipient, gate_ms);
+                    unresponsive.insert(recipient, state);
                 }
             }
         }
@@ -2143,8 +2215,14 @@ pub(in crate::server) async fn run_direct_send_worker(
                     }
                 }
                 Some(DirectSendWake::PeerConnected(machine)) => {
+                    let held = outbox.held_recipients().await;
+                    if held.is_empty() {
+                        continue;
+                    }
                     let now = clock();
-                    let agents = transport.agents_on_machine(machine).await;
+                    let agents = transport
+                        .agents_on_machine(machine, &held, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+                        .await;
                     let mut any_nudged = false;
                     for recipient in agents {
                         if outbox.nudge_recipient(&recipient, now).await {
