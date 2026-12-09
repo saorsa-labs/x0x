@@ -578,8 +578,7 @@ pub enum AnthropicRole {
 }
 
 /// One typed content block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContentBlock {
     /// Text.
     Text {
@@ -600,15 +599,129 @@ pub enum ContentBlock {
         /// The call this answers.
         tool_use_id: String,
         /// Result content.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         content: Option<ToolResultContent>,
         /// The tool failed.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         is_error: Option<bool>,
     },
     /// A block type the gateway does not translate (images, thinking).
-    #[serde(other)]
-    Unsupported,
+    Unsupported {
+        /// The raw `type` field from the wire, or `"unknown"` when missing or non-string.
+        kind: String,
+    },
+}
+
+impl Serialize for ContentBlock {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum KnownBlock<'a> {
+            Text {
+                text: &'a str,
+            },
+            ToolUse {
+                id: &'a str,
+                name: &'a str,
+                input: &'a Value,
+            },
+            ToolResult {
+                tool_use_id: &'a str,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                content: &'a Option<ToolResultContent>,
+                #[serde(skip_serializing_if = "Option::is_none")]
+                is_error: &'a Option<bool>,
+            },
+        }
+
+        #[derive(Serialize)]
+        struct UnsupportedBlock<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+        }
+
+        match self {
+            ContentBlock::Text { text } => KnownBlock::Text { text }.serialize(serializer),
+            ContentBlock::ToolUse { id, name, input } => {
+                KnownBlock::ToolUse { id, name, input }.serialize(serializer)
+            }
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => KnownBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            }
+            .serialize(serializer),
+            ContentBlock::Unsupported { kind } => UnsupportedBlock { kind }.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ContentBlock {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        let Some(obj) = value.as_object() else {
+            return Err(serde::de::Error::custom("content block must be an object"));
+        };
+        let Some(block_type) = obj.get("type").and_then(Value::as_str) else {
+            return Ok(ContentBlock::Unsupported {
+                kind: "unknown".to_string(),
+            });
+        };
+        match block_type {
+            "text" => {
+                #[derive(Deserialize)]
+                struct TextBlock {
+                    text: String,
+                }
+                let block: TextBlock =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(ContentBlock::Text { text: block.text })
+            }
+            "tool_use" => {
+                #[derive(Deserialize)]
+                struct ToolUseBlock {
+                    id: String,
+                    name: String,
+                    input: Value,
+                }
+                let block: ToolUseBlock =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(ContentBlock::ToolUse {
+                    id: block.id,
+                    name: block.name,
+                    input: block.input,
+                })
+            }
+            "tool_result" => {
+                #[derive(Deserialize)]
+                struct ToolResultBlock {
+                    tool_use_id: String,
+                    #[serde(default)]
+                    content: Option<ToolResultContent>,
+                    #[serde(default)]
+                    is_error: Option<bool>,
+                }
+                let block: ToolResultBlock =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Ok(ContentBlock::ToolResult {
+                    tool_use_id: block.tool_use_id,
+                    content: block.content,
+                    is_error: block.is_error,
+                })
+            }
+            other => Ok(ContentBlock::Unsupported {
+                kind: other.to_string(),
+            }),
+        }
+    }
 }
 
 /// Content of a `tool_result` block.
@@ -949,7 +1062,54 @@ mod tests {
         let AnthropicContent::Blocks(blocks) = &req.messages[2].content else {
             panic!("blocks");
         };
-        assert_eq!(blocks[1], ContentBlock::Unsupported);
+        assert_eq!(
+            blocks[1],
+            ContentBlock::Unsupported {
+                kind: "image".into(),
+            }
+        );
+
+        let missing: ContentBlock =
+            serde_json::from_value(serde_json::json!({"source": {}})).unwrap();
+        assert_eq!(
+            missing,
+            ContentBlock::Unsupported {
+                kind: "unknown".into(),
+            }
+        );
+        let non_string: ContentBlock =
+            serde_json::from_value(serde_json::json!({"type": 123})).unwrap();
+        assert_eq!(
+            non_string,
+            ContentBlock::Unsupported {
+                kind: "unknown".into(),
+            }
+        );
+        let thinking: ContentBlock = serde_json::from_value(serde_json::json!({
+            "type": "thinking",
+            "thinking": "secret",
+            "signature": "sig"
+        }))
+        .unwrap();
+        assert_eq!(
+            thinking,
+            ContentBlock::Unsupported {
+                kind: "thinking".into(),
+            }
+        );
+
+        let text_json = serde_json::to_value(&ContentBlock::Text { text: "hi".into() }).unwrap();
+        assert_eq!(text_json, serde_json::json!({"type": "text", "text": "hi"}));
+        let tool_result_json = serde_json::to_value(&ContentBlock::ToolResult {
+            tool_use_id: "t1".into(),
+            content: None,
+            is_error: None,
+        })
+        .unwrap();
+        assert_eq!(
+            tool_result_json,
+            serde_json::json!({"type": "tool_result", "tool_use_id": "t1"})
+        );
         let event = MessagesStreamEvent::ContentBlockDelta {
             index: 0,
             delta: ContentDelta::TextDelta { text: "a".into() },

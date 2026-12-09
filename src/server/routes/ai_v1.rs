@@ -477,12 +477,49 @@ fn openai_sse(
     }
 }
 
-fn text_of_blocks(blocks: &[ContentBlock]) -> Result<String, String> {
+const MAX_REPORTED_BLOCK_TYPE_LEN: usize = 64;
+
+fn sanitize_block_type(raw: &str) -> String {
+    raw.chars()
+        .take(MAX_REPORTED_BLOCK_TYPE_LEN)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+fn unsupported_block_error(raw_type: &str) -> String {
+    let kind = sanitize_block_type(raw_type);
+    format!(
+        "content block type \"{kind}\" is not supported by this gateway (text, tool_use and tool_result only)"
+    )
+}
+
+fn text_of_blocks(blocks: &[ContentBlock], context: &str) -> Result<String, String> {
     let mut parts = Vec::new();
     for block in blocks {
         match block {
             ContentBlock::Text { text } => parts.push(text.as_str()),
-            _ => return Err("only text blocks are supported here".to_string()),
+            ContentBlock::ToolUse { .. } => {
+                return Err(format!(
+                    "content block type \"tool_use\" is not supported in {context} (text only)"
+                ));
+            }
+            ContentBlock::ToolResult { .. } => {
+                return Err(format!(
+                    "content block type \"tool_result\" is not supported in {context} (text only)"
+                ));
+            }
+            ContentBlock::Unsupported { kind } => {
+                let kind = sanitize_block_type(kind);
+                return Err(format!(
+                    "content block type \"{kind}\" is not supported in {context} (text only)"
+                ));
+            }
         }
     }
     Ok(parts.join("\n"))
@@ -496,7 +533,7 @@ fn tool_result_message(
     let body = match content {
         None => String::new(),
         Some(ToolResultContent::Text(text)) => text,
-        Some(ToolResultContent::Blocks(blocks)) => text_of_blocks(&blocks)?,
+        Some(ToolResultContent::Blocks(blocks)) => text_of_blocks(&blocks, "tool_result content")?,
     };
     let body = if is_error == Some(true) {
         format!("Error: {body}")
@@ -560,9 +597,7 @@ fn translate_message(message: AnthropicMessage, out: &mut Vec<ChatMessage>) -> R
             (AnthropicRole::Assistant, ContentBlock::ToolResult { .. }) => {
                 return Err("tool_result blocks are only valid in user messages".to_string())
             }
-            (_, ContentBlock::Unsupported) => {
-                return Err("content block type is not supported".to_string())
-            }
+            (_, ContentBlock::Unsupported { kind }) => return Err(unsupported_block_error(&kind)),
         }
     }
     match message.role {
@@ -610,7 +645,7 @@ fn anthropic_to_chat(request: MessagesRequest) -> Result<ChatCompletionRequest, 
         Some(AnthropicSystem::Blocks(blocks)) => {
             messages.push(ChatMessage::text(
                 ChatRole::System,
-                text_of_blocks(&blocks)?,
+                text_of_blocks(&blocks, "system")?,
             ));
         }
         None => {}
