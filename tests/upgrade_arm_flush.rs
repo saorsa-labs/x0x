@@ -355,6 +355,45 @@ macro_rules! arm_flush_regression_tests {
             }
 
             #[test]
+            fn sync_tree_suspend_overrun_names_root_entry_count_and_suspended_seconds() {
+                let (dir, _, _, _) = fixture();
+                let root = dir.path().canonicalize().unwrap();
+                let store = root.join("store");
+                std::fs::create_dir(&store).unwrap();
+                for name in ["a", "b", "c"] {
+                    std::fs::write(store.join(name), b"state").unwrap();
+                }
+                let boot_ms = Arc::new(std::sync::atomic::AtomicU64::new(10_000));
+                let clock_ms = Arc::clone(&boot_ms);
+                let deadline = shutdown_flush::Deadline::for_test_with_clock(
+                    Duration::from_secs(30),
+                    Arc::new(move || {
+                        Ok(("test-boot".to_string(), clock_ms.load(Ordering::SeqCst)))
+                    }),
+                )
+                .unwrap();
+                let mut synced = 0usize;
+                let error = sync_tree_with(&store, &deadline, &mut |_| {
+                    synced += 1;
+                    if synced == 2 {
+                        boot_ms.fetch_add(251_400, Ordering::SeqCst);
+                    }
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+                assert!(shutdown_flush::host_suspended(&error), "{error}");
+                let text = error.to_string();
+                assert!(text.starts_with(shutdown_flush::DEADLINE_EXCEEDED), "{text}");
+                assert!(
+                    text.contains(&format!("phase sync_tree {}, 2 entries", store.display())),
+                    "{text}"
+                );
+                assert!(text.contains("suspended 251."), "{text}");
+                assert!(!text.contains('\n'), "{text}");
+            }
+
+            #[test]
             fn shutdown_state_barrier_stops_after_a_sync_returns_past_the_deadline() {
                 let (dir, _, _, _) = fixture();
                 let root = dir.path().canonicalize().unwrap();

@@ -2357,7 +2357,7 @@ impl AutoApplyUpgrader {
                         // and failed or overran left this daemon stopped
                         // behind the hook (no API, no network). Record the
                         // failed-release hold first — or spend one of the
-                        // bounded producer-drain retries (issue #1595) — so
+                        // bounded transient retries (issues #1595, #2326) — so
                         // the restart loop this exit creates cannot re-apply
                         // a release that fails deterministically, restore
                         // every binary this transaction swapped, and exit
