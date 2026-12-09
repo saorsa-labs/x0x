@@ -1,5 +1,6 @@
 //! Streaming, hash-verified fetch and hardened single-binary extraction for `llama-server`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -147,15 +148,24 @@ impl ReqwestSidecarFetcher {
     }
 }
 
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        out.push_str(": ");
+        out.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    out
+}
+
 #[async_trait]
 impl SidecarFetcher for ReqwestSidecarFetcher {
     async fn fetch(&self, url: &str) -> Result<ByteStream, SidecarError> {
-        let response = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| SidecarError::Fetch(format!("HTTP request failed: {e}")))?;
+        let response = self.client.get(url).send().await.map_err(|e| {
+            SidecarError::Fetch(format!("HTTP request failed: {}", format_reqwest_error(&e)))
+        })?;
         let status = response.status();
         if !status.is_success() {
             return Err(SidecarError::Fetch(format!(
@@ -286,6 +296,118 @@ pub async fn fetch_sidecar<F: SidecarFetcher + ?Sized>(
     })
 }
 
+const MAX_SYMLINK_CHAIN_DEPTH: usize = 8;
+const MAX_SYMLINK_TARGET_BYTES: usize = 255;
+
+fn is_shared_library_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_SYMLINK_TARGET_BYTES
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.contains("..")
+        || name.starts_with('.')
+        || name.bytes().any(|b| b.is_ascii_control())
+    {
+        return false;
+    }
+    if name.ends_with(".dylib") || name.ends_with(".dll") || name.ends_with(".so") {
+        return true;
+    }
+    if let Some((_, suffix)) = name.split_once(".so.") {
+        return !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !suffix.starts_with('.')
+            && !suffix.ends_with('.');
+    }
+    false
+}
+
+fn sibling_shared_library_name<'a>(
+    normalized_entry_path: &'a str,
+    binary_path_in_archive: &str,
+) -> Option<&'a str> {
+    if normalized_entry_path == binary_path_in_archive {
+        return None;
+    }
+    let bin_parent = binary_path_in_archive
+        .rsplit_once('/')
+        .map_or("", |(dir, _)| dir);
+    let (entry_parent, entry_name) = normalized_entry_path
+        .rsplit_once('/')
+        .map_or(("", normalized_entry_path), |pair| pair);
+    if entry_parent == bin_parent && is_shared_library_filename(entry_name) {
+        Some(entry_name)
+    } else {
+        None
+    }
+}
+
+struct StagedSharedLibrary {
+    filename: String,
+    stage_path: PathBuf,
+}
+
+struct ExtractedArchive {
+    binary_digest: [u8; 32],
+    sibling_libraries: Vec<StagedSharedLibrary>,
+    sibling_symlinks: Vec<(String, String)>,
+}
+
+fn validate_sibling_symlink_target(
+    entry_path: &str,
+    entry_name: &str,
+    raw_target: &str,
+) -> Result<String, SidecarError> {
+    if raw_target.is_empty() || raw_target == entry_name || !is_shared_library_filename(raw_target)
+    {
+        return Err(SidecarError::ArchivePathTraversal {
+            path: format!("{entry_path} -> {raw_target}"),
+        });
+    }
+    Ok(raw_target.to_string())
+}
+
+fn validate_sibling_symlink_graph(
+    libraries: &[StagedSharedLibrary],
+    symlinks: &[(String, String)],
+) -> Result<(), SidecarError> {
+    let regular_names: BTreeSet<&str> = libraries.iter().map(|l| l.filename.as_str()).collect();
+    let symlink_map: BTreeMap<&str, &str> = symlinks
+        .iter()
+        .map(|(name, target)| (name.as_str(), target.as_str()))
+        .collect();
+
+    for (name, _) in symlinks {
+        let mut current = name.as_str();
+        let mut resolved = false;
+        for _ in 0..MAX_SYMLINK_CHAIN_DEPTH {
+            let Some(&next) = symlink_map.get(current) else {
+                break;
+            };
+            if regular_names.contains(next) {
+                resolved = true;
+                break;
+            }
+            if symlink_map.contains_key(next) {
+                current = next;
+                continue;
+            }
+            break;
+        }
+        if !resolved {
+            return Err(SidecarError::InvalidArchiveEntry {
+                path: name.clone(),
+                reason:
+                    "shared library symlink does not resolve to an extracted library in the archive"
+                        .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn extract_and_install_from_file(
     mut archive_file: File,
     archive_path: &Path,
@@ -304,33 +426,43 @@ fn extract_and_install_from_file(
 
     let (stage_path, mut stage_file) = create_unique_temp_file(dest_dir, tag, "stage", 0o700)?;
     let mut stage_guard = TempFileGuard::new(stage_path.clone());
+    let mut extra_guards = TempFileListGuard::default();
 
-    let actual_binary_digest = match format {
-        ArchiveFormat::TarGz => extract_single_from_tar_gz(
+    let extracted = match format {
+        ArchiveFormat::TarGz => extract_from_tar_gz(
             archive_file,
+            dest_dir,
+            tag,
             &artifact.binary_path_in_archive,
             &mut stage_file,
+            &mut extra_guards,
         )?,
-        ArchiveFormat::Zip => extract_single_from_zip(
+        ArchiveFormat::Zip => extract_from_zip(
             archive_file,
+            dest_dir,
+            tag,
             &artifact.binary_path_in_archive,
             &mut stage_file,
+            &mut extra_guards,
         )?,
     };
 
     let expected_binary_digest = hex::decode(&artifact.binary_sha256)
         .map_err(|_| SidecarError::InvalidSha256(artifact.binary_sha256.clone()))?;
     if !bool::from(
-        actual_binary_digest
+        extracted
+            .binary_digest
             .as_slice()
             .ct_eq(expected_binary_digest.as_slice()),
     ) {
         return Err(SidecarError::BinarySha256Mismatch {
             path: PathBuf::from(&artifact.binary_path_in_archive),
             expected: artifact.binary_sha256.clone(),
-            actual: hex::encode(actual_binary_digest),
+            actual: hex::encode(extracted.binary_digest),
         });
     }
+
+    validate_sibling_symlink_graph(&extracted.sibling_libraries, &extracted.sibling_symlinks)?;
 
     stage_file.flush().map_err(|source| SidecarError::Io {
         path: stage_path.clone(),
@@ -346,13 +478,36 @@ fn extract_and_install_from_file(
     {
         use std::os::unix::fs::PermissionsExt;
         // Always pin mode to 0700 regardless of archive Unix mode or umask so
-        // setuid/setgid/sticky/world bits cannot land on the installed binary.
+        // setuid/setgid/sticky/world bits cannot land on the installed binary or libs.
         std::fs::set_permissions(&stage_path, std::fs::Permissions::from_mode(0o700)).map_err(
             |source| SidecarError::Io {
                 path: stage_path.clone(),
                 source,
             },
         )?;
+        for lib in &extracted.sibling_libraries {
+            std::fs::set_permissions(&lib.stage_path, std::fs::Permissions::from_mode(0o700))
+                .map_err(|source| SidecarError::Io {
+                    path: lib.stage_path.clone(),
+                    source,
+                })?;
+        }
+    }
+
+    let mut installed_siblings = TempFileListGuard::default();
+    for lib in &extracted.sibling_libraries {
+        let dest_lib = dest_dir.join(&lib.filename);
+        std::fs::rename(&lib.stage_path, &dest_lib).map_err(|source| SidecarError::Io {
+            path: dest_lib.clone(),
+            source,
+        })?;
+        installed_siblings.push(dest_lib);
+    }
+
+    for (link_name, target_name) in &extracted.sibling_symlinks {
+        let dest_link = dest_dir.join(link_name);
+        install_sibling_symlink(dest_dir, tag, &dest_link, target_name)?;
+        installed_siblings.push(dest_link);
     }
 
     std::fs::rename(&stage_path, final_path).map_err(|source| SidecarError::Io {
@@ -360,6 +515,8 @@ fn extract_and_install_from_file(
         source,
     })?;
     stage_guard.disarm();
+    extra_guards.disarm();
+    installed_siblings.disarm();
 
     #[cfg(unix)]
     if let Ok(dir) = File::open(dest_dir) {
@@ -369,15 +526,80 @@ fn extract_and_install_from_file(
     Ok(())
 }
 
-fn extract_single_from_tar_gz(
+#[cfg(unix)]
+fn install_sibling_symlink(
+    dest_dir: &Path,
+    tag: &str,
+    dest_link: &Path,
+    target_name: &str,
+) -> Result<(), SidecarError> {
+    for _ in 0..TEMP_FILE_ATTEMPTS {
+        let tmp_link = dest_dir.join(format!(
+            ".llama-server-{tag}.{}.{:016x}.link",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        match std::os::unix::fs::symlink(target_name, &tmp_link) {
+            Ok(()) => {
+                if let Err(source) = std::fs::rename(&tmp_link, dest_link) {
+                    let _ = std::fs::remove_file(&tmp_link);
+                    return Err(SidecarError::Io {
+                        path: dest_link.to_path_buf(),
+                        source,
+                    });
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(SidecarError::Io {
+                    path: tmp_link,
+                    source,
+                });
+            }
+        }
+    }
+    Err(SidecarError::Io {
+        path: dest_link.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not reserve temporary symlink path",
+        ),
+    })
+}
+
+#[cfg(not(unix))]
+fn install_sibling_symlink(
+    dest_dir: &Path,
+    _tag: &str,
+    dest_link: &Path,
+    target_name: &str,
+) -> Result<(), SidecarError> {
+    let target_path = dest_dir.join(target_name);
+    std::fs::copy(&target_path, dest_link).map_err(|source| SidecarError::Io {
+        path: dest_link.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+fn extract_from_tar_gz(
     file: File,
+    dest_dir: &Path,
+    tag: &str,
     binary_path_in_archive: &str,
     output: &mut File,
-) -> Result<[u8; 32], SidecarError> {
+    extra_guards: &mut TempFileListGuard,
+) -> Result<ExtractedArchive, SidecarError> {
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
 
     let mut extracted_digest: Option<[u8; 32]> = None;
+    let mut sibling_libraries = Vec::new();
+    let mut sibling_symlinks = Vec::new();
+    let mut seen_siblings = BTreeSet::new();
+    let mut total_extracted: u64 = 0;
+
     let entries = archive
         .entries()
         .map_err(|e| SidecarError::Archive(format!("failed to read tar entries: {e}")))?;
@@ -399,37 +621,112 @@ fn extract_single_from_tar_gz(
             continue;
         };
 
-        if normalized != binary_path_in_archive {
+        if normalized == binary_path_in_archive {
+            if entry_type != tar::EntryType::Regular {
+                return Err(SidecarError::InvalidArchiveEntry {
+                    path: normalized,
+                    reason: format!("expected regular file, found {entry_type:?}"),
+                });
+            }
+            if extracted_digest.is_some() {
+                return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
+            }
+
+            let (digest, written) =
+                copy_bounded(&mut entry, output, &normalized, &mut total_extracted)?;
+            let _ = written;
+            extracted_digest = Some(digest);
             continue;
         }
 
-        if entry_type != tar::EntryType::Regular {
-            return Err(SidecarError::InvalidArchiveEntry {
-                path: normalized,
-                reason: format!("expected regular file, found {entry_type:?}"),
-            });
-        }
-        if extracted_digest.is_some() {
+        let Some(lib_name) = sibling_shared_library_name(&normalized, binary_path_in_archive)
+        else {
+            continue;
+        };
+
+        if !seen_siblings.insert(lib_name.to_string()) {
             return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
         }
 
-        extracted_digest = Some(copy_bounded(&mut entry, output, &normalized)?);
+        match entry_type {
+            tar::EntryType::Regular => {
+                let (lib_stage_path, mut lib_file) =
+                    create_unique_temp_file(dest_dir, tag, "libstage", 0o700)?;
+                extra_guards.push(lib_stage_path.clone());
+                copy_bounded(&mut entry, &mut lib_file, &normalized, &mut total_extracted)?;
+                lib_file.flush().map_err(|source| SidecarError::Io {
+                    path: lib_stage_path.clone(),
+                    source,
+                })?;
+                lib_file.sync_all().map_err(|source| SidecarError::Io {
+                    path: lib_stage_path.clone(),
+                    source,
+                })?;
+                sibling_libraries.push(StagedSharedLibrary {
+                    filename: lib_name.to_string(),
+                    stage_path: lib_stage_path,
+                });
+            }
+            tar::EntryType::Symlink => {
+                let link_target = entry
+                    .link_name()
+                    .map_err(|e| {
+                        SidecarError::Archive(format!(
+                            "failed reading tar symlink target for {normalized:?}: {e}"
+                        ))
+                    })?
+                    .ok_or_else(|| SidecarError::InvalidArchiveEntry {
+                        path: normalized.clone(),
+                        reason: "symlink entry missing target".to_string(),
+                    })?;
+                let target_str =
+                    link_target
+                        .to_str()
+                        .ok_or_else(|| SidecarError::ArchivePathTraversal {
+                            path: normalized.clone(),
+                        })?;
+                let validated_target =
+                    validate_sibling_symlink_target(&normalized, lib_name, target_str)?;
+                sibling_symlinks.push((lib_name.to_string(), validated_target));
+            }
+            other => {
+                return Err(SidecarError::InvalidArchiveEntry {
+                    path: normalized,
+                    reason: format!(
+                        "expected regular file or symlink for shared library, found {other:?}"
+                    ),
+                });
+            }
+        }
     }
 
-    extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
+    let binary_digest = extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
         path: binary_path_in_archive.to_string(),
+    })?;
+    Ok(ExtractedArchive {
+        binary_digest,
+        sibling_libraries,
+        sibling_symlinks,
     })
 }
 
-fn extract_single_from_zip(
+fn extract_from_zip(
     file: File,
+    dest_dir: &Path,
+    tag: &str,
     binary_path_in_archive: &str,
     output: &mut File,
-) -> Result<[u8; 32], SidecarError> {
+    extra_guards: &mut TempFileListGuard,
+) -> Result<ExtractedArchive, SidecarError> {
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| SidecarError::Archive(format!("failed to open zip archive: {e}")))?;
 
     let mut extracted_digest: Option<[u8; 32]> = None;
+    let mut sibling_libraries = Vec::new();
+    let mut sibling_symlinks = Vec::new();
+    let mut seen_siblings = BTreeSet::new();
+    let mut total_extracted: u64 = 0;
+
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -452,25 +749,81 @@ fn extract_single_from_zip(
             continue;
         };
 
-        if normalized != binary_path_in_archive {
+        if normalized == binary_path_in_archive {
+            if is_symlink || !is_file {
+                return Err(SidecarError::InvalidArchiveEntry {
+                    path: normalized,
+                    reason: "expected regular file, found non-regular or symlink entry".to_string(),
+                });
+            }
+            if extracted_digest.is_some() {
+                return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
+            }
+
+            let (digest, _) = copy_bounded(&mut entry, output, &normalized, &mut total_extracted)?;
+            extracted_digest = Some(digest);
             continue;
         }
 
-        if is_symlink || !is_file {
-            return Err(SidecarError::InvalidArchiveEntry {
-                path: normalized,
-                reason: "expected regular file, found non-regular or symlink entry".to_string(),
-            });
-        }
-        if extracted_digest.is_some() {
+        let Some(lib_name) = sibling_shared_library_name(&normalized, binary_path_in_archive)
+        else {
+            continue;
+        };
+
+        if !seen_siblings.insert(lib_name.to_string()) {
             return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
         }
 
-        extracted_digest = Some(copy_bounded(&mut entry, output, &normalized)?);
+        if is_symlink {
+            let mut target_buf = Vec::new();
+            entry
+                .take((MAX_SYMLINK_TARGET_BYTES + 1) as u64)
+                .read_to_end(&mut target_buf)
+                .map_err(|e| {
+                    SidecarError::Archive(format!(
+                        "failed reading zip symlink target for {normalized:?}: {e}"
+                    ))
+                })?;
+            let target_str = std::str::from_utf8(&target_buf).map_err(|_| {
+                SidecarError::ArchivePathTraversal {
+                    path: normalized.clone(),
+                }
+            })?;
+            let validated_target =
+                validate_sibling_symlink_target(&normalized, lib_name, target_str)?;
+            sibling_symlinks.push((lib_name.to_string(), validated_target));
+        } else if is_file {
+            let (lib_stage_path, mut lib_file) =
+                create_unique_temp_file(dest_dir, tag, "libstage", 0o700)?;
+            extra_guards.push(lib_stage_path.clone());
+            copy_bounded(&mut entry, &mut lib_file, &normalized, &mut total_extracted)?;
+            lib_file.flush().map_err(|source| SidecarError::Io {
+                path: lib_stage_path.clone(),
+                source,
+            })?;
+            lib_file.sync_all().map_err(|source| SidecarError::Io {
+                path: lib_stage_path.clone(),
+                source,
+            })?;
+            sibling_libraries.push(StagedSharedLibrary {
+                filename: lib_name.to_string(),
+                stage_path: lib_stage_path,
+            });
+        } else {
+            return Err(SidecarError::InvalidArchiveEntry {
+                path: normalized,
+                reason: "expected regular file or symlink for shared library".to_string(),
+            });
+        }
     }
 
-    extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
+    let binary_digest = extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
         path: binary_path_in_archive.to_string(),
+    })?;
+    Ok(ExtractedArchive {
+        binary_digest,
+        sibling_libraries,
+        sibling_symlinks,
     })
 }
 
@@ -478,10 +831,12 @@ fn copy_bounded<R: Read>(
     reader: &mut R,
     output: &mut File,
     entry_path: &str,
-) -> Result<[u8; 32], SidecarError> {
-    let mut limited = reader.take(MAX_EXTRACTED_BINARY_BYTES + 1);
+    total_extracted: &mut u64,
+) -> Result<([u8; 32], u64), SidecarError> {
+    let remaining = MAX_EXTRACTED_BINARY_BYTES.saturating_sub(*total_extracted);
+    let mut limited = reader.take(remaining.saturating_add(1));
     let mut buf = vec![0u8; EXTRACT_CHUNK_SIZE];
-    let mut total: u64 = 0;
+    let mut entry_bytes: u64 = 0;
     let mut hasher = Sha256::new();
 
     loop {
@@ -491,8 +846,9 @@ fn copy_bounded<R: Read>(
         if n == 0 {
             break;
         }
-        total = total.saturating_add(n as u64);
-        if total > MAX_EXTRACTED_BINARY_BYTES {
+        entry_bytes = entry_bytes.saturating_add(n as u64);
+        *total_extracted = total_extracted.saturating_add(n as u64);
+        if *total_extracted > MAX_EXTRACTED_BINARY_BYTES {
             return Err(SidecarError::InvalidArchiveEntry {
                 path: entry_path.to_string(),
                 reason: format!("extracted binary exceeds {MAX_EXTRACTED_BINARY_BYTES} byte limit"),
@@ -506,7 +862,7 @@ fn copy_bounded<R: Read>(
         })?;
     }
 
-    if total == 0 {
+    if entry_bytes == 0 {
         return Err(SidecarError::InvalidArchiveEntry {
             path: entry_path.to_string(),
             reason: "extracted binary is empty".to_string(),
@@ -515,7 +871,7 @@ fn copy_bounded<R: Read>(
     let digest = hasher.finalize();
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
-    Ok(out)
+    Ok((out, entry_bytes))
 }
 
 /// Validate an archive entry path against traversal, absolute paths, and unsafe characters.
@@ -633,6 +989,29 @@ impl TempFileGuard {
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TempFileListGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl TempFileListGuard {
+    fn push(&mut self, path: PathBuf) {
+        self.paths.push(path);
+    }
+
+    fn disarm(&mut self) {
+        self.paths.clear();
+    }
+}
+
+impl Drop for TempFileListGuard {
+    fn drop(&mut self) {
+        for path in self.paths.drain(..) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -1166,6 +1545,163 @@ mod tests {
             matches!(err, SidecarError::Fetch(ref msg) if msg.contains("non-HTTPS") || msg.contains("redirect")),
             "expected redirect policy to reject http:// hop, got {err:?}"
         );
+
+        server.abort();
+    }
+
+    fn build_tar_gz_with_symlinks(
+        entries: &[(&str, tar::EntryType, &[u8], Option<&str>)],
+    ) -> Vec<u8> {
+        let buf = Vec::new();
+        let encoder = flate2::write::GzEncoder::new(buf, flate2::Compression::fast());
+        let mut builder = tar::Builder::new(encoder);
+        for (name, entry_type, data, link_target) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(*entry_type);
+            header.set_size(data.len() as u64);
+            header.set_mode(0o755);
+            if let Some(target) = link_target {
+                builder.append_link(&mut header, *name, *target).unwrap();
+            } else {
+                builder.append_data(&mut header, *name, *data).unwrap();
+            }
+        }
+        let encoder = builder.into_inner().unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[tokio::test]
+    async fn fetch_sidecar_extracts_sibling_shared_libs_and_rejects_bad_symlinks() {
+        let bin = b"fake-llama-server";
+        let lib = b"fake-libllama";
+        let good_tar = build_tar_gz_with_symlinks(&[
+            (
+                "llama-b13132/llama-server",
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                "llama-b13132/ggml-rpc-server",
+                tar::EntryType::Regular,
+                b"must-not-extract",
+                None,
+            ),
+            (
+                "llama-b13132/libllama.1.1.1.dylib",
+                tar::EntryType::Regular,
+                lib,
+                None,
+            ),
+            (
+                "llama-b13132/libllama.1.dylib",
+                tar::EntryType::Symlink,
+                b"",
+                Some("libllama.1.1.1.dylib"),
+            ),
+            (
+                "llama-b13132/libllama.dylib",
+                tar::EntryType::Symlink,
+                b"",
+                Some("libllama.1.dylib"),
+            ),
+        ]);
+        let escaping_symlink_tar = build_tar_gz_with_symlinks(&[
+            (
+                "llama-b13132/llama-server",
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                "llama-b13132/libevil.dylib",
+                tar::EntryType::Symlink,
+                b"",
+                Some("../../etc/passwd"),
+            ),
+        ]);
+        let dangling_symlink_tar = build_tar_gz_with_symlinks(&[
+            (
+                "llama-b13132/llama-server",
+                tar::EntryType::Regular,
+                bin,
+                None,
+            ),
+            (
+                "llama-b13132/libmissing.dylib",
+                tar::EntryType::Symlink,
+                b"",
+                Some("libnonexistent.1.dylib"),
+            ),
+        ]);
+
+        let mut routes = HashMap::new();
+        routes.insert("/dl/good-libs.tar.gz".to_string(), good_tar.clone());
+        routes.insert(
+            "/dl/escape-libs.tar.gz".to_string(),
+            escaping_symlink_tar.clone(),
+        );
+        routes.insert(
+            "/dl/dangling-libs.tar.gz".to_string(),
+            dangling_symlink_tar.clone(),
+        );
+        let (addr, server) = spawn_fixture_server(routes).await;
+        let fetcher = LoopbackRedirectFetcher::new(addr);
+
+        let dest = TempDir::new().unwrap();
+        let m_good = manifest_for_archive(
+            "/dl/good-libs.tar.gz",
+            &good_tar,
+            "llama-b13132/llama-server",
+            bin,
+        );
+        let installed = fetch_sidecar(&m_good, "aarch64-apple-darwin", &fetcher, dest.path())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&installed.path).unwrap(), bin);
+        assert_eq!(
+            std::fs::read(dest.path().join("libllama.1.1.1.dylib")).unwrap(),
+            lib
+        );
+        assert_eq!(
+            std::fs::read(dest.path().join("libllama.dylib")).unwrap(),
+            lib
+        );
+        assert!(
+            !dest.path().join("ggml-rpc-server").exists(),
+            "unrelated binaries must never be extracted"
+        );
+
+        let dest_bad = TempDir::new().unwrap();
+        let m_escape = manifest_for_archive(
+            "/dl/escape-libs.tar.gz",
+            &escaping_symlink_tar,
+            "llama-b13132/llama-server",
+            bin,
+        );
+        assert!(matches!(
+            fetch_sidecar(&m_escape, "aarch64-apple-darwin", &fetcher, dest_bad.path()).await,
+            Err(SidecarError::ArchivePathTraversal { .. })
+        ));
+        assert_dir_empty(dest_bad.path());
+
+        let m_dangling = manifest_for_archive(
+            "/dl/dangling-libs.tar.gz",
+            &dangling_symlink_tar,
+            "llama-b13132/llama-server",
+            bin,
+        );
+        assert!(matches!(
+            fetch_sidecar(
+                &m_dangling,
+                "aarch64-apple-darwin",
+                &fetcher,
+                dest_bad.path()
+            )
+            .await,
+            Err(SidecarError::InvalidArchiveEntry { .. })
+        ));
+        assert_dir_empty(dest_bad.path());
 
         server.abort();
     }
