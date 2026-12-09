@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::cli::{build_http_client, DaemonClient, OutputFormat};
 use crate::groups::sign_rider_delegation_v2;
 use crate::identity::AgentKeypair;
-use crate::server::harness_supervisor::{harness_bin_name_matches, is_executable_file};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;

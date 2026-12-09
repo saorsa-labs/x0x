@@ -24,6 +24,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use x0x::history::{HistoryQuery, Scope};
+use x0x_api::harness::{
+    harness_bin_name_matches, is_executable_file, validate_harness_bin, ALLOWED_HARNESS_BINS,
+};
 
 use crate as x0x;
 use crate::server::api_error;
@@ -44,35 +47,10 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 2_048;
 const MAX_CAPTURED_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_LOG_STDERR_CHARS: usize = 512;
 const MAX_NOTICE_STDERR_CHARS: usize = 200;
-/// Closed allowlist of bare harness executable names so `POST /owner/harnesses`
-/// never becomes arbitrary binary execution outside the exec ACL.
-const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
 #[cfg(all(unix, not(test)))]
 static LOGIN_SHELL_BIN_CACHE: OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
     OnceLock::new();
-
-fn validate_harness_bin(bin: &str) -> bool {
-    ALLOWED_HARNESS_BINS.contains(&bin)
-}
-
-pub(crate) fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
 
 #[cfg(unix)]
 fn is_allowed_owner_uid(file_uid: u32, daemon_uid: u32) -> bool {
@@ -125,38 +103,6 @@ fn is_safe_harness_bin_target(bin_path: &Path) -> bool {
 #[cfg(not(unix))]
 fn is_safe_harness_bin_target(_bin_path: &Path) -> bool {
     true
-}
-
-pub(crate) fn harness_bin_name_matches_for_platform(
-    file_name: &str,
-    expected_bin: &str,
-    windows: bool,
-) -> bool {
-    if !validate_harness_bin(expected_bin) {
-        return false;
-    }
-    if file_name == expected_bin {
-        return true;
-    }
-    if !windows {
-        return false;
-    }
-    if file_name.eq_ignore_ascii_case(expected_bin) {
-        return true;
-    }
-    let Some((stem, ext)) = file_name.rsplit_once('.') else {
-        return false;
-    };
-    ext.eq_ignore_ascii_case("exe")
-        && stem.eq_ignore_ascii_case(expected_bin)
-        && validate_harness_bin(&stem.to_ascii_lowercase())
-}
-
-pub(crate) fn harness_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
-    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    harness_bin_name_matches_for_platform(file_name, expected_bin, cfg!(windows))
 }
 
 fn harness_bin_candidates_for_platform(bin: &str, windows: bool) -> Vec<String> {
@@ -1769,6 +1715,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use x0x_api::harness::harness_bin_name_matches_for_platform;
 
     #[tokio::test]
     async fn harness_registry_persists_and_enforces_rate_limits() {
