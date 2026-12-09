@@ -3873,6 +3873,17 @@ Rider tokens may call `GET /history` for scopes they are granted, with the
 limit clamped to 100. Durable DM sends (`require_durable_app_ack: true`)
 commit here before the sender's `200` (ADR-0030).
 
+Each row has `id`, `msg_id`, `scope`, `direction`, `provenance`,
+`author_agent`, `author_machine`, `content_type`, `payload` (base64),
+`signed`, `sent_at_ms`, `seen_at_ms`, `replace_key`, `thread_root`,
+`thread_parent`, `mentions` and `rider_provenance`. For group rows,
+`thread_root`, `thread_parent`, `mentions` and `rider_provenance` come from the
+signed group message. `mentions` is an array of AgentId hex (empty when there
+are none). `rider_provenance` is `null`, or
+`{"sub_agent_id", "rider_token_id", "scope", "verified_at_ingest": true}` when
+a rider sent the message. Rows that ingested under fork quarantine also carry
+`fork_quarantined_at_ingest: true`.
+
 ### Scope discovery — `GET /history/scopes` (issue #275)
 
 Answers "what can I query?" for a caller that does not already hold a scope

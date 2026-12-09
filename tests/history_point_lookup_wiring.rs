@@ -107,8 +107,9 @@ async fn start_daemon(dir: &Path) -> Daemon {
 /// Schema v4 added four columns to every history row. Readers pinned to the
 /// released response shape (tic-tac-toe 0.5.2 among them) must see no
 /// difference: rows written by today's writers leave the new columns unset,
-/// so `/history` keeps exactly the keys it served before, with `thread_root`
-/// and `thread_parent` still derived from the signed group artifact.
+/// so `/history` keeps exactly the keys it served before, with `thread_root`,
+/// `thread_parent`, `mentions` and `rider_provenance` derived from the signed
+/// group artifact.
 ///
 /// REVERT GUARD: leak a new column into `row_json` (src/server/routes/
 /// history.rs) or change the derivation and this key-set assertion fails.
@@ -166,10 +167,12 @@ async fn history_row_json_shape_unchanged_by_schema_v4() {
             "content_type",
             "direction",
             "id",
+            "mentions",
             "msg_id",
             "payload",
             "provenance",
             "replace_key",
+            "rider_provenance",
             "scope",
             "seen_at_ms",
             "sent_at_ms",
