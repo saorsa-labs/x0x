@@ -1,0 +1,165 @@
+use std::path::Path;
+
+/// Closed allowlist of bare harness executable names.
+pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
+
+/// Returns whether `bin` is in [`ALLOWED_HARNESS_BINS`].
+pub fn validate_harness_bin(bin: &str) -> bool {
+    ALLOWED_HARNESS_BINS.contains(&bin)
+}
+
+/// Returns whether `file_name` matches `expected_bin` under Unix or Windows naming rules.
+pub fn harness_bin_name_matches_for_platform(
+    file_name: &str,
+    expected_bin: &str,
+    windows: bool,
+) -> bool {
+    if !validate_harness_bin(expected_bin) {
+        return false;
+    }
+    if file_name == expected_bin {
+        return true;
+    }
+    if !windows {
+        return false;
+    }
+    if file_name.eq_ignore_ascii_case(expected_bin) {
+        return true;
+    }
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("exe")
+        && stem.eq_ignore_ascii_case(expected_bin)
+        && validate_harness_bin(&stem.to_ascii_lowercase())
+}
+
+/// Returns whether `path`'s file name matches `expected_bin` for the current platform.
+pub fn harness_bin_name_matches(path: &Path, expected_bin: &str) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    harness_bin_name_matches_for_platform(file_name, expected_bin, cfg!(windows))
+}
+
+/// Returns whether `path` is an existing executable regular file.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_harness_bin_matches_closed_allowlist() {
+        for bin in ALLOWED_HARNESS_BINS {
+            assert!(validate_harness_bin(bin));
+        }
+        assert!(!validate_harness_bin("sh"));
+        assert!(!validate_harness_bin("claude.exe"));
+        assert!(!validate_harness_bin(""));
+    }
+
+    #[test]
+    fn harness_bin_name_matches_for_platform_covers_unix_and_windows_exe_rules() {
+        assert!(harness_bin_name_matches_for_platform(
+            "claude", "claude", false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "CLAUDE", "claude", false
+        ));
+        assert!(!harness_bin_name_matches_for_platform("sh", "sh", false));
+
+        assert!(harness_bin_name_matches_for_platform(
+            "claude", "claude", true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "Claude.EXE",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.exe.exe",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform("sh.exe", "sh", true));
+        assert!(!harness_bin_name_matches_for_platform(
+            "sh.exe", "claude", true
+        ));
+    }
+
+    #[test]
+    fn harness_bin_name_matches_uses_file_name_component() {
+        assert!(harness_bin_name_matches(
+            Path::new("/usr/local/bin/claude"),
+            "claude"
+        ));
+        assert!(!harness_bin_name_matches(Path::new("/bin/sh"), "claude"));
+        assert!(!harness_bin_name_matches(Path::new("/"), "claude"));
+    }
+
+    #[test]
+    fn is_executable_file_checks_regular_file_and_permissions() {
+        let unique = format!(
+            "x0x-api-harness-exec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bin = dir.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_executable_file(&bin));
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(is_executable_file(&bin));
+        assert!(!is_executable_file(&dir));
+        assert!(!is_executable_file(&dir.join("missing")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

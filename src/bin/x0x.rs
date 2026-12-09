@@ -564,6 +564,9 @@ enum HarnessSub {
         /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
         #[arg(long)]
         bin: Option<String>,
+        /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
+        #[arg(long)]
+        bin_path: Option<String>,
         /// Working directory for headless wakes.
         #[arg(long)]
         cwd: Option<String>,
@@ -2838,7 +2841,7 @@ async fn run(
             return commands::mcp::run_stdio(name, api, label).await;
         }
         Commands::Ai { sub } => {
-            let models_dir = x0x::storage::x0x_home_dir()
+            let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
                     anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
                 })?
@@ -4224,6 +4227,7 @@ async fn run(
                 label,
                 group,
                 bin,
+                bin_path,
                 cwd,
                 ttl_days,
                 no_auto_wake,
@@ -4236,6 +4240,7 @@ async fn run(
                     &label,
                     group.as_deref(),
                     bin.as_deref(),
+                    bin_path.as_deref(),
                     cwd.as_deref(),
                     ttl_days,
                     !no_auto_wake,

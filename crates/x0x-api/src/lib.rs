@@ -18,6 +18,9 @@ pub mod constitution;
 /// Pure exact-agent filter parser for DM digest diagnostics.
 pub mod dm_digest_diagnostics;
 
+/// Shared harness binary allowlist and path validation helpers.
+pub mod harness;
+
 /// Shared `/health` detail redaction rules.
 pub mod health_verdict;
 

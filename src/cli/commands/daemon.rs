@@ -1274,9 +1274,192 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
     ))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_logical_lines(unit: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut pending: Option<String> = None;
+    for raw in unit.lines() {
+        let stripped = raw.trim_start();
+        if stripped.starts_with('#') || stripped.starts_with(';') {
+            continue;
+        }
+        let mut line = pending.take().unwrap_or_default();
+        let backslashes = raw.len() - raw.trim_end_matches('\\').len();
+        if !backslashes.is_multiple_of(2) {
+            line.push_str(&raw[..raw.len() - 1]);
+            line.push(' ');
+            pending = Some(line);
+        } else {
+            line.push_str(raw);
+            logical.push(line.trim().to_string());
+        }
+    }
+    logical.extend(pending.map(|line| line.trim().to_string()));
+    logical
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_service_lines(unit: &str) -> Vec<String> {
+    let mut in_service = false;
+    systemd_logical_lines(unit)
+        .into_iter()
+        .filter(|line| {
+            if line.starts_with('[') {
+                in_service = line == "[Service]";
+                false
+            } else {
+                in_service && !line.is_empty()
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_directive(line: &str) -> Option<(&str, &str)> {
+    line.split_once('=')
+        .map(|(key, value)| (key.trim(), value.trim()))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_environment_words(value: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut chars = value.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut end = value.len();
+        let mut quote = None;
+        while let Some((index, c)) = chars.next() {
+            match (c, quote) {
+                ('\\', _) => {
+                    chars.next();
+                }
+                ('"' | '\'', None) => quote = Some(c),
+                (c, Some(q)) if c == q => quote = None,
+                (c, None) if c.is_whitespace() => {
+                    end = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        words.push(&value[start..end]);
+    }
+    words
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_unquote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', _) => out.extend(chars.next()),
+            ('"' | '\'', None) => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            (c, _) => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn render_systemd_unit_keeping_environment(
+    executable: &str,
+    args: &[String],
+    existing: Option<&str>,
+) -> Result<String> {
+    let rendered = render_systemd_unit(executable, args)?;
+    let Some(existing) = existing else {
+        return Ok(rendered);
+    };
+    let exec_start = |unit: &str| -> Vec<Vec<String>> {
+        systemd_service_lines(unit)
+            .iter()
+            .filter_map(|line| match systemd_directive(line) {
+                Some(("ExecStart", value)) => Some(
+                    systemd_environment_words(value)
+                        .into_iter()
+                        .map(systemd_unquote)
+                        .collect(),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    if exec_start(existing) != exec_start(&rendered) {
+        return Ok(rendered);
+    }
+    let managed_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+    let managed_prefix = format!("{managed_key}=");
+    let mut carried = String::new();
+    for line in systemd_service_lines(existing) {
+        let kept = match systemd_directive(&line) {
+            Some(("EnvironmentFile", _)) => line,
+            Some(("Environment", value)) => {
+                let words = systemd_environment_words(value);
+                let mut user_words: Vec<String> = words
+                    .iter()
+                    .filter(|word| !systemd_unquote(word).starts_with(&managed_prefix))
+                    .map(|word| word.to_string())
+                    .collect();
+                let mut changed = user_words.len() != words.len();
+                if let Some(last) = user_words.last_mut() {
+                    let backslashes = last.len() - last.trim_end_matches('\\').len();
+                    if backslashes > 0
+                        && backslashes.is_multiple_of(2)
+                        && !last.contains(['"', '\''])
+                    {
+                        *last = format!("\"{last}\"");
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    line
+                } else if user_words.is_empty() {
+                    continue;
+                } else {
+                    format!("Environment={}", user_words.join(" "))
+                }
+            }
+            _ => continue,
+        };
+        validate_autostart_value(&kept)?;
+        if kept.trim_end().ends_with('\\') {
+            anyhow::bail!(
+                "an Environment/EnvironmentFile line of the existing x0xd.service ends in a backslash; edit the unit and run autostart again"
+            );
+        }
+        carried.push_str(&kept);
+        carried.push('\n');
+    }
+    let managed_line = format!("Environment={managed_prefix}{AUTOSTART_TEMPLATE_VERSION}\n");
+    Ok(rendered.replacen(&managed_line, &format!("{carried}{managed_line}"), 1))
+}
+
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn write_systemd_unit(path: &Path, unit: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match std::fs::metadata(path) {
+        Ok(meta) => (meta.permissions().mode() & 0o600) | 0o400,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(error) => return Err(error).with_context(|| format!("stat {}", path.display())),
+    };
+    write_file_atomically(path, unit.as_bytes(), mode)
+}
+
 #[cfg(test)]
 fn render_launchd_plist(executable: &str, args: &[String], log_path: &Path) -> Result<String> {
-    render_launchd_plist_with(executable, args, log_path, None)
+    render_launchd_plist_with(
+        executable,
+        args,
+        log_path,
+        None,
+        &std::collections::BTreeMap::new(),
+    )
 }
 
 /// The launcher's worst-case stop of a committed daemon: the 35 s graceful
@@ -1308,6 +1491,7 @@ fn render_launchd_plist_with(
     args: &[String],
     log_path: &Path,
     launcher: Option<&LauncherBinding<'_>>,
+    extra_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<String> {
     validate_autostart_value(executable)?;
     for arg in args {
@@ -1315,6 +1499,16 @@ fn render_launchd_plist_with(
     }
     let log_path = log_path.to_string_lossy();
     validate_autostart_value(&log_path)?;
+    let mut env_vars: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (k, v) in extra_env {
+        if k.is_empty() {
+            anyhow::bail!("autostart environment variable name must not be empty");
+        }
+        validate_autostart_value(k)?;
+        validate_autostart_value(v)?;
+        env_vars.insert(k.as_str(), v.as_str());
+    }
+    env_vars.insert(crate::upgrade::restart::SUPERVISED_ENV_VAR, "1");
     let mut program: Vec<&str> = Vec::new();
     if let Some(binding) = launcher {
         for value in [binding.launcher, binding.host_root, binding.instance] {
@@ -1357,14 +1551,23 @@ fn render_launchd_plist_with(
         .chain(args.iter().map(String::as_str))
         .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
         .collect::<String>();
+    let env_entries = env_vars
+        .into_iter()
+        .map(|(k, v)| {
+            format!(
+                "        <key>{}</key>\n        <string>{}</string>\n",
+                xml_escape(k),
+                xml_escape(v),
+            )
+        })
+        .collect::<String>();
     let exit_timeout = if launcher.is_some() {
         format!("    <key>ExitTimeOut</key>\n    <integer>{LAUNCHER_EXIT_TIMEOUT_SECS}</integer>\n")
     } else {
         String::new()
     };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>{supervised_key}</key>\n        <string>1</string>\n    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>{log}</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
-        supervised_key = crate::upgrade::restart::SUPERVISED_ENV_VAR,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>{log}</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
         template_key = crate::upgrade::restart::LAUNCHD_TEMPLATE_VERSION_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
         log = xml_escape(&log_path),
@@ -1485,7 +1688,7 @@ fn sibling_launcher(x0xd: &Path) -> Result<std::path::PathBuf> {
 /// in the same directory (created new, `mode`, no symlink followed), file
 /// fsync, rename over `path`, then a directory fsync. A reader (launchd, the
 /// upgrade-time readback) sees the old file or the new one, never a part.
-#[cfg(all(unix, any(test, target_os = "macos")))]
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 fn write_file_atomically(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1651,7 +1854,7 @@ fn instance_config_path(name: Option<&str>, home: &Path) -> std::path::PathBuf {
 }
 
 /// A file's text, `None` when it does not exist.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -1744,8 +1947,9 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         std::fs::create_dir_all(&unit_dir)?;
 
         let unit_path = unit_dir.join("x0xd.service");
-        let unit = render_systemd_unit(&x0xd, &args)?;
-        std::fs::write(&unit_path, unit)?;
+        let existing = read_optional(&unit_path)?;
+        let unit = render_systemd_unit_keeping_environment(&x0xd, &args, existing.as_deref())?;
+        write_systemd_unit(&unit_path, &unit)?;
 
         let status = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -1789,7 +1993,9 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         }
         // Refuse to take over another instance's job (one label) or add a
         // second job alongside another x0xd launchd plist (#2276).
-        existing_job_conflict(read_plist_as_json(&plist_path)?.as_ref(), name)?;
+        let existing_job = read_plist_as_json(&plist_path)?;
+        existing_job_conflict(existing_job.as_ref(), name)?;
+        let carried_env = carried_over_env_vars(existing_job.as_ref(), name);
         other_launchd_job_conflict_in(
             &plist_dir,
             &plist_path,
@@ -1847,7 +2053,8 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
             }),
             _ => None,
         };
-        let plist = render_launchd_plist_with(&x0xd, &args, &log_path, binding.as_ref())?;
+        let plist =
+            render_launchd_plist_with(&x0xd, &args, &log_path, binding.as_ref(), &carried_env)?;
         // Replace any loaded job in this user's GUI domain and load the new
         // one so it starts now and at login; on failure the previous job
         // file is restored.
@@ -2163,6 +2370,58 @@ fn existing_job_conflict(existing: Option<&serde_json::Value>, name: Option<&str
          serves one instance, so run `x0x autostart --remove` first to replace it",
         other.as_deref().unwrap_or("default")
     )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn carried_over_env_vars_and_dropped(
+    existing: Option<&serde_json::Value>,
+    name: Option<&str>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<(String, &'static str)>,
+) {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dropped = Vec::new();
+    let Some(job) = existing else {
+        return (out, dropped);
+    };
+    if launchd_job_instance(job).as_ref().map(|n| n.as_deref()) != Some(name) {
+        return (out, dropped);
+    }
+    let Some(env) = job.get("EnvironmentVariables").and_then(|v| v.as_object()) else {
+        return (out, dropped);
+    };
+    for (k, v) in env {
+        if k == crate::upgrade::restart::SUPERVISED_ENV_VAR {
+            continue;
+        }
+        if k.is_empty() {
+            dropped.push((k.clone(), "empty key"));
+            continue;
+        }
+        let Some(s) = v.as_str() else {
+            dropped.push((k.clone(), "non-string value"));
+            continue;
+        };
+        if validate_autostart_value(k).is_err() || validate_autostart_value(s).is_err() {
+            dropped.push((k.clone(), "invalid key or value"));
+            continue;
+        }
+        out.insert(k.clone(), s.to_string());
+    }
+    (out, dropped)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn carried_over_env_vars(
+    existing: Option<&serde_json::Value>,
+    name: Option<&str>,
+) -> std::collections::BTreeMap<String, String> {
+    let (out, dropped) = carried_over_env_vars_and_dropped(existing, name);
+    for (key, reason) in dropped {
+        eprintln!("warning: dropping launchd EnvironmentVariables entry {key:?} ({reason})");
+    }
+    out
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -4305,6 +4564,7 @@ mod tests {
             &["--name".to_string(), "a".to_string()],
             &log,
             Some(&binding),
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
         let order = [
@@ -4332,9 +4592,14 @@ mod tests {
             launcher: "x0x-launcher",
             ..binding
         };
-        assert!(
-            render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], &log, Some(&relative)).is_err()
-        );
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            &log,
+            Some(&relative),
+            &std::collections::BTreeMap::new(),
+        )
+        .is_err());
     }
 
     fn migration_host() -> MigrationHost<'static> {
@@ -4995,15 +5260,28 @@ mod tests {
             plan_anchor: Some("/Users/a/Library/LaunchAgents/com.saorsalabs.x0xd.anchor.json"),
         };
         let log = Path::new("/data/x0x/x0xd.log");
-        assert!(render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], log, Some(&binding)).is_ok());
-        assert!(render_launchd_plist_with("x0xd", &[], log, Some(&binding)).is_err());
+        let empty_env = std::collections::BTreeMap::new();
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            log,
+            Some(&binding),
+            &empty_env,
+        )
+        .is_ok());
+        assert!(render_launchd_plist_with("x0xd", &[], log, Some(&binding), &empty_env).is_err());
         let bad_instance = LauncherBinding {
             instance: "..",
             ..binding
         };
-        assert!(
-            render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], log, Some(&bad_instance)).is_err()
-        );
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            log,
+            Some(&bad_instance),
+            &empty_env,
+        )
+        .is_err());
     }
 
     /// #1379: `x0x autostart --launcher` names the instance the launcher
@@ -5420,6 +5698,106 @@ mod tests {
         assert_eq!(parsed["StandardErrorPath"], log.to_string_lossy().as_ref());
     }
 
+    #[test]
+    fn plist_preserves_carried_over_env_vars_and_enforces_managed_keys() {
+        let existing = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/opt/homebrew/bin/x0xd"],
+            "EnvironmentVariables": {
+                "PATH": "/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin",
+                "RUST_LOG": "info",
+                "X0X_SUPERVISED": "0"
+            }
+        });
+        let carried = carried_over_env_vars(Some(&existing), None);
+        assert_eq!(
+            carried.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin")
+        );
+        assert_eq!(carried.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert!(!carried.contains_key(crate::upgrade::restart::SUPERVISED_ENV_VAR));
+
+        assert!(carried_over_env_vars(Some(&existing), Some("alice")).is_empty());
+        let unrelated = serde_json::json!({
+            "Label": "com.example.other",
+            "ProgramArguments": ["/usr/bin/true"],
+            "EnvironmentVariables": { "PATH": "/custom" }
+        });
+        assert!(carried_over_env_vars(Some(&unrelated), None).is_empty());
+
+        let mut direct_env = carried;
+        direct_env.insert(
+            crate::upgrade::restart::SUPERVISED_ENV_VAR.to_string(),
+            "0".to_string(),
+        );
+        let log = Path::new("/tmp/x0xd.log");
+        let rendered =
+            render_launchd_plist_with("/opt/homebrew/bin/x0xd", &[], log, None, &direct_env)
+                .expect("render plist with carried env");
+
+        assert!(rendered.contains(
+            "<key>PATH</key>\n        <string>/opt/homebrew/bin:/Users/a &amp; b/.local/bin:/usr/bin</string>"
+        ));
+        assert!(rendered.contains("<key>RUST_LOG</key>\n        <string>info</string>"));
+        assert!(rendered.contains("<key>X0X_SUPERVISED</key>\n        <string>1</string>"));
+        assert!(!rendered.contains("<key>X0X_SUPERVISED</key>\n        <string>0</string>"));
+
+        let path_pos = rendered.find("<key>PATH</key>").unwrap();
+        let rust_log_pos = rendered.find("<key>RUST_LOG</key>").unwrap();
+        let supervised_pos = rendered.find("<key>X0X_SUPERVISED</key>").unwrap();
+        assert!(path_pos < rust_log_pos && rust_log_pos < supervised_pos);
+
+        let mut bad_env = std::collections::BTreeMap::new();
+        bad_env.insert("PATH".to_string(), "/opt/bin\n/usr/bin".to_string());
+        assert!(
+            render_launchd_plist_with("/opt/homebrew/bin/x0xd", &[], log, None, &bad_env).is_err()
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().expect("fixture dir");
+            let path = dir.path().join("carried.plist");
+            std::fs::write(&path, &rendered).expect("write carried plist");
+            let parsed = read_plist_as_json(&path)
+                .expect("run plutil")
+                .expect("carried plist parses");
+            assert_eq!(
+                parsed["EnvironmentVariables"]["PATH"],
+                "/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin"
+            );
+            assert_eq!(parsed["EnvironmentVariables"]["RUST_LOG"], "info");
+            assert_eq!(parsed["EnvironmentVariables"]["X0X_SUPERVISED"], "1");
+        }
+    }
+
+    #[test]
+    fn carried_over_env_vars_reports_dropped_non_string_and_invalid_entries() {
+        let existing = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/opt/homebrew/bin/x0xd"],
+            "EnvironmentVariables": {
+                "GOOD_KEY": "/opt/homebrew/bin",
+                "NUM_KEY": 42,
+                "BAD_VAL_KEY": "line1\nline2",
+                "X0X_SUPERVISED": "0"
+            }
+        });
+        let (kept, dropped) = carried_over_env_vars_and_dropped(Some(&existing), None);
+        assert_eq!(
+            kept.get("GOOD_KEY").map(String::as_str),
+            Some("/opt/homebrew/bin")
+        );
+        assert!(!kept.contains_key("NUM_KEY"));
+        assert!(!kept.contains_key("BAD_VAL_KEY"));
+        assert_eq!(
+            dropped,
+            vec![
+                ("BAD_VAL_KEY".to_string(), "invalid key or value"),
+                ("NUM_KEY".to_string(), "non-string value"),
+            ]
+        );
+    }
+
     /// The systemd template's ExecStart and Environment lines are
     /// well-formed for the escaping contract (verified on any platform —
     /// the template text is the same).
@@ -5486,6 +5864,248 @@ mod tests {
         assert!(pct
             .lines()
             .any(|l| l == "ExecStart=\"/opt/x0x%%prod/x0xd\""));
+    }
+
+    fn alice_args() -> Vec<String> {
+        vec!["--name".to_string(), "alice".to_string()]
+    }
+
+    fn managed_env_line() -> String {
+        format!(
+            "Environment={}={AUTOSTART_TEMPLATE_VERSION}",
+            crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY
+        )
+    }
+
+    fn user_edited_unit(extra_service_lines: &str) -> String {
+        let base = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render base unit");
+        base.replacen(
+            "Restart=always\n",
+            &format!("Restart=always\n{extra_service_lines}"),
+            1,
+        )
+    }
+
+    fn rerender_alice(existing: &str) -> Result<String> {
+        render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), Some(existing))
+    }
+
+    fn raw_environment_lines(unit: &str) -> Vec<&str> {
+        unit.lines()
+            .filter(|line| line.starts_with("Environment"))
+            .collect()
+    }
+
+    #[test]
+    fn systemd_rerender_keeps_user_environment_lines() {
+        let existing = user_edited_unit(
+            "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"\nEnvironmentFile=-/home/u/.config/x0x/env\nEnvironment=FOO=1 \\\n  BAR=2\n",
+        );
+        let unit = rerender_alice(&existing).expect("re-render");
+        let managed = managed_env_line();
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec![
+                "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"",
+                "EnvironmentFile=-/home/u/.config/x0x/env",
+                "Environment=FOO=1    BAR=2",
+                managed.as_str(),
+            ]
+        );
+        assert!(unit.lines().all(|line| !line.ends_with('\\')));
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+    }
+
+    #[test]
+    fn systemd_rerender_overrides_the_managed_template_key() {
+        let key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+        let existing = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(
+                &managed_env_line(),
+                &format!(
+                    "Environment={key}=99\nEnvironment=\"{key}=98\" PATH=/usr/local/bin \"KEEP=a b\"\nEnvironment=\"{key}\"=97 A=1\nEnvironment={key}\\=96 B=2\nEnvironment='{key}=95'"
+                ),
+            );
+        let unit = rerender_alice(&existing).expect("re-render");
+        let managed = managed_env_line();
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec![
+                "Environment=PATH=/usr/local/bin \"KEEP=a b\"",
+                "Environment=A=1",
+                "Environment=B=2",
+                managed.as_str(),
+            ]
+        );
+        for stale in ["=99", "=98", "=97", "=96", "=95"] {
+            assert!(!unit.contains(stale), "{stale} left in {unit}");
+        }
+    }
+
+    #[test]
+    fn systemd_rerender_ignores_an_unrelated_unit() {
+        let fresh = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render");
+        let other_binary = render_systemd_unit("/usr/bin/x0xd", &alice_args())
+            .expect("render other")
+            .replacen(
+                "Restart=always\n",
+                "Restart=always\nEnvironment=PATH=/other\n",
+                1,
+            );
+        let other_name = user_edited_unit("Environment=PATH=/other\n")
+            .replace("\"--name\" \"alice\"", "\"--name\" \"bob\"");
+        let foreign = "[Unit]\nDescription=something else\n\n[Service]\nExecStart=/usr/bin/other\nEnvironment=PATH=/other\n";
+        for existing in [other_binary.as_str(), other_name.as_str(), foreign] {
+            assert_eq!(rerender_alice(existing).expect("re-render"), fresh);
+        }
+        assert_eq!(
+            render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), None)
+                .expect("fresh render"),
+            fresh
+        );
+    }
+
+    #[test]
+    fn systemd_rerender_never_emits_a_trailing_backslash() {
+        let key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+        let managed = managed_env_line();
+        let spliced = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(&managed, &format!("Environment=FOO=bar\\\\ {key}=1"));
+        let unit = rerender_alice(&spliced).expect("re-render");
+        assert!(unit.lines().all(|line| !line.ends_with('\\')), "{unit}");
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec!["Environment=\"FOO=bar\\\\\"", managed.as_str()]
+        );
+        assert!(systemd_service_lines(&unit).contains(&managed));
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+
+        let verbatim = user_edited_unit("Environment=A=1 BAR=x\\\\\n");
+        let unit = rerender_alice(&verbatim).expect("re-render");
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec!["Environment=A=1 \"BAR=x\\\\\"", managed.as_str()]
+        );
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+
+        let escaped_space = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(&managed, &format!("Environment=FOO=bar\\  {key}=1"));
+        assert!(rerender_alice(&escaped_space).is_err(), "{escaped_space}");
+
+        for refused in [
+            "Environment=FOO=a\\ \n",
+            "EnvironmentFile=/home/u/env\\\\\n",
+            "Environment='FOO=a'\\\\\n",
+        ] {
+            assert!(
+                rerender_alice(&user_edited_unit(refused)).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_rerender_refuses_control_characters_in_carried_lines() {
+        for bad in [
+            "Environment=FOO=a\u{1}b\n",
+            "EnvironmentFile=/home/u/e\u{7f}nv\n",
+            "Environment=FOO=a\rEnvironment=BAR=b\n",
+        ] {
+            assert!(rerender_alice(&user_edited_unit(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn systemd_rerender_carries_only_live_service_environment() {
+        let fresh = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render");
+        let existing = user_edited_unit(
+            "# Environment=COMMENTED=1\n  ; Environment=ALSO=1\n[Install]\nEnvironment=INSTALL=1\n",
+        )
+        .replacen(
+            "[Unit]\n",
+            "[Unit]\nEnvironment=UNIT=1\nEnvironmentFile=/unit/env\n",
+            1,
+        );
+        assert_eq!(rerender_alice(&existing).expect("re-render"), fresh);
+    }
+
+    #[test]
+    fn systemd_rerender_accepts_spaced_directives_and_unquoted_exec_start() {
+        let managed = managed_env_line();
+        let existing = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(
+                "ExecStart=\"/opt/x0x/x0xd\" \"--name\" \"alice\"",
+                "ExecStart = /opt/x0x/x0xd --name alice\nEnvironment = PATH=/x\nEnvironmentFile =/home/u/env",
+            );
+        let unit = rerender_alice(&existing).expect("re-render");
+        assert!(unit
+            .lines()
+            .any(|line| line == "ExecStart=\"/opt/x0x/x0xd\" \"--name\" \"alice\""));
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec![
+                "Environment = PATH=/x",
+                "EnvironmentFile =/home/u/env",
+                managed.as_str()
+            ]
+        );
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+    }
+
+    #[test]
+    fn systemd_service_lines_follow_systemd_continuations() {
+        let unit = "[Unit]\nEnvironment=U=1\n[Service]\nEnvironment=A=1\\ \nType=simple\nEnvironment=B=b\\\\\nRestart=always\nEnvironment=C=1 \\\n# skipped\n; skipped\n  D=2\n# Environment=E=1\nEnvironment=F=1 \\";
+        assert_eq!(
+            systemd_service_lines(unit),
+            vec![
+                "Environment=A=1\\",
+                "Type=simple",
+                "Environment=B=b\\\\",
+                "Restart=always",
+                "Environment=C=1    D=2",
+                "Environment=F=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn systemd_unquote_strips_quotes_and_escapes() {
+        assert_eq!(systemd_unquote(r#""K"=1"#), "K=1");
+        assert_eq!(systemd_unquote(r"K\=1"), "K=1");
+        assert_eq!(systemd_unquote(r#"'K=a b'"#), "K=a b");
+        assert_eq!(systemd_unquote(r#""a\"b""#), "a\"b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_unit_write_never_widens_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x0xd.service");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        write_systemd_unit(&path, "new\n").expect("write new");
+        assert_eq!(mode(&path), 0o600);
+        for (before, after) in [(0o644, 0o600), (0o600, 0o600), (0o400, 0o400)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before))
+                .expect("chmod");
+            write_systemd_unit(&path, "again\n").expect("rewrite");
+            assert_eq!(mode(&path), after, "{before:o}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), "again\n");
+        }
+    }
+
+    #[test]
+    fn systemd_environment_words_respect_quotes_and_escapes() {
+        assert_eq!(
+            systemd_environment_words(r#"A=1 "B=two words" 'C=x y' D=e\ f E="g h""#),
+            vec!["A=1", "\"B=two words\"", "'C=x y'", r"D=e\ f", "E=\"g h\""]
+        );
+        assert!(systemd_environment_words("   ").is_empty());
     }
 
     #[test]
