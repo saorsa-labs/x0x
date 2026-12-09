@@ -752,7 +752,7 @@ impl super::super::routes::direct_outbox::DirectSendTransport for OfflineDevice 
 async fn sent_report_reaches_an_owner_device_that_was_offline() {
     use super::super::routes::direct_outbox::{
         DirectSendNow, DirectSendOutbox, EnqueueOutcome, LedgerReceipt, DIRECT_SEND_OUTBOX_FILE,
-        DIRECT_SEND_RETRY_SECS,
+        DIRECT_SEND_RESTART_SPREAD_MS, DIRECT_SEND_RETRY_SECS,
     };
     use std::sync::atomic::Ordering;
     let p = Planted::new();
@@ -801,13 +801,17 @@ async fn sent_report_reaches_an_owner_device_that_was_offline() {
     let outbox = DirectSendOutbox::new(path);
     outbox.load(0).await.unwrap();
     assert_eq!(outbox.snapshot().await.len(), 1, "restart keeps the report");
-    outbox.step(at(0), &no_record, &device_link).await;
+    outbox
+        .step(at(DIRECT_SEND_RESTART_SPREAD_MS), &no_record, &device_link)
+        .await;
     assert_eq!(device_link.attempts.load(Ordering::SeqCst), 2);
     assert!(device_link.delivered.lock().unwrap().is_empty());
 
     // The device reconnects: the next due attempt delivers.
     device_link.online.store(true, Ordering::SeqCst);
-    let later = DIRECT_SEND_RETRY_SECS[DIRECT_SEND_RETRY_SECS.len() - 1] * 1000 + 1;
+    let later = DIRECT_SEND_RESTART_SPREAD_MS
+        + DIRECT_SEND_RETRY_SECS[DIRECT_SEND_RETRY_SECS.len() - 1] * 1_200
+        + 1;
     outbox.step(at(later), &no_record, &device_link).await;
     assert_eq!(*device_link.delivered.lock().unwrap(), vec![payload]);
     assert!(outbox.snapshot().await.is_empty());

@@ -11864,7 +11864,7 @@ impl Agent {
         })
     }
 
-    async fn dm_peer_likely_offline(
+    pub(crate) async fn dm_peer_likely_offline(
         &self,
         agent_id: &identity::AgentId,
     ) -> Option<(f64, Option<u64>)> {

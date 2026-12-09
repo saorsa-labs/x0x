@@ -75,6 +75,9 @@ struct ScriptedTransport {
     results: std::sync::Mutex<VecDeque<Result<(), DmError>>>,
     calls: AtomicUsize,
     blocked: AtomicBool,
+    offline: AtomicBool,
+    machine_agents: std::sync::Mutex<HashMap<MachineId, Vec<AgentId>>>,
+    sent_requests: std::sync::Mutex<Vec<[u8; 16]>>,
     configs: std::sync::Mutex<Vec<(DmSendConfig, Duration)>>,
 }
 
@@ -89,12 +92,35 @@ impl ScriptedTransport {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
+
+    fn sent_requests(&self) -> Vec<[u8; 16]> {
+        self.sent_requests
+            .lock()
+            .expect("sent_requests lock")
+            .clone()
+    }
 }
 
 impl DirectSendTransport for ScriptedTransport {
     fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
         let blocked = self.blocked.load(Ordering::SeqCst);
         Box::pin(async move { blocked })
+    }
+
+    fn likely_offline(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+        let offline = self.offline.load(Ordering::SeqCst);
+        Box::pin(async move { offline })
+    }
+
+    fn agents_on_machine(&self, machine: MachineId) -> TransportFuture<'_, Vec<AgentId>> {
+        let agents = self
+            .machine_agents
+            .lock()
+            .expect("machine_agents lock")
+            .get(&machine)
+            .cloned()
+            .unwrap_or_default();
+        Box::pin(async move { agents })
     }
 
     fn send(
@@ -105,6 +131,12 @@ impl DirectSendTransport for ScriptedTransport {
         budget: Duration,
     ) -> TransportFuture<'_, Result<(), DmError>> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(id) = config.logical_request_id {
+            self.sent_requests
+                .lock()
+                .expect("sent_requests lock")
+                .push(id);
+        }
         self.configs
             .lock()
             .expect("configs lock")
@@ -248,7 +280,11 @@ async fn issue1109_cold_recipient_is_held_then_delivered_once() {
     let held = outbox.snapshot().await;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].retry_count, 1);
-    assert_eq!(held[0].next_retry_at_ms, 100 + 2_000);
+    let next_due = held[0].next_retry_at_ms;
+    assert!(
+        (100 + 1_600..=100 + 2_400).contains(&next_due),
+        "{next_due}"
+    );
     assert_eq!(
         held[0].last_error.as_deref(),
         Some("recipient_ack_semantics_unavailable")
@@ -262,7 +298,7 @@ async fn issue1109_cold_recipient_is_held_then_delivered_once() {
     assert_eq!(transport.calls(), 1);
 
     outbox
-        .step(at(NOW + 2_000, 2_100), &unknown, &transport)
+        .step(at(NOW + next_due, next_due), &unknown, &transport)
         .await;
     assert_eq!(transport.calls(), 2);
     assert!(outbox.snapshot().await.is_empty());
@@ -433,17 +469,15 @@ async fn issue1109_cancel_removes_the_held_send() {
     assert_eq!(transport.calls(), 0);
 }
 
-/// WHY: a retryable error keeps the obligation and walks the 2, 5, 10,
-/// 30, 60 s schedule (the last offset repeats).
 #[tokio::test]
 async fn issue1109_retryable_error_keeps_and_reschedules() {
     let dir = tempfile::tempdir().expect("tempdir");
     let outbox = outbox_in(&dir);
     let peer = agent(2);
     outbox
-        .enqueue(obligation("order-5", peer, NOW + 3_600_000), no_record())
+        .enqueue(obligation("order-5", peer, NOW + 20_000_000), no_record())
         .await;
-    let timeouts = (0..7)
+    let timeouts = (0..11)
         .map(|_| {
             Err(DmError::Timeout {
                 retries: 0,
@@ -453,17 +487,25 @@ async fn issue1109_retryable_error_keeps_and_reschedules() {
         .collect();
     let transport = ScriptedTransport::with(timeouts);
     let mut mono = 0;
-    for expected_offset in [2_000, 5_000, 10_000, 30_000, 60_000, 60_000] {
+    for base_ms in [
+        2_000u64, 5_000, 15_000, 45_000, 120_000, 300_000, 900_000, 1_800_000, 1_800_000, 1_800_000,
+    ] {
         outbox
             .step(at(NOW + mono, mono), &unknown, &transport)
             .await;
         let held = outbox.snapshot().await;
         assert_eq!(held.len(), 1, "a retryable error keeps the obligation");
         assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
-        assert_eq!(held[0].next_retry_at_ms, mono + expected_offset);
+        let delta = held[0].next_retry_at_ms - mono;
+        let min = base_ms * 80 / 100;
+        let max = base_ms * 120 / 100;
+        assert!(
+            (min..=max).contains(&delta),
+            "delay {delta} outside [{min}, {max}] for base {base_ms}"
+        );
         mono = held[0].next_retry_at_ms;
     }
-    assert_eq!(transport.calls(), 6);
+    assert_eq!(transport.calls(), 10);
 }
 
 /// WHY: a backward wall-clock step must not stall retries: the schedule
@@ -480,17 +522,15 @@ async fn issue1109_backward_wall_clock_step_does_not_stall_retries() {
         last_seen_ms_ago: None,
     })]);
     outbox.step(at(NOW, 0), &unknown, &transport).await;
-    // The wall clock jumps back an hour; the monotonic clock moves on 2 s.
+    let next_due = outbox.snapshot().await[0].next_retry_at_ms;
+    // The wall clock jumps back an hour; the monotonic clock moves to the retry.
     outbox
-        .step(at(NOW - 3_600_000, 2_000), &unknown, &transport)
+        .step(at(NOW - 3_600_000, next_due), &unknown, &transport)
         .await;
     assert_eq!(transport.calls(), 2, "the retry ran on schedule");
     assert!(outbox.snapshot().await.is_empty());
 }
 
-/// WHY: an accepted obligation must survive a daemon restart, read
-/// `queued` after the sidecar is loaded, and be due at once (the old
-/// schedule belongs to the previous process's clock).
 #[tokio::test]
 async fn issue1109_obligations_survive_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -515,10 +555,12 @@ async fn issue1109_obligations_survive_restart() {
     let held = after.snapshot().await;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].payload, written.payload);
-    assert_eq!(held[0].next_retry_at_ms, 0, "due at once after a restart");
+    assert!(held[0].next_retry_at_ms <= DIRECT_SEND_RESTART_SPREAD_MS);
     assert_eq!(status(&after, peer, &rid).await.status, "queued");
     let transport = ScriptedTransport::default();
-    after.step(at(NOW + 1, 0), &unknown, &transport).await;
+    after
+        .step(at(NOW + 1, held[0].next_retry_at_ms), &unknown, &transport)
+        .await;
     assert_eq!(transport.calls(), 1);
 }
 
@@ -675,8 +717,9 @@ async fn issue1109_retry_after_a_lost_ack_is_delivered_once_at_a_real_receiver()
     };
     outbox.step(at(NOW, 0), &unknown, &transport).await;
     assert_eq!(status(&outbox, peer, &rid).await.status, "queued");
+    let next_due = outbox.snapshot().await[0].next_retry_at_ms;
     outbox
-        .step(at(NOW + 2_000, 2_000), &unknown, &transport)
+        .step(at(NOW + next_due, next_due), &unknown, &transport)
         .await;
     assert_eq!(transport.calls.load(Ordering::SeqCst), 2);
     assert!(outbox.snapshot().await.is_empty());
@@ -1000,6 +1043,15 @@ async fn issue1109_advert_nudge_makes_only_that_recipients_sends_due() {
     let transport = ScriptedTransport::with(vec![unavailable(), unavailable()]);
     outbox.step(at(NOW, 0), &unknown, &transport).await;
     assert_eq!(transport.calls(), 2);
+    let other_hex = hex::encode(other.as_bytes());
+    let other_due_before = outbox
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|o| o.recipient == other_hex)
+        .expect("other held")
+        .next_retry_at_ms;
+    assert!((1_600..=2_400).contains(&other_due_before));
 
     assert!(outbox.nudge_recipient(&cold, at(NOW + 100, 100)).await);
     assert!(!outbox.nudge_recipient(&agent(9), at(NOW + 100, 100)).await);
@@ -1011,9 +1063,9 @@ async fn issue1109_advert_nudge_makes_only_that_recipients_sends_due() {
     );
     let held = outbox.snapshot().await;
     assert_eq!(held.len(), 1);
-    assert_eq!(held[0].recipient, hex::encode(other.as_bytes()));
+    assert_eq!(held[0].recipient, other_hex);
     assert_eq!(
-        held[0].next_retry_at_ms, 2_000,
+        held[0].next_retry_at_ms, other_due_before,
         "the other schedule is unchanged"
     );
 }
@@ -1581,7 +1633,9 @@ async fn issue2007_attempt_record_without_a_machine_loads_and_settles_nothing() 
     assert!(!after.settle_late_ack(&rid, &peer, &peer_machine()).await);
     assert_eq!(after.snapshot().await.len(), 1, "still held");
     let transport = ScriptedTransport::default();
-    after.step(at(NOW, 0), &unknown, &transport).await;
+    after
+        .step(at(NOW, DIRECT_SEND_RESTART_SPREAD_MS), &unknown, &transport)
+        .await;
     assert_eq!(transport.calls(), 1, "sent again, not settled by the ACK");
     assert_eq!(status(&after, peer, &rid).await.status, "delivered");
 }
@@ -1658,4 +1712,404 @@ fn issue2007_attempt_machines_are_capped() {
     });
     let over = serde_json::to_vec(&over).expect("encode");
     assert!(TerminalLedger::from_bytes(&over, NOW).is_err());
+}
+
+#[tokio::test]
+async fn d20_g1_backoff_schedule_jitter_and_deadline_cap() {
+    let peer = agent(2);
+    let mut distinct_first_delays = std::collections::HashSet::new();
+    for i in 0..32 {
+        let rid = request_id_for(&format!("jitter-{i}"), peer);
+        let delay = retry_delay_ms(&rid, 1);
+        assert!((1_600..=2_400).contains(&delay), "delay {delay}");
+        distinct_first_delays.insert(delay);
+    }
+    assert!(
+        distinct_first_delays.len() > 16,
+        "jitter should vary across request ids"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let deadline = NOW + 10_000;
+    outbox
+        .enqueue(obligation("deadline-cap", peer, deadline), no_record())
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout()), Err(timeout())]);
+    let mut mono = 0u64;
+    for _ in 0..3 {
+        let wall = NOW + mono;
+        outbox.step(at(wall, mono), &unknown, &transport).await;
+        let held = outbox.snapshot().await;
+        if held.is_empty() {
+            break;
+        }
+        let max_allowed_mono = mono + deadline.saturating_sub(wall);
+        assert!(
+            held[0].next_retry_at_ms <= max_allowed_mono,
+            "scheduled {} past deadline {}",
+            held[0].next_retry_at_ms,
+            max_allowed_mono
+        );
+        mono = held[0].next_retry_at_ms;
+    }
+    outbox.step(at(deadline, mono), &unknown, &transport).await;
+    assert!(outbox.snapshot().await.is_empty());
+    let rid = request_id_for("deadline-cap", peer);
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+}
+
+#[tokio::test]
+async fn d20_g1_offline_gate_skips_for_1800s_then_probes_and_resumes_online() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("offline-1", peer);
+    outbox
+        .enqueue(obligation("offline-1", peer, NOW + 20_000_000), no_record())
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    transport.offline.store(true, Ordering::SeqCst);
+
+    let mut mono = 0u64;
+    while mono < DIRECT_SEND_OFFLINE_PROBE_MS {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        assert_eq!(
+            transport.calls(),
+            0,
+            "no send while judged offline before 1800s (mono={mono})"
+        );
+        let held = outbox.snapshot().await;
+        assert_eq!(held.len(), 1);
+        assert!(held[0].next_retry_at_ms > mono);
+        mono = held[0].next_retry_at_ms;
+    }
+    assert_eq!(mono, DIRECT_SEND_OFFLINE_PROBE_MS);
+
+    outbox
+        .step(at(NOW + mono, mono), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 1, "one real probe after 1800s");
+    let next_due = outbox.snapshot().await[0].next_retry_at_ms;
+    assert!(next_due > mono);
+
+    transport.offline.store(false, Ordering::SeqCst);
+    outbox
+        .step(at(NOW + next_due, next_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 2, "resumes sending once online");
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+}
+
+#[tokio::test]
+async fn d20_g1_offline_gate_after_real_attempt_waits_1800s() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    outbox
+        .enqueue(obligation("offline-2", peer, NOW + 20_000_000), no_record())
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout())]);
+
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), 1);
+
+    transport.offline.store(true, Ordering::SeqCst);
+    let mut mono = outbox.snapshot().await[0].next_retry_at_ms;
+    while mono < DIRECT_SEND_OFFLINE_PROBE_MS {
+        outbox
+            .step(at(NOW + mono, mono), &unknown, &transport)
+            .await;
+        assert_eq!(transport.calls(), 1, "no second send before 1800s");
+        mono = outbox.snapshot().await[0].next_retry_at_ms;
+    }
+    assert_eq!(mono, DIRECT_SEND_OFFLINE_PROBE_MS);
+
+    outbox
+        .step(at(NOW + mono, mono), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 2, "real probe after 1800s");
+}
+
+#[tokio::test]
+async fn d20_g1_head_of_line_probes_oldest_then_bursts_on_delivery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let mut rids = Vec::new();
+    for i in 0..10u64 {
+        let id = format!("hol-{i}");
+        let mut entry = obligation(&id, peer, NOW + 3_600_000);
+        entry.first_seen_ms = NOW + i;
+        entry.retry_count = 1;
+        rids.push(request_id_for(&id, peer));
+        assert_eq!(
+            outbox.enqueue(entry, no_record()).await,
+            EnqueueOutcome::Queued
+        );
+    }
+
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout())]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), 1, "one probe per pass");
+    assert_eq!(transport.sent_requests(), vec![rids[0]]);
+
+    let held = outbox.snapshot().await;
+    let oldest_due = held
+        .iter()
+        .find(|o| o.request_id_bytes() == Some(rids[0]))
+        .expect("oldest held")
+        .next_retry_at_ms;
+    assert!(oldest_due >= 4_000);
+
+    outbox
+        .step(at(NOW + 1_000, 1_000), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        1,
+        "other held sends do not fire before probe backoff"
+    );
+
+    outbox
+        .step(at(NOW + oldest_due, oldest_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 2);
+    assert_eq!(transport.sent_requests(), vec![rids[0], rids[0]]);
+
+    let next_due = outbox
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|o| o.request_id_bytes() == Some(rids[0]))
+        .expect("oldest held")
+        .next_retry_at_ms;
+    outbox
+        .step(at(NOW + next_due, next_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 3, "probe delivers");
+    assert_eq!(outbox.snapshot().await.len(), 9);
+    assert_eq!(status(&outbox, peer, &rids[0]).await.status, "delivered");
+
+    outbox
+        .step(at(NOW + next_due, next_due), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        12,
+        "all 9 remaining attempted in next pass"
+    );
+    assert!(outbox.snapshot().await.is_empty());
+    for rid in &rids {
+        assert_eq!(status(&outbox, peer, rid).await.status, "delivered");
+    }
+}
+
+#[tokio::test]
+async fn d20_g1_head_of_line_late_ack_unblocks_remaining_held_sends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let mut rids = Vec::new();
+    for i in 0..10u64 {
+        let id = format!("hol-ack-{i}");
+        let mut entry = obligation(&id, peer, NOW + 3_600_000);
+        entry.first_seen_ms = NOW + i;
+        entry.retry_count = 1;
+        rids.push(request_id_for(&id, peer));
+        outbox.enqueue(entry, no_record()).await;
+    }
+
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    outbox.step(at(NOW, 0), &pinned, &transport).await;
+    assert_eq!(transport.calls(), 1);
+    assert!(
+        outbox
+            .settle_late_ack(&rids[0], &peer, &peer_machine())
+            .await
+    );
+    assert_eq!(outbox.snapshot().await.len(), 9);
+
+    outbox.step(at(NOW + 100, 100), &unknown, &transport).await;
+    assert_eq!(
+        transport.calls(),
+        10,
+        "late ACK unblocks the other 9 in the next pass"
+    );
+    assert!(outbox.snapshot().await.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn d20_g1_peer_connected_and_agent_online_wakes_and_rate_limit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = std::sync::Arc::new(outbox_in(&dir));
+    let peer = agent(2);
+    let machine = peer_machine();
+    let mut entry = obligation("wake-peer", peer, NOW + 3_600_000);
+    entry.retry_count = 5;
+    outbox.enqueue(entry, no_record()).await;
+
+    let transport = std::sync::Arc::new(ScriptedTransport::with(vec![
+        Err(timeout()),
+        Err(timeout()),
+        Err(timeout()),
+        Ok(()),
+    ]));
+    transport
+        .machine_agents
+        .lock()
+        .expect("machine_agents lock")
+        .insert(machine, vec![peer]);
+
+    outbox.step(at(NOW, 0), &unknown, transport.as_ref()).await;
+    assert_eq!(transport.calls(), 1);
+    let backed_off_due = outbox.snapshot().await[0].next_retry_at_ms;
+    assert!(
+        backed_off_due >= 240_000,
+        "retry_count 6 backs off around 300s, got {backed_off_due}"
+    );
+
+    let (wake_tx, wake_rx) = tokio::sync::mpsc::channel(32);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let clock_mono = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(500));
+    let worker = {
+        let outbox = std::sync::Arc::clone(&outbox);
+        let transport = std::sync::Arc::clone(&transport);
+        let clock_mono = std::sync::Arc::clone(&clock_mono);
+        tokio::spawn(async move {
+            let clock = move || {
+                let m = clock_mono.load(Ordering::SeqCst);
+                at(NOW + m, m)
+            };
+            run_direct_send_worker(
+                &outbox,
+                &unknown,
+                transport.as_ref(),
+                &clock,
+                wake_rx,
+                async move {
+                    let _ = stop_rx.await;
+                },
+            )
+            .await;
+        })
+    };
+
+    wake_tx
+        .send(DirectSendWake::PeerConnected(machine))
+        .await
+        .expect("worker alive");
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(transport.calls(), 2, "PeerConnected wakes immediately");
+
+    let after_nudge = outbox.snapshot().await;
+    assert_eq!(after_nudge.len(), 1);
+    assert_eq!(
+        after_nudge[0].retry_count, 1,
+        "nudge resets backoff to start of schedule"
+    );
+    let reset_delta = after_nudge[0].next_retry_at_ms - 500;
+    assert!(
+        (1_600..=2_400).contains(&reset_delta),
+        "expected first-step backoff ~2s, got {reset_delta}"
+    );
+
+    clock_mono.store(1_000, Ordering::SeqCst);
+    wake_tx
+        .send(DirectSendWake::AgentOnline(peer))
+        .await
+        .expect("worker alive");
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        transport.calls(),
+        2,
+        "second wake within 2s must not cause a second pass"
+    );
+
+    clock_mono.store(500 + DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
+    wake_tx
+        .send(DirectSendWake::AgentOnline(peer))
+        .await
+        .expect("worker alive");
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(transport.calls(), 3, "AgentOnline wakes after 2s window");
+
+    clock_mono.store(500 + 2 * DIRECT_SEND_NUDGE_MIN_MS, Ordering::SeqCst);
+    wake_tx
+        .send(DirectSendWake::PeerConnected(machine))
+        .await
+        .expect("worker alive");
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(transport.calls(), 4, "delivers on next wake");
+    assert!(outbox.snapshot().await.is_empty());
+
+    let _ = stop_tx.send(());
+    worker.await.expect("worker ends");
+}
+
+#[tokio::test]
+async fn d20_g1_restart_spread_distributes_100_sends_over_30s() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let before = outbox_in(&dir);
+        for i in 0..100usize {
+            let peer = agent(2 + (i / 50) as u8);
+            assert_eq!(
+                before
+                    .enqueue(
+                        obligation(&format!("spread-{i}"), peer, NOW + 3_600_000),
+                        no_record(),
+                    )
+                    .await,
+                EnqueueOutcome::Queued
+            );
+        }
+    }
+
+    let t0 = 123_456u64;
+    let after = outbox_in(&dir);
+    after.load_at(at(NOW, t0)).await.expect("sidecar loads");
+    let held = after.snapshot().await;
+    assert_eq!(held.len(), 100);
+
+    let mut buckets = [0usize; 3];
+    let mut times = Vec::with_capacity(100);
+    for entry in &held {
+        assert!(
+            entry.next_retry_at_ms >= t0,
+            "due {} before t0 {t0}",
+            entry.next_retry_at_ms
+        );
+        assert!(
+            entry.next_retry_at_ms <= t0 + DIRECT_SEND_RESTART_SPREAD_MS,
+            "due {} after t0 + 30s",
+            entry.next_retry_at_ms
+        );
+        let offset = entry.next_retry_at_ms - t0;
+        let bucket = ((offset * 3) / (DIRECT_SEND_RESTART_SPREAD_MS + 1)) as usize;
+        buckets[bucket.min(2)] += 1;
+        times.push((entry.request_id.clone(), entry.next_retry_at_ms));
+    }
+    for (idx, count) in buckets.iter().enumerate() {
+        assert!(*count >= 15, "bucket {idx} too sparse: {buckets:?}");
+    }
+    times.sort();
+
+    let replay = outbox_in(&dir);
+    replay.load_at(at(NOW, t0)).await.expect("sidecar reloads");
+    let mut replay_times: Vec<(String, u64)> = replay
+        .snapshot()
+        .await
+        .into_iter()
+        .map(|o| (o.request_id, o.next_retry_at_ms))
+        .collect();
+    replay_times.sort();
+    assert_eq!(times, replay_times, "restart spread must be deterministic");
 }
