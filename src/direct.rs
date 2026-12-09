@@ -755,10 +755,9 @@ struct DirectDiagnosticsCounters {
 const DM_BUS_WIRE_KIND_COUNT: usize = 3;
 const DM_BUS_PAYLOAD_KIND_COUNT: usize = 10;
 
-/// Envelope-level kind visible on `x0x/dm/v1/bus` without decrypting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
-pub enum DmBusWireKind {
+pub(crate) enum DmBusWireKind {
     Payload = 0,
     Ack = 1,
     Undecodable = 2,
@@ -768,7 +767,7 @@ impl DmBusWireKind {
     const ALL: [Self; DM_BUS_WIRE_KIND_COUNT] = [Self::Payload, Self::Ack, Self::Undecodable];
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Payload => "payload",
             Self::Ack => "ack",
@@ -777,10 +776,9 @@ impl DmBusWireKind {
     }
 }
 
-/// Application payload kind for `x0x/dm/v1/bus` sends and local receives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
-pub enum DmBusPayloadKind {
+pub(crate) enum DmBusPayloadKind {
     Text = 0,
     Ack = 1,
     FileChunk = 2,
@@ -808,7 +806,7 @@ impl DmBusPayloadKind {
     ];
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Ack => "ack",
@@ -824,24 +822,21 @@ impl DmBusPayloadKind {
     }
 }
 
-/// Count and byte totals for one DM-bus traffic bucket.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct DmBusKindCount {
-    pub msgs: u64,
-    pub bytes: u64,
+pub(crate) struct DmBusKindCount {
+    pub(crate) msgs: u64,
+    pub(crate) bytes: u64,
 }
 
-/// Snapshot of DM-bus traffic classified by wire envelope kind and local plaintext kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct DmBusPayloadKindsSnapshot {
-    pub wire_observed: BTreeMap<String, DmBusKindCount>,
-    pub local_sent: BTreeMap<String, DmBusKindCount>,
-    pub local_received: BTreeMap<String, DmBusKindCount>,
+pub(crate) struct DmBusPayloadKindsSnapshot {
+    pub(crate) wire_observed: BTreeMap<String, DmBusKindCount>,
+    pub(crate) local_sent: BTreeMap<String, DmBusKindCount>,
+    pub(crate) local_received: BTreeMap<String, DmBusKindCount>,
 }
 
-/// Classify a plaintext DM payload into a diagnostics bucket.
 #[must_use]
-pub fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
+pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     if payload.starts_with(crate::leaf_protocol::LEAF_FILTER_PREFIX) {
         return match crate::leaf_protocol::LeafFilterMessage::decode(payload) {
             Ok(crate::leaf_protocol::LeafFilterMessage::Push { .. }) => {
@@ -858,26 +853,27 @@ pub fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     }
     if payload.starts_with(crate::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX)
         || payload.starts_with(crate::history::classify::LTC_CARD_FRAME_PREFIX)
-        || payload.starts_with(b"X0X-GROUP-PREDECESSOR-RELAY-V1\n")
-        || payload.starts_with(b"x0x-group-join-outcome-v1\0")
-        || payload.starts_with(b"X0XEVH1")
-        || payload.starts_with(b"X0XCE1")
-        || payload.starts_with(b"X0XCE2")
-        || payload.starts_with(b"X0XGRC1")
-        || payload.starts_with(b"X0XCRB1")
-        || payload.starts_with(b"X0XORC1")
-        || payload.starts_with(b"X0XORC2")
+        || payload.starts_with(crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX)
+        || payload.starts_with(crate::groups::join_outcome::JOIN_REQUEST_OUTCOME_DM_PREFIX)
+        || payload.starts_with(crate::groups::eviction::EVICTION_HANDOFF_PREFIX)
+        || payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX)
+        || payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_PREFIX)
+        || payload.starts_with(crate::groups::recovery::GROUP_RECOVERY_PREFIX)
+        || payload.starts_with(crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX)
+        || payload.starts_with(crate::groups::owner_recovery::OWNER_RECOVERY_PREFIX)
+        || payload.starts_with(crate::groups::owner_recovery::OWNER_RECOVERY_V2_PREFIX)
     {
         return DmBusPayloadKind::GroupControl;
     }
     if payload.starts_with(crate::history::classify::VOICE_SIGNALING_DM_PREFIX)
-        || payload.starts_with(b"x0x-exec-v1\0")
-        || payload.starts_with(b"x0x-sharegrant-")
-        || payload.starts_with(b"x0x-grant-revocation-push-v1\0")
-        || payload.starts_with(b"x0x-data-read-v1")
-        || payload.starts_with(b"x0x-data-write-v1")
-        || payload.starts_with(b"x0x-data-reply-v1")
-        || payload.starts_with(b"X0XNS1")
+        || payload.starts_with(crate::exec::protocol::EXEC_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::SHARE_GRANT_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
+        || payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_READ_REPLY_DM_PREFIX)
+        || payload.starts_with(crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX)
         || payload.starts_with(crate::gui::remote::SHOW_REQUEST_PREFIX)
         || payload.starts_with(crate::gui::remote::SHOW_RESULT_PREFIX)
         || payload.starts_with(crate::gui::remote::ACTIVITY_PREFIX)
@@ -1665,9 +1661,8 @@ impl DirectMessaging {
         self.diagnostics.dm_bus_received_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Snapshot DM-bus traffic classified by envelope wire kind and local plaintext kind.
     #[must_use]
-    pub fn dm_bus_payload_kinds_snapshot(&self) -> DmBusPayloadKindsSnapshot {
+    pub(crate) fn dm_bus_payload_kinds_snapshot(&self) -> DmBusPayloadKindsSnapshot {
         let wire_observed = DmBusWireKind::ALL
             .into_iter()
             .map(|kind| {

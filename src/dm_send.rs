@@ -268,13 +268,12 @@ pub(crate) async fn send_via_gossip_with_provenance(
         DM_PROTOCOL_V1
     };
 
-    let payload_kind = crate::direct::classify_dm_bus_payload_kind(&payload);
     // #1109: a durable receipt names the bytes it proves delivered.
     let payload_digest: Option<[u8; 32]> =
         (protocol_version >= DM_PROTOCOL_DURABLE_ACK).then(|| blake3::hash(&payload).into());
     let created = now_unix_ms();
     let expires = created.saturating_add(DEFAULT_ENVELOPE_LIFETIME_MS);
-    let envelope = EnvelopeBuilder::build_payload_envelope_with_version(
+    let envelope = EnvelopeBuilder::build_payload_envelope_with_version_ref(
         protocol_version,
         request_id,
         &self_agent_id,
@@ -284,9 +283,10 @@ pub(crate) async fn send_via_gossip_with_provenance(
         recipient_kem_public_key,
         created,
         expires,
-        payload,
+        &payload,
         |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
     )?;
+    let mut bus_payload_kind: Option<crate::direct::DmBusPayloadKind> = None;
     let wire = envelope.to_wire_bytes().map_err(map_identity_err)?;
     let topic = DmInboxService::inbox_topic_name(&recipient_agent_id);
     let topic_id = dm_inbox_topic(&recipient_agent_id);
@@ -440,14 +440,10 @@ pub(crate) async fn send_via_gossip_with_provenance(
                 } else {
                     crate::direct::BusFallbackReason::PrimaryPublishFailed
                 });
-                diagnostics.record_dm_bus_local_sent(
-                    payload_kind,
-                    u64::try_from(wire.len()).unwrap_or(u64::MAX),
-                );
             }
             attempt_tracker.switch(StageTracker::PUBLISH);
             let bus_topic_id = saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes());
-            if let Err(e) = pubsub
+            match pubsub
                 .publish_topic_id_with_class(
                     DM_BUS_TOPIC.to_string(),
                     bus_topic_id,
@@ -457,17 +453,30 @@ pub(crate) async fn send_via_gossip_with_provenance(
                 )
                 .await
             {
-                if primary_publish_ok {
-                    tracing::warn!(
-                        target: "dm.trace",
-                        stage = "legacy_bus_fallback_publish_failed",
-                        request_id = %hex::encode(request_id),
-                        recipient = %crate::logging::LogAgentId::from(&recipient_agent_id),
-                        attempt,
-                        error = %e,
-                    );
-                } else {
-                    return Err(DmError::LocalGossipUnavailable(e.to_string()));
+                Ok(()) => {
+                    if let Some(diagnostics) = bus_diagnostics {
+                        let kind = *bus_payload_kind.get_or_insert_with(|| {
+                            crate::direct::classify_dm_bus_payload_kind(&payload)
+                        });
+                        diagnostics.record_dm_bus_local_sent(
+                            kind,
+                            u64::try_from(wire.len()).unwrap_or(u64::MAX),
+                        );
+                    }
+                }
+                Err(e) => {
+                    if primary_publish_ok {
+                        tracing::warn!(
+                            target: "dm.trace",
+                            stage = "legacy_bus_fallback_publish_failed",
+                            request_id = %hex::encode(request_id),
+                            recipient = %crate::logging::LogAgentId::from(&recipient_agent_id),
+                            attempt,
+                            error = %e,
+                        );
+                    } else {
+                        return Err(DmError::LocalGossipUnavailable(e.to_string()));
+                    }
                 }
             }
 

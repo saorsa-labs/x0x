@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import bandwidth_baseline_analyze as analyzer  # noqa: E402
+import bandwidth_baseline_harness as harness  # noqa: E402
 import minimize_bandwidth_fixture as minimizer  # noqa: E402
 
 FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures" / "bandwidth-baseline"
@@ -214,6 +215,168 @@ class BandwidthBaselineAnalyzerTests(unittest.TestCase):
                 got_b["pubsub_stages"]["ingress_by_topic"]["a746d680e31732d1"],
             )
             self.assertEqual(analyzer.analyze_window(got_b, got_a), self.report)
+
+
+def _canned_node_summary(
+    *,
+    mode: str,
+    reason: str,
+    auto_promoted: bool,
+    uptime_start: int = 10,
+    uptime_end: int = 30,
+    upload_bytes: int = 4096,
+    topic_msgs: int = 4,
+    status_sent: int = 8192,
+    status_recv: int = 8192,
+) -> dict:
+    per_topic = []
+    if topic_msgs > 0:
+        per_topic.append(
+            {
+                "topic_id_hex8": "a746d680e31732d1",
+                "name": "x0x/dm/v1/bus",
+                "total_bytes": upload_bytes,
+                "total_msgs": topic_msgs,
+            }
+        )
+    return {
+        "uptime_start_secs": uptime_start,
+        "uptime_end_secs": uptime_end,
+        "participation": {
+            "mode_start": mode,
+            "mode_end": mode,
+            "reason_start": reason,
+            "reason_end": reason,
+            "auto_promoted_start": auto_promoted,
+            "auto_promoted_end": auto_promoted,
+        },
+        "upload_cap": {"total_bytes": upload_bytes},
+        "per_topic": per_topic,
+        "status_bandwidth": {
+            "sent_bytes": {"total": status_sent},
+            "received_bytes": {"total": status_recv},
+        },
+    }
+
+
+def _canned_valid_report() -> dict:
+    return {
+        "schema_version": 1,
+        "harness": "a0_idle_bandwidth_baseline",
+        "nodes": {
+            "seed-0": {
+                "role": "seed_full",
+                "summary": _canned_node_summary(
+                    mode="full", reason="operator_relay", auto_promoted=False
+                ),
+            },
+            "autopromote-0": {
+                "role": "auto_promote",
+                "summary": _canned_node_summary(
+                    mode="full", reason="auto_promoted_public", auto_promoted=True
+                ),
+            },
+            "leaf-0": {
+                "role": "leaf",
+                "summary": _canned_node_summary(
+                    mode="leaf", reason="default_leaf", auto_promoted=False
+                ),
+            },
+            "leaf-1": {
+                "role": "leaf",
+                "summary": _canned_node_summary(
+                    mode="leaf", reason="default_leaf", auto_promoted=False
+                ),
+            },
+        },
+    }
+
+
+class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
+    def test_valid_canned_report_passes(self) -> None:
+        self.assertEqual(harness.validate_harness_report(_canned_valid_report()), [])
+
+    def test_fails_when_auto_promote_node_did_not_promote(self) -> None:
+        report = _canned_valid_report()
+        report["nodes"]["autopromote-0"]["summary"]["participation"]["mode_end"] = "leaf"
+        report["nodes"]["autopromote-0"]["summary"]["participation"][
+            "auto_promoted_end"
+        ] = False
+        errors = harness.validate_harness_report(report)
+        self.assertTrue(any("autopromote-0" in err for err in errors), errors)
+
+    def test_fails_when_leaf_node_is_not_leaf(self) -> None:
+        report = _canned_valid_report()
+        report["nodes"]["leaf-1"]["summary"]["participation"]["mode_end"] = "full"
+        errors = harness.validate_harness_report(report)
+        self.assertTrue(any("leaf-1" in err for err in errors), errors)
+
+    def test_fails_when_counters_did_not_move(self) -> None:
+        report = _canned_valid_report()
+        for entry in report["nodes"].values():
+            entry["summary"]["upload_cap"]["total_bytes"] = 0
+            entry["summary"]["per_topic"] = []
+            entry["summary"]["status_bandwidth"] = {
+                "sent_bytes": {"total": 0},
+                "received_bytes": {"total": 0},
+            }
+        errors = harness.validate_harness_report(report)
+        self.assertTrue(any("upload_cap.total_bytes" in err for err in errors), errors)
+        self.assertTrue(any("per_topic" in err for err in errors), errors)
+        self.assertTrue(any("status_bandwidth" in err for err in errors), errors)
+
+    def test_wait_for_promotion_raises_on_timeout_and_passes_when_promoted(self) -> None:
+        class _StubDaemon:
+            def __init__(self, name: str, role: str, mode: str, promoted: bool) -> None:
+                self.name = name
+                self.role = role
+                self._mode = mode
+                self._promoted = promoted
+
+            def sample(self) -> dict:
+                return {
+                    "gossip": {
+                        "participation": {
+                            "mode": self._mode,
+                            "reason": "auto_promoted_public" if self._promoted else "default_leaf",
+                            "auto_promoted": self._promoted,
+                        }
+                    }
+                }
+
+        promoted = _StubDaemon("autopromote-0", "auto_promote", "full", True)
+        harness.wait_for_mesh_and_promotion(
+            [promoted],
+            0.0,
+            require_auto_promote=True,
+            promote_timeout_secs=0.05,
+            poll_interval_secs=0.01,
+        )
+
+        stuck = _StubDaemon("autopromote-0", "auto_promote", "leaf", False)
+        with self.assertRaises(RuntimeError):
+            harness.wait_for_mesh_and_promotion(
+                [stuck],
+                0.0,
+                require_auto_promote=True,
+                promote_timeout_secs=0.03,
+                poll_interval_secs=0.01,
+            )
+
+    def test_daemon_argv_passes_no_hard_coded_bootstrap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for role in ("seed_full", "auto_promote", "leaf"):
+                daemon = harness.LocalDaemon(
+                    name=f"n-{role}",
+                    role=role,
+                    api_port=12701,
+                    quic_port=15483,
+                    root_dir=Path(tmp),
+                    binary=Path("/bin/true"),
+                    log_level="warn",
+                    auto_promote_interval_secs=2,
+                )
+                self.assertIn("--no-hard-coded-bootstrap", daemon.start_argv())
 
 
 if __name__ == "__main__":

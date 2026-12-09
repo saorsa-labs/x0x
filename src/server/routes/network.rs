@@ -633,6 +633,64 @@ pub(in crate::server) async fn ack_diagnostics(
     }
 }
 
+fn insert_named_gossip_topic(map: &mut std::collections::HashMap<String, String>, name: String) {
+    let hex8 = saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).to_string();
+    map.entry(hex8).or_insert(name);
+}
+
+fn safe_group_topic_prefix(id: &str) -> &str {
+    id.get(..16).unwrap_or(id)
+}
+
+fn insert_group_card_topic_names(
+    map: &mut std::collections::HashMap<String, String>,
+    card: &x0x::groups::GroupCard,
+) {
+    if let Some(meta) = card.metadata_topic.as_deref().filter(|s| !s.is_empty()) {
+        insert_named_gossip_topic(map, meta.to_string());
+        if let Some(mls_prefix) = meta
+            .strip_prefix("x0x.group.")
+            .and_then(|rest| rest.strip_suffix(".meta"))
+            .filter(|s| !s.is_empty())
+        {
+            insert_named_gossip_topic(map, format!("x0x.group.{mls_prefix}.card"));
+        }
+    }
+    let prefix = safe_group_topic_prefix(&card.group_id);
+    if !prefix.is_empty() {
+        insert_named_gossip_topic(map, format!("x0x.group.{prefix}.card"));
+        insert_named_gossip_topic(map, format!("x0x.group.{prefix}.meta"));
+    }
+    if !card.group_id.is_empty() {
+        insert_named_gossip_topic(map, format!("x0x.groups.public.{}", card.group_id));
+    }
+}
+
+fn insert_group_info_topic_names(
+    map: &mut std::collections::HashMap<String, String>,
+    info: &x0x::groups::GroupInfo,
+) {
+    if !info.metadata_topic.is_empty() {
+        insert_named_gossip_topic(map, info.metadata_topic.clone());
+    }
+    if let Some(card_topic) = info
+        .discovery_card_topic
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        insert_named_gossip_topic(map, card_topic.to_string());
+    }
+    let mls_prefix = safe_group_topic_prefix(&info.mls_group_id);
+    if !mls_prefix.is_empty() {
+        insert_named_gossip_topic(map, format!("x0x.group.{mls_prefix}.card"));
+        insert_named_gossip_topic(map, format!("x0x.group.{mls_prefix}.meta"));
+    }
+    let stable_id = info.stable_group_id();
+    if !stable_id.is_empty() {
+        insert_named_gossip_topic(map, format!("x0x.groups.public.{stable_id}"));
+    }
+}
+
 /// GET /diagnostics/gossip — PubSub drop-detection counters.
 ///
 /// The delta between stages proves per-daemon 100% delivery (or surfaces
@@ -648,21 +706,21 @@ pub(in crate::server) async fn gossip_diagnostics(
             let participation_snapshot = state.agent.gossip_participation();
             let mut extra_topic_names = state.agent.known_gossip_topic_names().await;
             {
-                let insert_topic = |map: &mut std::collections::HashMap<String, String>,
-                                    name: String| {
-                    let hex8 =
-                        saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).to_string();
-                    map.entry(hex8).or_insert(name);
-                };
                 let dir_cache = state.directory_cache.read().await;
                 for card in dir_cache.iter_all() {
-                    let prefix = &card.group_id[..16.min(card.group_id.len())];
-                    insert_topic(&mut extra_topic_names, format!("x0x.group.{prefix}.card"));
-                    insert_topic(&mut extra_topic_names, format!("x0x.group.{prefix}.meta"));
-                    insert_topic(
-                        &mut extra_topic_names,
-                        format!("x0x.groups.public.{}", card.group_id),
-                    );
+                    insert_group_card_topic_names(&mut extra_topic_names, card);
+                }
+            }
+            {
+                let card_cache = state.group_card_cache.read().await;
+                for card in card_cache.values() {
+                    insert_group_card_topic_names(&mut extra_topic_names, card);
+                }
+            }
+            {
+                let groups = state.named_groups.read().await;
+                for info in groups.values() {
+                    insert_group_info_topic_names(&mut extra_topic_names, info);
                 }
             }
             let egress = state
@@ -1887,5 +1945,89 @@ mod bootstrap_cache_stats_tests {
         assert_eq!(json["dual_stack_peers"], 1);
         assert_eq!(json["untested_peers"], 1);
         assert_eq!(json["average_quality"], 0.6);
+    }
+}
+
+#[cfg(test)]
+mod group_topic_label_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn sample_card(group_id: &str, metadata_topic: Option<&str>) -> x0x::groups::GroupCard {
+        x0x::groups::GroupCard {
+            group_id: group_id.to_string(),
+            name: "test".to_string(),
+            description: String::new(),
+            avatar_url: None,
+            banner_url: None,
+            tags: Vec::new(),
+            policy_summary: x0x::groups::GroupPolicySummary::from(
+                &x0x::groups::GroupPolicy::default(),
+            ),
+            owner_agent_id: "aa".repeat(32),
+            admin_count: 1,
+            member_count: 1,
+            created_at: 1,
+            updated_at: 1,
+            request_access_enabled: false,
+            metadata_topic: metadata_topic.map(str::to_string),
+            revision: 1,
+            state_hash: String::new(),
+            prev_state_hash: None,
+            issued_at: 1,
+            expires_at: 2,
+            authority_agent_id: String::new(),
+            authority_public_key: String::new(),
+            withdrawn: false,
+            signature: String::new(),
+        }
+    }
+
+    fn topic_hex8(name: &str) -> String {
+        saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).to_string()
+    }
+
+    #[test]
+    fn non_ascii_group_id_straddling_byte_16_does_not_panic_and_labels_topics() {
+        let group_id = "0123456789abcde€tail";
+        assert!(!group_id.is_char_boundary(16));
+        let card = sample_card(group_id, None);
+        let mut map = std::collections::HashMap::new();
+        insert_group_card_topic_names(&mut map, &card);
+
+        let expected_card = format!("x0x.group.{group_id}.card");
+        let expected_meta = format!("x0x.group.{group_id}.meta");
+        let expected_public = format!("x0x.groups.public.{group_id}");
+        assert_eq!(map.get(&topic_hex8(&expected_card)), Some(&expected_card));
+        assert_eq!(map.get(&topic_hex8(&expected_meta)), Some(&expected_meta));
+        assert_eq!(
+            map.get(&topic_hex8(&expected_public)),
+            Some(&expected_public)
+        );
+    }
+
+    #[test]
+    fn group_card_derives_card_and_meta_labels_from_mls_metadata_topic() {
+        let stable_id = "a".repeat(64);
+        let mls_meta = "x0x.group.0123456789abcdef.meta";
+        let mls_card = "x0x.group.0123456789abcdef.card";
+        let card = sample_card(&stable_id, Some(mls_meta));
+        let mut map = std::collections::HashMap::new();
+        insert_group_card_topic_names(&mut map, &card);
+
+        assert_eq!(
+            map.get(&topic_hex8(mls_meta)).map(String::as_str),
+            Some(mls_meta)
+        );
+        assert_eq!(
+            map.get(&topic_hex8(mls_card)).map(String::as_str),
+            Some(mls_card)
+        );
+        let expected_public = format!("x0x.groups.public.{stable_id}");
+        assert_eq!(
+            map.get(&topic_hex8(&expected_public)),
+            Some(&expected_public)
+        );
     }
 }

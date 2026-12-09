@@ -9461,10 +9461,10 @@ impl Agent {
             .map(|rt| rt.pubsub().egress_diagnostics())
     }
 
-    /// Lookup map from 16-hex `TopicId` display prefixes to human-readable topic
-    /// names for fixed system topics, discovered peers' DM inboxes, and shards.
     #[must_use]
-    pub async fn known_gossip_topic_names(&self) -> std::collections::HashMap<String, String> {
+    pub(crate) async fn known_gossip_topic_names(
+        &self,
+    ) -> std::collections::HashMap<String, String> {
         const FIXED_SYSTEM_TOPICS: &[&str] = &[
             IDENTITY_ANNOUNCE_TOPIC,
             MACHINE_ANNOUNCE_TOPIC,
@@ -9532,9 +9532,8 @@ impl Agent {
         map
     }
 
-    /// Named topic meters enriched with fallback labels for unsubscribed relayed topics.
     #[must_use]
-    pub async fn gossip_egress_diagnostics_with_extra_names(
+    pub(crate) async fn gossip_egress_diagnostics_with_extra_names(
         &self,
         extra_names: &std::collections::HashMap<String, String>,
     ) -> Option<serde_json::Value> {

@@ -2434,12 +2434,11 @@ impl PubSubManager {
         self.egress_diagnostics_with_extra_names(&HashMap::new())
     }
 
-    /// Named subscription/outbound diagnostics with fallback topic names for
-    /// unsubscribed relayed topics (such as discovered peers' DM inboxes and shards).
-    pub fn egress_diagnostics_with_extra_names(
+    pub(crate) fn egress_diagnostics_with_extra_names(
         &self,
         extra_names: &HashMap<String, String>,
     ) -> serde_json::Value {
+        // Before the name and meter locks below: it takes both itself.
         let sustained = self.egress_budget_warning();
         let names = self
             .topic_id_by_name

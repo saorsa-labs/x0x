@@ -118,6 +118,15 @@ class LocalDaemon:
             encoding="utf-8",
         )
 
+    def start_argv(self) -> list[str]:
+        return [
+            str(self.binary),
+            "--config",
+            str(self.config_path),
+            "--no-hard-coded-bootstrap",
+            "--skip-update-check",
+        ]
+
     def start(self) -> None:
         env = os.environ.copy()
         env["NO_PROXY"] = "127.0.0.1,localhost"
@@ -128,12 +137,7 @@ class LocalDaemon:
             )
         with self.log_path.open("ab") as log_file:
             self.proc = subprocess.Popen(
-                [
-                    str(self.binary),
-                    "--config",
-                    str(self.config_path),
-                    "--skip-update-check",
-                ],
+                self.start_argv(),
                 stdout=log_file,
                 stderr=subprocess.STDOUT,
                 cwd=str(self.dir),
@@ -339,29 +343,132 @@ def wait_for_mesh_and_promotion(
     warmup_secs: float,
     *,
     require_auto_promote: bool,
+    promote_timeout_secs: float = 30.0,
+    poll_interval_secs: float = 1.0,
 ) -> None:
-    deadline = time.monotonic() + max(warmup_secs, 1.0)
-    while time.monotonic() < deadline:
-        remaining = deadline - time.monotonic()
-        time.sleep(min(2.0, max(0.2, remaining)))
+    if warmup_secs > 0:
+        deadline = time.monotonic() + warmup_secs
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            time.sleep(min(2.0, max(0.05, remaining)))
 
     if not require_auto_promote:
         return
 
-    extra_deadline = time.monotonic() + 30.0
-    while time.monotonic() < extra_deadline:
-        all_promoted = True
-        for d in daemons:
-            if d.role != "auto_promote":
-                continue
+    auto_daemons = [d for d in daemons if d.role == "auto_promote"]
+    if not auto_daemons:
+        return
+
+    extra_deadline = time.monotonic() + max(promote_timeout_secs, 0.0)
+    last_states: dict[str, dict[str, Any]] = {}
+    while True:
+        unpromoted: list[str] = []
+        for d in auto_daemons:
             snap = d.sample()
             part = snap["gossip"].get("participation", {})
-            if not part.get("auto_promoted"):
-                all_promoted = False
-                break
-        if all_promoted:
+            last_states[d.name] = {
+                "mode": part.get("mode"),
+                "reason": part.get("reason"),
+                "auto_promoted": part.get("auto_promoted"),
+            }
+            if part.get("auto_promoted") is not True or part.get("mode") != "full":
+                unpromoted.append(d.name)
+        if not unpromoted:
             return
-        time.sleep(1.0)
+        if time.monotonic() >= extra_deadline:
+            details = ", ".join(
+                f"{name}={last_states.get(name)}" for name in unpromoted
+            )
+            raise RuntimeError(
+                f"auto_promote node(s) did not reach auto_promoted/full within "
+                f"{promote_timeout_secs:.1f}s: {details}"
+            )
+        time.sleep(min(poll_interval_secs, max(0.01, extra_deadline - time.monotonic())))
+
+
+def validate_harness_report(report: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    nodes = report.get("nodes")
+    if not isinstance(nodes, dict) or not nodes:
+        return ["report contains no nodes"]
+
+    cluster_upload_bytes = 0
+    cluster_topic_msgs = 0
+    cluster_status_sent = 0
+    cluster_status_recv = 0
+    saw_status_bandwidth = False
+
+    role_counts: dict[str, int] = {}
+    for name, entry in sorted(nodes.items()):
+        role = entry.get("role")
+        role_counts[role] = role_counts.get(role, 0) + 1
+        summary = entry.get("summary", {})
+        part = summary.get("participation", {})
+        mode_end = part.get("mode_end")
+        auto_promoted_end = part.get("auto_promoted_end")
+
+        uptime_start = summary.get("uptime_start_secs", 0)
+        uptime_end = summary.get("uptime_end_secs", 0)
+        if uptime_end <= uptime_start:
+            errors.append(
+                f"{name}: uptime did not advance ({uptime_start} -> {uptime_end})"
+            )
+
+        if role == "seed_full":
+            if mode_end != "full":
+                errors.append(f"{name}: expected seed_full mode 'full', got {mode_end!r}")
+        elif role == "auto_promote":
+            if mode_end != "full" or auto_promoted_end is not True:
+                errors.append(
+                    f"{name}: expected auto_promote mode='full' and auto_promoted=True, "
+                    f"got mode={mode_end!r}, auto_promoted={auto_promoted_end!r}, "
+                    f"reason={part.get('reason_end')!r}"
+                )
+        elif role == "leaf":
+            if mode_end != "leaf" or auto_promoted_end is True:
+                errors.append(
+                    f"{name}: expected leaf mode='leaf' and auto_promoted=False, "
+                    f"got mode={mode_end!r}, auto_promoted={auto_promoted_end!r}"
+                )
+        else:
+            errors.append(f"{name}: unknown role {role!r}")
+
+        node_upload_bytes = int(summary.get("upload_cap", {}).get("total_bytes", 0))
+        node_topic_msgs = sum(
+            int(row.get("total_msgs", 0)) for row in summary.get("per_topic", [])
+        )
+        cluster_upload_bytes += node_upload_bytes
+        cluster_topic_msgs += node_topic_msgs
+
+        sb = summary.get("status_bandwidth")
+        node_status_moved = False
+        if isinstance(sb, dict):
+            saw_status_bandwidth = True
+            sent = int(sb.get("sent_bytes", {}).get("total", 0))
+            recv = int(sb.get("received_bytes", {}).get("total", 0))
+            cluster_status_sent += sent
+            cluster_status_recv += recv
+            node_status_moved = sent > 0 or recv > 0
+
+        if role in ("seed_full", "auto_promote") and not (
+            node_upload_bytes > 0 or node_topic_msgs > 0 or node_status_moved
+        ):
+            errors.append(f"{name}: no traffic counters moved during window")
+
+    for required_role in ("seed_full", "auto_promote", "leaf"):
+        if role_counts.get(required_role, 0) < 1:
+            errors.append(f"missing required role in report: {required_role}")
+
+    if cluster_upload_bytes <= 0:
+        errors.append("cluster upload_cap.total_bytes did not move (0)")
+    if cluster_topic_msgs <= 0:
+        errors.append("cluster per_topic outbound messages did not move (0)")
+    if saw_status_bandwidth and (cluster_status_sent <= 0 or cluster_status_recv <= 0):
+        errors.append(
+            f"cluster status_bandwidth did not move (sent={cluster_status_sent}, recv={cluster_status_recv})"
+        )
+
+    return errors
 
 
 def run_harness(args: argparse.Namespace) -> dict[str, Any]:
@@ -553,13 +660,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    report = run_harness(args)
+    try:
+        report = run_harness(args)
+    except RuntimeError as exc:
+        sys.stderr.write(f"a0 baseline harness failed: {exc}\n")
+        return 1
+    errors = validate_harness_report(report)
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(encoded, encoding="utf-8")
     else:
         sys.stdout.write(encoded)
+    if errors:
+        for err in errors:
+            sys.stderr.write(f"a0 baseline validation failed: {err}\n")
+        return 1
     return 0
 
 
