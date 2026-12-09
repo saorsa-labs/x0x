@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -325,13 +325,9 @@ impl Daemon {
 
 fn start(bin: &Path, home: &Path, run: usize) -> Result<Daemon, String> {
     let data = home.join("data");
-    let udp = UdpSocket::bind("127.0.0.1:0")
-        .and_then(|socket| socket.local_addr())
-        .map(|addr| addr.port())
-        .map_err(|error| format!("udp port: {error}"))?;
     let config = home.join("config.toml");
     let text = format!(
-        "bind_address = \"127.0.0.1:{udp}\"\n\
+        "bind_address = \"127.0.0.1:0\"\n\
          api_address = \"127.0.0.1:0\"\n\
          data_dir = \"{}\"\n\
          identity_dir = \"{}\"\n\
