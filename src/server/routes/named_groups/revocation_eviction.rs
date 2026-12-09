@@ -9808,7 +9808,9 @@ pub(super) mod tests {
         assert_eq!(
             designated_send_outcome(&Err(x0x::dm::DmError::Timeout {
                 retries: 3,
-                elapsed: std::time::Duration::from_secs(9)
+                elapsed: std::time::Duration::from_secs(9),
+                reason: x0x::dm::TimeoutReason::AckTimeout,
+                stages: None,
             })),
             s4::DesignatedHandoffOutcome::Unresolved
         );

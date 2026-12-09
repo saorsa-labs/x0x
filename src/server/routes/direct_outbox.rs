@@ -776,6 +776,8 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
                 Err(_) => Err(DmError::Timeout {
                     retries: 0,
                     elapsed: budget,
+                    reason: crate::dm::TimeoutReason::Deadline,
+                    stages: None,
                 }),
             }
         })

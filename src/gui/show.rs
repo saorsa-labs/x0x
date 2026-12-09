@@ -618,6 +618,8 @@ impl GuiShowRuntime {
                 Err(crate::dm::DmError::Timeout {
                     retries: 0,
                     elapsed: std::time::Duration::from_secs(10),
+                    reason: crate::dm::TimeoutReason::AckTimeout,
+                    stages: None,
                 })
             }) as Pin<Box<dyn Future<Output = Result<(), crate::dm::DmError>> + Send>>
         });

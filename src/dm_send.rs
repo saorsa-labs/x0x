@@ -2,7 +2,7 @@
 
 use crate::dm::{
     dm_inbox_topic, millis_since, now_unix_ms, DmAckIngress, DmAckOutcome, DmError, DmPath,
-    DmReceipt, DmSendConfig, DurableSendStages, EnvelopeBuilder, InFlightAcks,
+    DmReceipt, DmSendConfig, DurableSendStages, EnvelopeBuilder, InFlightAcks, TimeoutReason,
     DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1, MAX_PAYLOAD_BYTES,
 };
 use crate::dm_inbox::{DmInboxService, DM_BUS_TOPIC};
@@ -571,6 +571,8 @@ pub(crate) async fn send_via_gossip_with_provenance(
     Err(DmError::Timeout {
         retries: config.max_retries,
         elapsed: start.elapsed(),
+        reason: TimeoutReason::AckTimeout,
+        stages: None,
     })
 }
 

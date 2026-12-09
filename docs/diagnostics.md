@@ -114,30 +114,70 @@ client. Any non-zero `ws_slow_consumer_closes` indicates a client that stopped r
 
 `GET /ws/sessions` (unchanged) lists active sessions and shared topic subscriptions.
 
-## Durable send stage timers (#336 phase 1)
+## Durable send stage timers (#336 phase 1, #2315)
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/dm
 # {
 #   "ok": true,
 #   "stats": { ... },
+#   "durable_sends": [
+#     {
+#       "recipient": "010c4d52...",
+#       "outcome": "timeout:no_live_path",
+#       "strict_gate_ms": 12,
+#       "publish_ms": 45,
+#       "ack_wait_ms": 8000,
+#       "elapsed_ms": 8057,
+#       "budget_stage": "ack_wait_ms"
+#     },
+#     {
+#       "recipient": "a9f012bc...",
+#       "outcome": "refusal:409:recipient_ack_semantics_unavailable",
+#       "strict_gate_ms": 3001,
+#       "publish_ms": 0,
+#       "ack_wait_ms": 0,
+#       "elapsed_ms": 3001,
+#       "budget_stage": "strict_gate_ms"
+#     }
+#   ],
 #   "last_durable_send": {
-#     "strict_gate_ms": 120,
-#     "publish_ms": 45,
-#     "ack_wait_ms": 180,
-#     "elapsed_ms": 345,
-#     "budget_stage": "ack_wait_ms"
+#     "recipient": "a9f012bc...",
+#     "outcome": "refusal:409:recipient_ack_semantics_unavailable",
+#     "strict_gate_ms": 3001,
+#     "publish_ms": 0,
+#     "ack_wait_ms": 0,
+#     "elapsed_ms": 3001,
+#     "budget_stage": "strict_gate_ms"
 #   },
 #   "last_ack_publish_ms": 12
 # }
 ```
 
-`last_durable_send` is the sender's last durable gossip-inbox send. The three
-named stages are a partition of `elapsed_ms` (daemon-side wall). `budget_stage`
-is the largest of the three, so a slow send names which stage consumed the
-budget. A send-timeout **504** from `POST /direct/send` exports the same
-fields on the error body; `error` remains `timeout` and `detail` stays the
-existing Display string.
+`durable_sends` holds up to 32 recent strict durable-send records, one per
+recipient, ordered from oldest to newest. Each new strict send to the same
+recipient replaces that recipient's earlier entry. `last_durable_send` is the
+latest record of any kind across all recipients — including successes, timeouts,
+gate refusals (such as 403/404/409/413 early returns), and other errors — and
+is omitted until a strict send runs.
+
+Each record carries `recipient` (hex agent id), `outcome`, the three stage
+timers (`strict_gate_ms`, `publish_ms`, `ack_wait_ms`), `elapsed_ms`, and
+`budget_stage`. The three named stages partition `elapsed_ms` (daemon-side wall
+time), and `budget_stage` names the largest of the three. `outcome` uses one of
+four forms:
+
+| `outcome` | Meaning |
+|---|---|
+| `ok` | Durable send succeeded with an application ACK. |
+| `timeout:<reason>` | Send timed out, with `<reason>` one of `advert_expired`, `no_live_path`, `ack_timeout`, or `deadline`. |
+| `refusal:<status>:<code>` | Send was refused before delivery (for example `refusal:403:recipient_machine_revoked`, `refusal:403:recipient_pairing_denied`, `refusal:404:recipient_key_unavailable`, `refusal:409:recipient_ack_semantics_unavailable`, `refusal:409:recipient_capability_pending`, `refusal:409:recipient_capability_unavailable`, `refusal:409:recipient_upgrade_required`, `refusal:409:recipient_key_invalid`, `refusal:409:idempotency_conflict`, `refusal:413:payload_too_large`). |
+| `error:<code>` | Send failed with another `DmError` (for example `error:publish_failed`, `error:peer_likely_offline`, `error:envelope_construction`, `error:recipient_undiscovered`). |
+
+A send-timeout **504** from `POST /direct/send` carries this send's own `reason`
+and stage timer fields directly from `DmError::Timeout`, never from
+`last_durable_send`; `error` remains `timeout` and `detail` stays the existing
+Display string.
 
 `last_ack_publish_ms` is the receiver's last durable (v2) ACK publish
 duration. Compare it with the sender's `ack_wait_ms` to see whether the ACK

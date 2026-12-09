@@ -846,6 +846,20 @@ mod tests {
         );
     }
 
+    #[test]
+    fn direct_send_504_timeout_prints_reason() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "timeout",
+            "reason": "no_live_path",
+            "detail": "timed out after 1 retries over 16s",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::GATEWAY_TIMEOUT, &body).to_string(),
+            "timeout (HTTP 504, reason: no_live_path)"
+        );
+    }
+
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.
     const NEWER_PROBE: NewerOperation = NewerOperation {
         command: "x0x history policy",

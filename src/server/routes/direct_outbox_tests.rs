@@ -448,6 +448,8 @@ async fn issue1109_retryable_error_keeps_and_reschedules() {
             Err(DmError::Timeout {
                 retries: 0,
                 elapsed: Duration::from_secs(1),
+                reason: crate::dm::TimeoutReason::AckTimeout,
+                stages: None,
             })
         })
         .collect();
@@ -649,6 +651,8 @@ impl DirectSendTransport for ReceiverTransport {
                 return Err(DmError::Timeout {
                     retries: 0,
                     elapsed: budget,
+                    reason: crate::dm::TimeoutReason::AckTimeout,
+                    stages: None,
                 });
             }
             Ok(())
@@ -795,6 +799,8 @@ async fn issue1109_block_during_an_attempt_records_it_and_never_resends() {
     let transport = GatedTransport::new(Err(DmError::Timeout {
         retries: 0,
         elapsed: Duration::from_secs(1),
+        reason: crate::dm::TimeoutReason::AckTimeout,
+        stages: None,
     }));
     let step = spawn_step(&outbox, &transport, at(NOW, 0));
     transport.started.notified().await;
@@ -1048,6 +1054,8 @@ fn timeout() -> DmError {
     DmError::Timeout {
         retries: 0,
         elapsed: Duration::from_secs(1),
+        reason: crate::dm::TimeoutReason::AckTimeout,
+        stages: None,
     }
 }
 
