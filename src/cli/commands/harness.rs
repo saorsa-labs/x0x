@@ -15,7 +15,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
 pub use x0x_client::rider::{
     harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
     HarnessLocalState, RiderClient,
@@ -240,6 +240,7 @@ pub async fn enrol(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
@@ -254,6 +255,7 @@ pub async fn enrol(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         extra_scopes,
         bin_path.is_none(),
     )
@@ -272,6 +274,7 @@ async fn enrol_in_dir(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     allow_drop_bin_path: bool,
 ) -> Result<()> {
@@ -415,6 +418,7 @@ async fn enrol_in_dir(
         "cwd": cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
+        "foreign_wake_profile": foreign_wake_profile,
     });
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
@@ -432,6 +436,11 @@ async fn enrol_in_dir(
             }
         })?;
     if let Some(warning) = reg_warning {
+        eprintln!("{warning}");
+    }
+    if let Some(warning) =
+        foreign_wake_master_switch_warning(label, allow_foreign_wake, foreign_wake_profile)
+    {
         eprintln!("{warning}");
     }
     if final_bin_path != state.bin_path {
@@ -565,6 +574,7 @@ mod enrol_owner_tests {
             30,
             false,
             false,
+            ForeignWakeProfile::Off,
             &[],
             true,
         )
@@ -629,6 +639,86 @@ mod enrol_owner_tests {
             "harness label already enrolled (HTTP 409)"
         )));
     }
+
+    #[test]
+    fn foreign_wake_master_switch_warning_only_when_text_only_and_switch_off() {
+        let warn =
+            foreign_wake_master_switch_warning("claude", false, ForeignWakeProfile::TextOnly)
+                .expect("must warn when allow_foreign_wake is off");
+        assert!(warn.contains("allow_foreign_wake is off"));
+        assert!(warn.contains("--allow-foreign-wake"));
+
+        assert!(
+            foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::TextOnly)
+                .is_none()
+        );
+        assert!(
+            foreign_wake_master_switch_warning("claude", false, ForeignWakeProfile::Off).is_none()
+        );
+        assert!(
+            foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::Off).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_wake_subcommand_warns_only_when_master_switch_is_off() {
+        let off_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": false,
+                "foreign_wake_profile": "off",
+                "last_wake_error": "previous error"
+            }]
+        });
+        let mock_off = routed_server(vec![
+            ("GET /owner/harnesses", 200, off_entry.to_string()),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ])
+        .await;
+        let client_off = DaemonClient::new(None, Some(&mock_off.url), OutputFormat::Json).unwrap();
+        let (_, warn_off) =
+            foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::TextOnly)
+                .await
+                .unwrap();
+        assert!(warn_off
+            .as_deref()
+            .is_some_and(|w| w.contains("allow_foreign_wake is off")));
+
+        let (_, no_warn_when_off) =
+            foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::Off)
+                .await
+                .unwrap();
+        assert!(no_warn_when_off.is_none());
+
+        let on_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "off"
+            }]
+        });
+        let mock_on = routed_server(vec![
+            ("GET /owner/harnesses", 200, on_entry.to_string()),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ])
+        .await;
+        let client_on = DaemonClient::new(None, Some(&mock_on.url), OutputFormat::Json).unwrap();
+        let (_, warn_on) =
+            foreign_wake_with_warning(&client_on, "claude", ForeignWakeProfile::TextOnly)
+                .await
+                .unwrap();
+        assert!(warn_on.is_none());
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -643,7 +733,7 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, existing_bin_path) = client
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -652,15 +742,22 @@ pub async fn renew(
                 arr.iter()
                     .find(|h| h["label"].as_str() == Some(label))
                     .map(|h| {
+                        let profile = h
+                            .get("foreign_wake_profile")
+                            .and_then(|p| {
+                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                            })
+                            .unwrap_or_default();
                         (
                             h["auto_wake"].as_bool().unwrap_or(false),
                             h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                            profile,
                             h["bin_path"].as_str().map(str::to_string),
                         )
                     })
             })
         })
-        .unwrap_or((false, false, None));
+        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
@@ -675,6 +772,7 @@ pub async fn renew(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         &prev.scopes,
         true,
     )
@@ -684,6 +782,62 @@ pub async fn renew(
             .delete(&format!("/owner/riders/{}", prev.token_id))
             .await;
     }
+    Ok(())
+}
+
+fn foreign_wake_master_switch_warning(
+    label: &str,
+    allow_foreign_wake: bool,
+    profile: ForeignWakeProfile,
+) -> Option<String> {
+    if profile == ForeignWakeProfile::TextOnly && !allow_foreign_wake {
+        Some(format!(
+            "warning: harness {label:?} has foreign_wake_profile=text_only while allow_foreign_wake is off; foreign wakes remain disabled until re-enrolled with --allow-foreign-wake"
+        ))
+    } else {
+        None
+    }
+}
+
+async fn foreign_wake_with_warning(
+    client: &DaemonClient,
+    label: &str,
+    profile: ForeignWakeProfile,
+) -> Result<(serde_json::Value, Option<String>)> {
+    validate_label(label)?;
+    let listed = client.get("/owner/harnesses").await?;
+    let mut entry = listed["harnesses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|h| h["label"].as_str() == Some(label)))
+        .cloned()
+        .with_context(|| format!("unknown harness label {label:?}"))?;
+    let allow_foreign_wake = entry["allow_foreign_wake"].as_bool().unwrap_or(false);
+    let warning = foreign_wake_master_switch_warning(label, allow_foreign_wake, profile);
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("last_wake_error");
+        obj.insert(
+            "foreign_wake_profile".to_string(),
+            serde_json::to_value(profile)?,
+        );
+    }
+    let resp = client
+        .post("/owner/harnesses", &entry)
+        .await
+        .context("POST /owner/harnesses failed")?;
+    Ok((resp, warning))
+}
+
+/// `x0x harness foreign-wake <label> <text-only|off>` — update a harness's foreign wake profile.
+pub async fn foreign_wake(
+    client: &DaemonClient,
+    label: &str,
+    profile: ForeignWakeProfile,
+) -> Result<()> {
+    let (resp, warning) = foreign_wake_with_warning(client, label, profile).await?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    crate::cli::print_value(client.format(), &resp);
     Ok(())
 }
 
