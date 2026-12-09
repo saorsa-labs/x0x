@@ -1881,6 +1881,59 @@ pub(in crate::server) async fn update_task(
 mod tests {
     use super::*;
 
+    /// Issue #2300: the creator anchor must hold on a group made by the REAL
+    /// production create handler — a group id that is not the genesis
+    /// derivation makes every proof fail verification and silently fall back
+    /// to v2 hops. Drives POST /groups end to end and asserts the proof
+    /// builder returns a verifying proof for the creator.
+    #[tokio::test]
+    async fn created_group_mints_a_verifying_membership_proof() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let response = crate::server::routes::named_groups::create_named_group(
+            State(Arc::clone(&state)),
+            Json(crate::server::routes::named_groups::CreateGroupRequest {
+                name: "proof-e2e".to_string(),
+                description: String::new(),
+                display_name: None,
+                preset: Some("private_secure".to_string()),
+                policy: None,
+                tags: Vec::new(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let group_id = {
+            let groups = state.named_groups.read().await;
+            let (group_id, info) = groups.iter().next().expect("group stored");
+            let genesis = info.genesis.as_ref().expect("genesis set at create");
+            assert_eq!(
+                x0x::groups::GroupGenesis::derive_group_id(
+                    &genesis.creator_agent_id,
+                    genesis.created_at,
+                    &genesis.creation_nonce,
+                ),
+                genesis.group_id,
+                "created group id must BE the genesis derivation"
+            );
+            assert_eq!(&genesis.group_id, group_id);
+            assert_eq!(info.created_at, genesis.created_at);
+            group_id.clone()
+        };
+
+        let topic = format!("x0x.group.{group_id}.symphony.board");
+        let creator = state.agent.agent_id();
+        let proof = build_transfer_membership_proof(&state, &topic, &creator, &creator).await;
+        assert!(
+            proof.is_some(),
+            "a freshly created group must mint a verifying membership proof"
+        );
+    }
+
     // ── parse_group_scoped_task_list_id: the security crown jewel ──────────
     //
     // The parser's contract is the foundation of #153's fail-closed

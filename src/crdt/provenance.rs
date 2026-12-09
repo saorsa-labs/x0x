@@ -272,6 +272,12 @@ pub fn verify_transfer_membership_proof(
     }
     if proof.roster.iter().any(|(member_id, entry)| {
         member_id.len() > MAX_PROOF_FIELD_CHARS
+            // An `Unknown` role/state is `skip_serializing`: a merged chain
+            // holding one could never be re-encoded (sidecar save, ownership
+            // frame), bricking persistence and re-publish. Refuse it on ANY
+            // seat, not just from/to/committer.
+            || entry.role == GroupRole::Unknown
+            || entry.state == GroupMemberState::Unknown
             || entry
                 .treekem_key_package_hash
                 .as_ref()
@@ -633,30 +639,34 @@ fn distinct_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
     seen.len()
 }
 
-/// DISTINCT signers of membership-proven hops — not raw proven hop count,
-/// which two colluding members could inflate without bound by bouncing a task
-/// between themselves (`A -> X -> A -> X …`), re-opening the post-fork
-/// bounce-length attack the distinct-signer rule closed.
-fn distinct_proven_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
+/// DISTINCT signers over the chain's CONTIGUOUS membership-proven prefix
+/// (counting stops at the first hop without a proof); rationale in
+/// [`merge_ownership_chains`] rule 2.
+fn distinct_proven_prefix_signer_count(chain: &[TaskOwnershipTransfer]) -> usize {
     let mut seen = std::collections::HashSet::with_capacity(chain.len());
     for tr in chain {
-        if tr.membership_proof.is_some() {
-            seen.insert(tr.from_agent);
+        if tr.membership_proof.is_none() {
+            break;
         }
+        seen.insert(tr.from_agent);
     }
     seen.len()
 }
 
 /// Deterministic chain strength used by merge and by the pending-candidate
-/// eviction in `TaskList`: distinct membership-proven signers first (a sybil
-/// key that was never an admitted group member cannot appear in a proven hop,
-/// and bouncing between colluders does not add distinct signers), then
-/// distinct signers overall. Pure function of the chain contents.
+/// eviction in `TaskList`: `(proven_prefix_signers, 0)` when the proven
+/// prefix is non-empty, else `(0, distinct_signers)`. Pure function of the
+/// chain contents; rationale in [`merge_ownership_chains`] rules 2–3.
 #[must_use]
 pub(crate) fn chain_rank(chain: &[TaskOwnershipTransfer]) -> (usize, usize) {
+    let proven = distinct_proven_prefix_signer_count(chain);
     (
-        distinct_proven_signer_count(chain),
-        distinct_signer_count(chain),
+        proven,
+        if proven > 0 {
+            0
+        } else {
+            distinct_signer_count(chain)
+        },
     )
 }
 
@@ -667,15 +677,18 @@ pub(crate) fn chain_rank(chain: &[TaskOwnershipTransfer]) -> (usize, usize) {
 ///    [`validate_ownership_chain`] (no dependence on local state or mutable
 ///    current roster), guaranteeing commutativity, associativity, idempotency,
 ///    and full convergence across cold joins, restarts, and membership churn.
-/// 2. Higher DISTINCT membership-proven signer count strictly wins (issue
-///    #2300): a v3 hop carries a signed group-epoch membership proof binding
-///    BOTH `from_agent` and `to_agent` to `Active` seats at a committed epoch,
-///    so an offline sybil key (`A -> S1 -> S2 -> X`) can never appear in a
-///    proven hop — a settled proven chain cannot be outranked by any unproven
-///    sybil fork, however many throwaway signers it grinds. Distinct signers,
-///    not hop count, so colluders bouncing a task between themselves gain
-///    nothing from chain length.
-/// 3. At equal proven-hop count, higher distinct-signer count
+/// 2. Higher DISTINCT signer count over the CONTIGUOUS membership-proven
+///    prefix strictly wins (issue #2300): a v3 hop carries a signed
+///    group-epoch membership proof binding BOTH `from_agent` and `to_agent`
+///    to `Active` seats at a committed epoch, so an offline sybil key
+///    (`A -> S1 -> S2 -> X`) can never appear in a proven hop — a settled
+///    proven chain cannot be outranked by any unproven sybil fork, however
+///    many throwaway signers it grinds. Prefix-contiguous and
+///    distinct-signer, so neither splicing sybil v2 hops around a proven hop
+///    nor colluders bouncing a task between themselves gains rank, and while
+///    the prefix is non-empty unproven hops add nothing at all (the second
+///    rank component is pinned to 0).
+/// 3. On all-unproven chains, higher distinct-signer count
 ///    (`HashSet<from_agent>.len()`) strictly wins: once a recipient has signed
 ///    an onward handoff (`A -> B -> C`, 2 distinct signers), a solo non-sybil
 ///    former owner `A` (1 signer) cannot roll back the chain by key-grinding
@@ -1820,11 +1833,124 @@ mod tests {
             None,
         )
         .unwrap();
-        let chain = vec![hop1, back];
+        let chain = vec![hop1.clone(), back];
         assert!(
             validate_ownership_chain(&scope, &tid, g.id_a, &chain).is_some(),
             "a v2 hop may extend a proven prefix (member without group state)"
         );
-        assert_eq!(chain_rank(&chain), (1, 2));
+        // The unproven tail adds NOTHING to rank (second component pinned to
+        // 0 while the proven prefix is non-empty) — the extension still wins
+        // against its own prefix, but only through the longer-at-equal-rank
+        // rule, never by out-ranking a differently-forked proven chain.
+        assert_eq!(chain_rank(&chain), (1, 0));
+        assert_eq!(chain_rank(std::slice::from_ref(&hop1)), (1, 0));
+        let m = merge_ownership_chains(&scope, &tid, g.id_a, &[hop1], &chain);
+        assert_eq!(m, chain, "prefix extension still wins at equal rank");
+    }
+
+    /// A solo former owner must not outrank a proven chain by splicing sybil
+    /// v2 hops BEFORE a proven hop (`A -> S1 (v2) -> A (v2) -> B (v3)`).
+    /// Proven-signer credit counts only over the contiguous proven prefix, so
+    /// this chain ranks `(0, distinct signers)` and loses to honest
+    /// `A -> B (v3)` at `(1, 0)`.
+    #[test]
+    fn sybil_hops_before_a_proven_hop_earn_no_proven_rank() {
+        use crate::identity::AgentKeypair;
+        let g = proven_group();
+        let scope = g.scope;
+        let tid = TaskId::new("t", &g.id_a, 1);
+
+        let sybil = AgentKeypair::generate().unwrap();
+        let sybil_signing = SigningContext::from_keypair(&sybil);
+        let sybil_id = sybil.agent_id();
+
+        // Honest settled transfer: A -> B, proven.
+        let honest = vec![sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            g.id_b,
+            1_000,
+            Some(g.proof.clone()),
+        )
+        .unwrap()];
+
+        // Attack: A -> S1 (v2), S1 -> A (v2), A -> B (v3 proven tail).
+        let h1 = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            1,
+            [0u8; 32],
+            g.id_a,
+            sybil_id,
+            900,
+            None,
+        )
+        .unwrap();
+        let h2 = sign_ownership_transfer(
+            &sybil_signing,
+            &scope,
+            &tid,
+            2,
+            transfer_link_hash(&scope, &tid, &h1),
+            sybil_id,
+            g.id_a,
+            950,
+            None,
+        )
+        .unwrap();
+        let h3 = sign_ownership_transfer(
+            &g.signing_a,
+            &scope,
+            &tid,
+            3,
+            transfer_link_hash(&scope, &tid, &h2),
+            g.id_a,
+            g.id_b,
+            1_100,
+            Some(g.proof.clone()),
+        )
+        .unwrap();
+        let attack = vec![h1, h2, h3];
+
+        assert!(validate_ownership_chain(&scope, &tid, g.id_a, &attack).is_some());
+        assert_eq!(chain_rank(&attack), (0, 2));
+        assert_eq!(chain_rank(&honest), (1, 0));
+        let m1 = merge_ownership_chains(&scope, &tid, g.id_a, &honest, &attack);
+        let m2 = merge_ownership_chains(&scope, &tid, g.id_a, &attack, &honest);
+        assert_eq!(m1, honest, "a proven chain must beat any sybil splice");
+        assert_eq!(m1, m2, "merge must stay commutative");
+    }
+
+    /// An `Unknown` role or state on ANY roster seat (`serde(other,
+    /// skip_serializing)`) must fail verification: a merged chain holding one
+    /// could never be re-encoded by the JSON sidecar or the bincode ownership
+    /// frame, bricking persistence.
+    #[test]
+    fn unknown_role_or_state_in_proof_roster_is_rejected() {
+        use crate::groups::{GroupMemberState, GroupRole};
+        let g = proven_group();
+        for (role, state) in [
+            (GroupRole::Unknown, GroupMemberState::Active),
+            (GroupRole::Member, GroupMemberState::Unknown),
+        ] {
+            let mut tainted = g.proof.clone();
+            tainted.roster.insert(
+                "ff".repeat(32),
+                ProofRosterEntry {
+                    role,
+                    state,
+                    treekem_key_package_hash: None,
+                    certificate_digest: None,
+                },
+            );
+            assert!(!verify_transfer_membership_proof(
+                &g.scope, &tainted, &g.id_a, &g.id_b
+            ));
+        }
     }
 }

@@ -187,20 +187,32 @@ fn encode_ownership_frames(
 type OwnershipChains = Vec<(TaskId, Vec<TaskOwnershipTransfer>)>;
 
 /// Decode one `{topic}/ownership` payload of either wire version into
-/// `(sender, chains)`; `None` for anything else.
+/// `(sender, chains)`; `None` for anything else. Both frame structs lead with
+/// the version `u8`, so the first payload byte dispatches the layout — a v2
+/// frame is never trial-decoded under the v3 layout (whose per-hop trailing
+/// `Option` could misread lengths), and vice versa.
 fn decode_ownership_frame(payload: &[u8]) -> Option<(PeerId, OwnershipChains)> {
-    if let Ok(frame) =
-        crate::wire_compat::decode_bincode::<OwnershipSyncFrame>("OwnershipSyncFrame", payload)
-    {
-        if frame.version == OWNERSHIP_SYNC_FRAME_VERSION_V3 {
-            return Some((frame.sender, frame.chains));
+    match payload.first().copied()? {
+        OWNERSHIP_SYNC_FRAME_VERSION_V3 => {
+            let frame = crate::wire_compat::decode_bincode::<OwnershipSyncFrame>(
+                "OwnershipSyncFrame",
+                payload,
+            )
+            .ok()?;
+            // A proof roster entry with an `Unknown` role/state can never be
+            // re-encoded (`skip_serializing`); refuse the frame before its
+            // chains can merge into state that `save_task_list` or
+            // `encode_ownership_frames` would then fail on forever.
+            let frame = crate::wire_compat::reject_unknown("OwnershipSyncFrame", frame).ok()?;
+            Some((frame.sender, frame.chains))
         }
-    }
-    if let Ok(frame) =
-        crate::wire_compat::decode_bincode::<OwnershipSyncFrameV2>("OwnershipSyncFrameV2", payload)
-    {
-        if frame.version == OWNERSHIP_SYNC_FRAME_VERSION_V2 {
-            return Some((
+        OWNERSHIP_SYNC_FRAME_VERSION_V2 => {
+            let frame = crate::wire_compat::decode_bincode::<OwnershipSyncFrameV2>(
+                "OwnershipSyncFrameV2",
+                payload,
+            )
+            .ok()?;
+            Some((
                 frame.sender,
                 frame
                     .chains
@@ -209,10 +221,17 @@ fn decode_ownership_frame(payload: &[u8]) -> Option<(PeerId, OwnershipChains)> {
                         (tid, chain.into_iter().map(transfer_from_wire_v2).collect())
                     })
                     .collect(),
-            ));
+            ))
         }
+        v if v > OWNERSHIP_SYNC_FRAME_VERSION_V3 => {
+            // A future wire version from a newer peer: count and log it like
+            // the v4 group decoders, instead of dropping it silently.
+            let _ =
+                crate::wire_compat::note_unknown("OwnershipSyncFrame", format!("wire version {v}"));
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 const STATE_REQUEST_RETRY_SECS: [u64; 4] = [1, 5, 15, 30];
@@ -2349,6 +2368,119 @@ mod tests {
         assert_eq!(
             decoded, expected,
             "both chains round-trip bit-exactly, membership proof included"
+        );
+
+        // An unknown leading version byte is ignored without trial decoding.
+        let mut bad_version = frames[0].clone();
+        bad_version[0] = 9;
+        assert!(decode_ownership_frame(&bad_version).is_none());
+        assert!(decode_ownership_frame(&[]).is_none());
+    }
+
+    /// A v3 frame whose proof roster carries a variant index this node does
+    /// not know must be refused at decode. `serde(other)` would seat
+    /// `GroupRole::Unknown` — which `skip_serializing` makes permanently
+    /// un-re-encodable, so letting it merge would brick the JSON sidecar save
+    /// and every later ownership frame encode.
+    #[test]
+    fn v3_frame_smuggling_an_unknown_roster_variant_is_refused() {
+        use serde::Serialize;
+        use std::collections::BTreeMap;
+
+        let g = crate::crdt::provenance::test_support::proven_group();
+
+        // Exact v3 wire layout, with the roster-entry enums widened by one
+        // future variant so index 5 (one past Guest) can be encoded.
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum RoleMirror {
+            Owner,
+            Admin,
+            Moderator,
+            Member,
+            Guest,
+            Future,
+        }
+        #[derive(Serialize)]
+        enum StateMirror {
+            Active,
+        }
+        #[derive(Serialize)]
+        struct EntryMirror {
+            role: RoleMirror,
+            state: StateMirror,
+            treekem_key_package_hash: Option<String>,
+            certificate_digest: Option<String>,
+        }
+        #[derive(Serialize)]
+        struct ProofMirror {
+            topic: String,
+            genesis: crate::groups::GroupGenesis,
+            commit: crate::groups::GroupStateCommit,
+            roster: BTreeMap<String, EntryMirror>,
+        }
+        #[derive(Serialize)]
+        struct TransferMirror {
+            seq: u64,
+            prev_hash: [u8; 32],
+            from_agent: AgentId,
+            to_agent: AgentId,
+            transferred_at_ms: u64,
+            signer_public_key: Vec<u8>,
+            signature: Vec<u8>,
+            membership_proof: Option<ProofMirror>,
+        }
+        #[derive(Serialize)]
+        struct FrameMirror {
+            version: u8,
+            sender: PeerId,
+            chains: Vec<(TaskId, Vec<TransferMirror>)>,
+        }
+
+        let frame_with_role = |role: RoleMirror| {
+            let mut roster = BTreeMap::new();
+            roster.insert(
+                "ab".repeat(32),
+                EntryMirror {
+                    role,
+                    state: StateMirror::Active,
+                    treekem_key_package_hash: None,
+                    certificate_digest: None,
+                },
+            );
+            bincode::serialize(&FrameMirror {
+                version: OWNERSHIP_SYNC_FRAME_VERSION_V3,
+                sender: PeerId::new([7u8; 32]),
+                chains: vec![(
+                    TaskId::from_bytes([1u8; 32]),
+                    vec![TransferMirror {
+                        seq: 1,
+                        prev_hash: [0u8; 32],
+                        from_agent: g.id_a,
+                        to_agent: g.id_b,
+                        transferred_at_ms: 1_000,
+                        signer_public_key: vec![1, 2, 3],
+                        signature: vec![4, 5, 6],
+                        membership_proof: Some(ProofMirror {
+                            topic: g.topic.clone(),
+                            genesis: g.genesis.clone(),
+                            commit: g.proof.commit.clone(),
+                            roster,
+                        }),
+                    }],
+                )],
+            })
+            .unwrap()
+        };
+
+        // Control: the identical layout with a known variant index decodes.
+        assert!(
+            decode_ownership_frame(&frame_with_role(RoleMirror::Member)).is_some(),
+            "mirror layout must match the real v3 wire layout"
+        );
+        assert!(
+            decode_ownership_frame(&frame_with_role(RoleMirror::Future)).is_none(),
+            "an unknown roster variant must refuse the whole frame"
         );
     }
 
