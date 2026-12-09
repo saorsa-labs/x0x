@@ -744,7 +744,7 @@ It's a palindrome. No direction — just as messages in a gossip network have no
 
 MIT OR Apache-2.0
 
-Copyright (c) 2025 Saorsa Labs Ltd.
+Copyright (c) 2025 Saorsa Labs Ltd
 
 ## Built by
 
