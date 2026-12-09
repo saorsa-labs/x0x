@@ -206,14 +206,79 @@ pub(crate) fn is_process_alive(pid: u32) -> bool {
     }
     // SAFETY: `kill(pid, 0)` performs an existence/permission check without sending a signal.
     let rc = unsafe { libc::kill(raw_pid, 0) };
-    if rc == 0 {
-        return true;
+    let owned = rc == 0;
+    let exists = owned || matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
+    if !exists {
+        return false;
     }
-    matches!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM))
+    !is_process_zombie_or_gone(pid, raw_pid, owned)
 }
 
 #[cfg(not(unix))]
 pub(crate) fn is_process_alive(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_proc_stat_state(stat: &[u8]) -> Option<u8> {
+    // `(comm)` may contain spaces, newlines, non-UTF-8 bytes, or `)`; later fields are
+    // single-letter state and decimal numbers, so the rightmost `)` always ends `(comm)`.
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let after = stat.get(close + 1..)?.strip_prefix(b" ")?;
+    let &state = after.first()?;
+    if !state.is_ascii_alphabetic() {
+        return None;
+    }
+    match after.get(1) {
+        None | Some(b' ' | b'\n' | b'\t') => Some(state),
+        Some(_) => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_process_zombie_or_gone(pid: u32, _raw_pid: libc::pid_t, owned: bool) -> bool {
+    match std::fs::read(format!("/proc/{pid}/stat")) {
+        Ok(bytes) => matches!(
+            parse_linux_proc_stat_state(&bytes),
+            Some(b'Z' | b'X' | b'x')
+        ),
+        Err(err)
+            if owned
+                && (err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH)) =>
+        {
+            Path::new("/proc/self/stat").exists()
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_process_zombie_or_gone(_pid: u32, raw_pid: libc::pid_t, owned: bool) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return false;
+    };
+    // SAFETY: `info` is valid for `expected` bytes; `proc_pidinfo` writes only within `info`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if rc == expected {
+        // SAFETY: `proc_pidinfo` returned `size_of::<proc_bsdinfo>()`, fully initializing `info`.
+        let info = unsafe { info.assume_init() };
+        return info.pbi_status == libc::SZOMB;
+    }
+    owned && rc == 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn is_process_zombie_or_gone(_pid: u32, _raw_pid: libc::pid_t, _owned: bool) -> bool {
     false
 }
 
@@ -427,5 +492,106 @@ mod tests {
 
         let status = orphan.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn parse_linux_proc_stat_state_handles_spaces_parens_and_malformed_lines() {
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (sleep) Z 1 40 40 0 -1\n"),
+            Some(b'Z')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (sleep) X 1 40 40 0 -1\n"),
+            Some(b'X')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (sleep) x 1 40 40 0 -1\n"),
+            Some(b'x')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (llama server) S 1 42 42 0 -1\n"),
+            Some(b'S')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (weird (comm) )) Z 1 40 40\n"),
+            Some(b'Z')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (multi\nline) R 1 42 42\n"),
+            Some(b'R')
+        );
+        assert_eq!(
+            parse_linux_proc_stat_state(b"42 (\xff\xfe) Z 1 40\n"),
+            Some(b'Z')
+        );
+        assert_eq!(parse_linux_proc_stat_state(b"42 (unterminated Z 1"), None);
+        assert_eq!(parse_linux_proc_stat_state(b"42 (sleep)"), None);
+        assert_eq!(parse_linux_proc_stat_state(b"42 (sleep) "), None);
+        assert_eq!(parse_linux_proc_stat_state(b"42 (sleep)Z 1"), None);
+        assert_eq!(parse_linux_proc_stat_state(b"42 (sleep) ZZ 1"), None);
+        assert_eq!(parse_linux_proc_stat_state(b"42 (sleep) 1 2"), None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn zombie_process_is_reported_not_alive_and_reclaim_treats_it_as_stale() {
+        use std::io::Read;
+        use std::process::Stdio;
+
+        let dir = TempDir::new().unwrap();
+        let pidfile = dir.path().join("sidecar.pid");
+
+        let mut zombie = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let zombie_pid = zombie.id();
+
+        let mut sink = Vec::new();
+        zombie
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut sink)
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while is_process_alive(zombie_pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(
+            unsafe { libc::kill(zombie_pid as libc::pid_t, 0) },
+            0,
+            "expected unreaped zombie pid to still exist for kill(pid, 0)"
+        );
+        assert!(
+            !is_process_alive(zombie_pid),
+            "zombie process must be reported not alive"
+        );
+
+        write_pidfile(
+            &pidfile,
+            &SidecarPidRecord {
+                pid: zombie_pid,
+                exe_path: PathBuf::from("/opt/llama-server-b5000"),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reclaim_orphan(
+                &pidfile,
+                Path::new("/opt/llama-server-b5000"),
+                Duration::from_millis(100)
+            )
+            .unwrap(),
+            OrphanReclaimOutcome::RemovedStale
+        );
+        assert!(!pidfile.exists());
+
+        let status = zombie.wait().unwrap();
+        assert!(status.success());
     }
 }
