@@ -125,6 +125,7 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 | `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
 | `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
 | `/rider/dm/send` (`dm:send`), group-scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+| `/v1/models`, `/v1/chat/completions`, `/v1/messages`, `/v1/embeddings` (`infer:use`; 503 `inference_disabled` until a local backend is installed) | the `/v1` routes without `infer:use` (403 `missing_scope`) |
 
 Riders auto-refresh smoothly via `POST /rider/refresh` with fresh ML-DSA-65 v2 PoP signatures within immutable family ceilings; rotated-token reuse revokes the family (run `x0x harness renew <label>` to recover after a dropped refresh response), and peer riders can pause auto-refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).
 
