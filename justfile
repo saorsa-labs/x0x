@@ -223,6 +223,14 @@ convergence-soak RUNS="10":
 convergence-soak-quick:
     python3 tests/convergence/convergence_soak.py --runs 1
 
+# A0 idle-bandwidth baseline harness (full 20-node run, 10 min warm-up + 30 min window).
+a0-baseline OUT="target/a0-baseline.json":
+    python3 scripts/bandwidth_baseline_harness.py --out {{quote(OUT)}}
+
+# A0 idle-bandwidth baseline smoke run (4 nodes, ~45 s, CI-safe).
+a0-baseline-smoke OUT="target/a0-baseline-smoke.json":
+    python3 scripts/bandwidth_baseline_harness.py --smoke --out {{quote(OUT)}}
+
 # 40-round real-daemon soak test for bundled multi-harness comms, PoP refresh,
 # peer vetoes, TreeKEM secure/send, and rider security gates.
 harness-soak:

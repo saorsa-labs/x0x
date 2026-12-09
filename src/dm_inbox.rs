@@ -3015,7 +3015,13 @@ async fn publish_durable_ack_job(
     match routes.bus {
         AckBusRoute::OptedOut => {}
         AckBusRoute::SkippedDirectSent => dm.record_bus_ack_skipped_direct_sent(),
-        AckBusRoute::Published(reason) => dm.record_bus_ack_publish(reason),
+        AckBusRoute::Published(reason) => {
+            dm.record_bus_ack_publish(reason);
+            dm.record_dm_bus_local_sent(
+                crate::direct::DmBusPayloadKind::Ack,
+                u64::try_from(job.encoded.len()).unwrap_or(u64::MAX),
+            );
+        }
     }
     let gossip = routes.gossip;
     // #380 leaf-reverse-ACK fix (c): count gossip and Direct hedge outcomes
@@ -3671,7 +3677,14 @@ impl InboxPipeline {
             }
         };
 
-        if msg.payload.len() > MAX_ENVELOPE_BYTES {
+        let wire_len = msg.payload.len();
+        if wire_len > MAX_ENVELOPE_BYTES {
+            if ack_legacy_bus {
+                self.dm.record_dm_bus_wire_observed(
+                    crate::direct::DmBusWireKind::Undecodable,
+                    u64::try_from(wire_len).unwrap_or(u64::MAX),
+                );
+            }
             self.dm.record_incoming_decode_failed();
             return;
         }
@@ -3679,10 +3692,27 @@ impl InboxPipeline {
         let envelope = match DmEnvelope::from_wire_bytes(&msg.payload) {
             Ok(e) => e,
             Err(_) => {
+                if ack_legacy_bus {
+                    self.dm.record_dm_bus_wire_observed(
+                        crate::direct::DmBusWireKind::Undecodable,
+                        u64::try_from(wire_len).unwrap_or(u64::MAX),
+                    );
+                }
                 self.dm.record_incoming_decode_failed();
                 return;
             }
         };
+
+        if ack_legacy_bus {
+            let wire_kind = match &envelope.body {
+                DmBody::Payload(_) => crate::direct::DmBusWireKind::Payload,
+                DmBody::Ack(_) => crate::direct::DmBusWireKind::Ack,
+            };
+            self.dm.record_dm_bus_wire_observed(
+                wire_kind,
+                u64::try_from(wire_len).unwrap_or(u64::MAX),
+            );
+        }
 
         // ADR 0030 §2 receiver ceiling: an envelope above what this build
         // understands is dropped WITHOUT an ACK, so the sender times out
@@ -4043,6 +4073,12 @@ impl InboxPipeline {
                             .await;
                     }
                 }
+                if ack_legacy_bus {
+                    self.dm.record_dm_bus_local_received(
+                        crate::direct::DmBusPayloadKind::Ack,
+                        u64::try_from(wire_len).unwrap_or(u64::MAX),
+                    );
+                }
                 tracing::debug!(
                     acked = %hex::encode(ack.acks_request_id),
                     protocol_version = envelope.protocol_version,
@@ -4058,19 +4094,21 @@ impl InboxPipeline {
                 } else {
                     PayloadOrigin::Claim
                 };
-                self.handle_payload(
+                self.handle_payload_with_wire_len(
                     envelope,
                     payload,
                     sender_machine_id,
                     origin,
                     sender_pubkey,
                     ack_legacy_bus,
+                    wire_len,
                 )
                 .await;
             }
         }
     }
 
+    #[cfg(test)]
     async fn handle_payload(
         &self,
         envelope: DmEnvelope,
@@ -4079,6 +4117,29 @@ impl InboxPipeline {
         origin: PayloadOrigin,
         sender_pubkey: Vec<u8>,
         ack_legacy_bus: bool,
+    ) {
+        self.handle_payload_with_wire_len(
+            envelope,
+            payload,
+            sender_machine_id,
+            origin,
+            sender_pubkey,
+            ack_legacy_bus,
+            0,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handle_payload_with_wire_len(
+        &self,
+        envelope: DmEnvelope,
+        payload: DmPayload,
+        sender_machine_id: MachineId,
+        origin: PayloadOrigin,
+        sender_pubkey: Vec<u8>,
+        ack_legacy_bus: bool,
+        wire_len: usize,
     ) {
         let origin_authenticated = origin.authenticated();
         let sender_agent_id = AgentId(envelope.sender_agent_id);
@@ -4170,6 +4231,11 @@ impl InboxPipeline {
         if plaintext.request_id != envelope.request_id {
             self.dm.record_incoming_decode_failed();
             return;
+        }
+        if ack_legacy_bus {
+            let kind = crate::direct::classify_dm_bus_payload_kind(&plaintext.payload);
+            self.dm
+                .record_dm_bus_local_received(kind, u64::try_from(wire_len).unwrap_or(u64::MAX));
         }
         if matches!(origin, PayloadOrigin::FreshAttestation) {
             self.remember_resolved_origin(sender_agent_id, sender_machine_id)
@@ -5085,6 +5151,10 @@ impl InboxPipeline {
             let legacy = if ack_legacy_bus {
                 self.dm
                     .record_bus_ack_publish(crate::direct::AckBusHedgeReason::ArrivedOnBus);
+                self.dm.record_dm_bus_local_sent(
+                    crate::direct::DmBusPayloadKind::Ack,
+                    u64::try_from(encoded.len()).unwrap_or(u64::MAX),
+                );
                 self.pubsub
                     .publish(DM_BUS_TOPIC.to_string(), Bytes::from(encoded))
                     .await

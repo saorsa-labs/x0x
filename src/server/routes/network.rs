@@ -646,7 +646,30 @@ pub(in crate::server) async fn gossip_diagnostics(
             let pubsub_stages =
                 augment_pubsub_stage_diagnostics(state.agent.gossip_pubsub_stage_stats());
             let participation_snapshot = state.agent.gossip_participation();
-            let egress = state.agent.gossip_egress_diagnostics().unwrap_or_default();
+            let mut extra_topic_names = state.agent.known_gossip_topic_names().await;
+            {
+                let insert_topic = |map: &mut std::collections::HashMap<String, String>,
+                                    name: String| {
+                    let hex8 =
+                        saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).to_string();
+                    map.entry(hex8).or_insert(name);
+                };
+                let dir_cache = state.directory_cache.read().await;
+                for card in dir_cache.iter_all() {
+                    let prefix = &card.group_id[..16.min(card.group_id.len())];
+                    insert_topic(&mut extra_topic_names, format!("x0x.group.{prefix}.card"));
+                    insert_topic(&mut extra_topic_names, format!("x0x.group.{prefix}.meta"));
+                    insert_topic(
+                        &mut extra_topic_names,
+                        format!("x0x.groups.public.{}", card.group_id),
+                    );
+                }
+            }
+            let egress = state
+                .agent
+                .gossip_egress_diagnostics_with_extra_names(&extra_topic_names)
+                .await
+                .unwrap_or_default();
             let (agents, machines, users) = state.agent.discovery_cache_entry_counts().await;
             let identity_authority = state.agent.identity_authority_diagnostics().await;
             (
@@ -727,6 +750,7 @@ pub(in crate::server) async fn gossip_diagnostics(
                         .map_or(x0x::gossip::ParticipationMode::Leaf, |p| p.mode),
                     std::time::Instant::now(),
                 ),
+                "dm_bus_payload_kinds": state.agent.direct_messaging().dm_bus_payload_kinds_snapshot(),
                 })),
             )
         }
@@ -1651,6 +1675,7 @@ pub(in crate::server) async fn dm_diagnostics(
             .capability_store()
             .prefiltered_stale_adverts(),
         "per_peer_digest": digest,
+        "dm_bus_payload_kinds": state.agent.direct_messaging().dm_bus_payload_kinds_snapshot(),
     });
     if let Some(stages) = last_durable_send {
         body["last_durable_send"] = stages.to_export_json();

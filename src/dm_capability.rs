@@ -1279,6 +1279,15 @@ impl CapabilityStore {
             .unwrap_or_default()
     }
 
+    /// Agent IDs currently held in the capability store (diagnostic).
+    #[must_use]
+    pub fn agent_ids(&self) -> Vec<AgentId> {
+        self.inner
+            .lock()
+            .map(|g| g.adverts.keys().copied().map(AgentId).collect())
+            .unwrap_or_default()
+    }
+
     /// True if empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0

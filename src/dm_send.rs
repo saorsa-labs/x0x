@@ -268,6 +268,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
         DM_PROTOCOL_V1
     };
 
+    let payload_kind = crate::direct::classify_dm_bus_payload_kind(&payload);
     // #1109: a durable receipt names the bytes it proves delivered.
     let payload_digest: Option<[u8; 32]> =
         (protocol_version >= DM_PROTOCOL_DURABLE_ACK).then(|| blake3::hash(&payload).into());
@@ -439,6 +440,10 @@ pub(crate) async fn send_via_gossip_with_provenance(
                 } else {
                     crate::direct::BusFallbackReason::PrimaryPublishFailed
                 });
+                diagnostics.record_dm_bus_local_sent(
+                    payload_kind,
+                    u64::try_from(wire.len()).unwrap_or(u64::MAX),
+                );
             }
             attempt_tracker.switch(StageTracker::PUBLISH);
             let bus_topic_id = saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes());
