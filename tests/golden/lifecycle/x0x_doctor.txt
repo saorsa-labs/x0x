@@ -1,0 +1,10 @@
+Pre-flight diagnostics. [dev]
+
+Usage: x0x doctor [OPTIONS]
+
+Options:
+      --bundle [<BUNDLE>]  Write a redacted diagnostic bundle (owner-local, #1354) to this file. Optional value; a bare --bundle writes ./x0x-doctor-bundle-<unix-secs>.json. The file must not exist yet (an existing file or symlink is refused)
+      --name <INSTANCE>    Named instance to target (reads port + token from that instance's data dir)
+      --api <API>          Daemon API address override, `host:port` or a full URL (default: auto-detect). Pair with `X0X_API_TOKEN` when the target daemon's token is not in the local data dir
+      --json               Output as JSON
+  -h, --help               Print help

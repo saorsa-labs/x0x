@@ -5329,7 +5329,7 @@ mod tests {
     /// A wrapper script in the exact shape `x0x autostart` generates, with
     /// the version / policy / executable / argument lines the readback
     /// verifies. The template lands in stacked PR #1612
-    /// (`src/cli/commands/windows-wrapper.ps1`), whose daemon-side test
+    /// (`src/lifecycle/windows-wrapper.ps1`), whose daemon-side test
     /// cross-pins the rendered template against this readback.
     fn windows_wrapper_script(version: &str, executable: &str, arguments: &str) -> String {
         format!(

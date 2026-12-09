@@ -1669,7 +1669,7 @@ The platform parts are:
 - The failed-upgrade hold and the startup stale-record cleanup also run on
   Windows.
 
-The generated wrapper (`src/cli/commands/windows-wrapper.ps1`, template
+The generated wrapper (`src/lifecycle/windows-wrapper.ps1`, template
 version 2) restarts `x0xd` after exit 100 and after exit 75. Exit 75
 (`EX_TEMPFAIL`) follows a failed flush that restored the old binary. The
 wrapper propagates every other exit status. The readback accepts only
