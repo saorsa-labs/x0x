@@ -1437,7 +1437,9 @@ An overrun error starts with `shutdown flush exceeded its fixed deadline`
 and appends one line naming the phase, awake seconds, and suspended seconds
 (`boot_elapsed - awake_elapsed`, saturating), with the `: host suspended`
 marker when awake time stayed below the budget and suspended time was at
-least 1 s. On macOS, arming a flush spawns `/usr/bin/caffeinate -i -w <pid>`
+least 1 s. On Windows, `Instant` may count time spent suspended as awake
+time, so the suspend retry is only certain on macOS and Linux. On macOS,
+arming a flush spawns `/usr/bin/caffeinate -i -w <pid>`
 as a best-effort child (spawn failures are warned and ignored) so the host
 does not idle-sleep during the flush window. A follow-up issue proposes
 making the budget operator-configurable — the public config surface needs

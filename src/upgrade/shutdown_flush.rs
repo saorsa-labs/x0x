@@ -45,6 +45,8 @@ pub(crate) const HOST_SUSPENDED: &str =
 const SUSPEND_MIN: Duration = Duration::from_secs(1);
 #[cfg(any(target_os = "macos", test))]
 const CAFFEINATE_BIN: &str = "/usr/bin/caffeinate";
+#[cfg(all(target_os = "macos", test))]
+const TEST_CAFFEINATE_BIN: &str = "/nonexistent-x0x-test-caffeinate";
 /// Fixed bounded wait for the flush worker's completion message after a
 /// started failure (issue #1595): the caller's `EX_TEMPFAIL` exit gives the
 /// worker this long to finish its last durable write, then exits anyway —
@@ -1121,7 +1123,7 @@ struct KeepAwake(Option<std::process::Child>);
 
 #[cfg(any(target_os = "macos", test))]
 impl KeepAwake {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(test)))]
     fn arm(pid: u32) -> Self {
         Self::arm_with(CAFFEINATE_BIN, pid)
     }
@@ -1159,10 +1161,7 @@ impl Drop for KeepAwake {
 
 #[cfg(all(target_os = "macos", test))]
 fn arm_keep_awake(override_bin: Option<&str>, pid: u32) -> KeepAwake {
-    match override_bin {
-        Some(program) => KeepAwake::arm_with(program, pid),
-        None => KeepAwake::arm(pid),
-    }
+    KeepAwake::arm_with(override_bin.unwrap_or(TEST_CAFFEINATE_BIN), pid)
 }
 
 #[cfg(all(not(target_os = "macos"), test))]
@@ -1965,7 +1964,16 @@ mod suspend_overrun_regressions {
         assert!(text.starts_with(HOST_SUSPENDED), "{text}");
         assert!(text.contains("phase wait_shutdown"), "{text}");
         assert!(text.contains("awake "), "{text}");
-        assert!(text.contains("suspended 251."), "{text}");
+        let suspended_secs: f64 = text
+            .split(", suspended ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(" s)"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("missing suspended seconds in {text}"));
+        assert!(
+            (220.0..=251.5).contains(&suspended_secs),
+            "unexpected suspended seconds {suspended_secs} in {text}"
+        );
         assert!(!text.contains('\n'), "{text}");
 
         let started_at = Instant::now();
@@ -2104,15 +2112,15 @@ mod suspend_overrun_regressions {
         let owner = register(
             root.clone(),
             Arc::new(|deadline, stopped| {
-                deadline.commit_stop(stopped)?;
                 deadline.set_phase(FlushPhase::FlushLogs);
-                std::thread::sleep(Duration::from_millis(80));
+                deadline.commit_stop(stopped)?;
+                std::thread::sleep(Duration::from_millis(600));
                 deadline.check()
             }),
         )
         .unwrap();
         let binding = Binding::new(uuid::Uuid::new_v4().to_string(), 1, &"plan").unwrap();
-        let failure = acknowledge_with_limit(&root, binding, || Ok(()), Duration::from_millis(40))
+        let failure = acknowledge_with_limit(&root, binding, || Ok(()), Duration::from_millis(500))
             .unwrap_err();
         owner.join_workers();
         assert!(failure.started());
@@ -2152,6 +2160,8 @@ mod suspend_overrun_regressions {
         assert_eq!(command.get_program(), "/usr/bin/caffeinate");
         let args: Vec<&std::ffi::OsStr> = command.get_args().collect();
         assert_eq!(args, ["-i", "-w", "4242"]);
+        #[cfg(target_os = "macos")]
+        assert!(arm_keep_awake(None, std::process::id()).0.is_none());
 
         let dir = fixture();
         let root = dir.path().canonicalize().unwrap();

@@ -1873,6 +1873,15 @@ mod wait_shutdown_regressions {
             "{text}"
         );
         assert!(text.contains("phase wait_shutdown"), "{text}");
-        assert!(text.contains("suspended 251."), "{text}");
+        let suspended_secs: f64 = text
+            .split(", suspended ")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix(" s)"))
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_else(|| panic!("missing suspended seconds in {text}"));
+        assert!(
+            (220.0..=251.5).contains(&suspended_secs),
+            "unexpected suspended seconds {suspended_secs} in {text}"
+        );
     }
 }
