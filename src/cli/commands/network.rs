@@ -264,7 +264,7 @@ fn dm_diagnostics_path(agent: Option<&str>) -> Result<String> {
     match agent {
         None => Ok("/diagnostics/dm".to_string()),
         Some(agent) => {
-            let bytes = crate::dm_digest_diagnostics::parse_agent_filter(agent)
+            let bytes = x0x_api::dm_digest_diagnostics::parse_agent_filter(agent)
                 .map_err(anyhow::Error::msg)?;
             Ok(format!("/diagnostics/dm?agent={}", hex::encode(bytes)))
         }

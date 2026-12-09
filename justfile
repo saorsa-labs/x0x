@@ -17,7 +17,7 @@ fmt-check:
     cargo fmt --all -- --check
 
 lint:
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
     python3 scripts/dev/test-isolated.py nextest --all-features --workspace --
@@ -76,7 +76,7 @@ build-release:
     cargo build --release --features jemalloc,profile-heap,voice
 
 doc:
-    cargo doc --all-features --no-deps
+    cargo doc --workspace --all-features --no-deps
 
 clean:
     cargo clean

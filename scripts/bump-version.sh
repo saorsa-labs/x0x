@@ -71,17 +71,44 @@ if json.loads(updated) != card:
     raise SystemExit("Cannot safely update agent card top-level version")
 
 replacements = {path: updated}
-for filename, pattern, replacement in [
-    ("Cargo.toml", r'(?m)^version = "[^"\n]*"', f'version = "{version}"'),
-    ("SKILL.md", r'(?m)^version:\s[^\n]*', f'version: {version}'),
-]:
-    path = Path(filename)
-    updated, count = re.subn(
-        pattern, lambda _: replacement, path.read_bytes().decode("utf-8"), count=1
-    )
-    if count != 1:
-        raise SystemExit(f"Cannot safely update version in {filename}")
-    replacements[path] = updated
+def bump_cargo_version(text, version):
+    for section in (r"\[workspace\.package\]", r"\[package\]"):
+        match = re.search(rf"(?ms)^({section}\n)(.*?)(?=^\[|\Z)", text)
+        if not match:
+            continue
+        body, count = re.subn(
+            r'(?m)^version = "[^"\n]*"',
+            lambda _: f'version = "{version}"',
+            match.group(2),
+            count=1,
+        )
+        if count == 1:
+            return text[:match.start(2)] + body + text[match.end(2):], 1
+    return text, 0
+
+cargo_path = Path("Cargo.toml")
+updated, count = bump_cargo_version(cargo_path.read_bytes().decode("utf-8"), version)
+if count != 1:
+    raise SystemExit("Cannot safely update version in Cargo.toml")
+pin_pattern = r'(\{\s*path\s*=\s*"(?:\.\./|crates/)[^"]+"\s*,\s*version\s*=\s*"=)[^"]+(")'
+replacements[cargo_path] = re.sub(pin_pattern, rf"\g<1>{version}\g<2>", updated)
+
+skill_path = Path("SKILL.md")
+updated, count = re.subn(
+    r'(?m)^version:\s[^\n]*',
+    lambda _: f'version: {version}',
+    skill_path.read_bytes().decode("utf-8"),
+    count=1,
+)
+if count != 1:
+    raise SystemExit("Cannot safely update version in SKILL.md")
+replacements[skill_path] = updated
+
+for crate_manifest in sorted(Path("crates").glob("*/Cargo.toml")):
+    crate_text = crate_manifest.read_bytes().decode("utf-8")
+    patched = re.sub(pin_pattern, rf"\g<1>{version}\g<2>", crate_text)
+    if patched != crate_text:
+        replacements[crate_manifest] = patched
 
 for path, updated in replacements.items():
     path.write_bytes(updated.encode("utf-8"))

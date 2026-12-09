@@ -230,7 +230,7 @@ pub mod connect;
 pub mod exec;
 
 /// The x0x Constitution — The Four Laws of Intelligent Coexistence — embedded at compile time.
-pub mod constitution;
+pub use x0x_api::constitution;
 
 /// Owner singleton and self-profile persistence (ADR-0036).
 pub mod profile;
@@ -239,7 +239,7 @@ pub mod profile;
 pub mod logging;
 
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
-pub mod api;
+pub use x0x_api::api;
 
 /// CLI infrastructure and command implementations.
 pub mod cli;

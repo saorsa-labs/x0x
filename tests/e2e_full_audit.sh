@@ -14,7 +14,7 @@ TS=$(date +%Y%m%d_%H%M%S)_$$
 PROOF_TOKEN="full-audit-$TS"
 ENDPOINT_COUNT=$(python3 - <<'PY'
 import re, pathlib
-text = pathlib.Path('src/api/mod.rs').read_text()
+text = pathlib.Path('crates/x0x-api/src/api/mod.rs').read_text()
 print(len(re.findall(r'path:\s*"', text)))
 PY
 )

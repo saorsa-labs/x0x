@@ -15,7 +15,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use x0x::api::{self, EndpointDef, Method};
+use x0x_api::api::{self, EndpointDef, Method};
 
 const DEFAULT_GUI: &str = "src/gui/x0x-gui.html";
 const DEFAULT_WHITELIST: &str = "src/gui/coverage-whitelist.txt";

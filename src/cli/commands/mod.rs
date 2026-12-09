@@ -38,8 +38,8 @@ pub mod ws;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-use crate::api;
 use serde::Serialize;
+use x0x_api::api;
 
 /// JSON shape of one endpoint in `routes --json`.
 ///

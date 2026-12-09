@@ -8,17 +8,7 @@ use std::time::{Duration, Instant};
 /// Maximum distinct retained agents in the default diagnostic listing.
 pub const MAX_PER_PEER_ROWS: usize = 512;
 
-/// Parse the exact-agent diagnostic filter without allocating from input length.
-///
-/// # Errors
-/// Returns an error unless the input is exactly 32 bytes of hexadecimal.
-pub fn parse_agent_filter(value: &str) -> Result<[u8; 32], &'static str> {
-    let mut bytes = [0; 32];
-    if value.len() != 64 || hex::decode_to_slice(value, &mut bytes).is_err() {
-        return Err("agent must be exactly 64 hexadecimal characters (32 bytes)");
-    }
-    Ok(bytes)
-}
+pub use x0x_api::dm_digest_diagnostics::parse_agent_filter;
 
 pub(crate) fn select_key(keys: &mut BTreeSet<[u8; 32]>, key: [u8; 32], filter: Option<[u8; 32]>) {
     if filter.is_some_and(|wanted| wanted != key) || keys.contains(&key) {

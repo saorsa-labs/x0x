@@ -102,12 +102,12 @@ jobs:
             ${{ runner.os }}-target-clippy-
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       # W3-H idle-step code is behind `tokio_unstable`. The plain clippy
       # above does not build it (#1245, #1654).
       - name: Run clippy under tokio_unstable
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
         env:
           RUSTFLAGS: --cfg tokio_unstable
 
@@ -217,7 +217,7 @@ jobs:
           X0X_ISOLATION_ROLE: hosted-lib
           X0X_RUNTIME_TIMEOUT_SECONDS: 2400
         run: >-
-          bash scripts/ci/nextest-isolated.sh --locked --all-features --lib --cargo-profile ci-hosted --
+          bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib --cargo-profile ci-hosted --
           --no-tests=fail --no-fail-fast
           -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
 
@@ -329,7 +329,12 @@ jobs:
       - name: Build documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps
+
+      - name: Verify x0x-api crate packaging
+        run: |
+          cargo package --list -p x0x-api --locked | grep -qx 'CONSTITUTION.md'
+          cargo package -p x0x-api --locked
 
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite

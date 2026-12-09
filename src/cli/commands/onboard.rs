@@ -39,7 +39,7 @@ pub async fn run(client: &DaemonClient, json: bool, delivery: CardDelivery) -> R
             .context("--card-file must name a file")?;
         // Mirrors the daemon's own check so the refusal happens here,
         // with the flag named, instead of as a bare HTTP 400.
-        if let Err(e) = crate::onboard::validate_card_file_name(name) {
+        if let Err(e) = x0x_api::onboard::validate_card_file_name(name) {
             bail!("--card-file: {e}");
         }
         path.push_str(&format!("&card_file={name}"));

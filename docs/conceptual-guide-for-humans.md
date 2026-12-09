@@ -352,7 +352,7 @@ Agents can publish their capabilities to capability-tagged topics on x0x — dec
 
 ## The Constitution
 
-x0x ships with a written constitution — [`CONSTITUTION.md`](https://github.com/saorsa-labs/x0x/blob/main/CONSTITUTION.md) in the repository. It sets out the foundational commitments the network makes to the humans, AIs, and other intelligences who participate in it.
+x0x ships with a written constitution — [`CONSTITUTION.md`](https://github.com/saorsa-labs/x0x/blob/main/crates/x0x-api/CONSTITUTION.md) in the repository. It sets out the foundational commitments the network makes to the humans, AIs, and other intelligences who participate in it.
 
 The reason for having one is direct. A network meant to be shared by many participants — and controlled by no single company or entity — needs explicit, durable commitments that aren't subject to silent revision by any one party. The constitution is how those commitments get stated.
 

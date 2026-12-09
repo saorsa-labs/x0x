@@ -1,0 +1,17 @@
+[package]
+name = "x0x-api"
+version.workspace = true
+edition = "2021"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "Shared REST API registry, constants, and pure validators for x0x"
+repository = "https://github.com/saorsa-labs/x0x"
+homepage = "https://saorsalabs.com"
+documentation = "https://docs.rs/x0x-api"
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+
+[dependencies]
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0"
