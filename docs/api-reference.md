@@ -1228,6 +1228,25 @@ A token minted with no `scopes` lists `"scopes": []`.
   `min(cert expiry, token expiry)` — a longer `not_after` answers
   `400` with the bound named.
 
+#### Local harness wake supervisor (`/owner/harnesses`)
+
+| Method | Endpoint | CLI | Purpose |
+|---|---|---|---|
+| GET | `/owner/harnesses` | `x0x harness list` | List local harnesses registered with the bundled wake supervisor |
+| POST | `/owner/harnesses` | `x0x harness enrol <LABEL>`, `x0x harness foreign-wake <LABEL> <text-only\|off>` | Register or update a local harness in the bundled wake supervisor |
+| DELETE | `/owner/harnesses/:label` | `x0x harness remove <LABEL>` | Unregister a local harness from the bundled wake supervisor |
+
+All three routes are durable-owner only (`403` for session and rider tokens).
+
+Each harness entry on `POST /owner/harnesses` (and in `GET /owner/harnesses`) accepts two cross-user wake controls, both off by default:
+
+- `allow_foreign_wake` (boolean, default `false`) — master switch that allows mentions from another user's agent to trigger headless auto-wake (`x0x harness enrol <LABEL> --allow-foreign-wake`).
+- `foreign_wake_profile` (`"off"` or `"text_only"`, default `"off"`) — per-harness foreign wake profile (`x0x harness enrol <LABEL> --foreign-wake-profile <off|text-only>`, or updated after enrolment via `x0x harness foreign-wake <LABEL> <text-only|off>`).
+
+Cross-user headless auto-wake runs only when `auto_wake`, `allow_foreign_wake`, and `foreign_wake_profile == "text_only"` are all set. Setting `text-only` while `allow_foreign_wake` is `false` prints a CLI warning because foreign wakes remain disabled.
+
+Only CLIs with verified tools-off flags can run foreign text-only wakes (`claude`); other CLIs fail closed without spawning and record `foreign_wake_unsupported` in `last_wake_error`. For `claude`, the supervisor runs the child in an empty `0700` temporary working directory with a scrubbed environment and passes `--safe-mode --setting-sources "" --tools "" --strict-mcp-config --disable-slash-commands --no-session-persistence --permission-mode plan` before `-p`. Untrusted message bodies are fenced in `<untrusted_message>...</untrusted_message>` with `<` and `>` escaped. Every foreign wake attempt or refusal emits one `x0x::harness::audit` tracing event with the harness label, sender id, profile, flags, and outcome, and never logs message bodies or replies.
+
 ### Owner recovery of a group (ADR 0110 §4b(1))
 
 | Method | Endpoint | CLI | Purpose |
