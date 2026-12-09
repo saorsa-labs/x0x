@@ -739,7 +739,7 @@
     "method": "POST",
     "path": "/owner/riders",
     "cli_name": "owner riders issue",
-    "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
+    "description": "Mint a scoped rider token for a registered rider-mode sub-agent (ADR-0039; scopes is a string list, default empty; defined scopes: gui:show, scratch:read, scratch:read_write, inbox:read, dm:read, dm:send, tasks:read, tasks:write, files:read, files:write, infer:use; the required harness-signed delegation is supplied via --delegation-payload-b64/--delegation-signature)",
     "category": "identity",
     "request": {
       "fields": [
