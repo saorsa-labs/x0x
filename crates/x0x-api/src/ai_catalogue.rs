@@ -4,13 +4,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-/// Supported schema version for [`ModelCatalogue`] and [`ModelsLock`].
+/// Supported schema version for [`ModelCatalogue`].
 pub const MODEL_CATALOGUE_SCHEMA: u32 = 1;
 
 /// Supported schema version for [`ModelsLock`].
 pub const MODELS_LOCK_SCHEMA: u32 = 1;
 
 const MAX_MODEL_ID_LEN: usize = 64;
+const MAX_MODEL_FILE_LEN: usize = 255;
 const REVISION_HEX_LEN: usize = 40;
 const SHA256_HEX_LEN: usize = 64;
 
@@ -67,8 +68,8 @@ pub enum CatalogueError {
     /// Two entries share the same model id.
     #[error("duplicate model id: {0}")]
     DuplicateId(String),
-    /// Model id violates `[a-z0-9._-]{1,64}`.
-    #[error("invalid model id {0:?}: must match [a-z0-9._-]{{1,64}}")]
+    /// Model id violates `[a-z0-9][a-z0-9._-]{0,63}`.
+    #[error("invalid model id {0:?}: must match [a-z0-9][a-z0-9._-]{{0,63}}")]
     InvalidId(String),
     /// Revision is not 40 lowercase hex characters.
     #[error("invalid revision {0:?}: must be 40 lowercase hexadecimal characters")]
@@ -85,8 +86,11 @@ pub enum CatalogueError {
     /// Repository does not match `owner/name` of `[A-Za-z0-9._-]`.
     #[error("invalid repo {0:?}: must be owner/name using [A-Za-z0-9._-]")]
     InvalidRepo(String),
-    /// File path is empty, absolute, traverses `..`, contains `\` or NUL, or is not `.gguf`.
-    #[error("invalid file path {0:?}: must be a relative .gguf path without '..', '\\\\' or NUL")]
+    /// File path is empty, over 255 bytes, absolute, contains `:`, `\`, control characters,
+    /// empty/`.`/`..` segments, or is not `.gguf`.
+    #[error(
+        "invalid file path {0:?}: must be a relative .gguf path <= 255 bytes without ':', '\\\\', control chars, or empty/'.'/'..' segments"
+    )]
     InvalidFile(String),
     /// Licence string is empty or blank.
     #[error("empty licence for model {id:?}")]
@@ -100,7 +104,7 @@ pub enum CatalogueError {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogueEntry {
-    /// Stable local identifier matching `[a-z0-9._-]{1,64}`.
+    /// Stable local identifier matching `[a-z0-9][a-z0-9._-]{0,63}`.
     pub id: String,
     /// Recommended memory tier.
     pub tier: MemoryTier,
@@ -180,7 +184,7 @@ impl ModelCatalogue {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LockedModel {
-    /// Stable local identifier matching `[a-z0-9._-]{1,64}`.
+    /// Stable local identifier matching `[a-z0-9][a-z0-9._-]{0,63}`.
     pub id: String,
     /// Exact 64-character lowercase hex SHA-256 digest of the artifact.
     pub sha256: String,
@@ -298,8 +302,12 @@ fn validate_model_fields(
 }
 
 fn validate_id(id: &str) -> Result<(), CatalogueError> {
-    if id.is_empty()
-        || id.len() > MAX_MODEL_ID_LEN
+    let Some(&first) = id.as_bytes().first() else {
+        return Err(CatalogueError::InvalidId(id.to_string()));
+    };
+    if id.len() > MAX_MODEL_ID_LEN
+        || !(first.is_ascii_lowercase() || first.is_ascii_digit())
+        || id.bytes().all(|b| b == b'.')
         || !id.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
         })
@@ -340,13 +348,18 @@ fn is_repo_segment(segment: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-fn validate_file(file: &str) -> Result<(), CatalogueError> {
+pub(crate) fn validate_file(file: &str) -> Result<(), CatalogueError> {
     if file.is_empty()
+        || file.len() > MAX_MODEL_FILE_LEN
         || file.starts_with('/')
         || Path::new(file).is_absolute()
         || file.contains("..")
         || file.contains('\\')
-        || file.contains('\0')
+        || file.contains(':')
+        || file.chars().any(char::is_control)
+        || file
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
         || !file.ends_with(".gguf")
         || file == ".gguf"
         || file.ends_with("/.gguf")
@@ -479,17 +492,29 @@ mod tests {
         ok_cat.entries[0].id = max_len_id;
         assert!(ok_cat.validate().is_ok());
 
+        ok_cat.entries[0].id = "0model.v1_a-b".to_string();
+        assert!(ok_cat.validate().is_ok());
+
         for bad in [
             "".to_string(),
             "a".repeat(65),
+            ".".to_string(),
+            "..".to_string(),
+            "...".to_string(),
+            ".hidden".to_string(),
+            "-leading-dash".to_string(),
+            "_leading-underscore".to_string(),
             "Uppercase".to_string(),
             "has space".to_string(),
             "slash/id".to_string(),
             "bang!".to_string(),
         ] {
             let mut cat = sample_catalogue();
-            cat.entries[0].id = bad;
-            assert!(matches!(cat.validate(), Err(CatalogueError::InvalidId(_))));
+            cat.entries[0].id = bad.clone();
+            assert!(
+                matches!(cat.validate(), Err(CatalogueError::InvalidId(_))),
+                "expected id {bad:?} to be rejected"
+            );
         }
     }
 
@@ -552,21 +577,40 @@ mod tests {
             );
         }
 
-        for bad_file in [
-            "",
-            "/etc/model.gguf",
-            "../model.gguf",
-            "a/../model.gguf",
-            "foo..bar.gguf",
-            "dir\\model.gguf",
-            "model\0.gguf",
-            "model.bin",
-            "model.GGUF",
-            ".gguf",
-            "sub/.gguf",
-        ] {
+        let max_len_file = format!("{}.gguf", "a".repeat(250));
+        assert_eq!(max_len_file.len(), 255);
+        let mut ok_file_cat = sample_catalogue();
+        ok_file_cat.entries[0].file = max_len_file;
+        assert!(ok_file_cat.validate().is_ok());
+
+        let over_len_file = format!("{}.gguf", "a".repeat(251));
+        assert_eq!(over_len_file.len(), 256);
+
+        let bad_files = [
+            "".to_string(),
+            "/etc/model.gguf".to_string(),
+            "../model.gguf".to_string(),
+            "a/../model.gguf".to_string(),
+            "foo..bar.gguf".to_string(),
+            "dir\\model.gguf".to_string(),
+            "model\0.gguf".to_string(),
+            "model\n.gguf".to_string(),
+            "model\t.gguf".to_string(),
+            "model\x1f.gguf".to_string(),
+            "C:evil.gguf".to_string(),
+            "sub/a:b.gguf".to_string(),
+            "./model.gguf".to_string(),
+            "a/./model.gguf".to_string(),
+            "a//model.gguf".to_string(),
+            over_len_file,
+            "model.bin".to_string(),
+            "model.GGUF".to_string(),
+            ".gguf".to_string(),
+            "sub/.gguf".to_string(),
+        ];
+        for bad_file in bad_files {
             let mut cat = sample_catalogue();
-            cat.entries[0].file = bad_file.to_string();
+            cat.entries[0].file = bad_file.clone();
             assert!(
                 matches!(cat.validate(), Err(CatalogueError::InvalidFile(_))),
                 "expected {bad_file:?} to be rejected"
