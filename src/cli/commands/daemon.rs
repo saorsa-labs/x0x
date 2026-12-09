@@ -1285,7 +1285,7 @@ fn systemd_logical_lines(unit: &str) -> Vec<String> {
         }
         let mut line = pending.take().unwrap_or_default();
         let backslashes = raw.len() - raw.trim_end_matches('\\').len();
-        if backslashes % 2 == 1 {
+        if !backslashes.is_multiple_of(2) {
             line.push_str(&raw[..raw.len() - 1]);
             line.push(' ');
             pending = Some(line);
@@ -1409,7 +1409,10 @@ fn render_systemd_unit_keeping_environment(
                 let mut changed = user_words.len() != words.len();
                 if let Some(last) = user_words.last_mut() {
                     let backslashes = last.len() - last.trim_end_matches('\\').len();
-                    if backslashes > 0 && backslashes % 2 == 0 && !last.contains(['"', '\'']) {
+                    if backslashes > 0
+                        && backslashes.is_multiple_of(2)
+                        && !last.contains(['"', '\''])
+                    {
                         *last = format!("\"{last}\"");
                         changed = true;
                     }
@@ -1425,9 +1428,9 @@ fn render_systemd_unit_keeping_environment(
             _ => continue,
         };
         validate_autostart_value(&kept)?;
-        if kept.ends_with('\\') {
+        if kept.trim_end().ends_with('\\') {
             anyhow::bail!(
-                "an Environment line of the existing x0xd.service ends in a backslash; edit the unit and run autostart again"
+                "an Environment/EnvironmentFile line of the existing x0xd.service ends in a backslash; edit the unit and run autostart again"
             );
         }
         carried.push_str(&kept);
@@ -5786,6 +5789,11 @@ mod tests {
             vec!["Environment=A=1 \"BAR=x\\\\\"", managed.as_str()]
         );
         assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+
+        let escaped_space = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(&managed, &format!("Environment=FOO=bar\\  {key}=1"));
+        assert!(rerender_alice(&escaped_space).is_err(), "{escaped_space}");
 
         for refused in [
             "Environment=FOO=a\\ \n",
