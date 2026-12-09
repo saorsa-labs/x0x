@@ -519,18 +519,18 @@ impl DaemonClient {
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value> {
         let body = match op.method {
-            crate::api::Method::Get => None,
+            x0x_api::api::Method::Get => None,
             _ => body,
         };
         if self.dump {
             return self.emit_dump(&op.method.to_string(), op.path, body.cloned());
         }
         let method = match op.method {
-            crate::api::Method::Get => reqwest::Method::GET,
-            crate::api::Method::Post => reqwest::Method::POST,
-            crate::api::Method::Put => reqwest::Method::PUT,
-            crate::api::Method::Patch => reqwest::Method::PATCH,
-            crate::api::Method::Delete => reqwest::Method::DELETE,
+            x0x_api::api::Method::Get => reqwest::Method::GET,
+            x0x_api::api::Method::Post => reqwest::Method::POST,
+            x0x_api::api::Method::Put => reqwest::Method::PUT,
+            x0x_api::api::Method::Patch => reqwest::Method::PATCH,
+            x0x_api::api::Method::Delete => reqwest::Method::DELETE,
         };
         let mut request = self
             .client
@@ -621,7 +621,7 @@ pub struct NewerOperation {
     /// The CLI command, as typed (`x0x history policy`).
     pub command: &'static str,
     /// The route's method.
-    pub method: crate::api::Method,
+    pub method: x0x_api::api::Method,
     /// The route's path.
     pub path: &'static str,
 }
@@ -849,7 +849,7 @@ mod tests {
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.
     const NEWER_PROBE: NewerOperation = NewerOperation {
         command: "x0x history policy",
-        method: crate::api::Method::Get,
+        method: x0x_api::api::Method::Get,
         path: "/history/policy",
     };
 

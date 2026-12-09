@@ -244,12 +244,29 @@ def extract_cargo_version(path_str):
     )
     if not package_match:
         raise ValueError(f"Could not find [package] section in {path_str}")
+    package_body = package_match.group(1)
     version_match = re.search(
-        r'^version\s*=\s*"([^"]+)"\s*$', package_match.group(1), re.MULTILINE
+        r'^version\s*=\s*"([^"]+)"\s*$', package_body, re.MULTILINE
     )
-    if not version_match:
-        raise ValueError(f"Could not find package version in {path_str}")
-    return version_match.group(1)
+    if version_match:
+        return version_match.group(1)
+    if re.search(
+        r'^version(?:\.workspace\s*=\s*true|\s*=\s*\{\s*workspace\s*=\s*true\s*\})\s*$',
+        package_body,
+        re.MULTILINE,
+    ):
+        ws_match = re.search(
+            r"^\[workspace\.package\]\n(.*?)(?=^\[|\Z)",
+            text,
+            re.MULTILINE | re.DOTALL,
+        )
+        if ws_match:
+            ws_version = re.search(
+                r'^version\s*=\s*"([^"]+)"\s*$', ws_match.group(1), re.MULTILINE
+            )
+            if ws_version:
+                return ws_version.group(1)
+    raise ValueError(f"Could not find package version in {path_str}")
 
 
 def parse_inline_bins(value):
