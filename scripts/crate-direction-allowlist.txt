@@ -1,20 +1,11 @@
 # Core paths that src/cli/** and the non-core src/bin/*.rs files still use.
 # Format: <file> <path>. The path and every path under it are allowed in that file.
 # This list only shrinks. Regenerate: python3 scripts/check-crate-direction.py --write-allowlist
-src/bin/gui_coverage.rs x0x::api
-src/bin/gui_coverage.rs x0x::api::EndpointDef
-src/bin/gui_coverage.rs x0x::api::Method
 src/bin/x0x.rs x0x::VERSION
 src/bin/x0x.rs x0x::server::run_cli_runtime
 src/bin/x0x.rs x0x::storage::x0x_home_dir
 src/bin/x0x.rs x0x::upgrade::verification_probe::run_if_requested
-src/cli/commands/acl.rs crate::api::find_by_cli_name
-src/cli/commands/constitution.rs crate::constitution::CONSTITUTION_MD
-src/cli/commands/constitution.rs crate::constitution::CONSTITUTION_STATUS
-src/cli/commands/constitution.rs crate::constitution::CONSTITUTION_VERSION
 src/cli/commands/daemon.rs crate::VERSION
-src/cli/commands/daemon.rs crate::server::health_verdict::GATED_HEALTH_DETAIL
-src/cli/commands/daemon.rs crate::server::health_verdict::redact_health_detail
 src/cli/commands/daemon.rs crate::upgrade::companion_failure::RECORD
 src/cli/commands/daemon.rs crate::upgrade::companion_failure::backoff_secs
 src/cli/commands/daemon.rs crate::upgrade::install_lock::InstallLock::take
@@ -41,25 +32,16 @@ src/cli/commands/daemon.rs crate::upgrade::restart::WindowsWrapperReadback::Veri
 src/cli/commands/daemon.rs crate::upgrade::restart::cgroup_is_provably_non_service
 src/cli/commands/daemon.rs crate::upgrade::restart::launchd_job_daemon
 src/cli/commands/daemon.rs crate::upgrade::restart::readback_windows_wrapper_script
-src/cli/commands/grant.rs crate::api::find_by_cli_name
 src/cli/commands/harness.rs crate::groups::sign_rider_delegation_v2
 src/cli/commands/harness.rs crate::identity::AgentKeypair
 src/cli/commands/harness.rs crate::mls::TreeKemMlsGroup::prepare_member
 src/cli/commands/harness.rs crate::storage::deserialize_agent_keypair
 src/cli/commands/harness.rs crate::storage::serialize_agent_keypair
-src/cli/commands/history.rs crate::api::ENDPOINTS
-src/cli/commands/history.rs crate::api::Method::Get
-src/cli/commands/history.rs crate::api::Method::Post
 src/cli/commands/identity.rs crate::revocation::RevocationSet::new
 src/cli/commands/identity.rs crate::storage::install_operator_revocation_carrier
 src/cli/commands/identity.rs crate::storage::x0x_home_dir
 src/cli/commands/identity.rs crate::storage::x0x_instance_dir
 src/cli/commands/mcp.rs crate::VERSION
-src/cli/commands/mod.rs crate::api
-src/cli/commands/names.rs crate::names::NameRef::parse
-src/cli/commands/names.rs crate::names::validate_label
-src/cli/commands/network.rs crate::dm_digest_diagnostics::parse_agent_filter
-src/cli/commands/onboard.rs crate::onboard::validate_card_file_name
 src/cli/commands/purge.rs crate::identity::AgentKeypair
 src/cli/commands/purge.rs crate::storage::deserialize_agent_keypair
 src/cli/commands/purge.rs crate::storage::serialize_agent_keypair
@@ -77,9 +59,3 @@ src/cli/commands/user_id.rs crate::storage::load_user_keypair_from
 src/cli/commands/user_id.rs crate::storage::save_user_keypair_to
 src/cli/commands/user_id.rs crate::storage::x0x_home_dir
 src/cli/commands/user_id.rs crate::storage::x0x_instance_dir
-src/cli/mod.rs crate::api::Method
-src/cli/mod.rs crate::api::Method::Delete
-src/cli/mod.rs crate::api::Method::Get
-src/cli/mod.rs crate::api::Method::Patch
-src/cli/mod.rs crate::api::Method::Post
-src/cli/mod.rs crate::api::Method::Put

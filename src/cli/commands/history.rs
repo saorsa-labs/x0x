@@ -170,7 +170,7 @@ pub async fn policy(client: &DaemonClient) -> Result<()> {
 /// `x0x history policy`: older daemons lack the route (ADR 0116 §5).
 pub(crate) const POLICY: NewerOperation = NewerOperation {
     command: "x0x history policy",
-    method: crate::api::Method::Get,
+    method: x0x_api::api::Method::Get,
     path: "/history/policy",
 };
 
@@ -207,7 +207,7 @@ fn retain_body(max_rows: Option<u32>, budget_ms: Option<u32>) -> serde_json::Val
 /// `x0x history retain`: older daemons lack the route (ADR 0116 §5).
 pub(crate) const RETAIN: NewerOperation = NewerOperation {
     command: "x0x history retain",
-    method: crate::api::Method::Post,
+    method: x0x_api::api::Method::Post,
     path: "/history/retain",
 };
 
@@ -300,7 +300,7 @@ mod tests {
     #[test]
     fn adr0116_unsupported_operations_match_the_api_registry() {
         for op in NEWER_OPERATIONS {
-            let entry = crate::api::ENDPOINTS
+            let entry = x0x_api::api::ENDPOINTS
                 .iter()
                 .find(|e| e.method == op.method && e.path == op.path)
                 .unwrap_or_else(|| panic!("{} {} is not registered", op.method, op.path));

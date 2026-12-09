@@ -3,7 +3,7 @@
 Base URL: `http://127.0.0.1:12700` (local dev) or `http://127.0.0.1:12600` (VPS bootstrap nodes).
 
 This is the at-a-glance API map for `x0xd`. The canonical source is the
-endpoint registry in [`src/api/mod.rs`](../src/api/mod.rs); both `x0xd` and
+endpoint registry in [`crates/x0x-api/src/api/mod.rs`](../crates/x0x-api/src/api/mod.rs); both `x0xd` and
 the `x0x` CLI consume it so routes and CLI commands stay in lockstep
 (`x0x routes` prints them at runtime). For request/response examples and
 the WebSocket protocol details, see [api-reference.md](api-reference.md).
