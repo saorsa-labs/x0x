@@ -1,0 +1,30 @@
+Validate a revocation file and install it on the live path.
+
+Stop x0xd first. This does not talk to a running daemon. A remote peer cannot invoke it.
+
+Usage: x0x identity rebuild-revocation-store [OPTIONS] --carrier <CARRIER>
+
+Options:
+      --carrier <CARRIER>
+          Carrier to rebuild: `v1`, `v2`, or `v3`
+
+      --name <INSTANCE>
+          Named instance to target (reads port + token from that instance's data dir)
+
+      --api <API>
+          Daemon API address override, `host:port` or a full URL (default: auto-detect). Pair with `X0X_API_TOKEN` when the target daemon's token is not in the local data dir
+
+      --from <FROM>
+          Revocation file to validate and install
+
+      --empty
+          Install a valid empty store. Requires `--confirm-empty`
+
+      --confirm-empty
+          Operator evidence that an empty set is complete
+
+      --json
+          Output as JSON
+
+  -h, --help
+          Print help (see a summary with '-h')

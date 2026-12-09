@@ -1,0 +1,11 @@
+Validate a revocation file and install it in the identity directory
+
+Usage: x0xd admin identity install-revocation-store [OPTIONS] --carrier <CARRIER>
+
+Options:
+      --name <NAME>        Named instance
+      --carrier <CARRIER>  Carrier to rebuild: `v1`, `v2`, or `v3`
+      --from <FROM>        Revocation file to validate and install
+      --empty              Install a valid empty store. Requires `--confirm-empty`
+      --confirm-empty      Operator evidence that an empty set is complete
+  -h, --help               Print help

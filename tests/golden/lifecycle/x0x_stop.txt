@@ -1,0 +1,9 @@
+Stop a running daemon
+
+Usage: x0x stop [OPTIONS]
+
+Options:
+      --name <INSTANCE>  Named instance to target (reads port + token from that instance's data dir)
+      --api <API>        Daemon API address override, `host:port` or a full URL (default: auto-detect). Pair with `X0X_API_TOKEN` when the target daemon's token is not in the local data dir
+      --json             Output as JSON
+  -h, --help             Print help

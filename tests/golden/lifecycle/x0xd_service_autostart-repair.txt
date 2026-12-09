@@ -1,0 +1,9 @@
+Migrate existing hand-written launchd jobs to the supervised upgrade contract (ADR-0061)
+
+Usage: x0xd service autostart-repair [OPTIONS]
+
+Options:
+      --launcher   Move each existing x0xd job onto the stable launcher
+      --dry-run    Print what would change and write nothing
+      --cli <CLI>  The x0x CLI to record in the macOS plan anchor
+  -h, --help       Print help

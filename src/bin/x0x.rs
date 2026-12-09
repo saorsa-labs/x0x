@@ -2725,37 +2725,19 @@ async fn run(
         } if *check || !*apply => {
             return commands::upgrade::run(*check, *force, name, api).await;
         }
-        Commands::Instances => return commands::daemon::instances().await,
+        Commands::Instances => return commands::lifecycle::instances().await,
         Commands::Doctor { bundle } => {
-            // Doctor must still emit its summary when a named instance has no
-            // api.port. Do not fall through to DaemonClient::new(?) — that
-            // leaves --json with empty stdout. Keep the named-instance
-            // boundary: never silently target the default daemon.
-            //
-            // The raw `--bundle` flag value (bare vs explicit) travels to
-            // the lib (#1354): it resolves the path there; every target is
-            // created fresh and never overwritten.
-            return match DaemonClient::new(name, api, format) {
-                Ok(client) => {
-                    commands::daemon::doctor(
-                        &client.dump_requests(dump_request),
-                        bundle.as_ref().map(|inner| inner.as_deref()),
-                    )
-                    .await
-                }
-                Err(err) if name.is_some() && api.is_none() => {
-                    commands::daemon::doctor_unreachable(
-                        format,
-                        name,
-                        &err,
-                        bundle.as_ref().map(|inner| inner.as_deref()),
-                    )
-                }
-                Err(err) => Err(err),
-            };
+            return commands::lifecycle::doctor(
+                name,
+                api,
+                format,
+                dump_request,
+                bundle.as_ref().map(|inner| inner.as_deref()),
+            )
+            .await;
         }
         Commands::Start { config, foreground } => {
-            return commands::daemon::start(name, config.as_deref(), *foreground).await;
+            return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
         Commands::Autostart {
             remove,
@@ -2764,11 +2746,11 @@ async fn run(
             dry_run,
         } => {
             return if *remove {
-                commands::daemon::autostart_remove().await
+                commands::lifecycle::autostart_remove().await
             } else if *repair {
-                commands::daemon::autostart_repair(*launcher, *dry_run).await
+                commands::lifecycle::autostart_repair(*launcher, *dry_run).await
             } else {
-                commands::daemon::autostart(name, *launcher).await
+                commands::lifecycle::autostart(name, *launcher).await
             };
         }
         Commands::Identity {
@@ -2780,7 +2762,7 @@ async fn run(
                     confirm_empty,
                 },
         } => {
-            return commands::identity::rebuild_revocation_store(
+            return commands::lifecycle::rebuild_revocation_store(
                 name,
                 carrier,
                 from.as_ref().map(std::path::PathBuf::as_path),
@@ -4047,7 +4029,7 @@ async fn run(
             Some(WsSub::Sessions) => commands::ws::sessions(&client).await,
             Some(WsSub::Direct { backfill }) => commands::ws::direct(&client, backfill).await,
         },
-        Commands::Stop => commands::daemon::stop(&client).await,
+        Commands::Stop => commands::lifecycle::stop(&client).await,
         Commands::Report {
             sub,
             deliver_to,

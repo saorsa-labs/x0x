@@ -1,0 +1,137 @@
+# x0xd service contract
+
+The `x0x` CLI does not link the daemon lifecycle code. It runs the sibling
+`x0xd` with argv and reads stdout, stderr and the exit code. This document
+states that contract. Decision: D3 of the crate-split plan (9 Dec 2026).
+
+## Who runs what
+
+| CLI command | `x0xd` argv |
+|---|---|
+| `x0x [--name N] start [--config P] [--foreground]` | `x0xd service start [--name=N] [--config=P] [--foreground]` |
+| `x0x [--name N] autostart [--launcher]` | `x0xd service autostart [--name=N] [--launcher] [--cli=X]` |
+| `x0x autostart --repair [--launcher] [--dry-run]` | `x0xd service autostart-repair [--launcher] [--dry-run] [--cli=X]` |
+| `x0x autostart --remove` | `x0xd service autostart-remove` |
+| `x0x instances` | `x0xd service instances` |
+| `x0x [--name N] [--api A] [--json] doctor [--bundle [P]]` | `x0xd service doctor [--name=N] [--api=A] [--json] [--dump-request] [--bundle \| --bundle=P]` |
+| `x0x [--name N] identity rebuild-revocation-store --carrier C [--from P] [--empty] [--confirm-empty]` | `x0xd admin identity install-revocation-store [--name=N] --carrier=C [--from=P] [--empty] [--confirm-empty]` |
+
+- The CLI writes every flag value as `--flag=value`, so a value that starts
+  with `-` stays a value.
+- `--cli=X` is the path of the running `x0x` (`current_exe`). `x0xd` records
+  it as the CLI in the macOS plan anchor when no `x0x` is next to `x0xd`.
+  The CLI omits `--cli` only when it cannot find its own path; `x0xd` then
+  fails if it needs one.
+- `--json` is sent when the CLI got `--json` or `--format json`.
+  `--dump-request` is sent when the CLI got `--dump-request`.
+- `x0x stop` is not part of this contract. It stays in the CLI and sends
+  `POST /shutdown`.
+
+## Finding x0xd
+
+The CLI looks for `x0xd` (`x0xd.exe` first on Windows) in the directory of
+the running `x0x`, then on `PATH`. If it finds none, the command fails with
+`error: x0xd not found. Install it or ensure it's in the same directory as x0x.`
+and exit code 1.
+
+## Version probe
+
+Before every lifecycle command the CLI runs `x0xd service --version` with
+stdin closed and a 10 second limit.
+
+- An `x0xd` with this contract prints one line,
+  `x0xd <version> service-contract 1`, and exits 0.
+- An older `x0xd` prints its plain version line, `x0xd <version>`, and exits
+  0. It does not start the daemon, because it handles `--version` first.
+
+The CLI then acts as follows:
+
+| Probe result | CLI action |
+|---|---|
+| `service-contract 1` | Run the command. If the `x0xd` version is lower than the `x0x` version, first print `warning: x0xd <v> at <path> is older than x0x <v>. Install x0x and x0xd from the same release` to stderr. |
+| plain `x0xd <version>` | Fail, exit 1: `error: x0xd <v> at <path> is too old for this x0x <v>: it has no `service` subcommand, ...`. The lifecycle command does not run. |
+| another contract number | Fail, exit 1: `... speaks service contract <n>; this x0x <v> needs contract 1 ...`. |
+| other output, non-zero exit, no exit in 10 s, or the file cannot run | Fail, exit 1, with a message that names the path. |
+
+The probe line is built and parsed by `x0x_api::service_contract`, so both
+sides use one definition.
+
+## Running the command
+
+- Unix: the CLI replaces itself with `x0xd` (`exec`). Stdin, stdout, stderr,
+  signals and the exit status are those of `x0xd`.
+- Windows: the CLI starts `x0xd` as a child with inherited stdin, stdout and
+  stderr, waits, and exits with the child's exit code (1 if there is none).
+  While it waits, it ignores Ctrl-C; the child gets Ctrl-C from the shared
+  console. `x0xd service start --foreground` also ignores Ctrl-C while its
+  daemon child runs, so the daemon's exit code reaches the caller.
+
+## Output and exit codes of x0xd service and x0xd admin
+
+Stdout and stderr are the same bytes that the CLI printed before the split.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Success. |
+| 1 | Failure. Stderr has `error: <message>`. For `doctor`, a failed check also exits 1, with `error: doctor detected failures`. |
+| 2 | Failure whose message contains `not running` (stderr `error: <message>`), or a usage error from argument parsing. |
+| other | `service start --foreground` only: the exit code of the daemon (for example 75 or 100, see #1588). |
+
+`x0xd service --help`, and `--help` on each subcommand, print usage and exit
+0.
+
+## JSON
+
+Only `doctor` with `--json` prints JSON. The full report is one pretty JSON
+object on stdout:
+
+```json
+{
+  "ok": true,
+  "connectivity": { "status": "ok", "detail": "...", "evidence": {} },
+  "key_health": { "status": "ok", "detail": "..." },
+  "store_integrity": { "status": "ok", "detail": "..." },
+  "upgrade": { "status": "ok", "detail": "..." }
+}
+```
+
+`status` is `ok`, `warn` or `fail`. `evidence` is optional. `ok` is false
+when any check is `fail`.
+
+## Minimal doctor in the CLI
+
+`x0x doctor` diagnoses `x0xd` itself before it delegates. When `x0xd` is
+missing, cannot run, is too old or speaks another contract, the CLI prints a
+one-check summary and exits 1 with `error: doctor detected failures`.
+
+Text:
+
+```text
+Running diagnostics...
+
+x0xd: FAIL — <detail>
+
+Diagnostics complete with failures.
+```
+
+JSON (`--json`):
+
+```json
+{
+  "ok": false,
+  "x0xd": { "status": "fail", "detail": "<detail>" }
+}
+```
+
+With `--bundle`, the CLI also prints
+`--bundle: no usable x0xd, so no bundle was written` to stderr.
+
+## Tests
+
+- `tests/lifecycle_shim_contract.rs` runs the real `x0x` against a fake
+  `x0xd` script: argv mapping, stdout and stderr passthrough, exit codes,
+  the old-`x0xd` refusal, the older-version warning and the minimal doctor.
+- `tests/lifecycle_service_argv.rs` runs the real `x0xd`: the probe line,
+  the help goldens and the usage-error exit code.
+- `tests/golden/lifecycle/` holds the `--help` goldens of the shimmed CLI
+  commands and of `x0xd service` and `x0xd admin`.

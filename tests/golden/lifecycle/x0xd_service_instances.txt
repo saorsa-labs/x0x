@@ -1,0 +1,6 @@
+List running daemon instances
+
+Usage: x0xd service instances
+
+Options:
+  -h, --help  Print help
