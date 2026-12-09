@@ -12524,6 +12524,7 @@ impl Agent {
         // fallback. This flag is that record. A deadline during the fallback
         // must not record the same send again.
         let failure_accounted = std::sync::atomic::AtomicBool::new(false);
+        let durable_recorded = std::sync::atomic::AtomicBool::new(false);
         match tokio::time::timeout_at(
             deadline,
             self.send_direct_all_stages(
@@ -12533,11 +12534,29 @@ impl Agent {
                 cold_wait,
                 bound_machine,
                 &failure_accounted,
+                &durable_recorded,
             ),
         )
         .await
         {
-            Ok(result) => result,
+            Ok(result) => {
+                if strict && !durable_recorded.load(std::sync::atomic::Ordering::Acquire) {
+                    if let Err(err) = &result {
+                        let elapsed = dm::millis_since(started);
+                        let stages = dm::DurableSendStages {
+                            strict_gate_ms: elapsed,
+                            elapsed_ms: elapsed,
+                            ..dm::DurableSendStages::default()
+                        };
+                        self.direct_messaging.record_durable_send(
+                            *to,
+                            direct::DurableSendOutcome::from_dm_error(err),
+                            stages,
+                        );
+                    }
+                }
+                result
+            }
             Err(_expired) => {
                 // A deadline before the body's own accounting is still one
                 // failed send. Once the body has recorded that pair, this
@@ -12556,11 +12575,13 @@ impl Agent {
                         publish_ms: elapsed,
                         ..dm::DurableSendStages::default()
                     };
-                    self.direct_messaging.record_durable_send(
-                        *to,
-                        direct::DurableSendOutcome::Timeout(dm::TimeoutReason::Deadline),
-                        s,
-                    );
+                    if !durable_recorded.load(std::sync::atomic::Ordering::Acquire) {
+                        self.direct_messaging.record_durable_send(
+                            *to,
+                            direct::DurableSendOutcome::Timeout(dm::TimeoutReason::Deadline),
+                            s,
+                        );
+                    }
                     Some(s)
                 } else {
                     None
@@ -12617,6 +12638,7 @@ impl Agent {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_direct_all_stages(
         &self,
         to: &identity::AgentId,
@@ -12625,6 +12647,7 @@ impl Agent {
         cold_wait: Option<ColdWait>,
         bound_machine: Option<identity::MachineId>,
         failure_accounted: &std::sync::atomic::AtomicBool,
+        durable_recorded: &std::sync::atomic::AtomicBool,
     ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
         #[cfg(test)]
         if bound_machine.is_some() {
@@ -12715,7 +12738,7 @@ impl Agent {
 
         let send_started = std::time::Instant::now();
         let mut stages = dm::DurableSendStages::default();
-        let (mut advert_binding, advert_was_expired) =
+        let (mut advert_binding, mut advert_was_expired) =
             match self.capability_store.lookup_binding_status(to) {
                 dm_capability::CapabilityLookupStatus::Fresh(binding) => (Some(binding), false),
                 dm_capability::CapabilityLookupStatus::Expired => (None, true),
@@ -12724,7 +12747,19 @@ impl Agent {
         if advert_binding.is_none() {
             evidence.wait(payload.len()).await?;
             evidence.lookup().await?;
-            advert_binding = self.capability_store.lookup_binding(to);
+            match self.capability_store.lookup_binding_status(to) {
+                dm_capability::CapabilityLookupStatus::Fresh(binding) => {
+                    advert_binding = Some(binding);
+                    advert_was_expired = false;
+                }
+                dm_capability::CapabilityLookupStatus::Expired => {
+                    advert_binding = None;
+                    advert_was_expired = true;
+                }
+                dm_capability::CapabilityLookupStatus::Missing => {
+                    advert_binding = None;
+                }
+            }
         }
         let stored_cap = if advert_binding.is_none() {
             evidence.usable_agent().await?
@@ -12760,7 +12795,19 @@ impl Agent {
                 config.require_durable_app_ack,
             )
             .await;
-            advert_binding = self.capability_store.lookup_binding(to);
+            match self.capability_store.lookup_binding_status(to) {
+                dm_capability::CapabilityLookupStatus::Fresh(binding) => {
+                    advert_binding = Some(binding);
+                    advert_was_expired = false;
+                }
+                dm_capability::CapabilityLookupStatus::Expired => {
+                    advert_binding = None;
+                    advert_was_expired = true;
+                }
+                dm_capability::CapabilityLookupStatus::Missing => {
+                    advert_binding = None;
+                }
+            }
         }
         // ADR 0093: positive, current advert evidence of missing support
         // holds product payloads. #1158 (ruling A, 20 Oct 2026): a share
@@ -12881,25 +12928,11 @@ impl Agent {
             // every product send is strict now, so every unknown-recipient
             // send reaches this gate.
             if !recipient_is_known {
-                stages.strict_gate_ms = dm::millis_since(send_started);
-                stages.elapsed_ms = stages.strict_gate_ms;
-                self.direct_messaging.record_durable_send(
-                    *to,
-                    direct::DurableSendOutcome::Refused("404:recipient_key_unavailable"),
-                    stages,
-                );
                 return Err(dm::DmError::RecipientKeyUnavailable(format!(
                     "recipient {} has no known DM capability advert",
                     hex::encode(to.as_bytes())
                 )));
             }
-            stages.strict_gate_ms = dm::millis_since(send_started);
-            stages.elapsed_ms = stages.strict_gate_ms;
-            self.direct_messaging.record_durable_send(
-                *to,
-                direct::DurableSendOutcome::Refused("409:recipient_ack_semantics_unavailable"),
-                stages,
-            );
             return Err(dm::DmError::AckSemanticsUnavailable(format!(
                 "recipient {} has no current v2 durable-ACK capability advert",
                 hex::encode(to.as_bytes())
@@ -13156,6 +13189,7 @@ impl Agent {
             };
             self.direct_messaging
                 .record_durable_send(*to, outcome, stages);
+            durable_recorded.store(true, std::sync::atomic::Ordering::Release);
         }
 
         match result {
@@ -49600,6 +49634,9 @@ mod issue1964_relay_bandwidth_tests;
 
 #[cfg(test)]
 mod caps_unicast_504_tests;
+
+#[cfg(test)]
+mod dm_timeout_reason_tests;
 
 #[cfg(test)]
 mod legacy_bus_interop_tests;
