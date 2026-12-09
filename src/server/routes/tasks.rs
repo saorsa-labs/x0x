@@ -263,6 +263,59 @@ async fn active_group_members(
     Some(active_members_of(info))
 }
 
+/// Build the issue #2300 signed group-epoch membership proof for a local
+/// ownership transfer, when this node can: the list is group-scoped, the
+/// group resolves with a genesis record, and a retained commit exists that is
+/// signed by the genesis creator (the pure validator's creator anchor), not
+/// withdrawn, whose roster projection re-derives its signed root with the
+/// creator seated as an Active `Owner`/`Admin`, and which holds both `from`
+/// and `to` as Active members. The newest qualifying retained commit wins.
+/// Returns `None` otherwise — the hop then signs the v2 domain exactly as
+/// before, so plain lists, unresolved groups, alias-spelled topics and legacy
+/// groups with no genesis or retained log keep working.
+async fn build_transfer_membership_proof(
+    state: &Arc<AppState>,
+    id: &str,
+    from: &x0x::identity::AgentId,
+    to: &x0x::identity::AgentId,
+) -> Option<x0x::crdt::TransferMembershipProof> {
+    let scoped = parse_group_scoped_task_list_id(id)?;
+    if scoped.is_malformed() {
+        return None;
+    }
+    let scope = x0x::crdt::TaskListId::from_topic(id);
+    let groups = state.named_groups.read().await;
+    let (_, info) = crate::server::resolve_group_entry_locked(&groups, &scoped.group_id)?;
+    // The creator anchor needs the genesis record; a pre-D.3 group without a
+    // reconstructed genesis cannot mint proofs.
+    let genesis = info.genesis.clone()?;
+    let mut retained: Vec<&x0x::groups::RetainedCommit> = info.commit_log.iter().collect();
+    retained.sort_by_key(|rc| std::cmp::Reverse(rc.commit.revision));
+    for rc in retained {
+        // ProofRosterEntry carries no certificate bytes by construction.
+        let roster: std::collections::BTreeMap<_, _> = rc
+            .roster
+            .iter()
+            .map(|(member_id, snap)| {
+                (
+                    member_id.clone(),
+                    x0x::crdt::ProofRosterEntry::from_snapshot(snap),
+                )
+            })
+            .collect();
+        let proof = x0x::crdt::TransferMembershipProof {
+            topic: id.to_string(),
+            genesis: genesis.clone(),
+            commit: rc.commit.clone(),
+            roster,
+        };
+        if x0x::crdt::verify_transfer_membership_proof(&scope, &proof, from, to) {
+            return Some(proof);
+        }
+    }
+    None
+}
+
 /// The active members of one already-resolved record, as CRDT writer
 /// identities. Split out so the roster read and the ADR-0067 token read in
 /// [`TaskQuarantineIngestGate::with_pinned_roster`] happen under ONE guard
@@ -1726,8 +1779,14 @@ pub(in crate::server) async fn update_task(
                 Ok(a) => a,
                 Err(e) => return bad_request(e),
             };
+            // Issue #2300: bind a signed group-epoch membership proof into the
+            // hop when this node can produce one; `None` falls back to a v2
+            // hop (plain lists, unresolved groups, no qualifying commit).
+            let membership_proof =
+                build_transfer_membership_proof(&state, &id, &state.agent.agent_id(), &to_agent)
+                    .await;
             handle
-                .transfer_task_ownership_versioned(task_id, to_agent, expected)
+                .transfer_task_ownership_versioned(task_id, to_agent, expected, membership_proof)
                 .await
         }
         _ => {
@@ -1821,6 +1880,59 @@ pub(in crate::server) async fn update_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #2300: the creator anchor must hold on a group made by the REAL
+    /// production create handler — a group id that is not the genesis
+    /// derivation makes every proof fail verification and silently fall back
+    /// to v2 hops. Drives POST /groups end to end and asserts the proof
+    /// builder returns a verifying proof for the creator.
+    #[tokio::test]
+    async fn created_group_mints_a_verifying_membership_proof() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let response = crate::server::routes::named_groups::create_named_group(
+            State(Arc::clone(&state)),
+            Json(crate::server::routes::named_groups::CreateGroupRequest {
+                name: "proof-e2e".to_string(),
+                description: String::new(),
+                display_name: None,
+                preset: Some("private_secure".to_string()),
+                policy: None,
+                tags: Vec::new(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let group_id = {
+            let groups = state.named_groups.read().await;
+            let (group_id, info) = groups.iter().next().expect("group stored");
+            let genesis = info.genesis.as_ref().expect("genesis set at create");
+            assert_eq!(
+                x0x::groups::GroupGenesis::derive_group_id(
+                    &genesis.creator_agent_id,
+                    genesis.created_at,
+                    &genesis.creation_nonce,
+                ),
+                genesis.group_id,
+                "created group id must BE the genesis derivation"
+            );
+            assert_eq!(&genesis.group_id, group_id);
+            assert_eq!(info.created_at, genesis.created_at);
+            group_id.clone()
+        };
+
+        let topic = format!("x0x.group.{group_id}.symphony.board");
+        let creator = state.agent.agent_id();
+        let proof = build_transfer_membership_proof(&state, &topic, &creator, &creator).await;
+        assert!(
+            proof.is_some(),
+            "a freshly created group must mint a verifying membership proof"
+        );
+    }
 
     // ── parse_group_scoped_task_list_id: the security crown jewel ──────────
     //

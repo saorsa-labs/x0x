@@ -27810,15 +27810,22 @@ impl TaskListHandle {
     /// Transfer ownership of a task to `to_agent` (ADR-0040), signed by this
     /// daemon's agent key (must match the task's current `owner_agent`).
     ///
+    /// `membership_proof` (issue #2300), when supplied by a group-scoped
+    /// caller, is bound into the hop's v3 signature so every replica's pure
+    /// chain validation can verify both ends were admitted group members at
+    /// the proof's committed epoch. Pass `None` for lists not scoped to a
+    /// group (the hop then signs the v2 domain exactly as before).
+    ///
     /// # Errors
     ///
-    /// Returns an error if the task is not owned by this agent, cannot be
-    /// persisted, or signing fails.
+    /// Returns an error if the task is not owned by this agent, the membership
+    /// proof fails verification, persistence fails, or signing fails.
     pub async fn transfer_task_ownership_versioned(
         &self,
         task_id: crdt::TaskId,
         to_agent: identity::AgentId,
         expected: Option<FenceToken>,
+        membership_proof: Option<crdt::TransferMembershipProof>,
     ) -> error::Result<TaskMutationOutcome> {
         self.sync.ensure_durable().await.map_err(durability_err)?;
         let (fence, delta, ownership_chain, advisory) = {
@@ -27837,12 +27844,18 @@ impl TaskListHandle {
                 });
             }
             let now_ms = crate::dm::now_unix_ms();
-            list.transfer_task_ownership(&task_id, to_agent, now_ms, &self.signing)
-                .map_err(|e| {
-                    error::IdentityError::Storage(std::io::Error::other(format!(
-                        "transfer_task_ownership failed: {e}"
-                    )))
-                })?;
+            list.transfer_task_ownership(
+                &task_id,
+                to_agent,
+                now_ms,
+                &self.signing,
+                membership_proof,
+            )
+            .map_err(|e| {
+                error::IdentityError::Storage(std::io::Error::other(format!(
+                    "transfer_task_ownership failed: {e}"
+                )))
+            })?;
             let task = list.get_task(&task_id).ok_or_else(|| {
                 error::IdentityError::Storage(std::io::Error::other(
                     "task disappeared after ownership transfer",

@@ -47,11 +47,14 @@ pub use encrypted::EncryptedTaskListDelta;
 pub use error::{CrdtError, Result};
 pub use persistence::TaskListStorage;
 pub use provenance::{
-    canonical_op_bytes, canonical_transfer_bytes, merge_ownership_chains,
-    purge_unattested_elements, sign_attestation, sign_ownership_transfer, transfer_link_hash,
-    validate_ownership_chain, validate_ownership_chain_unanchored, verify_attestation,
-    verify_ownership_transfer, OpAttestation, OpKind, TaskOwnershipTransfer, CLAIM_DOMAIN,
-    COMPLETE_DOMAIN, MAX_OWNERSHIP_TRANSFERS, OWNERSHIP_TRANSFER_DOMAIN,
+    canonical_op_bytes, canonical_transfer_bytes, canonical_transfer_bytes_v3,
+    merge_ownership_chains, purge_unattested_elements, sign_attestation, sign_ownership_transfer,
+    transfer_link_hash, transfer_membership_proof_digest, validate_ownership_chain,
+    validate_ownership_chain_unanchored, verify_attestation, verify_ownership_transfer,
+    verify_transfer_membership_proof, OpAttestation, OpKind, ProofRosterEntry,
+    TaskOwnershipTransfer, TransferMembershipProof, CLAIM_DOMAIN, COMPLETE_DOMAIN,
+    MAX_OWNERSHIP_TRANSFERS, MAX_PROOF_ROSTER_ENTRIES, OWNERSHIP_TRANSFER_DOMAIN,
+    OWNERSHIP_TRANSFER_DOMAIN_V3, TRANSFER_MEMBERSHIP_PROOF_DOMAIN,
 };
 pub use sealed::{TaskDeltaProtector, TaskPublication, TaskPublicationPermit, TaskSealRejection};
 pub use sync::{

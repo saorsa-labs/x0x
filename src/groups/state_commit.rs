@@ -98,7 +98,7 @@ pub fn compute_roster_root(members_v2: &BTreeMap<String, GroupMember>) -> String
     roster_root_from_entries(&mut entries)
 }
 
-fn roster_root_from_entries(
+pub(crate) fn roster_root_from_entries(
     entries: &mut [(&str, GroupRole, GroupMemberState, Option<String>)],
 ) -> String {
     // `(id, role, state)` is the v1 canonical roster entry; `#<digest>` is
@@ -444,7 +444,7 @@ fn push_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
     buf.extend_from_slice(bytes);
 }
 
-fn role_byte(role: GroupRole) -> u8 {
+pub(crate) fn role_byte(role: GroupRole) -> u8 {
     match role {
         GroupRole::Owner => 4,
         GroupRole::Admin => 3,
@@ -455,7 +455,7 @@ fn role_byte(role: GroupRole) -> u8 {
     }
 }
 
-fn state_byte(state: GroupMemberState) -> u8 {
+pub(crate) fn state_byte(state: GroupMemberState) -> u8 {
     match state {
         GroupMemberState::Active => 1,
         GroupMemberState::Banned => 2,
