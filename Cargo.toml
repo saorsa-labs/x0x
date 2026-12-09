@@ -11,7 +11,7 @@ documentation = "https://docs.rs/x0x"
 readme = "README.md"
 keywords = ["gossip", "ai-agents", "p2p", "decentralised", "post-quantum"]
 categories = ["network-programming", "asynchronous"]
-authors = ["David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 exclude = [
     "proofs/**",
     "tests/**",

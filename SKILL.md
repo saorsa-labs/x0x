@@ -5,7 +5,7 @@ version: 0.62.1
 license: MIT OR Apache-2.0
 repository: https://github.com/saorsa-labs/x0x
 homepage: https://saorsalabs.com
-author: David Irvine <david@saorsalabs.com>
+author: Saorsa Labs Ltd <david@saorsalabs.com>
 keywords:
   - gossip
   - ai-agents

@@ -133,7 +133,7 @@ saorsa-pqc ◄── saorsa-mls
 | Language | Rust |
 | Version | 0.3.5 |
 | LoC | ~6,000 |
-| License | AGPL-3.0 |
+| License | MIT OR Apache-2.0 |
 | Published | crates.io |
 | Depends on | saorsa-pqc 0.4 |
 
