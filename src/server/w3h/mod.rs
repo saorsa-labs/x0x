@@ -1981,7 +1981,7 @@ pub(crate) enum RestartMode {
 /// One simulated daemon.
 pub(crate) struct SimNode {
     label: String,
-    /// The node's address slot (`198.18.0.<index + 1>`), kept across restarts.
+    /// The node's address slot (`198.20.0.<index + 1>`), kept across restarts.
     index: usize,
     handle: Option<ServerHandle>,
     router: Option<axum::Router>,
@@ -2196,8 +2196,18 @@ pub(crate) struct Sim {
 
 fn sim_addr(index: usize) -> Result<SocketAddr> {
     let octet = u8::try_from(index + 1).context("too many simulated nodes")?;
-    // 198.18.0.0/15 is reserved for benchmarking; it never routes.
-    Ok(SocketAddr::from(([198, 18, 0, octet], 5483)))
+    Ok(SocketAddr::from(([198, 20, 0, octet], 5483)))
+}
+
+#[test]
+fn sim_addrs_are_publicly_advertisable() {
+    for index in [0, 1, 254] {
+        let addr = sim_addr(index).expect("sim address");
+        assert!(
+            crate::is_publicly_advertisable(addr),
+            "{addr} must be advertisable or sim nodes cannot dial each other"
+        );
+    }
 }
 
 /// Wait for `fut` while the clock gate is closed. Virtual time cannot
