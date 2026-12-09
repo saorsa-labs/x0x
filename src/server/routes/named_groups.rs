@@ -22970,13 +22970,22 @@ pub(in crate::server) async fn create_named_group(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateGroupRequest>,
 ) -> impl IntoResponse {
-    // Generate random MLS group ID
-    let mut group_id_bytes = vec![0u8; 32];
-    use rand::RngCore;
-    rand::thread_rng().fill_bytes(&mut group_id_bytes);
-    let group_id_hex = hex::encode(&group_id_bytes);
-
     let agent_id = state.agent.agent_id();
+
+    // Issue #2300: the group id is the BLAKE3 genesis derivation over
+    // (creator, created_at, random nonce) — the pure membership-proof
+    // validator re-derives it, so a proof's commit must be signed by this
+    // creator's key. Groups created before this derivation cannot mint
+    // proofs (their hops stay v2).
+    let genesis =
+        x0x::groups::GroupGenesis::new(hex::encode(agent_id.as_bytes()), now_millis_u64());
+    let group_id_hex = genesis.group_id.clone();
+    let Ok(group_id_bytes) = hex::decode(&group_id_hex) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "derived group id is not hex",
+        );
+    };
 
     // Resolve policy preset (defaults to private_secure).
     let policy = if let Some(explicit) = req.policy {
@@ -23063,10 +23072,17 @@ pub(in crate::server) async fn create_named_group(
                 group_id_hex.clone(),
                 policy,
             );
+            // The real derived genesis, replacing `with_policy`'s empty-nonce
+            // reconstruction. `created_at` must equal the genesis timestamp:
+            // invites carry (`group_created_at`, nonce) and joiners rebuild
+            // the genesis from them, so a mismatched pair would break the
+            // proof validator's re-derivation on every joiner.
+            info.created_at = genesis.created_at;
+            info.genesis = Some(genesis);
             if !normalized_tags.is_empty() {
                 info.tags = normalized_tags;
-                info.recompute_state_hash();
             }
+            info.recompute_state_hash();
             // Record the owner's ML-KEM-768 public key so the roster knows
             // where to seal future group-shared-secret envelopes.
             {

@@ -8,7 +8,13 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use tokio::fs;
 
-const OWNERSHIP_SIDECAR_VERSION: u32 = 2;
+// v3 (issue #2300): transfers may carry an embedded `membership_proof`. Older
+// binaries refuse newer sidecars rather than silently dropping the proofs.
+const OWNERSHIP_SIDECAR_VERSION: u32 = 3;
+
+// Oldest sidecar version this binary still loads: v2 chains decode losslessly
+// into the v3 shape (no proofs), so persisted ownership survives the upgrade.
+const OWNERSHIP_SIDECAR_MIN_LOAD_VERSION: u32 = 2;
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct OwnershipSidecarFile {
@@ -174,11 +180,14 @@ impl TaskListStorage {
                             ),
                         ))
                     })?;
-                if sidecar.version < OWNERSHIP_SIDECAR_VERSION {
+                // A v2 sidecar decodes losslessly as v3 (transfers simply carry
+                // no membership proof), so load it rather than discarding the
+                // fleet's persisted chains across the upgrade.
+                if sidecar.version < OWNERSHIP_SIDECAR_MIN_LOAD_VERSION {
                     tracing::warn!(
                         list_id = %list_id,
                         found_version = sidecar.version,
-                        expected_version = OWNERSHIP_SIDECAR_VERSION,
+                        min_load_version = OWNERSHIP_SIDECAR_MIN_LOAD_VERSION,
                         "ignoring stale task ownership sidecar version; ownership will re-sync from peers"
                     );
                     return Ok(());
@@ -897,6 +906,56 @@ mod tests {
         assert_eq!(lists.len(), 2);
     }
 
+    /// Issue #2300: a v2 sidecar (pre-membership-proof fleet) must keep
+    /// loading after the upgrade — its chains decode with `membership_proof:
+    /// None` and their v2-domain signatures still verify — while a sidecar
+    /// from a NEWER binary is refused rather than silently stripped.
+    #[tokio::test]
+    async fn ownership_sidecar_v2_loads_and_newer_versions_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = TaskListStorage::new(dir.path().to_path_buf());
+        let list_id = test_list_id(0x66);
+        let peer = PeerId::new([1u8; 32]);
+
+        let kp_a = crate::identity::AgentKeypair::generate().unwrap();
+        let kp_b = crate::identity::AgentKeypair::generate().unwrap();
+        let sig_a = crate::gossip::SigningContext::from_keypair(&kp_a);
+        let (id_a, id_b) = (kp_a.agent_id(), kp_b.agent_id());
+
+        let mut list = create_test_list(list_id, "v2-sidecar");
+        let t1 = TaskId::from_bytes([1u8; 32]);
+        let meta = crate::crdt::TaskMetadata::new("t", "d", 128, id_a, 1_000);
+        list.add_task(crate::crdt::TaskItem::new(t1, meta, peer), peer, 1)
+            .unwrap();
+        list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a, None)
+            .unwrap();
+        storage.save_task_list(&list_id, &list).await.unwrap();
+
+        let sidecar_path = storage.ownership_sidecar_path(&list_id);
+        let written = tokio::fs::read_to_string(&sidecar_path).await.unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        assert_eq!(json["version"], OWNERSHIP_SIDECAR_VERSION);
+
+        // Rewind to a v2 fleet's file: same chains, older version stamp.
+        json["version"] = serde_json::json!(2);
+        tokio::fs::write(&sidecar_path, serde_json::to_vec(&json).unwrap())
+            .await
+            .unwrap();
+        let reloaded = storage.load_task_list(&list_id).await.unwrap();
+        assert_eq!(
+            reloaded.owner_agent(&t1),
+            Some(id_b),
+            "a v2 sidecar's chains must survive the upgrade"
+        );
+
+        // A future version is refused, not loaded-and-rewritten.
+        json["version"] = serde_json::json!(OWNERSHIP_SIDECAR_VERSION + 1);
+        tokio::fs::write(&sidecar_path, serde_json::to_vec(&json).unwrap())
+            .await
+            .unwrap();
+        assert!(storage.load_task_list(&list_id).await.is_err());
+    }
+
     #[tokio::test]
     async fn ownership_transfer_sidecar_persists_multi_task_and_enforces_finality() {
         let dir = tempfile::tempdir().unwrap();
@@ -939,16 +998,16 @@ mod tests {
         // Failed local transfer must NOT leave an empty chain or mutate fingerprint.
         let fp_before_fail = list.state_fingerprint();
         assert!(list
-            .transfer_task_ownership(&t1, id_b, 2_000, &sig_x)
+            .transfer_task_ownership(&t1, id_b, 2_000, &sig_x, None)
             .is_err());
         assert_eq!(list.owner_agent(&t1), Some(id_a));
         assert!(list.ownership_transfers_map().get(&t1).is_none());
         assert_eq!(list.state_fingerprint(), fp_before_fail);
 
         // Legitimate handoffs: A -> B (t=2000) -> C (t=3000).
-        list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a)
+        list.transfer_task_ownership(&t1, id_b, 2_000, &sig_a, None)
             .unwrap();
-        list.transfer_task_ownership(&t1, id_c, 3_000, &sig_b)
+        list.transfer_task_ownership(&t1, id_c, 3_000, &sig_b, None)
             .unwrap();
         assert_eq!(list.owner_agent(&t1), Some(id_c));
 
@@ -982,6 +1041,7 @@ mod tests {
             id_a,
             rollback_target,
             1,
+            None,
         )
         .unwrap()];
         let m1 =
@@ -1048,7 +1108,7 @@ mod tests {
         // Post-churn onward transfer C -> X succeeds.
         let sig_c = crate::gossip::SigningContext::from_keypair(&kp_c);
         post_churn_reloaded
-            .transfer_task_ownership(&t1, id_x, 4_000, &sig_c)
+            .transfer_task_ownership(&t1, id_x, 4_000, &sig_c, None)
             .unwrap();
         assert_eq!(post_churn_reloaded.owner_agent(&t1), Some(id_x));
 
@@ -1056,7 +1116,7 @@ mod tests {
         // can produce a 2-signer chain A -> X -> A that beats an un-progressed
         // 1-signer chain A -> B.
         let collude_1 = crate::crdt::sign_ownership_transfer(
-            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_x, 2_000,
+            &sig_a, &list_id, &t1, 1, [0u8; 32], id_a, id_x, 2_000, None,
         )
         .unwrap();
         let collude_2 = crate::crdt::sign_ownership_transfer(
@@ -1068,6 +1128,7 @@ mod tests {
             id_x,
             id_a,
             2_001,
+            None,
         )
         .unwrap();
         let colluding_2_signers = vec![collude_1, collude_2];
@@ -1100,6 +1161,7 @@ mod tests {
             id_a,
             kp_s1.agent_id(),
             2_000,
+            None,
         )
         .unwrap();
         let sybil_2 = crate::crdt::sign_ownership_transfer(
@@ -1111,6 +1173,7 @@ mod tests {
             kp_s1.agent_id(),
             kp_s2.agent_id(),
             2_001,
+            None,
         )
         .unwrap();
         let sybil_3 = crate::crdt::sign_ownership_transfer(
@@ -1122,6 +1185,7 @@ mod tests {
             kp_s2.agent_id(),
             id_x,
             2_002,
+            None,
         )
         .unwrap();
         let sybil_3_signers = vec![sybil_1, sybil_2, sybil_3];
@@ -1160,6 +1224,7 @@ mod tests {
                 cur_id,
                 next_id,
                 10_000 + seq,
+                None,
             )
             .unwrap();
             prev_hash = crate::crdt::transfer_link_hash(&list_id, &t3, &tr);
