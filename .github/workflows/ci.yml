@@ -350,6 +350,9 @@ jobs:
       - name: Verify x0x-identity crate packaging
         run: cargo package --list -p x0x-identity --locked
 
+      - name: Verify x0x-client crate packaging
+        run: cargo package --list -p x0x-client --locked
+
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite
     # that proves the named-groups (and broader API) surface stays in

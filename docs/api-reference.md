@@ -247,8 +247,10 @@ The Home Suite campaign (ADRs 0036–0043, plus the 0044–0058 backfills) added
 
 Open issues for this release are listed in the README's *Known limitations*
 table (#446–#451). This reference documents **221 endpoints — exactly the set
-`x0x routes` prints** (two further served paths sit outside the registry:
-`/.well-known/agent-card.json` and the `/gui/` alias). The registry in
+`x0x routes` prints** (further served paths sit outside the registry:
+`/.well-known/agent-card.json`, the `/gui/` alias, and the four `/v1`
+inference gateway routes in
+[Local inference gateway](#local-inference-gateway-v1)). The registry in
 `src/api/mod.rs` is the authoritative list. `x0x routes` prints the copy of
 that registry that is compiled into the CLI. It does not send a request to a
 daemon, so it shows the routes of the CLI build, not of a running `x0xd`.
@@ -1150,6 +1152,9 @@ authenticates as a distinct principal that may reach exactly:
   checks the explicit list only)
 - `GET /history` — `group:` scopes it is granted, limit clamped to 100
 - `POST /gui/show` — only when the token's `scopes` contain `gui:show`
+- the four `/v1` inference gateway routes — only when the token's
+  `scopes` contain `infer:use`. A rider without it gets `403` with
+  `"reason":"missing_scope"`.
 - the group SCRATCH store of a granted group (issue #1094, ADR 0075
   decisions 4–5): with `scratch:read`, `GET /stores/:id/keys` and
   `GET /stores/:id/:key`; with `scratch:read_write`, also
@@ -1181,8 +1186,9 @@ Home encrypts record the sub-agent id as the history row's author.
 `scopes` on `POST /owner/riders` is optional. It is the rider-token
 permission list. It is not the group list inside the delegation
 capability. Omit the field, or send `[]`, and the rider has no scopes.
-The allowed values are the exact strings `gui:show`, `scratch:read`
-and `scratch:read_write`. A repeated scope is stored once. Any other
+The allowed values are the exact strings `gui:show`, `scratch:read`,
+`scratch:read_write`, `inbox:read`, `dm:read`, `dm:send`, `tasks:read`,
+`tasks:write`, `files:read`, `files:write` and `infer:use`. A repeated scope is stored once. Any other
 string, including a different case or added whitespace, is rejected
 before a certificate lookup or a disk write. The mint response is HTTP
 400 and nothing is stored:
@@ -4821,6 +4827,67 @@ View grammar (Rust `gui::view_route::parse`, mirrors `applyHashRoute` in the GUI
 `target_machine` chooses the machine that displays the view. Omit the field, or send `null` or an empty string, and this daemon shows it. Send a 64-character hex `MachineId` to show on that machine. This daemon must have an owner, and `OwnerSyncStore::is_enrolled` must be true for that machine. Otherwise the outcome is `refused` and no direct message is sent. Send `active` to choose the enrolled owner machine whose GUI reported visible activity most recently. This machine is a candidate. The daemon asks each other enrolled machine that has an authenticated agent binding and a verified `gui_show_v1` capability. An announce-only discovery entry is not a target. Gossip delivery is enough for that query. The queries run in parallel and share one 10 second budget with their replies. A reply that has already arrived counts when its gossip ACK times out. A GUI tab that is still visible counts as active even when its stored stamp is older than 15 minutes, when that socket holds a live session token. A hidden tab keeps that stamp. A session refresh does not set the stamp. Clock skew beyond 120 seconds is outcome `stale_request`. This daemon also applies its own Stop and block list before it sends: `local_enabled = false` answers `disabled`, and a blocked requesting agent answers `refused`. A rider request carries that sub-agent id as `subject`. The target names that id on the banner, using a local contact label when it has one and the short id otherwise. The envelope stays signed by the originating daemon. David approved `GuiShowRequest.subject`, the daemon-signed envelope, and the limit that an owner-trusted originator can set any `subject` within the per-machine 30-per-hour cap, on 23 Oct 2026 14:27 BST. The originating daemon appends the selected machine id to that signed payload as `target`. The receiving daemon compares `target` with its own `MachineId` before it displays. A different id is outcome `wrong_machine`, and no view opens. A change to `target` after the ADR 0050 signature fails that signature. David approved this field on 24 Oct 2026 03:07 BST. `GuiShowOutcome` and `GuiActivityBody` are `#[non_exhaustive]`. An unknown variant index fails decode and does not open a view. David approved that rule on 24 Oct 2026 03:34 BST. An expired GUI session does not refresh `last_gui_visible_at`, including a reveal that waited for a queue slot. The target refuses the show when the envelope signer is in `gui_show_blocked`, including when `via_rider` is set. A rider show spends one rate-limit token for the envelope signer and one for `subject`, and one slot of the hourly cap. Stop on a remote rider show blocks shows from that machine. It writes the envelope signer, the originating daemon, to `gui_show_blocked`. Later shows from that daemon are refused, including other riders and that daemon's own shows. The receiver cannot verify `subject`, so Stop does not block only that subject. It records the `(signer, subject)` pair and does not add `subject`. That agent's direct shows from another machine continue. The banner says "Stop blocks shows from that machine." The button reads "Stop shows from this machine". `no_active_machine` means no machine qualifies. The response then includes `candidates`, an array of hex machine ids, and the daemon sends no show. A show sent to another machine waits up to 10 seconds for that machine's result. The outcome is `unconfirmed` when that wait ends with no result, or when the send fails before a result arrives. A result that has already arrived is kept when the gossip ACK times out. There is no automatic retry. A target with no verified `gui_show_v1` capability returns outcome `refused` and `reason` `target_needs_upgrade`, and the daemon sends nothing. `[gui_show] remote_enabled` defaults to true. The daemon reads it at startup and again on `POST /acl/reload`. `false` makes that machine answer `disabled` and answer an activity query with no timestamp. A remote response carries no URL and no session token. The local rate-limit bucket is spent only when this machine displays the view. David approved this wire and API surface on 22 Oct 2026 18:31 BST.
 
 Stop does not rewrite the daemon config file. Stop turns local show off in memory first, then writes `gui_show_local_disabled` in the data directory. If that write fails, shows are already off in this process. The WebSocket error frame reports the failure. To turn local show back on, delete `gui_show_local_disabled`. The next show, and `POST /acl/reload`, see that the marker is gone. A daemon config that already sets `local_enabled = true` does not cancel Stop, because Stop does not change that file. After the marker is gone, that config applies again. A file that sets `local_enabled = false` stays off. A file that omits the key uses the default, which is on. There is no new unblock route. Stop on this daemon's own agent does not write `gui_show_blocked.json`. A local rider Stop writes that rider id to the file. A remote rider Stop blocks shows from that machine. It writes the envelope signer, as the previous paragraph says. The opener does not inherit daemon stderr. A failed launch revokes the fresh session. The daemon queues the origin banner before it starts the platform opener. It removes that banner when the opener reports a confirmed failure (`no_display`). A queued origin banner stays until the current session token expires. That token lasts 10 minutes, and a refresh starts those 10 minutes again. That includes a hidden tab revealed later. The daemon delivers the banner when the tab sends `gui.visible` with `visible: true`. An opener that is still running at the 2 second deadline counts as `opened` and is not killed. `gui.block` has no success frame. A GUI tab whose session refresh fails sends `gui.visible` with `visible: false` and stops offering `gui=1`, so a later show opens a browser.
+
+## Local inference gateway (`/v1`)
+
+The daemon serves an OpenAI- and Anthropic-compatible inference surface
+on its existing loopback API (milestone E3a, decision D12). The routes
+are outside the CLI endpoint registry because their shapes follow
+external client APIs, not x0x conventions.
+
+| Method | Endpoint | CLI | Purpose |
+|---|---|---|---|
+| GET | `/v1/models` | — | OpenAI model list of the installed backend |
+| POST | `/v1/chat/completions` | — | OpenAI chat completion; `"stream": true` answers server-sent events |
+| POST | `/v1/messages` | — | Anthropic Messages API, translated to the same backend call |
+| POST | `/v1/embeddings` | — | OpenAI embeddings |
+
+**Off by default.** With no inference backend installed, every route
+answers `503` with `error.code` `inference_disabled`. This release has
+no configuration switch that installs a backend.
+
+**Authentication.** The owner API token (durable or GUI session) as for
+other routes. A rider token needs the `infer:use` scope; without it the
+answer is `403` `{"error":"rider token is missing scope infer:use","reason":"missing_scope"}`.
+A missing or unknown bearer is `401`.
+
+**Errors** use the OpenAI shape
+`{"error":{"message","type","code"}}`. `/v1/messages` errors also carry
+the top-level `"type":"error"` that Anthropic clients read.
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_json` | The body is not valid JSON for the route |
+| 400 | `invalid_request` | More than 512 messages, more than 128 tools, more than 128 tool calls or tool results in one message, more than 16 stop sequences, more than 2048 embedding inputs, an empty `messages` or `input` (for `/v1/messages`, the limits also apply after translation to the chat shape, so a system prompt or tool results count as messages and a request with no text or tool content is empty), `temperature` outside 0–2, or an Anthropic content block the gateway does not translate (for example an image) |
+| 413 | `body_too_large` | The body is larger than 4 MiB |
+| 429 | `queue_full` | All backend slots are busy and the wait queue is full; the response has `Retry-After: 1` |
+| 503 | `inference_disabled` | No backend is installed |
+| 503 | `queue_timeout` | The request waited 60 seconds in the queue without a slot |
+| 404 / 400 / 503 / 502 | `model_not_found` / `backend_rejected` / `backend_unavailable` / `backend_error` | The backend refused or failed |
+
+Unknown request fields are ignored.
+
+**Concurrency.** The backend reports how many requests it runs at once
+(its slots). Further requests wait in a queue of 16. A request that
+finds the queue full gets `429`.
+
+**Streaming.** `/v1/chat/completions` sends `data: <chunk JSON>` events
+and ends with `data: [DONE]`. `/v1/messages` sends Anthropic events
+(`message_start`, `content_block_start`, `content_block_delta`,
+`content_block_stop`, `message_delta`, `message_stop`), each as
+`event: <type>` plus `data: <JSON>`. A backend failure after the stream
+starts is sent as one error event, and the stream ends.
+
+**Cancellation.** When the client disconnects, the daemon drops the
+backend call and frees its slot.
+
+**Privacy.** The daemon does not log prompt or completion text.
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/v1/chat/completions \
+  -H 'content-type: application/json' \
+  -d '{"model":"<id from /v1/models>","messages":[{"role":"user","content":"hi"}]}'
+```
 
 ## Error handling
 
