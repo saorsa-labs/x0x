@@ -452,17 +452,29 @@ fn signal(pid: u32, name: &str) {
     assert!(status.success(), "kill -{name} {pid}");
 }
 
-/// The held obligation for `request_id` in the outbox sidecar, if any.
 fn held_obligation(daemon: &DaemonFixture, request_id: &str) -> Option<Value> {
-    let text = std::fs::read_to_string(daemon.data_dir().join("direct_send_outbox.json")).ok()?;
-    let file: Value = serde_json::from_str(&text).ok()?;
-    file["by_recipient"]
-        .as_object()?
-        .values()
-        .filter_map(Value::as_array)
-        .flatten()
-        .find(|o| o["request_id"] == request_id)
-        .cloned()
+    let db_path = daemon.data_dir().join("direct_send_outbox.db");
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = rusqlite::Connection::open_with_flags(&db_path, flags).ok()?;
+    conn.query_row(
+        "SELECT request_id, recipient, logical_id, retry_count, deliver_until_ms, first_seen_ms, last_error
+         FROM obligations
+         WHERE request_id = ?1",
+        rusqlite::params![request_id],
+        |row| {
+            Ok(serde_json::json!({
+                "request_id": row.get::<_, String>(0)?,
+                "recipient": row.get::<_, String>(1)?,
+                "logical_id": row.get::<_, String>(2)?,
+                "retry_count": row.get::<_, i64>(3)?,
+                "deliver_until_ms": row.get::<_, i64>(4)?,
+                "first_seen_ms": row.get::<_, i64>(5)?,
+                "last_error": row.get::<_, Option<String>>(6)?,
+            }))
+        },
+    )
+    .ok()
 }
 
 /// The outcome is written before the send leaves the outbox, so a

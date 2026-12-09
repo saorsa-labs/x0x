@@ -945,12 +945,16 @@ async fn issue1109_outcomes_survive_restart_with_their_digest() {
     }
     let mode = {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::metadata(dir.path().join(DIRECT_SEND_OUTCOMES_FILE))
-            .expect("outcomes sidecar written")
+        std::fs::metadata(dir.path().join(DIRECT_SEND_OUTBOX_FILE))
+            .expect("outbox db written")
             .permissions()
             .mode()
     };
     assert_eq!(mode & 0o777, 0o600);
+    assert!(
+        !dir.path().join(DIRECT_SEND_OUTCOMES_FILE).exists(),
+        "no legacy outcomes json is created"
+    );
     let after = outbox_in(&dir);
     after.load(wall).await.expect("sidecars load");
     let expect = [
@@ -1185,9 +1189,10 @@ async fn issue1109_failed_outcome_write_keeps_the_send_held() {
     outbox
         .enqueue(obligation("nowrite-1", peer, NOW + 60_000), no_record())
         .await;
-    // A directory where the outcomes file goes: every write fails.
-    let blocker = dir.path().join(DIRECT_SEND_OUTCOMES_FILE);
-    std::fs::create_dir(&blocker).expect("blocker dir");
+    outbox
+        .set_read_only_for_test(true)
+        .await
+        .expect("set read-only");
     assert!(matches!(
         outbox.cancel(&peer, &rid).await,
         CancelOutcome::NotDurable(_)
@@ -1201,7 +1206,10 @@ async fn issue1109_failed_outcome_write_keeps_the_send_held() {
         0,
         "no send without a durable attempt record"
     );
-    std::fs::remove_dir(&blocker).expect("remove blocker");
+    outbox
+        .set_read_only_for_test(false)
+        .await
+        .expect("restore writable");
     outbox.step(at(NOW, 1), &unknown, &transport).await;
     assert_eq!(transport.calls(), 1);
     assert!(outbox.snapshot().await.is_empty());
@@ -1519,28 +1527,27 @@ async fn issue1109_full_attempt_memory_refuses_new_queued_sends() {
 #[tokio::test]
 async fn issue1109_unwritten_failed_outcome_is_not_resent() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let outbox = outbox_in(&dir);
+    let outbox = std::sync::Arc::new(outbox_in(&dir));
     let peer = agent(2);
     let rid = request_id_for("unwritten-1", peer);
     outbox
         .enqueue(obligation("unwritten-1", peer, NOW + 60_000), no_record())
         .await;
-    // The first attempt fails with a terminal error, and the outcomes
-    // file becomes unwritable while it runs.
-    let blocker = dir.path().join(DIRECT_SEND_OUTCOMES_FILE);
     let transport = BlockDuringSend {
         inner: ScriptedTransport::with(vec![Err(DmError::RecipientRejected {
             reason: "blocked".to_string(),
         })]),
-        blocker: blocker.clone(),
+        outbox: std::sync::Arc::clone(&outbox),
     };
     outbox.step(at(NOW, 0), &unknown, &transport).await;
     assert_eq!(transport.inner.calls(), 1);
     assert_eq!(outbox.snapshot().await.len(), 1, "held: outcome unwritten");
-    // Still unwritable: no send.
     outbox.step(at(NOW, 3_000), &unknown, &transport).await;
     assert_eq!(transport.inner.calls(), 1, "no resend");
-    std::fs::remove_dir(&blocker).expect("remove blocker");
+    outbox
+        .set_read_only_for_test(false)
+        .await
+        .expect("restore writable");
     outbox.step(at(NOW, 6_000), &unknown, &transport).await;
     assert_eq!(transport.inner.calls(), 1, "no resend once writable");
     assert!(outbox.snapshot().await.is_empty());
@@ -1549,11 +1556,9 @@ async fn issue1109_unwritten_failed_outcome_is_not_resent() {
     assert_eq!(receipt.error.as_deref(), Some("recipient_rejected"));
 }
 
-/// A scripted transport that makes the outcomes file unwritable (a
-/// directory in its place) during the send.
 struct BlockDuringSend {
     inner: ScriptedTransport,
-    blocker: std::path::PathBuf,
+    outbox: std::sync::Arc<DirectSendOutbox>,
 }
 
 impl DirectSendTransport for BlockDuringSend {
@@ -1568,9 +1573,15 @@ impl DirectSendTransport for BlockDuringSend {
         config: DmSendConfig,
         budget: Duration,
     ) -> TransportFuture<'_, Result<(), DmError>> {
-        let _ = std::fs::remove_file(&self.blocker);
-        std::fs::create_dir(&self.blocker).expect("blocker dir");
-        self.inner.send(recipient, payload, config, budget)
+        let outbox = std::sync::Arc::clone(&self.outbox);
+        let fut = self.inner.send(recipient, payload, config, budget);
+        Box::pin(async move {
+            outbox
+                .set_read_only_for_test(true)
+                .await
+                .expect("set read-only");
+            fut.await
+        })
     }
 }
 
@@ -1649,11 +1660,18 @@ async fn issue2007_attempt_record_without_a_machine_loads_and_settles_nothing() 
         before.step(at(NOW, 0), &unknown, &transport).await;
         assert_eq!(transport.calls(), 1);
     }
-    let sidecar = std::fs::read(dir.path().join(DIRECT_SEND_OUTCOMES_FILE)).expect("sidecar");
-    let json: serde_json::Value = serde_json::from_slice(&sidecar).expect("json");
-    let attempt = &json["attempts"][0];
-    assert!(attempt.get("digests").is_some(), "{json}");
-    assert!(attempt.get("machines").is_none(), "pre-#2007 shape: {json}");
+    let conn =
+        rusqlite::Connection::open(dir.path().join(DIRECT_SEND_OUTBOX_FILE)).expect("open db");
+    let (digests_json, machines_json): (String, String) = conn
+        .query_row(
+            "SELECT digests_json, machines_json FROM attempt_records WHERE request_id = ?1",
+            rusqlite::params![rid.as_slice()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("attempt record persisted");
+    assert_ne!(digests_json, "[]");
+    assert_eq!(machines_json, "[]");
+    drop(conn);
 
     let after = outbox_in(&dir);
     after
@@ -2733,4 +2751,631 @@ async fn d20_g1_peer_connected_filters_held_sends_before_32_limit() {
 
     let _ = stop_tx.send(());
     worker.await.expect("worker ends");
+}
+
+/// WHY: queued obligations and their retry state survive a daemon restart on SQLite and deliver once online.
+#[tokio::test]
+async fn d20_g2_restart_survival_offline_then_online_delivers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rid = request_id_for("g2-restart-1", peer);
+    let deadline = NOW + 3_600_000;
+    let mut entry = obligation("g2-restart-1", peer, deadline);
+    entry.payload = b"survive restart payload".to_vec();
+    entry.options.require_gossip = true;
+    entry.options.prefer_raw_quic_if_connected = Some(false);
+
+    {
+        let before = outbox_in(&dir);
+        assert_eq!(
+            before.enqueue(entry.clone(), no_record()).await,
+            EnqueueOutcome::Queued
+        );
+        let offline = ScriptedTransport::with(vec![Err(timeout())]);
+        offline.offline.store(true, Ordering::SeqCst);
+        before.step(at(NOW, 0), &unknown, &offline).await;
+        assert_eq!(offline.calls(), 1, "first attempt after start is immediate");
+        let first_due = before.snapshot().await[0].next_retry_at_ms;
+        before
+            .step(at(NOW + first_due, first_due), &unknown, &offline)
+            .await;
+        assert_eq!(offline.calls(), 1, "subsequent offline pass is gated");
+        let held = before.snapshot().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].retry_count, 2);
+        assert_eq!(held[0].last_error.as_deref(), Some("peer_likely_offline"));
+    }
+
+    let after = outbox_in(&dir);
+    after
+        .load_at(at(NOW + 60_000, 0))
+        .await
+        .expect("reopen outbox db");
+    let held = after.snapshot().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].logical_id, "g2-restart-1");
+    assert_eq!(held[0].request_id, entry.request_id);
+    assert_eq!(held[0].deliver_until_ms, deadline);
+    assert_eq!(held[0].payload, b"survive restart payload");
+    assert_eq!(held[0].retry_count, 2);
+    assert_eq!(held[0].last_error.as_deref(), Some("peer_likely_offline"));
+    assert_eq!(held[0].options, entry.options);
+
+    let online = ScriptedTransport::default();
+    after
+        .step(
+            at(
+                NOW + 60_000 + held[0].next_retry_at_ms,
+                held[0].next_retry_at_ms,
+            ),
+            &unknown,
+            &online,
+        )
+        .await;
+    assert_eq!(online.calls(), 1);
+    assert!(after.snapshot().await.is_empty());
+    let receipt = status(&after, peer, &rid).await;
+    assert_eq!(receipt.status, "delivered");
+    assert_eq!(
+        receipt.payload_digest,
+        Some(digest_of(b"survive restart payload"))
+    );
+}
+
+/// WHY: the per-recipient offline gate anchor persists across restart while a fresh recipient with no prior attempt still probes immediately.
+#[tokio::test]
+async fn d20_g2_last_real_attempt_persists_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let fresh_peer = agent(3);
+    let rid1 = request_id_for("g2-real-attempt-1", peer);
+    let rid2 = request_id_for("g2-real-attempt-2", peer);
+    let fresh_rid = request_id_for("g2-fresh-peer", fresh_peer);
+    let deadline = NOW + 20_000_000;
+
+    {
+        let before = outbox_in(&dir);
+        assert_eq!(
+            before
+                .enqueue(obligation("g2-real-attempt-1", peer, deadline), no_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let transport = ScriptedTransport::with(vec![Err(timeout())]);
+        before.step(at(NOW, 0), &pinned, &transport).await;
+        assert_eq!(transport.calls(), 1);
+        assert_eq!(
+            before
+                .enqueue(obligation("g2-real-attempt-2", peer, deadline), no_record())
+                .await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            before
+                .enqueue(
+                    obligation("g2-fresh-peer", fresh_peer, deadline),
+                    no_record()
+                )
+                .await,
+            EnqueueOutcome::Queued
+        );
+    }
+
+    let restart_wall = NOW + 600_000;
+    let after = outbox_in(&dir);
+    after.load_at(at(restart_wall, 0)).await.expect("reopen");
+    let transport = ScriptedTransport::with(vec![Err(timeout()), Err(timeout())]);
+    transport.offline.store(true, Ordering::SeqCst);
+
+    let fresh_due = after
+        .snapshot()
+        .await
+        .into_iter()
+        .find(|o| o.request_id_bytes() == Some(fresh_rid))
+        .expect("fresh peer held")
+        .next_retry_at_ms;
+    after
+        .step(
+            at(restart_wall + fresh_due, fresh_due),
+            &unknown,
+            &transport,
+        )
+        .await;
+    assert_eq!(
+        transport.sent_requests(),
+        vec![fresh_rid],
+        "fresh recipient with no prior real attempt probes immediately after restart"
+    );
+
+    let peer_hex = hex::encode(peer.as_bytes());
+    let next_peer_gate = |held: &[DirectSendObligation]| -> u64 {
+        held.iter()
+            .filter(|o| o.recipient == peer_hex)
+            .map(|o| o.next_retry_at_ms)
+            .max()
+            .expect("peer obligations held")
+    };
+
+    let mut mono = next_peer_gate(&after.snapshot().await).max(fresh_due + 1);
+    while mono < 1_200_000 {
+        after
+            .step(at(restart_wall + mono, mono), &unknown, &transport)
+            .await;
+        assert!(
+            transport
+                .sent_requests()
+                .iter()
+                .all(|id| *id != rid1 && *id != rid2),
+            "neither send to peer may probe before remaining 20 min at mono={mono}"
+        );
+        let next_gate = next_peer_gate(&after.snapshot().await);
+        assert!(
+            next_gate > mono,
+            "peer gate must advance past mono={mono}, got {next_gate}"
+        );
+        mono = next_gate;
+    }
+    assert_eq!(mono, 1_200_000);
+    after
+        .step(at(restart_wall + mono, mono), &unknown, &transport)
+        .await;
+    let peer_probes: Vec<[u8; 16]> = transport
+        .sent_requests()
+        .into_iter()
+        .filter(|id| *id == rid1 || *id == rid2)
+        .collect();
+    assert_eq!(
+        peer_probes.len(),
+        1,
+        "peer gets exactly one probe once full 1800s elapsed"
+    );
+    assert_eq!(status(&after, peer, &rid1).await.status, "queued");
+    assert_eq!(status(&after, peer, &rid2).await.status, "queued");
+}
+
+/// WHY: SQLite WAL mode with synchronous=FULL rolls back uncommitted writes cleanly across crashes.
+#[tokio::test]
+async fn d20_g2_sqlite_pragmas_and_crash_atomicity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let committed_rid = request_id_for("g2-atom-1", peer);
+    let settled_rid = request_id_for("g2-atom-2", peer);
+    let uncommitted_rid = request_id_for("g2-atom-uncommitted", peer);
+
+    let db_path = {
+        let outbox = outbox_in(&dir);
+        assert_eq!(
+            outbox
+                .enqueue(obligation("g2-atom-1", peer, NOW + 3_600_000), no_record(),)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            outbox
+                .enqueue(obligation("g2-atom-2", peer, NOW + 3_600_000), no_record(),)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            outbox.cancel(&peer, &settled_rid).await,
+            CancelOutcome::Cancelled
+        );
+        let transport = ScriptedTransport::with(vec![Err(timeout())]);
+        outbox.step(at(NOW, 0), &pinned, &transport).await;
+        let (journal, sync, version) = outbox.pragmas_for_test().await.expect("pragmas");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert_eq!(sync, 2);
+        assert_eq!(version, 1);
+        outbox.db_path().to_path_buf()
+    };
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .expect("journal_mode");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 1);
+
+        conn.execute_batch("BEGIN IMMEDIATE;").expect("begin tx");
+        conn.execute(
+            "INSERT INTO obligations (
+                 recipient, request_id, logical_id, payload,
+                 deliver_until_ms, first_seen_ms, retry_count,
+                 next_retry_at_ms, last_error, options_json,
+                 last_real_attempt_wall_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, '{}', NULL)",
+            rusqlite::params![
+                hex::encode(peer.as_bytes()),
+                hex::encode(uncommitted_rid),
+                "g2-atom-uncommitted",
+                b"never committed".as_slice(),
+                (NOW + 60_000) as i64,
+                NOW as i64,
+            ],
+        )
+        .expect("uncommitted insert");
+        conn.execute(
+            "DELETE FROM obligations WHERE request_id = ?1",
+            rusqlite::params![hex::encode(committed_rid)],
+        )
+        .expect("uncommitted delete");
+    }
+
+    let reopened = outbox_in(&dir);
+    reopened.load(NOW).await.expect("reopen after crash");
+    let held = reopened.snapshot().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].request_id, hex::encode(committed_rid));
+    assert_eq!(held[0].retry_count, 1);
+    assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
+    assert_eq!(
+        status(&reopened, peer, &settled_rid).await.status,
+        "cancelled"
+    );
+    assert_eq!(
+        status(&reopened, peer, &uncommitted_rid).await.status,
+        "unknown"
+    );
+}
+
+#[tokio::test]
+async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let wall_now = now_unix_ms();
+
+    let held_ob = {
+        let mut o = obligation("mig-held", peer, wall_now + 3_600_000);
+        o.payload = b"legacy payload".to_vec();
+        o.retry_count = 3;
+        o.last_error = Some("timeout".to_string());
+        o.options.stop_fallback_on_raw_error = true;
+        o
+    };
+    let held_rid = request_id_for("mig-held", peer);
+    let done_rid = request_id_for("mig-done", peer);
+    let failed_rid = request_id_for("mig-failed", peer);
+    let attempt_rid = request_id_for("mig-attempted", peer);
+
+    let mut legacy_map: OutboxMap<DirectSendObligation> = HashMap::new();
+    legacy_map.insert(held_ob.recipient.clone(), vec![held_ob.clone()]);
+    let outbox_bytes = DirectSendObligation::encode(&legacy_map).expect("encode legacy outbox");
+
+    let mut legacy_ledger = TerminalLedger::default();
+    legacy_ledger.record(
+        done_rid,
+        DirectSendTerminal::Delivered,
+        digest_of(b"done bytes"),
+        wall_now,
+    );
+    legacy_ledger.record(
+        failed_rid,
+        DirectSendTerminal::Failed("recipient_rejected".to_string()),
+        digest_of(b"failed bytes"),
+        wall_now,
+    );
+    legacy_ledger.note_attempt(
+        attempt_rid,
+        &hex::encode(peer.as_bytes()),
+        digest_of(b"attempted bytes"),
+        wall_now,
+    );
+    legacy_ledger.note_machine(&attempt_rid, peer_machine());
+    let outcomes_bytes =
+        serde_json::to_vec(&legacy_ledger.to_file()).expect("encode legacy outcomes");
+
+    let legacy_outbox_path = dir.path().join(DIRECT_SEND_OUTBOX_LEGACY_FILE);
+    let legacy_outcomes_path = dir.path().join(DIRECT_SEND_OUTCOMES_FILE);
+    std::fs::write(&legacy_outbox_path, &outbox_bytes).expect("write legacy outbox");
+    std::fs::write(&legacy_outcomes_path, &outcomes_bytes).expect("write legacy outcomes");
+
+    {
+        let crashed = outbox_in(&dir);
+        crashed.set_skip_migration_rename_for_test(true);
+        crashed
+            .load(100)
+            .await
+            .expect("first migration pass commits");
+        assert!(legacy_outbox_path.exists(), "not renamed before crash");
+        assert!(legacy_outcomes_path.exists(), "not renamed before crash");
+        assert_eq!(crashed.snapshot().await.len(), 1);
+    }
+
+    {
+        let migrated = outbox_in(&dir);
+        migrated
+            .load(200)
+            .await
+            .expect("second migration pass succeeds without duplicates");
+        assert!(!legacy_outbox_path.exists());
+        assert!(!legacy_outcomes_path.exists());
+        assert!(dir
+            .path()
+            .join(format!("{DIRECT_SEND_OUTBOX_LEGACY_FILE}.migrated-200"))
+            .exists());
+        assert!(dir
+            .path()
+            .join(format!("{DIRECT_SEND_OUTCOMES_FILE}.migrated-200"))
+            .exists());
+
+        let held = migrated.snapshot().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].request_id, hex::encode(held_rid));
+        assert_eq!(held[0].payload, b"legacy payload");
+        assert_eq!(held[0].retry_count, 3);
+        assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
+        assert!(held[0].options.stop_fallback_on_raw_error);
+
+        let r_done = status(&migrated, peer, &done_rid).await;
+        assert_eq!(r_done.status, "delivered");
+        assert_eq!(r_done.payload_digest, Some(digest_of(b"done bytes")));
+        let r_failed = status(&migrated, peer, &failed_rid).await;
+        assert_eq!(r_failed.status, "failed");
+        assert_eq!(r_failed.error.as_deref(), Some("recipient_rejected"));
+        assert_eq!(
+            migrated.terminal().only_attempted(
+                &attempt_rid,
+                &hex::encode(peer.as_bytes()),
+                &peer_machine()
+            ),
+            Some(digest_of(b"attempted bytes"))
+        );
+
+        let conn = rusqlite::Connection::open(migrated.db_path()).expect("open db");
+        let ob_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM obligations", [], |r| r.get(0))
+            .expect("count obligations");
+        let out_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM terminal_outcomes", [], |r| r.get(0))
+            .expect("count outcomes");
+        let att_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM attempt_records", [], |r| r.get(0))
+            .expect("count attempts");
+        assert_eq!(ob_count, 1);
+        assert_eq!(out_count, 2);
+        assert_eq!(att_count, 1);
+    }
+
+    let extra_ob = obligation("mig-should-not-import", peer, wall_now + 3_600_000);
+    let mut stray_map: OutboxMap<DirectSendObligation> = HashMap::new();
+    stray_map.insert(extra_ob.recipient.clone(), vec![extra_ob]);
+    std::fs::write(
+        &legacy_outbox_path,
+        DirectSendObligation::encode(&stray_map).expect("encode stray"),
+    )
+    .expect("write stray json");
+
+    let third = outbox_in(&dir);
+    third.load(300).await.expect("third load ignores json");
+    assert_eq!(third.snapshot().await.len(), 1);
+    assert_eq!(third.snapshot().await[0].logical_id, "mig-held");
+    assert!(
+        legacy_outbox_path.exists(),
+        "json is untouched once migrated marker is set"
+    );
+}
+
+#[tokio::test]
+async fn d20_g2_corrupt_or_bad_version_db_is_moved_aside_and_starts_empty() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
+    std::fs::write(&db_path, b"not a sqlite db at all").expect("write garbage db");
+    let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
+    std::fs::write(&wal_path, b"garbage wal").expect("write garbage wal");
+
+    let outbox = outbox_in(&dir);
+    let err = outbox
+        .load(77)
+        .await
+        .expect_err("corrupt db error is reported");
+    assert!(err.contains("moved aside"), "{err}");
+    assert!(db_path.with_extension("corrupt-77").exists());
+    assert!(
+        std::fs::read(&wal_path).ok().as_deref() != Some(b"garbage wal".as_slice()),
+        "stale garbage wal must not remain active"
+    );
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(
+        outbox
+            .enqueue(
+                obligation("after-corrupt-db", agent(2), NOW + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+    drop(outbox);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.pragma_update(None, "user_version", 99i32)
+            .expect("bump user_version");
+    }
+    let outbox2 = outbox_in(&dir);
+    let err2 = outbox2
+        .load(88)
+        .await
+        .expect_err("bad schema version reported");
+    assert!(err2.contains("moved aside"), "{err2}");
+    assert!(db_path.with_extension("corrupt-88").exists());
+    assert!(outbox2.snapshot().await.is_empty());
+    assert_eq!(
+        outbox2
+            .enqueue(
+                obligation("after-bad-ver", agent(2), NOW + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Queued
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn d20_g2_db_file_mode_is_0600_and_unreadable_db_moves_aside() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
+    {
+        let outbox = outbox_in(&dir);
+        assert_eq!(
+            outbox
+                .enqueue(
+                    obligation("mode-check", agent(2), NOW + 60_000),
+                    no_record()
+                )
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let mode = std::fs::metadata(&db_path)
+            .expect("db metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
+        if wal_path.exists() {
+            let wal_mode = std::fs::metadata(&wal_path)
+                .expect("wal metadata")
+                .permissions()
+                .mode();
+            assert_eq!(wal_mode & 0o777, 0o600);
+        }
+    }
+
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
+    std::fs::write(&wal_path, vec![0xABu8; 4096]).expect("seed wal companion");
+    let outbox2 = outbox_in(&dir);
+    let err = outbox2
+        .load(99)
+        .await
+        .expect_err("unreadable db is reported");
+    assert!(err.contains("moved aside"), "{err}");
+    let aside = db_path.with_extension("corrupt-99");
+    assert!(aside.exists());
+    assert!(
+        dir.path()
+            .join("direct_send_outbox.corrupt-99-wal")
+            .exists(),
+        "companion wal moved aside with unreadable db"
+    );
+    let _ = std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600));
+    assert!(outbox2.snapshot().await.is_empty());
+    let fresh_mode = std::fs::metadata(&db_path)
+        .expect("fresh db metadata")
+        .permissions()
+        .mode();
+    assert_eq!(fresh_mode & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn d20_g2_dedup_conflict_caps_and_outcome_prune_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let wall_now = now_unix_ms();
+
+    {
+        let before = outbox_in(&dir);
+        let ob = obligation("g2-idem-1", peer, wall_now + 60_000);
+        assert_eq!(
+            before.enqueue(ob, no_record()).await,
+            EnqueueOutcome::Queued
+        );
+        let done = obligation("g2-old-done", peer, wall_now + 60_000);
+        assert_eq!(
+            before.enqueue(done, no_record()).await,
+            EnqueueOutcome::Queued
+        );
+        let transport = ScriptedTransport::with(vec![Err(timeout()), Ok(())]);
+        before.step(at(wall_now, 0), &pinned, &transport).await;
+
+        let conn = rusqlite::Connection::open(before.db_path()).expect("open db");
+        let stale_rid = request_id_for("g2-stale-outcome", peer);
+        let stale_ts = wall_now.saturating_sub(DIRECT_SEND_OUTCOMES_KEEP_MS + 60_000);
+        conn.execute(
+            "INSERT INTO terminal_outcomes (request_id, status, error, payload_digest, recorded_at_ms, seq)
+             VALUES (?1, 'expired', NULL, ?2, ?3, 9999)",
+            rusqlite::params![
+                stale_rid.as_slice(),
+                digest_of(b"stale").as_slice(),
+                stale_ts as i64,
+            ],
+        )
+        .expect("insert stale outcome");
+    }
+
+    let after = outbox_in(&dir);
+    after.load(wall_now).await.expect("reload");
+
+    let stale_rid = request_id_for("g2-stale-outcome", peer);
+    assert_eq!(status(&after, peer, &stale_rid).await.status, "unknown");
+    {
+        let conn = rusqlite::Connection::open(after.db_path()).expect("open db");
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM terminal_outcomes WHERE request_id = ?1",
+                rusqlite::params![stale_rid.as_slice()],
+                |r| r.get(0),
+            )
+            .expect("query stale outcome");
+        assert_eq!(remaining, 0);
+    }
+
+    let repeat = obligation("g2-idem-1", peer, wall_now + 90_000);
+    assert_eq!(
+        after.enqueue(repeat, no_record()).await,
+        EnqueueOutcome::AlreadyQueued {
+            deliver_until_ms: wall_now + 60_000
+        }
+    );
+    let mut conflict = obligation("g2-idem-1", peer, wall_now + 60_000);
+    conflict.payload = b"different bytes".to_vec();
+    assert_eq!(
+        after.enqueue(conflict, no_record()).await,
+        EnqueueOutcome::Conflict
+    );
+
+    for i in 1..DIRECT_SEND_OUTBOX_CAPS.per_partition {
+        assert_eq!(
+            after
+                .enqueue(
+                    obligation(&format!("g2-cap-{i}"), peer, wall_now + 60_000),
+                    no_record()
+                )
+                .await,
+            EnqueueOutcome::Queued
+        );
+    }
+    assert_eq!(
+        after
+            .enqueue(
+                obligation("g2-cap-overflow", peer, wall_now + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::Full
+    );
+    assert_eq!(
+        after.snapshot().await.len(),
+        DIRECT_SEND_OUTBOX_CAPS.per_partition
+    );
+
+    let blocked_dir = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir(blocked_dir.path().join(DIRECT_SEND_OUTBOX_FILE)).expect("blocker dir");
+    let blocked_outbox = outbox_in(&blocked_dir);
+    assert!(matches!(
+        blocked_outbox
+            .enqueue(
+                obligation("blocked-db", peer, wall_now + 60_000),
+                no_record()
+            )
+            .await,
+        EnqueueOutcome::WriteFailed(_)
+    ));
+    assert!(blocked_outbox.snapshot().await.is_empty());
 }

@@ -2,7 +2,7 @@
 //!
 //! A send with `deliver_until_ms` is not attempted inside the HTTP call.
 //! The route checks the request, writes an obligation to
-//! `<data_dir>/direct_send_outbox.json` and answers 202. A worker then
+//! `<data_dir>/direct_send_outbox.db` and answers 202. A worker then
 //! sends the obligation with the durable (v2) config under its
 //! `logical_id`, until one of these occurs:
 //!
@@ -16,11 +16,11 @@
 //!
 //! A retryable error (a cold recipient with no v2 advert yet, a timeout, a
 //! peer that is offline) keeps the obligation and schedules the next
-//! attempt. The store survives a restart. The commit, caps, retry schedule
-//! and boot load are the generic [`Outbox`].
+//! attempt. The store survives a restart on SQLite WAL (`synchronous=FULL`,
+//! mode 0600).
 //!
 //! The terminal outcomes (`delivered`, `expired`, `failed`, `cancelled`)
-//! are kept in memory with the same TTL and cap as the DM receipt ledger,
+//! are kept with the same TTL and cap as the DM receipt ledger,
 //! so `GET /direct/receipts/{logical_id}` can report them. Every receipt
 //! names the BLAKE3 digest of the bytes it proves delivered: a receipt for
 //! other bytes under the same `logical_id` never settles an obligation.
@@ -32,8 +32,8 @@
 //! deadline and `first_seen_ms` use the wall clock. At load held
 //! obligations are spread deterministically over 0–30 s.
 //!
-//! The sidecar holds the payloads unsealed (base64), written with
-//! owner-only permissions (0600) like the daemon's other sidecars.
+//! The database holds payloads unsealed, created with owner-only
+//! permissions (0600).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -46,10 +46,15 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::dm::{DmError, DmReceiptStatus, DmSendConfig, RECEIPT_LEDGER_CAP};
 use crate::identity::{AgentId, MachineId};
-use crate::storage::outbox::{Outbox, OutboxCaps, OutboxMap, OutboxRecord, Settled};
+use crate::storage::outbox::{OutboxCaps, OutboxMap, OutboxRecord};
 
-/// Sidecar file name in the daemon data dir.
-pub(in crate::server) const DIRECT_SEND_OUTBOX_FILE: &str = "direct_send_outbox.json";
+#[path = "direct_outbox_store.rs"]
+mod store;
+
+use store::{OutcomeRow, RescheduleRow, SqliteOutboxStore};
+
+pub(in crate::server) const DIRECT_SEND_OUTBOX_FILE: &str = "direct_send_outbox.db";
+pub(in crate::server) const DIRECT_SEND_OUTBOX_LEGACY_FILE: &str = "direct_send_outbox.json";
 
 /// Sidecar format version.
 const DIRECT_SEND_OUTBOX_VERSION: u32 = 1;
@@ -648,7 +653,92 @@ impl TerminalLedger {
             .map(|e| (e.outcome.clone(), e.digest))
     }
 
-    /// The live records, as the sidecar holds them.
+    fn restore_outcome(
+        &mut self,
+        request_id: [u8; 16],
+        outcome: DirectSendTerminal,
+        digest: [u8; 32],
+        recorded_at_ms: u64,
+        seq: u64,
+    ) {
+        self.next_seq = self.next_seq.max(seq.saturating_add(1));
+        self.entries.insert(
+            request_id,
+            TerminalEntry {
+                outcome,
+                digest,
+                recorded_at_ms,
+                seq,
+            },
+        );
+        self.order.push_back((request_id, seq));
+        while self.order.len() > DIRECT_SEND_OUTCOMES_CAP {
+            let Some((id, old_seq)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&id).is_some_and(|e| e.seq == old_seq) {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    fn ordered_outcomes(&self) -> Vec<([u8; 16], DirectSendTerminal, [u8; 32], u64)> {
+        self.order
+            .iter()
+            .filter_map(|(id, seq)| {
+                let entry = self.entries.get(id).filter(|e| e.seq == *seq)?;
+                Some((
+                    *id,
+                    entry.outcome.clone(),
+                    entry.digest,
+                    entry.recorded_at_ms,
+                ))
+            })
+            .collect()
+    }
+
+    fn prepare_attempt_entry(
+        &self,
+        request_id: [u8; 16],
+        recipient: &str,
+        digest: [u8; 32],
+        now_ms: u64,
+    ) -> AttemptEntry {
+        let mut entry = self
+            .attempts
+            .get(&request_id)
+            .cloned()
+            .unwrap_or_else(|| AttemptEntry {
+                recipient: recipient.to_string(),
+                digests: Vec::new(),
+                machines: Vec::new(),
+                last_ms: now_ms,
+            });
+        entry.last_ms = now_ms;
+        if !entry.digests.contains(&digest) && entry.digests.len() < DIRECT_SEND_ATTEMPT_DIGESTS_CAP
+        {
+            entry.digests.push(digest);
+        }
+        entry
+    }
+
+    fn prepare_machine_entry(
+        &self,
+        request_id: &[u8; 16],
+        machine: MachineId,
+    ) -> Option<AttemptEntry> {
+        let mut entry = self.attempts.get(request_id)?.clone();
+        if !entry.machines.contains(&machine)
+            && entry.machines.len() < DIRECT_SEND_ATTEMPT_MACHINES_CAP
+        {
+            entry.machines.push(machine);
+            Some(entry)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
     fn to_file(&self) -> OutcomesFile {
         let outcomes = self
             .order
@@ -902,6 +992,7 @@ pub(in crate::server) enum EnqueueOutcome {
     Full,
     /// The file was renamed into place but the directory fsync failed: the
     /// obligation is held and may be sent, but may not survive a crash.
+    #[allow(dead_code)]
     NotDurable(String),
     /// The durable write failed; nothing is stored.
     WriteFailed(String),
@@ -955,51 +1046,25 @@ struct UnresponsiveState {
     probe_retries: u32,
 }
 
-/// The durable send outbox: the store, its sidecar path, the locks and
-/// the terminal-outcome ledger.
-///
-/// Every transition that ends an obligation writes its outcome durably
-/// FIRST and removes the obligation after. A failed outcome write fails
-/// the transition (the send stays held). At load, an obligation that also
-/// has an outcome is removed: the outcome wins.
 pub(in crate::server) struct DirectSendOutbox {
     entries: RwLock<OutboxMap<DirectSendObligation>>,
-    path: PathBuf,
+    store: SqliteOutboxStore,
     persist_lock: Mutex<()>,
-    /// Serializes enqueue, cancel and drop: the checks and the write are
-    /// one step, so the generic insert never evicts an entry.
     admission: Mutex<()>,
     terminal: std::sync::Mutex<TerminalLedger>,
-    /// #1109 S2: sidecar of the terminal outcomes and attempt records, and
-    /// the lock that keeps its writes in order.
-    outcomes_path: PathBuf,
-    outcomes_lock: Mutex<()>,
-    /// Request ids with an attempt in flight. The value is the terminal
-    /// code to record if the recipient was blocked during the attempt
-    /// (then the obligation is not sent again).
     in_flight: std::sync::Mutex<HashMap<[u8; 16], Option<String>>>,
-    /// Outcomes a pass decided but could not write, by request id, with the
-    /// digest they are about. The next pass writes them again and makes no
-    /// attempt for those bytes. In memory only: after a restart the send is
-    /// decided again.
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
-    /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
     unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
-    last_real_attempt: std::sync::Mutex<HashMap<String, u64>>,
+    offline_probe_after: std::sync::Mutex<HashMap<String, u64>>,
     woken: std::sync::Mutex<HashSet<String>>,
 }
 
 impl DirectSendOutbox {
-    /// An empty outbox whose sidecar is `path`. The terminal outcomes are
-    /// kept in [`DIRECT_SEND_OUTCOMES_FILE`] in the same directory.
     pub(in crate::server) fn new(path: PathBuf) -> Self {
-        let outcomes_path = path.with_file_name(DIRECT_SEND_OUTCOMES_FILE);
         Self {
             entries: RwLock::new(HashMap::new()),
-            path,
-            outcomes_path,
-            outcomes_lock: Mutex::new(()),
+            store: SqliteOutboxStore::new(path),
             persist_lock: Mutex::new(()),
             admission: Mutex::new(()),
             terminal: std::sync::Mutex::new(TerminalLedger::default()),
@@ -1007,7 +1072,7 @@ impl DirectSendOutbox {
             unwritten: std::sync::Mutex::new(HashMap::new()),
             nudged: std::sync::Mutex::new(HashMap::new()),
             unresponsive: std::sync::Mutex::new(HashMap::new()),
-            last_real_attempt: std::sync::Mutex::new(HashMap::new()),
+            offline_probe_after: std::sync::Mutex::new(HashMap::new()),
             woken: std::sync::Mutex::new(HashSet::new()),
         }
     }
@@ -1030,8 +1095,8 @@ impl DirectSendOutbox {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn last_real_attempt(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
-        self.last_real_attempt
+    fn offline_probe_after(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.offline_probe_after
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1052,103 +1117,114 @@ impl DirectSendOutbox {
         request_id.is_some_and(|id| self.in_flight().contains_key(&id))
     }
 
-    fn outbox(&self) -> Outbox<'_, DirectSendObligation> {
-        Outbox::new(
-            &self.entries,
-            &self.path,
-            &self.persist_lock,
-            DIRECT_SEND_OUTBOX_CAPS,
-        )
-    }
-
     fn terminal(&self) -> std::sync::MutexGuard<'_, TerminalLedger> {
         self.terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Apply `change` to a copy of the ledger, write the copy to the
-    /// outcomes sidecar (owner-only, durable), and only then make it the
-    /// ledger in memory. On error nothing changes in memory.
-    async fn commit_ledger(
+    fn build_outcome_rows(&self, outcomes: &[Outcome], wall_now_ms: u64) -> Vec<OutcomeRow> {
+        let mut seq = self.terminal().next_seq;
+        outcomes
+            .iter()
+            .map(|(request_id, outcome, digest)| {
+                let row = OutcomeRow {
+                    request_id: *request_id,
+                    outcome: outcome.clone(),
+                    digest: *digest,
+                    recorded_at_ms: wall_now_ms,
+                    seq,
+                };
+                seq = seq.wrapping_add(1);
+                row
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn db_path(&self) -> &Path {
+        self.store.db_path()
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) async fn pragmas_for_test(&self) -> Result<(String, i64, i32), String> {
+        self.store.pragmas().await
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) async fn set_read_only_for_test(
         &self,
-        change: impl FnOnce(&mut TerminalLedger, u64),
+        read_only: bool,
     ) -> Result<(), String> {
-        let _ordered = self.outcomes_lock.lock().await;
-        let mut next = self.terminal().clone();
-        change(&mut next, now_unix_ms());
-        let bytes = serde_json::to_vec(&next.to_file()).map_err(|e| e.to_string())?;
-        match crate::storage::write_private_bytes_durable_typed(&self.outcomes_path, bytes).await {
-            Ok(()) => {}
-            // After the rename the file holds `next`: memory follows it.
-            Err(e) if e.crossed_rename() => {
-                *self.terminal() = next;
-                return Err(e.to_string());
-            }
-            Err(e) => return Err(e.to_string()),
-        }
-        *self.terminal() = next;
-        Ok(())
+        self.store.set_read_only(read_only).await
     }
 
-    /// Write `outcomes` durably. See [`Self::commit_ledger`].
-    async fn record_terminal(&self, outcomes: Vec<Outcome>) -> Result<(), String> {
-        if outcomes.is_empty() {
-            return Ok(());
-        }
-        self.commit_ledger(|ledger, now_ms| {
-            for (request_id, outcome, digest) in outcomes {
-                ledger.record(request_id, outcome, digest, now_ms);
-            }
-        })
-        .await
+    #[cfg(test)]
+    pub(in crate::server) fn set_skip_migration_rename_for_test(&self, skip: bool) {
+        self.store.set_skip_migration_rename(skip);
     }
 
-    /// Write a pass's `outcomes` and the machines its attempts were pinned
-    /// to (#2007) in one durable write. See [`Self::commit_ledger`].
-    async fn record_pass(
-        &self,
-        outcomes: Vec<Outcome>,
-        pinned: Vec<([u8; 16], MachineId)>,
-    ) -> Result<(), String> {
-        if outcomes.is_empty() && pinned.is_empty() {
-            return Ok(());
-        }
-        self.commit_ledger(|ledger, now_ms| {
-            for (request_id, machine) in pinned {
-                ledger.note_machine(&request_id, machine);
-            }
-            for (request_id, outcome, digest) in outcomes {
-                ledger.record(request_id, outcome, digest, now_ms);
-            }
-        })
-        .await
-    }
-
-    /// Test seam: write outcomes durably without touching the outbox (a
-    /// crash between the two writes).
     #[cfg(test)]
     pub(in crate::server) async fn record_outcomes_only(
         &self,
         outcomes: Vec<Outcome>,
     ) -> Result<(), String> {
-        self.record_terminal(outcomes).await
+        if outcomes.is_empty() {
+            return Ok(());
+        }
+        let _persist = self.persist_lock.lock().await;
+        let wall_now_ms = now_unix_ms();
+        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        self.store
+            .settle_outcomes_and_remove_tx(rows, Vec::new(), None, wall_now_ms)
+            .await?;
+        let mut terminal = self.terminal();
+        for (request_id, outcome, digest) in outcomes {
+            terminal.record(request_id, outcome, digest, wall_now_ms);
+        }
+        Ok(())
     }
 
-    /// Test seam: note attempted digests, and the machine each attempt was
-    /// pinned to, durably.
     #[cfg(test)]
     pub(in crate::server) async fn note_attempts(
         &self,
         attempts: Vec<([u8; 16], String, [u8; 32], MachineId)>,
     ) -> Result<(), String> {
-        self.commit_ledger(|ledger, now_ms| {
-            for (request_id, recipient, digest, machine) in attempts {
-                ledger.note_attempt(request_id, &recipient, digest, now_ms);
-                ledger.note_machine(&request_id, machine);
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let _persist = self.persist_lock.lock().await;
+        let wall_now_ms = now_unix_ms();
+        let prepared: Vec<([u8; 16], AttemptEntry)> = {
+            let terminal = self.terminal();
+            let mut staged: HashMap<[u8; 16], AttemptEntry> = HashMap::new();
+            for (request_id, recipient, digest, machine) in &attempts {
+                let entry = staged.entry(*request_id).or_insert_with(|| {
+                    terminal.prepare_attempt_entry(*request_id, recipient, *digest, wall_now_ms)
+                });
+                entry.last_ms = wall_now_ms;
+                if !entry.digests.contains(digest)
+                    && entry.digests.len() < DIRECT_SEND_ATTEMPT_DIGESTS_CAP
+                {
+                    entry.digests.push(*digest);
+                }
+                if !entry.machines.contains(machine)
+                    && entry.machines.len() < DIRECT_SEND_ATTEMPT_MACHINES_CAP
+                {
+                    entry.machines.push(*machine);
+                }
             }
-        })
-        .await
+            staged.into_iter().collect()
+        };
+        self.store
+            .record_attempts_tx(prepared, Vec::new(), wall_now_ms, wall_now_ms)
+            .await?;
+        let mut terminal = self.terminal();
+        for (request_id, recipient, digest, machine) in attempts {
+            terminal.note_attempt(request_id, &recipient, digest, wall_now_ms);
+            terminal.note_machine(&request_id, machine);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -1160,54 +1236,26 @@ impl DirectSendOutbox {
         .await
     }
 
-    /// Load the sidecars at boot. Missing means empty; a bad file is moved
-    /// aside, that part starts empty, and the error is returned (the daemon
+    /// Load the outbox database at boot (running one-time legacy JSON
+    /// migration if present). Missing means empty; a corrupt database is moved
+    /// aside, the outbox starts empty, and the error is returned (the daemon
     /// still starts). Persisted retry times belong to the previous process's
     /// monotonic clock, so loaded obligations are spread deterministically
     /// over `0..=DIRECT_SEND_RESTART_SPREAD_MS` from `now.mono_ms` (capped at
-    /// `deliver_until_ms`). An obligation that also has an outcome is removed:
-    /// the outcome was written first, so the removal is what a crash
-    /// interrupted.
+    /// `deliver_until_ms`).
     pub(in crate::server) async fn load_at(&self, now: DirectSendNow) -> Result<(), String> {
-        let loaded = self.outbox().load(now.wall_ms).await;
-        for obligation in self.entries.write().await.values_mut().flatten() {
+        let _admission = self.admission.lock().await;
+        let _persist = self.persist_lock.lock().await;
+        let mut loaded = self.store.load_and_migrate(now, now_unix_ms()).await;
+        for obligation in loaded.entries.values_mut().flatten() {
             let spread = restart_spread_ms(&obligation.request_id);
             obligation.next_retry_at_ms =
                 schedule_next_retry_at_ms(now, obligation.deliver_until_ms, spread);
         }
-        let outcomes = self.load_outcomes(now.wall_ms).await;
-        let held: Vec<DirectSendObligation> = self
-            .entries
-            .read()
-            .await
-            .values()
-            .flatten()
-            .cloned()
-            .collect();
-        let finished: Vec<DirectSendObligation> = {
-            let now_ms = now_unix_ms();
-            let mut terminal = self.terminal();
-            held.into_iter()
-                .filter(|o| {
-                    o.request_id_bytes()
-                        .is_some_and(|id| terminal.get(&id, now_ms).is_some())
-                })
-                .collect()
-        };
-        let reconciled = if finished.is_empty() {
-            Ok(())
-        } else {
-            tracing::info!(
-                count = finished.len(),
-                "#1109: removing queued sends whose outcome was already recorded"
-            );
-            self.remove(finished).await
-        };
         {
-            let entries = self.entries.read().await;
             let mut unresponsive = self.unresponsive();
             unresponsive.clear();
-            for (recipient, list) in entries.iter() {
+            for (recipient, list) in &loaded.entries {
                 let max_retries = list.iter().map(|o| o.retry_count).max().unwrap_or(0);
                 if max_retries > 0 {
                     unresponsive.insert(
@@ -1220,57 +1268,33 @@ impl DirectSendOutbox {
                 }
             }
         }
-        self.last_real_attempt().clear();
+        {
+            let mut probes = self.offline_probe_after();
+            probes.clear();
+            if now.wall_ms > 0 {
+                for (recipient, last_wall) in loaded.last_real_attempt_walls {
+                    let remaining = if now.wall_ms >= last_wall {
+                        DIRECT_SEND_OFFLINE_PROBE_MS.saturating_sub(now.wall_ms - last_wall)
+                    } else {
+                        DIRECT_SEND_OFFLINE_PROBE_MS
+                    };
+                    if remaining > 0 {
+                        probes.insert(recipient, now.mono_ms.saturating_add(remaining));
+                    }
+                }
+            }
+        }
         self.woken().clear();
-        let errors: Vec<String> = [loaded, outcomes, reconciled]
-            .into_iter()
-            .filter_map(Result::err)
-            .collect();
-        if errors.is_empty() {
+        *self.entries.write().await = loaded.entries;
+        *self.terminal() = loaded.terminal;
+        self.unwritten().clear();
+        if loaded.errors.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("; "))
+            Err(loaded.errors.join("; "))
         }
     }
 
-    async fn load_outcomes(&self, aside_stamp_ms: u64) -> Result<(), String> {
-        let path = &self.outcomes_path;
-        let bytes = match crate::w3h_inline::fs::read(path).await {
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(format!("failed to read {}: {e}", path.display())),
-        };
-        match TerminalLedger::from_bytes(&bytes, now_unix_ms()) {
-            Ok(ledger) => {
-                *self.terminal() = ledger;
-                Ok(())
-            }
-            Err(error) => {
-                let aside = path.with_extension(format!("corrupt-{aside_stamp_ms}"));
-                let _ = crate::w3h_inline::fs::rename(path, &aside).await;
-                Err(format!(
-                    "{}: direct send outcomes {error} (file moved aside to {})",
-                    path.display(),
-                    aside.display()
-                ))
-            }
-        }
-    }
-
-    /// #1109 S2: an accepted v2 ACK for `request_id` arrived from `sender`
-    /// on `machine` with no waiter and no tombstone (for example after a
-    /// restart). It proves delivery only of the bytes ever attempted under
-    /// that id, so it counts only when exactly one digest was attempted, to
-    /// `sender`, and an attempt was pinned to `machine` (#2007; an attempt
-    /// record with no machine, such as one written before #2007, matches no
-    /// ACK):
-    ///
-    /// - a held obligation with that digest is settled `delivered` (no
-    ///   further send);
-    /// - with nothing held, an `expired`, `failed` or `cancelled` outcome
-    ///   with that digest becomes `delivered_late`.
-    ///
-    /// Anything else changes nothing. Returns whether something changed.
     pub(in crate::server) async fn settle_late_ack(
         &self,
         request_id: &[u8; 16],
@@ -1279,7 +1303,6 @@ impl DirectSendOutbox {
     ) -> bool {
         let _admission = self.admission.lock().await;
         if self.is_in_flight(Some(*request_id)) {
-            // The attempt's own waiter takes the ACK.
             return false;
         }
         let sender_hex = hex::encode(sender.as_bytes());
@@ -1293,31 +1316,48 @@ impl DirectSendOutbox {
             );
             return false;
         };
-        let held = self.entries.read().await.get(&sender_hex).and_then(|list| {
-            list.iter()
-                .find(|o| o.request_id == hex::encode(request_id))
-                .cloned()
-        });
+        let request_hex = hex::encode(request_id);
+        let held = self
+            .entries
+            .read()
+            .await
+            .get(&sender_hex)
+            .and_then(|list| list.iter().find(|o| o.request_id == request_hex).cloned());
         if let Some(held) = held {
             if held.payload_digest() != attempted {
                 tracing::info!(
-                    request_id = %hex::encode(request_id),
+                    request_id = %request_hex,
                     "#1109: late ACK ignored: the held payload was never attempted"
                 );
                 return false;
             }
-            let outcome = vec![(*request_id, DirectSendTerminal::Delivered, attempted)];
-            if let Err(e) = self.record_terminal(outcome).await {
+            let _persist = self.persist_lock.lock().await;
+            let wall_now_ms = now_unix_ms();
+            let outcomes = vec![(*request_id, DirectSendTerminal::Delivered, attempted)];
+            let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+            if let Err(e) = self
+                .store
+                .settle_outcomes_and_remove_tx(
+                    rows,
+                    vec![(sender_hex.clone(), held.request_id.clone())],
+                    Some((sender_hex.clone(), 0)),
+                    wall_now_ms,
+                )
+                .await
+            {
                 tracing::error!("#1109: failed to record a late ACK: {e}");
                 return false;
             }
-            if let Err(e) = self.remove(vec![held]).await {
-                // The outcome is durable; the next pass or load removes it.
-                tracing::error!("#1109: late ACK recorded, removal failed: {e}");
-            }
+            self.terminal().record(
+                *request_id,
+                DirectSendTerminal::Delivered,
+                attempted,
+                wall_now_ms,
+            );
+            self.remove_held_in_memory(&[held]).await;
             self.mark_recipient_responsive(&sender_hex, 0).await;
             tracing::info!(
-                request_id = %hex::encode(request_id),
+                request_id = %request_hex,
                 "#1109: a late durable ACK settled a queued direct send"
             );
             return true;
@@ -1325,9 +1365,27 @@ impl DirectSendOutbox {
         let ended = self.terminal().get(request_id, now_unix_ms());
         match ended {
             Some((outcome, digest)) if !outcome.delivered() && digest == attempted => {
+                let _persist = self.persist_lock.lock().await;
+                let wall_now_ms = now_unix_ms();
                 let late = vec![(*request_id, DirectSendTerminal::DeliveredLate, digest)];
-                match self.record_terminal(late).await {
+                let rows = self.build_outcome_rows(&late, wall_now_ms);
+                match self
+                    .store
+                    .settle_outcomes_and_remove_tx(
+                        rows,
+                        Vec::new(),
+                        Some((sender_hex.clone(), 0)),
+                        wall_now_ms,
+                    )
+                    .await
+                {
                     Ok(()) => {
+                        self.terminal().record(
+                            *request_id,
+                            DirectSendTerminal::DeliveredLate,
+                            digest,
+                            wall_now_ms,
+                        );
                         self.mark_recipient_responsive(&sender_hex, 0).await;
                         true
                     }
@@ -1393,7 +1451,6 @@ impl DirectSendOutbox {
             {
                 return false;
             }
-            // Only recent nudges are kept, so the map stays small.
             nudged.retain(|_, at| nudged_recently(*at));
         }
         // Keep `retry_count` on wakes: connection/presence churn while a peer
@@ -1415,14 +1472,17 @@ impl DirectSendOutbox {
         matched
     }
 
-    /// All held obligations (test view).
     #[cfg(test)]
     pub(in crate::server) async fn snapshot(&self) -> Vec<DirectSendObligation> {
-        self.outbox().snapshot().await
+        self.entries
+            .read()
+            .await
+            .values()
+            .flatten()
+            .cloned()
+            .collect()
     }
 
-    /// Store `obligation` unless the same request is already held. `ledger`
-    /// is what the DM receipt ledger knows about its request id.
     pub(in crate::server) async fn enqueue(
         &self,
         mut obligation: DirectSendObligation,
@@ -1449,9 +1509,6 @@ impl DirectSendOutbox {
             if self.is_in_flight(request_id) {
                 return EnqueueOutcome::InFlight;
             }
-            // Other bytes were delivered, or attempted with an unknown
-            // outcome, under this key: the recipient may hold them, so these
-            // bytes can never be delivered under it.
             let (delivered_other, attempted_other, has_outcome) = match request_id {
                 Some(id) => {
                     let mut terminal = self.terminal();
@@ -1469,8 +1526,6 @@ impl DirectSendOutbox {
             if delivered_other || attempted_other || ledger.delivered_other_bytes(&digest) {
                 return EnqueueOutcome::Conflict;
             }
-            // The caps `Outbox::validate` checks at load, applied to the
-            // store with this entry added.
             let caps = DIRECT_SEND_OUTBOX_CAPS;
             let size = obligation.byte_size();
             let (part_count, part_bytes) = entries
@@ -1493,39 +1548,35 @@ impl DirectSendOutbox {
             }
             has_outcome
         };
-        // The earlier outcome under this key is forgotten durably BEFORE the
-        // obligation is stored, or a load would let it win over the new one.
-        if let (true, Some(id)) = (has_outcome, request_id) {
-            if let Err(e) = self.commit_ledger(|ledger, _| ledger.forget(&id)).await {
-                return EnqueueOutcome::WriteFailed(e);
-            }
+        let _persist = self.persist_lock.lock().await;
+        obligation.next_retry_at_ms = 0;
+        let forget_id = if has_outcome { request_id } else { None };
+        let wall_now_ms = now_unix_ms();
+        if let Err(e) = self
+            .store
+            .enqueue_tx(obligation.clone(), forget_id, wall_now_ms)
+            .await
+        {
+            return EnqueueOutcome::WriteFailed(e);
+        }
+        if let Some(id) = forget_id {
+            self.terminal().forget(&id);
         }
         // A new send under this key: an outcome an earlier pass could not
         // write was about a send that is gone.
         if let Some(id) = request_id {
             self.unwritten().remove(&id);
         }
-        // Due at once on this process's monotonic clock.
-        obligation.next_retry_at_ms = 0;
-        match self.outbox().insert(obligation).await {
-            Ok(()) => EnqueueOutcome::Queued,
-            Err(e) if e.crossed_rename() => {
-                tracing::error!(
-                    error = %e,
-                    "#1109: direct send obligation stored, but durability is not confirmed \
-                     (directory fsync failed)"
-                );
-                EnqueueOutcome::NotDurable(e.to_string())
-            }
-            Err(e) => EnqueueOutcome::WriteFailed(e.to_string()),
+        {
+            let mut entries = self.entries.write().await;
+            let list = entries.entry(obligation.recipient.clone()).or_default();
+            list.retain(|o| o.request_id != obligation.request_id);
+            list.push(obligation);
+            list.sort_by_key(DirectSendObligation::first_seen_ms);
         }
+        EnqueueOutcome::Queued
     }
 
-    /// Is there room in the attempt memory for one more request id? Every
-    /// held send without an attempt record will need one, so they count
-    /// too. Refusing here keeps the promise that an attempt record lasts
-    /// [`DIRECT_SEND_OUTCOMES_KEEP_MS`]: [`TerminalLedger::note_attempt`]
-    /// then never evicts one by count.
     fn attempt_room(
         &self,
         entries: &OutboxMap<DirectSendObligation>,
@@ -1545,11 +1596,6 @@ impl DirectSendOutbox {
         terminal.attempts.len().saturating_add(pending) < DIRECT_SEND_OUTCOMES_CAP
     }
 
-    /// Record `cancelled` durably for the held obligation `request_id` to
-    /// `recipient`, then remove it. While an attempt is in flight the
-    /// answer is [`CancelOutcome::InFlight`]: the attempt cannot be
-    /// recalled. When the outcome cannot be written the send stays held
-    /// ([`CancelOutcome::NotDurable`]).
     pub(in crate::server) async fn cancel(
         &self,
         recipient: &AgentId,
@@ -1570,32 +1616,41 @@ impl DirectSendOutbox {
         if self.is_in_flight(Some(*request_id)) {
             return CancelOutcome::InFlight;
         }
-        let outcome = vec![(
-            *request_id,
-            DirectSendTerminal::Cancelled,
-            held.payload_digest(),
-        )];
-        if let Err(e) = self.record_terminal(outcome).await {
+        let _persist = self.persist_lock.lock().await;
+        let wall_now_ms = now_unix_ms();
+        let digest = held.payload_digest();
+        let outcomes = vec![(*request_id, DirectSendTerminal::Cancelled, digest)];
+        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        if let Err(e) = self
+            .store
+            .settle_outcomes_and_remove_tx(
+                rows,
+                vec![(recipient_hex, request_hex)],
+                None,
+                wall_now_ms,
+            )
+            .await
+        {
             return CancelOutcome::NotDurable(e);
         }
-        if let Err(e) = self.remove(vec![held]).await {
-            // The outcome is durable; the next pass or load removes it.
-            tracing::error!("#1109: cancel recorded, removal failed: {e}");
-        }
+        self.terminal().record(
+            *request_id,
+            DirectSendTerminal::Cancelled,
+            digest,
+            wall_now_ms,
+        );
+        self.remove_held_in_memory(&[held]).await;
         CancelOutcome::Cancelled
     }
 
-    /// Record `failed` with `code` durably for every obligation held for
-    /// `recipient` (a contact was blocked), then remove them. An obligation
-    /// with an attempt in flight is marked instead: the attempt's outcome
-    /// is recorded and it is not sent again. Returns how many.
     pub(in crate::server) async fn drop_recipient(&self, recipient: &AgentId, code: &str) -> usize {
         let _admission = self.admission.lock().await;
+        let recipient_hex = hex::encode(recipient.as_bytes());
         let mut held: Vec<DirectSendObligation> = self
             .entries
             .read()
             .await
-            .get(&hex::encode(recipient.as_bytes()))
+            .get(&recipient_hex)
             .cloned()
             .unwrap_or_default();
         let mut marked = 0;
@@ -1628,166 +1683,53 @@ impl DirectSendOutbox {
                 })
             })
             .collect();
-        if let Err(e) = self.record_terminal(outcomes).await {
-            // Still held; the worker's per-attempt check drops them.
+        let remove_keys: Vec<(String, String)> = held
+            .iter()
+            .map(|o| (o.recipient.clone(), o.request_id.clone()))
+            .collect();
+        let _persist = self.persist_lock.lock().await;
+        let wall_now_ms = now_unix_ms();
+        let rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+        if let Err(e) = self
+            .store
+            .settle_outcomes_and_remove_tx(rows, remove_keys, None, wall_now_ms)
+            .await
+        {
             tracing::error!("#1109: failed to record dropped sends to a blocked contact: {e}");
             return marked;
         }
-        let count = held.len();
-        if let Err(e) = self.remove(held).await {
-            tracing::error!("#1109: dropped sends recorded, removal failed: {e}");
+        {
+            let mut terminal = self.terminal();
+            for (request_id, outcome, digest) in outcomes {
+                terminal.record(request_id, outcome, digest, wall_now_ms);
+            }
         }
+        let count = held.len();
+        self.remove_held_in_memory(&held).await;
         count + marked
     }
 
-    /// Remove `entries` durably. A failure after the rename counts as
-    /// removed (memory and disk hold the new set).
-    async fn remove(&self, entries: Vec<DirectSendObligation>) -> Result<(), String> {
-        let result = match self
-            .outbox()
-            .settle(0, &entries, &[], DIRECT_SEND_RETRY_SECS)
-            .await
+    async fn remove_held_in_memory(&self, removed: &[DirectSendObligation]) {
         {
-            Settled::Committed { .. } => Ok(()),
-            Settled::Unconfirmed(e) => {
-                tracing::error!(
-                    error = %e,
-                    "#1109: direct send outbox applied, but durability is not confirmed"
-                );
-                Ok(())
+            let mut entries = self.entries.write().await;
+            for entry in removed {
+                if let Some(list) = entries.get_mut(&entry.recipient) {
+                    list.retain(|o| !o.same_entry(entry));
+                }
             }
-            Settled::RolledBack(e) => Err(e.to_string()),
-        };
-        if result.is_ok() {
-            self.prune_unresponsive().await;
+            entries.retain(|_, list| !list.is_empty());
         }
-        result
+        self.prune_unresponsive().await;
     }
 
     async fn prune_unresponsive(&self) {
         let held = self.entries.read().await;
         self.unresponsive()
             .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
-        self.last_real_attempt()
+        self.offline_probe_after()
             .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
         self.woken()
             .retain(|recipient| held.get(recipient).is_some_and(|list| !list.is_empty()));
-    }
-
-    async fn settle_pass(
-        &self,
-        now: DirectSendNow,
-        resolved: &[DirectSendObligation],
-        rescheduled: &[(DirectSendObligation, Option<u64>)],
-        delivered_recipients: &HashSet<String>,
-        prev_unresponsive: &HashMap<String, UnresponsiveState>,
-    ) -> HashMap<String, UnresponsiveState> {
-        let mut newly_unresponsive: HashMap<String, UnresponsiveState> = HashMap::new();
-        let _guard = self.persist_lock.lock().await;
-        let snapshot = self.entries.read().await.clone();
-        let mut next = snapshot.clone();
-        let mut changed = false;
-
-        for entry in resolved {
-            if let Some(list) = next.get_mut(&entry.recipient) {
-                let before = list.len();
-                list.retain(|o| !o.same_entry(entry));
-                if list.len() != before {
-                    changed = true;
-                }
-            }
-        }
-
-        let mut rescheduled_ids: HashSet<String> = HashSet::with_capacity(rescheduled.len());
-        for (entry, probe_cap_ms) in rescheduled {
-            let Some(live) = next
-                .get_mut(&entry.recipient)
-                .and_then(|list| list.iter_mut().find(|o| o.same_entry(entry)))
-            else {
-                continue;
-            };
-            live.record_attempt(entry);
-            let retry_count = live.retry_count.saturating_add(1);
-            let prev_retries = prev_unresponsive
-                .get(&live.recipient)
-                .map_or(0, |s| s.probe_retries);
-            let backoff_step = prev_retries.saturating_add(1).max(retry_count);
-            let delay_ms = live
-                .request_id_bytes()
-                .map(|id| retry_delay_ms(&id, backoff_step))
-                .unwrap_or_else(|| {
-                    crate::storage::outbox::retry_delay_secs(DIRECT_SEND_RETRY_SECS, backoff_step)
-                        .saturating_mul(1000)
-                });
-            let mut next_at = schedule_next_retry_at_ms(now, live.deliver_until_ms, delay_ms);
-            let mut gate_ms = now.mono_ms.saturating_add(delay_ms);
-            if let Some(cap_ms) = probe_cap_ms {
-                next_at = next_at.min(*cap_ms);
-                gate_ms = gate_ms.min(*cap_ms);
-            }
-            live.set_schedule(retry_count, next_at);
-            rescheduled_ids.insert(live.request_id.clone());
-            newly_unresponsive
-                .entry(live.recipient.clone())
-                .and_modify(|state| {
-                    state.gate_ms = state.gate_ms.min(gate_ms);
-                    state.probe_retries = state.probe_retries.max(backoff_step);
-                })
-                .or_insert(UnresponsiveState {
-                    gate_ms,
-                    probe_retries: backoff_step,
-                });
-            changed = true;
-        }
-
-        for recipient in delivered_recipients {
-            if let Some(list) = next.get_mut(recipient) {
-                for entry in list.iter_mut() {
-                    if !rescheduled_ids.contains(&entry.request_id) {
-                        if entry.retry_count > 0 {
-                            entry.retry_count = 0;
-                            changed = true;
-                        }
-                        if entry.next_retry_at_ms > now.mono_ms {
-                            entry.next_retry_at_ms = now.mono_ms;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        next.retain(|_, list| !list.is_empty());
-        if !changed {
-            return newly_unresponsive;
-        }
-        let bytes = match DirectSendObligation::encode(&next) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                tracing::error!(error = %e, "#1109: failed to encode direct send outbox");
-                return HashMap::new();
-            }
-        };
-        match crate::storage::write_private_bytes_durable_typed(&self.path, bytes).await {
-            Ok(()) => {
-                *self.entries.write().await = next;
-                newly_unresponsive
-            }
-            Err(e) if e.crossed_rename() => {
-                *self.entries.write().await = next;
-                tracing::error!(
-                    error = %e,
-                    "#1109: direct send outbox applied, but durability is not confirmed \
-                     (directory fsync failed)"
-                );
-                newly_unresponsive
-            }
-            Err(e) => {
-                *self.entries.write().await = snapshot;
-                tracing::error!(error = %e, "#1109: failed to persist direct send outbox");
-                HashMap::new()
-            }
-        }
     }
 
     async fn held(&self, recipient_hex: &str, request_id_hex: &str) -> Option<[u8; 32]> {
@@ -1799,11 +1741,6 @@ impl DirectSendOutbox {
             .map(DirectSendObligation::payload_digest)
     }
 
-    /// The receipt status of `request_id` to `recipient`. A recorded
-    /// outcome for the held bytes wins (its removal is pending); then a
-    /// held obligation reads `queued`, unless the DM ledger already proves
-    /// delivery of its bytes; then a DM ledger delivery; then a terminal
-    /// outcome; then the DM ledger's own answer.
     pub(in crate::server) async fn receipt(
         &self,
         recipient: &AgentId,
@@ -1821,8 +1758,6 @@ impl DirectSendOutbox {
             }
             (Some(digest), _) => DirectSendReceipt::plain("queued", Some(digest)),
             (None, terminal) => {
-                // Nothing held: the answer names the bytes it is about, so a
-                // caller can tell a receipt for other bytes from its own.
                 if ledger.delivered() {
                     return DirectSendReceipt::plain(ledger.status.as_str(), ledger.digest);
                 }
@@ -1834,8 +1769,6 @@ impl DirectSendOutbox {
         }
     }
 
-    /// Drop unwritten outcomes whose send is no longer held (cancelled or
-    /// dropped since), so a later send under the same key starts fresh.
     async fn forget_unwritten_not_held(&self) {
         if self.unwritten().is_empty() {
             return;
@@ -1869,16 +1802,12 @@ impl DirectSendOutbox {
             .collect()
     }
 
-    /// One worker pass at `now`. `ledger` reads the DM receipt ledger;
-    /// `transport` checks the recipient and makes the sends.
     pub(in crate::server) async fn step(
         &self,
         now: DirectSendNow,
         ledger: &(dyn Fn(&[u8; 16]) -> LedgerReceipt + Sync),
         transport: &dyn DirectSendTransport,
     ) {
-        // Selection runs under the admission lock and marks each chosen
-        // send in flight, so a cancel, block or enqueue sees the attempt.
         let admission = self.admission.lock().await;
         self.forget_unwritten_not_held().await;
         let mut due = self.due(now).await;
@@ -1920,12 +1849,10 @@ impl DirectSendOutbox {
                 .request_id_bytes()
                 .zip(crate::server::parse_agent_id_hex(&obligation.recipient).ok());
             let Some((request_id, recipient)) = parsed else {
-                // `check` refuses this at load; keep the pass total anyway.
                 finished.push(obligation);
                 continue;
             };
             let digest = obligation.payload_digest();
-            // The ledger runs on the wall clock it records with.
             let recorded = self.terminal().get(&request_id, now_unix_ms());
             let unwritten_outcome = self
                 .unwritten()
@@ -1985,15 +1912,15 @@ impl DirectSendOutbox {
                 };
                 let was_woken = woken_snapshot.contains(&obligation.recipient);
                 if offline && !was_woken {
-                    let last_attempt_ms =
-                        self.last_real_attempt().get(&obligation.recipient).copied();
-                    if let Some(anchor_ms) = last_attempt_ms {
-                        if now.mono_ms.saturating_sub(anchor_ms) < DIRECT_SEND_OFFLINE_PROBE_MS {
+                    let probe_at_ms = self
+                        .offline_probe_after()
+                        .get(&obligation.recipient)
+                        .copied();
+                    if let Some(probe_at_ms) = probe_at_ms {
+                        if now.mono_ms < probe_at_ms {
                             unresponsive_probed.insert(obligation.recipient.clone());
                             obligation.last_error = Some(PEER_LIKELY_OFFLINE_CODE.to_string());
-                            let probe_cap_ms =
-                                anchor_ms.saturating_add(DIRECT_SEND_OFFLINE_PROBE_MS);
-                            rescheduled.push((obligation, Some(probe_cap_ms)));
+                            rescheduled.push((obligation, Some(probe_at_ms)));
                             continue;
                         }
                     }
@@ -2010,35 +1937,67 @@ impl DirectSendOutbox {
                 to_send.push((obligation, request_id, recipient));
             }
         }
-        // The attempted digests are durable before any byte goes out, so a
-        // late ACK after a restart can only settle the bytes it can prove.
+        // Attempt digests must be durable before any byte leaves the daemon, so a
+        // late ACK after a restart can only settle bytes proven to have been tried.
         if !to_send.is_empty() {
+            let _persist = self.persist_lock.lock().await;
+            let wall_now_ms = now_unix_ms();
             let noted: Vec<([u8; 16], String, [u8; 32])> = to_send
                 .iter()
                 .map(|(o, id, _)| (*id, o.recipient.clone(), o.payload_digest()))
                 .collect();
-            let written = self
-                .commit_ledger(|ledger, now_ms| {
-                    for (request_id, recipient, digest) in noted {
-                        ledger.note_attempt(request_id, &recipient, digest, now_ms);
+            let prepared_attempts: Vec<([u8; 16], AttemptEntry)> = {
+                let terminal = self.terminal();
+                noted
+                    .iter()
+                    .map(|(id, recipient, digest)| {
+                        (
+                            *id,
+                            terminal.prepare_attempt_entry(*id, recipient, *digest, wall_now_ms),
+                        )
+                    })
+                    .collect()
+            };
+            let attempted_recipients: Vec<String> = to_send
+                .iter()
+                .map(|(o, _, _)| o.recipient.clone())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            match self
+                .store
+                .record_attempts_tx(
+                    prepared_attempts,
+                    attempted_recipients,
+                    now.wall_ms,
+                    wall_now_ms,
+                )
+                .await
+            {
+                Ok(()) => {
+                    {
+                        let mut terminal = self.terminal();
+                        for (request_id, recipient, digest) in noted {
+                            terminal.note_attempt(request_id, &recipient, digest, wall_now_ms);
+                        }
                     }
-                })
-                .await;
-            if let Err(e) = written {
-                tracing::error!("#1109: attempts not recorded; no sends this pass: {e}");
-                to_send.clear();
-            } else {
-                {
-                    let mut attempts = self.last_real_attempt();
-                    for (obligation, _, _) in &to_send {
-                        attempts.insert(obligation.recipient.clone(), now.mono_ms);
+                    {
+                        let mut probes = self.offline_probe_after();
+                        let next_probe = now.mono_ms.saturating_add(DIRECT_SEND_OFFLINE_PROBE_MS);
+                        for (obligation, _, _) in &to_send {
+                            probes.insert(obligation.recipient.clone(), next_probe);
+                        }
+                    }
+                    if !consumed_woken.is_empty() {
+                        let mut woken = self.woken();
+                        for recipient in &consumed_woken {
+                            woken.remove(recipient);
+                        }
                     }
                 }
-                if !consumed_woken.is_empty() {
-                    let mut woken = self.woken();
-                    for recipient in &consumed_woken {
-                        woken.remove(recipient);
-                    }
+                Err(e) => {
+                    tracing::error!("#1109: attempts not recorded; no sends this pass: {e}");
+                    to_send.clear();
                 }
             }
         }
@@ -2049,6 +2008,7 @@ impl DirectSendOutbox {
             }
         }
         let sent_ids: Vec<[u8; 16]> = to_send.iter().map(|(_, id, _)| *id).collect();
+        let sent_id_set: HashSet<[u8; 16]> = sent_ids.iter().copied().collect();
         drop(admission);
 
         let sends = to_send
@@ -2108,11 +2068,6 @@ impl DirectSendOutbox {
             }
         }
 
-        // Outcomes first: an obligation leaves the outbox only once its
-        // outcome is durable. A failed write keeps them all held, and the
-        // outcomes are kept in memory: the next pass writes them again and
-        // sends none of those bytes.
-        let outcomes: Vec<Outcome> = ending.iter().map(|(_, outcome)| outcome.clone()).collect();
         // #2007: the machine each attempt was pinned to, as the DM receipt
         // ledger names it, is written with the outcomes. A late ACK after a
         // restart is matched against it. If this write fails the machine
@@ -2121,47 +2076,190 @@ impl DirectSendOutbox {
             .iter()
             .filter_map(|id| ledger(id).machine.map(|machine| (*id, machine)))
             .collect();
-        let mut resolved = finished;
-        match self.record_pass(outcomes.clone(), pinned).await {
-            Ok(()) => {
-                {
-                    let mut unwritten = self.unwritten();
-                    for (request_id, _, _) in &outcomes {
-                        unwritten.remove(request_id);
+
+        {
+            let _persist = self.persist_lock.lock().await;
+            let wall_now_ms = now_unix_ms();
+            let mut next = self.entries.read().await.clone();
+
+            let mut active_ending: Vec<(DirectSendObligation, Outcome)> =
+                Vec::with_capacity(ending.len());
+            for (obligation, outcome) in ending {
+                let still_held = next
+                    .get(&obligation.recipient)
+                    .is_some_and(|list| list.iter().any(|o| o.same_entry(&obligation)));
+                if still_held || sent_id_set.contains(&outcome.0) {
+                    active_ending.push((obligation, outcome));
+                }
+            }
+
+            let outcomes: Vec<Outcome> = active_ending
+                .iter()
+                .map(|(_, outcome)| outcome.clone())
+                .collect();
+            let mut resolved: Vec<DirectSendObligation> = finished;
+            resolved.extend(active_ending.into_iter().map(|(o, _)| o));
+
+            let mut remove_keys: Vec<(String, String)> = Vec::new();
+            for entry in &resolved {
+                if let Some(list) = next.get_mut(&entry.recipient) {
+                    let before = list.len();
+                    list.retain(|o| !o.same_entry(entry));
+                    if list.len() != before {
+                        remove_keys.push((entry.recipient.clone(), entry.request_id.clone()));
                     }
                 }
-                resolved.extend(ending.into_iter().map(|(o, _)| o));
             }
-            Err(e) => {
-                tracing::error!("#1109: outcomes not recorded; sends stay held: {e}");
-                self.unwritten().extend(
-                    outcomes
-                        .into_iter()
-                        .map(|(request_id, outcome, digest)| (request_id, (outcome, digest))),
-                );
+
+            let mut rescheduled_rows: Vec<RescheduleRow> = Vec::new();
+            let mut rescheduled_ids: HashSet<String> = HashSet::with_capacity(rescheduled.len());
+            let mut newly_unresponsive: HashMap<String, UnresponsiveState> = HashMap::new();
+            for (entry, probe_cap_ms) in &rescheduled {
+                let Some(live) = next
+                    .get_mut(&entry.recipient)
+                    .and_then(|list| list.iter_mut().find(|o| o.same_entry(entry)))
+                else {
+                    continue;
+                };
+                live.record_attempt(entry);
+                let retry_count = live.retry_count.saturating_add(1);
+                let prev_retries = unresponsive_snapshot
+                    .get(&live.recipient)
+                    .map_or(0, |s| s.probe_retries);
+                let backoff_step = prev_retries.saturating_add(1).max(retry_count);
+                let delay_ms = live
+                    .request_id_bytes()
+                    .map(|id| retry_delay_ms(&id, backoff_step))
+                    .unwrap_or_else(|| {
+                        crate::storage::outbox::retry_delay_secs(
+                            DIRECT_SEND_RETRY_SECS,
+                            backoff_step,
+                        )
+                        .saturating_mul(1000)
+                    });
+                let mut next_at = schedule_next_retry_at_ms(now, live.deliver_until_ms, delay_ms);
+                let mut gate_ms = now.mono_ms.saturating_add(delay_ms);
+                if let Some(cap_ms) = probe_cap_ms {
+                    next_at = next_at.min(*cap_ms);
+                    gate_ms = gate_ms.min(*cap_ms);
+                }
+                live.set_schedule(retry_count, next_at);
+                rescheduled_ids.insert(live.request_id.clone());
+                newly_unresponsive
+                    .entry(live.recipient.clone())
+                    .and_modify(|state| {
+                        state.gate_ms = state.gate_ms.min(gate_ms);
+                        state.probe_retries = state.probe_retries.max(backoff_step);
+                    })
+                    .or_insert(UnresponsiveState {
+                        gate_ms,
+                        probe_retries: backoff_step,
+                    });
+                rescheduled_rows.push(RescheduleRow {
+                    recipient: live.recipient.clone(),
+                    request_id: live.request_id.clone(),
+                    retry_count,
+                    next_retry_at_ms: next_at,
+                    last_error: live.last_error.clone(),
+                });
             }
-        }
-        let newly_unresponsive = self
-            .settle_pass(
-                now,
-                &resolved,
-                &rescheduled,
-                &delivered_recipients,
-                &unresponsive_snapshot,
-            )
-            .await;
-        {
-            let mut unresponsive = self.unresponsive();
+
+            let mut woken_recipients: Vec<String> = Vec::new();
             for recipient in &delivered_recipients {
-                unresponsive.remove(recipient);
+                let mut recipient_woken = false;
+                if let Some(list) = next.get_mut(recipient) {
+                    for entry in list.iter_mut() {
+                        if !rescheduled_ids.contains(&entry.request_id) {
+                            if entry.retry_count > 0 {
+                                entry.retry_count = 0;
+                                recipient_woken = true;
+                            }
+                            if entry.next_retry_at_ms > now.mono_ms {
+                                entry.next_retry_at_ms = now.mono_ms;
+                                recipient_woken = true;
+                            }
+                        }
+                    }
+                }
+                if recipient_woken {
+                    woken_recipients.push(recipient.clone());
+                }
             }
-            for (recipient, state) in newly_unresponsive {
-                if !delivered_recipients.contains(&recipient) {
-                    unresponsive.insert(recipient, state);
+            next.retain(|_, list| !list.is_empty());
+
+            let updated_attempts: Vec<([u8; 16], AttemptEntry)> = {
+                let terminal = self.terminal();
+                pinned
+                    .iter()
+                    .filter_map(|(id, machine)| {
+                        terminal
+                            .prepare_machine_entry(id, *machine)
+                            .map(|entry| (*id, entry))
+                    })
+                    .collect()
+            };
+
+            let needs_tx = !outcomes.is_empty()
+                || !updated_attempts.is_empty()
+                || !remove_keys.is_empty()
+                || !rescheduled_rows.is_empty()
+                || !woken_recipients.is_empty();
+            if needs_tx {
+                let outcome_rows = self.build_outcome_rows(&outcomes, wall_now_ms);
+                match self
+                    .store
+                    .settle_pass_tx(
+                        outcome_rows,
+                        updated_attempts,
+                        remove_keys,
+                        rescheduled_rows,
+                        woken_recipients,
+                        now.mono_ms,
+                        wall_now_ms,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        {
+                            let mut terminal = self.terminal();
+                            for (request_id, machine) in pinned {
+                                terminal.note_machine(&request_id, machine);
+                            }
+                            for (request_id, outcome, digest) in &outcomes {
+                                terminal.record(*request_id, outcome.clone(), *digest, wall_now_ms);
+                            }
+                        }
+                        {
+                            let mut unwritten = self.unwritten();
+                            for (request_id, _, _) in &outcomes {
+                                unwritten.remove(request_id);
+                            }
+                        }
+                        *self.entries.write().await = next;
+                        {
+                            let mut unresponsive = self.unresponsive();
+                            for recipient in &delivered_recipients {
+                                unresponsive.remove(recipient);
+                            }
+                            for (recipient, state) in newly_unresponsive {
+                                if !delivered_recipients.contains(&recipient) {
+                                    unresponsive.insert(recipient, state);
+                                }
+                            }
+                        }
+                        self.prune_unresponsive().await;
+                    }
+                    Err(e) => {
+                        tracing::error!("#1109: outbox pass commit failed; sends stay held: {e}");
+                        self.unwritten().extend(
+                            outcomes.into_iter().map(|(request_id, outcome, digest)| {
+                                (request_id, (outcome, digest))
+                            }),
+                        );
+                    }
                 }
             }
         }
-        self.prune_unresponsive().await;
         self.clear_in_flight(&sent_ids);
     }
 }
