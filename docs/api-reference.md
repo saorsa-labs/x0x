@@ -4839,7 +4839,7 @@ the top-level `"type":"error"` that Anthropic clients read.
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_json` | The body is not valid JSON for the route |
-| 400 | `invalid_request` | More than 512 messages, more than 128 tools, more than 128 tool calls in one message, more than 16 stop sequences, more than 2048 embedding inputs, an empty `messages` or `input`, `temperature` outside 0–2, or an Anthropic content block the gateway does not translate (for example an image) |
+| 400 | `invalid_request` | More than 512 messages, more than 128 tools, more than 128 tool calls or tool results in one message, more than 16 stop sequences, more than 2048 embedding inputs, an empty `messages` or `input` (for `/v1/messages`, the limits also apply after translation to the chat shape, so a system prompt or tool results count as messages and a request with no text or tool content is empty), `temperature` outside 0–2, or an Anthropic content block the gateway does not translate (for example an image) |
 | 413 | `body_too_large` | The body is larger than 4 MiB |
 | 429 | `queue_full` | All backend slots are busy and the wait queue is full; the response has `Retry-After: 1` |
 | 503 | `inference_disabled` | No backend is installed |

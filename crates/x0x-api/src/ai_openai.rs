@@ -123,8 +123,6 @@ impl ErrorBody {
     }
 }
 
-// ── OpenAI: models ────────────────────────────────────────────────────
-
 /// `GET /v1/models` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelList {
@@ -170,8 +168,6 @@ impl ModelInfo {
         }
     }
 }
-
-// ── OpenAI: chat completions ──────────────────────────────────────────
 
 /// Speaker of a chat message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,8 +487,6 @@ pub struct FunctionCallDelta {
     pub arguments: Option<String>,
 }
 
-// ── OpenAI: embeddings ────────────────────────────────────────────────
-
 /// `input`: one string or a list of strings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -572,8 +566,6 @@ pub struct EmbeddingUsage {
     /// Same as `prompt_tokens`.
     pub total_tokens: u32,
 }
-
-// ── Anthropic: messages ───────────────────────────────────────────────
 
 /// Speaker of an Anthropic message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -717,6 +709,11 @@ impl MessagesRequest {
                     .filter(|b| matches!(b, ContentBlock::ToolUse { .. }))
                     .count();
                 bound("tool_use", calls, MAX_TOOL_CALLS_PER_MESSAGE)?;
+                let results = blocks
+                    .iter()
+                    .filter(|b| matches!(b, ContentBlock::ToolResult { .. }))
+                    .count();
+                bound("tool_result", results, MAX_TOOL_CALLS_PER_MESSAGE)?;
             }
         }
         if let Some(stop) = &self.stop_sequences {

@@ -33,7 +33,6 @@ use x0x_api::ai_openai::{
 use super::super::state::AppState;
 use crate::ai::{BackendError, ChatOutput, ChunkStream, GatePermit, GateRejection, InferenceGate};
 
-/// Seconds a client is told to wait after a `429` queue-full refusal.
 const RETRY_AFTER_SECS: &str = "1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +202,6 @@ async fn admit_and_chat(
     Ok((output, permit))
 }
 
-/// `GET /v1/models`.
 pub(in crate::server) async fn v1_models(State(state): State<Arc<AppState>>) -> Response {
     let Some(gate) = state.inference_gate() else {
         return disabled(Flavor::OpenAi);
@@ -214,7 +212,6 @@ pub(in crate::server) async fn v1_models(State(state): State<Arc<AppState>>) -> 
     }
 }
 
-/// `POST /v1/chat/completions`.
 pub(in crate::server) async fn v1_chat_completions(
     State(state): State<Arc<AppState>>,
     body: Result<Bytes, BytesRejection>,
@@ -246,7 +243,6 @@ pub(in crate::server) async fn v1_chat_completions(
     }
 }
 
-/// `POST /v1/messages` (Anthropic shape).
 pub(in crate::server) async fn v1_messages(
     State(state): State<Arc<AppState>>,
     body: Result<Bytes, BytesRejection>,
@@ -275,6 +271,9 @@ pub(in crate::server) async fn v1_messages(
             )
         }
     };
+    if let Err(err) = chat.validate() {
+        return invalid_request(flavor, &err);
+    }
     let (output, permit) = match admit_and_chat(flavor, &gate, chat).await {
         Ok(pair) => pair,
         Err(response) => return *response,
@@ -290,7 +289,6 @@ pub(in crate::server) async fn v1_messages(
     }
 }
 
-/// `POST /v1/embeddings`.
 pub(in crate::server) async fn v1_embeddings(
     State(state): State<Arc<AppState>>,
     body: Result<Bytes, BytesRejection>,
@@ -315,8 +313,6 @@ pub(in crate::server) async fn v1_embeddings(
         Err(err) => backend_failed(flavor, &err),
     }
 }
-
-// ── Stream / full conversion ──────────────────────────────────────────
 
 fn into_chunk_stream(output: ChatOutput) -> ChunkStream {
     match output {
@@ -406,7 +402,7 @@ async fn collect_response(output: ChatOutput) -> Result<ChatCompletionResponse, 
             }
             for delta in choice.delta.tool_calls.unwrap_or_default() {
                 let call = calls.entry(delta.index).or_default();
-                if let Some(id) = delta.id {
+                if let Some(id) = delta.id.filter(|id| !id.is_empty()) {
                     call.id = id;
                 }
                 if let Some(function) = delta.function {
@@ -480,8 +476,6 @@ fn openai_sse(
         yield Ok(Bytes::from_static(b"data: [DONE]\n\n"));
     }
 }
-
-// ── Anthropic translation ─────────────────────────────────────────────
 
 fn text_of_blocks(blocks: &[ContentBlock]) -> Result<String, String> {
     let mut parts = Vec::new();
@@ -639,7 +633,10 @@ fn anthropic_to_chat(request: MessagesRequest) -> Result<ChatCompletionRequest, 
         temperature: request.temperature,
         max_tokens: Some(request.max_tokens),
         stream: request.stream,
-        stop: request.stop_sequences.map(StopSequences::Many),
+        stop: request
+            .stop_sequences
+            .filter(|stops| !stops.is_empty())
+            .map(StopSequences::Many),
     })
 }
 
@@ -698,8 +695,21 @@ fn chat_to_anthropic(response: ChatCompletionResponse) -> Result<MessagesRespons
 }
 
 enum OpenBlock {
-    Text { index: u32 },
-    Tool { index: u32, call_index: u32 },
+    Text {
+        index: u32,
+    },
+    Tool {
+        index: u32,
+        call_index: u32,
+    },
+    /// A backend may split a tool call's `id` and `name` across deltas, so the
+    /// `content_block_start` that carries them waits for the first arguments
+    /// or for the block to close.
+    PendingTool {
+        call_index: u32,
+        id: String,
+        name: String,
+    },
 }
 
 /// Turns OpenAI chunks into the Anthropic event sequence: `message_start`,
@@ -716,18 +726,48 @@ struct AnthropicStreamTranslator {
 
 impl AnthropicStreamTranslator {
     fn close(&mut self, out: &mut Vec<MessagesStreamEvent>) {
-        if let Some(block) = self.open.take() {
-            let index = match block {
-                OpenBlock::Text { index } | OpenBlock::Tool { index, .. } => index,
-            };
+        if self.open.is_none() {
+            return;
+        }
+        if let Some(index) = self.start_pending_tool(out) {
+            self.open = None;
             out.push(MessagesStreamEvent::ContentBlockStop { index });
+        }
+    }
+
+    fn start_pending_tool(&mut self, out: &mut Vec<MessagesStreamEvent>) -> Option<u32> {
+        match self.open.take()? {
+            OpenBlock::PendingTool {
+                call_index,
+                id,
+                name,
+            } => {
+                let index = self.start_block(
+                    out,
+                    ContentBlock::ToolUse {
+                        id,
+                        name,
+                        input: json!({}),
+                    },
+                );
+                self.open = Some(OpenBlock::Tool { index, call_index });
+                Some(index)
+            }
+            block @ (OpenBlock::Text { index } | OpenBlock::Tool { index, .. }) => {
+                self.open = Some(block);
+                Some(index)
+            }
         }
     }
 
     fn open_block(&mut self, out: &mut Vec<MessagesStreamEvent>, block: ContentBlock) -> u32 {
         self.close(out);
+        self.start_block(out, block)
+    }
+
+    fn start_block(&mut self, out: &mut Vec<MessagesStreamEvent>, block: ContentBlock) -> u32 {
         let index = self.next_index;
-        self.next_index += 1;
+        self.next_index = self.next_index.saturating_add(1);
         out.push(MessagesStreamEvent::ContentBlockStart {
             index,
             content_block: block,
@@ -777,31 +817,34 @@ impl AnthropicStreamTranslator {
             }
             for call in choice.delta.tool_calls.unwrap_or_default() {
                 let function = call.function.unwrap_or_default();
-                let index = match self.open {
-                    Some(OpenBlock::Tool { index, call_index }) if call_index == call.index => {
-                        index
-                    }
-                    _ => {
-                        let index = self.open_block(
-                            &mut out,
-                            ContentBlock::ToolUse {
-                                id: call.id.unwrap_or_default(),
-                                name: function.name.unwrap_or_default(),
-                                input: json!({}),
-                            },
-                        );
-                        self.open = Some(OpenBlock::Tool {
-                            index,
-                            call_index: call.index,
-                        });
-                        index
-                    }
-                };
-                if let Some(partial_json) = function.arguments.filter(|a| !a.is_empty()) {
-                    out.push(MessagesStreamEvent::ContentBlockDelta {
-                        index,
-                        delta: ContentDelta::InputJsonDelta { partial_json },
+                let same_call = matches!(
+                    self.open,
+                    Some(OpenBlock::Tool { call_index, .. } | OpenBlock::PendingTool { call_index, .. })
+                        if call_index == call.index
+                );
+                if !same_call {
+                    self.close(&mut out);
+                    self.open = Some(OpenBlock::PendingTool {
+                        call_index: call.index,
+                        id: String::new(),
+                        name: String::new(),
                     });
+                }
+                if let Some(OpenBlock::PendingTool { id, name, .. }) = &mut self.open {
+                    if let Some(part) = call.id.filter(|part| !part.is_empty()) {
+                        *id = part;
+                    }
+                    if let Some(part) = function.name {
+                        name.push_str(&part);
+                    }
+                }
+                if let Some(partial_json) = function.arguments.filter(|a| !a.is_empty()) {
+                    if let Some(index) = self.start_pending_tool(&mut out) {
+                        out.push(MessagesStreamEvent::ContentBlockDelta {
+                            index,
+                            delta: ContentDelta::InputJsonDelta { partial_json },
+                        });
+                    }
                 }
             }
             if choice.finish_reason.is_some() {

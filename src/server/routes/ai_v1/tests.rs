@@ -5,7 +5,9 @@ use std::time::Duration;
 use axum::body::to_bytes;
 use axum::http::Request;
 use tower::ServiceExt;
-use x0x_api::ai_openai::{Embedding, EmbeddingUsage, EmbeddingsResponse, ModelInfo, ModelList};
+use x0x_api::ai_openai::{
+    Embedding, EmbeddingUsage, EmbeddingsResponse, ModelInfo, ModelList, MAX_TOOL_CALLS_PER_MESSAGE,
+};
 
 use super::*;
 use crate::ai::{GateLimits, InferenceBackend};
@@ -17,6 +19,10 @@ enum Behaviour {
     Normal,
     /// Always answer as a stream.
     AlwaysStream,
+    /// Always answer in full, even when the client asked for a stream.
+    AlwaysFull,
+    /// Send the first chunk, then fail the stream.
+    FailMidStream,
     /// Hold every request for `delay`, then answer in full.
     Slow,
     /// Never finish: the future (non-stream) or the stream after one
@@ -200,6 +206,18 @@ impl InferenceBackend for Mock {
                 ))))
                 .await
                 .map(ChatOutput::Full)
+            }
+            Behaviour::AlwaysFull => collect_response(ChatOutput::Stream(Box::pin(
+                futures::stream::iter(chunks.into_iter().map(Ok)),
+            )))
+            .await
+            .map(ChatOutput::Full),
+            Behaviour::FailMidStream => {
+                let first = chunks.into_iter().next().map(Ok);
+                let failure = Err(BackendError::Unavailable("engine exited".into()));
+                Ok(ChatOutput::Stream(Box::pin(futures::stream::iter(
+                    first.into_iter().chain(std::iter::once(failure)),
+                ))))
             }
             Behaviour::AlwaysStream => Ok(ChatOutput::Stream(Box::pin(futures::stream::iter(
                 chunks.into_iter().map(Ok),
@@ -941,4 +959,247 @@ async fn v1_client_abort_cancels_backend_call() {
         .await
         .expect("the dropped stream released its slot");
     assert_eq!(status, StatusCode::OK);
+}
+
+fn messages_body(stream: bool, messages: Value) -> Value {
+    json!({
+        "model": "mock-model",
+        "max_tokens": 64,
+        "stream": stream,
+        "messages": messages
+    })
+}
+
+#[tokio::test]
+async fn v1_messages_bounds_the_translated_request() {
+    let mock = Mock::new(1, Behaviour::Normal);
+    let (state, _dir) = state_with(Some(Arc::clone(&mock)), GateLimits::default()).await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let result = json!({"type": "tool_result", "tool_use_id": "call_1", "content": "ok"});
+    let one_message_many_results = messages_body(
+        false,
+        json!([{"role": "user", "content": vec![result.clone(); 5000]}]),
+    );
+    let results_per_message = vec![result; MAX_TOOL_CALLS_PER_MESSAGE];
+    let spread_results = messages_body(
+        false,
+        Value::Array(vec![
+            json!({"role": "user", "content": results_per_message});
+            8
+        ]),
+    );
+    let empty_blocks = messages_body(false, json!([{"role": "user", "content": []}]));
+    let empty_text = messages_body(
+        false,
+        json!([{"role": "user", "content": [{"type": "text", "text": ""}]}]),
+    );
+    for body in [
+        one_message_many_results,
+        spread_results,
+        empty_blocks,
+        empty_text,
+    ] {
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body = json_body(response).await;
+        assert_eq!(body["type"], "error");
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+    assert!(mock.requests.lock().expect("requests").is_empty());
+}
+
+#[tokio::test]
+async fn v1_full_backend_output_streams_when_client_asks() {
+    let (state, _dir) = state_with(
+        Some(Mock::new(1, Behaviour::AlwaysFull)),
+        GateLimits::default(),
+    )
+    .await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let (status, response) = send(
+        &app,
+        request(
+            "POST",
+            "/v1/chat/completions",
+            Some(&token),
+            Some(chat_body(true)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = sse_frames(response).await;
+    assert_eq!(frames.last().map(String::as_str), Some("data: [DONE]"));
+    let chunk = frame_json(&frames[0]);
+    assert_eq!(chunk["object"], "chat.completion.chunk");
+    assert_eq!(chunk["choices"][0]["delta"]["content"], "hello there");
+    assert_eq!(chunk["choices"][0]["finish_reason"], "stop");
+
+    let (status, response) = send(
+        &app,
+        request(
+            "POST",
+            "/v1/messages",
+            Some(&token),
+            Some(messages_body(
+                true,
+                json!([{"role": "user", "content": "hi"}]),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let events: Vec<Value> = sse_frames(response)
+        .await
+        .iter()
+        .map(|f| frame_json(f))
+        .collect();
+    let types: Vec<&str> = events.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert_eq!(
+        types,
+        [
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "message_stop"
+        ]
+    );
+    assert_eq!(events[2]["delta"]["text"], "hello there");
+}
+
+#[tokio::test]
+async fn v1_mid_stream_backend_error_becomes_an_sse_error_event() {
+    let (state, _dir) = state_with(
+        Some(Mock::new(1, Behaviour::FailMidStream)),
+        GateLimits::default(),
+    )
+    .await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let (status, response) = send(
+        &app,
+        request(
+            "POST",
+            "/v1/chat/completions",
+            Some(&token),
+            Some(chat_body(true)),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = sse_frames(response).await;
+    assert_eq!(frames.len(), 2, "one chunk, then the error, and no [DONE]");
+    assert_eq!(
+        frame_json(&frames[0])["choices"][0]["delta"]["content"],
+        "hello"
+    );
+    let error = frame_json(&frames[1]);
+    assert_eq!(error["error"]["code"], "backend_unavailable");
+    assert_eq!(error["error"]["type"], "service_unavailable");
+
+    let (status, response) = send(
+        &app,
+        request(
+            "POST",
+            "/v1/messages",
+            Some(&token),
+            Some(messages_body(
+                true,
+                json!([{"role": "user", "content": "hi"}]),
+            )),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let frames = sse_frames(response).await;
+    let last = frames.last().expect("frames");
+    assert!(last.starts_with("event: error\n"), "{last}");
+    let error = frame_json(last);
+    assert_eq!(error["type"], "error");
+    assert_eq!(error["error"]["type"], "service_unavailable");
+    assert!(!frames.iter().any(|f| f.starts_with("event: message_stop")));
+}
+
+#[test]
+fn anthropic_stream_joins_a_split_tool_name_and_id() {
+    let call = |index: u32, id: Option<&str>, name: Option<&str>, arguments: Option<&str>| {
+        chunk(
+            ChatDelta {
+                tool_calls: Some(vec![ToolCallDelta {
+                    index,
+                    id: id.map(str::to_string),
+                    kind: None,
+                    function: Some(FunctionCallDelta {
+                        name: name.map(str::to_string),
+                        arguments: arguments.map(str::to_string),
+                    }),
+                }]),
+                ..ChatDelta::default()
+            },
+            None,
+        )
+    };
+    let mut translator = AnthropicStreamTranslator::default();
+    let mut events = Vec::new();
+    events.extend(translator.push(call(0, Some("call_1"), Some("get_"), None)));
+    events.extend(translator.push(call(0, Some(""), Some("weather"), Some("{}"))));
+    events.extend(translator.push(call(1, Some("call_2"), Some("noop"), None)));
+    events.extend(translator.finish());
+    let events: Vec<Value> = events
+        .iter()
+        .map(|e| serde_json::to_value(e).expect("event json"))
+        .collect();
+    let starts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["type"] == "content_block_start")
+        .collect();
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[0]["content_block"]["id"], "call_1");
+    assert_eq!(starts[0]["content_block"]["name"], "get_weather");
+    assert_eq!(starts[1]["index"], 1);
+    assert_eq!(starts[1]["content_block"]["id"], "call_2");
+    assert_eq!(starts[1]["content_block"]["name"], "noop");
+    let stops = events
+        .iter()
+        .filter(|e| e["type"] == "content_block_stop")
+        .count();
+    assert_eq!(stops, 2);
+}
+
+#[tokio::test]
+async fn collect_response_keeps_a_tool_call_id_over_an_empty_continuation() {
+    let mut chunks = tool_call_chunks();
+    if let Some(calls) = chunks[1].choices[0].delta.tool_calls.as_mut() {
+        calls[0].id = Some(String::new());
+    }
+    let output = ChatOutput::Stream(Box::pin(futures::stream::iter(chunks.into_iter().map(Ok))));
+    let response = collect_response(output).await.expect("response");
+    let calls = response.choices[0]
+        .message
+        .tool_calls
+        .clone()
+        .expect("tool calls");
+    assert_eq!(calls[0].id, "call_1");
+}
+
+#[test]
+fn anthropic_empty_stop_sequences_are_dropped() {
+    let request: MessagesRequest = serde_json::from_value(json!({
+        "model": "mock-model",
+        "max_tokens": 8,
+        "stop_sequences": [],
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .expect("request");
+    assert_eq!(anthropic_to_chat(request).expect("chat").stop, None);
 }
