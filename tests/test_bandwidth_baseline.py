@@ -273,7 +273,7 @@ def _canned_valid_report() -> dict:
             "autopromote-0": {
                 "role": "auto_promote",
                 "summary": _canned_node_summary(
-                    mode="full", reason="auto_promoted_public", auto_promoted=True
+                    mode="leaf", reason="auto_promoted_relay", auto_promoted=True
                 ),
             },
             "leaf-0": {
@@ -298,10 +298,21 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
 
     def test_fails_when_auto_promote_node_did_not_promote(self) -> None:
         report = _canned_valid_report()
-        report["nodes"]["autopromote-0"]["summary"]["participation"]["mode_end"] = "leaf"
+        report["nodes"]["autopromote-0"]["summary"]["participation"]["reason_end"] = (
+            "default_leaf"
+        )
         report["nodes"]["autopromote-0"]["summary"]["participation"][
             "auto_promoted_end"
         ] = False
+        errors = harness.validate_harness_report(report)
+        self.assertTrue(any("autopromote-0" in err for err in errors), errors)
+
+    def test_fails_when_auto_promote_node_is_full_mode(self) -> None:
+        report = _canned_valid_report()
+        report["nodes"]["autopromote-0"]["summary"]["participation"]["mode_end"] = "full"
+        report["nodes"]["autopromote-0"]["summary"]["participation"]["reason_end"] = (
+            "auto_promoted_public"
+        )
         errors = harness.validate_harness_report(report)
         self.assertTrue(any("autopromote-0" in err for err in errors), errors)
 
@@ -327,10 +338,18 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
 
     def test_wait_for_promotion_raises_on_timeout_and_passes_when_promoted(self) -> None:
         class _StubDaemon:
-            def __init__(self, name: str, role: str, mode: str, promoted: bool) -> None:
+            def __init__(
+                self,
+                name: str,
+                role: str,
+                mode: str,
+                reason: str,
+                promoted: bool,
+            ) -> None:
                 self.name = name
                 self.role = role
                 self._mode = mode
+                self._reason = reason
                 self._promoted = promoted
 
             def sample(self) -> dict:
@@ -338,13 +357,15 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
                     "gossip": {
                         "participation": {
                             "mode": self._mode,
-                            "reason": "auto_promoted_public" if self._promoted else "default_leaf",
+                            "reason": self._reason,
                             "auto_promoted": self._promoted,
                         }
                     }
                 }
 
-        promoted = _StubDaemon("autopromote-0", "auto_promote", "full", True)
+        promoted = _StubDaemon(
+            "autopromote-0", "auto_promote", "leaf", "auto_promoted_relay", True
+        )
         harness.wait_for_mesh_and_promotion(
             [promoted],
             0.0,
@@ -353,10 +374,24 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
             poll_interval_secs=0.01,
         )
 
-        stuck = _StubDaemon("autopromote-0", "auto_promote", "leaf", False)
+        stuck = _StubDaemon(
+            "autopromote-0", "auto_promote", "leaf", "default_leaf", False
+        )
         with self.assertRaises(RuntimeError):
             harness.wait_for_mesh_and_promotion(
                 [stuck],
+                0.0,
+                require_auto_promote=True,
+                promote_timeout_secs=0.03,
+                poll_interval_secs=0.01,
+            )
+
+        wrong_mode = _StubDaemon(
+            "autopromote-0", "auto_promote", "full", "auto_promoted_public", True
+        )
+        with self.assertRaises(RuntimeError):
+            harness.wait_for_mesh_and_promotion(
+                [wrong_mode],
                 0.0,
                 require_auto_promote=True,
                 promote_timeout_secs=0.03,

@@ -8,7 +8,8 @@ DM-bus messages.
 ## Live-capture baseline (`x0xd` 0.62.0)
 
 Two minimised snapshots from an auto-promoted home `x0xd` (20 to 22 peers,
-601 s window from uptime 1,896 s to 2,497 s) live in
+601 s window from uptime 1,896 s to 2,497 s; in `0.62.0`, auto-promotion moved
+the node to `mode = full` with `reason = auto_promoted_public`) live in
 `tests/fixtures/bandwidth-baseline/` (produced from raw `/diagnostics/gossip`
 captures via `scripts/minimize_bandwidth_fixture.py`, which strips `peer_scores`
 and per-peer tables while preserving all report counters):
@@ -48,8 +49,11 @@ the first 8 bytes (here, the topic prefix `15b8f6cd6c416eb0`).
 
 Why diagnostics printed `unknown-hex`: `PubSubManager::egress_diagnostics`
 checked only `topic_id_by_name`, which holds topics this node subscribes to.
-Auto-promoted and Full nodes relay unsubscribed topics, including other agents'
-DM inboxes and identity/machine discovery shards.
+Full nodes (and auto-promoted nodes in `0.62.0`, before D5/#2310) relay
+unsubscribed topics, including other agents' DM inboxes and identity/machine
+discovery shards. Since D5 (#2310), an auto-promoted node stays a Leaf
+(`mode = leaf`, `reason = auto_promoted_relay`, `auto_promoted = true`) and
+serves bounded relay only instead of joining Full gossip pass-through.
 
 Diagnostics change: `GET /diagnostics/gossip` now enriches
 `outbound_by_topic_named` with fallback names derived from fixed system topics,
@@ -169,4 +173,6 @@ just a0-baseline
 
 Auto-promotion on loopback (`127.0.0.1`) is enabled only when a daemon binds a
 loopback address and `X0X_TEST_AUTO_PROMOTE_LOOPBACK=1` is set in the
-environment; production runs are unaffected.
+environment; production runs are unaffected. Under D5 (#2310), auto-promoted
+nodes stay in `mode = leaf` with `reason = auto_promoted_relay`
+(`auto_promoted = true`) and serve bounded relay only.

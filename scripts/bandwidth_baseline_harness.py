@@ -371,7 +371,11 @@ def wait_for_mesh_and_promotion(
                 "reason": part.get("reason"),
                 "auto_promoted": part.get("auto_promoted"),
             }
-            if part.get("auto_promoted") is not True or part.get("mode") != "full":
+            if (
+                part.get("auto_promoted") is not True
+                or part.get("mode") != "leaf"
+                or part.get("reason") != "auto_promoted_relay"
+            ):
                 unpromoted.append(d.name)
         if not unpromoted:
             return
@@ -380,7 +384,8 @@ def wait_for_mesh_and_promotion(
                 f"{name}={last_states.get(name)}" for name in unpromoted
             )
             raise RuntimeError(
-                f"auto_promote node(s) did not reach auto_promoted/full within "
+                f"auto_promote node(s) did not reach auto_promoted/leaf "
+                f"(reason='auto_promoted_relay') within "
                 f"{promote_timeout_secs:.1f}s: {details}"
             )
         time.sleep(min(poll_interval_secs, max(0.01, extra_deadline - time.monotonic())))
@@ -405,6 +410,7 @@ def validate_harness_report(report: dict[str, Any]) -> list[str]:
         summary = entry.get("summary", {})
         part = summary.get("participation", {})
         mode_end = part.get("mode_end")
+        reason_end = part.get("reason_end")
         auto_promoted_end = part.get("auto_promoted_end")
 
         uptime_start = summary.get("uptime_start_secs", 0)
@@ -418,17 +424,27 @@ def validate_harness_report(report: dict[str, Any]) -> list[str]:
             if mode_end != "full":
                 errors.append(f"{name}: expected seed_full mode 'full', got {mode_end!r}")
         elif role == "auto_promote":
-            if mode_end != "full" or auto_promoted_end is not True:
+            if (
+                mode_end != "leaf"
+                or reason_end != "auto_promoted_relay"
+                or auto_promoted_end is not True
+            ):
                 errors.append(
-                    f"{name}: expected auto_promote mode='full' and auto_promoted=True, "
-                    f"got mode={mode_end!r}, auto_promoted={auto_promoted_end!r}, "
-                    f"reason={part.get('reason_end')!r}"
+                    f"{name}: expected auto_promote mode='leaf', "
+                    f"reason='auto_promoted_relay', and auto_promoted=True, "
+                    f"got mode={mode_end!r}, reason={reason_end!r}, "
+                    f"auto_promoted={auto_promoted_end!r}"
                 )
         elif role == "leaf":
-            if mode_end != "leaf" or auto_promoted_end is True:
+            if (
+                mode_end != "leaf"
+                or reason_end != "default_leaf"
+                or auto_promoted_end is True
+            ):
                 errors.append(
-                    f"{name}: expected leaf mode='leaf' and auto_promoted=False, "
-                    f"got mode={mode_end!r}, auto_promoted={auto_promoted_end!r}"
+                    f"{name}: expected leaf mode='leaf', reason='default_leaf', "
+                    f"and auto_promoted=False, got mode={mode_end!r}, "
+                    f"reason={reason_end!r}, auto_promoted={auto_promoted_end!r}"
                 )
         else:
             errors.append(f"{name}: unknown role {role!r}")
