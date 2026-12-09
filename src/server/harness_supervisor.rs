@@ -43,7 +43,7 @@ const MAX_AUTO_REPLY_CHARS: usize = 4_000;
 const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
 #[cfg(all(unix, not(test)))]
-static LOGIN_SHELL_BIN_CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<PathBuf>>>> =
+static LOGIN_SHELL_BIN_CACHE: OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
     OnceLock::new();
 
 fn validate_harness_bin(bin: &str) -> bool {
@@ -68,6 +68,58 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+#[cfg(unix)]
+fn is_allowed_owner_uid(file_uid: u32, daemon_uid: u32) -> bool {
+    file_uid == daemon_uid || file_uid == 0
+}
+
+#[cfg(unix)]
+fn is_safe_harness_bin_target(bin_path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let Ok(canonical) = std::fs::canonicalize(bin_path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(&canonical) else {
+        return false;
+    };
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return false;
+    }
+    if meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    let daemon_uid = unsafe { libc::geteuid() };
+    if !is_allowed_owner_uid(meta.uid(), daemon_uid) {
+        return false;
+    }
+    let Some(canonical_parent) = canonical.parent() else {
+        return false;
+    };
+    let Ok(canonical_parent_meta) = std::fs::metadata(canonical_parent) else {
+        return false;
+    };
+    if canonical_parent_meta.permissions().mode() & 0o002 != 0 {
+        return false;
+    }
+    if let Some(link_parent) = bin_path.parent() {
+        if link_parent != canonical_parent {
+            let Ok(link_parent_meta) = std::fs::metadata(link_parent) else {
+                return false;
+            };
+            if link_parent_meta.permissions().mode() & 0o002 != 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn is_safe_harness_bin_target(_bin_path: &Path) -> bool {
+    true
+}
+
 fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
     if !validate_harness_bin(bin) || !bin_path.is_absolute() {
         return false;
@@ -81,7 +133,10 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
     let Some(file_name) = bin_path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    file_name == bin && validate_harness_bin(file_name) && is_executable_file(bin_path)
+    file_name == bin
+        && validate_harness_bin(file_name)
+        && is_executable_file(bin_path)
+        && is_safe_harness_bin_target(bin_path)
 }
 
 fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
@@ -97,6 +152,7 @@ fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+#[cfg(test)]
 fn resolve_harness_bin(
     bin: &str,
     bin_path: Option<&str>,
@@ -171,6 +227,7 @@ fn build_child_path(
     std::env::join_paths(dirs).ok()
 }
 
+#[cfg(any(test, unix))]
 fn parse_login_shell_probe_output(bin: &str, stdout: &[u8]) -> Option<PathBuf> {
     if !validate_harness_bin(bin) {
         return None;
@@ -190,6 +247,42 @@ fn parse_login_shell_probe_output(bin: &str, stdout: &[u8]) -> Option<PathBuf> {
     } else {
         None
     }
+}
+
+#[cfg(any(test, unix))]
+async fn probe_login_shell_bin_cached<'a, F, Fut>(
+    cache: &std::sync::Mutex<HashMap<String, PathBuf>>,
+    bin: &'a str,
+    probe: F,
+) -> Option<PathBuf>
+where
+    F: FnOnce(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Option<PathBuf>>,
+{
+    if !validate_harness_bin(bin) {
+        return None;
+    }
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(bin)
+        .cloned();
+    if let Some(cached) = cached {
+        if validate_harness_bin_path(bin, &cached) {
+            return Some(cached);
+        }
+        cache.lock().unwrap_or_else(|e| e.into_inner()).remove(bin);
+    }
+    let found = probe(bin)
+        .await
+        .filter(|p| validate_harness_bin_path(bin, p));
+    if let Some(ref path) = found {
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(bin.to_string(), path.clone());
+    }
+    found
 }
 
 #[cfg(all(unix, not(test)))]
@@ -212,46 +305,57 @@ fn resolve_login_shell() -> PathBuf {
 
 #[cfg(all(unix, not(test)))]
 async fn probe_login_shell_bin(bin: &str) -> Option<PathBuf> {
-    if !validate_harness_bin(bin) {
-        return None;
-    }
     let cache = LOGIN_SHELL_BIN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    if let Some(cached) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(bin)
-        .cloned()
-    {
-        return cached.filter(|p| validate_harness_bin_path(bin, p));
-    }
-    let shell = resolve_login_shell();
-    let command_str = format!("command -v {bin}");
-    let mut cmd = tokio::process::Command::new(&shell);
-    cmd.arg("-lc")
-        .arg(&command_str)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    let found = match tokio::time::timeout(
-        Duration::from_secs(LOGIN_SHELL_PROBE_TIMEOUT_SECS),
-        cmd.output(),
-    )
+    probe_login_shell_bin_cached(cache, bin, |bin| async move {
+        let shell = resolve_login_shell();
+        let command_str = format!("command -v {bin}");
+        let mut cmd = tokio::process::Command::new(&shell);
+        cmd.arg("-lc")
+            .arg(&command_str)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        match tokio::time::timeout(
+            Duration::from_secs(LOGIN_SHELL_PROBE_TIMEOUT_SECS),
+            cmd.output(),
+        )
+        .await
+        {
+            Ok(Ok(out)) if out.status.success() => parse_login_shell_probe_output(bin, &out.stdout),
+            _ => None,
+        }
+    })
     .await
-    {
-        Ok(Ok(out)) if out.status.success() => parse_login_shell_probe_output(bin, &out.stdout),
-        _ => None,
-    };
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(bin.to_string(), found.clone());
-    found
 }
 
 #[cfg(not(all(unix, not(test))))]
 async fn probe_login_shell_bin(_bin: &str) -> Option<PathBuf> {
     None
+}
+
+async fn resolve_harness_bin_with_probe_in<'a, F, Fut>(
+    bin: &'a str,
+    bin_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    probe: F,
+) -> Result<PathBuf, Vec<PathBuf>>
+where
+    F: FnOnce(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Option<PathBuf>>,
+{
+    match resolve_harness_bin_in(bin, bin_path, path_env, fallback_dirs) {
+        Ok(path) => Ok(path),
+        Err(searched) => {
+            if let Some(found) = probe(bin).await {
+                if validate_harness_bin_path(bin, &found) {
+                    return Ok(found);
+                }
+            }
+            Err(searched)
+        }
+    }
 }
 
 async fn resolve_harness_bin_with_probe<'a, F, Fut>(
@@ -265,16 +369,14 @@ where
     F: FnOnce(&'a str) -> Fut,
     Fut: std::future::Future<Output = Option<PathBuf>>,
 {
-    match resolve_harness_bin(bin, bin_path, path_env, home) {
-        Ok(path) => Ok(path),
-        Err(searched) => {
-            if let Some(found) = probe(bin).await {
-                if validate_harness_bin_path(bin, &found) {
-                    return Ok(found);
-                }
-            }
-            Err(searched)
-        }
+    let fallback_dirs = fallback_bin_dirs(home);
+    resolve_harness_bin_with_probe_in(bin, bin_path, path_env, &fallback_dirs, probe).await
+}
+
+fn format_wake_exit_error(label: &str, bin: &str, code: Option<i32>) -> String {
+    match code {
+        Some(code) => format!("harness {label:?} wake failed: {bin:?} exited with code {code}"),
+        None => format!("harness {label:?} wake failed: {bin:?} terminated by signal"),
     }
 }
 
@@ -451,6 +553,14 @@ impl HarnessRegistry {
 
     fn clear_wake_error(&mut self, label: &str) {
         self.last_wake_errors.remove(label);
+    }
+
+    fn record_wake_outcome(&mut self, label: &str, bin: &str, success: bool, code: Option<i32>) {
+        if success {
+            self.clear_wake_error(label);
+        } else {
+            self.set_wake_error(label, format_wake_exit_error(label, bin, code));
+        }
     }
 
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> bool {
@@ -810,7 +920,21 @@ async fn execute_headless_wake(
         .await
     {
         Ok(Ok(out)) => {
-            registry.lock().await.clear_wake_error(&entry.label);
+            registry.lock().await.record_wake_outcome(
+                &entry.label,
+                &entry.bin,
+                out.status.success(),
+                out.status.code(),
+            );
+            if !out.status.success() {
+                tracing::warn!(
+                    harness = %entry.label,
+                    bin = %entry.bin,
+                    code = ?out.status.code(),
+                    "bundled harness wake exited non-zero"
+                );
+                return;
+            }
             out
         }
         Ok(Err(e)) => {
@@ -1239,25 +1363,188 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_harness_bin_with_probe_uses_injected_probe_fallback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let dir = tempfile::tempdir().unwrap();
         let empty_dir = tempfile::tempdir().unwrap();
         let probed_bin = dir.path().join("nvm/cursor");
         write_executable(&probed_bin);
 
+        let hermetic_fallbacks = vec![
+            dir.path().join("no-brew"),
+            dir.path().join("no-usr-local"),
+            dir.path().join(".local/bin"),
+        ];
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
         let probe_target = probed_bin.clone();
-        let resolved = resolve_harness_bin_with_probe(
+        let resolved = resolve_harness_bin_with_probe_in(
             "cursor",
             None,
             Some(empty_dir.path().as_os_str()),
-            Some(dir.path()),
-            |_| async move { Some(probe_target) },
+            &hermetic_fallbacks,
+            |_| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Some(probe_target)
+            },
         )
         .await;
-        if let Ok(found) = resolved {
-            assert_eq!(found.file_name().and_then(|n| n.to_str()), Some("cursor"));
-        } else {
-            panic!("expected probe or system dir to resolve cursor");
-        }
+        assert_eq!(resolved, Ok(probed_bin));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_harness_bin_with_probe_skips_probe_when_path_resolves() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_dir = tempfile::tempdir().unwrap();
+        let path_bin = path_dir.path().join("cursor");
+        write_executable(&path_bin);
+        let probed_bin = dir.path().join("nvm/cursor");
+        write_executable(&probed_bin);
+
+        let hermetic_fallbacks = vec![dir.path().join("no-brew")];
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&probe_calls);
+        let probe_target = probed_bin.clone();
+        let resolved = resolve_harness_bin_with_probe_in(
+            "cursor",
+            None,
+            Some(path_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+            |_| async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Some(probe_target)
+            },
+        )
+        .await;
+        assert_eq!(resolved, Ok(path_bin));
+        assert_eq!(probe_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn probe_login_shell_bin_cached_only_caches_success_and_evicts_stale() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let cache = std::sync::Mutex::new(HashMap::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let c1 = Arc::clone(&calls);
+        let first = probe_login_shell_bin_cached(&cache, "claude", |_| async move {
+            c1.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+        assert_eq!(first, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        write_executable(&bin);
+        let c2 = Arc::clone(&calls);
+        let bin2 = bin.clone();
+        let second = probe_login_shell_bin_cached(&cache, "claude", |_| async move {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Some(bin2)
+        })
+        .await;
+        assert_eq!(second, Some(bin.clone()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        let c3 = Arc::clone(&calls);
+        let third = probe_login_shell_bin_cached(&cache, "claude", |_| async move {
+            c3.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+        assert_eq!(third, Some(bin.clone()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        std::fs::remove_file(&bin).unwrap();
+        let c4 = Arc::clone(&calls);
+        let fourth = probe_login_shell_bin_cached(&cache, "claude", |_| async move {
+            c4.fetch_add(1, Ordering::SeqCst);
+            None
+        })
+        .await;
+        assert_eq!(fourth, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_harness_bin_path_rejects_world_writable_and_checks_owner() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let ww_file = dir.path().join("ww_file/claude");
+        write_executable(&ww_file);
+        std::fs::set_permissions(&ww_file, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!validate_harness_bin_path("claude", &ww_file));
+
+        let symlink_to_ww = dir.path().join("safe_link_dir/claude");
+        std::fs::create_dir_all(symlink_to_ww.parent().unwrap()).unwrap();
+        symlink(&ww_file, &symlink_to_ww).unwrap();
+        assert!(!validate_harness_bin_path("claude", &symlink_to_ww));
+
+        let ww_dir = dir.path().join("ww_dir");
+        std::fs::create_dir_all(&ww_dir).unwrap();
+        let in_ww_dir = ww_dir.join("claude");
+        write_executable(&in_ww_dir);
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!validate_harness_bin_path("claude", &in_ww_dir));
+
+        let safe_target = dir.path().join("safe_target/real_claude");
+        write_executable(&safe_target);
+        let link_in_ww_dir = ww_dir.join("grok");
+        symlink(&safe_target, &link_in_ww_dir).unwrap();
+        assert!(!validate_harness_bin_path("grok", &link_in_ww_dir));
+
+        std::fs::set_permissions(&ww_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_harness_bin_path("claude", &in_ww_dir));
+
+        assert!(is_allowed_owner_uid(501, 501));
+        assert!(is_allowed_owner_uid(0, 501));
+        assert!(!is_allowed_owner_uid(502, 501));
+    }
+
+    #[tokio::test]
+    async fn record_wake_outcome_clears_only_on_success_and_records_nonzero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HARNESSES_FILE);
+        let mut reg = HarnessRegistry::load(path).await;
+        reg.upsert(LocalHarnessEntry {
+            label: "claude".to_string(),
+            sub_agent_id: "cc".repeat(32),
+            group_id: "g1".to_string(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+            auto_wake: true,
+            allow_foreign_wake: false,
+            wake_delay_secs: 30,
+            max_wakes_per_hour: 6,
+            max_wakes_per_day: 40,
+        })
+        .await
+        .unwrap();
+
+        reg.record_wake_outcome("claude", "claude", false, Some(2));
+        let views = reg.list_views();
+        let err = views[0].last_wake_error.as_deref().unwrap();
+        assert!(err.contains("2"));
+        assert!(err.contains("claude"));
+
+        reg.record_wake_outcome("claude", "claude", false, None);
+        let views = reg.list_views();
+        let sig_err = views[0].last_wake_error.as_deref().unwrap();
+        assert!(sig_err.contains("signal"));
+
+        reg.record_wake_outcome("claude", "claude", true, Some(0));
+        let views = reg.list_views();
+        assert_eq!(views[0].last_wake_error, None);
     }
 
     #[test]

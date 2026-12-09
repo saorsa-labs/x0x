@@ -2195,29 +2195,53 @@ fn existing_job_conflict(existing: Option<&serde_json::Value>, name: Option<&str
 }
 
 #[cfg(any(test, target_os = "macos"))]
+fn carried_over_env_vars_and_dropped(
+    existing: Option<&serde_json::Value>,
+    name: Option<&str>,
+) -> (
+    std::collections::BTreeMap<String, String>,
+    Vec<(String, &'static str)>,
+) {
+    let mut out = std::collections::BTreeMap::new();
+    let mut dropped = Vec::new();
+    let Some(job) = existing else {
+        return (out, dropped);
+    };
+    if launchd_job_instance(job).as_ref().map(|n| n.as_deref()) != Some(name) {
+        return (out, dropped);
+    }
+    let Some(env) = job.get("EnvironmentVariables").and_then(|v| v.as_object()) else {
+        return (out, dropped);
+    };
+    for (k, v) in env {
+        if k == crate::upgrade::restart::SUPERVISED_ENV_VAR {
+            continue;
+        }
+        if k.is_empty() {
+            dropped.push((k.clone(), "empty key"));
+            continue;
+        }
+        let Some(s) = v.as_str() else {
+            dropped.push((k.clone(), "non-string value"));
+            continue;
+        };
+        if validate_autostart_value(k).is_err() || validate_autostart_value(s).is_err() {
+            dropped.push((k.clone(), "invalid key or value"));
+            continue;
+        }
+        out.insert(k.clone(), s.to_string());
+    }
+    (out, dropped)
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn carried_over_env_vars(
     existing: Option<&serde_json::Value>,
     name: Option<&str>,
 ) -> std::collections::BTreeMap<String, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let Some(job) = existing else {
-        return out;
-    };
-    if launchd_job_instance(job).as_ref().map(|n| n.as_deref()) != Some(name) {
-        return out;
-    }
-    let Some(env) = job.get("EnvironmentVariables").and_then(|v| v.as_object()) else {
-        return out;
-    };
-    for (k, v) in env {
-        if k == crate::upgrade::restart::SUPERVISED_ENV_VAR || k.is_empty() {
-            continue;
-        }
-        if let Some(s) = v.as_str() {
-            if validate_autostart_value(k).is_ok() && validate_autostart_value(s).is_ok() {
-                out.insert(k.clone(), s.to_string());
-            }
-        }
+    let (out, dropped) = carried_over_env_vars_and_dropped(existing, name);
+    for (key, reason) in dropped {
+        eprintln!("warning: dropping launchd EnvironmentVariables entry {key:?} ({reason})");
     }
     out
 }
@@ -5566,6 +5590,34 @@ mod tests {
             assert_eq!(parsed["EnvironmentVariables"]["RUST_LOG"], "info");
             assert_eq!(parsed["EnvironmentVariables"]["X0X_SUPERVISED"], "1");
         }
+    }
+
+    #[test]
+    fn carried_over_env_vars_reports_dropped_non_string_and_invalid_entries() {
+        let existing = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/opt/homebrew/bin/x0xd"],
+            "EnvironmentVariables": {
+                "GOOD_KEY": "/opt/homebrew/bin",
+                "NUM_KEY": 42,
+                "BAD_VAL_KEY": "line1\nline2",
+                "X0X_SUPERVISED": "0"
+            }
+        });
+        let (kept, dropped) = carried_over_env_vars_and_dropped(Some(&existing), None);
+        assert_eq!(
+            kept.get("GOOD_KEY").map(String::as_str),
+            Some("/opt/homebrew/bin")
+        );
+        assert!(!kept.contains_key("NUM_KEY"));
+        assert!(!kept.contains_key("BAD_VAL_KEY"));
+        assert_eq!(
+            dropped,
+            vec![
+                ("BAD_VAL_KEY".to_string(), "invalid key or value"),
+                ("NUM_KEY".to_string(), "non-string value"),
+            ]
+        );
     }
 
     /// The systemd template's ExecStart and Environment lines are
