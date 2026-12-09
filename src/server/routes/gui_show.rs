@@ -2950,6 +2950,8 @@ mod tests {
         let sent = Ok(Err(crate::dm::DmError::Timeout {
             retries: 0,
             elapsed: std::time::Duration::from_secs(4),
+            reason: crate::dm::TimeoutReason::AckTimeout,
+            stages: None,
         }));
         let got = take_arrived_with(deadline, sent, wait, || {
             let _ = ready_tx.send(());
