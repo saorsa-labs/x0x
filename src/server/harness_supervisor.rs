@@ -7170,4 +7170,698 @@ mod tests {
             .in_flight_snapshot()
             .is_empty());
     }
+
+    #[cfg(unix)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedReply {
+        harness_label: String,
+        reply_target: String,
+        body: String,
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone)]
+    struct RealScriptWakeExecutor {
+        rider_inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
+        fallback_dirs: Vec<PathBuf>,
+        replies: Arc<std::sync::Mutex<Vec<RecordedReply>>>,
+        notices: Arc<std::sync::Mutex<Vec<WakeFailureNotice>>>,
+    }
+
+    #[cfg(unix)]
+    impl RealScriptWakeExecutor {
+        fn new(
+            rider_inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
+            fallback_dirs: Vec<PathBuf>,
+        ) -> Self {
+            Self {
+                rider_inbox,
+                fallback_dirs,
+                replies: Arc::new(std::sync::Mutex::new(Vec::new())),
+                notices: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[async_trait::async_trait]
+    impl WakeActionExecutor for RealScriptWakeExecutor {
+        async fn execute_wake(
+            &self,
+            registry: &Arc<Mutex<HarnessRegistry>>,
+            job: &WakeJob,
+            mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+        ) {
+            let inbox = Arc::clone(&self.rider_inbox);
+            let sub = job.entry.sub_agent_id.clone();
+            let row_id = job.row_id;
+            let replies = Arc::clone(&self.replies);
+            let notices = Arc::clone(&self.notices);
+            let _ = execute_headless_wake_with(
+                registry,
+                &job.entry,
+                &job.sender,
+                job.row_id,
+                job.attempt,
+                &job.body,
+                Some(OsStr::new("/bin:/usr/bin")),
+                &self.fallback_dirs,
+                unix_now_secs(),
+                &mut shutdown_rx,
+                |_| async { None },
+                |notice| async move {
+                    notices.lock().unwrap().push(notice);
+                },
+                |label, reply_target, reply| async move {
+                    send_reply_and_ack(&inbox, &sub, row_id, || async move {
+                        replies.lock().unwrap().push(RecordedReply {
+                            harness_label: label,
+                            reply_target,
+                            body: reply,
+                        });
+                        true
+                    })
+                    .await
+                },
+            )
+            .await;
+        }
+
+        async fn send_failure_notice(&self, notice: WakeFailureNotice) {
+            self.notices.lock().unwrap().push(notice);
+        }
+    }
+
+    #[cfg(unix)]
+    struct RunningRealSupervisor {
+        rt: tokio::runtime::Runtime,
+        history: Arc<x0x::history::Store>,
+        inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
+        wake_tx: tokio::sync::broadcast::Sender<()>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        handle: tokio::task::JoinHandle<()>,
+        executor: Arc<RealScriptWakeExecutor>,
+    }
+
+    #[cfg(unix)]
+    impl RunningRealSupervisor {
+        fn start(data_dir: &Path, local_hex: &str, bin_dir: &Path) -> Self {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let history =
+                Arc::new(x0x::history::Store::open(&data_dir.join("history.db")).unwrap());
+            let inbox = Arc::new(
+                crate::server::rider_inbox::RiderInboxStore::open(&data_dir.join("rider_inbox.db"))
+                    .unwrap(),
+            );
+            let harnesses_path = data_dir.join(HARNESSES_FILE);
+            let registry = Arc::new(Mutex::new(
+                rt.block_on(HarnessRegistry::load(harnesses_path)),
+            ));
+            let executor = Arc::new(RealScriptWakeExecutor::new(
+                Arc::clone(&inbox),
+                vec![bin_dir.to_path_buf()],
+            ));
+            let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let handle = rt.spawn(run_harness_supervisor_loop(SupervisorContext {
+                history_store: Arc::clone(&history),
+                rider_inbox: Arc::clone(&inbox),
+                local_agent_hex: local_hex.to_string(),
+                registry,
+                wake_tx: wake_tx.clone(),
+                shutdown_rx,
+                executor: executor.clone(),
+                queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+                busy_retry_deadline: Duration::from_secs(5),
+                busy_retry_poll: Duration::from_millis(25),
+            }));
+            Self {
+                rt,
+                history,
+                inbox,
+                wake_tx,
+                shutdown_tx,
+                handle,
+                executor,
+            }
+        }
+
+        fn kill_ungracefully(self) {
+            let Self {
+                rt,
+                history,
+                inbox,
+                wake_tx,
+                shutdown_tx,
+                handle,
+                executor,
+            } = self;
+            handle.abort();
+            rt.shutdown_timeout(Duration::from_secs(2));
+            drop(executor);
+            drop(history);
+            drop(inbox);
+            drop(shutdown_tx);
+            drop(wake_tx);
+        }
+
+        fn shutdown_gracefully(self) {
+            let Self {
+                rt,
+                history,
+                inbox,
+                wake_tx,
+                shutdown_tx,
+                handle,
+                executor,
+            } = self;
+            let _ = shutdown_tx.send(true);
+            rt.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), handle)
+                    .await
+                    .unwrap()
+                    .unwrap();
+            });
+            drop(executor);
+            drop(history);
+            drop(inbox);
+            drop(wake_tx);
+            drop(rt);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_controllable_fake_harness_script(
+        bin_path: &Path,
+        invocations_file: &Path,
+        pid_file: &Path,
+        sleep_flag: &Path,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let script = format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$$\" >> '{}'\n\
+             printf '%s' \"$$\" > '{}.tmp'\n\
+             mv '{}.tmp' '{}'\n\
+             if [ -f '{}' ]; then\n\
+                 exec sleep 60\n\
+             fi\n\
+             printf 'recovered-reply\\n'\n",
+            invocations_file.display(),
+            pid_file.display(),
+            pid_file.display(),
+            pid_file.display(),
+            sleep_flag.display(),
+        );
+        std::fs::write(bin_path, script).unwrap();
+        std::fs::set_permissions(bin_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn read_wake_state_file(path: &Path) -> Option<WakeStateFile> {
+        let bytes = std::fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    #[cfg(unix)]
+    fn invocation_count(path: &Path) -> usize {
+        std::fs::read_to_string(path)
+            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn wait_until<F>(timeout: Duration, desc: &str, mut cond: F)
+    where
+        F: FnMut() -> bool,
+    {
+        let deadline = std::time::Instant::now() + timeout;
+        while !cond() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {desc}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(pid_file) {
+                if let Ok(pid) = raw.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pid file {}",
+                pid_file.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_exit(pid: i32) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut status: libc::c_int = 0;
+            let ret = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if ret == pid || ret == -1 {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    return;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child pid {pid} still alive after ungraceful kill"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_inbox_cursor(data_dir: &Path, sub_agent_id: &str) -> u64 {
+        let inbox =
+            crate::server::rider_inbox::RiderInboxStore::open(&data_dir.join("rider_inbox.db"))
+                .unwrap();
+        inbox.get_cursor(sub_agent_id).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ungraceful_kill_mid_wake_recovers_once_and_second_kill_reports_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let harnesses_path = data_dir.join(HARNESSES_FILE);
+        let wake_state_path = data_dir.join(WAKE_STATE_FILE);
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude");
+        let invocations_file = data_dir.join("invocations.log");
+        let pid_file = data_dir.join("child.pid");
+        let sleep_flag = data_dir.join("sleep.flag");
+        write_controllable_fake_harness_script(&bin, &invocations_file, &pid_file, &sleep_flag);
+        std::fs::write(&sleep_flag, b"1").unwrap();
+
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-kill-recover", false);
+        entry.bin_path = Some(bin.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 0;
+
+        {
+            let init_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            init_rt.block_on(async {
+                let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+                reg.upsert(entry).await.unwrap();
+            });
+        }
+
+        let sup1 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        wait_until(Duration::from_secs(5), "initial wake-state cursor", || {
+            read_wake_state_file(&wake_state_path).and_then(|s| s.cursor) == Some(0)
+        });
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row1 = insert_encrypted_mention_row(
+            &sup1.history,
+            "g-kill-recover",
+            "kill-row-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "first-interrupted-wake",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let row1_u64 = u64::try_from(row1).unwrap();
+        let _ = sup1.wake_tx.send(());
+
+        let pid1 = wait_for_pid_file(&pid_file);
+        wait_until(
+            Duration::from_secs(5),
+            "in-flight record persisted with attempts=1",
+            || {
+                read_wake_state_file(&wake_state_path).is_some_and(|s| {
+                    s.cursor == Some(row1)
+                        && s.in_flight.len() == 1
+                        && s.in_flight[0].row_id == row1_u64
+                        && s.in_flight[0].attempts == 1
+                })
+            },
+        );
+        let replies1 = Arc::clone(&sup1.executor.replies);
+        let notices1 = Arc::clone(&sup1.executor.notices);
+        sup1.kill_ungracefully();
+
+        wait_for_pid_exit(pid1);
+        assert!(replies1.lock().unwrap().is_empty());
+        assert!(notices1.lock().unwrap().is_empty());
+        assert_eq!(read_inbox_cursor(data_dir, &target_sub), 0);
+        assert_eq!(invocation_count(&invocations_file), 1);
+
+        let state_after_kill1 = read_wake_state_file(&wake_state_path).unwrap();
+        assert_eq!(state_after_kill1.cursor, Some(row1));
+        assert_eq!(state_after_kill1.in_flight.len(), 1);
+        assert_eq!(state_after_kill1.in_flight[0].row_id, row1_u64);
+        assert_eq!(state_after_kill1.in_flight[0].harness_label, "claude");
+        assert_eq!(state_after_kill1.in_flight[0].sender_id, sender_sub);
+        assert!(state_after_kill1.in_flight[0].same_owner);
+        assert_eq!(state_after_kill1.in_flight[0].attempts, 1);
+
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::remove_file(&sleep_flag).unwrap();
+
+        let sup2 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies2 = Arc::clone(&sup2.executor.replies);
+        let notices2 = Arc::clone(&sup2.executor.notices);
+        wait_until(
+            Duration::from_secs(5),
+            "recovered retry notice, reply, and cleared in-flight state",
+            || {
+                notices2.lock().unwrap().len() == 1
+                    && replies2.lock().unwrap().len() == 1
+                    && read_wake_state_file(&wake_state_path)
+                        .is_some_and(|s| s.in_flight.is_empty())
+            },
+        );
+        let _ = sup2.wake_tx.send(());
+        std::thread::sleep(Duration::from_millis(150));
+        sup2.shutdown_gracefully();
+
+        assert_eq!(invocation_count(&invocations_file), 2);
+        {
+            let notices = notices2.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].harness_label, "claude");
+            assert_eq!(notices[0].sender_label, sender_sub);
+            assert_eq!(
+                notices[0].group_text,
+                "harness claude wake retrying on this machine"
+            );
+            let (dm_daemon, dm_sub, dm_body) = notices[0].owner_dm.as_ref().unwrap();
+            assert_eq!(dm_daemon, &local_hex);
+            assert_eq!(dm_sub, &sender_sub);
+            assert!(dm_body.starts_with("[auto]"));
+            assert!(dm_body.contains("x0xd restarted while handling this; retrying"));
+        }
+        {
+            let replies = replies2.lock().unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].harness_label, "claude");
+            assert_eq!(replies[0].reply_target, sender_sub);
+            assert_eq!(replies[0].body, "recovered-reply");
+        }
+        assert_eq!(read_inbox_cursor(data_dir, &target_sub), row1_u64);
+        let state_after_recovery = read_wake_state_file(&wake_state_path).unwrap();
+        assert!(state_after_recovery.in_flight.is_empty());
+        assert_eq!(state_after_recovery.cursor, Some(row1));
+
+        let sup2_check = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies2_check = Arc::clone(&sup2_check.executor.replies);
+        let notices2_check = Arc::clone(&sup2_check.executor.notices);
+        let _ = sup2_check.wake_tx.send(());
+        std::thread::sleep(Duration::from_millis(150));
+        sup2_check.shutdown_gracefully();
+        assert_eq!(invocation_count(&invocations_file), 2);
+        assert!(replies2_check.lock().unwrap().is_empty());
+        assert!(notices2_check.lock().unwrap().is_empty());
+
+        std::fs::write(&sleep_flag, b"1").unwrap();
+        let _ = std::fs::remove_file(&pid_file);
+
+        let sup3 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        std::thread::sleep(Duration::from_millis(80));
+        let row2 = insert_encrypted_mention_row(
+            &sup3.history,
+            "g-kill-recover",
+            "kill-row-2",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "second-twice-interrupted-wake",
+            now_ms + 10,
+            now_ms + 10,
+            Direction::Outbound,
+        );
+        let row2_u64 = u64::try_from(row2).unwrap();
+        let _ = sup3.wake_tx.send(());
+
+        let pid2 = wait_for_pid_file(&pid_file);
+        wait_until(
+            Duration::from_secs(5),
+            "second wake in-flight attempts=1",
+            || {
+                read_wake_state_file(&wake_state_path).is_some_and(|s| {
+                    s.cursor == Some(row2)
+                        && s.in_flight.len() == 1
+                        && s.in_flight[0].row_id == row2_u64
+                        && s.in_flight[0].attempts == 1
+                })
+            },
+        );
+        let replies3 = Arc::clone(&sup3.executor.replies);
+        let notices3 = Arc::clone(&sup3.executor.notices);
+        sup3.kill_ungracefully();
+
+        wait_for_pid_exit(pid2);
+        assert!(replies3.lock().unwrap().is_empty());
+        assert!(notices3.lock().unwrap().is_empty());
+        assert_eq!(invocation_count(&invocations_file), 3);
+
+        let _ = std::fs::remove_file(&pid_file);
+        let sup4 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies4 = Arc::clone(&sup4.executor.replies);
+        let notices4 = Arc::clone(&sup4.executor.notices);
+
+        let pid3 = wait_for_pid_file(&pid_file);
+        assert_ne!(pid3, pid2);
+        wait_until(
+            Duration::from_secs(5),
+            "retry notice and attempts=2 while retry child sleeps",
+            || {
+                notices4.lock().unwrap().len() == 1
+                    && read_wake_state_file(&wake_state_path).is_some_and(|s| {
+                        s.in_flight.len() == 1
+                            && s.in_flight[0].row_id == row2_u64
+                            && s.in_flight[0].attempts == 2
+                    })
+            },
+        );
+        sup4.kill_ungracefully();
+
+        wait_for_pid_exit(pid3);
+        assert!(replies4.lock().unwrap().is_empty());
+        assert_eq!(invocation_count(&invocations_file), 4);
+        {
+            let notices = notices4.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            let (_, _, dm_body) = notices[0].owner_dm.as_ref().unwrap();
+            assert!(dm_body.starts_with("[auto]"));
+            assert!(dm_body.contains("x0xd restarted while handling this; retrying"));
+        }
+
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::remove_file(&sleep_flag).unwrap();
+
+        let sup5 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies5 = Arc::clone(&sup5.executor.replies);
+        let notices5 = Arc::clone(&sup5.executor.notices);
+        wait_until(
+            Duration::from_secs(5),
+            "failure notice and cleared in-flight after second kill",
+            || {
+                notices5.lock().unwrap().len() == 1
+                    && read_wake_state_file(&wake_state_path)
+                        .is_some_and(|s| s.in_flight.is_empty())
+            },
+        );
+        let _ = sup5.wake_tx.send(());
+        std::thread::sleep(Duration::from_millis(150));
+        sup5.shutdown_gracefully();
+
+        assert_eq!(invocation_count(&invocations_file), 4);
+        assert!(replies5.lock().unwrap().is_empty());
+        {
+            let notices = notices5.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            assert_eq!(notices[0].harness_label, "claude");
+            assert_eq!(notices[0].sender_label, sender_sub);
+            assert_eq!(
+                notices[0].group_text,
+                "harness claude wake failed on this machine"
+            );
+            let (dm_daemon, dm_sub, dm_body) = notices[0].owner_dm.as_ref().unwrap();
+            assert_eq!(dm_daemon, &local_hex);
+            assert_eq!(dm_sub, &sender_sub);
+            assert!(dm_body.starts_with("[auto]"));
+            assert!(dm_body.contains("restart_interrupted"));
+            assert!(dm_body.contains("interrupted by x0xd restart"));
+        }
+
+        let sup6 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies6 = Arc::clone(&sup6.executor.replies);
+        let notices6 = Arc::clone(&sup6.executor.notices);
+        let _ = sup6.wake_tx.send(());
+        std::thread::sleep(Duration::from_millis(150));
+        sup6.shutdown_gracefully();
+        assert_eq!(invocation_count(&invocations_file), 4);
+        assert!(replies6.lock().unwrap().is_empty());
+        assert!(notices6.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ungraceful_kill_recovers_from_persisted_record_when_cursor_starts_at_newest_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path();
+        let harnesses_path = data_dir.join(HARNESSES_FILE);
+        let wake_state_path = data_dir.join(WAKE_STATE_FILE);
+        let bin_dir = data_dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude");
+        let invocations_file = data_dir.join("invocations.log");
+        let pid_file = data_dir.join("child.pid");
+        let sleep_flag = data_dir.join("sleep.flag");
+        write_controllable_fake_harness_script(&bin, &invocations_file, &pid_file, &sleep_flag);
+        std::fs::write(&sleep_flag, b"1").unwrap();
+
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let other_sub = "66".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-cursor-newest", false);
+        entry.bin_path = Some(bin.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 0;
+
+        {
+            let init_rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            init_rt.block_on(async {
+                let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+                reg.upsert(entry).await.unwrap();
+            });
+        }
+
+        let sup1 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        wait_until(Duration::from_secs(5), "initial wake-state cursor", || {
+            read_wake_state_file(&wake_state_path).and_then(|s| s.cursor) == Some(0)
+        });
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let lost_row = insert_encrypted_mention_row(
+            &sup1.history,
+            "g-cursor-newest",
+            "lost-row",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "wake-lost-behind-newest-row",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let lost_row_u64 = u64::try_from(lost_row).unwrap();
+        let _ = sup1.wake_tx.send(());
+
+        let pid1 = wait_for_pid_file(&pid_file);
+        wait_until(
+            Duration::from_secs(5),
+            "lost wake persisted as attempts=1",
+            || {
+                read_wake_state_file(&wake_state_path).is_some_and(|s| {
+                    s.in_flight.len() == 1
+                        && s.in_flight[0].row_id == lost_row_u64
+                        && s.in_flight[0].attempts == 1
+                })
+            },
+        );
+        sup1.kill_ungracefully();
+        wait_for_pid_exit(pid1);
+
+        let newest_row = {
+            let history = x0x::history::Store::open(&data_dir.join("history.db")).unwrap();
+            insert_encrypted_mention_row(
+                &history,
+                "g-cursor-newest",
+                "newer-unrelated-row",
+                &local_hex,
+                Some(&sender_sub),
+                &other_sub,
+                "newer-unrelated-message",
+                now_ms + 5,
+                now_ms + 5,
+                Direction::Outbound,
+            )
+        };
+        assert!(newest_row > lost_row);
+
+        let mut persisted = read_wake_state_file(&wake_state_path).unwrap();
+        persisted.cursor = None;
+        std::fs::write(
+            &wake_state_path,
+            serde_json::to_vec_pretty(&persisted).unwrap(),
+        )
+        .unwrap();
+
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::remove_file(&sleep_flag).unwrap();
+
+        let sup2 = RunningRealSupervisor::start(data_dir, &local_hex, &bin_dir);
+        let replies2 = Arc::clone(&sup2.executor.replies);
+        let notices2 = Arc::clone(&sup2.executor.notices);
+        wait_until(
+            Duration::from_secs(5),
+            "recovery while cursor initializes to newest row",
+            || {
+                notices2.lock().unwrap().len() == 1
+                    && replies2.lock().unwrap().len() == 1
+                    && read_wake_state_file(&wake_state_path)
+                        .is_some_and(|s| s.cursor == Some(newest_row) && s.in_flight.is_empty())
+            },
+        );
+        let _ = sup2.wake_tx.send(());
+        std::thread::sleep(Duration::from_millis(150));
+        sup2.shutdown_gracefully();
+
+        assert_eq!(invocation_count(&invocations_file), 2);
+        {
+            let notices = notices2.lock().unwrap();
+            assert_eq!(notices.len(), 1);
+            let (_, _, dm_body) = notices[0].owner_dm.as_ref().unwrap();
+            assert!(dm_body.starts_with("[auto]"));
+            assert!(dm_body.contains("x0xd restarted while handling this; retrying"));
+        }
+        {
+            let replies = replies2.lock().unwrap();
+            assert_eq!(replies.len(), 1);
+            assert_eq!(replies[0].body, "recovered-reply");
+        }
+        assert_eq!(read_inbox_cursor(data_dir, &target_sub), lost_row_u64);
+        let final_state = read_wake_state_file(&wake_state_path).unwrap();
+        assert_eq!(final_state.cursor, Some(newest_row));
+        assert!(final_state.in_flight.is_empty());
+    }
 }
