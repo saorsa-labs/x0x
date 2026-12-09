@@ -71710,6 +71710,348 @@ pub(in crate::server) mod tests {
     }
 
     #[tokio::test]
+    async fn secure_group_send_and_ingest_yield_wake_candidates_and_dedupe() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+        let agent = Arc::new(
+            Agent::builder()
+                .with_identity_dir(data_dir)
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate()?)
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_user_key_path(data_dir.join("user.key"))
+                .with_peer_cache_disabled()
+                .with_peer_cache_dir(data_dir.join("peers"))
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_network_config(isolated_loopback_config("wake-2309"))
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await?,
+        );
+        let state = secure_endpoint_test_state_at(data_dir, agent).await?;
+        let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let target_sub = "ee".repeat(32);
+
+        let tk_group_id = "aa".repeat(16);
+        let tk_stable = "wake-2309-treekem";
+        install_treekem_endpoint_group(&state, &tk_group_id, tk_stable).await?;
+
+        let gss_group_id = "bb".repeat(16);
+        let gss_stable = "wake-2309-gss";
+        install_secure_endpoint_group(
+            &state,
+            &gss_group_id,
+            gss_stable,
+            x0x::mls::SecureGroupPlane::Gss,
+        )
+        .await;
+
+        let sub_kp = x0x::identity::AgentKeypair::generate()?;
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let owner_kp = x0x::identity::UserKeypair::generate()?;
+        let cert = x0x::identity::AgentCertificate::issue_for_public_key(
+            &owner_kp,
+            sub_kp.public_key().as_bytes(),
+            None,
+        )?;
+        let now = x0x::dm::now_unix_ms() / 1_000;
+        let not_after = now + 3_600;
+        let scopes = vec![tk_stable.to_string(), gss_stable.to_string()];
+        let (payload_b64, signature) =
+            x0x::groups::sign_rider_delegation(&sub_kp, &local_hex, &scopes, not_after)?;
+        let delegation = x0x::groups::RiderDelegation {
+            cert_b64: BASE64.encode(cert.to_storage_bytes()?),
+            payload_b64,
+            signature,
+        };
+
+        let foreign_kp = x0x::identity::AgentKeypair::generate()?;
+        let foreign_hex = hex::encode(foreign_kp.agent_id().as_bytes());
+        let gss_secret = {
+            let mut groups = state.named_groups.write().await;
+            for gid in [&tk_group_id, &gss_group_id] {
+                let info = groups.get_mut(gid).expect("group installed");
+                info.add_member(
+                    sub_hex.clone(),
+                    x0x::groups::GroupRole::Member,
+                    Some(local_hex.clone()),
+                    None,
+                );
+            }
+            let gss_info = groups.get_mut(&gss_group_id).expect("gss group installed");
+            gss_info.add_member(
+                foreign_hex.clone(),
+                x0x::groups::GroupRole::Member,
+                Some(local_hex.clone()),
+                None,
+            );
+            (
+                gss_info.shared_secret.clone().expect("gss secret"),
+                gss_info.secret_epoch,
+            )
+        };
+
+        let issued = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_hex.clone(),
+                scopes.clone(),
+                None,
+                600,
+                "dd".repeat(32),
+                None,
+                Some(delegation),
+                now,
+                Vec::new(),
+            )
+            .await?;
+        let rider_actor = crate::server::rider_auth::ActorContext::Rider {
+            sub_agent_id: sub_hex.clone(),
+            token_id: issued.1.token_id,
+            token_hash: issued.1.token_hash.clone(),
+            groups: scopes,
+            scopes: Vec::new(),
+        };
+
+        let (status, tk_resp) = secure_group_send(
+            State(Arc::clone(&state)),
+            Path(tk_group_id.clone()),
+            axum::Extension(rider_actor.clone()),
+            Json(SecureSendRequest {
+                body: "hello treekem".to_string(),
+                mentions: vec![target_sub.clone()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "treekem send: {tk_resp:?}");
+
+        let (status, gss_resp) = secure_group_send(
+            State(Arc::clone(&state)),
+            Path(gss_group_id.clone()),
+            axum::Extension(rider_actor),
+            Json(SecureSendRequest {
+                body: "hello gss".to_string(),
+                mentions: vec![target_sub.clone()],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "gss send: {gss_resp:?}");
+
+        let Some(history) = state.agent.history() else {
+            anyhow::bail!("history store missing");
+        };
+        let drain_sentinel = |tag: &str| x0x::history::HistoryRecord {
+            msg_id: x0x::history::HistoryRecord::compute_epoch_msg_id(tag, 0, tag.as_bytes()),
+            scope: x0x::history::Scope::Group(tag.to_string()),
+            author_agent: None,
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX),
+            seen_at_ms: i64::try_from(x0x::dm::now_unix_ms()).unwrap_or(i64::MAX),
+            direction: x0x::history::Direction::Outbound,
+            content_type: "text/plain".to_string(),
+            payload: tag.as_bytes().to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        let _ = history
+            .record_committed(drain_sentinel("wake-2309-drain-1"))
+            .await;
+
+        let tk_rows = history
+            .store()
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(x0x::history::Scope::Group(tk_stable.to_string())),
+                ..Default::default()
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(tk_rows.len(), 1);
+        let tk_cand =
+            crate::server::harness_supervisor::wake_candidate(&tk_rows[0].record, &local_hex)
+                .expect("treekem outbound wake candidate");
+        assert_eq!(tk_cand.body, "hello treekem");
+        assert_eq!(tk_cand.mentions, vec![target_sub.clone()]);
+        assert_eq!(tk_cand.sender_sub.as_deref(), Some(sub_hex.as_str()));
+        assert!(tk_cand.same_owner);
+
+        let gss_out_rows = history
+            .store()
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(x0x::history::Scope::Group(gss_stable.to_string())),
+                ..Default::default()
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert_eq!(gss_out_rows.len(), 1);
+        let gss_out_row = &gss_out_rows[0];
+        let gss_out_cand =
+            crate::server::harness_supervisor::wake_candidate(&gss_out_row.record, &local_hex)
+                .expect("gss outbound wake candidate");
+        assert_eq!(gss_out_cand.body, "hello gss");
+        assert_eq!(gss_out_cand.sender_sub.as_deref(), Some(sub_hex.as_str()));
+        assert!(gss_out_cand.same_owner);
+
+        let key =
+            x0x::groups::GroupInfo::derive_message_key(&gss_secret.0, gss_secret.1, gss_stable);
+        let aad = format!("x0x.group.secure|{gss_stable}|{}", gss_secret.1);
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).expect("cipher");
+
+        let loopback_nonce = [7u8; 12];
+        let loopback_ct = cipher
+            .encrypt(
+                chacha20poly1305::Nonce::from_slice(&loopback_nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &gss_out_row.record.payload,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .expect("loopback encrypt");
+        let loopback_ct_b64 = BASE64.encode(&loopback_ct);
+        let loopback_nonce_b64 = BASE64.encode(loopback_nonce);
+        let local_kp = state.agent.identity().agent_keypair();
+        let loopback_sign = canonical_secure_wire_bytes(
+            gss_stable,
+            gss_secret.1,
+            &loopback_ct_b64,
+            Some(&loopback_nonce_b64),
+            &local_hex,
+        );
+        let loopback_sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            local_kp.secret_key(),
+            &loopback_sign,
+        )
+        .expect("sign loopback");
+        let loopback_wire = SecureGroupWireFrame {
+            version: 1,
+            group_id: gss_stable.to_string(),
+            secret_epoch: gss_secret.1,
+            ciphertext_b64: loopback_ct_b64,
+            nonce_b64: Some(loopback_nonce_b64),
+            secure_plane: Some("gss".to_string()),
+            sender_daemon_id: local_hex.clone(),
+            sender_pubkey_b64: BASE64.encode(local_kp.public_key().as_bytes()),
+            daemon_signature_hex: hex::encode(loopback_sig.as_bytes()),
+        };
+        let ingested = ingest_secure_group_wire_frame(
+            &state,
+            gss_stable,
+            &serde_json::to_vec(&loopback_wire)?,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(ingested);
+
+        let foreign_env = SecureGroupMessageEnvelope {
+            version: 1,
+            content_type: SECURE_GROUP_MSG_CONTENT_TYPE.to_string(),
+            body: "hello from foreign".to_string(),
+            mentions: vec![target_sub.clone()],
+            sender_daemon_id: foreign_hex.clone(),
+            sent_at_ms: x0x::dm::now_unix_ms(),
+            rider_provenance: None,
+        };
+        let foreign_nonce = [9u8; 12];
+        let foreign_ct = cipher
+            .encrypt(
+                chacha20poly1305::Nonce::from_slice(&foreign_nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &serde_json::to_vec(&foreign_env)?,
+                    aad: aad.as_bytes(),
+                },
+            )
+            .expect("foreign encrypt");
+        let foreign_ct_b64 = BASE64.encode(&foreign_ct);
+        let foreign_nonce_b64 = BASE64.encode(foreign_nonce);
+        let foreign_sign = canonical_secure_wire_bytes(
+            gss_stable,
+            gss_secret.1,
+            &foreign_ct_b64,
+            Some(&foreign_nonce_b64),
+            &foreign_hex,
+        );
+        let foreign_sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            foreign_kp.secret_key(),
+            &foreign_sign,
+        )
+        .expect("sign foreign");
+        let foreign_wire = SecureGroupWireFrame {
+            version: 1,
+            group_id: gss_stable.to_string(),
+            secret_epoch: gss_secret.1,
+            ciphertext_b64: foreign_ct_b64,
+            nonce_b64: Some(foreign_nonce_b64),
+            secure_plane: Some("gss".to_string()),
+            sender_daemon_id: foreign_hex.clone(),
+            sender_pubkey_b64: BASE64.encode(foreign_kp.public_key().as_bytes()),
+            daemon_signature_hex: hex::encode(foreign_sig.as_bytes()),
+        };
+        let foreign_ingested =
+            ingest_secure_group_wire_frame(&state, gss_stable, &serde_json::to_vec(&foreign_wire)?)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(foreign_ingested);
+
+        let _ = history
+            .record_committed(drain_sentinel("wake-2309-drain-2"))
+            .await;
+
+        let mut gss_rows = history
+            .store()
+            .query(&x0x::history::HistoryQuery {
+                scope: Some(x0x::history::Scope::Group(gss_stable.to_string())),
+                ..Default::default()
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        gss_rows.sort_by_key(|r| r.id);
+        assert_eq!(gss_rows.len(), 3);
+
+        let loopback_row = gss_rows
+            .iter()
+            .find(|r| {
+                r.record.direction == x0x::history::Direction::Inbound
+                    && r.record.author_agent.as_deref() == Some(local_hex.as_str())
+            })
+            .expect("inbound loopback row");
+        assert_ne!(loopback_row.id, gss_out_row.id);
+        let loopback_cand =
+            crate::server::harness_supervisor::wake_candidate(&loopback_row.record, &local_hex)
+                .expect("loopback candidate");
+        assert_eq!(gss_out_cand.dedupe_key, loopback_cand.dedupe_key);
+
+        let mut dedupe = crate::server::harness_supervisor::WakeDedupeTracker::default();
+        assert!(dedupe.claim(gss_out_row.id, gss_out_cand.dedupe_key, "claude"));
+        assert!(!dedupe.claim(loopback_row.id, loopback_cand.dedupe_key, "claude"));
+
+        let foreign_row = gss_rows
+            .iter()
+            .find(|r| r.record.author_agent.as_deref() == Some(foreign_hex.as_str()))
+            .expect("foreign inbound row");
+        let foreign_cand =
+            crate::server::harness_supervisor::wake_candidate(&foreign_row.record, &local_hex)
+                .expect("foreign inbound candidate");
+        assert_eq!(foreign_cand.body, "hello from foreign");
+        assert_eq!(foreign_cand.mentions, vec![target_sub]);
+        assert_eq!(foreign_cand.author, foreign_hex);
+        assert!(!foreign_cand.same_owner);
+        assert!(dedupe.claim(foreign_row.id, foreign_cand.dedupe_key, "claude"));
+
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn secure_decrypt_endpoint_treekem_lost_race_drops_plaintext() -> Result<()> {
         let (state, _dir) = secure_endpoint_test_state().await?;
         let group_id = &"cd".repeat(16);
