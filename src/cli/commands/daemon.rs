@@ -961,13 +961,13 @@ pub(crate) fn resolve_doctor_bundle_path(
 }
 
 /// Whether a `/health` body carries any gated `verdict.inputs` field —
-/// read from [`crate::server::health_verdict::GATED_HEALTH_DETAIL`], the
+/// read from [`x0x_api::health_verdict::GATED_HEALTH_DETAIL`], the
 /// same list the server redaction strips, so the two cannot drift.
 fn health_body_has_gated_detail(body: &serde_json::Value) -> bool {
     let Some(inputs) = body.pointer("/verdict/inputs") else {
         return false;
     };
-    crate::server::health_verdict::GATED_HEALTH_DETAIL
+    x0x_api::health_verdict::GATED_HEALTH_DETAIL
         .iter()
         .any(|(input, keys)| {
             inputs
@@ -989,7 +989,7 @@ fn doctor_bundle_health_section(health: &Result<serde_json::Value>) -> serde_jso
         Ok(body) => {
             let mut body = body.clone();
             let served_full_detail = health_body_has_gated_detail(&body);
-            crate::server::health_verdict::redact_health_detail(&mut body);
+            x0x_api::health_verdict::redact_health_detail(&mut body);
             if served_full_detail {
                 withhold_full_audience_reasons(&mut body);
             }

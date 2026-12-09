@@ -87,7 +87,7 @@ mod tests {
             (AclPlane::Connect, "acl connect list"),
             (AclPlane::Exec, "acl exec list"),
         ] {
-            let ep = crate::api::find_by_cli_name(cli).expect("registered");
+            let ep = x0x_api::api::find_by_cli_name(cli).expect("registered");
             assert_eq!(ep.path, plane.base());
         }
     }

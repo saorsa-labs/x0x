@@ -67,7 +67,7 @@ pub async fn dismiss(client: &DaemonClient, label: &str) -> Result<()> {
 /// Owner-label path. The label is checked before the path exists, so a
 /// value such as `../../contacts/<id>` never becomes a DELETE URL.
 fn owner_remove_path(label: &str) -> Result<String> {
-    crate::names::validate_label(label)
+    x0x_api::names::validate_label(label)
         .map_err(|error| anyhow::anyhow!("invalid owner label: {error}"))?;
     Ok(format!("/names/owners/{label}"))
 }
@@ -75,7 +75,7 @@ fn owner_remove_path(label: &str) -> Result<String> {
 /// Pin path. The name is checked before the path exists, so a value such
 /// as `../../contacts/<id>` never becomes a DELETE URL.
 fn unpin_path(name: &str) -> Result<String> {
-    let parsed = crate::names::NameRef::parse(name)
+    let parsed = x0x_api::names::NameRef::parse(name)
         .map_err(|error| anyhow::anyhow!("invalid pin name: {error}"))?;
     if parsed.kind.is_none() {
         return Err(anyhow::anyhow!(
@@ -104,7 +104,7 @@ fn accept_body(label: &str) -> serde_json::Value {
 /// Suggestion path. The label is checked before the path exists, so a
 /// value such as `../../contacts/<id>` never becomes a DELETE URL.
 fn dismiss_path(label: &str) -> Result<String> {
-    crate::names::validate_label(label)
+    x0x_api::names::validate_label(label)
         .map_err(|error| anyhow::anyhow!("invalid suggestion label: {error}"))?;
     Ok(format!("/names/suggestions/{label}"))
 }
