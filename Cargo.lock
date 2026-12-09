@@ -5431,6 +5431,7 @@ dependencies = [
  "uuid",
  "which",
  "x0x-api",
+ "x0x-client",
  "x0x-gui",
  "x0x-identity",
  "zeroize",
@@ -5446,6 +5447,23 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 2.0.20",
+]
+
+[[package]]
+name = "x0x-client"
+version = "0.62.1"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "http 1.5.0",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "x0x-api",
+ "x0x-identity",
 ]
 
 [[package]]
