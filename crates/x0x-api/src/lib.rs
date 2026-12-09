@@ -3,6 +3,9 @@
 
 //! Shared REST API registry, constants, and pure validators for x0x.
 
+/// Shared local-model catalogue and `models.lock` types and validators.
+pub mod ai_catalogue;
+
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
 pub mod api;
 

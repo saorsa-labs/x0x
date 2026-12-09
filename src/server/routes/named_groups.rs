@@ -73920,6 +73920,8 @@ pub(in crate::server) mod tests {
         let error = x0x::dm::DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(24),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: None,
         };
         assert!(matches!(
             classify_welcome_fetch_send_error(error),
@@ -74554,6 +74556,8 @@ pub(in crate::server) mod tests {
             &x0x::dm::DmError::Timeout {
                 retries: 1,
                 elapsed: Duration::from_secs(24),
+                reason: x0x::dm::TimeoutReason::AckTimeout,
+                stages: None,
             }
         ));
         assert!(group_public_unicast_is_retryable(
