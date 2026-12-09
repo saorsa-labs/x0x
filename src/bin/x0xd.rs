@@ -412,7 +412,7 @@ async fn run_daemon() -> anyhow::Result<()> {
     // Held for the rest of `main` (issue #600): dropping the guard stops the
     // non-blocking stdout writer thread and silently discards every later log
     // line. Named (not `_`) so it is not dropped at the end of this statement.
-    let _log_guard = init_logging(&config.log_level, &config.log_format)?;
+    let _log_guard = init_logging(&config.log_level, &config.log_format, &config.data_dir)?;
     // N7: config findings are emitted only now, once a subscriber exists.
     // Before this they were logged inside `load_config`, ahead of
     // `init_logging`, and so were silently dropped.
@@ -828,6 +828,58 @@ fn log_ansi_enabled(stdout_is_terminal: bool, no_color: bool) -> bool {
     stdout_is_terminal && !no_color
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogSinkSelection {
+    Explicit(PathBuf),
+    Default(PathBuf),
+    StdoutOnly,
+}
+
+fn resolve_log_sink(
+    explicit_log_dir: Option<&std::ffi::OsStr>,
+    data_dir: &Path,
+    stdout_is_terminal: bool,
+    stdout_is_regular_file: bool,
+) -> LogSinkSelection {
+    if let Some(dir) = explicit_log_dir.filter(|v| !v.is_empty()) {
+        return LogSinkSelection::Explicit(PathBuf::from(dir));
+    }
+    if !stdout_is_terminal && !stdout_is_regular_file {
+        return LogSinkSelection::Default(data_dir.join("logs"));
+    }
+    LogSinkSelection::StdoutOnly
+}
+
+#[cfg(unix)]
+fn fd_is_regular_file(fd: std::os::fd::RawFd) -> bool {
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut stat) } != 0 {
+        return false;
+    }
+    (stat.st_mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+#[cfg(unix)]
+fn stdout_is_regular_file() -> bool {
+    fd_is_regular_file(libc::STDOUT_FILENO)
+}
+
+#[cfg(windows)]
+fn stdout_is_regular_file() -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    let handle = std::io::stdout().as_raw_handle();
+    if handle.is_null() || handle == (-1_isize as *mut std::ffi::c_void) {
+        return false;
+    }
+    let file = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_handle(handle) });
+    file.metadata().is_ok_and(|meta| meta.is_file())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn stdout_is_regular_file() -> bool {
+    false
+}
+
 /// Initialize structured logging.
 ///
 /// Filter resolution order:
@@ -838,7 +890,7 @@ fn log_ansi_enabled(stdout_is_terminal: bool, no_color: bool) -> bool {
 /// what ended up active.
 ///
 /// Keep the returned guards alive until the process stops accepting logs.
-fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
+fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_flush::LogGuard>> {
     use tracing_subscriber::EnvFilter;
 
     let fallback = level.to_lowercase();
@@ -862,13 +914,19 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         ),
     };
 
-    // `X0X_LOG_DIR` = opt-in per-daemon log file. When set and writable, the
-    // subscriber appends structured lines to `<dir>/x0xd-<pid>.log` in addition
-    // to stdout. Format (json vs pretty) follows the same `format` arg; this is
-    // the drop-detection substrate required by e2e_full_audit/e2e_stress.
-    let log_dir = std::env::var_os("X0X_LOG_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty());
+    let stdout_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let explicit_log_dir = std::env::var_os("X0X_LOG_DIR");
+    let sink_selection = resolve_log_sink(
+        explicit_log_dir.as_deref(),
+        data_dir,
+        stdout_is_terminal,
+        stdout_is_regular_file(),
+    );
+    let (log_dir, sink_kind) = match sink_selection {
+        LogSinkSelection::Explicit(dir) => (Some(dir), "explicit"),
+        LogSinkSelection::Default(dir) => (Some(dir), "default"),
+        LogSinkSelection::StdoutOnly => (None, "stdout"),
+    };
 
     let (stdout_writer, stdout_guard) = log_flush::acknowledged(std::io::stdout())?;
     let mut writers = vec![stdout_writer.clone()];
@@ -905,10 +963,20 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
                         None
                     }
                 };
-                log_flush::acknowledged_file(file, parent)?
+                log_flush::acknowledged_rotating_file(
+                    path.clone(),
+                    file,
+                    parent,
+                    log_flush::DEFAULT_ROTATE_BYTES,
+                )?
             };
             #[cfg(not(unix))]
-            let (writer, guard) = log_flush::acknowledged_file(file, None)?;
+            let (writer, guard) = log_flush::acknowledged_rotating_file(
+                path.clone(),
+                file,
+                None,
+                log_flush::DEFAULT_ROTATE_BYTES,
+            )?;
             Ok((path, writer, guard))
         };
         match open() {
@@ -919,7 +987,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
             }
             Err(error) => {
                 stdout_writer.record_setup_error(&error);
-                eprintln!("x0xd: X0X_LOG_DIR {} setup failed: {error}", dir.display());
+                eprintln!("x0xd: log sink {} setup failed: {error}", dir.display());
                 None
             }
         }
@@ -943,10 +1011,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
     // #1036: ANSI colour codes only when stdout is an interactive terminal.
     // Under systemd/journald (and in log files) escape sequences are noise
     // that inflates syslog and breaks grep.
-    let stdout_ansi = log_ansi_enabled(
-        std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        std::env::var_os("NO_COLOR").is_some(),
-    );
+    let stdout_ansi = log_ansi_enabled(stdout_is_terminal, std::env::var_os("NO_COLOR").is_some());
 
     let stdout_layer: Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static> =
         if format == "json" {
@@ -1004,6 +1069,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         tracing::info!(
             target: "x0x::startup",
             source = %source,
+            sink = sink_kind,
             log_file = %path,
             "tracing subscriber initialised (file sink active)"
         );
@@ -1011,6 +1077,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         tracing::info!(
             target: "x0x::startup",
             source = %source,
+            sink = "stdout",
             "tracing subscriber initialised"
         );
     }
@@ -1367,6 +1434,70 @@ mod tests {
         assert!(
             message.contains("loopback"),
             "refused for the wrong reason: {message}"
+        );
+    }
+
+    #[test]
+    fn default_log_sink_activates_for_non_tty_non_file_stdout_and_explicit_wins() {
+        let data_dir = Path::new("/var/lib/x0x");
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, false),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(Some(std::ffi::OsStr::new("")), data_dir, false, false),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, true, false),
+            LogSinkSelection::StdoutOnly
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, true),
+            LogSinkSelection::StdoutOnly
+        );
+        let explicit = std::ffi::OsStr::new("/custom/logs");
+        for (is_tty, is_file) in [(false, false), (true, false), (false, true)] {
+            assert_eq!(
+                resolve_log_sink(Some(explicit), data_dir, is_tty, is_file),
+                LogSinkSelection::Explicit(PathBuf::from("/custom/logs"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_null_fd_is_not_a_regular_file_and_triggers_default_sink() {
+        use std::io::IsTerminal as _;
+        use std::os::fd::AsRawFd as _;
+
+        let data_dir = Path::new("/var/lib/x0x");
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(!dev_null.is_terminal());
+        assert!(!fd_is_regular_file(dev_null.as_raw_fd()));
+        assert_eq!(
+            resolve_log_sink(
+                None,
+                data_dir,
+                dev_null.is_terminal(),
+                fd_is_regular_file(dev_null.as_raw_fd()),
+            ),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular_path = dir.path().join("stdout.log");
+        let regular = std::fs::File::create(&regular_path).expect("create regular file");
+        assert!(!regular.is_terminal());
+        assert!(fd_is_regular_file(regular.as_raw_fd()));
+        assert_eq!(
+            resolve_log_sink(
+                None,
+                data_dir,
+                regular.is_terminal(),
+                fd_is_regular_file(regular.as_raw_fd()),
+            ),
+            LogSinkSelection::StdoutOnly
         );
     }
 }

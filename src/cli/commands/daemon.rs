@@ -30,6 +30,59 @@ fn foreground_exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+fn default_instance_data_dir(
+    name: Option<&str>,
+    base_data_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    match (base_data_dir, name) {
+        (Some(base), Some(n)) => base.join(format!("x0x-{n}")),
+        (Some(base), None) => base.join("x0x"),
+        (None, Some(n)) => std::path::PathBuf::from(format!("/var/lib/x0x-{n}")),
+        (None, None) => std::path::PathBuf::from("/var/lib/x0x"),
+    }
+}
+
+fn configured_data_dir(config_path: &Path) -> Option<std::path::PathBuf> {
+    let raw = std::fs::read_to_string(config_path).ok()?;
+    let table: toml::Table = toml::from_str(&raw).ok()?;
+    let value = table.get("data_dir")?.as_str()?;
+    (!value.is_empty()).then(|| std::path::PathBuf::from(value))
+}
+
+fn resolve_start_log_dir(
+    name: Option<&str>,
+    config: Option<&Path>,
+    base_data_dir: Option<&Path>,
+) -> std::path::PathBuf {
+    let unnamed = default_instance_data_dir(None, base_data_dir);
+    let data_dir = config
+        .and_then(configured_data_dir)
+        .filter(|dir| !(name.is_some() && dir == &unnamed))
+        .unwrap_or_else(|| default_instance_data_dir(name, base_data_dir));
+    data_dir.join("logs")
+}
+
+fn apply_background_log_dir(
+    cmd: &mut std::process::Command,
+    name: Option<&str>,
+    config: Option<&Path>,
+    base_data_dir: Option<&Path>,
+    caller_log_dir: Option<&std::ffi::OsStr>,
+) {
+    if caller_log_dir.is_some_and(|v| !v.is_empty()) {
+        return;
+    }
+    if let Some(n) = name {
+        if crate::server::validate_instance_name(n).is_err() {
+            return;
+        }
+    }
+    cmd.env(
+        "X0X_LOG_DIR",
+        resolve_start_log_dir(name, config, base_data_dir),
+    );
+}
+
 /// `x0x start` — spawn x0xd as a background process.
 pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) -> Result<()> {
     // Find x0xd binary: same directory as x0x, then PATH.
@@ -74,6 +127,15 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     // Background: spawn and wait for health.
     cmd.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    let base_data_dir = dirs::data_dir();
+    let caller_log_dir = std::env::var_os("X0X_LOG_DIR");
+    apply_background_log_dir(
+        &mut cmd,
+        name,
+        config,
+        base_data_dir.as_deref(),
+        caller_log_dir.as_deref(),
+    );
     // Clear any stale `INVOCATION_ID` inherited from a desktop launcher only
     // when `/proc/self/cgroup` positively proves we are outside any `.service`
     // unit, so a real systemd unit that invokes `x0x start` stays fail-closed.
@@ -5597,6 +5659,73 @@ mod tests {
                 .expect("run sh");
             assert_eq!(foreground_exit_code(status), code);
         }
+    }
+
+    #[test]
+    fn background_start_sets_log_dir_only_when_unset() {
+        let base = Path::new("/tmp/x0x-data-base");
+
+        let mut default_cmd = std::process::Command::new("x0xd");
+        apply_background_log_dir(&mut default_cmd, None, None, Some(base), None);
+        let default_env = default_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("X0X_LOG_DIR"))
+            .and_then(|(_, v)| v)
+            .map(std::path::PathBuf::from);
+        assert_eq!(default_env, Some(base.join("x0x").join("logs")));
+
+        let mut named_cmd = std::process::Command::new("x0xd");
+        apply_background_log_dir(&mut named_cmd, Some("alice"), None, Some(base), None);
+        let named_env = named_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("X0X_LOG_DIR"))
+            .and_then(|(_, v)| v)
+            .map(std::path::PathBuf::from);
+        assert_eq!(named_env, Some(base.join("x0x-alice").join("logs")));
+
+        let mut empty_env_cmd = std::process::Command::new("x0xd");
+        apply_background_log_dir(
+            &mut empty_env_cmd,
+            None,
+            None,
+            Some(base),
+            Some(std::ffi::OsStr::new("")),
+        );
+        let empty_env = empty_env_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("X0X_LOG_DIR"))
+            .and_then(|(_, v)| v)
+            .map(std::path::PathBuf::from);
+        assert_eq!(empty_env, Some(base.join("x0x").join("logs")));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        let custom_data = dir.path().join("custom-data");
+        std::fs::write(
+            &cfg_path,
+            format!("data_dir = \"{}\"\n", custom_data.display()),
+        )
+        .expect("write config");
+        let mut cfg_cmd = std::process::Command::new("x0xd");
+        apply_background_log_dir(&mut cfg_cmd, None, Some(&cfg_path), Some(base), None);
+        let cfg_env = cfg_cmd
+            .get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new("X0X_LOG_DIR"))
+            .and_then(|(_, v)| v)
+            .map(std::path::PathBuf::from);
+        assert_eq!(cfg_env, Some(custom_data.join("logs")));
+
+        let mut explicit_cmd = std::process::Command::new("x0xd");
+        apply_background_log_dir(
+            &mut explicit_cmd,
+            Some("alice"),
+            None,
+            Some(base),
+            Some(std::ffi::OsStr::new("/explicit/logs")),
+        );
+        assert!(!explicit_cmd
+            .get_envs()
+            .any(|(k, _)| k == std::ffi::OsStr::new("X0X_LOG_DIR")));
     }
 }
 

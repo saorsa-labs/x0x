@@ -9,8 +9,7 @@ use std::any::TypeId;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Write};
-#[cfg(unix)]
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -406,16 +405,111 @@ fn poisoned() -> io::Error {
     io::Error::other("logging state is poisoned")
 }
 
-struct FileSink {
-    file: File,
-    parent: Option<File>,
+pub(crate) const DEFAULT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+
+struct FileRotation {
+    path: PathBuf,
+    written: u64,
+    max_bytes: u64,
 }
 
-// An unavailable directory handle is warned about at setup. It must not disable
-// file logging or block upgrades; the file still receives its durability barrier.
+struct FileSink {
+    file: Option<File>,
+    parent: Option<File>,
+    rotation: Option<FileRotation>,
+}
+
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut prev = path.as_os_str().to_os_string();
+    prev.push(".1");
+    PathBuf::from(prev)
+}
+
+impl FileSink {
+    fn rotate(&mut self) -> io::Result<()> {
+        let Some(rotation) = self.rotation.as_mut() else {
+            return Ok(());
+        };
+        let prev = rotated_path(&rotation.path);
+        #[cfg(unix)]
+        {
+            if let Some(file) = self.file.as_mut() {
+                file.flush()?;
+            }
+            std::fs::rename(&rotation.path, &prev)?;
+            let fresh = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&rotation.path)?;
+            self.file = Some(fresh);
+            rotation.written = 0;
+            if let Some(parent) = self.parent.as_ref() {
+                let _ = parent.sync_all();
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            if let Some(mut file) = self.file.take() {
+                let _ = file.flush();
+            }
+            let _ = std::fs::remove_file(&prev);
+            if let Err(error) = std::fs::rename(&rotation.path, &prev) {
+                self.file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&rotation.path)
+                    .ok();
+                return Err(error);
+            }
+            let fresh = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&rotation.path)?;
+            self.file = Some(fresh);
+            rotation.written = 0;
+            Ok(())
+        }
+    }
+}
+
 pub(crate) fn acknowledged_file(
     file: File,
     parent: Option<File>,
+) -> io::Result<(LogWriter, LogGuard)> {
+    acknowledged_file_with_rotation(file, parent, None)
+}
+
+pub(crate) fn acknowledged_rotating_file(
+    path: PathBuf,
+    file: File,
+    parent: Option<File>,
+    max_bytes: u64,
+) -> io::Result<(LogWriter, LogGuard)> {
+    if max_bytes == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid log rotation size",
+        ));
+    }
+    let written = file.metadata()?.len();
+    acknowledged_file_with_rotation(
+        file,
+        parent,
+        Some(FileRotation {
+            path,
+            written,
+            max_bytes,
+        }),
+    )
+}
+
+fn acknowledged_file_with_rotation(
+    file: File,
+    parent: Option<File>,
+    rotation: Option<FileRotation>,
 ) -> io::Result<(LogWriter, LogGuard)> {
     if !file.metadata()?.is_file()
         || parent
@@ -430,10 +524,15 @@ pub(crate) fn acknowledged_file(
         ));
     }
     start(
-        FileSink { file, parent },
+        FileSink {
+            file: Some(file),
+            parent,
+            rotation,
+        },
         |sink| {
-            sink.file.flush()?;
-            sink.file.sync_all()?;
+            let file = sink.file.as_mut().ok_or_else(unavailable)?;
+            file.flush()?;
+            file.sync_all()?;
             sink.parent.as_ref().map_or(Ok(()), File::sync_all)
         },
         MAX_MESSAGES,
@@ -487,10 +586,23 @@ pub(crate) fn prepare_log_dir(
 }
 impl Write for FileSink {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.file.write(bytes)
+        if let Some(rotation) = self.rotation.as_ref() {
+            if rotation.written > 0
+                && rotation.written.saturating_add(bytes.len() as u64) > rotation.max_bytes
+            {
+                self.rotate()?;
+            }
+        }
+        let file = self.file.as_mut().ok_or_else(unavailable)?;
+        let written = file.write(bytes)?;
+        if let Some(rotation) = self.rotation.as_mut() {
+            rotation.written = rotation.written.saturating_add(written as u64);
+        }
+        Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
+        let file = self.file.as_mut().ok_or_else(unavailable)?;
+        file.flush()
     }
 }
 
@@ -584,3 +696,44 @@ pub(crate) fn flush_before_exit(captured: Option<&FlushCallback>) {
 include!("../../tests/upgrade_log_flush.rs");
 #[cfg(test)]
 log_flush_regression_tests!();
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+
+    #[test]
+    fn rotating_file_sink_bounds_size_and_keeps_one_previous_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x0xd-test.log");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .expect("open log");
+        #[cfg(unix)]
+        let parent = std::fs::File::open(dir.path()).ok();
+        #[cfg(not(unix))]
+        let parent = None;
+        let (mut writer, mut guard) =
+            acknowledged_rotating_file(path.clone(), file, parent, 32).expect("rotating sink");
+
+        writer.write_all(b"line-1-aaaaaaaaaaaa\n").expect("write 1");
+        writer.write_all(b"line-2-bbbbbbbbbbbb\n").expect("write 2");
+        writer.write_all(b"line-3-cccccccccccc\n").expect("write 3");
+        guard
+            .shutdown_until(Instant::now() + Duration::from_secs(5))
+            .expect("flush and shutdown");
+
+        let active = std::fs::read_to_string(&path).expect("read active");
+        let previous = std::fs::read_to_string(rotated_path(&path)).expect("read previous");
+        assert_eq!(active, "line-3-cccccccccccc\n");
+        assert_eq!(previous, "line-2-bbbbbbbbbbbb\n");
+
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["x0xd-test.log", "x0xd-test.log.1"]);
+    }
+}
