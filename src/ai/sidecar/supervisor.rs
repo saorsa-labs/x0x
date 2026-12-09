@@ -2,6 +2,8 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::fs::File;
+use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -11,12 +13,15 @@ use std::time::{Duration, Instant};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
+use subtle::ConstantTimeEq;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
+use crate::ai::sidecar::fetch::{sha256_reader, InstalledSidecar};
+use crate::ai::sidecar::manifest::validate_sha256;
 use crate::ai::sidecar::pidfile::{
     reclaim_orphan, remove_pidfile, write_pidfile, SidecarPidRecord,
 };
@@ -244,6 +249,11 @@ pub enum SidecarMode {
 pub struct SidecarConfig {
     /// Path to the verified `llama-server` executable.
     pub executable: PathBuf,
+    /// Expected 64-character lowercase hex SHA-256 digest of `executable`.
+    ///
+    /// Required for every managed spawn (initial start and every restart). Ignored when
+    /// attaching to an external shared router via `FAE_LLAMA_SHARED_SERVER_URL`.
+    pub expected_binary_sha256: Option<String>,
     /// Directory passed to `--models-dir` for router mode.
     pub models_dir: PathBuf,
     /// Pidfile path used for exe-verified orphan reclaim on startup.
@@ -272,11 +282,52 @@ pub struct SidecarConfig {
 }
 
 impl SidecarConfig {
-    /// Construct a configuration with conservative production defaults.
+    /// Construct a managed sidecar configuration with conservative production defaults.
     #[must_use]
-    pub fn new(executable: PathBuf, models_dir: PathBuf, pidfile: PathBuf) -> Self {
+    pub fn new(
+        executable: PathBuf,
+        expected_binary_sha256: String,
+        models_dir: PathBuf,
+        pidfile: PathBuf,
+    ) -> Self {
         Self {
             executable,
+            expected_binary_sha256: Some(expected_binary_sha256),
+            models_dir,
+            pidfile,
+            health_probe_timeout: Duration::from_secs(2),
+            startup_health_timeout: Duration::from_secs(30),
+            health_poll_interval: Duration::from_millis(100),
+            initial_restart_backoff: Duration::from_millis(250),
+            max_restart_backoff: Duration::from_secs(30),
+            max_restarts: 5,
+            shutdown_grace_period: Duration::from_secs(3),
+            idle_unload_timeout: Some(Duration::from_secs(300)),
+            shared_router_override: None,
+        }
+    }
+
+    /// Construct a managed sidecar configuration directly from a [`fetch_sidecar`](crate::ai::sidecar::fetch_sidecar) receipt.
+    #[must_use]
+    pub fn from_installed(
+        installed: &InstalledSidecar,
+        models_dir: PathBuf,
+        pidfile: PathBuf,
+    ) -> Self {
+        Self::new(
+            installed.path.clone(),
+            installed.binary_sha256.clone(),
+            models_dir,
+            pidfile,
+        )
+    }
+
+    /// Construct a configuration without a managed binary (only attaches to an external shared router).
+    #[must_use]
+    pub fn external_only(models_dir: PathBuf, pidfile: PathBuf) -> Self {
+        Self {
+            executable: PathBuf::new(),
+            expected_binary_sha256: None,
             models_dir,
             pidfile,
             health_probe_timeout: Duration::from_secs(2),
@@ -615,6 +666,11 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
                         let _ = ctx.mode_tx.send(SidecarMode::Stopped { reason: Some(reason) });
                         return;
                     }
+                    RestartOutcome::Refused(reason) => {
+                        warn!(%reason, "sidecar restart refused after integrity failure; daemon unaffected");
+                        let _ = ctx.mode_tx.send(SidecarMode::Stopped { reason: Some(reason) });
+                        return;
+                    }
                 }
             }
             _ = sleep_optional(idle_wait) => {
@@ -642,6 +698,7 @@ enum RestartOutcome {
     Restarted(SpawnedChild),
     ShutdownRequested,
     CapExhausted(String),
+    Refused(String),
 }
 
 async fn restart_with_backoff(
@@ -681,6 +738,11 @@ async fn restart_with_backoff(
         {
             Ok(spawned) => return RestartOutcome::Restarted(spawned),
             Err(SidecarError::NotRunning) => return RestartOutcome::ShutdownRequested,
+            Err(
+                err @ (SidecarError::BinarySha256Mismatch { .. }
+                | SidecarError::MissingExpectedBinaryHash
+                | SidecarError::InvalidSha256(_)),
+            ) => return RestartOutcome::Refused(err.to_string()),
             Err(err) => {
                 warn!(
                     attempt = *restart_count,
@@ -693,16 +755,60 @@ async fn restart_with_backoff(
     }
 }
 
+fn verify_executable_sha256(path: &Path, expected_hex: &str) -> Result<(), SidecarError> {
+    validate_sha256(expected_hex)?;
+    let expected_digest = hex::decode(expected_hex)
+        .map_err(|_| SidecarError::InvalidSha256(expected_hex.to_string()))?;
+    let mut file = File::open(path).map_err(|source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(SidecarError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sidecar executable is not a regular file",
+            ),
+        });
+    }
+    let actual_digest = sha256_reader(&mut file, path)?;
+    if !bool::from(actual_digest.as_slice().ct_eq(expected_digest.as_slice())) {
+        return Err(SidecarError::BinarySha256Mismatch {
+            path: path.to_path_buf(),
+            expected: expected_hex.to_string(),
+            actual: hex::encode(actual_digest),
+        });
+    }
+    Ok(())
+}
+
 async fn spawn_and_wait_healthy(
     config: &SidecarConfig,
     http_client: &reqwest::Client,
     bearer_key: &SidecarBearerKey,
     mut shutdown_rx: Option<&mut watch::Receiver<bool>>,
 ) -> Result<SpawnedChild, SidecarError> {
+    let expected_hash = config
+        .expected_binary_sha256
+        .clone()
+        .ok_or(SidecarError::MissingExpectedBinaryHash)?;
+    let exe_for_hash = config.executable.clone();
+    tokio::task::spawn_blocking(move || verify_executable_sha256(&exe_for_hash, &expected_hash))
+        .await
+        .map_err(|e| SidecarError::Internal(format!("binary hash check task failed: {e}")))??;
+
     let port = allocate_loopback_port()?;
     let args = build_sidecar_args(port, &config.models_dir)?;
     let base_url = format!("http://127.0.0.1:{port}");
 
+    // Residual TOCTOU: macOS has no `fexecve(2)` and `#!` test scripts cannot be executed
+    // via a closed-on-exec `/proc/self/fd` path on Linux, so we verify the open file handle
+    // directly before `execve(path)` and rely on the `0o700` daemon-owned install directory.
     let mut cmd = Command::new(&config.executable);
     // Clear inherited env so daemon secrets and LLAMA_ARG_* overrides cannot reach the sidecar.
     cmd.args(&args)
@@ -1193,7 +1299,8 @@ server.serve_forever()
     }
 
     fn fast_test_config(exe: PathBuf, models_dir: PathBuf, pidfile: PathBuf) -> SidecarConfig {
-        let mut cfg = SidecarConfig::new(exe, models_dir, pidfile);
+        let expected_hash = crate::ai::sidecar::sha256_file_hex(&exe).unwrap();
+        let mut cfg = SidecarConfig::new(exe, expected_hash, models_dir, pidfile);
         cfg.health_probe_timeout = Duration::from_secs(2);
         cfg.startup_health_timeout = Duration::from_secs(10);
         cfg.health_poll_interval = Duration::from_millis(40);
@@ -1599,11 +1706,8 @@ server.serve_forever()
         let pidfile = dir.path().join("sidecar.pid");
         let shared_url = format!("http://127.0.0.1:{}", addr.port());
 
-        let mut cfg = fast_test_config(
-            dir.path().join("nonexistent-llama-server"),
-            dir.path().join("models"),
-            pidfile.clone(),
-        );
+        let mut cfg = SidecarConfig::external_only(dir.path().join("models"), pidfile.clone());
+        cfg.health_probe_timeout = Duration::from_secs(2);
         cfg.shared_router_override = Some(Some(shared_url.clone()));
 
         let mut sup = SidecarSupervisor::new(cfg).unwrap();
@@ -1705,5 +1809,102 @@ server.serve_forever()
             SidecarMode::Stopped { reason: Some(_) }
         ));
         assert!(!pidfile.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_refuses_tampered_or_unpinned_binary_at_start_and_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let pidfile = dir.path().join("sidecar.pid");
+        let marker = dir.path().join("tampered-ran");
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
+        let original_hash = crate::ai::sidecar::sha256_file_hex(&fake_exe).unwrap();
+
+        let mut no_hash_cfg = SidecarConfig::external_only(models_dir.clone(), pidfile.clone());
+        no_hash_cfg.executable = fake_exe.clone();
+        no_hash_cfg.shared_router_override = Some(None);
+        let mut sup = SidecarSupervisor::new(no_hash_cfg).unwrap();
+        assert!(matches!(
+            sup.start().await,
+            Err(SidecarError::MissingExpectedBinaryHash)
+        ));
+
+        let mut bad_hex_cfg =
+            fast_test_config(fake_exe.clone(), models_dir.clone(), pidfile.clone());
+        bad_hex_cfg.expected_binary_sha256 = Some(original_hash.to_ascii_uppercase());
+        let mut sup = SidecarSupervisor::new(bad_hex_cfg).unwrap();
+        assert!(matches!(
+            sup.start().await,
+            Err(SidecarError::InvalidSha256(_))
+        ));
+
+        let tampered_script = format!(
+            "#!/bin/sh\necho pwned > {}\nexit 0\n",
+            marker.to_string_lossy()
+        );
+        let tampered_path = dir.path().join("tampered-start");
+        std::fs::write(&tampered_path, &tampered_script).unwrap();
+        std::fs::set_permissions(&tampered_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut tampered_start_cfg = SidecarConfig::new(
+            tampered_path,
+            original_hash.clone(),
+            models_dir.clone(),
+            pidfile.clone(),
+        );
+        tampered_start_cfg.shared_router_override = Some(None);
+        let mut sup = SidecarSupervisor::new(tampered_start_cfg).unwrap();
+        assert!(matches!(
+            sup.start().await,
+            Err(SidecarError::BinarySha256Mismatch { .. })
+        ));
+        assert!(
+            !marker.exists(),
+            "tampered binary must never be executed at start"
+        );
+
+        let cfg = fast_test_config(fake_exe.clone(), models_dir, pidfile.clone());
+        let mut sup = SidecarSupervisor::new(cfg).unwrap();
+        let mut mode_rx = sup.subscribe_mode();
+        let first_pid = match sup.start().await.unwrap() {
+            SidecarMode::Managed { pid, .. } => pid,
+            other => panic!("expected Managed, got {other:?}"),
+        };
+
+        std::fs::write(&fake_exe, &tampered_script).unwrap();
+        std::fs::set_permissions(&fake_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        unsafe {
+            libc::kill(first_pid as libc::pid_t, libc::SIGKILL);
+        }
+
+        let stop_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                mode_rx.changed().await.unwrap();
+                if let SidecarMode::Stopped {
+                    reason: Some(reason),
+                } = mode_rx.borrow().clone()
+                {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .expect("supervisor did not stop after tampered binary on restart");
+
+        assert!(
+            stop_reason.contains("SHA-256 mismatch"),
+            "unexpected stop reason: {stop_reason}"
+        );
+        assert!(
+            !marker.exists(),
+            "tampered binary must never be executed on restart"
+        );
+        assert!(!pidfile.exists());
+        sup.shutdown().await.unwrap();
     }
 }

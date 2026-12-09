@@ -57,6 +57,8 @@ pub struct SidecarArtifact {
     pub size_bytes: u64,
     /// Relative path to the single `llama-server` executable inside the archive.
     pub binary_path_in_archive: String,
+    /// Exact 64-character lowercase hex SHA-256 digest of the extracted `binary_path_in_archive` file.
+    pub binary_sha256: String,
 }
 
 impl SidecarArtifact {
@@ -71,6 +73,7 @@ impl SidecarArtifact {
             });
         }
         validate_binary_path_in_archive(&self.binary_path_in_archive)?;
+        validate_sha256(&self.binary_sha256)?;
         Ok(())
     }
 
@@ -250,7 +253,7 @@ fn validate_https_url(url: &str) -> Result<(), SidecarError> {
     Ok(())
 }
 
-fn validate_sha256(sha256: &str) -> Result<(), SidecarError> {
+pub(crate) fn validate_sha256(sha256: &str) -> Result<(), SidecarError> {
     if sha256.len() == SHA256_HEX_LEN
         && sha256
             .bytes()
@@ -324,6 +327,7 @@ mod tests {
             sha256: "a".repeat(64),
             size_bytes: 12_345_678,
             binary_path_in_archive: "build/bin/llama-server".to_string(),
+            binary_sha256: "b".repeat(64),
         }
     }
 
@@ -446,6 +450,13 @@ mod tests {
                 matches!(m.validate(), Err(SidecarError::InvalidSha256(_))),
                 "expected sha256 {bad_sha:?} to fail"
             );
+
+            let mut m_bin = sample_manifest();
+            m_bin.artifacts[0].binary_sha256 = bad_sha.to_string();
+            assert!(
+                matches!(m_bin.validate(), Err(SidecarError::InvalidSha256(_))),
+                "expected binary_sha256 {bad_sha:?} to fail"
+            );
         }
 
         let mut zero_size = sample_manifest();
@@ -512,9 +523,19 @@ mod tests {
             "sha256": "a".repeat(64),
             "size_bytes": 100u64,
             "binary_path_in_archive": "llama-server",
+            "binary_sha256": "b".repeat(64),
             "extra": 1
         });
         assert!(serde_json::from_value::<SidecarArtifact>(artifact_json).is_err());
+
+        let missing_binary_sha = serde_json::json!({
+            "target": "aarch64-apple-darwin",
+            "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/a.tar.gz",
+            "sha256": "a".repeat(64),
+            "size_bytes": 100u64,
+            "binary_path_in_archive": "llama-server"
+        });
+        assert!(serde_json::from_value::<SidecarArtifact>(missing_binary_sha).is_err());
     }
 
     #[test]
@@ -531,6 +552,14 @@ mod tests {
         tampered_json[0] ^= 0x01;
         assert!(matches!(
             verify_signed_sidecar_manifest(&tampered_json, &sig, &pk),
+            Err(SidecarError::Signature(_))
+        ));
+
+        let mut tampered_binary_hash_manifest = manifest.clone();
+        tampered_binary_hash_manifest.artifacts[0].binary_sha256 = "c".repeat(64);
+        let tampered_binary_hash_json = serde_json::to_vec(&tampered_binary_hash_manifest).unwrap();
+        assert!(matches!(
+            verify_signed_sidecar_manifest(&tampered_binary_hash_json, &sig, &pk),
             Err(SidecarError::Signature(_))
         ));
 
