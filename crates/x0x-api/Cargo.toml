@@ -8,7 +8,7 @@ description = "Shared REST API registry, constants, and pure validators for x0x"
 repository = "https://github.com/saorsa-labs/x0x"
 homepage = "https://saorsalabs.com"
 documentation = "https://docs.rs/x0x-api"
-authors = ["David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 
 [dependencies]
 hex = "0.4"
