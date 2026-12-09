@@ -1,8 +1,9 @@
 //! Local-model signed catalogue verification, `models.lock` store re-exports,
-//! and the inference backend seam of the `/v1` gateway.
+//! the `/v1` inference backend seam, and sidecar primitives.
 
 pub mod backend;
 mod catalogue;
+pub mod sidecar;
 
 pub use backend::{
     BackendError, ChatOutput, ChunkStream, GateLimits, GatePermit, GateRejection, InferenceBackend,
