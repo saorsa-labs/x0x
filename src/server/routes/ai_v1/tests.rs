@@ -840,6 +840,14 @@ async fn v1_auth_owner_rider_scope_and_unauthenticated() {
     );
     let (status, _) = send(&app, request("GET", "/status", Some(&rider), None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "infer:use opens only /v1");
+
+    let session = state.sessions.issue();
+    let (status, _) = send(&app, request("GET", "/v1/models", Some(&session), None)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GUI session tokens remain accepted on /v1"
+    );
 }
 
 #[tokio::test]
@@ -1285,5 +1293,154 @@ async fn v1_messages_tool_choice_maps_valid_values_and_rejects_malformed_with_40
         mock.requests.lock().expect("requests").len(),
         valid_count,
         "malformed tool_choice requests must never reach the backend"
+    );
+}
+
+#[tokio::test]
+async fn v1_messages_rejects_unsupported_content_blocks_naming_sanitized_type() {
+    let mock = Mock::new(1, Behaviour::Normal);
+    let (state, _dir) = state_with(Some(Arc::clone(&mock)), GateLimits::default()).await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let secret = "TOP_SECRET_PAYLOAD_DO_NOT_ECHO";
+    let long_type = "a".repeat(100);
+    let long_expected = "a".repeat(64);
+    let odd_type = "bad\"type\n<x>/é 1_2-3";
+    let odd_expected = "bad?type??x????1_2-3";
+
+    let message_cases = [
+        (
+            "user",
+            json!({"type": "image", "source": {"type": "base64", "data": secret}}),
+            "image",
+        ),
+        (
+            "assistant",
+            json!({"type": "thinking", "thinking": secret, "signature": "sig"}),
+            "thinking",
+        ),
+        (
+            "assistant",
+            json!({"type": "redacted_thinking", "data": secret}),
+            "redacted_thinking",
+        ),
+        ("user", json!({"secret": secret}), "unknown"),
+        ("user", json!({"type": 42, "secret": secret}), "unknown"),
+        ("user", json!({"type": null, "secret": secret}), "unknown"),
+        (
+            "user",
+            json!({"type": long_type, "secret": secret}),
+            long_expected.as_str(),
+        ),
+        (
+            "user",
+            json!({"type": odd_type, "secret": secret}),
+            odd_expected,
+        ),
+    ];
+
+    for (role, block, expected_type) in message_cases {
+        let body = messages_body(false, json!([{"role": role, "content": [block]}]));
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {expected_type}"
+        );
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported by this gateway (text, tool_use and tool_result only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+    }
+
+    let nested_cases = [
+        (
+            json!({"type": "image", "source": {"data": secret}}),
+            "image",
+        ),
+        (json!({"type": "thinking", "thinking": secret}), "thinking"),
+        (
+            json!({"type": "redacted_thinking", "data": secret}),
+            "redacted_thinking",
+        ),
+        (json!({"secret": secret}), "unknown"),
+        (
+            json!({"type": long_type, "secret": secret}),
+            long_expected.as_str(),
+        ),
+        (json!({"type": odd_type, "secret": secret}), odd_expected),
+    ];
+
+    for (block, expected_type) in &nested_cases {
+        let system_body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "system": [block],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(system_body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported in system (text only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+
+        let tool_result_body = messages_body(
+            false,
+            json!([{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [block]
+                }]
+            }]),
+        );
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(tool_result_body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported in tool_result content (text only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+    }
+
+    assert!(
+        mock.requests.lock().expect("requests").is_empty(),
+        "unsupported content blocks must never reach the backend"
     );
 }
