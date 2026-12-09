@@ -605,7 +605,8 @@ pub struct DaemonNetworkConfig {
     ///
     /// When enabled and the daemon starts as `Leaf`, sustained global direct
     /// inbound reachability (verified by `ant-quic`) auto-promotes the node to
-    /// `Full` participation. Loss of reachability demotes it back to `Leaf`.
+    /// bounded MASQUE relay serving while gossip stays `Leaf`. Loss of
+    /// reachability demotes it.
     /// Static backbone `Full` nodes (`dual_listen`, `seed_addr`,
     /// `managed_binary`, `operator_relay`) are never affected.
     #[serde(default = "default_auto_promote_public")]

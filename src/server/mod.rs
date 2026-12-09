@@ -2458,14 +2458,17 @@ async fn serve_with_options_inner(
                         .direct_reachability_scope
                         .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global));
                 let transition = tracker.tick(is_global_direct);
-                pubsub
+                if !pubsub
                     .apply_auto_promote_transition(
                         transition,
                         auto_promote_enabled,
                         explicit_relay_service,
                         explicit_upload_mbps,
                     )
-                    .await;
+                    .await
+                {
+                    continue;
+                }
                 match transition {
                     x0x::gossip::AutoPromoteTransition::Promote => {
                         tracing::info!(

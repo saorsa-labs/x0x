@@ -746,8 +746,11 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
         def check_promoted() -> dict[str, Any] | None:
             gdiag = comm.gossip_diag()
             cdiag = comm.diag()
+            participation = gdiag.get("participation", {})
             if (
-                gdiag.get("participation", {}).get("auto_promoted") is True
+                participation.get("auto_promoted") is True
+                and participation.get("mode") == "leaf"
+                and participation.get("reason") == "auto_promoted_relay"
                 and cdiag.get("services", {}).get("relay_enabled") is True
             ):
                 return {"gossip": gdiag.get("participation"), "services": cdiag.get("services")}
@@ -804,7 +807,7 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
         peer_row = assert_peer_mtu_healthy(da.diag(), db.machine_id, max_mtu=1280, label="X2")
 
         return {
-            "promoted_to_full": True,
+            "promoted_to_relay": True,
             "promotion": promo_snap,
             "community_relay_sessions": sessions_after,
             "community_relay_bytes_delta": bytes_delta,
