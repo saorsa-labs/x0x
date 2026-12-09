@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.62.1] - 2026-12-09
+
+### Security
+
+- **Dependency audit fix (#2303):** Upgrades `serde_json` from `1.0.151` to `1.0.157` in `Cargo.toml` and `Cargo.lock`, resolving `RUSTSEC-2026-0649` (`RawValue` map validation bypass), `RUSTSEC-2026-0650` (stack overflow parsing untrusted `Value`), and `RUSTSEC-2026-0659` (non-UTF-8 `bool` map-key error).
+
+### Added
+
+- **Creator-anchored signed group-epoch membership proofs for ADR-0040 task ownership transfers (#2300, #2304):**
+  - Embeds optional `TransferMembershipProof` (`x0x.task.transfer.v3`) carrying the list topic, immutable `GroupGenesis`, signed `GroupStateCommit`, and certificate-free `ProofRosterEntry` roster projection (<= 64 seats), bound into the transfer signature via BLAKE3 canonical proof digest.
+  - Derives new `POST /groups` IDs via `GroupGenesis::new` (BLAKE3 over creator, timestamp, and nonce) so creator-anchored proof verification holds live on production groups while pre-existing groups fall back cleanly to `v2` hops.
+  - Ranks ownership chains by distinct membership-proven signers over the contiguous proven prefix (closing the `v0.62.0` offline-sybil, sybil-splice, and non-member `to_agent` merge boundaries while preserving strict CRDT commutativity and churn convergence).
+  - Adds dual-version `{topic}/ownership` decoding with explicit leading version-byte dispatch (`v2` unproven chains remain wire-compatible with `v0.62.0`, `v3` carries proofs; unknown future roster enum variants are refused at decode/verification), lossless `v2` → `v3` ownership sidecar loading, and deterministic content-ranked RAM-bounded pending candidate eviction.
+
 ## [0.62.0] - 2026-12-08
 
 ### Added
