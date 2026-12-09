@@ -3646,9 +3646,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-webrtc-codecs"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3bd11288a5df88c8702f53059489457a21ef5999df6725e3e2d7165412cca093"
+checksum = "f9a815db2a1cb0da292380848b81f34b8262291908317cfe3f307fc0d7b4cbe8"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3658,9 +3658,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-webrtc-core"
-version = "0.6.1"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "227ae6d55c3e5a3e09faba21ec677671cba856da333459e0225be6808eaed416"
+checksum = "0b20360350d53730732c23d3af11a574a83cfd4d9d41167fc4fbb20a7f2a071c"
 dependencies = [
  "ant-quic 0.28.0",
  "anyhow",

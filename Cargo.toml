@@ -51,7 +51,7 @@ anyhow = "1.0"
 # (deterministic observed-port ordering, per-IP opener budget 16 -> 48,
 # relay-IP exclusion & ascending >8 overflow cap, and dual-stack target IP
 # selection) caught by Phase 4 Linux netns NAT-matrix testing.
-# saorsa-gossip 0.7.10 pins ant-quic =0.37.2; saorsa-webrtc-core 0.6.1 (voice
+# saorsa-gossip 0.7.10 pins ant-quic =0.37.2; saorsa-webrtc-core 0.7.0 (voice
 # only) still uses 0.28.
 # src/voice/link_transport.rs routes voice datagrams through LinkConn (#2188 F2);
 # x0x defaults relay forward mode to `Hybrid`, `auto_migrate`,
@@ -135,7 +135,7 @@ tikv-jemalloc-ctl = { version = "0.6", optional = true }
 # Voice adapters (saorsa-webrtc V1.1/V1.2): trait surfaces only — no
 # webrtc-rs, no codecs. `quic-native` matches x0x's transport philosophy.
 [dependencies.saorsa-webrtc-core]
-version = "0.6.1"
+version = "0.7.0"
 optional = true
 default-features = false
 features = ["quic-native"]
@@ -144,7 +144,7 @@ features = ["quic-native"]
 # apps get the codec matching the transport without a second dep to pin).
 # Default features = real Opus only; no video codecs.
 [dependencies.saorsa-webrtc-codecs]
-version = "0.6.1"
+version = "0.7.0"
 optional = true
 
 [features]
