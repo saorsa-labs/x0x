@@ -12549,18 +12549,27 @@ impl Agent {
                     self.direct_messaging.record_outgoing_failed(*to);
                     self.peer_relay.record_direct_failure(to);
                 }
-                if strict {
+                let stages = if strict {
                     let elapsed = dm::millis_since(started);
-                    self.direct_messaging
-                        .record_durable_send_stages(dm::DurableSendStages {
-                            elapsed_ms: elapsed,
-                            publish_ms: elapsed,
-                            ..dm::DurableSendStages::default()
-                        });
-                }
+                    let s = dm::DurableSendStages {
+                        elapsed_ms: elapsed,
+                        publish_ms: elapsed,
+                        ..dm::DurableSendStages::default()
+                    };
+                    self.direct_messaging.record_durable_send(
+                        *to,
+                        direct::DurableSendOutcome::Timeout(dm::TimeoutReason::Deadline),
+                        s,
+                    );
+                    Some(s)
+                } else {
+                    None
+                };
                 Err(dm::DmError::Timeout {
                     retries,
                     elapsed: started.elapsed(),
+                    reason: dm::TimeoutReason::Deadline,
+                    stages,
                 })
             }
         }
@@ -12706,7 +12715,12 @@ impl Agent {
 
         let send_started = std::time::Instant::now();
         let mut stages = dm::DurableSendStages::default();
-        let mut advert_binding = self.capability_store.lookup_binding(to);
+        let (mut advert_binding, advert_was_expired) =
+            match self.capability_store.lookup_binding_status(to) {
+                dm_capability::CapabilityLookupStatus::Fresh(binding) => (Some(binding), false),
+                dm_capability::CapabilityLookupStatus::Expired => (None, true),
+                dm_capability::CapabilityLookupStatus::Missing => (None, false),
+            };
         if advert_binding.is_none() {
             evidence.wait(payload.len()).await?;
             evidence.lookup().await?;
@@ -12780,6 +12794,8 @@ impl Agent {
                 .fallback_capability(advert_cap, advert_machine)
                 .await
         };
+        let advert_expired_or_retained =
+            cap_source != "advert_cache" && (advert_was_expired || cap_source == "peer_evidence");
         let mut gossip_ok = cap
             .as_ref()
             .map(|c| c.gossip_inbox && !c.kem_public_key.is_empty())
@@ -12867,7 +12883,11 @@ impl Agent {
             if !recipient_is_known {
                 stages.strict_gate_ms = dm::millis_since(send_started);
                 stages.elapsed_ms = stages.strict_gate_ms;
-                self.direct_messaging.record_durable_send_stages(stages);
+                self.direct_messaging.record_durable_send(
+                    *to,
+                    direct::DurableSendOutcome::Refused("404:recipient_key_unavailable"),
+                    stages,
+                );
                 return Err(dm::DmError::RecipientKeyUnavailable(format!(
                     "recipient {} has no known DM capability advert",
                     hex::encode(to.as_bytes())
@@ -12875,7 +12895,11 @@ impl Agent {
             }
             stages.strict_gate_ms = dm::millis_since(send_started);
             stages.elapsed_ms = stages.strict_gate_ms;
-            self.direct_messaging.record_durable_send_stages(stages);
+            self.direct_messaging.record_durable_send(
+                *to,
+                direct::DurableSendOutcome::Refused("409:recipient_ack_semantics_unavailable"),
+                stages,
+            );
             return Err(dm::DmError::AckSemanticsUnavailable(format!(
                 "recipient {} has no current v2 durable-ACK capability advert",
                 hex::encode(to.as_bytes())
@@ -12967,8 +12991,14 @@ impl Agent {
         // (`dial_for_raw_quic`) or makes raw terminal
         // (`stop_fallback_on_raw_error`) still dials, and a recipient with no
         // gossip inbox still reaches the raw fallback below, which dials.
+        let mut observed_live_direct: Option<bool> = None;
         let preferred_raw_receipt = if Self::preferred_raw_attempt_allowed(&config, || {
-            self.has_live_direct_connection(to)
+            let observed = &mut observed_live_direct;
+            async move {
+                let live = self.has_live_direct_connection(to).await;
+                *observed = Some(live);
+                live
+            }
         })
         .await
         {
@@ -13005,7 +13035,7 @@ impl Agent {
             self.pin_show_machine(to, bound_machine, &mut cap_machine)?;
         }
 
-        let result = if let Some(receipt) = preferred_raw_receipt {
+        let mut result = if let Some(receipt) = preferred_raw_receipt {
             Ok((receipt, None))
         } else if preferred_raw_err.as_ref().is_some_and(|err| {
             config.stop_fallback_on_raw_error
@@ -13083,17 +13113,49 @@ impl Agent {
             }
         };
 
-        if config.require_durable_app_ack {
+        if config.require_durable_app_ack || matches!(result, Err(dm::DmError::Timeout { .. })) {
             stages.elapsed_ms = dm::millis_since(send_started);
-            // Fold the post-gate setup slice (KEM check, raw-QUIC skip) into
-            // publish_ms so the three named stages remain a partition of wall
-            // time. That slice is inbox-path preparation, not ACK wait.
             if stages.elapsed_ms > stages.sum_ms() {
                 stages.publish_ms = stages
                     .publish_ms
                     .saturating_add(stages.elapsed_ms.saturating_sub(stages.sum_ms()));
             }
-            self.direct_messaging.record_durable_send_stages(stages);
+        }
+
+        if let Err(dm::DmError::Timeout {
+            retries, elapsed, ..
+        }) = result
+        {
+            let has_live_direct = match observed_live_direct {
+                Some(true) => true,
+                Some(false) => self.has_live_direct_machine(cap_machine).await,
+                None => {
+                    self.has_live_direct_connection(to).await
+                        || self.has_live_direct_machine(cap_machine).await
+                }
+            };
+            let reason = if advert_expired_or_retained {
+                dm::TimeoutReason::AdvertExpired
+            } else if !has_live_direct {
+                dm::TimeoutReason::NoLivePath
+            } else {
+                dm::TimeoutReason::AckTimeout
+            };
+            result = Err(dm::DmError::Timeout {
+                retries,
+                elapsed,
+                reason,
+                stages: Some(stages),
+            });
+        }
+
+        if config.require_durable_app_ack {
+            let outcome = match &result {
+                Ok(_) => direct::DurableSendOutcome::Ok,
+                Err(err) => direct::DurableSendOutcome::from_dm_error(err),
+            };
+            self.direct_messaging
+                .record_durable_send(*to, outcome, stages);
         }
 
         match result {
@@ -14867,6 +14929,21 @@ impl Agent {
             }
         }
         false
+    }
+
+    async fn has_live_direct_machine(&self, machine: Option<identity::MachineId>) -> bool {
+        let Some(machine) = machine.filter(|m| m.0 != [0u8; 32]) else {
+            return false;
+        };
+        let Some(network) = &self.network else {
+            #[cfg(test)]
+            if pinned_standin_is_strict(&self.identity.agent_id()) {
+                return pinned_standin_transport(&self.identity.agent_id())
+                    .is_connected(&ant_quic::PeerId(machine.0));
+            }
+            return false;
+        };
+        network.is_connected(&ant_quic::PeerId(machine.0)).await
     }
 
     async fn send_direct_raw_quic(
