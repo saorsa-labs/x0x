@@ -210,6 +210,9 @@ pub mod presence;
 /// Self-update system with ML-DSA-65 signature verification and staged rollout.
 pub mod upgrade;
 
+/// Signed local-model catalogue verification, `models.lock` IO, and model file checks.
+pub mod ai;
+
 /// File transfer protocol types and state management.
 pub mod files;
 
