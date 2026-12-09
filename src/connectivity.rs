@@ -96,6 +96,14 @@ impl ReachabilityInfo {
         !self.addresses.is_empty() && self.can_receive_direct != Some(true)
     }
 
+    /// Returns `true` if the peer reports symmetric NAT.
+    #[must_use]
+    pub fn is_symmetric_nat(&self) -> bool {
+        self.nat_type
+            .as_deref()
+            .is_some_and(|nat| nat.eq_ignore_ascii_case("Symmetric"))
+    }
+
     /// Returns `true` if the agent advertises relay service capability.
     #[must_use]
     pub fn is_relay(&self) -> bool {

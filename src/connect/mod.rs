@@ -21,6 +21,7 @@
 pub mod acl;
 pub mod diagnostics;
 pub mod gate;
+pub mod reconnector;
 
 pub use crate::exec::acl::LoadMode;
 pub use acl::{
@@ -34,4 +35,8 @@ pub use diagnostics::{ConnectDiagnostics, ConnectDiagnosticsSnapshot};
 pub use gate::{
     evaluate_connect_gate, evaluate_connect_gate_for_principal,
     evaluate_connect_gate_for_principals, ConnectDenialReason,
+};
+pub use reconnector::{
+    OnlineReconnector, ReconnectAttemptPaths, ReconnectDiagnostics, ReconnectDiagnosticsSnapshot,
+    ReconnectEstablishedPaths, ReconnectPathCounts, ReconnectorConfig,
 };

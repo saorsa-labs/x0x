@@ -5061,7 +5061,7 @@ Key counter fields (flattened into each group row):
 
 ### `GET /diagnostics/connect`
 
-Connect-ACL policy summary and allow/deny counters. Counters read `0` until the T4 forwarder (issue #132) is wired.
+Connect-ACL policy summary, stream allow/deny counters, and background online-peer reconnector counters. Stream counters read `0` until the T4 forwarder (issue #132) is wired.
 
 ```json
 {
@@ -5075,9 +5075,40 @@ Connect-ACL policy summary and allow/deny counters. Counters read `0` until the 
     "allow_entry_count": 0,
     "target_entry_count": 0,
     "disabled_reason": "acl_missing"
+  },
+  "reconnect": {
+    "attempts": 0,
+    "successes": 0,
+    "failures": 0,
+    "path_used": {
+      "attempted": {
+        "direct": 0,
+        "coordinated": 0
+      },
+      "established": {
+        "direct": 0,
+        "hole_punch": 0,
+        "relay": 0,
+        "coordinated": 0
+      }
+    },
+    "peers_tracked": 0,
+    "in_flight": 0
   }
 }
 ```
+
+The `reconnect` block reports bounded background reconnector activity for transport-dropped contacts and recent outbound DM peers:
+
+| Field | Meaning |
+|---|---|
+| `attempts` | Total outbound redial attempts started (`path_used.attempted.direct + path_used.attempted.coordinated`). |
+| `successes` | Total redial attempts that established a connection (`path_used.established.*` sum). |
+| `failures` | Total redial attempts that failed, timed out, or terminated abnormally. |
+| `path_used.attempted` | Attempt counts by chosen outbound strategy (`direct` or `coordinated`). |
+| `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, or `coordinated`). |
+| `peers_tracked` | Disconnected peers currently tracked in the backoff table. |
+| `in_flight` | Redial attempts currently executing. |
 
 See `docs/connect-acl.md` for full documentation including the `denial_breakdown` key reference.
 
