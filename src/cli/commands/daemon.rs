@@ -1274,6 +1274,116 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
     ))
 }
 
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_service_lines(unit: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut in_service = false;
+    let mut pending = String::new();
+    for raw in unit.lines() {
+        let line = raw.trim();
+        if pending.is_empty() && (line.starts_with('#') || line.starts_with(';')) {
+            continue;
+        }
+        if let Some(head) = line.strip_suffix('\\') {
+            pending.push_str(head.trim_end());
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(line);
+        let logical = std::mem::take(&mut pending);
+        if logical.starts_with('[') {
+            in_service = logical == "[Service]";
+        } else if in_service && !logical.is_empty() {
+            lines.push(logical);
+        }
+    }
+    lines
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_environment_words(value: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut chars = value.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut end = value.len();
+        let mut quote = None;
+        while let Some((index, c)) = chars.next() {
+            match (c, quote) {
+                ('\\', _) => {
+                    chars.next();
+                }
+                ('"' | '\'', None) => quote = Some(c),
+                (c, Some(q)) if c == q => quote = None,
+                (c, None) if c.is_whitespace() => {
+                    end = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        words.push(&value[start..end]);
+    }
+    words
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn render_systemd_unit_keeping_environment(
+    executable: &str,
+    args: &[String],
+    existing: Option<&str>,
+) -> Result<String> {
+    let rendered = render_systemd_unit(executable, args)?;
+    let Some(existing) = existing else {
+        return Ok(rendered);
+    };
+    let exec_start = |unit: &str| -> Vec<String> {
+        systemd_service_lines(unit)
+            .into_iter()
+            .filter(|line| line.starts_with("ExecStart="))
+            .collect()
+    };
+    if exec_start(existing) != exec_start(&rendered) {
+        return Ok(rendered);
+    }
+    let managed_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+    let managed_prefix = format!("{managed_key}=");
+    let mut carried = String::new();
+    for line in systemd_service_lines(existing) {
+        let kept = if line.starts_with("EnvironmentFile=") {
+            line
+        } else if let Some(value) = line.strip_prefix("Environment=") {
+            let words = systemd_environment_words(value);
+            let user_words: Vec<&str> = words
+                .iter()
+                .copied()
+                .filter(|word| {
+                    !word
+                        .trim_start_matches(['"', '\''])
+                        .starts_with(&managed_prefix)
+                })
+                .collect();
+            if user_words.len() == words.len() {
+                line
+            } else if user_words.is_empty() {
+                continue;
+            } else {
+                format!("Environment={}", user_words.join(" "))
+            }
+        } else {
+            continue;
+        };
+        validate_autostart_value(&kept)?;
+        carried.push_str(&kept);
+        carried.push('\n');
+    }
+    let managed_line = format!("Environment={managed_prefix}{AUTOSTART_TEMPLATE_VERSION}\n");
+    Ok(rendered.replacen(&managed_line, &format!("{carried}{managed_line}"), 1))
+}
+
 #[cfg(test)]
 fn render_launchd_plist(executable: &str, args: &[String], log_path: &Path) -> Result<String> {
     render_launchd_plist_with(executable, args, log_path, None)
@@ -1485,7 +1595,7 @@ fn sibling_launcher(x0xd: &Path) -> Result<std::path::PathBuf> {
 /// in the same directory (created new, `mode`, no symlink followed), file
 /// fsync, rename over `path`, then a directory fsync. A reader (launchd, the
 /// upgrade-time readback) sees the old file or the new one, never a part.
-#[cfg(all(unix, any(test, target_os = "macos")))]
+#[cfg(all(unix, any(test, target_os = "linux", target_os = "macos")))]
 fn write_file_atomically(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -1744,8 +1854,15 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         std::fs::create_dir_all(&unit_dir)?;
 
         let unit_path = unit_dir.join("x0xd.service");
-        let unit = render_systemd_unit(&x0xd, &args)?;
-        std::fs::write(&unit_path, unit)?;
+        let existing = match std::fs::read_to_string(&unit_path) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("read {}", unit_path.display()));
+            }
+        };
+        let unit = render_systemd_unit_keeping_environment(&x0xd, &args, existing.as_deref())?;
+        write_file_atomically(&unit_path, unit.as_bytes(), 0o644)?;
 
         let status = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -5486,6 +5603,137 @@ mod tests {
         assert!(pct
             .lines()
             .any(|l| l == "ExecStart=\"/opt/x0x%%prod/x0xd\""));
+    }
+
+    fn alice_args() -> Vec<String> {
+        vec!["--name".to_string(), "alice".to_string()]
+    }
+
+    fn managed_env_line() -> String {
+        format!(
+            "Environment={}={AUTOSTART_TEMPLATE_VERSION}",
+            crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY
+        )
+    }
+
+    fn user_edited_unit(extra_service_lines: &str) -> String {
+        let base = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render base unit");
+        base.replacen(
+            "Restart=always\n",
+            &format!("Restart=always\n{extra_service_lines}"),
+            1,
+        )
+    }
+
+    #[test]
+    fn systemd_rerender_keeps_user_environment_lines() {
+        let existing = user_edited_unit(
+            "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"\nEnvironmentFile=-/home/u/.config/x0x/env\nEnvironment=FOO=1 \\\n  BAR=2\n",
+        );
+        let unit = render_systemd_unit_keeping_environment(
+            "/opt/x0x/x0xd",
+            &alice_args(),
+            Some(&existing),
+        )
+        .expect("re-render");
+        let service = systemd_service_lines(&unit);
+        let managed = managed_env_line();
+        let managed_at = service
+            .iter()
+            .position(|line| *line == managed)
+            .expect("managed line present");
+        for wanted in [
+            "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"",
+            "EnvironmentFile=-/home/u/.config/x0x/env",
+            "Environment=FOO=1 BAR=2",
+        ] {
+            let at = service
+                .iter()
+                .position(|line| line == wanted)
+                .unwrap_or_else(|| panic!("missing {wanted} in {unit}"));
+            assert!(at < managed_at, "{wanted} must precede the managed line");
+        }
+        assert_eq!(
+            service
+                .iter()
+                .filter(|line| line.starts_with("Environment"))
+                .count(),
+            4
+        );
+        let again =
+            render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), Some(&unit))
+                .expect("idempotent re-render");
+        assert_eq!(again, unit);
+    }
+
+    #[test]
+    fn systemd_rerender_overrides_the_managed_template_key() {
+        let key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+        let existing = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(
+                &managed_env_line(),
+                &format!(
+                    "Environment={key}=99\nEnvironment=\"{key}=98\" PATH=/usr/local/bin \"KEEP=a b\""
+                ),
+            );
+        let unit = render_systemd_unit_keeping_environment(
+            "/opt/x0x/x0xd",
+            &alice_args(),
+            Some(&existing),
+        )
+        .expect("re-render");
+        let service = systemd_service_lines(&unit);
+        let env: Vec<&String> = service
+            .iter()
+            .filter(|line| line.starts_with("Environment"))
+            .collect();
+        assert_eq!(
+            env,
+            vec![
+                "Environment=PATH=/usr/local/bin \"KEEP=a b\"",
+                managed_env_line().as_str(),
+            ]
+        );
+        assert!(!unit.contains("=99") && !unit.contains("=98"));
+    }
+
+    #[test]
+    fn systemd_rerender_ignores_an_unrelated_unit() {
+        let fresh = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render");
+        let other_binary = render_systemd_unit("/usr/bin/x0xd", &alice_args())
+            .expect("render other")
+            .replacen(
+                "Restart=always\n",
+                "Restart=always\nEnvironment=PATH=/other\n",
+                1,
+            );
+        let other_name = user_edited_unit("Environment=PATH=/other\n")
+            .replace("\"--name\" \"alice\"", "\"--name\" \"bob\"");
+        let foreign = "[Unit]\nDescription=something else\n\n[Service]\nExecStart=/usr/bin/other\nEnvironment=PATH=/other\n";
+        for existing in [other_binary.as_str(), other_name.as_str(), foreign] {
+            let unit = render_systemd_unit_keeping_environment(
+                "/opt/x0x/x0xd",
+                &alice_args(),
+                Some(existing),
+            )
+            .expect("re-render");
+            assert_eq!(unit, fresh);
+        }
+        assert_eq!(
+            render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), None)
+                .expect("fresh render"),
+            fresh
+        );
+    }
+
+    #[test]
+    fn systemd_environment_words_respect_quotes_and_escapes() {
+        assert_eq!(
+            systemd_environment_words(r#"A=1 "B=two words" 'C=x y' D=e\ f E="g h""#),
+            vec!["A=1", "\"B=two words\"", "'C=x y'", r"D=e\ f", "E=\"g h\""]
+        );
+        assert!(systemd_environment_words("   ").is_empty());
     }
 
     #[test]
