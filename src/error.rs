@@ -4,6 +4,7 @@
 //! providing comprehensive error handling without panics or unwraps in production code.
 
 use thiserror::Error;
+pub use x0x_identity::KeyError;
 
 /// Comprehensive error type for all x0x identity operations.
 ///
@@ -93,6 +94,20 @@ pub enum IdentityError {
     KeyNotFound(String),
 }
 
+impl From<KeyError> for IdentityError {
+    fn from(err: KeyError) -> Self {
+        match err {
+            KeyError::KeyGeneration(msg) => Self::KeyGeneration(msg),
+            KeyError::InvalidPublicKey(msg) => Self::InvalidPublicKey(msg),
+            KeyError::InvalidSecretKey(msg) => Self::InvalidSecretKey(msg),
+            KeyError::PeerIdMismatch => Self::PeerIdMismatch,
+            KeyError::Storage(err) => Self::Storage(err),
+            KeyError::Serialization(msg) => Self::Serialization(msg),
+            KeyError::CertificateVerification(msg) => Self::CertificateVerification(msg),
+        }
+    }
+}
+
 /// Standard Result type for x0x identity operations.
 ///
 /// All async and sync identity functions return `Result<T>` which is an alias for
@@ -173,6 +188,42 @@ mod tests {
         let err = IdentityError::KeyGeneration("test failure".to_string());
         let debug_str = format!("{:?}", err);
         assert!(debug_str.contains("KeyGeneration"));
+    }
+
+    #[test]
+    fn test_key_error_from_preserves_variants_and_display() {
+        let cases: Vec<(KeyError, &str)> = vec![
+            (
+                KeyError::KeyGeneration("rng".into()),
+                "failed to generate keypair: rng",
+            ),
+            (
+                KeyError::InvalidPublicKey("len".into()),
+                "invalid public key: len",
+            ),
+            (
+                KeyError::InvalidSecretKey("bad".into()),
+                "invalid secret key: bad",
+            ),
+            (KeyError::PeerIdMismatch, "PeerId verification failed"),
+            (
+                KeyError::Storage(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+                "key storage error: missing",
+            ),
+            (
+                KeyError::Serialization("bincode".into()),
+                "serialization error: bincode",
+            ),
+            (
+                KeyError::CertificateVerification("tampered".into()),
+                "certificate verification failed: tampered",
+            ),
+        ];
+        for (key_err, expected_display) in cases {
+            assert_eq!(key_err.to_string(), expected_display);
+            let id_err: IdentityError = key_err.into();
+            assert_eq!(id_err.to_string(), expected_display);
+        }
     }
 }
 
