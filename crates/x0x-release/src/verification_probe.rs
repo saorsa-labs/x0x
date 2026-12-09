@@ -4,7 +4,7 @@
 /// the application. Reads only the two files; does not parse or reserialize
 /// the manifest, create identity/configuration, contact peers, or install bytes.
 #[doc(hidden)]
-pub fn run_if_requested() -> Option<anyhow::Result<()>> {
+pub fn run_if_requested(version: &str) -> Option<anyhow::Result<()>> {
     let mut args = std::env::args_os().skip(1);
     let flag = args.next();
     if flag.as_deref() == Some(std::ffi::OsStr::new("--upgrade-probe")) {
@@ -17,7 +17,7 @@ pub fn run_if_requested() -> Option<anyhow::Result<()>> {
             let platform = super::manifest::current_platform_target()
                 .ok_or_else(|| anyhow::anyhow!("unsupported upgrade probe platform"))?;
             let output = serde_json::json!({
-                "version": crate::VERSION,
+                "version": version,
                 "platform": platform,
             });
             // No tracing, configuration, runtime, filesystem or networking.

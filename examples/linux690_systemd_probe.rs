@@ -173,7 +173,7 @@ fn parse_args() -> io::Result<PathBuf> {
 }
 
 fn run() -> io::Result<()> {
-    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested() {
+    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested(x0x::VERSION) {
         return result.map_err(io::Error::other);
     }
     // Every invocation, including respawns, admits itself before fixture work.

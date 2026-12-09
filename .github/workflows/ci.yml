@@ -353,6 +353,10 @@ jobs:
       - name: Verify x0x-client crate packaging
         run: cargo package --list -p x0x-client --locked
 
+      - name: Verify x0x-release crate packaging
+        run: |
+          cargo package --list -p x0x-release --locked | grep -qx 'build.rs'
+
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite
     # that proves the named-groups (and broader API) surface stays in

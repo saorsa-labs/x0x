@@ -138,7 +138,7 @@ fn resolve_instance_startup(
 }
 
 fn main() -> anyhow::Result<()> {
-    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested() {
+    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested(x0x::VERSION) {
         return result;
     }
     #[cfg(unix)]

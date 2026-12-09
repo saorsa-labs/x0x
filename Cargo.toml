@@ -37,6 +37,7 @@ members = [
     "crates/x0x-client",
     "crates/x0x-gui",
     "crates/x0x-identity",
+    "crates/x0x-release",
     "tests/harness",
 ]
 
@@ -48,6 +49,7 @@ x0x-api = { path = "crates/x0x-api", version = "=0.62.1" }
 x0x-client = { path = "crates/x0x-client", version = "=0.62.1" }
 x0x-gui = { path = "crates/x0x-gui", version = "=0.62.1" }
 x0x-identity = { path = "crates/x0x-identity", version = "=0.62.1" }
+x0x-release = { path = "crates/x0x-release", version = "=0.62.1" }
 anyhow = "1.0"
 # 0.36.0 ships Phase 2 NAT traversal & dual-stack connectivity (ant-quic #401,
 # #402, ADR-024): runtime-toggleable MasqueRelayServer with RelayServiceQuota
@@ -166,7 +168,7 @@ optional = true
 
 [features]
 # Private debug fixtures only; never permitted in a non-debug build.
-upgrade-test-signing = ["dep:fips204"]
+upgrade-test-signing = ["x0x-release/upgrade-test-signing"]
 # jemalloc with aggressive purge — eliminates the 50 MB heap-to-RSS
 # amplification glibc was producing. Opt-in (not default) so library
 # consumers aren't forced into a particular allocator. Release builds of
@@ -183,11 +185,8 @@ voice = ["dep:saorsa-webrtc-core", "dep:saorsa-webrtc-codecs"]
 # `cargo install` and the published crate until the activation slice.
 m2-launcher = []
 
-[build-dependencies]
-# Reuse the existing fips204 graph; no keypair is retained or committed.
-fips204 = { version = "0.4.6", optional = true, default-features = false, features = ["ml-dsa-65", "default-rng"] }
-
 [dev-dependencies]
+x0x-release = { path = "crates/x0x-release", version = "=0.62.1", features = ["test-api-base-override"] }
 # `start_paused` virtual-clock tests for the state-request bootstrap tail
 # (issue #238) — multi-minute retry schedules run in milliseconds.
 tokio = { version = "1", features = ["full", "test-util"] }
