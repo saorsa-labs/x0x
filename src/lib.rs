@@ -790,6 +790,7 @@ pub struct Agent {
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
+    active_reconnects: ReconnectTracker,
     online_reconnector_started: std::sync::atomic::AtomicBool,
     online_reconnector_diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
     online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -22001,8 +22002,7 @@ impl Agent {
         let event_token = self.shutdown_token.clone();
         let lifecycle_token = self.shutdown_token.clone();
         let machine_cache = std::sync::Arc::clone(&self.machine_discovery_cache);
-        let active_reconnects: ReconnectTracker =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let active_reconnects = std::sync::Arc::clone(&self.active_reconnects);
         // Clones for the lifecycle watcher task (Task 1 moves the originals).
         let lifecycle_machine_cache = std::sync::Arc::clone(&machine_cache);
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
@@ -22073,6 +22073,7 @@ impl Agent {
                                 handle.abort();
                             }
                         }
+                        network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
                         // Record the peer's observed remote address into the
                         // machine discovery cache so the proactive-reconnect
@@ -22140,6 +22141,7 @@ impl Agent {
                         // shutdown carry a non-transport reason and must never
                         // be redialed — otherwise proactive reconnect undoes a
                         // security/eviction decision (final review P1).
+                        network.record_disconnect_reason(peer_id, reason);
                         if reason.reconnect_eligible() {
                             schedule_reconnect(
                                 std::sync::Arc::clone(&network),
@@ -22148,8 +22150,8 @@ impl Agent {
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
                             );
-                            event_online_wake.notify_one();
                         }
+                        event_online_wake.notify_one();
                     }
                     _ => {}
                 }
@@ -22213,6 +22215,7 @@ impl Agent {
                         if !lifecycle_network.is_reconnect_suppressed(peer_id.0)
                             && !lifecycle_network.take_feeler_probe_close(peer_id.0)
                         {
+                            lifecycle_network.record_transport_disconnect_if_clear(peer_id.0);
                             schedule_reconnect(
                                 std::sync::Arc::clone(&lifecycle_network),
                                 std::sync::Arc::clone(&lifecycle_machine_cache),
@@ -22220,8 +22223,8 @@ impl Agent {
                                 peer_id.0,
                                 std::sync::Arc::clone(&lifecycle_reconnects),
                             );
-                            lifecycle_online_wake.notify_one();
                         }
+                        lifecycle_online_wake.notify_one();
                     }
                     ant_quic::PeerLifecycleEvent::ReaderExited { generation } => {
                         tracing::debug!(
@@ -25926,6 +25929,15 @@ async fn seed_transport_peer_hints_from(
 
     let mut helper_hints: std::collections::HashMap<ant_quic::PeerId, HelperHintEntry> =
         std::collections::HashMap::new();
+
+    // #1112 round 25: ant-quic's selectors return unverified fallback
+    // rows by design ("measure, don't trust"), and ant-quic itself keeps
+    // those as plain address candidates. A capability mark reaches
+    // ant-quic only on the row's own fresh Global-scope direct
+    // observation — evidence THIS node's outbound dial created and no
+    // announcement can forge. Every other row stays an address hint, so
+    // an address-only announcement can never be promoted into a
+    // persistent helper here (Codex P2 at d722045).
     let mut cache_selector_verified = 0usize;
     let mut cache_selector_address_only = 0usize;
     if let Some(cache) = bootstrap_cache {
@@ -25971,6 +25983,10 @@ async fn seed_transport_peer_hints_from(
             if advert_peer_id == target_peer_id {
                 continue;
             }
+            // David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct
+            // 2026) replaces ADR 0071's community flag tiers: the
+            // advert's self-asserted roles mark nothing — it only
+            // contributes address hints.
             merge_helper_hint(
                 &mut helper_hints,
                 advert_peer_id,
@@ -25994,6 +26010,12 @@ async fn seed_transport_peer_hints_from(
         if candidate.machine_id == target_machine_id || candidate.machine_id.0 == [0u8; 32] {
             continue;
         }
+        // David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct 2026)
+        // replaces ADR 0071's community flag tiers: the machine
+        // cache's self-asserted flag fields mark nothing — the
+        // candidate only contributes address hints. Coordinator and
+        // relay capability reaches ant-quic only through the loop
+        // above, gated on the cache row's own direct evidence.
         merge_helper_hint(
             &mut helper_hints,
             ant_quic::PeerId(candidate.machine_id.0),
@@ -26019,6 +26041,19 @@ async fn seed_transport_peer_hints_from(
         "prepared helper hints for peer-authenticated dial"
     );
 
+    for (peer_id, entry) in &helper_hints {
+        tracing::debug!(
+            target: "x0x::connect",
+            stage = "seed_target_hints",
+            helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
+            helper_addr_count = entry.addrs.len(),
+            supports_coordination = entry.caps.supports_coordination,
+            supports_relay = entry.caps.supports_relay,
+            sources = %entry.sources.iter().copied().collect::<Vec<_>>().join(","),
+            "helper candidate discovered"
+        );
+    }
+
     for (peer_id, entry) in helper_hints {
         let HelperHintEntry {
             mut addrs,
@@ -26036,6 +26071,16 @@ async fn seed_transport_peer_hints_from(
             );
             continue;
         }
+        tracing::debug!(
+            target: "x0x::connect",
+            stage = "seed_target_hints",
+            helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
+            helper_addr_count = addrs.len(),
+            supports_coordination = caps.supports_coordination,
+            supports_relay = caps.supports_relay,
+            sources = %sources.iter().copied().collect::<Vec<_>>().join(","),
+            "upserting helper peer hints"
+        );
         network
             .upsert_peer_hints(peer_id, addrs, Some(caps))
             .await
@@ -26051,7 +26096,25 @@ async fn seed_transport_peer_hints_from(
 
 const ONLINE_RECONNECT_DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const ONLINE_RECONNECT_COORDINATED_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(20);
+    std::time::Duration::from_secs(35);
+
+fn map_traversal_method_to_established_path(
+    method: ant_quic::TraversalMethod,
+    path: connect::reconnector::DialPath,
+) -> connect::reconnector::EstablishedPath {
+    match method {
+        ant_quic::TraversalMethod::HolePunch | ant_quic::TraversalMethod::PortPrediction => {
+            connect::reconnector::EstablishedPath::HolePunch
+        }
+        ant_quic::TraversalMethod::Relay => connect::reconnector::EstablishedPath::Relay,
+        ant_quic::TraversalMethod::Direct => match path {
+            connect::reconnector::DialPath::Direct => connect::reconnector::EstablishedPath::Direct,
+            connect::reconnector::DialPath::Coordinated => {
+                connect::reconnector::EstablishedPath::Coordinated
+            }
+        },
+    }
+}
 
 struct AgentReconnectPeerSource {
     own_machine_id: identity::MachineId,
@@ -26069,12 +26132,76 @@ struct AgentReconnectPeerSource {
     presence: Option<std::sync::Arc<presence::PresenceWrapper>>,
     gossip_runtime: Option<std::sync::Arc<gossip::GossipRuntime>>,
     heartbeat_interval_secs: u64,
+    recent_dm_window_ms: u64,
 }
 
 #[async_trait::async_trait]
 impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
     async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
-        let now_secs = Agent::unix_timestamp_secs();
+        let now_ms = dm::now_unix_ms();
+        let now_secs = now_ms / 1000;
+        let leaf_mode = self
+            .gossip_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.pubsub().participation() == gossip::ParticipationMode::Leaf);
+        let announce_freshness_secs = self.heartbeat_interval_secs.saturating_mul(2).max(1);
+
+        let recent_dm_cutoff_ms = now_ms.saturating_sub(self.recent_dm_window_ms);
+        let recent_outbound_dms = self
+            .direct_messaging
+            .recent_outbound_dm_agents(recent_dm_cutoff_ms);
+
+        let mut candidate_agents: std::collections::HashSet<identity::AgentId> =
+            recent_outbound_dms.keys().copied().collect();
+        {
+            let contacts = self.contact_store.read().await;
+            for contact in contacts.list() {
+                candidate_agents.insert(contact.agent_id);
+            }
+            for rev in contacts.revocations() {
+                candidate_agents.insert(rev.agent_id);
+            }
+        }
+        if candidate_agents.is_empty() {
+            return connect::reconnector::ReconnectScanSnapshot {
+                candidates: Vec::new(),
+                announce_freshness_secs,
+                leaf_mode,
+            };
+        }
+
+        let (relevant_machines, relevant_agents): (
+            std::collections::HashSet<identity::MachineId>,
+            Vec<DiscoveredAgent>,
+        ) = {
+            let cache = self.identity_cache.read().await;
+            let mut machines = std::collections::HashSet::new();
+            for agent_id in &candidate_agents {
+                if let Some(entry) = cache.get(agent_id) {
+                    if entry.machine_id != self.own_machine_id && entry.machine_id.0 != [0u8; 32] {
+                        machines.insert(entry.machine_id);
+                    }
+                }
+            }
+            if machines.is_empty() {
+                (machines, Vec::new())
+            } else {
+                let agents = cache
+                    .values()
+                    .filter(|entry| machines.contains(&entry.machine_id))
+                    .cloned()
+                    .collect();
+                (machines, agents)
+            }
+        };
+        if relevant_agents.is_empty() {
+            return connect::reconnector::ReconnectScanSnapshot {
+                candidates: Vec::new(),
+                announce_freshness_secs,
+                leaf_mode,
+            };
+        }
+
         let connected: std::collections::HashSet<identity::MachineId> = self
             .network
             .connected_peers()
@@ -26082,6 +26209,14 @@ impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
             .into_iter()
             .map(|p| identity::MachineId(p.0))
             .collect();
+
+        let machines: std::collections::HashMap<identity::MachineId, DiscoveredMachine> = {
+            let cache = self.machine_cache.read().await;
+            relevant_machines
+                .iter()
+                .filter_map(|mid| cache.get(mid).cloned().map(|entry| (*mid, entry)))
+                .collect()
+        };
 
         let mut live_presence: std::collections::HashSet<identity::MachineId> =
             std::collections::HashSet::new();
@@ -26091,27 +26226,75 @@ impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
                 .get_group_presence(presence::global_presence_topic())
                 .await;
             for (peer_id, record) in records {
-                if record.expires >= now_secs {
-                    live_presence.insert(identity::MachineId(*peer_id.as_bytes()));
+                let mid = identity::MachineId(*peer_id.as_bytes());
+                if record.expires >= now_secs && relevant_machines.contains(&mid) {
+                    live_presence.insert(mid);
                 }
             }
         }
 
-        let agents: Vec<DiscoveredAgent> =
-            { self.identity_cache.read().await.values().cloned().collect() };
-        let machines: std::collections::HashMap<identity::MachineId, DiscoveredMachine> =
-            { self.machine_cache.read().await.clone() };
+        let rev_and_pairing: Vec<(bool, bool)> = {
+            let revoked = self.revocation_set.read().await;
+            let placements = self.move_state.read().await;
+            let view = placements.placement_view();
+            relevant_agents
+                .iter()
+                .map(|agent| {
+                    let is_rev = revoked.is_machine_revoked(&agent.machine_id)
+                        || revoked.is_agent_revoked(&agent.agent_id);
+                    let pairing_denied = key_move::enforce_pairing(
+                        &revoked,
+                        view,
+                        &agent.agent_id,
+                        &agent.machine_id,
+                    )
+                    .is_some();
+                    (is_rev, pairing_denied)
+                })
+                .collect()
+        };
+
+        let contact_checks: Vec<(bool, bool, bool)> = {
+            let contacts = self.contact_store.read().await;
+            let evaluator = trust::TrustEvaluator::new(&contacts);
+            relevant_agents
+                .iter()
+                .map(|agent| {
+                    let c_rev = contacts.is_revoked(&agent.agent_id);
+                    let contact_ok = contacts.get(&agent.agent_id).is_some_and(|c| {
+                        matches!(
+                            c.trust_level,
+                            contacts::TrustLevel::Known | contacts::TrustLevel::Trusted
+                        )
+                    });
+                    let decision = evaluator.evaluate(&trust::TrustContext {
+                        agent_id: &agent.agent_id,
+                        machine_id: &agent.machine_id,
+                    });
+                    let trust_denied = matches!(
+                        decision,
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
+                    );
+                    (c_rev, contact_ok, trust_denied)
+                })
+                .collect()
+        };
 
         let mut by_machine: std::collections::HashMap<
             identity::MachineId,
             connect::reconnector::ReconnectCandidate,
         > = std::collections::HashMap::new();
 
-        for agent in agents {
+        for (
+            (agent, (rev_set_revoked, pairing_denied)),
+            (contact_revoked, is_contact, trust_denied),
+        ) in relevant_agents
+            .into_iter()
+            .zip(rev_and_pairing)
+            .zip(contact_checks)
+        {
             let machine_id = agent.machine_id;
-            if machine_id == self.own_machine_id || machine_id.0 == [0u8; 32] {
-                continue;
-            }
             let machine_entry = machines.get(&machine_id);
             let addresses = if agent.addresses.is_empty() {
                 machine_entry
@@ -26134,52 +26317,8 @@ impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
             } else {
                 agent.reachable_via.clone()
             };
-            let relay_candidates = if agent.relay_candidates.is_empty() {
-                machine_entry
-                    .map(|m| m.relay_candidates.clone())
-                    .unwrap_or_default()
-            } else {
-                agent.relay_candidates.clone()
-            };
             let last_seen =
                 machine_entry.map_or(agent.last_seen, |m| agent.last_seen.max(m.last_seen));
-
-            let (machine_revoked, agent_revoked, pairing_denied) = {
-                let revoked = self.revocation_set.read().await;
-                let placements = self.move_state.read().await;
-                let m_rev = revoked.is_machine_revoked(&machine_id);
-                let a_rev = revoked.is_agent_revoked(&agent.agent_id);
-                let pairing = key_move::enforce_pairing(
-                    &revoked,
-                    placements.placement_view(),
-                    &agent.agent_id,
-                    &machine_id,
-                )
-                .is_some();
-                (m_rev, a_rev, pairing)
-            };
-
-            let (contact_revoked, is_contact, trust_denied) = {
-                let contacts = self.contact_store.read().await;
-                let c_rev = contacts.is_revoked(&agent.agent_id);
-                let contact_ok = contacts.get(&agent.agent_id).is_some_and(|c| {
-                    matches!(
-                        c.trust_level,
-                        contacts::TrustLevel::Known | contacts::TrustLevel::Trusted
-                    )
-                });
-                let decision =
-                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
-                        agent_id: &agent.agent_id,
-                        machine_id: &machine_id,
-                    });
-                let denied = matches!(
-                    decision,
-                    trust::TrustDecision::RejectBlocked
-                        | trust::TrustDecision::RejectMachineMismatch
-                );
-                (c_rev, contact_ok, denied)
-            };
 
             let candidate = connect::reconnector::ReconnectCandidate {
                 agent_id: agent.agent_id,
@@ -26191,31 +26330,31 @@ impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
                 nat_type,
                 can_receive_direct,
                 reachable_via,
-                relay_candidates,
                 is_contact,
-                last_dm_activity_ms: self.direct_messaging.last_dm_activity_ms(&agent.agent_id),
+                last_outbound_dm_ms: recent_outbound_dms.get(&agent.agent_id).copied(),
+                last_disconnect_reason: self.network.last_disconnect_reason(machine_id.0),
                 is_connected: connected.contains(&machine_id),
-                is_revoked: machine_revoked || agent_revoked || contact_revoked,
+                is_revoked: rev_set_revoked || contact_revoked,
                 is_denied: trust_denied || pairing_denied,
                 is_suppressed: self.network.is_reconnect_suppressed(machine_id.0),
             };
 
+            let candidate_blocked =
+                candidate.is_revoked || candidate.is_denied || candidate.is_suppressed;
             match by_machine.get(&machine_id) {
                 Some(existing)
                     if existing.is_revoked || existing.is_denied || existing.is_suppressed => {}
-                Some(_)
-                    if candidate.is_revoked || candidate.is_denied || candidate.is_suppressed =>
-                {
+                Some(_) if candidate_blocked => {
                     by_machine.insert(machine_id, candidate);
                 }
                 Some(existing)
                     if (
                         existing.is_contact,
-                        existing.last_dm_activity_ms,
+                        existing.last_outbound_dm_ms,
                         existing.last_seen,
                     ) >= (
                         candidate.is_contact,
-                        candidate.last_dm_activity_ms,
+                        candidate.last_outbound_dm_ms,
                         candidate.last_seen,
                     ) => {}
                 _ => {
@@ -26224,14 +26363,9 @@ impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
             }
         }
 
-        let leaf_mode = self
-            .gossip_runtime
-            .as_ref()
-            .is_some_and(|rt| rt.pubsub().participation() == gossip::ParticipationMode::Leaf);
-
         connect::reconnector::ReconnectScanSnapshot {
             candidates: by_machine.into_values().collect(),
-            announce_freshness_secs: self.heartbeat_interval_secs.saturating_mul(2).max(1),
+            announce_freshness_secs,
             leaf_mode,
         }
     }
@@ -26246,6 +26380,7 @@ struct AgentReconnectDialer {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
     move_state: std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+    active_reconnects: ReconnectTracker,
     estimated_dial_bytes: u64,
 }
 
@@ -26273,6 +26408,19 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
             if !paced {
                 return false;
             }
+        }
+        let proactive_active = self.active_reconnects.lock().ok().is_some_and(|tracker| {
+            tracker
+                .get(&candidate.machine_id.0)
+                .is_some_and(|handle| !handle.is_finished())
+        });
+        if proactive_active {
+            return false;
+        }
+        if self.network.last_disconnect_reason(candidate.machine_id.0)
+            != Some(network::DisconnectReason::Transport)
+        {
+            return false;
         }
         let peer_id = ant_quic::PeerId(candidate.machine_id.0);
         if self.network.is_connected(&peer_id).await
@@ -26374,24 +26522,9 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
 
         match result {
             Ok(Ok((_, connected_peer, method))) if connected_peer == peer_id => {
-                let established = match method {
-                    ant_quic::TraversalMethod::HolePunch
-                    | ant_quic::TraversalMethod::PortPrediction => {
-                        connect::reconnector::EstablishedPath::HolePunch
-                    }
-                    ant_quic::TraversalMethod::Relay => {
-                        connect::reconnector::EstablishedPath::Relay
-                    }
-                    ant_quic::TraversalMethod::Direct => match path {
-                        connect::reconnector::DialPath::Direct => {
-                            connect::reconnector::EstablishedPath::Direct
-                        }
-                        connect::reconnector::DialPath::Coordinated => {
-                            connect::reconnector::EstablishedPath::Coordinated
-                        }
-                    },
-                };
-                connect::reconnector::DialOutcome::Connected(established)
+                connect::reconnector::DialOutcome::Connected(
+                    map_traversal_method_to_established_path(method, path),
+                )
             }
             _ => connect::reconnector::DialOutcome::Failed,
         }
@@ -26399,20 +26532,15 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
 }
 
 impl Agent {
-    fn start_online_reconnector(&self) {
-        if self
-            .online_reconnector_started
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return;
-        }
-        let Some(network) = self.network.as_ref().map(std::sync::Arc::clone) else {
-            return;
-        };
-        let config = connect::ReconnectorConfig::default();
-        let source = std::sync::Arc::new(AgentReconnectPeerSource {
+    fn build_reconnect_peer_source(
+        &self,
+        network: std::sync::Arc<network::NetworkNode>,
+        recent_dm_window: std::time::Duration,
+    ) -> AgentReconnectPeerSource {
+        let recent_dm_window_ms = u64::try_from(recent_dm_window.as_millis()).unwrap_or(u64::MAX);
+        AgentReconnectPeerSource {
             own_machine_id: self.machine_id(),
-            network: std::sync::Arc::clone(&network),
+            network,
             identity_cache: std::sync::Arc::clone(&self.identity_discovery_cache),
             machine_cache: std::sync::Arc::clone(&self.machine_discovery_cache),
             contact_store: std::sync::Arc::clone(&self.contact_store),
@@ -26422,16 +26550,48 @@ impl Agent {
             presence: self.presence.clone(),
             gossip_runtime: self.gossip_runtime.clone(),
             heartbeat_interval_secs: self.heartbeat_interval_secs,
-        });
-        let dialer = std::sync::Arc::new(AgentReconnectDialer {
+            recent_dm_window_ms,
+        }
+    }
+
+    fn build_reconnect_dialer(
+        &self,
+        network: std::sync::Arc<network::NetworkNode>,
+        estimated_dial_bytes: u64,
+    ) -> AgentReconnectDialer {
+        AgentReconnectDialer {
             network,
             machine_cache: std::sync::Arc::clone(&self.machine_discovery_cache),
             bootstrap_cache: self.bootstrap_cache.clone(),
             contact_store: std::sync::Arc::clone(&self.contact_store),
             revocation_set: std::sync::Arc::clone(&self.revocation_set),
             move_state: std::sync::Arc::clone(&self.move_state),
-            estimated_dial_bytes: config.estimated_dial_bytes,
-        });
+            active_reconnects: std::sync::Arc::clone(&self.active_reconnects),
+            estimated_dial_bytes,
+        }
+    }
+
+    fn start_online_reconnector(&self) {
+        self.start_online_reconnector_with_config(connect::ReconnectorConfig::default());
+    }
+
+    fn start_online_reconnector_with_config(&self, config: connect::ReconnectorConfig) {
+        if self
+            .online_reconnector_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(network) = self.network.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        let source =
+            std::sync::Arc::new(self.build_reconnect_peer_source(
+                std::sync::Arc::clone(&network),
+                config.recent_dm_window,
+            ));
+        let dialer =
+            std::sync::Arc::new(self.build_reconnect_dialer(network, config.estimated_dial_bytes));
         let reconnector = connect::OnlineReconnector::new(
             config,
             std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
@@ -27558,6 +27718,9 @@ impl AgentBuilder {
             contact_store,
             direct_messaging,
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            active_reconnects: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             online_reconnector_started: std::sync::atomic::AtomicBool::new(false),
             online_reconnector_diagnostics: std::sync::Arc::new(
                 connect::ReconnectDiagnostics::new(),
@@ -45506,6 +45669,665 @@ mod tests {
         let topic_b = shard_topic_for_user(&user_id);
         assert_eq!(topic_a, topic_b);
         assert!(topic_a.starts_with("x0x.user.shard.v2."));
+    }
+
+    fn test_discovered_agent(
+        agent_id: identity::AgentId,
+        machine_id: identity::MachineId,
+        addrs: Vec<std::net::SocketAddr>,
+        last_seen: u64,
+    ) -> DiscoveredAgent {
+        DiscoveredAgent {
+            agent_id,
+            machine_id,
+            user_id: None,
+            addresses: addrs,
+            announced_at: last_seen,
+            last_seen,
+            machine_public_key: Vec::new(),
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            cert_digest: None,
+            agent_public_key: Vec::new(),
+            self_name: None,
+        }
+    }
+
+    fn test_contact(
+        agent_id: identity::AgentId,
+        trust_level: contacts::TrustLevel,
+    ) -> contacts::Contact {
+        contacts::Contact {
+            agent_id,
+            trust_level,
+            label: None,
+            added_at: Agent::unix_timestamp_secs(),
+            last_seen: None,
+            identity_type: contacts::IdentityType::Anonymous,
+            machines: Vec::new(),
+            dm_capabilities: None,
+        }
+    }
+
+    #[test]
+    fn reconnect_traversal_method_mapping_covers_all_variants() {
+        use connect::reconnector::{DialPath, EstablishedPath};
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::Direct,
+                DialPath::Direct,
+            ),
+            EstablishedPath::Direct
+        );
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::Direct,
+                DialPath::Coordinated,
+            ),
+            EstablishedPath::Coordinated
+        );
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::HolePunch,
+                DialPath::Coordinated,
+            ),
+            EstablishedPath::HolePunch
+        );
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::HolePunch,
+                DialPath::Direct,
+            ),
+            EstablishedPath::HolePunch
+        );
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::PortPrediction,
+                DialPath::Coordinated,
+            ),
+            EstablishedPath::HolePunch
+        );
+        assert_eq!(
+            map_traversal_method_to_established_path(
+                ant_quic::TraversalMethod::Relay,
+                DialPath::Coordinated,
+            ),
+            EstablishedPath::Relay
+        );
+    }
+
+    async fn build_isolated_loopback_agent(base: &std::path::Path, name: &str) -> Agent {
+        let dir = base.join(name);
+        Agent::builder()
+            .with_identity_dir(&dir)
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_agent_cert_path(dir.join("agent.cert"))
+            .with_contact_store_path(dir.join("contacts.json"))
+            .with_peer_cache_dir(dir.join("peers"))
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build isolated loopback agent")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_reconnect_peer_source_gates_contacts_outbound_dm_freshness_and_multi_agent_machine(
+    ) {
+        use connect::reconnector::{candidate_is_eligible, ReconnectPeerSource};
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let alice_net = alice.network().expect("alice net").clone();
+        let now_ms = dm::now_unix_ms();
+        let now_secs = now_ms / 1000;
+        let freshness = alice.heartbeat_interval_secs.saturating_mul(2).max(1);
+        let addr: std::net::SocketAddr = "203.0.113.50:5483".parse().expect("addr");
+
+        let fresh_contact_agent = identity::AgentId([0x11; 32]);
+        let fresh_contact_machine = identity::MachineId([0x21; 32]);
+
+        let stale_contact_agent = identity::AgentId([0x12; 32]);
+        let stale_contact_machine = identity::MachineId([0x22; 32]);
+
+        let outbound_dm_agent = identity::AgentId([0x13; 32]);
+        let outbound_dm_machine = identity::MachineId([0x23; 32]);
+
+        let inbound_only_agent = identity::AgentId([0x14; 32]);
+        let inbound_only_machine = identity::MachineId([0x24; 32]);
+
+        let stranger_agent = identity::AgentId([0x15; 32]);
+        let stranger_machine = identity::MachineId([0x25; 32]);
+
+        let multi_ok_contact = identity::AgentId([0x16; 32]);
+        let multi_ok_other = identity::AgentId([0x17; 32]);
+        let multi_ok_machine = identity::MachineId([0x26; 32]);
+
+        let multi_rev_contact = identity::AgentId([0x18; 32]);
+        let multi_rev_bad = identity::AgentId([0x19; 32]);
+        let multi_rev_machine = identity::MachineId([0x27; 32]);
+
+        let admin_agent = identity::AgentId([0x1A; 32]);
+        let admin_machine = identity::MachineId([0x28; 32]);
+
+        let pool_agent = identity::AgentId([0x1B; 32]);
+        let pool_machine = identity::MachineId([0x29; 32]);
+
+        {
+            let mut contacts = alice.contact_store.write().await;
+            contacts.add(test_contact(
+                fresh_contact_agent,
+                contacts::TrustLevel::Known,
+            ));
+            contacts.add(test_contact(
+                stale_contact_agent,
+                contacts::TrustLevel::Known,
+            ));
+            contacts.add(test_contact(
+                multi_ok_contact,
+                contacts::TrustLevel::Trusted,
+            ));
+            contacts.add(test_contact(multi_rev_contact, contacts::TrustLevel::Known));
+            contacts.add(test_contact(multi_rev_bad, contacts::TrustLevel::Known));
+            contacts.revoke(&multi_rev_bad, "compromised");
+            contacts.add(test_contact(admin_agent, contacts::TrustLevel::Known));
+            contacts.add(test_contact(pool_agent, contacts::TrustLevel::Known));
+        }
+
+        alice
+            .direct_messaging
+            .record_outgoing_started(outbound_dm_agent, None);
+        alice
+            .direct_messaging
+            .handle_incoming(
+                inbound_only_machine,
+                inbound_only_agent,
+                b"hi".to_vec(),
+                true,
+                None,
+                None,
+            )
+            .await;
+
+        {
+            let mut id_cache = alice.identity_discovery_cache.write().await;
+            id_cache.insert(
+                fresh_contact_agent,
+                test_discovered_agent(
+                    fresh_contact_agent,
+                    fresh_contact_machine,
+                    vec![addr],
+                    now_secs,
+                ),
+            );
+            id_cache.insert(
+                stale_contact_agent,
+                test_discovered_agent(
+                    stale_contact_agent,
+                    stale_contact_machine,
+                    vec![addr],
+                    now_secs.saturating_sub(freshness + 10),
+                ),
+            );
+            id_cache.insert(
+                outbound_dm_agent,
+                test_discovered_agent(outbound_dm_agent, outbound_dm_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                inbound_only_agent,
+                test_discovered_agent(
+                    inbound_only_agent,
+                    inbound_only_machine,
+                    vec![addr],
+                    now_secs,
+                ),
+            );
+            id_cache.insert(
+                stranger_agent,
+                test_discovered_agent(stranger_agent, stranger_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                multi_ok_contact,
+                test_discovered_agent(multi_ok_contact, multi_ok_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                multi_ok_other,
+                test_discovered_agent(multi_ok_other, multi_ok_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                multi_rev_contact,
+                test_discovered_agent(multi_rev_contact, multi_rev_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                multi_rev_bad,
+                test_discovered_agent(multi_rev_bad, multi_rev_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                admin_agent,
+                test_discovered_agent(admin_agent, admin_machine, vec![addr], now_secs),
+            );
+            id_cache.insert(
+                pool_agent,
+                test_discovered_agent(pool_agent, pool_machine, vec![addr], now_secs),
+            );
+        }
+
+        for m in [
+            fresh_contact_machine,
+            stale_contact_machine,
+            outbound_dm_machine,
+            inbound_only_machine,
+            stranger_machine,
+            multi_ok_machine,
+            multi_rev_machine,
+        ] {
+            alice_net.record_disconnect_reason(m.0, network::DisconnectReason::Transport);
+        }
+        alice_net.record_disconnect_reason(admin_machine.0, network::DisconnectReason::Admin);
+        alice_net.record_disconnect_reason(pool_machine.0, network::DisconnectReason::PoolEviction);
+
+        let dm_window = connect::reconnector::DEFAULT_RECENT_DM_WINDOW;
+        let dm_window_ms = u64::try_from(dm_window.as_millis()).unwrap_or(u64::MAX);
+        let source =
+            alice.build_reconnect_peer_source(std::sync::Arc::clone(&alice_net), dm_window);
+        let snap = source.snapshot().await;
+        assert_eq!(snap.announce_freshness_secs, freshness);
+
+        let by_machine: std::collections::HashMap<_, _> = snap
+            .candidates
+            .into_iter()
+            .map(|c| (c.machine_id, c))
+            .collect();
+
+        assert!(
+            !by_machine.contains_key(&inbound_only_machine),
+            "inbound-only stranger DM must not enter reconnect candidates"
+        );
+        assert!(
+            !by_machine.contains_key(&stranger_machine),
+            "stranger must be filtered out before trust checks"
+        );
+
+        let c_fresh = by_machine
+            .get(&fresh_contact_machine)
+            .expect("fresh contact");
+        assert!(candidate_is_eligible(
+            c_fresh,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_stale = by_machine
+            .get(&stale_contact_machine)
+            .expect("stale contact");
+        assert!(!candidate_is_eligible(
+            c_stale,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_outbound = by_machine
+            .get(&outbound_dm_machine)
+            .expect("outbound dm peer");
+        assert!(c_outbound.last_outbound_dm_ms.is_some());
+        assert!(candidate_is_eligible(
+            c_outbound,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_multi_ok = by_machine.get(&multi_ok_machine).expect("multi-agent ok");
+        assert!(c_multi_ok.is_contact);
+        assert!(candidate_is_eligible(
+            c_multi_ok,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_multi_rev = by_machine
+            .get(&multi_rev_machine)
+            .expect("multi-agent revoked");
+        assert!(c_multi_rev.is_revoked);
+        assert!(!candidate_is_eligible(
+            c_multi_rev,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_admin = by_machine.get(&admin_machine).expect("admin machine");
+        assert_eq!(
+            c_admin.last_disconnect_reason,
+            Some(network::DisconnectReason::Admin)
+        );
+        assert!(!c_admin.is_suppressed);
+        assert!(!candidate_is_eligible(
+            c_admin,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let c_pool = by_machine.get(&pool_machine).expect("pool machine");
+        assert_eq!(
+            c_pool.last_disconnect_reason,
+            Some(network::DisconnectReason::PoolEviction)
+        );
+        assert!(!c_pool.is_suppressed);
+        assert!(!candidate_is_eligible(
+            c_pool,
+            now_secs,
+            now_ms,
+            snap.announce_freshness_secs,
+            dm_window_ms
+        ));
+
+        let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_reconnect_dialer_skips_proactive_active_and_dials_direct_and_coordinated() {
+        use connect::reconnector::{
+            DialOutcome, DialPath, EstablishedPath, ReconnectCandidate, ReconnectDialer,
+        };
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(bob.agent_id(), contacts::TrustLevel::Known));
+
+        alice_net
+            .connect_addr(bob_addr)
+            .await
+            .expect("initial connect");
+        await_quiesced_connection(
+            &alice_net,
+            &bob_peer,
+            std::time::Duration::from_millis(300) * test_time_multiplier(),
+        )
+        .await;
+        alice_net
+            .disconnect_with_reason(&bob_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("transport disconnect");
+
+        let now_secs = Agent::unix_timestamp_secs();
+        let cand = ReconnectCandidate {
+            agent_id: bob.agent_id(),
+            machine_id: bob.machine_id(),
+            addresses: vec![bob_addr],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            has_live_presence: false,
+            nat_type: Some("FullCone".to_string()),
+            can_receive_direct: Some(true),
+            reachable_via: Vec::new(),
+            is_contact: true,
+            last_outbound_dm_ms: None,
+            last_disconnect_reason: Some(network::DisconnectReason::Transport),
+            is_connected: false,
+            is_revoked: false,
+            is_denied: false,
+            is_suppressed: false,
+        };
+        let dialer = alice.build_reconnect_dialer(
+            std::sync::Arc::clone(&alice_net),
+            connect::reconnector::DEFAULT_ESTIMATED_DIAL_BYTES,
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        let pending = tokio::spawn(std::future::pending::<()>());
+        alice
+            .active_reconnects
+            .lock()
+            .expect("lock")
+            .insert(bob.machine_id().0, pending);
+        assert!(
+            !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must skip peer while schedule_reconnect holds active_reconnects"
+        );
+        if let Some(handle) = alice
+            .active_reconnects
+            .lock()
+            .expect("lock")
+            .remove(&bob.machine_id().0)
+        {
+            handle.abort();
+        }
+        assert!(dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await);
+
+        let direct_outcome = dialer.dial(&cand, DialPath::Direct, &shutdown).await;
+        assert_eq!(
+            direct_outcome,
+            DialOutcome::Connected(EstablishedPath::Direct)
+        );
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        await_quiesced_connection(
+            &alice_net,
+            &bob_peer,
+            std::time::Duration::from_millis(300) * test_time_multiplier(),
+        )
+        .await;
+        alice_net
+            .disconnect_with_reason(&bob_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("second transport disconnect");
+        assert!(
+            dialer
+                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
+                .await
+        );
+
+        let coord_outcome = dialer.dial(&cand, DialPath::Coordinated, &shutdown).await;
+        assert_eq!(
+            coord_outcome,
+            DialOutcome::Connected(EstablishedPath::Coordinated)
+        );
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        await_quiesced_connection(
+            &alice_net,
+            &bob_peer,
+            std::time::Duration::from_millis(300) * test_time_multiplier(),
+        )
+        .await;
+        alice_net
+            .disconnect_with_reason(&bob_peer, network::DisconnectReason::Admin)
+            .await
+            .expect("admin disconnect");
+        alice_net.expire_reconnect_suppression_for_test(bob.machine_id().0);
+        assert!(!alice_net.is_reconnect_suppressed(bob.machine_id().0));
+        assert!(
+            !dialer.pre_dial(&cand, DialPath::Direct, &shutdown).await,
+            "pre_dial must reject Admin-disconnected peer even after suppression TTL expiry"
+        );
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_online_reconnector_redials_transport_drop_skips_stranger_admin_and_pool_eviction_past_ttl(
+    ) {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+        let carol = build_isolated_loopback_agent(dir.path(), "carol").await;
+        let dave = build_isolated_loopback_agent(dir.path(), "dave").await;
+        let eve = build_isolated_loopback_agent(dir.path(), "eve").await;
+        let frank = build_isolated_loopback_agent(dir.path(), "frank").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let now_secs = Agent::unix_timestamp_secs();
+
+        let peers = [
+            (&bob, true, true),
+            (&carol, false, true),
+            (&dave, true, true),
+            (&eve, true, true),
+            (&frank, true, false),
+        ];
+
+        for &(peer, is_contact, connect_initially) in &peers {
+            let addr = normalize_loopback_addr(
+                peer.network()
+                    .expect("peer net")
+                    .bound_addr()
+                    .await
+                    .expect("peer bound"),
+            );
+            if is_contact {
+                alice
+                    .contact_store
+                    .write()
+                    .await
+                    .add(test_contact(peer.agent_id(), contacts::TrustLevel::Known));
+            }
+            alice.identity_discovery_cache.write().await.insert(
+                peer.agent_id(),
+                test_discovered_agent(peer.agent_id(), peer.machine_id(), vec![addr], now_secs),
+            );
+            if connect_initially {
+                let peer_id = ant_quic::PeerId(peer.machine_id().0);
+                alice_net.connect_addr(addr).await.expect("initial connect");
+                let reg_deadline = tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(5) * test_time_multiplier();
+                while tokio::time::Instant::now() < reg_deadline {
+                    if alice_net.is_connected(&peer_id).await {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                assert!(alice_net.is_connected(&peer_id).await);
+            }
+        }
+
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let carol_peer = ant_quic::PeerId(carol.machine_id().0);
+        let dave_peer = ant_quic::PeerId(dave.machine_id().0);
+        let eve_peer = ant_quic::PeerId(eve.machine_id().0);
+        let frank_peer = ant_quic::PeerId(frank.machine_id().0);
+
+        for peer_id in [&bob_peer, &carol_peer, &dave_peer, &eve_peer] {
+            await_quiesced_connection(
+                &alice_net,
+                peer_id,
+                std::time::Duration::from_millis(250) * test_time_multiplier(),
+            )
+            .await;
+        }
+
+        alice_net
+            .disconnect_with_reason(&bob_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("bob transport drop");
+        alice_net
+            .disconnect_with_reason(&carol_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("carol transport drop");
+        alice_net
+            .disconnect_with_reason(&dave_peer, network::DisconnectReason::Admin)
+            .await
+            .expect("dave admin disconnect");
+        alice_net.expire_reconnect_suppression_for_test(dave.machine_id().0);
+        assert!(
+            !alice_net.is_reconnect_suppressed(dave.machine_id().0),
+            "dave suppression tombstone must be expired for TTL test"
+        );
+        alice_net
+            .disconnect_with_reason(&eve_peer, network::DisconnectReason::PoolEviction)
+            .await
+            .expect("eve pool eviction");
+        alice_net.expire_reconnect_suppression_for_test(eve.machine_id().0);
+        assert!(
+            !alice_net.is_reconnect_suppressed(eve.machine_id().0),
+            "eve suppression tombstone must be expired for TTL test"
+        );
+
+        let fast_cfg = connect::ReconnectorConfig {
+            scan_interval: std::time::Duration::from_millis(150),
+            base_backoff: std::time::Duration::from_millis(150),
+            max_backoff: std::time::Duration::from_secs(2),
+            wake_min_interval: std::time::Duration::from_millis(50),
+            ..connect::ReconnectorConfig::default()
+        };
+        alice.start_online_reconnector_with_config(fast_cfg);
+        alice.online_reconnector_wake.notify_one();
+
+        let redial_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        while tokio::time::Instant::now() < redial_deadline {
+            if alice_net.is_connected(&bob_peer).await
+                && alice.reconnect_diagnostics().snapshot().successes >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(
+            alice_net.is_connected(&bob_peer).await,
+            "transport-dropped contact bob must be redialled by online reconnector"
+        );
+        let diag = alice.reconnect_diagnostics().snapshot();
+        assert!(diag.attempts >= 1);
+        assert!(diag.successes >= 1);
+        assert!(diag.path_used.attempted.direct >= 1);
+        assert!(diag.path_used.established.direct >= 1);
+
+        tokio::time::sleep(std::time::Duration::from_millis(750)).await;
+
+        assert!(
+            !alice_net.is_connected(&carol_peer).await,
+            "non-contact carol with no DM activity must not be redialled"
+        );
+        assert!(
+            !alice_net.is_connected(&dave_peer).await,
+            "admin-disconnected contact dave must never be redialled past 120s suppression TTL"
+        );
+        assert!(
+            !alice_net.is_connected(&eve_peer).await,
+            "pool-evicted contact eve must never be redialled past 120s suppression TTL"
+        );
+        assert!(
+            !alice_net.is_connected(&frank_peer).await,
+            "never-connected contact frank must not be dialled by background reconnector"
+        );
+
+        for agent in [alice, bob, carol, dave, eve, frank] {
+            let _ = agent.shutdown().await;
+        }
     }
 }
 #[test]

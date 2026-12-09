@@ -1264,11 +1264,18 @@ impl DirectMessaging {
         }
     }
 
-    pub(crate) fn last_dm_activity_ms(&self, agent_id: &AgentId) -> Option<u64> {
-        self.peer_diagnostics
-            .lock()
-            .ok()
-            .and_then(|guard| guard.get(agent_id).and_then(|peer| peer.last_activity_ms()))
+    pub(crate) fn recent_outbound_dm_agents(&self, min_ts_ms: u64) -> HashMap<AgentId, u64> {
+        let Ok(guard) = self.peer_diagnostics.lock() else {
+            return HashMap::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(&agent_id, peer)| {
+                peer.last_send_at_ms
+                    .filter(|&ts| ts >= min_ts_ms)
+                    .map(|ts| (agent_id, ts))
+            })
+            .collect()
     }
 
     /// Record that a logical outgoing DM was accepted for sending.

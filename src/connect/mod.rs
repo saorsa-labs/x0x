@@ -37,6 +37,6 @@ pub use gate::{
     evaluate_connect_gate_for_principals, ConnectDenialReason,
 };
 pub use reconnector::{
-    OnlineReconnector, ReconnectDiagnostics, ReconnectDiagnosticsSnapshot, ReconnectPathCounts,
-    ReconnectorConfig,
+    OnlineReconnector, ReconnectAttemptPaths, ReconnectDiagnostics, ReconnectDiagnosticsSnapshot,
+    ReconnectEstablishedPaths, ReconnectPathCounts, ReconnectorConfig,
 };

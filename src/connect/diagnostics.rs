@@ -177,8 +177,8 @@ mod tests {
         let updated = diag.snapshot();
         assert_eq!(updated.reconnect.attempts, 1);
         assert_eq!(updated.reconnect.successes, 1);
-        assert_eq!(updated.reconnect.path_used.coordinated, 1);
-        assert_eq!(updated.reconnect.path_used.hole_punch, 1);
+        assert_eq!(updated.reconnect.path_used.attempted.coordinated, 1);
+        assert_eq!(updated.reconnect.path_used.established.hole_punch, 1);
         assert_eq!(updated.reconnect.peers_tracked, 2);
     }
 }
