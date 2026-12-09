@@ -7,7 +7,7 @@ The main workflows in `.github/workflows/`:
 - **ci-full.yml** (`CI (full)`): the heavy suites, nightly on `main` and on `workflow_dispatch`: the full
   workspace Test Suite, the W3-H shards and determinism gate, the released-binary rows, the Linux systemd and
   100k signing acceptances, Windows, and the Coverage Gate
-- **security.yml**: `cargo audit` (daily schedule + PRs)
+- **security.yml**: `cargo audit` (daily schedule + PRs), the panic scanner, and the crate-direction check (`scripts/check-crate-direction.py`, the dependency direction for the planned crate split; A15, 9 Dec 2026)
 - **release.yml**: Multi-platform builds (7 targets), macOS code signing, publishes to crates.io. Also generates `release-manifest.json` and signature for the self-update system (see [`upgrade-system.md`](upgrade-system.md)).
 - **build.yml**: release-metadata checks and release-mode builds. PRs build `linux-x64-gnu` only; pushes to `main`
   and `workflow_dispatch` also build linux-x64-musl, linux-arm64-gnu, macos-x64, macos-arm64 and windows-x64
