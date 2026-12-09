@@ -20,6 +20,7 @@ pub mod harness;
 pub mod history;
 pub mod identity;
 pub mod lifecycle;
+mod lifecycle_fallback;
 pub mod machines;
 pub mod mcp;
 pub mod messaging;

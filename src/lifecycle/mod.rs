@@ -1,8 +1,10 @@
 //! Daemon lifecycle commands, run as `x0xd service ...` and `x0xd admin ...`.
 //!
-//! The `x0x` CLI reaches them only by running the sibling `x0xd` with argv
-//! and reading its stdout, stderr and exit code
-//! (`docs/x0xd-service-contract.md`).
+//! The `x0x` CLI reaches them by running the sibling `x0xd` with argv and
+//! reading its stdout, stderr and exit code
+//! (`docs/x0xd-service-contract.md`). For one release, `x0x` without a
+//! usable `x0xd` runs `instances`, `autostart --remove`, `doctor` and
+//! `identity rebuild-revocation-store` from here in its own process.
 
 pub mod admin;
 pub mod service;
@@ -269,7 +271,7 @@ async fn dispatch(command: Lifecycle) -> anyhow::Result<()> {
     }
 }
 
-async fn doctor(
+pub(crate) async fn doctor(
     name: Option<&str>,
     api: Option<&str>,
     json: bool,
