@@ -2850,7 +2850,7 @@ async fn run(
             return commands::mcp::run_stdio(name, api, label).await;
         }
         Commands::Ai { sub } => {
-            let models_dir = x0x::storage::x0x_home_dir()
+            let models_dir = x0x_identity::storage::default_home_dir()
                 .ok_or_else(|| {
                     anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
                 })?
