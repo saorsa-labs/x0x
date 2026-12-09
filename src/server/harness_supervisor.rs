@@ -43,6 +43,7 @@ const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
 const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
+const IN_FLIGHT_RECORD_MAX_AGE_SECS: u64 = WAKE_TIMEOUT_SECS + AUTO_REPLY_SEND_TIMEOUT_SECS;
 const FAILURE_NOTICE_COOLDOWN_SECS: u64 = 60;
 const CATCHUP_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
 const HISTORY_QUERY_PAGE_SIZE: usize = 50;
@@ -383,6 +384,7 @@ enum WakeFailureKind {
     RateLimited,
     QueueFull,
     RestartInterrupted,
+    ReplySendFailed,
 }
 
 impl WakeFailureKind {
@@ -397,6 +399,7 @@ impl WakeFailureKind {
             Self::RateLimited => "rate_limited",
             Self::QueueFull => "queue_full",
             Self::RestartInterrupted => "restart_interrupted",
+            Self::ReplySendFailed => "reply_send_failed",
         }
     }
 }
@@ -768,10 +771,21 @@ fn wake_state_path_for(harnesses_path: &Path) -> PathBuf {
     harnesses_path.with_file_name(WAKE_STATE_FILE)
 }
 
-fn sanitize_in_flight_records(records: Vec<InFlightWakeRecord>) -> Vec<InFlightWakeRecord> {
+fn is_in_flight_record_expired(rec: &InFlightWakeRecord, now_unix: u64) -> bool {
+    now_unix.saturating_sub(rec.started_unix) > IN_FLIGHT_RECORD_MAX_AGE_SECS
+}
+
+fn sanitize_in_flight_records(
+    records: Vec<InFlightWakeRecord>,
+    now_unix: u64,
+) -> Vec<InFlightWakeRecord> {
     let mut deduped: HashMap<(u64, String), InFlightWakeRecord> = HashMap::new();
     for rec in records {
-        if rec.row_id == 0 || rec.harness_label.is_empty() || rec.sender_id.is_empty() {
+        if rec.row_id == 0
+            || rec.harness_label.is_empty()
+            || rec.sender_id.is_empty()
+            || is_in_flight_record_expired(&rec, now_unix)
+        {
             continue;
         }
         let key = (rec.row_id, rec.harness_label.clone());
@@ -787,7 +801,7 @@ fn sanitize_in_flight_records(records: Vec<InFlightWakeRecord>) -> Vec<InFlightW
         }
     }
     let mut out: Vec<InFlightWakeRecord> = deduped.into_values().collect();
-    out.sort_by_key(|r| (r.started_unix, r.row_id));
+    out.sort_by_key(|r| (r.row_id, r.harness_label.clone()));
     out
 }
 
@@ -811,7 +825,7 @@ async fn load_wake_state(
                     }
                 }
                 let cursor = state.cursor.filter(|&c| c >= 0);
-                let in_flight = sanitize_in_flight_records(state.in_flight);
+                let in_flight = sanitize_in_flight_records(state.in_flight, now_unix);
                 (cursor, wake_timestamps, in_flight)
             }
             Err(e) => {
@@ -838,6 +852,7 @@ async fn load_wake_state(
 pub(super) struct HarnessRegistry {
     path: PathBuf,
     wake_state_path: PathBuf,
+    wake_state_write_lock: Arc<Mutex<()>>,
     entries: BTreeMap<String, LocalHarnessEntry>,
     wake_timestamps: HashMap<String, Vec<u64>>,
     persisted_cursor: Option<i64>,
@@ -860,6 +875,7 @@ impl HarnessRegistry {
         Self {
             path,
             wake_state_path,
+            wake_state_write_lock: Arc::new(Mutex::new(())),
             entries: parsed.map(|f| f.harnesses).unwrap_or_default(),
             wake_timestamps,
             persisted_cursor,
@@ -880,7 +896,11 @@ impl HarnessRegistry {
         crate::profile::write_atomically(&self.path, &bytes).await
     }
 
-    async fn persist_wake_state(&mut self, now_unix: u64) -> std::io::Result<()> {
+    fn wake_state_write_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.wake_state_write_lock)
+    }
+
+    fn serialize_wake_state(&mut self, now_unix: u64) -> std::io::Result<Vec<u8>> {
         let cutoff_day = now_unix.saturating_sub(WAKE_HISTORY_RETENTION_SECS);
         self.wake_timestamps.retain(|_, ts_list| {
             ts_list.retain(|&ts| ts >= cutoff_day);
@@ -896,25 +916,21 @@ impl HarnessRegistry {
             wake_timestamps,
             in_flight: self.in_flight.clone(),
         };
-        let bytes = serde_json::to_vec_pretty(&file)
-            .map_err(|e| std::io::Error::other(format!("serialize wake state: {e}")))?;
-        if let Some(parent) = self.wake_state_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-        }
-        crate::profile::write_atomically(&self.wake_state_path, &bytes).await
+        serde_json::to_vec_pretty(&file)
+            .map_err(|e| std::io::Error::other(format!("serialize wake state: {e}")))
+    }
+
+    #[cfg(test)]
+    async fn persist_wake_state(&mut self, now_unix: u64) -> std::io::Result<()> {
+        let bytes = self.serialize_wake_state(now_unix)?;
+        write_wake_state_bytes(&self.wake_state_path, &bytes).await
     }
 
     fn in_flight_snapshot(&self) -> Vec<InFlightWakeRecord> {
         self.in_flight.clone()
     }
 
-    async fn record_in_flight(
-        &mut self,
-        record: InFlightWakeRecord,
-        now_unix: u64,
-    ) -> std::io::Result<()> {
+    fn record_in_flight_in_memory(&mut self, record: InFlightWakeRecord) {
         if let Some(existing) = self
             .in_flight
             .iter_mut()
@@ -924,38 +940,47 @@ impl HarnessRegistry {
         } else {
             self.in_flight.push(record);
         }
-        self.in_flight.sort_by_key(|r| (r.started_unix, r.row_id));
-        self.persist_wake_state(now_unix).await
+        self.in_flight
+            .sort_by_key(|r| (r.row_id, r.harness_label.clone()));
     }
 
-    async fn clear_in_flight(
-        &mut self,
-        row_id: u64,
-        harness_label: &str,
-        now_unix: u64,
-    ) -> std::io::Result<bool> {
+    fn clear_in_flight_in_memory(&mut self, row_id: u64, harness_label: &str) -> bool {
         let before = self.in_flight.len();
         self.in_flight
             .retain(|r| !(r.row_id == row_id && r.harness_label == harness_label));
-        if self.in_flight.len() == before {
-            return Ok(false);
-        }
-        self.persist_wake_state(now_unix).await?;
-        Ok(true)
+        self.in_flight.len() != before
+    }
+
+    #[cfg(test)]
+    async fn record_in_flight(
+        &mut self,
+        record: InFlightWakeRecord,
+        now_unix: u64,
+    ) -> std::io::Result<()> {
+        self.record_in_flight_in_memory(record);
+        self.persist_wake_state(now_unix).await
     }
 
     fn persisted_cursor(&self) -> Option<i64> {
         self.persisted_cursor
     }
 
-    async fn advance_cursor(&mut self, row_id: i64, now_unix: u64) -> std::io::Result<()> {
+    fn advance_cursor_in_memory(&mut self, row_id: i64) -> bool {
         let next = self
             .persisted_cursor
             .map_or(row_id.max(0), |prev| prev.max(row_id));
         if self.persisted_cursor == Some(next) {
-            return Ok(());
+            return false;
         }
         self.persisted_cursor = Some(next);
+        true
+    }
+
+    #[cfg(test)]
+    async fn advance_cursor(&mut self, row_id: i64, now_unix: u64) -> std::io::Result<()> {
+        if !self.advance_cursor_in_memory(row_id) {
+            return Ok(());
+        }
         self.persist_wake_state(now_unix).await
     }
 
@@ -977,9 +1002,9 @@ impl HarnessRegistry {
         Ok(())
     }
 
-    pub(super) async fn remove(&mut self, label: &str) -> std::io::Result<bool> {
+    pub(super) async fn remove_entry(&mut self, label: &str) -> std::io::Result<(bool, bool)> {
         let Some(prev) = self.entries.remove(label) else {
-            return Ok(false);
+            return Ok((false, false));
         };
         if let Err(e) = self.persist().await {
             self.entries.insert(prev.label.clone(), prev);
@@ -990,10 +1015,7 @@ impl HarnessRegistry {
         self.last_retry_notices.remove(label);
         let before = self.in_flight.len();
         self.in_flight.retain(|r| r.harness_label != label);
-        if self.in_flight.len() != before {
-            let _ = self.persist_wake_state(unix_now_secs()).await;
-        }
-        Ok(true)
+        Ok((true, self.in_flight.len() != before))
     }
 
     pub(super) fn list(&self) -> Vec<LocalHarnessEntry> {
@@ -1101,6 +1123,7 @@ impl HarnessRegistry {
         WakeAcquireOutcome::Acquired
     }
 
+    #[cfg(test)]
     async fn try_acquire_wake_persisted(
         &mut self,
         entry: &LocalHarnessEntry,
@@ -1122,6 +1145,67 @@ impl HarnessRegistry {
     fn release_wake(&mut self, label: &str) {
         self.active.remove(label);
     }
+}
+
+async fn write_wake_state_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = tokio::fs::create_dir_all(parent).await;
+        }
+    }
+    crate::profile::write_atomically(path, bytes).await
+}
+
+async fn persist_wake_state_unlocked(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    now_unix: u64,
+) -> std::io::Result<()> {
+    let write_lock = registry.lock().await.wake_state_write_lock();
+    let _io_guard = write_lock.lock().await;
+    let (path, bytes) = {
+        let mut reg = registry.lock().await;
+        let bytes = reg.serialize_wake_state(now_unix)?;
+        (reg.wake_state_path.clone(), bytes)
+    };
+    write_wake_state_bytes(&path, &bytes).await
+}
+
+async fn record_in_flight_unlocked(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    record: InFlightWakeRecord,
+    now_unix: u64,
+) -> std::io::Result<()> {
+    registry.lock().await.record_in_flight_in_memory(record);
+    persist_wake_state_unlocked(registry, now_unix).await
+}
+
+async fn clear_in_flight_unlocked(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    row_id: u64,
+    harness_label: &str,
+    now_unix: u64,
+) -> std::io::Result<bool> {
+    let changed = registry
+        .lock()
+        .await
+        .clear_in_flight_in_memory(row_id, harness_label);
+    if !changed {
+        return Ok(false);
+    }
+    persist_wake_state_unlocked(registry, now_unix).await?;
+    Ok(true)
+}
+
+async fn advance_cursor_unlocked(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    row_id: i64,
+    now_unix: u64,
+) -> std::io::Result<()> {
+    let changed = registry.lock().await.advance_cursor_in_memory(row_id);
+    if !changed {
+        return Ok(());
+    }
+    persist_wake_state_unlocked(registry, now_unix).await
 }
 
 fn validate_label(label: &str) -> bool {
@@ -1492,8 +1576,7 @@ struct WakeJob {
     sender: WakeSender,
     body: String,
     attempt: u32,
-    skip_wake_delay: bool,
-    enqueued_at: tokio::time::Instant,
+    wake_not_before: tokio::time::Instant,
 }
 
 #[async_trait::async_trait]
@@ -1598,7 +1681,7 @@ impl HarnessQueue {
         self.inner.1.notify_waiters();
     }
 
-    fn push(&self, job: WakeJob, front: bool) -> Result<(), HarnessQueuePushError> {
+    fn push(&self, job: WakeJob) -> Result<(), HarnessQueuePushError> {
         {
             let mut guard = self.inner.0.lock().unwrap_or_else(|e| e.into_inner());
             if guard.closed {
@@ -1607,11 +1690,7 @@ impl HarnessQueue {
             if guard.jobs.len() >= self.capacity {
                 return Err(HarnessQueuePushError::Full(Box::new(job)));
             }
-            if front {
-                guard.jobs.push_front(job);
-            } else {
-                guard.jobs.push_back(job);
-            }
+            guard.jobs.push_back(job);
         }
         self.inner.1.notify_one();
         Ok(())
@@ -1686,40 +1765,37 @@ impl HarnessQueueManager {
         queue
     }
 
-    fn enqueue_with_priority(&mut self, job: WakeJob, front: bool) {
+    async fn enqueue(&mut self, job: WakeJob) {
         let label = job.entry.label.clone();
         let queue = match self.queues.get(&label) {
             Some(existing) if !existing.is_closed() => existing.clone(),
             _ => self.spawn_worker(label.clone()),
         };
-        match queue.push(job, front) {
+        match queue.push(job) {
             Ok(()) => {}
             Err(HarnessQueuePushError::Full(dropped)) => {
-                self.notify_overflow(*dropped);
+                self.notify_overflow(*dropped).await;
             }
             Err(HarnessQueuePushError::Closed(retry_job)) => {
                 if *self.shutdown_rx.borrow() {
                     return;
                 }
                 let fresh_queue = self.spawn_worker(label);
-                if let Err(HarnessQueuePushError::Full(dropped)) =
-                    fresh_queue.push(*retry_job, front)
-                {
-                    self.notify_overflow(*dropped);
+                if let Err(HarnessQueuePushError::Full(dropped)) = fresh_queue.push(*retry_job) {
+                    self.notify_overflow(*dropped).await;
                 }
             }
         }
     }
 
-    fn enqueue(&mut self, job: WakeJob) {
-        self.enqueue_with_priority(job, false);
-    }
-
-    fn enqueue_front(&mut self, job: WakeJob) {
-        self.enqueue_with_priority(job, true);
-    }
-
-    fn notify_overflow(&self, dropped: WakeJob) {
+    async fn notify_overflow(&self, dropped: WakeJob) {
+        let _ = clear_in_flight_unlocked(
+            &self.registry,
+            dropped.row_id,
+            &dropped.entry.label,
+            unix_now_secs(),
+        )
+        .await;
         let reg = Arc::clone(&self.registry);
         let exec = Arc::clone(&self.executor);
         let detail = format!("wake queue full (capacity {})", self.capacity);
@@ -1735,11 +1811,6 @@ impl HarnessQueueManager {
                 None,
             )
             .await;
-            let _ = reg
-                .lock()
-                .await
-                .clear_in_flight(dropped.row_id, &dropped.entry.label, unix_now_secs())
-                .await;
         });
     }
 
@@ -1782,14 +1853,11 @@ async fn run_harness_worker(
             }
         };
 
-        if !job.skip_wake_delay && job.entry.wake_delay_secs > 0 {
-            let wake_deadline = job.enqueued_at + Duration::from_secs(job.entry.wake_delay_secs);
-            if tokio::time::Instant::now() < wake_deadline {
-                tokio::select! {
-                    biased;
-                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
-                    _ = tokio::time::sleep_until(wake_deadline) => {}
-                }
+        if tokio::time::Instant::now() < job.wake_not_before {
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                _ = tokio::time::sleep_until(job.wake_not_before) => {}
             }
         }
 
@@ -1810,6 +1878,7 @@ async fn run_harness_worker(
                 break false;
             }
 
+            let now_unix = unix_now_secs();
             let outcome = {
                 let mut reg = registry.lock().await;
                 let Some(current_entry) = reg.get(&job.entry.label).cloned() else {
@@ -1819,9 +1888,17 @@ async fn run_harness_worker(
                     break false;
                 }
                 active_entry = current_entry;
-                reg.try_acquire_wake_persisted(&active_entry, unix_now_secs())
-                    .await
+                reg.try_acquire_wake(&active_entry, now_unix)
             };
+            if outcome == WakeAcquireOutcome::Acquired {
+                if let Err(e) = persist_wake_state_unlocked(&registry, now_unix).await {
+                    tracing::warn!(
+                        harness = %active_entry.label,
+                        error = %e,
+                        "failed to persist harness wake state"
+                    );
+                }
+            }
 
             match outcome {
                 WakeAcquireOutcome::Acquired => break true,
@@ -1865,13 +1942,9 @@ async fn run_harness_worker(
         };
 
         if !acquired {
-            if job.attempt > 1 {
-                let _ = registry
-                    .lock()
-                    .await
-                    .clear_in_flight(job.row_id, &job.entry.label, unix_now_secs())
+            let _ =
+                clear_in_flight_unlocked(&registry, job.row_id, &job.entry.label, unix_now_secs())
                     .await;
-            }
             continue;
         }
 
@@ -1898,7 +1971,7 @@ async fn recover_in_flight_wakes(
     if pending.is_empty() {
         return;
     }
-    pending.sort_by_key(|r| (r.started_unix, r.row_id));
+    pending.sort_by_key(|r| (r.row_id, r.harness_label.clone()));
     let entries = ctx.registry.lock().await.list();
     let mut to_requeue = Vec::new();
 
@@ -1906,26 +1979,27 @@ async fn recover_in_flight_wakes(
         if *ctx.shutdown_rx.borrow() {
             return;
         }
+        let now_unix = unix_now_secs();
+        if is_in_flight_record_expired(&rec, now_unix) {
+            let _ =
+                clear_in_flight_unlocked(&ctx.registry, rec.row_id, &rec.harness_label, now_unix)
+                    .await;
+            continue;
+        }
         let Some(entry) = entries
             .iter()
             .find(|e| e.label == rec.harness_label)
             .cloned()
         else {
-            let _ = ctx
-                .registry
-                .lock()
-                .await
-                .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                .await;
+            let _ =
+                clear_in_flight_unlocked(&ctx.registry, rec.row_id, &rec.harness_label, now_unix)
+                    .await;
             continue;
         };
         if !entry.auto_wake || (!rec.same_owner && !entry.allow_foreign_wake) {
-            let _ = ctx
-                .registry
-                .lock()
-                .await
-                .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                .await;
+            let _ =
+                clear_in_flight_unlocked(&ctx.registry, rec.row_id, &rec.harness_label, now_unix)
+                    .await;
             continue;
         }
 
@@ -1937,12 +2011,13 @@ async fn recover_in_flight_wakes(
             .and_then(Result::ok)
             .unwrap_or(0);
         if cur >= rec.row_id {
-            let _ = ctx
-                .registry
-                .lock()
-                .await
-                .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                .await;
+            let _ = clear_in_flight_unlocked(
+                &ctx.registry,
+                rec.row_id,
+                &rec.harness_label,
+                unix_now_secs(),
+            )
+            .await;
             continue;
         }
 
@@ -1968,12 +2043,13 @@ async fn recover_in_flight_wakes(
         );
 
         if rec.attempts >= MAX_RESTART_RECOVERY_ATTEMPTS {
-            let _ = ctx
-                .registry
-                .lock()
-                .await
-                .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                .await;
+            let _ = clear_in_flight_unlocked(
+                &ctx.registry,
+                rec.row_id,
+                &rec.harness_label,
+                unix_now_secs(),
+            )
+            .await;
             report_wake_failure(
                 &ctx.registry,
                 ctx.executor.as_ref(),
@@ -1989,12 +2065,13 @@ async fn recover_in_flight_wakes(
         }
 
         if !claimed {
-            let _ = ctx
-                .registry
-                .lock()
-                .await
-                .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                .await;
+            let _ = clear_in_flight_unlocked(
+                &ctx.registry,
+                rec.row_id,
+                &rec.harness_label,
+                unix_now_secs(),
+            )
+            .await;
             continue;
         }
 
@@ -2003,65 +2080,77 @@ async fn recover_in_flight_wakes(
                 if !is_auto_reply_body(&cand.body)
                     && entry_matches_candidate(&entry, &entry.group_id, &cand) =>
             {
-                let next_attempt = rec.attempts.saturating_add(1);
-                let updated = InFlightWakeRecord {
-                    attempts: next_attempt,
-                    ..rec
-                };
-                if let Err(e) = ctx
-                    .registry
-                    .lock()
-                    .await
-                    .record_in_flight(updated, unix_now_secs())
-                    .await
-                {
-                    tracing::warn!(
-                        harness = %entry.label,
-                        error = %e,
-                        "failed to persist updated in-flight wake record"
-                    );
+                if rec.attempts == 0 {
+                    let elapsed_secs = unix_now_secs().saturating_sub(rec.started_unix);
+                    let remaining_secs = entry.wake_delay_secs.saturating_sub(elapsed_secs);
+                    to_requeue.push(WakeJob {
+                        entry,
+                        row_id: rec.row_id,
+                        sender,
+                        body: cand.body,
+                        attempt: 1,
+                        wake_not_before: tokio::time::Instant::now()
+                            + Duration::from_secs(remaining_secs),
+                    });
+                } else {
+                    let next_attempt = rec.attempts.saturating_add(1);
+                    let updated = InFlightWakeRecord {
+                        attempts: next_attempt,
+                        ..rec
+                    };
+                    if let Err(e) =
+                        record_in_flight_unlocked(&ctx.registry, updated, unix_now_secs()).await
+                    {
+                        tracing::warn!(
+                            harness = %entry.label,
+                            error = %e,
+                            "failed to persist updated in-flight wake record"
+                        );
+                    }
+                    report_wake_restart_retry(
+                        &ctx.registry,
+                        ctx.executor.as_ref(),
+                        &entry.label,
+                        &sender,
+                    )
+                    .await;
+                    to_requeue.push(WakeJob {
+                        entry,
+                        row_id: rec.row_id,
+                        sender,
+                        body: cand.body,
+                        attempt: next_attempt,
+                        wake_not_before: tokio::time::Instant::now(),
+                    });
                 }
-                report_wake_restart_retry(
-                    &ctx.registry,
-                    ctx.executor.as_ref(),
-                    &entry.label,
-                    &sender,
-                )
-                .await;
-                to_requeue.push(WakeJob {
-                    entry,
-                    row_id: rec.row_id,
-                    sender,
-                    body: cand.body,
-                    attempt: next_attempt,
-                    skip_wake_delay: true,
-                    enqueued_at: tokio::time::Instant::now(),
-                });
             }
             _ => {
-                let _ = ctx
-                    .registry
-                    .lock()
-                    .await
-                    .clear_in_flight(rec.row_id, &rec.harness_label, unix_now_secs())
-                    .await;
-                report_wake_failure(
+                let _ = clear_in_flight_unlocked(
                     &ctx.registry,
-                    ctx.executor.as_ref(),
-                    &entry.label,
-                    &sender,
-                    WakeFailureKind::RestartInterrupted,
-                    None,
-                    "interrupted by x0xd restart",
-                    None,
+                    rec.row_id,
+                    &rec.harness_label,
+                    unix_now_secs(),
                 )
                 .await;
+                if rec.attempts > 0 {
+                    report_wake_failure(
+                        &ctx.registry,
+                        ctx.executor.as_ref(),
+                        &entry.label,
+                        &sender,
+                        WakeFailureKind::RestartInterrupted,
+                        None,
+                        "interrupted by x0xd restart",
+                        None,
+                    )
+                    .await;
+                }
             }
         }
     }
 
-    for job in to_requeue.into_iter().rev() {
-        queue_manager.enqueue_front(job);
+    for job in to_requeue {
+        queue_manager.enqueue(job).await;
     }
 }
 
@@ -2076,13 +2165,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         Some(saved) => (saved, true, true),
         None => {
             let latest = latest_global_history_id_in(&ctx.history_store).await;
-            if let Err(e) = ctx
-                .registry
-                .lock()
-                .await
-                .advance_cursor(latest, unix_now_secs())
-                .await
-            {
+            if let Err(e) = advance_cursor_unlocked(&ctx.registry, latest, unix_now_secs()).await {
                 tracing::warn!(error = %e, "failed to persist initial harness wake cursor");
             }
             (latest, false, false)
@@ -2155,6 +2238,9 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
         };
 
         let mut next_seen_id = last_seen_id.max(max_seen_id);
+        let mut batch_jobs = Vec::new();
+        let now_unix = unix_now_secs();
+        let now_instant = tokio::time::Instant::now();
         for row in rows {
             next_seen_id = next_seen_id.max(row.id);
             if let Some(cutoff_ms) = catchup_cutoff_ms {
@@ -2181,29 +2267,52 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                     continue;
                 }
 
-                queue_manager.enqueue(WakeJob {
+                batch_jobs.push(WakeJob {
                     entry: entry.clone(),
                     row_id: u64::try_from(row.id).unwrap_or(0),
                     sender: sender.clone(),
                     body: candidate.body.clone(),
                     attempt: 1,
-                    skip_wake_delay: false,
-                    enqueued_at: tokio::time::Instant::now(),
+                    wake_not_before: now_instant + Duration::from_secs(entry.wake_delay_secs),
                 });
             }
         }
 
-        if next_seen_id > last_seen_id {
-            last_seen_id = next_seen_id;
-            if let Err(e) = ctx
-                .registry
-                .lock()
-                .await
-                .advance_cursor(last_seen_id, unix_now_secs())
-                .await
+        let cursor_advanced = next_seen_id > last_seen_id;
+        let has_queued_records = batch_jobs.iter().any(|job| job.row_id > 0);
+        if cursor_advanced || has_queued_records {
+            let mut needs_persist = false;
             {
-                tracing::warn!(error = %e, "failed to persist harness wake cursor");
+                let mut reg = ctx.registry.lock().await;
+                for job in &batch_jobs {
+                    if job.row_id > 0 {
+                        reg.record_in_flight_in_memory(InFlightWakeRecord {
+                            row_id: job.row_id,
+                            harness_label: job.entry.label.clone(),
+                            sender_id: job.sender.full_id().to_string(),
+                            same_owner: job.sender.same_owner,
+                            attempts: 0,
+                            started_unix: now_unix,
+                        });
+                        needs_persist = true;
+                    }
+                }
+                if cursor_advanced && reg.advance_cursor_in_memory(next_seen_id) {
+                    needs_persist = true;
+                }
             }
+            if cursor_advanced {
+                last_seen_id = next_seen_id;
+            }
+            if needs_persist {
+                if let Err(e) = persist_wake_state_unlocked(&ctx.registry, now_unix).await {
+                    tracing::warn!(error = %e, "failed to persist harness wake state");
+                }
+            }
+        }
+
+        for job in batch_jobs {
+            queue_manager.enqueue(job).await;
         }
     }
 
@@ -2544,6 +2653,10 @@ where
         }
     }
 
+    if *shutdown_rx.borrow() {
+        return HarnessChildOutcome::ShutdownInterrupted;
+    }
+
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -2694,6 +2807,7 @@ where
 {
     if !validate_harness_bin(&entry.bin) {
         tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
+        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
         return false;
     }
     let resolved_bin = match resolve_harness_bin_with_probe_in(
@@ -2724,11 +2838,7 @@ where
                 send_failure_notice,
             )
             .await;
-            let _ = registry
-                .lock()
-                .await
-                .clear_in_flight(row_id, &entry.label, now_unix)
-                .await;
+            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
         }
     };
@@ -2753,11 +2863,8 @@ where
         shutdown_rx,
         || async {
             if row_id > 0 {
-                if let Err(e) = registry
-                    .lock()
-                    .await
-                    .record_in_flight(in_flight_record, now_unix)
-                    .await
+                if let Err(e) =
+                    record_in_flight_unlocked(registry, in_flight_record, now_unix).await
                 {
                     tracing::warn!(
                         harness = %entry.label,
@@ -2809,11 +2916,7 @@ where
                 send_failure_notice,
             )
             .await;
-            let _ = registry
-                .lock()
-                .await
-                .clear_in_flight(row_id, &entry.label, now_unix)
-                .await;
+            let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
             return false;
         }
     };
@@ -2829,11 +2932,7 @@ where
 
     let sent = send_reply(entry.label.clone(), sender.reply_target.clone(), reply).await;
     if sent {
-        let _ = registry
-            .lock()
-            .await
-            .clear_in_flight(row_id, &entry.label, now_unix)
-            .await;
+        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
     } else if *shutdown_rx.borrow() {
         tracing::error!(
             harness = %entry.label,
@@ -2841,6 +2940,40 @@ where
             attempt,
             "x0xd shutting down while sending harness auto-reply; preserved in-flight record"
         );
+    } else {
+        let _ = clear_in_flight_unlocked(registry, row_id, &entry.label, now_unix).await;
+        report_wake_failure_with(
+            registry,
+            &entry.label,
+            sender,
+            WakeFailureKind::ReplySendFailed,
+            None,
+            "failed to send auto-reply",
+            None,
+            now_unix,
+            send_failure_notice,
+        )
+        .await;
+    }
+    sent
+}
+
+async fn send_reply_and_ack<F, Fut>(
+    inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    sub_agent_id: &str,
+    row_id: u64,
+    send: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let sent = send().await;
+    if sent {
+        let inbox = Arc::clone(inbox);
+        let sub = sub_agent_id.to_string();
+        let now_ms = x0x::dm::now_unix_ms();
+        let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
     }
     sent
 }
@@ -2859,7 +2992,9 @@ async fn execute_headless_wake(
     let path_env = std::env::var_os("PATH");
     let home = dirs::home_dir();
     let fallback_dirs = fallback_bin_dirs(home.as_deref());
-    let sent = execute_headless_wake_with(
+    let inbox = Arc::clone(&state.rider_inbox);
+    let sub = entry.sub_agent_id.clone();
+    let _ = execute_headless_wake_with(
         registry,
         entry,
         sender,
@@ -2873,16 +3008,13 @@ async fn execute_headless_wake(
         probe_login_shell_bin,
         dispatch_wake_failure_notice,
         |label, reply_target, reply| async move {
-            send_harness_auto_reply(&label, &reply_target, &reply).await
+            send_reply_and_ack(&inbox, &sub, row_id, || async move {
+                send_harness_auto_reply(&label, &reply_target, &reply).await
+            })
+            .await
         },
     )
     .await;
-    if sent {
-        let inbox = Arc::clone(&state.rider_inbox);
-        let sub = entry.sub_agent_id.clone();
-        let now_ms = x0x::dm::now_unix_ms();
-        let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
-    }
 }
 
 /// Publish this machine's enrolled harnesses into Owner Sync (protocol 5,
@@ -3078,16 +3210,24 @@ pub(super) async fn owner_harnesses_remove(
             "owner-admin endpoints require the durable API token",
         );
     }
-    let removed = state.harness_registry.lock().await.remove(&label).await;
+    let removed = state
+        .harness_registry
+        .lock()
+        .await
+        .remove_entry(&label)
+        .await;
     match removed {
-        Ok(true) => {
+        Ok((true, in_flight_changed)) => {
+            if in_flight_changed {
+                let _ = persist_wake_state_unlocked(&state.harness_registry, unix_now_secs()).await;
+            }
             publish_harness_directory_to_sync(&state).await;
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "removed": true, "label": label })),
             )
         }
-        Ok(false) => api_error(StatusCode::NOT_FOUND, "unknown harness label"),
+        Ok((false, _)) => api_error(StatusCode::NOT_FOUND, "unknown harness label"),
         Err(e) => api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to update harness registry: {e}"),
@@ -4321,10 +4461,7 @@ mod tests {
                     attempts: job.attempt.max(1),
                     started_unix: unix_now_secs(),
                 };
-                registry
-                    .lock()
-                    .await
-                    .record_in_flight(rec, unix_now_secs())
+                record_in_flight_unlocked(registry, rec, unix_now_secs())
                     .await
                     .unwrap();
             }
@@ -4363,11 +4500,13 @@ mod tests {
                 attempt: job.attempt,
             });
             if self.persist_in_flight {
-                let _ = registry
-                    .lock()
-                    .await
-                    .clear_in_flight(job.row_id, &job.entry.label, unix_now_secs())
-                    .await;
+                let _ = clear_in_flight_unlocked(
+                    registry,
+                    job.row_id,
+                    &job.entry.label,
+                    unix_now_secs(),
+                )
+                .await;
             }
             self.in_flight.fetch_sub(1, Ordering::SeqCst);
             self.wake_notify.notify_waiters();
@@ -5814,7 +5953,7 @@ mod tests {
                 "long work",
                 Some(OsStr::new("/bin:/usr/bin")),
                 &fallbacks,
-                1_700_000_123,
+                unix_now_secs(),
                 &mut shutdown_rx,
                 |_| async { None },
                 |notice| async move {
@@ -5999,13 +6138,24 @@ mod tests {
             assert!(dm_body.contains("x0xd restarted while handling this; retrying"));
         }
 
+        let catchup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while reg2.lock().await.persisted_cursor() != Some(catchup_row_id) {
+            assert!(tokio::time::Instant::now() < catchup_deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
         let in_flight_run2 = reg2.lock().await.in_flight_snapshot();
-        assert_eq!(in_flight_run2.len(), 1);
+        assert_eq!(in_flight_run2.len(), 2);
         assert_eq!(
             in_flight_run2[0].row_id,
             u64::try_from(orig_row_id).unwrap()
         );
         assert_eq!(in_flight_run2[0].attempts, 2);
+        assert_eq!(
+            in_flight_run2[1].row_id,
+            u64::try_from(catchup_row_id).unwrap()
+        );
+        assert_eq!(in_flight_run2[1].attempts, 0);
 
         let _ = shutdown_tx2.send(true);
         tokio::time::timeout(Duration::from_secs(5), handle2)
@@ -6015,8 +6165,9 @@ mod tests {
         assert!(exec2.wakes.lock().unwrap().is_empty());
 
         let after_run2 = HarnessRegistry::load(harnesses_path.clone()).await;
-        assert_eq!(after_run2.in_flight_snapshot().len(), 1);
+        assert_eq!(after_run2.in_flight_snapshot().len(), 2);
         assert_eq!(after_run2.in_flight_snapshot()[0].attempts, 2);
+        assert_eq!(after_run2.in_flight_snapshot()[1].attempts, 0);
 
         let reg3 = Arc::new(Mutex::new(after_run2));
         let exec3 = Arc::new(RecordedExecutor {
@@ -6040,6 +6191,7 @@ mod tests {
         }));
 
         wait_for_len(&exec3.notices, &exec3.notice_notify, 1).await;
+        wait_for_len(&exec3.wakes, &exec3.wake_notify, 1).await;
         tokio::time::sleep(Duration::from_millis(80)).await;
         let _ = shutdown_tx3.send(true);
         tokio::time::timeout(Duration::from_secs(5), handle3)
@@ -6047,10 +6199,11 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        assert!(exec3
-            .wakes
-            .lock()
-            .unwrap()
+        let wakes3 = exec3.wakes.lock().unwrap().clone();
+        assert_eq!(wakes3.len(), 1);
+        assert_eq!(wakes3[0].row_id, u64::try_from(catchup_row_id).unwrap());
+        assert_eq!(wakes3[0].attempt, 1);
+        assert!(wakes3
             .iter()
             .all(|w| w.row_id != u64::try_from(orig_row_id).unwrap()));
         let notices3 = exec3.notices.lock().unwrap().clone();
@@ -6393,5 +6546,628 @@ mod tests {
 
         let final_state = HarnessRegistry::load(harnesses_path).await;
         assert!(final_state.in_flight_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_during_wake_delay_wakes_row_once_without_retry_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+
+        let mut entry = test_entry("claude", &target_sub, "g-delay-restart", false);
+        entry.wake_delay_secs = 2;
+
+        let mut init_reg = HarnessRegistry::load(harnesses_path.clone()).await;
+        init_reg.upsert(entry).await.unwrap();
+        let reg1 = Arc::new(Mutex::new(init_reg));
+
+        let exec1 = Arc::new(RecordedExecutor {
+            persist_in_flight: true,
+            ..Default::default()
+        });
+        let (wake_tx1, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx1, shutdown_rx1) = tokio::sync::watch::channel(false);
+
+        let handle1 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex.clone(),
+            registry: Arc::clone(&reg1),
+            wake_tx: wake_tx1.clone(),
+            shutdown_rx: shutdown_rx1,
+            executor: exec1.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row_id = insert_encrypted_mention_row(
+            &history,
+            "g-delay-restart",
+            "delay-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "delayed-task",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let _ = wake_tx1.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while reg1.lock().await.persisted_cursor() != Some(row_id) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(exec1.wakes.lock().unwrap().is_empty());
+
+        let _ = shutdown_tx1.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exec1.wakes.lock().unwrap().is_empty());
+        assert!(exec1.notices.lock().unwrap().is_empty());
+
+        let after_run1 = HarnessRegistry::load(harnesses_path.clone()).await;
+        assert_eq!(after_run1.persisted_cursor(), Some(row_id));
+        let persisted = after_run1.in_flight_snapshot();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].row_id, u64::try_from(row_id).unwrap());
+        assert_eq!(persisted[0].attempts, 0);
+
+        let reg2 = Arc::new(Mutex::new(after_run1));
+        let exec2 = Arc::new(RecordedExecutor {
+            persist_in_flight: true,
+            ..Default::default()
+        });
+        let (wake_tx2, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+
+        let handle2 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex,
+            registry: Arc::clone(&reg2),
+            wake_tx: wake_tx2.clone(),
+            shutdown_rx: shutdown_rx2,
+            executor: exec2.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        wait_for_len(&exec2.wakes, &exec2.wake_notify, 1).await;
+        let _ = wake_tx2.send(());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = shutdown_tx2.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle2)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let wakes = exec2.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].row_id, u64::try_from(row_id).unwrap());
+        assert_eq!(wakes[0].body, "delayed-task");
+        assert_eq!(wakes[0].attempt, 1);
+        assert!(exec2.notices.lock().unwrap().is_empty());
+
+        let final_state = HarnessRegistry::load(harnesses_path).await;
+        assert!(final_state.in_flight_snapshot().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restart_while_queued_behind_running_wake_wakes_all_once_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+
+        let mut entry = test_entry("claude", &target_sub, "g-queue-restart", false);
+        entry.wake_delay_secs = 0;
+
+        let mut init_reg = HarnessRegistry::load(harnesses_path.clone()).await;
+        init_reg.upsert(entry).await.unwrap();
+        let reg1 = Arc::new(Mutex::new(init_reg));
+
+        let first_started = Arc::new(tokio::sync::Notify::new());
+        let first_release = Arc::new(tokio::sync::Notify::new());
+        let exec1 = Arc::new(RecordedExecutor {
+            first_wake_started: Some(Arc::clone(&first_started)),
+            first_wake_release: Some(Arc::clone(&first_release)),
+            persist_in_flight: true,
+            ..Default::default()
+        });
+        let (wake_tx1, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx1, shutdown_rx1) = tokio::sync::watch::channel(false);
+
+        let handle1 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex.clone(),
+            registry: Arc::clone(&reg1),
+            wake_tx: wake_tx1.clone(),
+            shutdown_rx: shutdown_rx1,
+            executor: exec1.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let row1 = insert_encrypted_mention_row(
+            &history,
+            "g-queue-restart",
+            "qr-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "first-running",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+        let _ = wake_tx1.send(());
+        tokio::time::timeout(Duration::from_secs(5), first_started.notified())
+            .await
+            .unwrap();
+
+        let row2 = insert_encrypted_mention_row(
+            &history,
+            "g-queue-restart",
+            "qr-2",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "queued-second",
+            now_ms + 1,
+            now_ms + 1,
+            Direction::Outbound,
+        );
+        let row3 = insert_encrypted_mention_row(
+            &history,
+            "g-queue-restart",
+            "qr-3",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "queued-third",
+            now_ms + 2,
+            now_ms + 2,
+            Direction::Outbound,
+        );
+        let _ = wake_tx1.send(());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while reg1.lock().await.persisted_cursor() != Some(row3) {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let _ = shutdown_tx1.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(exec1.wakes.lock().unwrap().is_empty());
+
+        let after_run1 = HarnessRegistry::load(harnesses_path.clone()).await;
+        let persisted = after_run1.in_flight_snapshot();
+        assert_eq!(persisted.len(), 3);
+        assert_eq!(persisted[0].row_id, u64::try_from(row1).unwrap());
+        assert_eq!(persisted[0].attempts, 1);
+        assert_eq!(persisted[1].row_id, u64::try_from(row2).unwrap());
+        assert_eq!(persisted[1].attempts, 0);
+        assert_eq!(persisted[2].row_id, u64::try_from(row3).unwrap());
+        assert_eq!(persisted[2].attempts, 0);
+
+        let reg2 = Arc::new(Mutex::new(after_run1));
+        let exec2 = Arc::new(RecordedExecutor {
+            persist_in_flight: true,
+            ..Default::default()
+        });
+        let (wake_tx2, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx2, shutdown_rx2) = tokio::sync::watch::channel(false);
+
+        let handle2 = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex,
+            registry: Arc::clone(&reg2),
+            wake_tx: wake_tx2,
+            shutdown_rx: shutdown_rx2,
+            executor: exec2.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        wait_for_len(&exec2.wakes, &exec2.wake_notify, 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = shutdown_tx2.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle2)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let wakes = exec2.wakes.lock().unwrap().clone();
+        assert_eq!(wakes.len(), 3);
+        let bodies: Vec<&str> = wakes.iter().map(|w| w.body.as_str()).collect();
+        assert_eq!(
+            bodies,
+            vec!["first-running", "queued-second", "queued-third"]
+        );
+        let attempts: Vec<u32> = wakes.iter().map(|w| w.attempt).collect();
+        assert_eq!(attempts, vec![2, 1, 1]);
+
+        let notices = exec2.notices.lock().unwrap().clone();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(
+            notices[0].group_text,
+            "harness claude wake retrying on this machine"
+        );
+
+        let final_state = HarnessRegistry::load(harnesses_path).await;
+        assert!(final_state.in_flight_snapshot().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reply_send_failure_not_shutdown_clears_in_flight_and_reports_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nprintf 'pong\\n'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target_sub = "aa".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let local_hex = "11".repeat(32);
+        let foreign_hex = "22".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-sendfail", true);
+        entry.bin_path = Some(bin.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 0;
+
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(harnesses_path.clone()).await,
+        ));
+        reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+        let owner_sender = WakeSender {
+            label: sender_sub[..12].to_string(),
+            reply_target: sender_sub.clone(),
+            same_owner: true,
+            daemon_agent_id: local_hex.clone(),
+            sub_agent_id: Some(sender_sub.clone()),
+        };
+
+        let now = unix_now_secs();
+        let notices: Arc<Mutex<Vec<WakeFailureNotice>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices_c = Arc::clone(&notices);
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let fallbacks = vec![bin_dir.clone()];
+
+        let sent = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &owner_sender,
+            71,
+            1,
+            "ping",
+            Some(OsStr::new("/bin:/usr/bin")),
+            &fallbacks,
+            now,
+            &mut shutdown_rx,
+            |_| async { None },
+            |notice| async move {
+                notices_c.lock().await.push(notice);
+            },
+            |_, _, _| async { false },
+        )
+        .await;
+        assert!(!sent);
+
+        let reloaded = HarnessRegistry::load(harnesses_path.clone()).await;
+        assert!(reloaded.in_flight_snapshot().is_empty());
+
+        let views = reg.lock().await.list_views();
+        assert!(views[0]
+            .last_wake_error
+            .as_deref()
+            .unwrap()
+            .contains("reply_send_failed"));
+
+        {
+            let captured = notices.lock().await;
+            assert_eq!(captured.len(), 1);
+            assert_eq!(
+                captured[0].group_text,
+                "harness claude wake failed on this machine"
+            );
+            let (dm_daemon, dm_sub, dm_body) = captured[0].owner_dm.as_ref().unwrap();
+            assert_eq!(dm_daemon, &local_hex);
+            assert_eq!(dm_sub, &sender_sub);
+            assert!(dm_body.contains("reply_send_failed"));
+        }
+
+        let foreign_sender = WakeSender {
+            label: foreign_hex[..12].to_string(),
+            reply_target: foreign_hex.clone(),
+            same_owner: false,
+            daemon_agent_id: foreign_hex,
+            sub_agent_id: None,
+        };
+        let notices_f = Arc::clone(&notices);
+        let sent_foreign = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &foreign_sender,
+            72,
+            1,
+            "foreign ping",
+            Some(OsStr::new("/bin:/usr/bin")),
+            &fallbacks,
+            now + FAILURE_NOTICE_COOLDOWN_SECS + 1,
+            &mut shutdown_rx,
+            |_| async { None },
+            |notice| async move {
+                notices_f.lock().await.push(notice);
+            },
+            |_, _, _| async { false },
+        )
+        .await;
+        assert!(!sent_foreign);
+        assert!(HarnessRegistry::load(harnesses_path.clone())
+            .await
+            .in_flight_snapshot()
+            .is_empty());
+        {
+            let captured = notices.lock().await;
+            assert_eq!(captured.len(), 2);
+            assert_eq!(
+                captured[1].group_text,
+                "harness claude wake failed on this machine"
+            );
+            assert!(captured[1].owner_dm.is_none());
+        }
+
+        let (shutdown_tx2, mut shutdown_rx2) = tokio::sync::watch::channel(false);
+        let notices_s = Arc::clone(&notices);
+        let sent_shutdown = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &owner_sender,
+            73,
+            1,
+            "shutdown during send",
+            Some(OsStr::new("/bin:/usr/bin")),
+            &fallbacks,
+            now + FAILURE_NOTICE_COOLDOWN_SECS * 2 + 2,
+            &mut shutdown_rx2,
+            |_| async { None },
+            |notice| async move {
+                notices_s.lock().await.push(notice);
+            },
+            |_, _, _| async move {
+                let _ = shutdown_tx2.send(true);
+                false
+            },
+        )
+        .await;
+        assert!(!sent_shutdown);
+        assert_eq!(notices.lock().await.len(), 2);
+        let after_shutdown = HarnessRegistry::load(harnesses_path).await;
+        assert_eq!(after_shutdown.in_flight_snapshot().len(), 1);
+        assert_eq!(after_shutdown.in_flight_snapshot()[0].row_id, 73);
+    }
+
+    #[tokio::test]
+    async fn stale_in_flight_records_expire_in_sanitize_and_recovery_without_wake() {
+        let now = unix_now_secs();
+        let sender_sub = "55".repeat(32);
+        let expired_running = InFlightWakeRecord {
+            row_id: 10,
+            harness_label: "claude".to_string(),
+            sender_id: sender_sub.clone(),
+            same_owner: true,
+            attempts: 1,
+            started_unix: now.saturating_sub(IN_FLIGHT_RECORD_MAX_AGE_SECS + 1),
+        };
+        let expired_queued = InFlightWakeRecord {
+            row_id: 11,
+            harness_label: "claude".to_string(),
+            sender_id: sender_sub.clone(),
+            same_owner: true,
+            attempts: 0,
+            started_unix: now.saturating_sub(IN_FLIGHT_RECORD_MAX_AGE_SECS + 120),
+        };
+        let fresh_boundary = InFlightWakeRecord {
+            row_id: 12,
+            harness_label: "claude".to_string(),
+            sender_id: sender_sub.clone(),
+            same_owner: true,
+            attempts: 1,
+            started_unix: now.saturating_sub(IN_FLIGHT_RECORD_MAX_AGE_SECS),
+        };
+
+        let sanitized = sanitize_in_flight_records(
+            vec![
+                expired_running.clone(),
+                expired_queued,
+                fresh_boundary.clone(),
+            ],
+            now,
+        );
+        assert_eq!(sanitized, vec![fresh_boundary]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(x0x::history::Store::open(&dir.path().join("history.db")).unwrap());
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let local_hex = "11".repeat(32);
+        let target_sub = "44".repeat(32);
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+
+        let mut entry = test_entry("claude", &target_sub, "g-expire", false);
+        entry.wake_delay_secs = 0;
+
+        let now_ms = i64::try_from(x0x::dm::now_unix_ms()).unwrap();
+        let stale_row = insert_encrypted_mention_row(
+            &history,
+            "g-expire",
+            "exp-1",
+            &local_hex,
+            Some(&sender_sub),
+            &target_sub,
+            "expired record should not wake",
+            now_ms,
+            now_ms,
+            Direction::Outbound,
+        );
+
+        let mut reg = HarnessRegistry::load(harnesses_path.clone()).await;
+        reg.upsert(entry).await.unwrap();
+        reg.advance_cursor(stale_row, now).await.unwrap();
+        reg.record_in_flight(
+            InFlightWakeRecord {
+                row_id: u64::try_from(stale_row).unwrap(),
+                harness_label: "claude".to_string(),
+                sender_id: sender_sub,
+                same_owner: true,
+                attempts: 1,
+                started_unix: now.saturating_sub(IN_FLIGHT_RECORD_MAX_AGE_SECS + 60),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+        let shared_reg = Arc::new(Mutex::new(reg));
+        let exec = Arc::new(RecordedExecutor::default());
+        let (wake_tx, _) = tokio::sync::broadcast::channel(32);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+        let handle = tokio::spawn(run_harness_supervisor_loop(SupervisorContext {
+            history_store: Arc::clone(&history),
+            rider_inbox: Arc::clone(&inbox),
+            local_agent_hex: local_hex,
+            registry: Arc::clone(&shared_reg),
+            wake_tx,
+            shutdown_rx,
+            executor: exec.clone(),
+            queue_capacity: HARNESS_WAKE_QUEUE_CAPACITY,
+            busy_retry_deadline: Duration::from_secs(5),
+            busy_retry_poll: Duration::from_millis(25),
+        }));
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _ = shutdown_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(exec.wakes.lock().unwrap().is_empty());
+        assert!(exec.notices.lock().unwrap().is_empty());
+        let final_state = HarnessRegistry::load(harnesses_path).await;
+        assert!(final_state.in_flight_snapshot().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reply_send_acks_before_clearing_in_flight() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nprintf 'ack-first\\n'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let target_sub = "aa".repeat(32);
+        let sender_sub = "55".repeat(32);
+        let local_hex = "11".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-ack-order", false);
+        entry.bin_path = Some(bin.to_string_lossy().into_owned());
+        entry.wake_delay_secs = 0;
+
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(harnesses_path.clone()).await,
+        ));
+        reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+        let sender = WakeSender {
+            label: sender_sub[..12].to_string(),
+            reply_target: sender_sub.clone(),
+            same_owner: true,
+            daemon_agent_id: local_hex,
+            sub_agent_id: Some(sender_sub),
+        };
+
+        let (_shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let fallbacks = vec![bin_dir];
+        let reg_obs = Arc::clone(&reg);
+        let inbox_obs = Arc::clone(&inbox);
+        let sub_obs = target_sub.clone();
+
+        let sent = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &sender,
+            88,
+            1,
+            "check order",
+            Some(OsStr::new("/bin:/usr/bin")),
+            &fallbacks,
+            unix_now_secs(),
+            &mut shutdown_rx,
+            |_| async { None },
+            |_| async {},
+            |_, _, _| async move {
+                let ok = send_reply_and_ack(&inbox_obs, &sub_obs, 88, || async { true }).await;
+                assert!(ok);
+                assert_eq!(inbox_obs.get_cursor(&sub_obs).unwrap(), 88);
+                assert_eq!(reg_obs.lock().await.in_flight_snapshot().len(), 1);
+                ok
+            },
+        )
+        .await;
+        assert!(sent);
+        assert_eq!(inbox.get_cursor(&target_sub).unwrap(), 88);
+        assert!(HarnessRegistry::load(harnesses_path)
+            .await
+            .in_flight_snapshot()
+            .is_empty());
     }
 }
