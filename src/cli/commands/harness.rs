@@ -1459,4 +1459,25 @@ mod tests {
         assert!(missing.is_none());
         assert!(warning.is_some());
     }
+
+    #[test]
+    fn resolve_target_mentions_accepts_full_64_hex_id_and_rejects_short_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let lower_id = "ab".repeat(32);
+        let upper_id = lower_id.to_ascii_uppercase();
+
+        let (disp, mentions) = resolve_target_mentions(dir.path(), &lower_id);
+        assert_eq!(disp, format!("@{lower_id}"));
+        assert_eq!(mentions, vec![lower_id.clone()]);
+
+        let (disp_upper, mentions_upper) =
+            resolve_target_mentions_with_directory(dir.path(), &[], &format!("@{upper_id}"));
+        assert_eq!(disp_upper, format!("@{upper_id}"));
+        assert_eq!(mentions_upper, vec![lower_id.clone()]);
+
+        let short_prefix = &lower_id[..12];
+        let (disp_short, mentions_short) = resolve_target_mentions(dir.path(), short_prefix);
+        assert_eq!(disp_short, format!("@{short_prefix}"));
+        assert!(mentions_short.is_empty());
+    }
 }
