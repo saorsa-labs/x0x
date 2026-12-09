@@ -8,7 +8,7 @@ From x0x's perspective:
 
 - **What x0x ships for symphony**: the existing TaskList CRDT (`src/crdt/`),
   the `/task-lists` and `/stores` REST endpoints, the GUI board view
-  (`renderSpaceBoard` in `src/gui/x0x-gui.html`), and MLS group encryption.
+  (`renderSpaceBoard` in `crates/x0x-gui/assets/x0x-gui.html`), and MLS group encryption.
   These are the v1.0 backbone for symphony per
   `../x0x-symphony/docs/adr/0004-x0x-tasklist-as-backbone.md`.
 - **What symphony adds in M3** (planned, not yet implemented): symphony-aware

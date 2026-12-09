@@ -39,7 +39,7 @@ Target capabilities are:
 - Scoped scratchpads.
 - The complete resource envelope for network traffic, CPU, memory, disk and idle cost. [A06](A06-r01-gossip-relay-roles-and-resource-limits.md) keeps that envelope incomplete.
 
-Users bring their own agents. x0x does not select a model, host an AI service, or define the meaning of an agent task. Runtime adapters connect x0x events to the selected agent.
+Users bring their own agents. x0xd does not choose the user's agent or define the meaning of an agent task. Local model hosting is limited to the off-by-default supervised sidecar recorded in the 9 Dec 2026 amendment below; users may pick any model. Runtime adapters connect x0x events to the selected agent.
 
 A human owner is the authority for an owned installation. A standalone agent can still operate without a user key. Creating a user identity remains an explicit act.
 
@@ -49,17 +49,23 @@ Peers that can still reach each other keep their messages and the authorized sha
 
 Machine connectivity does not mean unrestricted access to the machine. A peer still needs permission for each protected service.
 
-x0x does not host a model, settle payments, or define the meaning of an agent task. Agent rental is a target in the list above. David accepted that amendment (D275, 14 Oct 2026). Rental is time-bounded access through an expiring, revocable ShareGrant. It adds no price, invoice or marketplace to x0xd. It is not shipped.
+x0xd does not link an inference engine, load weights in-process, settle payments, or define the meaning of an agent task; local model hosting is limited to the off-by-default supervised sidecar recorded in the 9 Dec 2026 amendment below. Agent rental is a target in the list above. David accepted that amendment (D275, 14 Oct 2026). Rental is time-bounded access through an expiring, revocable ShareGrant. It adds no price, invoice or marketplace to x0xd. It is not shipped.
 
 Voice and video are a vision target for people and their agents. Checked at commit `86a1d395`, the optional `voice` feature (`src/voice/mod.rs`) is a two-party audio library (`X0xSignaling`, `X0xLinkTransport`). Call routes (`src/server/routes/calls.rs`) cover lifecycle only. Those `/calls` routes are experimental and carry no media. Release builds lack the `voice` feature. Video remains future work. Implementation stays sequenced. The current parked priority remains in force, so this text starts no new media slice. Rich collaborative text remains parked. Existing code continues to receive required security and bug fixes.
 
 New core requirements do not automatically lift a parked work item or an implementation hold.
 
+Local inference sidecar (amendment of 9 Dec 2026; authority: David Irvine, 9 Dec 2026 11:52 London: "Go on the local models decisions D1, D2, D7, D12, D13, D14, D16, D17 as recommended"). These capabilities are accepted targets and are not shipped yet.
+1. **Supervised sidecar boundary (D1, D13).** `x0xd` may supervise an off-by-default, out-of-process inference sidecar (`llama-server` from `llama.cpp`, MIT), reusing the sidecar pattern settled in `saorsa-labs/fae` ADR-010. `x0xd` fetches a pinned binary verified against an ML-DSA-65 signed Saorsa manifest and never auto-follows upstream tags. The sidecar binds loopback only on a random port with a per-boot bearer key. `x0xd` authorises and routes requests to it, and reuses `fae`'s shared per-machine router when one is running. `x0xd` never links an inference engine and never loads weights in-process.
+2. **Default catalogue, licence gating, and sharing limits (D7, D16).** A signed, updatable default catalogue recommends models per memory tier: `Qwen3.5-9B` for 16 GB, `Qwen3.8-27B` for 32 GB, `Qwen3.6-35B-A3B` Q6 for 64 GB, and `Qwen3.5-2B` as the always-on helper. Users may pick any model. Apache-2.0 and MIT models are shareable without a flag; models under other licences need an explicit flag. Model inventories never go on public topics. Remote inference serves the owner's own machines first; trusted contacts require an explicit grant (`ShareCap::Infer`, D7, in a later milestone), and unknown peers are never served. Inference sharing adds no pricing, settlement or marketplace to `x0xd`.
+3. **Folded `x0x-compute` primitives (D17).** `x0x-compute`'s capability record and `RuntimeAdapter` trait fold into `x0x`. The `x0x-compute` repository is archived after the fold.
+4. **ADR 0095 note (D1, D14).** Archived ADR 0095 ("x0x is glue") stands unchanged and is not edited. `x0xd` stays glue and does not provide agents or define task meaning. The agent loop for local models (`x0x ai`, built on `fluers-core` and `fluers-mcp`, reusing `fae` ADR-003 and ADR-013) lives in the `x0x` CLI, not in `x0xd`. See [docs/design/local-models-threat-model.md](../../design/local-models-threat-model.md) for the target threat model and milestone status.
+
 ## Alternatives
 
 A transport-only product would leave identity sharing, durable agent delivery and group recovery to each application. This would duplicate important security work.
 
-A complete hosted agent platform would expand x0x into model operation, payment settlement and application task semantics. We will keep model hosting, payment settlement and task meaning outside x0xd. David accepted the amendment that leaves agent rental in scope (D275, 14 Oct 2026). Rental stays a ShareGrant target. It is not shipped.
+A complete hosted agent platform would expand x0x into in-process model operation, payment settlement and application task semantics. We keep in-process model execution, payment settlement and task meaning outside x0xd; local model hosting is limited to the off-by-default supervised sidecar recorded in the 9 Dec 2026 amendment above. David accepted the amendment that leaves agent rental in scope (D275, 14 Oct 2026). Rental stays a ShareGrant target. It is not shipped.
 
 ## Consequences
 

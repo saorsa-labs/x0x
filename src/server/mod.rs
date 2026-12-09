@@ -1073,6 +1073,7 @@ async fn serve_with_options_inner(
     let connect_diagnostics = Arc::new(x0x::connect::ConnectDiagnostics::new(
         connect_policy.summary(),
     ));
+    connect_diagnostics.attach_reconnector(agent.reconnect_diagnostics());
     let forward_service = if connect_policy.enabled() {
         let fs = match x0x::forward::ForwardService::new(
             Arc::clone(&agent),

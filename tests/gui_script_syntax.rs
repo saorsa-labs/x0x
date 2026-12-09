@@ -24,7 +24,7 @@
 
 use std::process::Command;
 
-const GUI_HTML: &str = include_str!("../src/gui/x0x-gui.html");
+const GUI_HTML: &str = x0x_gui::INDEX_HTML;
 
 /// The largest inline `<script>` body — the GUI's application script.
 fn extract_main_script(html: &str) -> &str {
@@ -99,14 +99,14 @@ fn embedded_gui_script_parses() {
     assert!(
         script.len() > 10_000,
         "expected to extract the GUI's application script from \
-         src/gui/x0x-gui.html, got {} bytes — the extractor is broken, which \
+         crates/x0x-gui/assets/x0x-gui.html, got {} bytes — the extractor is broken, which \
          would make this gate pass vacuously",
         script.len()
     );
 
     if let Err(stderr) = parse_as_classic_script(script, "gui") {
         panic!(
-            "src/gui/x0x-gui.html: the inline GUI script does NOT parse.\n\
+            "crates/x0x-gui/assets/x0x-gui.html: the inline GUI script does NOT parse.\n\
              The whole GUI is ONE script, so this renders a blank page in every \
              browser (regression of v0.41.1 commit bdd3f46, where an \
              addEventListener(...) call was closed with '}};' instead of '}});').\n\

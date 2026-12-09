@@ -50,6 +50,11 @@ jobs:
           # nextest controls (X0X_MESH_GROUP_LIVE=1) where binaries exist.
           python3 -B scripts/ci/test_nextest_mesh_serialization.py -v
 
+      - name: Check GUI asset paths
+        run: |
+          python3 -B scripts/ci/test_check_gui_asset_paths.py -v
+          python3 scripts/ci/check-gui-asset-paths.py
+
       # #1871: the apt retry paths, with fake dpkg-query, apt-get and sleep
       # commands. It changes no runner packages and does not wait.
       - name: Test the apt-install.sh retry paths
@@ -335,6 +340,11 @@ jobs:
         run: |
           cargo package --list -p x0x-api --locked | grep -qx 'CONSTITUTION.md'
           cargo package -p x0x-api --locked
+
+      - name: Verify x0x-gui crate packaging
+        run: |
+          cargo package --list -p x0x-gui --locked | grep -qx 'assets/x0x-gui.html'
+          cargo package --list -p x0x-gui --locked | grep -qx 'assets/coverage-whitelist.txt'
 
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite

@@ -196,11 +196,42 @@ Returns the [`ConnectDiagnosticsSnapshot`](../src/connect/diagnostics.rs):
     "allow_entry_count": 0,
     "target_entry_count": 0,
     "disabled_reason": "acl_missing"
+  },
+  "reconnect": {
+    "attempts": 0,
+    "successes": 0,
+    "failures": 0,
+    "path_used": {
+      "attempted": {
+        "direct": 0,
+        "coordinated": 0
+      },
+      "established": {
+        "direct": 0,
+        "hole_punch": 0,
+        "relay": 0,
+        "coordinated": 0
+      }
+    },
+    "peers_tracked": 0,
+    "in_flight": 0
   }
 }
 ```
 
 When connect is enabled, `acl_summary.enabled` is `true`, the entry counts are populated, and `disabled_reason` is absent. The `streams_allowed` / `streams_denied` counters increment on each authorized or denied forward.
+
+The `reconnect` block tracks bounded background redials for transport-dropped contacts and recent outbound DM peers:
+
+| Field | Meaning |
+|-------|---------|
+| `attempts` | Outbound redial attempts started (`path_used.attempted.direct + path_used.attempted.coordinated`) |
+| `successes` | Redial attempts that established a connection (`path_used.established.*` sum) |
+| `failures` | Redial attempts that failed, timed out, or terminated abnormally |
+| `path_used.attempted` | Attempt counts by outbound dial strategy (`direct`, `coordinated`) |
+| `path_used.established` | Success counts by established transport path (`direct`, `hole_punch`, `relay`, `coordinated`) |
+| `peers_tracked` | Disconnected peers currently tracked in the backoff table |
+| `in_flight` | Redial attempts currently executing |
 
 The `denial_breakdown` map is keyed by `ConnectDenialReason` in `snake_case`:
 
