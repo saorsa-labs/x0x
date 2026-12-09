@@ -1203,3 +1203,87 @@ fn anthropic_empty_stop_sequences_are_dropped() {
     .expect("request");
     assert_eq!(anthropic_to_chat(request).expect("chat").stop, None);
 }
+
+#[tokio::test]
+async fn v1_messages_tool_choice_maps_valid_values_and_rejects_malformed_with_400() {
+    let mock = Mock::new(1, Behaviour::Normal);
+    let (state, _dir) = state_with(Some(Arc::clone(&mock)), GateLimits::default()).await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let valid_cases = [
+        (json!({"type": "auto"}), json!("auto")),
+        (json!({"type": "any"}), json!("required")),
+        (json!({"type": "none"}), json!("none")),
+        (
+            json!({"type": "tool", "name": "get_weather"}),
+            json!({"type": "function", "function": {"name": "get_weather"}}),
+        ),
+    ];
+    for (input, expected) in &valid_cases {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": input
+        });
+        let (status, _) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "valid tool_choice {input}");
+        let recorded = mock.requests.lock().expect("requests");
+        assert_eq!(
+            recorded.last().and_then(|r| r.tool_choice.as_ref()),
+            Some(expected),
+            "mapped tool_choice for {input}"
+        );
+    }
+
+    let valid_count = mock.requests.lock().expect("requests").len();
+    assert_eq!(valid_count, valid_cases.len());
+
+    let invalid_cases = [
+        json!({"type": "tool"}),
+        json!({"type": "tool", "name": ""}),
+        json!({"type": "tool", "name": "   "}),
+        json!({"type": "tool", "name": 123}),
+        json!({"type": "tool", "name": null}),
+        json!({"type": "unknown"}),
+        json!({}),
+        json!({"type": 42}),
+        json!("auto"),
+        json!(123),
+        json!(["auto"]),
+        json!(true),
+    ];
+    for bad in invalid_cases {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": bad
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "malformed tool_choice {bad} must return 400"
+        );
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    }
+
+    assert_eq!(
+        mock.requests.lock().expect("requests").len(),
+        valid_count,
+        "malformed tool_choice requests must never reach the backend"
+    );
+}
