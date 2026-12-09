@@ -962,6 +962,9 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
 /// The terminal code of an obligation whose recipient is blocked.
 pub(in crate::server) const RECIPIENT_BLOCKED: &str = "recipient_blocked";
 
+/// The terminal code of an obligation whose harness recipient was removed.
+pub(in crate::server) const RECIPIENT_REMOVED: &str = "recipient_removed";
+
 /// Errors after which the worker keeps the obligation and tries again.
 pub(in crate::server) fn is_retryable(error: &DmError) -> bool {
     matches!(
