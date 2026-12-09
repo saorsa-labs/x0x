@@ -1,7 +1,35 @@
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 /// Closed allowlist of bare harness executable names.
 pub const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
+
+/// Per-harness security profile governing cross-user headless wakes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForeignWakeProfile {
+    #[default]
+    Off,
+    TextOnly,
+}
+
+impl ForeignWakeProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::TextOnly => "text_only",
+        }
+    }
+
+    pub fn parse_cli(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "text-only" | "text_only" => Some(Self::TextOnly),
+            _ => None,
+        }
+    }
+}
 
 /// Returns whether `bin` is in [`ALLOWED_HARNESS_BINS`].
 pub fn validate_harness_bin(bin: &str) -> bool {
@@ -161,5 +189,40 @@ mod tests {
         assert!(!is_executable_file(&dir.join("missing")));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn foreign_wake_profile_defaults_to_off_and_roundtrips() {
+        assert_eq!(ForeignWakeProfile::default(), ForeignWakeProfile::Off);
+        assert_eq!(
+            serde_json::to_string(&ForeignWakeProfile::Off).unwrap(),
+            "\"off\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ForeignWakeProfile::TextOnly).unwrap(),
+            "\"text_only\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ForeignWakeProfile>("\"off\"").unwrap(),
+            ForeignWakeProfile::Off
+        );
+        assert_eq!(
+            serde_json::from_str::<ForeignWakeProfile>("\"text_only\"").unwrap(),
+            ForeignWakeProfile::TextOnly
+        );
+        assert!(serde_json::from_str::<ForeignWakeProfile>("\"full\"").is_err());
+        assert_eq!(
+            ForeignWakeProfile::parse_cli("off"),
+            Some(ForeignWakeProfile::Off)
+        );
+        assert_eq!(
+            ForeignWakeProfile::parse_cli("text-only"),
+            Some(ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(
+            ForeignWakeProfile::parse_cli("text_only"),
+            Some(ForeignWakeProfile::TextOnly)
+        );
+        assert_eq!(ForeignWakeProfile::parse_cli("invalid"), None);
     }
 }

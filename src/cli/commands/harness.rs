@@ -15,7 +15,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{build_http_client, DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
@@ -562,6 +562,7 @@ pub async fn enrol(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
 ) -> Result<()> {
     enrol_inner(
@@ -575,6 +576,7 @@ pub async fn enrol(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         extra_scopes,
         bin_path.is_none(),
     )
@@ -593,6 +595,7 @@ async fn enrol_inner(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     allow_drop_bin_path: bool,
 ) -> Result<()> {
@@ -733,6 +736,7 @@ async fn enrol_inner(
         "cwd": cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
+        "foreign_wake_profile": foreign_wake_profile,
     });
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
@@ -775,7 +779,7 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, existing_bin_path) = client
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -784,15 +788,22 @@ pub async fn renew(
                 arr.iter()
                     .find(|h| h["label"].as_str() == Some(label))
                     .map(|h| {
+                        let profile = h
+                            .get("foreign_wake_profile")
+                            .and_then(|p| {
+                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                            })
+                            .unwrap_or_default();
                         (
                             h["auto_wake"].as_bool().unwrap_or(false),
                             h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                            profile,
                             h["bin_path"].as_str().map(str::to_string),
                         )
                     })
             })
         })
-        .unwrap_or((false, false, None));
+        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
@@ -807,6 +818,7 @@ pub async fn renew(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         &prev.scopes,
         true,
     )
@@ -816,6 +828,34 @@ pub async fn renew(
             .delete(&format!("/owner/riders/{}", prev.token_id))
             .await;
     }
+    Ok(())
+}
+
+/// `x0x harness foreign-wake <label> <text-only|off>` — update a harness's foreign wake profile.
+pub async fn foreign_wake(
+    client: &DaemonClient,
+    label: &str,
+    profile: ForeignWakeProfile,
+) -> Result<()> {
+    validate_label(label)?;
+    let listed = client.get("/owner/harnesses").await?;
+    let mut entry = listed["harnesses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|h| h["label"].as_str() == Some(label)))
+        .cloned()
+        .with_context(|| format!("unknown harness label {label:?}"))?;
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("last_wake_error");
+        obj.insert(
+            "foreign_wake_profile".to_string(),
+            serde_json::to_value(profile)?,
+        );
+    }
+    let resp = client
+        .post("/owner/harnesses", &entry)
+        .await
+        .context("POST /owner/harnesses failed")?;
+    crate::cli::print_value(client.format(), &resp);
     Ok(())
 }
 
