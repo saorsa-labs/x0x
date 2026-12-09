@@ -412,7 +412,7 @@ async fn run_daemon() -> anyhow::Result<()> {
     // Held for the rest of `main` (issue #600): dropping the guard stops the
     // non-blocking stdout writer thread and silently discards every later log
     // line. Named (not `_`) so it is not dropped at the end of this statement.
-    let _log_guard = init_logging(&config.log_level, &config.log_format)?;
+    let _log_guard = init_logging(&config.log_level, &config.log_format, &config.data_dir)?;
     // N7: config findings are emitted only now, once a subscriber exists.
     // Before this they were logged inside `load_config`, ahead of
     // `init_logging`, and so were silently dropped.
@@ -828,6 +828,118 @@ fn log_ansi_enabled(stdout_is_terminal: bool, no_color: bool) -> bool {
     stdout_is_terminal && !no_color
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogSinkSelection {
+    Explicit(PathBuf),
+    Default(PathBuf),
+    StdoutOnly,
+}
+
+impl LogSinkSelection {
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Explicit(_) => "explicit",
+            Self::Default(_) => "default",
+            Self::StdoutOnly => "stdout",
+        }
+    }
+
+    fn dir(&self) -> Option<&Path> {
+        match self {
+            Self::Explicit(dir) | Self::Default(dir) => Some(dir.as_path()),
+            Self::StdoutOnly => None,
+        }
+    }
+}
+
+fn resolve_log_sink(
+    explicit_log_dir: Option<&std::ffi::OsStr>,
+    data_dir: &Path,
+    stdout_is_null: bool,
+    journal_stream_set: bool,
+) -> LogSinkSelection {
+    if let Some(dir) = explicit_log_dir.filter(|v| !v.is_empty()) {
+        return LogSinkSelection::Explicit(PathBuf::from(dir));
+    }
+    if stdout_is_null && !journal_stream_set {
+        return LogSinkSelection::Default(data_dir.join("logs"));
+    }
+    LogSinkSelection::StdoutOnly
+}
+
+#[cfg(unix)]
+fn open_log_dir_parent(dir: &Path) -> Option<std::fs::File> {
+    match std::fs::File::open(dir) {
+        Ok(parent) => Some(parent),
+        Err(error) => {
+            eprintln!(
+                "x0xd: log directory {} open warning: {error}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+fn open_file_sink(
+    selection: &LogSinkSelection,
+    rotate_bytes: u64,
+) -> std::io::Result<Option<(PathBuf, log_flush::LogWriter, log_flush::LogGuard)>> {
+    match selection {
+        LogSinkSelection::StdoutOnly => Ok(None),
+        LogSinkSelection::Explicit(dir) => {
+            #[cfg(unix)]
+            log_flush::prepare_log_dir(
+                dir,
+                |path| std::fs::File::open(path)?.sync_all(),
+                |path, error| {
+                    eprintln!(
+                        "x0xd: log directory {} sync warning: {error}",
+                        path.display()
+                    );
+                },
+            )?;
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join(format!("x0xd-{}.log", std::process::id()));
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)?;
+            #[cfg(unix)]
+            let parent = open_log_dir_parent(dir);
+            #[cfg(not(unix))]
+            let parent = None;
+            let (writer, guard) = log_flush::acknowledged_file(file, parent)?;
+            Ok(Some((path, writer, guard)))
+        }
+        LogSinkSelection::Default(dir) => {
+            #[cfg(unix)]
+            log_flush::prepare_private_log_dir(
+                dir,
+                |path| std::fs::File::open(path)?.sync_all(),
+                |path, error| {
+                    eprintln!(
+                        "x0xd: log directory {} sync warning: {error}",
+                        path.display()
+                    );
+                },
+            )?;
+            #[cfg(not(unix))]
+            std::fs::create_dir_all(dir)?;
+            let path = dir.join(log_flush::DEFAULT_LOG_FILE_NAME);
+            let file = log_flush::open_default_log_file(&path)?;
+            #[cfg(unix)]
+            let parent = open_log_dir_parent(dir);
+            #[cfg(not(unix))]
+            let parent = None;
+            let (writer, guard) =
+                log_flush::acknowledged_rotating_file(path.clone(), file, parent, rotate_bytes)?;
+            Ok(Some((path, writer, guard)))
+        }
+    }
+}
+
 /// Initialize structured logging.
 ///
 /// Filter resolution order:
@@ -838,7 +950,7 @@ fn log_ansi_enabled(stdout_is_terminal: bool, no_color: bool) -> bool {
 /// what ended up active.
 ///
 /// Keep the returned guards alive until the process stops accepting logs.
-fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
+fn init_logging(level: &str, format: &str, data_dir: &Path) -> Result<Vec<log_flush::LogGuard>> {
     use tracing_subscriber::EnvFilter;
 
     let fallback = level.to_lowercase();
@@ -862,68 +974,38 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         ),
     };
 
+    let stdout_is_terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
     // `X0X_LOG_DIR` = opt-in per-daemon log file. When set and writable, the
     // subscriber appends structured lines to `<dir>/x0xd-<pid>.log` in addition
     // to stdout. Format (json vs pretty) follows the same `format` arg; this is
     // the drop-detection substrate required by e2e_full_audit/e2e_stress.
-    let log_dir = std::env::var_os("X0X_LOG_DIR")
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty());
+    let explicit_log_dir = std::env::var_os("X0X_LOG_DIR");
+    let sink_selection = resolve_log_sink(
+        explicit_log_dir.as_deref(),
+        data_dir,
+        log_flush::stdout_is_null_device(),
+        log_flush::journal_stream_active(),
+    );
+    let sink_kind = sink_selection.kind();
 
     let (stdout_writer, stdout_guard) = log_flush::acknowledged(std::io::stdout())?;
     let mut writers = vec![stdout_writer.clone()];
     let mut guards = vec![stdout_guard];
-    let file_writer = log_dir.as_ref().and_then(|dir| {
-        let open = || -> std::io::Result<_> {
-            #[cfg(unix)]
-            log_flush::prepare_log_dir(
-                dir,
-                |path| std::fs::File::open(path)?.sync_all(),
-                |path, error| {
-                    eprintln!(
-                        "x0xd: log directory {} sync warning: {error}",
-                        path.display()
-                    );
-                },
-            )?;
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(dir)?;
-            let path = dir.join(format!("x0xd-{}.log", std::process::id()));
-            let file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)?;
-            #[cfg(unix)]
-            let (writer, guard) = {
-                let parent = match std::fs::File::open(dir) {
-                    Ok(parent) => Some(parent),
-                    Err(error) => {
-                        eprintln!(
-                            "x0xd: log directory {} open warning: {error}",
-                            dir.display()
-                        );
-                        None
-                    }
-                };
-                log_flush::acknowledged_file(file, parent)?
-            };
-            #[cfg(not(unix))]
-            let (writer, guard) = log_flush::acknowledged_file(file, None)?;
-            Ok((path, writer, guard))
-        };
-        match open() {
-            Ok((path, writer, guard)) => {
-                writers.push(writer.clone());
-                guards.push(guard);
-                Some((path, writer))
-            }
-            Err(error) => {
-                stdout_writer.record_setup_error(&error);
-                eprintln!("x0xd: X0X_LOG_DIR {} setup failed: {error}", dir.display());
-                None
-            }
+    let file_writer = match open_file_sink(&sink_selection, log_flush::DEFAULT_ROTATE_BYTES) {
+        Ok(Some((path, writer, guard))) => {
+            writers.push(writer.clone());
+            guards.push(guard);
+            Some((path, writer))
         }
-    });
+        Ok(None) => None,
+        Err(error) => {
+            stdout_writer.record_setup_error(&error);
+            if let Some(dir) = sink_selection.dir() {
+                eprintln!("x0xd: log sink {} setup failed: {error}", dir.display());
+            }
+            None
+        }
+    };
 
     let file_path_for_log = file_writer.as_ref().map(|(p, _)| p.display().to_string());
 
@@ -943,10 +1025,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
     // #1036: ANSI colour codes only when stdout is an interactive terminal.
     // Under systemd/journald (and in log files) escape sequences are noise
     // that inflates syslog and breaks grep.
-    let stdout_ansi = log_ansi_enabled(
-        std::io::IsTerminal::is_terminal(&std::io::stdout()),
-        std::env::var_os("NO_COLOR").is_some(),
-    );
+    let stdout_ansi = log_ansi_enabled(stdout_is_terminal, std::env::var_os("NO_COLOR").is_some());
 
     let stdout_layer: Box<dyn tracing_subscriber::Layer<_> + Send + Sync + 'static> =
         if format == "json" {
@@ -1004,6 +1083,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         tracing::info!(
             target: "x0x::startup",
             source = %source,
+            sink = sink_kind,
             log_file = %path,
             "tracing subscriber initialised (file sink active)"
         );
@@ -1011,6 +1091,7 @@ fn init_logging(level: &str, format: &str) -> Result<Vec<log_flush::LogGuard>> {
         tracing::info!(
             target: "x0x::startup",
             source = %source,
+            sink = "stdout",
             "tracing subscriber initialised"
         );
     }
@@ -1368,5 +1449,169 @@ mod tests {
             message.contains("loopback"),
             "refused for the wrong reason: {message}"
         );
+    }
+
+    #[test]
+    fn default_log_sink_activates_only_for_null_stdout_without_journal_stream_and_explicit_wins() {
+        let data_dir = Path::new("/var/lib/x0x");
+        assert_eq!(
+            resolve_log_sink(None, data_dir, true, false),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(Some(std::ffi::OsStr::new("")), data_dir, true, false),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, true, true),
+            LogSinkSelection::StdoutOnly
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, false),
+            LogSinkSelection::StdoutOnly
+        );
+        assert_eq!(
+            resolve_log_sink(None, data_dir, false, true),
+            LogSinkSelection::StdoutOnly
+        );
+        let explicit = std::ffi::OsStr::new("/custom/logs");
+        for (is_null, journal) in [(true, false), (true, true), (false, false), (false, true)] {
+            assert_eq!(
+                resolve_log_sink(Some(explicit), data_dir, is_null, journal),
+                LogSinkSelection::Explicit(PathBuf::from("/custom/logs"))
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_null_pipe_socket_and_regular_file_sink_selection() {
+        let data_dir = Path::new("/var/lib/x0x");
+
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert_eq!(
+            resolve_log_sink(
+                None,
+                data_dir,
+                log_flush::fd_is_null_device(&dev_null),
+                false
+            ),
+            LogSinkSelection::Default(data_dir.join("logs"))
+        );
+        assert_eq!(
+            resolve_log_sink(
+                None,
+                data_dir,
+                log_flush::fd_is_null_device(&dev_null),
+                true
+            ),
+            LogSinkSelection::StdoutOnly
+        );
+
+        let (_pipe_r, pipe_w) = std::io::pipe().expect("pipe");
+        assert_eq!(
+            resolve_log_sink(None, data_dir, log_flush::fd_is_null_device(&pipe_w), false),
+            LogSinkSelection::StdoutOnly
+        );
+
+        let (sock_a, _sock_b) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        assert_eq!(
+            resolve_log_sink(None, data_dir, log_flush::fd_is_null_device(&sock_a), false),
+            LogSinkSelection::StdoutOnly
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = std::fs::File::create(dir.path().join("stdout.log")).expect("regular file");
+        assert_eq!(
+            resolve_log_sink(
+                None,
+                data_dir,
+                log_flush::fd_is_null_device(&regular),
+                false
+            ),
+            LogSinkSelection::StdoutOnly
+        );
+    }
+
+    #[test]
+    fn default_sink_is_bounded_across_restarts_and_explicit_is_unbounded() {
+        use std::io::Write as _;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let default_dir = dir.path().join("logs");
+
+        for run in 0..2 {
+            let (path, mut writer, mut guard) =
+                open_file_sink(&LogSinkSelection::Default(default_dir.clone()), 32)
+                    .expect("open default sink")
+                    .expect("default sink active");
+            assert_eq!(path, default_dir.join("x0xd.log"));
+            writer
+                .write_all(format!("run-{run}-first-aaaaaaaa\n").as_bytes())
+                .expect("write 1");
+            writer
+                .write_all(format!("run-{run}-second-bbbbbbb\n").as_bytes())
+                .expect("write 2");
+            guard
+                .shutdown_until(Instant::now() + Duration::from_secs(5))
+                .expect("shutdown");
+        }
+
+        let mut default_names: Vec<String> = std::fs::read_dir(&default_dir)
+            .expect("read default dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        default_names.sort();
+        assert_eq!(default_names, vec!["x0xd.log", "x0xd.log.1"]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&default_dir)
+                    .expect("dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            for name in &default_names {
+                assert_eq!(
+                    std::fs::metadata(default_dir.join(name))
+                        .expect("file meta")
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600
+                );
+            }
+        }
+
+        let explicit_dir = dir.path().join("explicit");
+        let (explicit_path, mut writer, mut guard) =
+            open_file_sink(&LogSinkSelection::Explicit(explicit_dir.clone()), 32)
+                .expect("open explicit sink")
+                .expect("explicit sink active");
+        let expected_name = format!("x0xd-{}.log", std::process::id());
+        assert_eq!(explicit_path, explicit_dir.join(&expected_name));
+        for i in 0..5 {
+            writer
+                .write_all(format!("audit-line-{i}-payload-xxxxxxxx\n").as_bytes())
+                .expect("write audit line");
+        }
+        guard
+            .shutdown_until(Instant::now() + Duration::from_secs(5))
+            .expect("shutdown explicit");
+
+        let explicit_names: Vec<String> = std::fs::read_dir(&explicit_dir)
+            .expect("read explicit dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(explicit_names, vec![expected_name]);
+        let contents = std::fs::read_to_string(&explicit_path).expect("read explicit log");
+        for i in 0..5 {
+            assert!(contents.contains(&format!("audit-line-{i}-payload-xxxxxxxx")));
+        }
     }
 }
