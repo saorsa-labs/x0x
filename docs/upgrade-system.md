@@ -1430,8 +1430,9 @@ cancellation or a port release is never proof of flush (ADR 0094 §4).
 The flush budget is fixed at 30 seconds on the suspend-inclusive clock
 (engineer ruling, 23 Oct 2026). It is an internal constant, not
 configuration; only tests override it. Alongside that budget, the flush
-tracks awake time (`Instant`) and its current phase (`wait_shutdown`,
-`sync_tree <root>` with the count of entries synced so far, or `flush_logs`).
+tracks awake time (`Instant`) and its current phase (`prepare`, `hook`,
+`wait_shutdown`, `sync_tree <root>` with the count of entries synced so far,
+`flush_logs`, or `write_receipt`).
 An overrun error starts with `shutdown flush exceeded its fixed deadline`
 and appends one line naming the phase, awake seconds, and suspended seconds
 (`boot_elapsed - awake_elapsed`, saturating), with the `: host suspended`

@@ -265,11 +265,14 @@ impl Budget {
 
 /// The original transaction budget, including time spent suspended.
 pub(crate) struct Deadline {
-    pub(crate) instant: Instant,
     budget: Budget,
     cancelled: Arc<Mutex<bool>>,
 }
 impl Deadline {
+    pub(crate) fn instant(&self) -> Instant {
+        self.budget.instant
+    }
+
     pub(crate) fn check(&self) -> io::Result<()> {
         self.budget.check()
     }
@@ -316,7 +319,6 @@ impl Deadline {
             None,
         );
         Ok(Self {
-            instant: budget.instant,
             budget,
             cancelled: Arc::new(Mutex::new(false)),
         })
@@ -334,7 +336,6 @@ impl Deadline {
             Some(clock_fn),
         );
         Ok(Self {
-            instant: budget.instant,
             budget,
             cancelled: Arc::new(Mutex::new(false)),
         })
@@ -359,7 +360,6 @@ impl Deadline {
             None,
         );
         Ok(Self {
-            instant: budget.instant,
             budget,
             cancelled: Arc::new(Mutex::new(false)),
         })
@@ -1157,6 +1157,19 @@ impl Drop for KeepAwake {
     }
 }
 
+#[cfg(all(target_os = "macos", test))]
+fn arm_keep_awake(override_bin: Option<&str>, pid: u32) -> KeepAwake {
+    match override_bin {
+        Some(program) => KeepAwake::arm_with(program, pid),
+        None => KeepAwake::arm(pid),
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), test))]
+fn arm_keep_awake(override_bin: Option<&str>, pid: u32) -> Option<KeepAwake> {
+    override_bin.map(|program| KeepAwake::arm_with(program, pid))
+}
+
 #[cfg(test)]
 #[derive(Default)]
 struct TestOverrides {
@@ -1287,19 +1300,7 @@ fn acknowledge_inner(
     #[cfg(all(target_os = "macos", not(test)))]
     let _keep_awake = KeepAwake::arm(std::process::id());
     #[cfg(test)]
-    let _keep_awake = match overrides.caffeinate_bin.as_deref() {
-        Some(program) => Some(KeepAwake::arm_with(program, std::process::id())),
-        None => {
-            #[cfg(target_os = "macos")]
-            {
-                Some(KeepAwake::arm(std::process::id()))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                None
-            }
-        }
-    };
+    let _keep_awake = arm_keep_awake(overrides.caffeinate_bin.as_deref(), std::process::id());
     let root = entry.root.clone();
     let budget = Budget::new(
         started_at,
@@ -1336,7 +1337,6 @@ fn acknowledge_inner(
             let mut record = record;
             let stopped = worker_stopped;
             let hook_deadline = Deadline {
-                instant: worker_budget.instant,
                 budget: worker_budget.clone(),
                 cancelled: worker_cancelled,
             };

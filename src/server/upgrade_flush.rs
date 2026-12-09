@@ -129,30 +129,18 @@ impl FlushOwner {
                 // cancellation lock. A timed-out refusal cannot stop later.
                 deadline.commit_stop(stopped)?;
                 stop();
-                deadline.set_phase(shutdown_flush::FlushPhase::WaitShutdown);
-                match receive
-                    .lock()
-                    .map_err(|_| io::Error::other("shutdown acknowledgement poisoned"))?
-                    .recv_timeout(deadline.instant.saturating_duration_since(Instant::now()))
                 {
-                    Ok(result) => result?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        deadline.check()?;
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "timed out waiting for shutdown acknowledgement",
-                        ));
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        return Err(io::Error::other("shutdown acknowledgement disconnected"));
-                    }
+                    let receive = receive
+                        .lock()
+                        .map_err(|_| io::Error::other("shutdown acknowledgement poisoned"))?;
+                    wait_shutdown(&receive, &deadline)?;
                 }
                 for root in &roots {
                     sync_tree(root, &deadline)?;
                 }
                 deadline.check()?;
                 deadline.set_phase(shutdown_flush::FlushPhase::FlushLogs);
-                if let Err(error) = log_flush::flush_captured(&hook_logs, deadline.instant) {
+                if let Err(error) = log_flush::flush_captured(&hook_logs, deadline.instant()) {
                     if error.kind() == io::ErrorKind::TimedOut {
                         deadline.check()?;
                     }
@@ -731,6 +719,38 @@ fn restore_arm(
     ));
     std::fs::rename(&journal_path, &archive)?;
     journal::open_for_sync(root, true)?.sync_all()
+}
+
+fn wait_shutdown(
+    receive: &mpsc::Receiver<io::Result<()>>,
+    deadline: &shutdown_flush::Deadline,
+) -> io::Result<()> {
+    wait_shutdown_with(receive, deadline, &mut mpsc::Receiver::recv_timeout)
+}
+
+fn wait_shutdown_with(
+    receive: &mpsc::Receiver<io::Result<()>>,
+    deadline: &shutdown_flush::Deadline,
+    recv: &mut impl FnMut(
+        &mpsc::Receiver<io::Result<()>>,
+        Duration,
+    ) -> Result<io::Result<()>, mpsc::RecvTimeoutError>,
+) -> io::Result<()> {
+    deadline.set_phase(shutdown_flush::FlushPhase::WaitShutdown);
+    loop {
+        deadline.check()?;
+        let remaining = deadline
+            .instant()
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        match recv(receive, remaining) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("shutdown acknowledgement disconnected"));
+            }
+        }
+    }
 }
 
 fn sync_tree(path: &Path, deadline: &shutdown_flush::Deadline) -> io::Result<()> {
@@ -1803,5 +1823,56 @@ mod prepare_round_trip {
             .expect("preflight accepts held instance.lock");
         let deadline = shutdown_flush::Deadline::preflight().expect("deadline");
         sync_tree(&root, &deadline).expect("flush sync accepts held instance.lock");
+    }
+}
+
+#[cfg(test)]
+mod wait_shutdown_regressions {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn early_recv_timeout_loops_until_ack_or_budget_overrun() {
+        let boot_ms = Arc::new(AtomicU64::new(10_000));
+        let clock_ms = Arc::clone(&boot_ms);
+        let deadline = shutdown_flush::Deadline::for_test_with_clock(
+            Duration::from_secs(30),
+            Arc::new(move || Ok(("test-boot".to_string(), clock_ms.load(Ordering::SeqCst)))),
+        )
+        .expect("deadline");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0usize;
+        wait_shutdown_with(&rx, &deadline, &mut |receiver, timeout| {
+            polls += 1;
+            assert!(timeout <= Duration::from_millis(50));
+            if polls == 1 {
+                return Err(mpsc::RecvTimeoutError::Timeout);
+            }
+            tx.try_send(Ok(())).expect("send ack");
+            receiver.recv_timeout(timeout)
+        })
+        .expect("early recv timeout must loop until shutdown ack arrives");
+        assert_eq!(polls, 2);
+
+        let (_tx, rx) = mpsc::sync_channel(1);
+        let mut polls = 0usize;
+        let error = wait_shutdown_with(&rx, &deadline, &mut |_, _| {
+            polls += 1;
+            if polls == 2 {
+                boot_ms.fetch_add(251_400, Ordering::SeqCst);
+            }
+            Err(mpsc::RecvTimeoutError::Timeout)
+        })
+        .expect_err("overrun after looping must fail through budget check");
+        assert_eq!(polls, 2);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(shutdown_flush::host_suspended(&error), "{error}");
+        let text = error.to_string();
+        assert!(
+            text.starts_with(shutdown_flush::DEADLINE_EXCEEDED),
+            "{text}"
+        );
+        assert!(text.contains("phase wait_shutdown"), "{text}");
+        assert!(text.contains("suspended 251."), "{text}");
     }
 }
