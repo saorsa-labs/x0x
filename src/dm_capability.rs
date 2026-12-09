@@ -1319,6 +1319,14 @@ impl CapabilityStore {
             .unwrap_or_default()
     }
 
+    #[must_use]
+    pub(crate) fn agent_ids(&self) -> Vec<AgentId> {
+        self.inner
+            .lock()
+            .map(|g| g.adverts.keys().copied().map(AgentId).collect())
+            .unwrap_or_default()
+    }
+
     /// True if empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0

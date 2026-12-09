@@ -29,8 +29,8 @@
 //! revoked contact ends the obligation as `failed` (`recipient_blocked`).
 //!
 //! The retry schedule runs on a monotonic clock in memory; only the
-//! deadline and `first_seen_ms` use the wall clock. At load every held
-//! obligation is due at once.
+//! deadline and `first_seen_ms` use the wall clock. At load held
+//! obligations are spread deterministically over 0–30 s.
 //!
 //! The sidecar holds the payloads unsealed (base64), written with
 //! owner-only permissions (0600) like the daemon's other sidecars.
@@ -62,8 +62,48 @@ pub(in crate::server) const DIRECT_SEND_OUTBOX_CAPS: OutboxCaps = OutboxCaps {
     total_bytes: 32 * 1024 * 1024,
 };
 
-/// Retry offsets (seconds) after a retryable failure; the last repeats.
-pub(in crate::server) const DIRECT_SEND_RETRY_SECS: &[u64] = &[2, 5, 10, 30, 60];
+pub(in crate::server) const DIRECT_SEND_RETRY_SECS: &[u64] = &[2, 5, 15, 45, 120, 300, 900, 1800];
+
+pub(in crate::server) const DIRECT_SEND_OFFLINE_PROBE_MS: u64 = 1_800_000;
+
+pub(in crate::server) const DIRECT_SEND_RESTART_SPREAD_MS: u64 = 30_000;
+
+pub(in crate::server) fn retry_delay_ms(request_id: &[u8; 16], retry_count: u32) -> u64 {
+    let base_ms = crate::storage::outbox::retry_delay_secs(DIRECT_SEND_RETRY_SECS, retry_count)
+        .saturating_mul(1000);
+    let min_ms = base_ms.saturating_mul(80) / 100;
+    let max_ms = base_ms.saturating_mul(120) / 100;
+    let span = max_ms.saturating_sub(min_ms);
+    if span == 0 {
+        return min_ms;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"x0x-outbox-retry-jitter-v1");
+    hasher.update(request_id);
+    hasher.update(&retry_count.to_le_bytes());
+    let hash = hasher.finalize();
+    let raw = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    min_ms.saturating_add(raw % span.saturating_add(1))
+}
+
+fn schedule_next_retry_at_ms(now: DirectSendNow, deliver_until_ms: u64, delay_ms: u64) -> u64 {
+    let remaining_ms = deliver_until_ms.saturating_sub(now.wall_ms);
+    now.mono_ms.saturating_add(delay_ms.min(remaining_ms))
+}
+
+pub(in crate::server) fn restart_spread_ms(request_id: &str) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"x0x-outbox-restart-spread-v1");
+    hasher.update(request_id.as_bytes());
+    let hash = hasher.finalize();
+    let raw = u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap_or([0; 8]));
+    raw % DIRECT_SEND_RESTART_SPREAD_MS.saturating_add(1)
+}
+
+/// Matches the `DmError::PeerLikelyOffline` code in `routes::direct::dm_error_status_code`.
+const PEER_LIKELY_OFFLINE_CODE: &str = "peer_likely_offline";
+
+const DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT: usize = 32;
 
 /// How often the worker runs a pass.
 pub(in crate::server) const DIRECT_SEND_TICK: Duration = Duration::from_secs(2);
@@ -180,10 +220,11 @@ pub(in crate::server) struct DirectSendObligation {
     pub(in crate::server) deliver_until_ms: u64,
     /// Unix ms when the obligation was accepted.
     pub(in crate::server) first_seen_ms: u64,
-    /// Attempts completed so far.
+    /// Backoff steps taken so far (failed attempts and offline-gated skips).
     pub(in crate::server) retry_count: u32,
     /// When the next attempt is due, in ms of this process's monotonic
-    /// clock ([`DirectSendNow::mono_ms`]). Reset to 0 (due) at load.
+    /// clock ([`DirectSendNow::mono_ms`]). Spread deterministically over
+    /// `0..=DIRECT_SEND_RESTART_SPREAD_MS` from load time at startup.
     pub(in crate::server) next_retry_at_ms: u64,
     /// The route error code of the last failed attempt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -729,6 +770,19 @@ pub(in crate::server) trait DirectSendTransport: Send + Sync {
     /// as the route checks it at accept.
     fn recipient_blocked(&self, recipient: AgentId) -> TransportFuture<'_, bool>;
 
+    fn likely_offline(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
+    fn agents_on_machine(
+        &self,
+        _machine: MachineId,
+        _held: &HashSet<AgentId>,
+        _limit: usize,
+    ) -> TransportFuture<'_, Vec<AgentId>> {
+        Box::pin(async { Vec::new() })
+    }
+
     /// Send `payload` to `recipient` once with `config`, taking no longer
     /// than `budget`.
     fn send(
@@ -752,6 +806,35 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
             let contacts = self.0.contacts.read().await;
             contacts.trust_level(&recipient) == crate::contacts::TrustLevel::Blocked
                 || contacts.is_revoked(&recipient)
+        })
+    }
+
+    fn likely_offline(&self, recipient: AgentId) -> TransportFuture<'_, bool> {
+        Box::pin(async move {
+            self.0
+                .agent
+                .dm_peer_likely_offline(&recipient)
+                .await
+                .is_some()
+        })
+    }
+
+    fn agents_on_machine(
+        &self,
+        machine: MachineId,
+        held: &HashSet<AgentId>,
+        limit: usize,
+    ) -> TransportFuture<'_, Vec<AgentId>> {
+        let mut candidates: Vec<AgentId> = held.iter().copied().collect();
+        candidates.sort_by_key(|a| a.0);
+        Box::pin(async move {
+            let bindings = self.0.agent.authenticated_machine_bindings();
+            let cache = bindings.read().await;
+            candidates
+                .into_iter()
+                .filter(|agent| cache.peek(agent).is_some_and(|b| b.machine_id == machine))
+                .take(limit)
+                .collect()
         })
     }
 
@@ -866,6 +949,12 @@ type Outcome = ([u8; 16], DirectSendTerminal, [u8; 32]);
 /// the digest of the bytes it is about.
 type UnwrittenOutcomes = HashMap<[u8; 16], (DirectSendTerminal, [u8; 32])>;
 
+#[derive(Debug, Clone, Copy)]
+struct UnresponsiveState {
+    gate_ms: u64,
+    probe_retries: u32,
+}
+
 /// The durable send outbox: the store, its sidecar path, the locks and
 /// the terminal-outcome ledger.
 ///
@@ -894,8 +983,11 @@ pub(in crate::server) struct DirectSendOutbox {
     /// attempt for those bytes. In memory only: after a restart the send is
     /// decided again.
     unwritten: std::sync::Mutex<UnwrittenOutcomes>,
-    /// Recipient (64 hex) to the monotonic ms of its latest advert nudge.
+    /// Recipient (64 hex) to the monotonic ms of its latest wake nudge.
     nudged: std::sync::Mutex<HashMap<String, u64>>,
+    unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
+    last_real_attempt: std::sync::Mutex<HashMap<String, u64>>,
+    woken: std::sync::Mutex<HashSet<String>>,
 }
 
 impl DirectSendOutbox {
@@ -914,6 +1006,9 @@ impl DirectSendOutbox {
             in_flight: std::sync::Mutex::new(HashMap::new()),
             unwritten: std::sync::Mutex::new(HashMap::new()),
             nudged: std::sync::Mutex::new(HashMap::new()),
+            unresponsive: std::sync::Mutex::new(HashMap::new()),
+            last_real_attempt: std::sync::Mutex::new(HashMap::new()),
+            woken: std::sync::Mutex::new(HashSet::new()),
         }
     }
 
@@ -925,6 +1020,24 @@ impl DirectSendOutbox {
 
     fn nudged(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
         self.nudged
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn unresponsive(&self) -> std::sync::MutexGuard<'_, HashMap<String, UnresponsiveState>> {
+        self.unresponsive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn last_real_attempt(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+        self.last_real_attempt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn woken(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.woken
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1038,18 +1151,31 @@ impl DirectSendOutbox {
         .await
     }
 
+    #[cfg(test)]
+    pub(in crate::server) async fn load(&self, aside_stamp_ms: u64) -> Result<(), String> {
+        self.load_at(DirectSendNow {
+            wall_ms: aside_stamp_ms,
+            mono_ms: 0,
+        })
+        .await
+    }
+
     /// Load the sidecars at boot. Missing means empty; a bad file is moved
     /// aside, that part starts empty, and the error is returned (the daemon
-    /// still starts). Every loaded obligation is due at once: the persisted
-    /// schedule belongs to the previous process's monotonic clock. An
-    /// obligation that also has an outcome is removed: the outcome was
-    /// written first, so the removal is what a crash interrupted.
-    pub(in crate::server) async fn load(&self, aside_stamp_ms: u64) -> Result<(), String> {
-        let loaded = self.outbox().load(aside_stamp_ms).await;
+    /// still starts). Persisted retry times belong to the previous process's
+    /// monotonic clock, so loaded obligations are spread deterministically
+    /// over `0..=DIRECT_SEND_RESTART_SPREAD_MS` from `now.mono_ms` (capped at
+    /// `deliver_until_ms`). An obligation that also has an outcome is removed:
+    /// the outcome was written first, so the removal is what a crash
+    /// interrupted.
+    pub(in crate::server) async fn load_at(&self, now: DirectSendNow) -> Result<(), String> {
+        let loaded = self.outbox().load(now.wall_ms).await;
         for obligation in self.entries.write().await.values_mut().flatten() {
-            obligation.next_retry_at_ms = 0;
+            let spread = restart_spread_ms(&obligation.request_id);
+            obligation.next_retry_at_ms =
+                schedule_next_retry_at_ms(now, obligation.deliver_until_ms, spread);
         }
-        let outcomes = self.load_outcomes(aside_stamp_ms).await;
+        let outcomes = self.load_outcomes(now.wall_ms).await;
         let held: Vec<DirectSendObligation> = self
             .entries
             .read()
@@ -1077,6 +1203,25 @@ impl DirectSendOutbox {
             );
             self.remove(finished).await
         };
+        {
+            let entries = self.entries.read().await;
+            let mut unresponsive = self.unresponsive();
+            unresponsive.clear();
+            for (recipient, list) in entries.iter() {
+                let max_retries = list.iter().map(|o| o.retry_count).max().unwrap_or(0);
+                if max_retries > 0 {
+                    unresponsive.insert(
+                        recipient.clone(),
+                        UnresponsiveState {
+                            gate_ms: 0,
+                            probe_retries: max_retries,
+                        },
+                    );
+                }
+            }
+        }
+        self.last_real_attempt().clear();
+        self.woken().clear();
         let errors: Vec<String> = [loaded, outcomes, reconciled]
             .into_iter()
             .filter_map(Result::err)
@@ -1170,6 +1315,7 @@ impl DirectSendOutbox {
                 // The outcome is durable; the next pass or load removes it.
                 tracing::error!("#1109: late ACK recorded, removal failed: {e}");
             }
+            self.mark_recipient_responsive(&sender_hex, 0).await;
             tracing::info!(
                 request_id = %hex::encode(request_id),
                 "#1109: a late durable ACK settled a queued direct send"
@@ -1181,7 +1327,10 @@ impl DirectSendOutbox {
             Some((outcome, digest)) if !outcome.delivered() && digest == attempted => {
                 let late = vec![(*request_id, DirectSendTerminal::DeliveredLate, digest)];
                 match self.record_terminal(late).await {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        self.mark_recipient_responsive(&sender_hex, 0).await;
+                        true
+                    }
                     Err(e) => {
                         tracing::error!("#1109: failed to record a late ACK: {e}");
                         false
@@ -1192,10 +1341,42 @@ impl DirectSendOutbox {
         }
     }
 
-    /// #1109 S2: `recipient`'s durable-capable advert arrived. Its held
-    /// obligations become due at `now` (in memory; the retry count is
-    /// unchanged). Returns whether any matched. A recipient nudged less
-    /// than [`DIRECT_SEND_NUDGE_MIN_MS`] ago is not nudged again.
+    async fn mark_recipient_responsive(&self, recipient_hex: &str, due_mono_ms: u64) {
+        self.unresponsive().remove(recipient_hex);
+        self.woken().remove(recipient_hex);
+        if let Some(list) = self.entries.write().await.get_mut(recipient_hex) {
+            for obligation in list.iter_mut() {
+                obligation.retry_count = 0;
+                obligation.next_retry_at_ms = obligation.next_retry_at_ms.min(due_mono_ms);
+            }
+        }
+    }
+
+    pub(in crate::server) async fn has_held_for(&self, recipient: &AgentId) -> bool {
+        let recipient_hex = hex::encode(recipient.as_bytes());
+        self.entries
+            .read()
+            .await
+            .get(&recipient_hex)
+            .is_some_and(|list| !list.is_empty())
+    }
+
+    pub(in crate::server) async fn held_recipients(&self) -> HashSet<AgentId> {
+        self.entries
+            .read()
+            .await
+            .iter()
+            .filter(|(_, list)| !list.is_empty())
+            .filter_map(|(hex_id, _)| crate::server::parse_agent_id_hex(hex_id).ok())
+            .collect()
+    }
+
+    /// #1109 S2 / D20 G1: a wake (`Advert`, `PeerConnected`, or `AgentOnline`)
+    /// arrived for `recipient`. Its held obligations become due at `now` (in
+    /// memory; `retry_count` is unchanged), its unresponsive head-of-line
+    /// gate is lowered to `now`, and its next pass bypasses the offline gate
+    /// once. Returns whether any matched. A recipient nudged less than
+    /// [`DIRECT_SEND_NUDGE_MIN_MS`] ago is not nudged again.
     pub(in crate::server) async fn nudge_recipient(
         &self,
         recipient: &AgentId,
@@ -1215,11 +1396,20 @@ impl DirectSendOutbox {
             // Only recent nudges are kept, so the map stays small.
             nudged.retain(|_, at| nudged_recently(*at));
         }
-        let matched = self
-            .outbox()
-            .nudge(now.mono_ms, |o| o.recipient == recipient_hex)
-            .await;
+        // Keep `retry_count` on wakes: connection/presence churn while a peer
+        // keeps failing would otherwise pin backoff at step 1.
+        let mut matched = false;
+        if let Some(list) = self.entries.write().await.get_mut(&recipient_hex) {
+            for obligation in list.iter_mut() {
+                obligation.next_retry_at_ms = obligation.next_retry_at_ms.min(now.mono_ms);
+                matched = true;
+            }
+        }
         if matched {
+            if let Some(state) = self.unresponsive().get_mut(&recipient_hex) {
+                state.gate_ms = state.gate_ms.min(now.mono_ms);
+            }
+            self.woken().insert(recipient_hex.clone());
             self.nudged().insert(recipient_hex, now.mono_ms);
         }
         matched
@@ -1453,7 +1643,7 @@ impl DirectSendOutbox {
     /// Remove `entries` durably. A failure after the rename counts as
     /// removed (memory and disk hold the new set).
     async fn remove(&self, entries: Vec<DirectSendObligation>) -> Result<(), String> {
-        match self
+        let result = match self
             .outbox()
             .settle(0, &entries, &[], DIRECT_SEND_RETRY_SECS)
             .await
@@ -1467,6 +1657,136 @@ impl DirectSendOutbox {
                 Ok(())
             }
             Settled::RolledBack(e) => Err(e.to_string()),
+        };
+        if result.is_ok() {
+            self.prune_unresponsive().await;
+        }
+        result
+    }
+
+    async fn prune_unresponsive(&self) {
+        let held = self.entries.read().await;
+        self.unresponsive()
+            .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
+        self.last_real_attempt()
+            .retain(|recipient, _| held.get(recipient).is_some_and(|list| !list.is_empty()));
+        self.woken()
+            .retain(|recipient| held.get(recipient).is_some_and(|list| !list.is_empty()));
+    }
+
+    async fn settle_pass(
+        &self,
+        now: DirectSendNow,
+        resolved: &[DirectSendObligation],
+        rescheduled: &[(DirectSendObligation, Option<u64>)],
+        delivered_recipients: &HashSet<String>,
+        prev_unresponsive: &HashMap<String, UnresponsiveState>,
+    ) -> HashMap<String, UnresponsiveState> {
+        let mut newly_unresponsive: HashMap<String, UnresponsiveState> = HashMap::new();
+        let _guard = self.persist_lock.lock().await;
+        let snapshot = self.entries.read().await.clone();
+        let mut next = snapshot.clone();
+        let mut changed = false;
+
+        for entry in resolved {
+            if let Some(list) = next.get_mut(&entry.recipient) {
+                let before = list.len();
+                list.retain(|o| !o.same_entry(entry));
+                if list.len() != before {
+                    changed = true;
+                }
+            }
+        }
+
+        let mut rescheduled_ids: HashSet<String> = HashSet::with_capacity(rescheduled.len());
+        for (entry, probe_cap_ms) in rescheduled {
+            let Some(live) = next
+                .get_mut(&entry.recipient)
+                .and_then(|list| list.iter_mut().find(|o| o.same_entry(entry)))
+            else {
+                continue;
+            };
+            live.record_attempt(entry);
+            let retry_count = live.retry_count.saturating_add(1);
+            let prev_retries = prev_unresponsive
+                .get(&live.recipient)
+                .map_or(0, |s| s.probe_retries);
+            let backoff_step = prev_retries.saturating_add(1).max(retry_count);
+            let delay_ms = live
+                .request_id_bytes()
+                .map(|id| retry_delay_ms(&id, backoff_step))
+                .unwrap_or_else(|| {
+                    crate::storage::outbox::retry_delay_secs(DIRECT_SEND_RETRY_SECS, backoff_step)
+                        .saturating_mul(1000)
+                });
+            let mut next_at = schedule_next_retry_at_ms(now, live.deliver_until_ms, delay_ms);
+            let mut gate_ms = now.mono_ms.saturating_add(delay_ms);
+            if let Some(cap_ms) = probe_cap_ms {
+                next_at = next_at.min(*cap_ms);
+                gate_ms = gate_ms.min(*cap_ms);
+            }
+            live.set_schedule(retry_count, next_at);
+            rescheduled_ids.insert(live.request_id.clone());
+            newly_unresponsive
+                .entry(live.recipient.clone())
+                .and_modify(|state| {
+                    state.gate_ms = state.gate_ms.min(gate_ms);
+                    state.probe_retries = state.probe_retries.max(backoff_step);
+                })
+                .or_insert(UnresponsiveState {
+                    gate_ms,
+                    probe_retries: backoff_step,
+                });
+            changed = true;
+        }
+
+        for recipient in delivered_recipients {
+            if let Some(list) = next.get_mut(recipient) {
+                for entry in list.iter_mut() {
+                    if !rescheduled_ids.contains(&entry.request_id) {
+                        if entry.retry_count > 0 {
+                            entry.retry_count = 0;
+                            changed = true;
+                        }
+                        if entry.next_retry_at_ms > now.mono_ms {
+                            entry.next_retry_at_ms = now.mono_ms;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        next.retain(|_, list| !list.is_empty());
+        if !changed {
+            return newly_unresponsive;
+        }
+        let bytes = match DirectSendObligation::encode(&next) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                tracing::error!(error = %e, "#1109: failed to encode direct send outbox");
+                return HashMap::new();
+            }
+        };
+        match crate::storage::write_private_bytes_durable_typed(&self.path, bytes).await {
+            Ok(()) => {
+                *self.entries.write().await = next;
+                newly_unresponsive
+            }
+            Err(e) if e.crossed_rename() => {
+                *self.entries.write().await = next;
+                tracing::error!(
+                    error = %e,
+                    "#1109: direct send outbox applied, but durability is not confirmed \
+                     (directory fsync failed)"
+                );
+                newly_unresponsive
+            }
+            Err(e) => {
+                *self.entries.write().await = snapshot;
+                tracing::error!(error = %e, "#1109: failed to persist direct send outbox");
+                HashMap::new()
+            }
         }
     }
 
@@ -1538,20 +1858,15 @@ impl DirectSendOutbox {
         }
     }
 
-    /// Obligations due at `now`: the retry time has come on the monotonic
-    /// clock, or the deadline on the wall clock. First attempts first.
     async fn due(&self, now: DirectSendNow) -> Vec<DirectSendObligation> {
-        let mut due: Vec<DirectSendObligation> = self
-            .entries
+        self.entries
             .read()
             .await
             .values()
             .flatten()
             .filter(|o| o.next_retry_at_ms <= now.mono_ms || o.deliver_until_ms <= now.wall_ms)
             .cloned()
-            .collect();
-        due.sort_by_key(|o| (o.retry_count > 0, o.next_retry_at_ms));
-        due
+            .collect()
     }
 
     /// One worker pass at `now`. `ledger` reads the DM receipt ledger;
@@ -1566,17 +1881,41 @@ impl DirectSendOutbox {
         // send in flight, so a cancel, block or enqueue sees the attempt.
         let admission = self.admission.lock().await;
         self.forget_unwritten_not_held().await;
-        let due = self.due(now).await;
+        let mut due = self.due(now).await;
         if due.is_empty() {
             return;
         }
-        // Obligations whose outcome is already durable (an interrupted
-        // removal): removed with no new outcome.
+        let unresponsive_snapshot = self.unresponsive().clone();
+        let woken_snapshot = self.woken().clone();
+        let mut consumed_woken: HashSet<String> = HashSet::new();
+        due.sort_by(|a, b| {
+            let a_unresp = unresponsive_snapshot.contains_key(&a.recipient);
+            let b_unresp = unresponsive_snapshot.contains_key(&b.recipient);
+            let tier = |o: &DirectSendObligation, unresp: bool| -> u8 {
+                if unresp {
+                    2
+                } else if o.retry_count > 0 {
+                    1
+                } else {
+                    0
+                }
+            };
+            tier(a, a_unresp).cmp(&tier(b, b_unresp)).then_with(|| {
+                a.next_retry_at_ms
+                    .cmp(&b.next_retry_at_ms)
+                    .then_with(|| a.first_seen_ms.cmp(&b.first_seen_ms))
+                    .then_with(|| a.request_id.cmp(&b.request_id))
+            })
+        });
         let mut finished: Vec<DirectSendObligation> = Vec::new();
-        // Obligations that end in this pass, with their outcome.
         let mut ending: Vec<(DirectSendObligation, Outcome)> = Vec::new();
         let mut to_send: Vec<(DirectSendObligation, [u8; 16], AgentId)> = Vec::new();
-        for obligation in due {
+        let mut rescheduled: Vec<(DirectSendObligation, Option<u64>)> = Vec::new();
+        let mut delivered_recipients: HashSet<String> = HashSet::new();
+        let mut blocked_cache: HashMap<AgentId, bool> = HashMap::new();
+        let mut offline_cache: HashMap<AgentId, bool> = HashMap::new();
+        let mut unresponsive_probed: HashSet<String> = HashSet::new();
+        for mut obligation in due {
             let parsed = obligation
                 .request_id_bytes()
                 .zip(crate::server::parse_agent_id_hex(&obligation.recipient).ok());
@@ -1596,6 +1935,7 @@ impl DirectSendOutbox {
             if recorded.is_some_and(|(_, ended)| ended == digest) {
                 finished.push(obligation);
             } else if ledger(&request_id).delivered_bytes(&digest) {
+                delivered_recipients.insert(obligation.recipient.clone());
                 ending.push((
                     obligation,
                     (request_id, DirectSendTerminal::Delivered, digest),
@@ -1609,16 +1949,64 @@ impl DirectSendOutbox {
                     obligation,
                     (request_id, DirectSendTerminal::Expired, digest),
                 ));
-            } else if to_send.len() >= DIRECT_SEND_PASS_BUDGET {
-                // Stays due for the next pass.
-            } else if transport.recipient_blocked(recipient).await {
-                tracing::warn!(
-                    request_id = %obligation.request_id,
-                    "#1109: queued direct send dropped: the recipient is blocked"
-                );
-                let failed = DirectSendTerminal::Failed(RECIPIENT_BLOCKED.to_string());
-                ending.push((obligation, (request_id, failed, digest)));
             } else {
+                let blocked = match blocked_cache.get(&recipient) {
+                    Some(&b) => b,
+                    None => {
+                        let b = transport.recipient_blocked(recipient).await;
+                        blocked_cache.insert(recipient, b);
+                        b
+                    }
+                };
+                if blocked {
+                    tracing::warn!(
+                        request_id = %obligation.request_id,
+                        "#1109: queued direct send dropped: the recipient is blocked"
+                    );
+                    let failed = DirectSendTerminal::Failed(RECIPIENT_BLOCKED.to_string());
+                    ending.push((obligation, (request_id, failed, digest)));
+                    continue;
+                }
+                if unresponsive_probed.contains(&obligation.recipient) {
+                    continue;
+                }
+                if let Some(state) = unresponsive_snapshot.get(&obligation.recipient) {
+                    if now.mono_ms < state.gate_ms {
+                        continue;
+                    }
+                }
+                let offline = match offline_cache.get(&recipient) {
+                    Some(&o) => o,
+                    None => {
+                        let o = transport.likely_offline(recipient).await;
+                        offline_cache.insert(recipient, o);
+                        o
+                    }
+                };
+                let was_woken = woken_snapshot.contains(&obligation.recipient);
+                if offline && !was_woken {
+                    let last_attempt_ms =
+                        self.last_real_attempt().get(&obligation.recipient).copied();
+                    if let Some(anchor_ms) = last_attempt_ms {
+                        if now.mono_ms.saturating_sub(anchor_ms) < DIRECT_SEND_OFFLINE_PROBE_MS {
+                            unresponsive_probed.insert(obligation.recipient.clone());
+                            obligation.last_error = Some(PEER_LIKELY_OFFLINE_CODE.to_string());
+                            let probe_cap_ms =
+                                anchor_ms.saturating_add(DIRECT_SEND_OFFLINE_PROBE_MS);
+                            rescheduled.push((obligation, Some(probe_cap_ms)));
+                            continue;
+                        }
+                    }
+                }
+                if to_send.len() >= DIRECT_SEND_PASS_BUDGET {
+                    continue;
+                }
+                if was_woken {
+                    consumed_woken.insert(obligation.recipient.clone());
+                }
+                if unresponsive_snapshot.contains_key(&obligation.recipient) || offline {
+                    unresponsive_probed.insert(obligation.recipient.clone());
+                }
                 to_send.push((obligation, request_id, recipient));
             }
         }
@@ -1639,6 +2027,19 @@ impl DirectSendOutbox {
             if let Err(e) = written {
                 tracing::error!("#1109: attempts not recorded; no sends this pass: {e}");
                 to_send.clear();
+            } else {
+                {
+                    let mut attempts = self.last_real_attempt();
+                    for (obligation, _, _) in &to_send {
+                        attempts.insert(obligation.recipient.clone(), now.mono_ms);
+                    }
+                }
+                if !consumed_woken.is_empty() {
+                    let mut woken = self.woken();
+                    for recipient in &consumed_woken {
+                        woken.remove(recipient);
+                    }
+                }
             }
         }
         {
@@ -1668,7 +2069,6 @@ impl DirectSendOutbox {
             });
         let results = futures::future::join_all(sends).await;
 
-        let mut retries: Vec<(DirectSendObligation, bool)> = Vec::new();
         for (mut obligation, request_id, result) in results {
             let digest = obligation.payload_digest();
             // The recipient was blocked during the attempt: record what the
@@ -1681,6 +2081,7 @@ impl DirectSendOutbox {
                     ending.push((obligation, (request_id, failed, digest)));
                 }
                 Ok(()) => {
+                    delivered_recipients.insert(obligation.recipient.clone());
                     ending.push((
                         obligation,
                         (request_id, DirectSendTerminal::Delivered, digest),
@@ -1694,7 +2095,7 @@ impl DirectSendOutbox {
                             "#1109: queued direct send not delivered yet ({code}); retrying"
                         );
                         obligation.last_error = Some(code.to_string());
-                        retries.push((obligation, false));
+                        rescheduled.push((obligation, None));
                     } else {
                         tracing::warn!(
                             request_id = %obligation.request_id,
@@ -1740,25 +2141,27 @@ impl DirectSendOutbox {
                 );
             }
         }
-        match self
-            .outbox()
-            .settle(now.mono_ms, &resolved, &retries, DIRECT_SEND_RETRY_SECS)
-            .await
+        let newly_unresponsive = self
+            .settle_pass(
+                now,
+                &resolved,
+                &rescheduled,
+                &delivered_recipients,
+                &unresponsive_snapshot,
+            )
+            .await;
         {
-            Settled::Committed { .. } => {}
-            Settled::Unconfirmed(e) => {
-                tracing::error!(
-                    error = %e,
-                    "#1109: direct send outbox applied, but durability is not confirmed \
-                     (directory fsync failed)"
-                );
+            let mut unresponsive = self.unresponsive();
+            for recipient in &delivered_recipients {
+                unresponsive.remove(recipient);
             }
-            Settled::RolledBack(e) => {
-                // The obligations are still held; the next pass removes the
-                // ones whose outcome is recorded and repeats the rest.
-                tracing::error!(error = %e, "#1109: failed to persist direct send outbox");
+            for (recipient, state) in newly_unresponsive {
+                if !delivered_recipients.contains(&recipient) {
+                    unresponsive.insert(recipient, state);
+                }
             }
         }
+        self.prune_unresponsive().await;
         self.clear_in_flight(&sent_ids);
     }
 }
@@ -1770,6 +2173,8 @@ pub(in crate::server) enum DirectSendWake {
     LateAck(crate::dm::OrphanDurableAck),
     /// A recipient's durable-capable advert arrived.
     Advert(AgentId),
+    PeerConnected(MachineId),
+    AgentOnline(AgentId),
 }
 
 /// #1109: the worker loop. One interval drives the passes: it is kept
@@ -1797,13 +2202,36 @@ pub(in crate::server) async fn run_direct_send_worker(
             }
             wake = wakes.recv(), if wakes_open => match wake {
                 Some(DirectSendWake::LateAck(ack)) => {
-                    outbox
+                    if outbox
                         .settle_late_ack(&ack.request_id, &ack.sender, &ack.machine)
-                        .await;
+                        .await
+                        && outbox.has_held_for(&ack.sender).await
+                    {
+                        outbox.step(clock(), ledger, transport).await;
+                    }
                 }
-                Some(DirectSendWake::Advert(recipient)) => {
+                Some(DirectSendWake::Advert(recipient) | DirectSendWake::AgentOnline(recipient)) => {
                     let now = clock();
                     if outbox.nudge_recipient(&recipient, now).await {
+                        outbox.step(now, ledger, transport).await;
+                    }
+                }
+                Some(DirectSendWake::PeerConnected(machine)) => {
+                    let held = outbox.held_recipients().await;
+                    if held.is_empty() {
+                        continue;
+                    }
+                    let now = clock();
+                    let agents = transport
+                        .agents_on_machine(machine, &held, DIRECT_SEND_PEER_CONNECTED_WAKE_LIMIT)
+                        .await;
+                    let mut any_nudged = false;
+                    for recipient in agents {
+                        if outbox.nudge_recipient(&recipient, now).await {
+                            any_nudged = true;
+                        }
+                    }
+                    if any_nudged {
                         outbox.step(now, ledger, transport).await;
                     }
                 }

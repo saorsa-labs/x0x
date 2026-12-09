@@ -744,6 +744,192 @@ struct DirectDiagnosticsCounters {
     subscriber_channel_lagged: AtomicU64,
     subscriber_events_evicted: AtomicU64,
     subscriber_channel_closed: AtomicU64,
+    dm_bus_wire_msgs: [AtomicU64; DM_BUS_WIRE_KIND_COUNT],
+    dm_bus_wire_bytes: [AtomicU64; DM_BUS_WIRE_KIND_COUNT],
+    dm_bus_sent_msgs: [AtomicU64; DM_BUS_PAYLOAD_KIND_COUNT],
+    dm_bus_sent_bytes: [AtomicU64; DM_BUS_PAYLOAD_KIND_COUNT],
+    dm_bus_received_msgs: [AtomicU64; DM_BUS_PAYLOAD_KIND_COUNT],
+    dm_bus_received_bytes: [AtomicU64; DM_BUS_PAYLOAD_KIND_COUNT],
+}
+
+const DM_BUS_WIRE_KIND_COUNT: usize = 3;
+const DM_BUS_PAYLOAD_KIND_COUNT: usize = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum DmBusWireKind {
+    Payload = 0,
+    Ack = 1,
+    Undecodable = 2,
+}
+
+impl DmBusWireKind {
+    const ALL: [Self; DM_BUS_WIRE_KIND_COUNT] = [Self::Payload, Self::Ack, Self::Undecodable];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Payload => "payload",
+            Self::Ack => "ack",
+            Self::Undecodable => "undecodable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum DmBusPayloadKind {
+    Text = 0,
+    Ack = 1,
+    FileChunk = 2,
+    FileControl = 3,
+    LeafFilterPush = 4,
+    LeafFilterControl = 5,
+    LeafLightPush = 6,
+    GroupControl = 7,
+    KvDelta = 8,
+    Other = 9,
+}
+
+impl DmBusPayloadKind {
+    const ALL: [Self; DM_BUS_PAYLOAD_KIND_COUNT] = [
+        Self::Text,
+        Self::Ack,
+        Self::FileChunk,
+        Self::FileControl,
+        Self::LeafFilterPush,
+        Self::LeafFilterControl,
+        Self::LeafLightPush,
+        Self::GroupControl,
+        Self::KvDelta,
+        Self::Other,
+    ];
+
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Ack => "ack",
+            Self::FileChunk => "file_chunk",
+            Self::FileControl => "file_control",
+            Self::LeafFilterPush => "leaf_filter_push",
+            Self::LeafFilterControl => "leaf_filter_control",
+            Self::LeafLightPush => "leaf_lightpush",
+            Self::GroupControl => "group_control",
+            Self::KvDelta => "kv_delta",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DmBusKindCount {
+    pub(crate) msgs: u64,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct DmBusPayloadKindsSnapshot {
+    pub(crate) wire_observed: BTreeMap<String, DmBusKindCount>,
+    pub(crate) local_sent: BTreeMap<String, DmBusKindCount>,
+    pub(crate) local_received: BTreeMap<String, DmBusKindCount>,
+}
+
+#[must_use]
+pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
+    if payload.starts_with(crate::leaf_protocol::LEAF_FILTER_PREFIX) {
+        return match crate::leaf_protocol::LeafFilterMessage::decode(payload) {
+            Ok(crate::leaf_protocol::LeafFilterMessage::Push { .. }) => {
+                DmBusPayloadKind::LeafFilterPush
+            }
+            _ => DmBusPayloadKind::LeafFilterControl,
+        };
+    }
+    if payload.starts_with(crate::leaf_protocol::LEAF_LIGHTPUSH_PREFIX) {
+        return DmBusPayloadKind::LeafLightPush;
+    }
+    if payload.starts_with(crate::history::classify::KV_STORE_DELTA_DM_PREFIX) {
+        return DmBusPayloadKind::KvDelta;
+    }
+    if payload.starts_with(crate::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX)
+        || payload.starts_with(crate::history::classify::LTC_CARD_FRAME_PREFIX)
+        || payload.starts_with(crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX)
+        || payload.starts_with(crate::groups::join_outcome::JOIN_REQUEST_OUTCOME_DM_PREFIX)
+        || payload.starts_with(crate::groups::eviction::EVICTION_HANDOFF_PREFIX)
+        || payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX)
+        || payload.starts_with(crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_PREFIX)
+        || payload.starts_with(crate::groups::recovery::GROUP_RECOVERY_PREFIX)
+        || payload.starts_with(crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX)
+        || payload.starts_with(crate::groups::owner_recovery::OWNER_RECOVERY_PREFIX)
+        || payload.starts_with(crate::groups::owner_recovery::OWNER_RECOVERY_V2_PREFIX)
+    {
+        return DmBusPayloadKind::GroupControl;
+    }
+    if payload.starts_with(crate::history::classify::VOICE_SIGNALING_DM_PREFIX)
+        || payload.starts_with(crate::exec::protocol::EXEC_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::SHARE_GRANT_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::names::SHARE_GRANT_V2_DM_PREFIX)
+        || payload.starts_with(crate::revocation_push::GRANT_REVOCATION_PUSH_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX)
+        || payload.starts_with(crate::share_grant::data_read::DATA_READ_REPLY_DM_PREFIX)
+        || payload.starts_with(crate::negentropy_carrier::NEGENTROPY_SYNC_PREFIX)
+        || payload.starts_with(crate::gui::remote::SHOW_REQUEST_PREFIX)
+        || payload.starts_with(crate::gui::remote::SHOW_RESULT_PREFIX)
+        || payload.starts_with(crate::gui::remote::ACTIVITY_PREFIX)
+    {
+        return DmBusPayloadKind::Other;
+    }
+    if payload.first() == Some(&b'{') {
+        #[derive(Deserialize)]
+        struct JsonKindProbe {
+            #[serde(rename = "type")]
+            type_tag: Option<String>,
+            message_type: Option<String>,
+            event: Option<serde_json::Value>,
+        }
+        if let Ok(probe) = serde_json::from_slice::<JsonKindProbe>(payload) {
+            if let Some(tag) = probe.type_tag.as_deref() {
+                if tag == "file-chunk" {
+                    return DmBusPayloadKind::FileChunk;
+                }
+                if matches!(
+                    tag,
+                    "file-offer"
+                        | "file-accept"
+                        | "file-reject"
+                        | "file-complete"
+                        | "file-chunk-ack"
+                        | "file-control-ack"
+                ) {
+                    return DmBusPayloadKind::FileControl;
+                }
+                if matches!(
+                    tag,
+                    "fetch_request" | "offer" | "chunk" | "chunk_ack" | "complete" | "result"
+                ) {
+                    return DmBusPayloadKind::GroupControl;
+                }
+            }
+            if matches!(
+                probe.message_type.as_deref(),
+                Some(
+                    "treekem_catchup_request"
+                        | "treekem_catchup_response"
+                        | "treekem_catchup_refusal"
+                )
+            ) || probe.event.is_some()
+            {
+                return DmBusPayloadKind::GroupControl;
+            }
+            return DmBusPayloadKind::Text;
+        }
+    }
+    if std::str::from_utf8(payload).is_ok() {
+        DmBusPayloadKind::Text
+    } else {
+        DmBusPayloadKind::Other
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1554,6 +1740,72 @@ impl DirectMessaging {
         self.diagnostics
             .bus_ack_skipped_direct_sent
             .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dm_bus_wire_observed(&self, kind: DmBusWireKind, bytes: u64) {
+        let idx = kind as usize;
+        self.diagnostics.dm_bus_wire_msgs[idx].fetch_add(1, Ordering::Relaxed);
+        self.diagnostics.dm_bus_wire_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dm_bus_local_sent(&self, kind: DmBusPayloadKind, bytes: u64) {
+        let idx = kind as usize;
+        self.diagnostics.dm_bus_sent_msgs[idx].fetch_add(1, Ordering::Relaxed);
+        self.diagnostics.dm_bus_sent_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn record_dm_bus_local_received(&self, kind: DmBusPayloadKind, bytes: u64) {
+        let idx = kind as usize;
+        self.diagnostics.dm_bus_received_msgs[idx].fetch_add(1, Ordering::Relaxed);
+        self.diagnostics.dm_bus_received_bytes[idx].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub(crate) fn dm_bus_payload_kinds_snapshot(&self) -> DmBusPayloadKindsSnapshot {
+        let wire_observed = DmBusWireKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let idx = kind as usize;
+                (
+                    kind.as_str().to_string(),
+                    DmBusKindCount {
+                        msgs: self.diagnostics.dm_bus_wire_msgs[idx].load(Ordering::Relaxed),
+                        bytes: self.diagnostics.dm_bus_wire_bytes[idx].load(Ordering::Relaxed),
+                    },
+                )
+            })
+            .collect();
+        let local_sent = DmBusPayloadKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let idx = kind as usize;
+                (
+                    kind.as_str().to_string(),
+                    DmBusKindCount {
+                        msgs: self.diagnostics.dm_bus_sent_msgs[idx].load(Ordering::Relaxed),
+                        bytes: self.diagnostics.dm_bus_sent_bytes[idx].load(Ordering::Relaxed),
+                    },
+                )
+            })
+            .collect();
+        let local_received = DmBusPayloadKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let idx = kind as usize;
+                (
+                    kind.as_str().to_string(),
+                    DmBusKindCount {
+                        msgs: self.diagnostics.dm_bus_received_msgs[idx].load(Ordering::Relaxed),
+                        bytes: self.diagnostics.dm_bus_received_bytes[idx].load(Ordering::Relaxed),
+                    },
+                )
+            })
+            .collect();
+        DmBusPayloadKindsSnapshot {
+            wire_observed,
+            local_sent,
+            local_received,
+        }
     }
 
     pub(crate) fn record_ack_publish_route_failed(&self) {
@@ -2954,6 +3206,121 @@ mod tests {
         assert!(
             json.contains(needle),
             "present token serializes masked: {json}"
+        );
+    }
+
+    #[test]
+    fn classify_dm_bus_payload_kind_covers_all_families() {
+        let push = crate::leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [1u8; 32],
+            payload: vec![2u8; 64],
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            classify_dm_bus_payload_kind(&push),
+            DmBusPayloadKind::LeafFilterPush
+        );
+        let sub = crate::leaf_protocol::LeafFilterMessage::Request {
+            request_id: 1,
+            op: crate::leaf_protocol::LeafFilterOp::UnsubscribeAll,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            classify_dm_bus_payload_kind(&sub),
+            DmBusPayloadKind::LeafFilterControl
+        );
+        let ltp = crate::leaf_protocol::LeafLightPushMessage::Response {
+            request_id: 1,
+            status: crate::leaf_protocol::LeafLightPushStatus::Accepted,
+        }
+        .encode()
+        .unwrap();
+        assert_eq!(
+            classify_dm_bus_payload_kind(&ltp),
+            DmBusPayloadKind::LeafLightPush
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(
+                br#"{"type":"file-chunk","transfer_id":"t","sequence":0,"data":"AA=="}"#
+            ),
+            DmBusPayloadKind::FileChunk
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(br#"{"type":"file-offer","transfer_id":"t"}"#),
+            DmBusPayloadKind::FileControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0X-KV-DELTA-V1\nbody"),
+            DmBusPayloadKind::KvDelta
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0X-GROUP-PUBLIC-V1\nbody"),
+            DmBusPayloadKind::GroupControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"hello world"),
+            DmBusPayloadKind::Text
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(&[0xff, 0xfe, 0x00]),
+            DmBusPayloadKind::Other
+        );
+    }
+
+    #[test]
+    fn dm_bus_payload_kinds_counters_record_msgs_and_bytes() {
+        let dm = DirectMessaging::new();
+        dm.record_dm_bus_wire_observed(DmBusWireKind::Payload, 41_000);
+        dm.record_dm_bus_wire_observed(DmBusWireKind::Ack, 17_500);
+        dm.record_dm_bus_local_sent(DmBusPayloadKind::LeafFilterPush, 42_700);
+        dm.record_dm_bus_local_sent(DmBusPayloadKind::Text, 19_000);
+        dm.record_dm_bus_local_received(DmBusPayloadKind::FileChunk, 60_000);
+        dm.record_dm_bus_local_received(DmBusPayloadKind::Ack, 17_500);
+
+        let snap = dm.dm_bus_payload_kinds_snapshot();
+        assert_eq!(
+            snap.wire_observed["payload"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 41_000
+            }
+        );
+        assert_eq!(
+            snap.wire_observed["ack"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 17_500
+            }
+        );
+        assert_eq!(
+            snap.local_sent["leaf_filter_push"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 42_700
+            }
+        );
+        assert_eq!(
+            snap.local_sent["text"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 19_000
+            }
+        );
+        assert_eq!(
+            snap.local_received["file_chunk"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 60_000
+            }
+        );
+        assert_eq!(
+            snap.local_received["ack"],
+            DmBusKindCount {
+                msgs: 1,
+                bytes: 17_500
+            }
         );
     }
 }

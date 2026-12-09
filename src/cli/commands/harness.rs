@@ -549,6 +549,23 @@ async fn resolve_or_create_harness_group(
         .context("POST /groups did not return group_id")
 }
 
+fn is_owner_missing(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        let text = cause.to_string();
+        text.starts_with("no owner:") && text.contains("(HTTP 409")
+    })
+}
+
+fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
+    if is_owner_missing(&err) {
+        anyhow::anyhow!(
+            "this daemon has no owner identity. Run `x0x user-id create`, then re-run `x0x harness enrol {label}`"
+        )
+    } else {
+        err.context(format!("{step} failed"))
+    }
+}
+
 /// `x0x harness enrol <label>` — one-command enrollment using the owner token.
 #[allow(clippy::too_many_arguments)]
 pub async fn enrol(
@@ -565,9 +582,10 @@ pub async fn enrol(
     foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
 ) -> Result<()> {
-    enrol_inner(
+    let data_dir = resolve_data_dir(instance)?;
+    enrol_in_dir(
         client,
-        instance,
+        &data_dir,
         label,
         group_id,
         bin,
@@ -584,9 +602,9 @@ pub async fn enrol(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn enrol_inner(
+async fn enrol_in_dir(
     client: &DaemonClient,
-    instance: Option<&str>,
+    data_dir: &Path,
     label: &str,
     group_id: Option<&str>,
     bin: Option<&str>,
@@ -604,10 +622,13 @@ async fn enrol_inner(
         .map(str::to_string)
         .unwrap_or_else(|| default_bin_for_label(label));
     let (resolved_bin_path, bin_warning) = resolve_enrol_bin_path(&resolved_bin, bin_path)?;
+    client
+        .get("/owner/riders")
+        .await
+        .map_err(|e| enrol_step_error(e, "GET /owner/riders", label))?;
     if let Some(warning) = bin_warning {
         eprintln!("{warning}");
     }
-    let data_dir = resolve_data_dir(instance)?;
     let daemon_info = client.get("/agent").await?;
     let daemon_agent_id = daemon_info["agent_id"]
         .as_str()
@@ -615,11 +636,11 @@ async fn enrol_inner(
         .to_string();
     let gid = resolve_or_create_harness_group(client, group_id).await?;
 
-    let kp = load_or_generate_keypair(&data_dir, label)?;
+    let kp = load_or_generate_keypair(data_dir, label)?;
     let sub_agent_id = hex::encode(kp.agent_id().as_bytes());
     let pub_key_hex = hex::encode(kp.public_key().as_bytes());
 
-    let _ = client
+    client
         .post(
             "/owner/agents/issue",
             &serde_json::json!({
@@ -629,7 +650,7 @@ async fn enrol_inner(
             }),
         )
         .await
-        .context("POST /owner/agents/issue failed")?;
+        .map_err(|e| enrol_step_error(e, "POST /owner/agents/issue", label))?;
 
     // Admit the sub-agent to the harness group (idempotent if already present);
     // supply a real TreeKEM KeyPackage so MlsEncrypted (`private_secure`) groups
@@ -687,7 +708,7 @@ async fn enrol_inner(
             }),
         )
         .await
-        .context("POST /owner/riders failed")?;
+        .map_err(|e| enrol_step_error(e, "POST /owner/riders", label))?;
 
     let token = issued["token"]
         .as_str()
@@ -715,10 +736,10 @@ async fn enrol_inner(
         bin_path: resolved_bin_path.clone(),
         cwd: cwd.map(str::to_string),
     };
-    save_rider_token(&data_dir, label, token)?;
-    save_local_state(&data_dir, &state)?;
+    save_rider_token(data_dir, label, token)?;
+    save_local_state(data_dir, &state)?;
     upsert_peer(
-        &data_dir,
+        data_dir,
         HarnessPeerEntry {
             label: label.to_string(),
             sub_agent_id: sub_agent_id.clone(),
@@ -745,13 +766,20 @@ async fn enrol_inner(
         register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
             client.post("/owner/harnesses", &body).await
         })
-        .await?;
+        .await
+        .map_err(|e| {
+            if is_owner_missing(&e) {
+                enrol_step_error(e, "POST /owner/harnesses", label)
+            } else {
+                e
+            }
+        })?;
     if let Some(warning) = reg_warning {
         eprintln!("{warning}");
     }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
-        save_local_state(&data_dir, &state)?;
+        save_local_state(data_dir, &state)?;
     }
 
     match client.format() {
@@ -765,6 +793,186 @@ async fn enrol_inner(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod enrol_owner_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`)"}"#;
+    const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
+    const DAEMON_AGENT_ID: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
+
+    struct MockDaemon {
+        url: String,
+        seen: Arc<Mutex<Vec<String>>>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    async fn routed_server(routes: Vec<(&'static str, u16, String)>) -> MockDaemon {
+        let routes: Arc<HashMap<&'static str, (u16, String)>> = Arc::new(
+            routes
+                .into_iter()
+                .map(|(key, status, body)| (key, (status, body)))
+                .collect(),
+        );
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&seen);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = Arc::clone(&cap);
+            let routes = Arc::clone(&routes);
+            async move {
+                let key = format!("{} {}", req.method(), req.uri().path());
+                cap.lock().unwrap().push(key.clone());
+                let (status, body) = routes.get(key.as_str()).cloned().unwrap_or((
+                    500,
+                    r#"{"ok":false,"error":"unexpected request"}"#.to_string(),
+                ));
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        MockDaemon {
+            url: format!("http://{addr}"),
+            seen,
+            _shutdown: tx,
+        }
+    }
+
+    fn healthy_routes() -> Vec<(&'static str, u16, String)> {
+        vec![
+            ("GET /owner/riders", 200, r#"{"ok":true,"riders":[]}"#.into()),
+            (
+                "GET /agent",
+                200,
+                format!(r#"{{"ok":true,"agent_id":"{DAEMON_AGENT_ID}"}}"#),
+            ),
+            (
+                "GET /groups",
+                200,
+                r#"{"ok":true,"groups":[{"name":"harnesses","group_id":"g1"}]}"#.into(),
+            ),
+            ("POST /groups/g1/members", 200, r#"{"ok":true}"#.into()),
+            ("POST /owner/agents/issue", 200, r#"{"ok":true}"#.into()),
+            (
+                "POST /owner/riders",
+                200,
+                r#"{"ok":true,"token":"rider-token","token_id":7,"family_id":7,"expires_at_unix":4102444800}"#
+                    .into(),
+            ),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ]
+    }
+
+    fn with_route(
+        mut routes: Vec<(&'static str, u16, String)>,
+        key: &'static str,
+        status: u16,
+        body: &str,
+    ) -> Vec<(&'static str, u16, String)> {
+        routes.retain(|(k, _, _)| *k != key);
+        routes.push((key, status, body.to_string()));
+        routes
+    }
+
+    async fn run_enrol(mock: &MockDaemon, data_dir: &Path) -> anyhow::Error {
+        let client = DaemonClient::new(None, Some(&mock.url), OutputFormat::Text).unwrap();
+        enrol_in_dir(
+            &client,
+            data_dir,
+            "claude",
+            None,
+            None,
+            None,
+            None,
+            30,
+            false,
+            false,
+            ForeignWakeProfile::Off,
+            &[],
+            true,
+        )
+        .await
+        .expect_err("enrol must fail on a 409")
+    }
+
+    async fn assert_conflict_surfaces(step: &'static str) {
+        let mock = routed_server(with_route(healthy_routes(), step, 409, NOT_OWNER_BODY)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
+        assert!(
+            rendered.contains(&format!("{step} failed"))
+                && rendered.contains("harness label already enrolled (HTTP 409)"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("x0x user-id create"), "{rendered}");
+        let seen = mock.seen.lock().unwrap().clone();
+        assert_eq!(seen.last().map(String::as_str), Some(step), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn enrol_without_owner_names_the_fix_and_touches_nothing() {
+        let mock = routed_server(vec![("GET /owner/riders", 409, NO_OWNER_BODY.into())]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
+        assert!(
+            rendered.contains("this daemon has no owner identity")
+                && rendered
+                    .contains("Run `x0x user-id create`, then re-run `x0x harness enrol claude`"),
+            "{rendered}"
+        );
+        assert_eq!(
+            *mock.seen.lock().unwrap(),
+            vec!["GET /owner/riders".to_string()]
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn enrol_issue_conflict_keeps_the_daemon_message() {
+        assert_conflict_surfaces("POST /owner/agents/issue").await;
+    }
+
+    #[tokio::test]
+    async fn enrol_rider_conflict_keeps_the_daemon_message() {
+        assert_conflict_surfaces("POST /owner/riders").await;
+    }
+
+    #[tokio::test]
+    async fn enrol_harness_conflict_keeps_the_daemon_message() {
+        assert_conflict_surfaces("POST /owner/harnesses").await;
+    }
+
+    #[test]
+    fn owner_missing_detection_tolerates_a_reason_suffix() {
+        let err = anyhow::anyhow!(
+            "no owner: this daemon has no user identity (HTTP 409, reason: no_owner)"
+        );
+        assert!(is_owner_missing(&err));
+        assert!(!is_owner_missing(&anyhow::anyhow!(
+            "harness label already enrolled (HTTP 409)"
+        )));
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -807,9 +1015,9 @@ pub async fn renew(
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
-    enrol_inner(
+    enrol_in_dir(
         client,
-        instance,
+        &data_dir,
         label,
         Some(&prev.group_id),
         Some(&prev.bin),

@@ -2504,6 +2504,13 @@ impl PubSubManager {
     /// Named subscription/outbound diagnostics. Names use stored IDs, including
     /// raw DM inbox IDs; unknown or no-longer-subscribed rows stay unknown-hex.
     pub fn egress_diagnostics(&self) -> serde_json::Value {
+        self.egress_diagnostics_with_extra_names(&HashMap::new())
+    }
+
+    pub(crate) fn egress_diagnostics_with_extra_names(
+        &self,
+        extra_names: &HashMap<String, String>,
+    ) -> serde_json::Value {
         // Before the name and meter locks below: it takes both itself.
         let sustained = self.egress_budget_warning();
         let names = self
@@ -2525,11 +2532,16 @@ impl PubSubManager {
             .map(|rows| {
                 rows.iter()
                     .map(|(id, counters)| {
-                        let matching = subscribed
+                        let mut matching = subscribed
                             .iter()
                             .filter(|(_, topic)| topic == id)
                             .map(|(name, _)| name.clone())
                             .collect::<Vec<_>>();
+                        if matching.is_empty() {
+                            if let Some(extra) = extra_names.get(id) {
+                                matching.push(extra.clone());
+                            }
+                        }
                         serde_json::json!({
                             "topic_id_hex8": id,
                             "name": matching.first().map(String::as_str).unwrap_or("unknown-hex"),
@@ -6268,6 +6280,50 @@ mod tests {
                 .unwrap()
                 .is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn egress_diagnostics_labels_unsubscribed_dm_inbox_via_extra_names() {
+        let manager = slice1_manager(2, true).await;
+        let agent_id = crate::identity::AgentId([0x42u8; 32]);
+        let inbox_topic_id = crate::dm::dm_inbox_topic(&agent_id);
+        let mut expected_hasher = blake3::Hasher::new();
+        expected_hasher.update(b"x0x/dm/v1/inbox/");
+        expected_hasher.update(agent_id.as_bytes());
+        let expected_hex8 = hex::encode(&expected_hasher.finalize().as_bytes()[..8]);
+        let inbox_hex8 = inbox_topic_id.to_string();
+        assert_eq!(inbox_hex8, expected_hex8);
+        let inbox_name = crate::dm_inbox::DmInboxService::inbox_topic_name(&agent_id);
+
+        manager
+            .publish_topic_id(
+                inbox_name.clone(),
+                inbox_topic_id,
+                Bytes::from_static(b"unsubscribed-dm-inbox-relay"),
+            )
+            .await
+            .unwrap();
+
+        let without_extra = manager.egress_diagnostics();
+        let raw_row = without_extra["outbound_by_topic_named"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["topic_id_hex8"] == inbox_hex8)
+            .expect("outbound row for unsubscribed DM inbox");
+        assert_eq!(raw_row["name"], "unknown-hex");
+
+        let mut extra = HashMap::new();
+        extra.insert(inbox_hex8.clone(), inbox_name.clone());
+        let with_extra = manager.egress_diagnostics_with_extra_names(&extra);
+        let labeled_row = with_extra["outbound_by_topic_named"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["topic_id_hex8"] == inbox_hex8)
+            .expect("labeled outbound row for unsubscribed DM inbox");
+        assert_eq!(labeled_row["name"], inbox_name);
+        assert_eq!(labeled_row["names"], serde_json::json!([inbox_name]));
     }
 
     #[tokio::test]

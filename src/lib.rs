@@ -9474,6 +9474,87 @@ impl Agent {
             .map(|rt| rt.pubsub().egress_diagnostics())
     }
 
+    #[must_use]
+    pub(crate) async fn known_gossip_topic_names(
+        &self,
+    ) -> std::collections::HashMap<String, String> {
+        const FIXED_SYSTEM_TOPICS: &[&str] = &[
+            IDENTITY_ANNOUNCE_TOPIC,
+            MACHINE_ANNOUNCE_TOPIC,
+            MACHINE_ANNOUNCE_V3_TOPIC,
+            USER_ANNOUNCE_TOPIC,
+            REVOCATION_TOPIC,
+            REVOCATION_V2_TOPIC,
+            REVOCATION_V3_TOPIC,
+            MOVE_ACTIVATION_TOPIC,
+            ANNOUNCE_BLOB_V2_TOPIC,
+            announce_blob::ANNOUNCE_BLOB_TOPIC,
+            dm_inbox::DM_BUS_TOPIC,
+            dm_capability::DM_CAPABILITY_TOPIC,
+            dm_capability::DM_CAPABILITY_DIGEST_TOPIC,
+            dm_capability::DM_CAPABILITY_TARGETED_REQUEST_TOPIC,
+            dm_capability::DM_CAPABILITY_TARGETED_RESPONSE_TOPIC,
+            "x0x.discovery.groups",
+            "x0x.groups.public.v1",
+            upgrade::manifest::RELEASE_TOPIC,
+        ];
+
+        let mut map = std::collections::HashMap::new();
+        let insert_named = |map: &mut std::collections::HashMap<String, String>, name: String| {
+            let hex8 = saorsa_gossip_types::TopicId::from_entity(name.as_bytes()).to_string();
+            map.entry(hex8).or_insert(name);
+        };
+        for &name in FIXED_SYSTEM_TOPICS {
+            insert_named(&mut map, name.to_string());
+        }
+
+        let mut agent_ids = std::collections::HashSet::new();
+        agent_ids.insert(self.agent_id());
+        if let Ok(agents) = self.discovered_agents_unfiltered().await {
+            for agent in agents {
+                agent_ids.insert(agent.agent_id);
+            }
+        }
+        for aid in self.capability_store().agent_ids() {
+            agent_ids.insert(aid);
+        }
+        for aid in agent_ids {
+            let inbox_hex8 = dm::dm_inbox_topic(&aid).to_string();
+            map.entry(inbox_hex8)
+                .or_insert_with(|| dm_inbox::DmInboxService::inbox_topic_name(&aid));
+            insert_named(&mut map, shard_topic_for_agent(&aid));
+            insert_named(&mut map, rendezvous_shard_topic_for_agent(&aid));
+        }
+
+        let mut machine_ids = std::collections::HashSet::new();
+        machine_ids.insert(self.machine_id());
+        if let Ok(machines) = self.discovered_machines_unfiltered().await {
+            for machine in machines {
+                machine_ids.insert(machine.machine_id);
+            }
+        }
+        for mid in machine_ids {
+            insert_named(&mut map, shard_topic_for_machine(&mid));
+        }
+
+        if let Ok(users) = self.discovered_users().await {
+            for user in users {
+                insert_named(&mut map, shard_topic_for_user(&user.user_id));
+            }
+        }
+        map
+    }
+
+    #[must_use]
+    pub(crate) async fn gossip_egress_diagnostics_with_extra_names(
+        &self,
+        extra_names: &std::collections::HashMap<String, String>,
+    ) -> Option<serde_json::Value> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().egress_diagnostics_with_extra_names(extra_names))
+    }
+
     /// Outer saorsa-gossip signature policy (`reject_v1` / `accept_v1`).
     ///
     /// Returns `None` when the agent has no gossip runtime. Exposed through
@@ -11639,7 +11720,7 @@ impl Agent {
         })
     }
 
-    async fn dm_peer_likely_offline(
+    pub(crate) async fn dm_peer_likely_offline(
         &self,
         agent_id: &identity::AgentId,
     ) -> Option<(f64, Option<u64>)> {
