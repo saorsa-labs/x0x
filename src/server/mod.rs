@@ -1937,7 +1937,7 @@ async fn serve_with_options_inner(
     }
     if let Err(error) = state
         .direct_send_outbox
-        .load(routes::direct_outbox::now_unix_ms())
+        .load_at(routes::direct_outbox::DirectSendNow::current())
         .await
     {
         tracing::error!("#1109 startup: direct send outbox not loaded: {error}");
@@ -2420,6 +2420,18 @@ async fn serve_with_options_inner(
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
+        let loopback_auto_promote = bind_address.ip().is_loopback()
+            && std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").as_deref() == Ok("1");
+        let auto_promote_interval = if loopback_auto_promote {
+            std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(30))
+        } else {
+            Duration::from_secs(30)
+        };
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push(spawn_built(move || async move {
@@ -2438,7 +2450,7 @@ async fn serve_with_options_inner(
             }
             let mut tracker =
                 x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
-            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            let mut ticker = tokio::time::interval(auto_promote_interval);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -2454,10 +2466,11 @@ async fn serve_with_options_inner(
                 let Some(ns) = network.node_status().await else {
                     continue;
                 };
-                let is_global_direct = ns.can_receive_direct
+                let is_global_direct = (ns.can_receive_direct
                     && ns
                         .direct_reachability_scope
-                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global));
+                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global)))
+                    || (loopback_auto_promote && ns.connected_peers > 0);
                 let transition = tracker.tick(is_global_direct);
                 if !pubsub
                     .apply_auto_promote_transition(
@@ -2981,6 +2994,7 @@ async fn serve_with_options_inner(
             }
         }));
         let mut adverts = state.agent.capability_store().subscribe_durable_adverts();
+        let advert_tx = wake_tx.clone();
         let advert_shutdown = state.shutdown_started.clone();
         bg_tasks.push(spawn_built(move || async move {
             loop {
@@ -2991,7 +3005,7 @@ async fn serve_with_options_inner(
                 };
                 match recv {
                     Ok(recipient) => {
-                        if wake_tx
+                        if advert_tx
                             .send(DirectSendWake::Advert(recipient))
                             .await
                             .is_err()
@@ -3004,6 +3018,75 @@ async fn serve_with_options_inner(
                 }
             }
         }));
+        if let Some(network) = state.agent.network() {
+            let mut net_events = network.subscribe();
+            let peer_tx = wake_tx.clone();
+            let peer_shutdown = state.shutdown_started.clone();
+            bg_tasks.push(spawn_built(move || async move {
+                loop {
+                    let recv = tokio::select! {
+                        biased;
+                        () = peer_shutdown.cancelled() => break,
+                        recv = net_events.recv() => recv,
+                    };
+                    match recv {
+                        Ok(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
+                            if peer_tx
+                                .send(DirectSendWake::PeerConnected(x0x::identity::MachineId(
+                                    peer_id,
+                                )))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }));
+        } else {
+            tracing::debug!(
+                "direct-send worker: network unavailable, PeerConnected wakes disabled"
+            );
+        }
+        match state.agent.subscribe_presence().await {
+            Ok(mut presence_events) => {
+                let presence_tx = wake_tx.clone();
+                let presence_shutdown = state.shutdown_started.clone();
+                bg_tasks.push(spawn_built(move || async move {
+                    loop {
+                        let recv = tokio::select! {
+                            biased;
+                            () = presence_shutdown.cancelled() => break,
+                            recv = presence_events.recv() => recv,
+                        };
+                        match recv {
+                            Ok(x0x::presence::PresenceEvent::AgentOnline { agent_id, .. }) => {
+                                if presence_tx
+                                    .send(DirectSendWake::AgentOnline(agent_id))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(x0x::presence::PresenceEvent::AgentOffline { .. })
+                            | Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }));
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "direct-send worker: presence subscription unavailable, AgentOnline wakes disabled"
+                );
+            }
+        }
+        drop(wake_tx);
         let send_state = Arc::clone(&state);
         bg_tasks.push(spawn_built(move || async move {
             let mut shutdown_rx = send_state.shutdown_notify.subscribe();

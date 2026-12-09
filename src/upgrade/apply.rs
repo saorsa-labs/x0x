@@ -2357,13 +2357,13 @@ impl AutoApplyUpgrader {
                         // and failed or overran left this daemon stopped
                         // behind the hook (no API, no network). Record the
                         // failed-release hold first — or spend one of the
-                        // bounded producer-drain retries (issue #1595) — so
+                        // bounded transient retries (issues #1595, #2326) — so
                         // the restart loop this exit creates cannot re-apply
                         // a release that fails deterministically, restore
                         // every binary this transaction swapped, and exit
                         // EX_TEMPFAIL so the service manager restarts the
                         // daemon on the old version.
-                        super::shutdown_flush::hold_or_retry_started_failure(
+                        let held = super::shutdown_flush::hold_or_retry_started_failure(
                             &plan.data_root,
                             target_version,
                             &failure,
@@ -2405,10 +2405,13 @@ impl AutoApplyUpgrader {
                             error = %failure,
                             installed_bytes = true,
                             restored_bytes = restored_bytes,
+                            held,
                             restart = "not_started",
                             recovery = "exited_tempfail",
                             "supervised shutdown flush failed after the daemon stopped; \
-                             the process exits EX_TEMPFAIL for a supervisor restart"
+                             release {} {} and the process exits EX_TEMPFAIL for a supervisor restart",
+                            target_version,
+                            if held { "is held" } else { "will be retried" }
                         );
                         super::log_flush::flush_before_exit(None);
                         exit(restart::flush_failure_exit_code());

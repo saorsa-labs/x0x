@@ -2117,7 +2117,7 @@ A worker sends the stored payload every 2 s pass that it is due, with the durabl
 
 - Durable ACK: `delivered`. A late ACK of an earlier attempt for the same bytes also counts, and the payload is not sent again. Every receipt is bound to the BLAKE3 digest of the bytes it proves delivered; a receipt for other bytes under the same `logical_id` never settles a queued send.
 - Before each attempt the daemon checks the recipient again. A blocked or revoked contact ends the send as `failed` with `recipient_blocked`, and blocking a contact through the contacts API removes its queued sends at once.
-- A retryable error (`timeout`, `peer_likely_offline`, `peer_disconnected`, `receiver_backpressured`, `local_gossip_unavailable`, `recipient_undiscovered`, `recipient_ack_semantics_unavailable`, `recipient_key_unavailable`, `recipient_key_invalid`, `recipient_capability_pending`): the send stays queued and is tried again after 2, 5, 10, 30, then every 60 s. A cold recipient is held, not refused.
+- A retryable error (`timeout`, `peer_likely_offline`, `peer_disconnected`, `receiver_backpressured`, `local_gossip_unavailable`, `recipient_undiscovered`, `recipient_ack_semantics_unavailable`, `recipient_key_unavailable`, `recipient_key_invalid`, `recipient_capability_pending`): the send stays queued and is tried again after 2, 5, 15, 45, 120, 300, 900, then every 1,800 s (±20% deterministic jitter, capped at `deliver_until_ms`). A cold recipient is held, not refused. While a recipient is judged offline, the first attempt after a daemon start is made at once and later probes run at most once per 1,800 s since the last real attempt to that recipient; for an unresponsive recipient the worker probes one due send per pass on a per-recipient backoff position (rotating by `next_retry_at_ms`) and bursts the rest once a send delivers.
 - Any other error: `failed`, with that error code.
 - The deadline passes: `expired`. No attempt runs past the deadline.
 
@@ -2126,7 +2126,7 @@ Rules:
 - `deliver_until_ms` needs durable semantics and a `logical_id`, and must be in the future and at most 24 h ahead (see the 400 codes above).
 - A second queued send with the same `logical_id`, recipient and payload answers the same 202 and stores nothing new. Its `deliver_until_ms` is the stored one. Other bytes than a held or delivered send under that key answer 409 `idempotency_conflict`.
 - 202 means the send is written and the directory is synced. If the directory sync fails the answer is 503 `outbox_not_durable`; the send is held and may still go out.
-- Retries run on a monotonic clock, so a wall-clock step does not stall them; the deadline uses the wall clock. After a restart every held send is due at once.
+- Retries run on a monotonic clock, so a wall-clock step does not stall them; the deadline uses the wall clock. After a restart held sends are spread deterministically over 0–30 s (capped at `deliver_until_ms`).
 - Cancel a held send with `DELETE /direct/receipts/:logical_id?agent_id=<hex>` (`x0x direct cancel`). While an attempt is in flight, a cancel or a new send under that key answers 409 `send_in_flight`. Blocking the contact during an attempt records that attempt's outcome and the send is not tried again.
 - A receipt answer for a queued or finished send includes `payload_digest` (hex BLAKE3 of the bytes the status is about). Compare it with the bytes you sent: the same `logical_id` can have been used for other bytes.
 - Payloads are stored unsealed (base64) in `direct_send_outbox.json`, a file with owner-only permissions (0600).
@@ -2140,10 +2140,10 @@ Rules:
   After `expired`, `failed` or `cancelled`, the same ACK turns the outcome into `delivered_late` (with that digest). If no machine was written (the record is older than this rule, the write failed, or the daemon stopped before the end of the pass), no late ACK settles the send, and a held send is sent again. Anything else changes nothing.
 - Once bytes were attempted under a `logical_id`, other bytes under it answer 409 `idempotency_conflict` (for 24 hours): the earlier bytes may have arrived.
 - An outcome is written durably before the send leaves the outbox. If it cannot be written, the send stays held (a cancel answers 503 `outbox_not_durable`). The next pass writes that outcome again and makes no new attempt for those bytes. A restart forgets the unwritten outcome, and the send is then decided again.
-- When a recipient's durable-capable capability advert arrives, its held sends are tried at once instead of at the next retry time. One recipient is nudged at most once every 2 seconds, so a flood of adverts does not resend faster than the first retry interval.
+- When a recipient's durable-capable capability advert, `PeerConnected`, or `AgentOnline` event arrives, its held sends become due at once and the next pass makes one real attempt regardless of the offline judgement (without resetting backoff; only a delivery or late ACK resets backoff for remaining held sends). One recipient is nudged at most once every 2 seconds, so wake churn does not resend faster than the first retry interval.
 - A sidecar that fails its checks at startup is moved aside (`.corrupt-<ms>`), and the daemon starts with an empty outbox.
 
-Decision: [A07](adr/consolidated/A07-r01-messages-receipts-history-and-retry.md) (amendments of 16 and 17 Nov 2026).
+Decision: [A07](adr/consolidated/A07-r01-messages-receipts-history-and-retry.md) (amendments of 16 and 17 Nov 2026, and 9 Dec 2026).
 
 ### `/direct/events` SSE message shape
 
@@ -3872,6 +3872,17 @@ Local, per-daemon history store for `dm:` / `group:` / `topic:` scopes.
 Rider tokens may call `GET /history` for scopes they are granted, with the
 limit clamped to 100. Durable DM sends (`require_durable_app_ack: true`)
 commit here before the sender's `200` (ADR-0030).
+
+Each row has `id`, `msg_id`, `scope`, `direction`, `provenance`,
+`author_agent`, `author_machine`, `content_type`, `payload` (base64),
+`signed`, `sent_at_ms`, `seen_at_ms`, `replace_key`, `thread_root`,
+`thread_parent`, `mentions` and `rider_provenance`. For group rows,
+`thread_root`, `thread_parent`, `mentions` and `rider_provenance` come from the
+signed group message. `mentions` is an array of AgentId hex (empty when there
+are none). `rider_provenance` is `null`, or
+`{"sub_agent_id", "rider_token_id", "scope", "verified_at_ingest": true}` when
+a rider sent the message. Rows that ingested under fork quarantine also carry
+`fork_quarantined_at_ingest: true`.
 
 ### Scope discovery — `GET /history/scopes` (issue #275)
 

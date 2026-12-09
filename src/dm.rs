@@ -2020,14 +2020,18 @@ pub fn validate_recipient_kem_key(
 
 /// Encrypt an inner `DmPlaintext` into a `DmPayload` using the recipient's
 /// ML-KEM-768 public key.
-pub fn encrypt_payload(
+#[derive(Serialize)]
+struct DmPlaintextRef<'a> {
+    request_id: [u8; 16],
+    payload: &'a [u8],
+    content_type: Option<&'a str>,
+}
+
+fn encrypt_payload_bytes(
     recipient_kem_pubkey_bytes: &[u8],
-    plaintext: &DmPlaintext,
+    plaintext_bytes: &[u8],
     aad: &[u8],
 ) -> Result<DmPayload> {
-    let plaintext_bytes = postcard::to_stdvec(plaintext)
-        .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
-
     let pk = MlKemPublicKey::from_bytes(KEM_VARIANT, recipient_kem_pubkey_bytes)
         .map_err(|e| IdentityError::Serialization(format!("recipient KEM pubkey decode: {e}")))?;
     let kem = MlKem::new(KEM_VARIANT);
@@ -2045,7 +2049,7 @@ pub fn encrypt_payload(
         .encrypt(
             Nonce::from_slice(&nonce),
             Payload {
-                msg: &plaintext_bytes,
+                msg: plaintext_bytes,
                 aad,
             },
         )
@@ -2056,6 +2060,16 @@ pub fn encrypt_payload(
         body_nonce: nonce,
         body_ciphertext: ct,
     })
+}
+
+pub fn encrypt_payload(
+    recipient_kem_pubkey_bytes: &[u8],
+    plaintext: &DmPlaintext,
+    aad: &[u8],
+) -> Result<DmPayload> {
+    let plaintext_bytes = postcard::to_stdvec(plaintext)
+        .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
+    encrypt_payload_bytes(recipient_kem_pubkey_bytes, &plaintext_bytes, aad)
 }
 
 /// Decrypt a `DmPayload` using the receiver's ML-KEM-768 secret key.
@@ -2191,6 +2205,26 @@ impl EnvelopeBuilder {
         content_type: Option<String>,
         recipient_kem_pubkey_bytes: &[u8],
     ) -> Result<DmBody> {
+        Self::build_payload_body_ref(
+            request_id,
+            sender_agent_id,
+            recipient_agent_id,
+            created_at_unix_ms,
+            &payload,
+            content_type.as_deref(),
+            recipient_kem_pubkey_bytes,
+        )
+    }
+
+    pub(crate) fn build_payload_body_ref(
+        request_id: &[u8; 16],
+        sender_agent_id: &[u8; 32],
+        recipient_agent_id: &[u8; 32],
+        created_at_unix_ms: u64,
+        payload: &[u8],
+        content_type: Option<&str>,
+        recipient_kem_pubkey_bytes: &[u8],
+    ) -> Result<DmBody> {
         if payload.len() > MAX_PAYLOAD_BYTES {
             return Err(IdentityError::Serialization(format!(
                 "DM payload exceeds MAX_PAYLOAD_BYTES ({} > {})",
@@ -2198,18 +2232,20 @@ impl EnvelopeBuilder {
                 MAX_PAYLOAD_BYTES
             )));
         }
-        let plaintext = DmPlaintext {
+        let plaintext = DmPlaintextRef {
             request_id: *request_id,
             payload,
             content_type,
         };
+        let plaintext_bytes = postcard::to_stdvec(&plaintext)
+            .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
         let aad = build_aead_aad(
             request_id,
             sender_agent_id,
             recipient_agent_id,
             created_at_unix_ms,
         );
-        let ciphertext = encrypt_payload(recipient_kem_pubkey_bytes, &plaintext, &aad)?;
+        let ciphertext = encrypt_payload_bytes(recipient_kem_pubkey_bytes, &plaintext_bytes, &aad)?;
         Ok(DmBody::Payload(ciphertext))
     }
 
@@ -2305,6 +2341,38 @@ impl EnvelopeBuilder {
     where
         F: FnOnce(&[u8]) -> std::result::Result<Vec<u8>, String>,
     {
+        Self::build_payload_envelope_with_version_ref(
+            protocol_version,
+            request_id,
+            self_agent_id,
+            self_machine_id,
+            machine_keypair,
+            recipient_agent_id,
+            recipient_kem_public_key,
+            created_at_unix_ms,
+            expires_at_unix_ms,
+            &payload,
+            sign,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_payload_envelope_with_version_ref<F>(
+        protocol_version: u16,
+        request_id: [u8; 16],
+        self_agent_id: &AgentId,
+        self_machine_id: &MachineId,
+        machine_keypair: &crate::identity::MachineKeypair,
+        recipient_agent_id: &AgentId,
+        recipient_kem_public_key: &[u8],
+        created_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        payload: &[u8],
+        sign: F,
+    ) -> std::result::Result<DmEnvelope, DmError>
+    where
+        F: FnOnce(&[u8]) -> std::result::Result<Vec<u8>, String>,
+    {
         if !(DM_PROTOCOL_V1..=DM_PROTOCOL_VERSION).contains(&protocol_version) {
             return Err(DmError::EnvelopeConstruction(format!(
                 "unsupported DM protocol version {protocol_version}"
@@ -2325,7 +2393,7 @@ impl EnvelopeBuilder {
                 "machine keypair does not own self_machine_id".to_string(),
             ));
         }
-        let body = Self::build_payload_body(
+        let body = Self::build_payload_body_ref(
             &request_id,
             self_agent_id.as_bytes(),
             recipient_agent_id.as_bytes(),
