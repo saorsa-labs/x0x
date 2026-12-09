@@ -10,7 +10,7 @@ use tracing::{debug, info, warn};
 
 use super::manifest::{encode_signed_manifest, verify_eligible_manifest, ReleaseManifest};
 use super::signature::RELEASE_SIGNING_KEY;
-use super::UpgradeError;
+use super::ReleaseError;
 
 /// Default GitHub API base URL.
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -19,18 +19,18 @@ const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 /// server readiness test point every update fetch at a loopback black hole.
 /// This seam does not exist in release builds — no environment variable can
 /// redirect the update source of a shipped `x0xd`.
-#[cfg(test)]
-pub(crate) static TEST_API_BASE_OVERRIDE: std::sync::Mutex<Option<String>> =
-    std::sync::Mutex::new(None);
+#[cfg(any(test, feature = "test-api-base-override"))]
+#[doc(hidden)]
+pub static TEST_API_BASE_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// Resolve the GitHub API base URL: the test-only override when set, else
 /// the real GitHub API.
-#[cfg(not(test))]
+#[cfg(not(any(test, feature = "test-api-base-override")))]
 fn github_api_base() -> String {
     DEFAULT_GITHUB_API_BASE.to_string()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-api-base-override"))]
 fn github_api_base() -> String {
     TEST_API_BASE_OVERRIDE
         .lock()
@@ -124,7 +124,7 @@ impl UpgradeMonitor {
     /// Returns `Some(VerifiedRelease)` if a newer version is available with a valid
     /// signed manifest, `None` otherwise. A current or older release still has a
     /// published version; `fetch_release_for_check` keeps it.
-    pub async fn check_for_updates(&self) -> Result<Option<VerifiedRelease>, UpgradeError> {
+    pub async fn check_for_updates(&self) -> Result<Option<VerifiedRelease>, ReleaseError> {
         Ok(self.fetch_release_for_check().await?.update)
     }
 
@@ -132,7 +132,7 @@ impl UpgradeMonitor {
     ///
     /// `check_for_updates` returns only `update`. Callers that print the
     /// published version use this so a current CLI does not hide the release.
-    pub(crate) async fn fetch_release_for_check(&self) -> Result<FetchedRelease, UpgradeError> {
+    pub async fn fetch_release_for_check(&self) -> Result<FetchedRelease, ReleaseError> {
         let release = self.fetch_latest_github_release().await?;
         match version_when_not_newer(&self.current_version, &release.tag_name)? {
             Some(version) => {
@@ -181,7 +181,7 @@ impl UpgradeMonitor {
     /// Used for rebroadcasting: after a node restarts on the latest version, it
     /// should still broadcast the manifest so peers who missed the initial gossip
     /// can receive it.
-    pub async fn fetch_current_manifest(&self) -> Result<Option<VerifiedRelease>, UpgradeError> {
+    pub async fn fetch_current_manifest(&self) -> Result<Option<VerifiedRelease>, ReleaseError> {
         let release = self.fetch_latest_github_release().await?;
 
         match self.fetch_verified_manifest(&release).await {
@@ -194,11 +194,11 @@ impl UpgradeMonitor {
     }
 
     /// Fetch the latest GitHub release metadata, respecting the prereleases flag.
-    async fn fetch_latest_github_release(&self) -> Result<GitHubRelease, UpgradeError> {
+    async fn fetch_latest_github_release(&self) -> Result<GitHubRelease, ReleaseError> {
         if self.include_prereleases {
             self.fetch_latest_release_including_prereleases()
                 .await
-                .map_err(UpgradeError::ManifestFetchFailed)
+                .map_err(ReleaseError::ManifestFetchFailed)
         } else {
             let api_url = format!("{}/repos/{}/releases/latest", self.api_base, self.repo);
             debug!("Checking for updates from: {}", api_url);
@@ -207,14 +207,14 @@ impl UpgradeMonitor {
                 .send()
                 .await
                 .map_err(|e| {
-                    UpgradeError::ManifestFetchFailed(format!("GitHub API request failed: {e}"))
+                    ReleaseError::ManifestFetchFailed(format!("GitHub API request failed: {e}"))
                 })?
                 .error_for_status()
-                .map_err(|e| UpgradeError::ManifestFetchFailed(format!("GitHub API error: {e}")))?
+                .map_err(|e| ReleaseError::ManifestFetchFailed(format!("GitHub API error: {e}")))?
                 .json::<GitHubRelease>()
                 .await
                 .map_err(|e| {
-                    UpgradeError::ManifestFetchFailed(format!(
+                    ReleaseError::ManifestFetchFailed(format!(
                         "Failed to parse GitHub release: {e}"
                     ))
                 })
@@ -229,7 +229,7 @@ impl UpgradeMonitor {
     pub async fn fetch_verified_manifest(
         &self,
         release: &GitHubRelease,
-    ) -> Result<VerifiedRelease, UpgradeError> {
+    ) -> Result<VerifiedRelease, ReleaseError> {
         self.fetch_verified_manifest_with_key(release, RELEASE_SIGNING_KEY)
             .await
     }
@@ -238,7 +238,7 @@ impl UpgradeMonitor {
         &self,
         release: &GitHubRelease,
         trusted_key: &[u8],
-    ) -> Result<VerifiedRelease, UpgradeError> {
+    ) -> Result<VerifiedRelease, ReleaseError> {
         info!("Fetching release manifest from GitHub");
 
         let manifest_asset = release
@@ -246,7 +246,7 @@ impl UpgradeMonitor {
             .iter()
             .find(|a| a.name == "release-manifest.json")
             .ok_or_else(|| {
-                UpgradeError::ManifestFetchFailed("release missing release-manifest.json".into())
+                ReleaseError::ManifestFetchFailed("release missing release-manifest.json".into())
             })?;
 
         let sig_asset = release
@@ -254,7 +254,7 @@ impl UpgradeMonitor {
             .iter()
             .find(|a| a.name == "release-manifest.json.sig")
             .ok_or_else(|| {
-                UpgradeError::ManifestFetchFailed(
+                ReleaseError::ManifestFetchFailed(
                     "release missing release-manifest.json.sig".into(),
                 )
             })?;
@@ -264,24 +264,24 @@ impl UpgradeMonitor {
             .get(&manifest_asset.browser_download_url)
             .send()
             .await
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
             .error_for_status()
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
             .bytes()
             .await
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?;
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?;
 
         let sig_bytes = self
             .client
             .get(&sig_asset.browser_download_url)
             .send()
             .await
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
             .error_for_status()
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?
             .bytes()
             .await
-            .map_err(|e| UpgradeError::ManifestFetchFailed(e.to_string()))?;
+            .map_err(|e| ReleaseError::ManifestFetchFailed(e.to_string()))?;
 
         let manifest = verify_eligible_manifest(&manifest_bytes, &sig_bytes, trusted_key)?;
 
@@ -326,7 +326,7 @@ impl UpgradeMonitor {
 }
 
 /// A fetched GitHub release and, when it is newer, its verified manifest.
-pub(crate) struct FetchedRelease {
+pub struct FetchedRelease {
     /// Tag version when this binary is current or ahead. Manifest version
     /// when a newer release verified.
     pub version: String,
@@ -341,10 +341,10 @@ pub(crate) struct FetchedRelease {
 pub(crate) fn version_when_not_newer(
     current: &Version,
     tag: &str,
-) -> Result<Option<String>, UpgradeError> {
+) -> Result<Option<String>, ReleaseError> {
     let published = version_from_tag(tag);
     let latest = Version::parse(published).map_err(|e| {
-        UpgradeError::ManifestFetchFailed(format!("Invalid version in tag '{tag}': {e}"))
+        ReleaseError::ManifestFetchFailed(format!("Invalid version in tag '{tag}': {e}"))
     })?;
     if latest <= *current {
         Ok(Some(published.to_string()))
@@ -363,50 +363,50 @@ pub fn version_from_tag(tag: &str) -> &str {
 /// The existing name is retained for callers. In addition to timestamp limits,
 /// this checks signed channel/version consistency and the unconditional
 /// prerelease ban (D186). No configuration flag can bypass these rules.
-pub fn validate_manifest_timestamp(manifest: &ReleaseManifest) -> Result<(), UpgradeError> {
+pub fn validate_manifest_timestamp(manifest: &ReleaseManifest) -> Result<(), ReleaseError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| UpgradeError::InvalidManifest(format!("invalid local clock: {error}")))?
+        .map_err(|error| ReleaseError::InvalidManifest(format!("invalid local clock: {error}")))?
         .as_secs();
     validate_manifest_at(manifest, now)
 }
 
-fn validate_manifest_at(manifest: &ReleaseManifest, now: u64) -> Result<(), UpgradeError> {
+fn validate_manifest_at(manifest: &ReleaseManifest, now: u64) -> Result<(), ReleaseError> {
     let version = Version::parse(&manifest.version)
-        .map_err(|error| UpgradeError::InvalidManifest(format!("invalid version: {error}")))?;
+        .map_err(|error| ReleaseError::InvalidManifest(format!("invalid version: {error}")))?;
     match manifest.channel.as_str() {
         "stable" if version.pre.is_empty() => {}
         "stable" | "prerelease" if (manifest.channel == "stable") != version.pre.is_empty() => {
-            return Err(UpgradeError::InvalidManifest(
+            return Err(ReleaseError::InvalidManifest(
                 "channel/version mismatch".into(),
             ));
         }
         "prerelease" => {
-            return Err(UpgradeError::InvalidManifest(
+            return Err(ReleaseError::InvalidManifest(
                 "prerelease manifests are prohibited".into(),
             ));
         }
         _ => {
-            return Err(UpgradeError::InvalidManifest(
+            return Err(ReleaseError::InvalidManifest(
                 "unknown manifest channel".into(),
             ))
         }
     }
     if manifest.timestamp == 0 {
-        return Err(UpgradeError::InvalidManifest(
+        return Err(ReleaseError::InvalidManifest(
             "manifest timestamp is zero".into(),
         ));
     }
     const MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
     if manifest.timestamp.saturating_sub(now) > MAX_FUTURE_SKEW_SECS {
-        return Err(UpgradeError::ManifestTimestampInFuture {
+        return Err(ReleaseError::ManifestTimestampInFuture {
             timestamp: manifest.timestamp,
             now,
             max_future_skew_secs: MAX_FUTURE_SKEW_SECS,
         });
     }
     if now.saturating_sub(manifest.timestamp) > MAX_MANIFEST_AGE_SECS {
-        return Err(UpgradeError::InvalidManifest(
+        return Err(ReleaseError::InvalidManifest(
             "manifest too old: exceeds 30 days".into(),
         ));
     }
@@ -716,21 +716,11 @@ mod tests {
                     "include_prereleases={include}: {wire}"
                 );
             }
-            if let Ok(manifest) = serde_json::from_slice::<ReleaseManifest>(&bytes) {
-                let result = super::super::apply::AutoApplyUpgrader::new("x0xd")
-                    .apply_upgrade_from_manifest(&manifest)
-                    .await;
-                assert_eq!(
-                    matches!(result, Err(UpgradeError::NoPlatformAsset)),
-                    eligible,
-                    "apply: {wire}"
-                );
-            }
             let mut tampered = bytes.clone();
             tampered.push(b' ');
             assert!(matches!(
                 verify_eligible_manifest(&tampered, &signature, &public.to_bytes()),
-                Err(UpgradeError::ManifestSignatureInvalid)
+                Err(ReleaseError::ManifestSignatureInvalid)
             ));
         }
         let mut manifest: ReleaseManifest = serde_json::from_value(base).unwrap();
@@ -739,7 +729,7 @@ mod tests {
         manifest.timestamp += 1;
         assert!(matches!(
             validate_manifest_at(&manifest, now),
-            Err(UpgradeError::ManifestTimestampInFuture {
+            Err(ReleaseError::ManifestTimestampInFuture {
                 max_future_skew_secs: 300,
                 ..
             })
@@ -786,7 +776,7 @@ mod tests {
         let release = release_with_manifest_urls(manifest_url, sig_url);
 
         let err = monitor.fetch_verified_manifest(&release).await.unwrap_err();
-        assert!(matches!(err, UpgradeError::ManifestFetchFailed(_)));
+        assert!(matches!(err, ReleaseError::ManifestFetchFailed(_)));
     }
 
     #[tokio::test]
@@ -798,7 +788,7 @@ mod tests {
         let release = release_with_manifest_urls(manifest_url, sig_url);
 
         let err = monitor.fetch_verified_manifest(&release).await.unwrap_err();
-        assert!(matches!(err, UpgradeError::ManifestFetchFailed(_)));
+        assert!(matches!(err, ReleaseError::ManifestFetchFailed(_)));
     }
 
     #[tokio::test]
@@ -810,6 +800,6 @@ mod tests {
         let release = release_with_manifest_urls(manifest_url, sig_url);
 
         let err = monitor.fetch_verified_manifest(&release).await.unwrap_err();
-        assert!(matches!(err, UpgradeError::ManifestSignatureInvalid));
+        assert!(matches!(err, ReleaseError::ManifestSignatureInvalid));
     }
 }

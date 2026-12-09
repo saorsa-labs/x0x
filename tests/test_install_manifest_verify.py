@@ -45,7 +45,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALL_SH = ROOT / "scripts" / "install.sh"
-SIGNATURE_RS = ROOT / "src" / "upgrade" / "signature.rs"
+SIGNATURE_RS = ROOT / "crates" / "x0x-release" / "src" / "signature.rs"
 PLATFORM = "linux-x64-gnu"
 TARGET_TRIPLE = "x86_64-unknown-linux-gnu"
 
