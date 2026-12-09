@@ -79,6 +79,7 @@ const SETTLE: Duration = Duration::from_secs(30);
 const RETRY_FLOOR: Duration = Duration::from_millis(1500);
 /// How far before the release point the pre-release read happens.
 const READ_MARGIN: Duration = Duration::from_millis(50);
+const HOLDERS_POLL: Duration = Duration::from_millis(50);
 const PROBE: &[u8] = b"w3h-1581b probe";
 
 const FINAL_CONTROL: &str = "designated_a_seals_once_after_the_retry_floor_with_no_sibling";
@@ -347,19 +348,42 @@ async fn holds_revocation(sim: &Sim, label: &str, subject_hex: &str) -> Result<b
 
 /// Wait until every holder holds B's revocation record; a timeout is
 /// INFRA (the trigger never reached its target).
-async fn await_holders(sim: &Sim, holders: &[&str], b_hex: &str) -> Result<()> {
+async fn await_holders(
+    sim: &Sim,
+    holders: &[&str],
+    b_hex: &str,
+    pace_until: Duration,
+) -> Result<()> {
     let mut seen = Observations::default();
     let what = "the holders hold B's revocation";
     let waited = sim
-        .until(what, EVIDENCE, async |s: &Sim| {
-            for holder in holders {
-                match seen.observe(holds_revocation(s, holder, b_hex)).await {
-                    Some(true) => {}
-                    Some(false) => return false,
-                    None => return true,
+        .within(what, EVIDENCE, async {
+            let mut last_step: Option<std::time::Instant> = None;
+            loop {
+                let mut all = true;
+                for holder in holders {
+                    match seen.observe(holds_revocation(sim, holder, b_hex)).await {
+                        Some(true) => {}
+                        Some(false) => {
+                            all = false;
+                            break;
+                        }
+                        None => return,
+                    }
                 }
+                if all {
+                    return;
+                }
+                if let Some(prev) = last_step {
+                    if sim.fabric().now() < pace_until {
+                        if let Some(remaining) = HOLDERS_POLL.checked_sub(prev.elapsed()) {
+                            std::thread::sleep(remaining);
+                        }
+                    }
+                }
+                last_step = Some(std::time::Instant::now());
+                tokio::time::sleep(HOLDERS_POLL).await;
             }
-            true
         })
         .await;
     if let Err(error) = waited {
@@ -692,12 +716,12 @@ async fn control_arm(sim: &mut Sim, receipt: &mut Receipt, labels: &[&str]) -> R
         .await?;
     ensure!(status.is_success(), "B self-revokes: {status} {body}");
     // D observes first (with C); A observes nothing yet.
-    await_holders(sim, &["D", "C"], &b_hex).await?;
+    let read_at = floor.saturating_sub(READ_MARGIN);
+    await_holders(sim, &["D", "C"], &b_hex, read_at).await?;
 
     // Just before the floor: A holds no revocation record for B and has
     // no S4 row for B, so its T_obs is not before the floor (a row, once
     // created, stays).
-    let read_at = floor.saturating_sub(READ_MARGIN);
     let left = read_at.saturating_sub(sim.fabric().now());
     // The read must land before the floor; if awaiting the holders
     // already spent the margin, the arm's premise broke (INFRA).
@@ -983,7 +1007,7 @@ async fn loss_arm(sim: &mut Sim, receipt: &mut Receipt, labels: &[&str]) -> Resu
         )
         .await?;
     ensure!(status.is_success(), "B self-revokes: {status} {body}");
-    await_holders(sim, &survivors, &b_hex).await?;
+    await_holders(sim, &survivors, &b_hex, t0.saturating_add(RETRY_FLOOR)).await?;
 
     // No premature sibling: at W/2 no survivor has rekeyed and none is
     // quarantined, and B is still listed (only the designated admin,
