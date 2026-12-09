@@ -508,6 +508,18 @@ async fn cache_peer(agent: &Agent, peer: ant_quic::PeerId, addr: SocketAddr) {
         .await;
 }
 
+async fn cache_coordinator_peer(agent: &Agent, peer: ant_quic::PeerId, addr: SocketAddr) {
+    let mut caps = ant_quic::bootstrap_cache::PeerCapabilities::default();
+    caps.record_assist_hints(false, true);
+    agent
+        .network()
+        .expect("agent network")
+        .bootstrap_cache()
+        .expect("agent bootstrap cache")
+        .add_from_connection(peer, vec![addr], Some(caps))
+        .await;
+}
+
 /// Peers for which the network emitted `PeerConnected` (an outbound dial
 /// that returned `Ok`, or an admitted inbound connection).
 fn drain_connected(
@@ -539,6 +551,26 @@ async fn join_watching(
     loop {
         tokio::select! {
             result = &mut join => return Some(result),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                if count(&join_events_for(watch), JOIN_JOINED) > 0
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+async fn join_handle_watching(
+    join: &mut tokio::task::JoinHandle<x0x::error::Result<()>>,
+    watch: SocketAddr,
+    bound: Duration,
+) -> Option<x0x::error::Result<()>> {
+    let deadline = tokio::time::Instant::now() + bound;
+    loop {
+        tokio::select! {
+            result = &mut *join => return Some(result.expect("join task")),
             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                 if count(&join_events_for(watch), JOIN_JOINED) > 0
                     || tokio::time::Instant::now() >= deadline
@@ -597,13 +629,13 @@ fn assert_cross_plane_peer_not_joined(peer: ant_quic::PeerId, addr: SocketAddr, 
 /// Phase 1 waits on that dial and the cross-plane refusal lands before the
 /// JOIN, as it did in prod (refusal at 21:59:38, JOIN at 21:59:48). The
 /// unfixed join then retried the refused seed without success.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn issue1321_cached_cross_plane_peer_is_not_a_join_seed() {
     install_join_capture();
     let dir = tempfile::tempdir().expect("tmpdir");
     let (_testnet, testnet_peer, testnet_addr) =
         remote_agent(dir.path(), "testnet", Some("x0x.test.testnet")).await;
-    let prod = build_agent(dir.path(), "prod", Some("x0x.test.prod")).await;
+    let prod = Arc::new(build_agent(dir.path(), "prod", Some("x0x.test.prod")).await);
 
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent udp socket");
     let silent_addr = silent.local_addr().expect("silent addr");
@@ -612,13 +644,55 @@ async fn issue1321_cached_cross_plane_peer_is_not_a_join_seed() {
 
     let prod_network = prod.network().expect("prod network");
     let mut prod_events = prod_network.subscribe();
-    let joined = join_watching(&prod, testnet_addr, REFUSAL_JOIN_BOUND).await;
 
+    PLANE_REFUSAL_GATE.arm();
+    JOIN_COMPLETE_GATE.arm();
+    let mut join = spawn_join(&prod);
+
+    let connected_deadline = tokio::time::Instant::now() + JOIN_BOUND;
+    let mut saw_connected = false;
+    while !saw_connected {
+        let remaining = connected_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, prod_events.recv()).await {
+            Ok(Ok(NetworkEvent::PeerConnected { peer_id, .. })) if peer_id == testnet_peer.0 => {
+                saw_connected = true;
+            }
+            Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+        }
+    }
+    let refusals_held = PLANE_REFUSAL_GATE.wait_held(2, REFUSAL_HOLD_BOUND).await;
+    PLANE_REFUSAL_GATE.open();
+    if !saw_connected || !refusals_held {
+        JOIN_COMPLETE_GATE.open();
+    }
     assert!(
-        drain_connected(&mut prod_events).contains(&testnet_peer.0),
+        saw_connected,
         "scenario: the join must dial the cached cross-plane peer successfully \
          (that dial result is what reached the JOIN seeds on saorsa-6)"
     );
+    assert!(
+        refusals_held,
+        "scenario: both cross-plane refusals must be held at PLANE_REFUSAL_GATE (held: {})",
+        PLANE_REFUSAL_GATE.held()
+    );
+
+    let suppress_deadline = tokio::time::Instant::now() + REFUSAL_HOLD_BOUND;
+    while !prod_network.is_reconnect_suppressed(testnet_peer.0)
+        && tokio::time::Instant::now() < suppress_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    JOIN_COMPLETE_GATE.open();
+    assert!(
+        prod_network.is_reconnect_suppressed(testnet_peer.0),
+        "scenario: prod must write a #292 refusal tombstone for the cross-plane peer"
+    );
+
+    let joined = join_handle_watching(&mut join, testnet_addr, REFUSAL_JOIN_BOUND).await;
     assert_cross_plane_peer_not_joined(testnet_peer, testnet_addr, prod.machine_id().0);
     assert!(
         matches!(joined, Some(Ok(()))),
@@ -1394,7 +1468,7 @@ async fn shutdown_at_phase_start(gate: &'static Gate) -> PhaseStartShutdown {
     let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent udp socket");
     let silent_addr = silent.local_addr().expect("silent addr");
     let prod = Arc::new(build_agent(dir.path(), "prod", Some(PROD_PLANE)).await);
-    cache_peer(&prod, ant_quic::PeerId([0x51; 32]), silent_addr).await;
+    cache_coordinator_peer(&prod, ant_quic::PeerId([0x51; 32]), silent_addr).await;
 
     gate.arm();
     let join = spawn_join(&prod);
