@@ -5432,6 +5432,7 @@ dependencies = [
  "which",
  "x0x-api",
  "x0x-gui",
+ "x0x-identity",
  "zeroize",
  "zip",
 ]
@@ -5443,6 +5444,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.20",
 ]
 
@@ -5454,6 +5456,28 @@ dependencies = [
  "sha2",
  "tempfile",
  "x0x-api",
+]
+
+[[package]]
+name = "x0x-identity"
+version = "0.62.1"
+dependencies = [
+ "ant-quic 0.37.2",
+ "base64 0.22.1",
+ "bincode",
+ "blake3",
+ "dirs",
+ "fips204",
+ "four-word-networking",
+ "hex",
+ "postcard",
+ "saorsa-mls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -509,6 +509,46 @@ enum Commands {
         #[arg(long = "as", value_name = "LABEL")]
         label: String,
     },
+    /// Local AI model management.
+    Ai {
+        #[command(subcommand)]
+        sub: AiSub,
+    },
+}
+
+/// `x0x ai` sub-actions.
+#[derive(Subcommand)]
+enum AiSub {
+    /// Manage curated local GGUF models and `models.lock`.
+    Models {
+        #[command(subcommand)]
+        sub: AiModelsSub,
+    },
+}
+
+/// `x0x ai models` sub-actions.
+#[derive(Subcommand)]
+enum AiModelsSub {
+    /// List curated local models and their installed state.
+    List,
+    /// Download and verify a pinned model from Hugging Face.
+    Pull {
+        /// Catalogue model identifier (e.g. `qwen3.5-9b-q4_k_m`).
+        id: String,
+        /// Allow downloading a model whose licence is not Apache-2.0 or MIT.
+        #[arg(long)]
+        allow_licence: bool,
+    },
+    /// Remove an installed model file and its `models.lock` entry.
+    Rm {
+        /// Installed model identifier.
+        id: String,
+    },
+    /// Re-hash installed model files against `models.lock`.
+    Verify {
+        /// Optional model identifier (verifies all locked models when omitted).
+        id: Option<String>,
+    },
 }
 
 /// `x0x harness` sub-actions.
@@ -2800,6 +2840,27 @@ async fn run(
         Commands::Mcp { label } => {
             return commands::mcp::run_stdio(name, api, label).await;
         }
+        Commands::Ai { sub } => {
+            let models_dir = x0x::storage::x0x_home_dir()
+                .ok_or_else(|| {
+                    anyhow::anyhow!("could not determine x0x home directory (set X0X_HOME or HOME)")
+                })?
+                .join("models");
+            return match sub {
+                AiSub::Models { sub } => match sub {
+                    AiModelsSub::List => commands::ai::models_list(&models_dir, format).await,
+                    AiModelsSub::Pull { id, allow_licence } => {
+                        commands::ai::models_pull(&models_dir, id, *allow_licence, format).await
+                    }
+                    AiModelsSub::Rm { id } => {
+                        commands::ai::models_rm(&models_dir, id, format).await
+                    }
+                    AiModelsSub::Verify { id } => {
+                        commands::ai::models_verify(&models_dir, id.as_deref(), format).await
+                    }
+                },
+            };
+        }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
             HarnessSub::Setup { target } => return commands::harness::setup(target),
@@ -4198,6 +4259,7 @@ async fn run(
             }
         },
         Commands::Routes { .. }
+        | Commands::Ai { .. }
         | Commands::Mcp { .. }
         | Commands::Tree
         | Commands::Uninstall
@@ -4373,6 +4435,12 @@ x0x (v{VERSION})
 |   +-- accept-file        Accept incoming transfer
 |   +-- reject-file        Reject incoming transfer
 |
++-- AI
+|   +-- ai models list     List curated local models and installed state
+|   +-- ai models pull     Download and verify a pinned model from Hugging Face
+|   +-- ai models rm       Remove an installed model and its models.lock entry
+|   +-- ai models verify   Re-hash installed model files against models.lock
+|
 +-- System
     +-- constitution       Display the x0x Constitution
     +-- upgrade            Check releases or ask the running daemon to apply
@@ -4441,7 +4509,7 @@ async fn uninstall() -> anyhow::Result<()> {
         eprintln!();
         eprintln!("Data preserved at: {}", data_dir.display());
     }
-    if let Some(home) = x0x::storage::x0x_home_dir() {
+    if let Some(home) = x0x_identity::storage::default_home_dir() {
         if home.exists() {
             eprintln!("Keys preserved at: {}", home.display());
         }
@@ -4506,8 +4574,8 @@ async fn purge() -> anyhow::Result<()> {
     // identity directory itself — with X0X_HOME=/tmp/site/x0x that is
     // /tmp/site/x0x, not /tmp/site/.x0x. Passing the override's parent
     // made purge miss the override and read the wrong confirmation key.
-    let x0x_home =
-        x0x::storage::x0x_home_dir().or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
+    let x0x_home = x0x_identity::storage::default_home_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
     let paths_to_remove =
         commands::purge::collect_purge_paths(data_dir.as_deref(), x0x_home.as_deref());
     for purge_path in &paths_to_remove {

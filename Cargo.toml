@@ -35,6 +35,7 @@ members = [
     ".",
     "crates/x0x-api",
     "crates/x0x-gui",
+    "crates/x0x-identity",
     "tests/harness",
 ]
 
@@ -44,6 +45,7 @@ version = "0.62.1"
 [dependencies]
 x0x-api = { path = "crates/x0x-api", version = "=0.62.1" }
 x0x-gui = { path = "crates/x0x-gui", version = "=0.62.1" }
+x0x-identity = { path = "crates/x0x-identity", version = "=0.62.1" }
 anyhow = "1.0"
 # 0.36.0 ships Phase 2 NAT traversal & dual-stack connectivity (ant-quic #401,
 # #402, ADR-024): runtime-toggleable MasqueRelayServer with RelayServiceQuota
