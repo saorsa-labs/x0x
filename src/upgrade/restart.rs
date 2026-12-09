@@ -76,6 +76,8 @@ const RELEASE_TIMEOUT_ENV: &str = "X0X_UPGRADE_HANDOFF_RELEASE_TIMEOUT_SECS";
 /// Environment override for each `/health` wait (seconds).
 const HEALTH_TIMEOUT_ENV: &str = "X0X_UPGRADE_HANDOFF_HEALTH_TIMEOUT_SECS";
 
+const LOG_DIR_ENV: &str = "X0X_LOG_DIR";
+
 /// Environment variables recorded in the handoff file for diagnosability. The
 /// spawned processes inherit the full environment anyway; this whitelist is
 /// what a crash-loop post-mortem needs to see.
@@ -83,7 +85,7 @@ const ENV_WHITELIST: &[&str] = &[
     "INVOCATION_ID",
     SUPERVISED_ENV_VAR,
     WINDOWS_WRAPPER_ENV_VAR,
-    "X0X_LOG_DIR",
+    LOG_DIR_ENV,
     "RUST_LOG",
 ];
 
@@ -3637,6 +3639,107 @@ fn scrub_launcher_boot_fd(cmd: &mut std::process::Command) {
     cmd.env_remove(LAUNCHER_BOOT_FD_ENV);
 }
 
+fn resolve_carried_log_dir(
+    env_log_dir: Option<&std::ffi::OsStr>,
+    handoff: &UpgradeHandoff,
+) -> Option<std::ffi::OsString> {
+    env_log_dir
+        .filter(|v| !v.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .or_else(|| {
+            handoff
+                .env
+                .get(LOG_DIR_ENV)
+                .filter(|v| !v.is_empty())
+                .map(std::ffi::OsString::from)
+        })
+}
+
+fn build_handoff_helper_command(
+    helper_binary: &Path,
+    handoff_path: &Path,
+    handoff: &UpgradeHandoff,
+    env_log_dir: Option<&std::ffi::OsStr>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(helper_binary);
+    cmd.arg(UPGRADE_HANDOFF_FLAG).arg(handoff_path);
+    cmd.stdin(std::process::Stdio::null());
+    scrub_launcher_boot_fd(&mut cmd);
+    if let Some(log_dir) = resolve_carried_log_dir(env_log_dir, handoff) {
+        cmd.env(LOG_DIR_ENV, log_dir);
+    }
+    detach_from_terminal(&mut cmd);
+    cmd
+}
+
+fn build_respawn_command(
+    binary: &Path,
+    handoff: &UpgradeHandoff,
+    env_log_dir: Option<&std::ffi::OsStr>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.args(build_spawn_args(&handoff.argv));
+    if !handoff.cwd.is_empty() {
+        cmd.current_dir(&handoff.cwd);
+    }
+    cmd.stdin(std::process::Stdio::null());
+    scrub_launcher_boot_fd(&mut cmd);
+    if let Some(log_dir) = resolve_carried_log_dir(env_log_dir, handoff) {
+        cmd.env(LOG_DIR_ENV, log_dir);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group: signals aimed at the helper's group must not
+        // reach the daemon.
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd
+}
+
+fn resolve_handoff_log_dir(
+    env_log_dir: Option<&std::ffi::OsStr>,
+    handoff: Option<&UpgradeHandoff>,
+    data_dir: &Path,
+    stderr_is_null: bool,
+    journal_stream_set: bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_log_dir.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = handoff
+        .and_then(|h| h.env.get(LOG_DIR_ENV))
+        .filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(dir));
+    }
+    if stderr_is_null && !journal_stream_set && data_dir.is_dir() {
+        return Some(data_dir.join("logs"));
+    }
+    None
+}
+
+fn emit_handoff_log(log_dir: Option<&Path>, message: &str) {
+    eprintln!("{message}");
+    let Some(dir) = log_dir else {
+        return;
+    };
+    if super::log_flush::create_private_log_dir(dir).is_err() {
+        return;
+    }
+    let path = dir.join(super::log_flush::DEFAULT_LOG_FILE_NAME);
+    if let Ok(mut file) = super::log_flush::open_default_log_file(&path) {
+        use std::io::Write as _;
+        let _ = writeln!(file, "{message}");
+    }
+}
+
 /// Start the transactional handoff from the old daemon after a swap Success.
 ///
 /// Writes the handoff file, spawns a detached helper (in a new session, so it
@@ -3670,11 +3773,13 @@ pub fn begin_transactional_handoff(
         handoff.target_path.clone()
     };
 
-    let mut cmd = std::process::Command::new(&helper_binary);
-    cmd.arg(UPGRADE_HANDOFF_FLAG).arg(handoff_path);
-    cmd.stdin(std::process::Stdio::null());
-    scrub_launcher_boot_fd(&mut cmd);
-    detach_from_terminal(&mut cmd);
+    let env_log_dir = std::env::var_os(LOG_DIR_ENV);
+    let mut cmd = build_handoff_helper_command(
+        &helper_binary,
+        handoff_path,
+        &handoff,
+        env_log_dir.as_deref(),
+    );
 
     match cmd.spawn() {
         Ok(child) => {
@@ -3783,21 +3888,51 @@ fn bounded_graceful_wait(api_addr: Option<SocketAddr>, bound: Duration) {
 ///
 /// The helper joins no gossip, binds nothing, and takes no instance lock.
 pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
-    eprintln!(
-        "x0xd: upgrade handoff helper starting ({})",
-        handoff_path.display()
+    let data_dir = data_dir_of(handoff_path);
+    let env_log_dir = std::env::var_os(LOG_DIR_ENV);
+    let stderr_null = super::log_flush::stderr_is_null_device();
+    let journal_stream = super::log_flush::journal_stream_active();
+    let initial_log_dir = resolve_handoff_log_dir(
+        env_log_dir.as_deref(),
+        None,
+        &data_dir,
+        stderr_null,
+        journal_stream,
     );
     let handoff = match UpgradeHandoff::read(handoff_path) {
         Ok(h) => h,
         Err(e) => {
-            eprintln!(
-                "x0xd: cannot read handoff file {}: {e}",
-                handoff_path.display()
+            emit_handoff_log(
+                initial_log_dir.as_deref(),
+                &format!(
+                    "x0xd: upgrade handoff helper starting ({})",
+                    handoff_path.display()
+                ),
+            );
+            emit_handoff_log(
+                initial_log_dir.as_deref(),
+                &format!(
+                    "x0xd: cannot read handoff file {}: {e}",
+                    handoff_path.display()
+                ),
             );
             return 2;
         }
     };
-    let data_dir = data_dir_of(handoff_path);
+    let log_dir = resolve_handoff_log_dir(
+        env_log_dir.as_deref(),
+        Some(&handoff),
+        &data_dir,
+        stderr_null,
+        journal_stream,
+    );
+    emit_handoff_log(
+        log_dir.as_deref(),
+        &format!(
+            "x0xd: upgrade handoff helper starting ({})",
+            handoff_path.display()
+        ),
+    );
 
     // Step 1: the old process must die and release the API port. The helper
     // never signals or kills it — history.db durability depends on the old
@@ -3810,12 +3945,13 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
             handoff.old_pid, handoff.from_version, restore
         );
         write_upgrade_failed(&data_dir, &reason, &handoff);
-        eprintln!("x0xd: UPGRADE FAILED — {reason}");
+        emit_handoff_log(
+            log_dir.as_deref(),
+            &format!("x0xd: UPGRADE FAILED — {reason}"),
+        );
         return 3;
     }
 
-    // Step 2: prove the new binary serves the target version before
-    // committing the restart.
     let health_timeout = env_timeout(HEALTH_TIMEOUT_ENV);
     let new_outcome = spawn_and_await_health(
         &handoff.target_path,
@@ -3827,31 +3963,45 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
     );
     match new_outcome {
         SpawnHealthOutcome::Healthy => {
-            finish_success(handoff_path, &handoff, &handoff.to_version, "new");
+            finish_success(
+                handoff_path,
+                &handoff,
+                &handoff.to_version,
+                "new",
+                log_dir.as_deref(),
+            );
             return 0;
         }
         SpawnHealthOutcome::SpawnFailed(e) => {
-            eprintln!(
-                "x0xd: new binary {} failed to spawn: {e}; rolling back to {}",
-                handoff.target_path.display(),
-                handoff.from_version
+            emit_handoff_log(
+                log_dir.as_deref(),
+                &format!(
+                    "x0xd: new binary {} failed to spawn: {e}; rolling back to {}",
+                    handoff.target_path.display(),
+                    handoff.from_version
+                ),
             );
         }
         SpawnHealthOutcome::Unhealthy => {
-            eprintln!(
-                "x0xd: new binary {} did not serve /health within {}s; rolling back to {}",
-                handoff.target_path.display(),
-                health_timeout.as_secs(),
-                handoff.from_version
+            emit_handoff_log(
+                log_dir.as_deref(),
+                &format!(
+                    "x0xd: new binary {} did not serve /health within {}s; rolling back to {}",
+                    handoff.target_path.display(),
+                    health_timeout.as_secs(),
+                    handoff.from_version
+                ),
             );
         }
     }
 
-    // Step 3: rollback — restore the previous binary and respawn it.
     if let Err(e) = restore_backup(&handoff.backup_path, &handoff.target_path) {
         let reason = format!("rollback restore failed after new binary did not come up: {e}");
         write_upgrade_failed(&data_dir, &reason, &handoff);
-        eprintln!("x0xd: UPGRADE FAILED — {reason}");
+        emit_handoff_log(
+            log_dir.as_deref(),
+            &format!("x0xd: UPGRADE FAILED — {reason}"),
+        );
         return 4;
     }
     match spawn_and_await_health(
@@ -3863,7 +4013,13 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
         HealthGate::Restored,
     ) {
         SpawnHealthOutcome::Healthy => {
-            finish_success(handoff_path, &handoff, &handoff.from_version, "restored");
+            finish_success(
+                handoff_path,
+                &handoff,
+                &handoff.from_version,
+                "restored",
+                log_dir.as_deref(),
+            );
             return 0;
         }
         SpawnHealthOutcome::SpawnFailed(e) => {
@@ -3872,7 +4028,10 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
                 handoff.target_path.display()
             );
             write_upgrade_failed(&data_dir, &reason, &handoff);
-            eprintln!("x0xd: UPGRADE FAILED — {reason}");
+            emit_handoff_log(
+                log_dir.as_deref(),
+                &format!("x0xd: UPGRADE FAILED — {reason}"),
+            );
         }
         SpawnHealthOutcome::Unhealthy => {
             let reason = format!(
@@ -3881,24 +4040,39 @@ pub fn run_upgrade_handoff(handoff_path: &Path) -> i32 {
                 health_timeout.as_secs()
             );
             write_upgrade_failed(&data_dir, &reason, &handoff);
-            eprintln!("x0xd: UPGRADE FAILED — {reason}");
+            emit_handoff_log(
+                log_dir.as_deref(),
+                &format!("x0xd: UPGRADE FAILED — {reason}"),
+            );
         }
     }
     5
 }
 
 /// Delete the handoff file and report a committed restart (I2 step 6).
-fn finish_success(handoff_path: &Path, handoff: &UpgradeHandoff, version: &str, which: &str) {
+fn finish_success(
+    handoff_path: &Path,
+    handoff: &UpgradeHandoff,
+    version: &str,
+    which: &str,
+    log_dir: Option<&Path>,
+) {
     if let Err(e) = std::fs::remove_file(handoff_path) {
-        eprintln!(
-            "x0xd: warning: could not remove handoff file {}: {e}",
-            handoff_path.display()
+        emit_handoff_log(
+            log_dir,
+            &format!(
+                "x0xd: warning: could not remove handoff file {}: {e}",
+                handoff_path.display()
+            ),
         );
     }
-    eprintln!(
-        "x0xd: upgrade handoff complete — {which} binary on {} serving {}",
-        handoff.target_path.display(),
-        version
+    emit_handoff_log(
+        log_dir,
+        &format!(
+            "x0xd: upgrade handoff complete — {which} binary on {} serving {}",
+            handoff.target_path.display(),
+            version
+        ),
     );
 }
 
@@ -3925,26 +4099,8 @@ fn spawn_and_await_health(
     expected_version: &str,
     gate: HealthGate,
 ) -> SpawnHealthOutcome {
-    let mut cmd = std::process::Command::new(binary);
-    cmd.args(build_spawn_args(&handoff.argv));
-    if !handoff.cwd.is_empty() {
-        cmd.current_dir(&handoff.cwd);
-    }
-    cmd.stdin(std::process::Stdio::null());
-    scrub_launcher_boot_fd(&mut cmd);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Own process group: signals aimed at the helper's group must not
-        // reach the daemon.
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
+    let env_log_dir = std::env::var_os(LOG_DIR_ENV);
+    let mut cmd = build_respawn_command(binary, handoff, env_log_dir.as_deref());
 
     let mut child = match cmd.spawn() {
         Ok(child) => child,
@@ -5892,6 +6048,140 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(key, value)| key == LAUNCHER_BOOT_FD_ENV && value.is_none()));
+    }
+
+    #[test]
+    fn handoff_commands_carry_log_dir_to_helper_and_respawn() {
+        let mut handoff = UpgradeHandoff {
+            from_version: "1.2.3".to_string(),
+            to_version: "1.3.0".to_string(),
+            target_path: PathBuf::from("/opt/x0x/bin/x0xd"),
+            backup_path: PathBuf::from("/opt/x0x/bin/x0xd.backup"),
+            argv: vec![
+                "x0xd".to_string(),
+                "--name".to_string(),
+                "alice".to_string(),
+            ],
+            cwd: "/tmp".to_string(),
+            env: BTreeMap::new(),
+            old_pid: 4242,
+            api_addr: "127.0.0.1:12700".parse().unwrap(),
+            started_at: 1_700_000_000,
+            mode: RestartMode::TransactionalHandoff,
+            launchd_verified: None,
+            systemd_verified: None,
+        };
+        let handoff_path = Path::new("/var/lib/x0x/upgrade-handoff.json");
+        let log_dir = std::ffi::OsStr::new("/var/lib/x0x/logs");
+
+        let helper_cmd = build_handoff_helper_command(
+            &handoff.backup_path,
+            handoff_path,
+            &handoff,
+            Some(log_dir),
+        );
+        let respawn_cmd = build_respawn_command(&handoff.target_path, &handoff, Some(log_dir));
+        for cmd in [&helper_cmd, &respawn_cmd] {
+            let carried = cmd
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(LOG_DIR_ENV))
+                .and_then(|(_, v)| v);
+            assert_eq!(carried, Some(log_dir));
+            assert!(cmd
+                .get_envs()
+                .any(|(k, v)| k == LAUNCHER_BOOT_FD_ENV && v.is_none()));
+        }
+
+        handoff
+            .env
+            .insert(LOG_DIR_ENV.to_string(), "/from/handoff/logs".to_string());
+        let helper_from_record =
+            build_handoff_helper_command(&handoff.backup_path, handoff_path, &handoff, None);
+        let respawn_from_record = build_respawn_command(&handoff.target_path, &handoff, None);
+        for cmd in [&helper_from_record, &respawn_from_record] {
+            let carried = cmd
+                .get_envs()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(LOG_DIR_ENV))
+                .and_then(|(_, v)| v);
+            assert_eq!(carried, Some(std::ffi::OsStr::new("/from/handoff/logs")));
+        }
+
+        handoff.env.clear();
+        let helper_unset =
+            build_handoff_helper_command(&handoff.backup_path, handoff_path, &handoff, None);
+        let respawn_unset = build_respawn_command(&handoff.target_path, &handoff, None);
+        for cmd in [&helper_unset, &respawn_unset] {
+            assert!(!cmd
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new(LOG_DIR_ENV)));
+        }
+    }
+
+    #[test]
+    fn handoff_helper_logs_outcome_to_active_log_dir() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let explicit_dir = dir.path().join("explicit-logs");
+        assert_eq!(
+            resolve_handoff_log_dir(
+                Some(explicit_dir.as_os_str()),
+                None,
+                dir.path(),
+                false,
+                true,
+            ),
+            Some(explicit_dir.clone())
+        );
+        assert_eq!(
+            resolve_handoff_log_dir(None, None, dir.path(), true, false),
+            Some(dir.path().join("logs"))
+        );
+        assert_eq!(
+            resolve_handoff_log_dir(None, None, dir.path(), true, true),
+            None
+        );
+        assert_eq!(
+            resolve_handoff_log_dir(None, None, dir.path(), false, false),
+            None
+        );
+
+        let default_dir = dir.path().join("logs");
+        emit_handoff_log(Some(&default_dir), "x0xd: upgrade handoff helper starting");
+        emit_handoff_log(
+            Some(&default_dir),
+            "x0xd: upgrade handoff complete — new binary serving 0.62.2",
+        );
+
+        let names: Vec<String> = std::fs::read_dir(&default_dir)
+            .expect("read logs dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["x0xd.log"]);
+
+        let written =
+            std::fs::read_to_string(default_dir.join("x0xd.log")).expect("helper log file written");
+        assert!(written.contains("upgrade handoff helper starting"));
+        assert!(written.contains("upgrade handoff complete"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&default_dir)
+                    .expect("dir meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(default_dir.join("x0xd.log"))
+                    .expect("file meta")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
     }
 
     #[test]

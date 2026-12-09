@@ -1,7 +1,7 @@
 use std::fs;
 use std::process::Command;
 
-use x0x::api::{EndpointDef, Method, ENDPOINTS};
+use x0x_api::api::{EndpointDef, Method, ENDPOINTS};
 
 fn registry_key(path: &str) -> String {
     path.split('/')

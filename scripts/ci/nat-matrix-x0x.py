@@ -557,6 +557,7 @@ class X0xNetnsLab:
         bind_address: str,
         bootstrap_peers: list[str],
         relay_service_enabled: bool | None = None,
+        wait_ready: bool = True,
     ) -> X0xdHandle:
         work_dir = self.temp_root / name
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -571,7 +572,8 @@ class X0xNetnsLab:
         log_path = self.artifacts_dir / f"{self.scenario}_{name}.log"
         handle = X0xdHandle(name, ns_name, self.binary, cfg, work_dir, log_path)
         self.daemons.append(handle)
-        handle.wait_ready()
+        if wait_ready:
+            handle.wait_ready()
         return handle
 
     def dump_diagnostics(self) -> None:
@@ -623,7 +625,141 @@ class X0xNetnsLab:
         signal.signal(signal.SIGINT, self._prev_sigint)
 
 
-def _wait_gossip_discover(src: X0xdHandle, target: X0xdHandle, timeout_s: float = 35.0) -> None:
+def peer_transport_generation(diag: dict[str, Any], peer_machine_id: str) -> int | None:
+    for row in diag.get("per_peer_transport", []):
+        if row.get("peer_id") == peer_machine_id and row.get("connected"):
+            gen = row.get("generation")
+            return int(gen) if gen is not None else None
+    return None
+
+
+def migration_paths_probed(diag: dict[str, Any]) -> int:
+    val = diag.get("migration", {}).get("paths_probed")
+    return int(val) if val is not None else 0
+
+
+def migration_successful_side(diag_a: dict[str, Any], diag_b: dict[str, Any]) -> str | None:
+    if int(diag_a.get("migration", {}).get("successful") or 0) >= 1:
+        return "a"
+    if int(diag_b.get("migration", {}).get("successful") or 0) >= 1:
+        return "b"
+    return None
+
+
+def stage3_failover_order(migrated_side: str) -> tuple[str, str]:
+    return ("a", "b") if migrated_side == "a" else ("b", "a")
+
+
+def wait_x3_stage1_settled(
+    sample_fn: Any,
+    peer_a_machine_id: str,
+    peer_b_machine_id: str,
+    fallback_connect_fn: Any,
+    *,
+    connect_timeout_s: float = 22.0,
+    fallback_wait_s: float = 25.0,
+    settle_timeout_s: float = 20.0,
+    single_session_grace_s: float = 4.0,
+    interval_s: float = 0.5,
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+) -> tuple[int, int]:
+    def sample_state() -> tuple[int | None, int | None, int, int]:
+        diag_a, diag_b, rel_diag = sample_fn()
+        gen_a = peer_transport_generation(diag_a, peer_b_machine_id)
+        gen_b = peer_transport_generation(diag_b, peer_a_machine_id)
+        rel_sessions = int(rel_diag.get("relay", {}).get("sessions") or 0)
+        probed_total = migration_paths_probed(diag_a) + migration_paths_probed(diag_b)
+        return gen_a, gen_b, rel_sessions, probed_total
+
+    def wait_connected(timeout_s: float) -> tuple[int, int, int, int] | None:
+        deadline = now_fn() + timeout_s
+        last_err: Exception | None = None
+        while now_fn() < deadline:
+            try:
+                gen_a, gen_b, rel_sessions, probed_total = sample_state()
+                last_err = None
+                if gen_a is not None and gen_b is not None and rel_sessions >= 1:
+                    return gen_a, gen_b, rel_sessions, probed_total
+            except InfraError as exc:
+                last_err = exc
+            sleep_fn(interval_s)
+        if last_err is not None:
+            raise AssertionFailure(f"x3 Stage 1 connect wait failed: {last_err}")
+        return None
+
+    initial = wait_connected(connect_timeout_s)
+    if initial is None:
+        fallback_connect_fn()
+        initial = wait_connected(fallback_wait_s)
+        if initial is None:
+            raise AssertionFailure(
+                f"timed out after {fallback_wait_s}s waiting for x3 Stage 1 relayed connection"
+            )
+
+    tracked_gens = (initial[0], initial[1])
+    probed_baseline = 0
+    probe_observed_at: float | None = None
+    deadline = now_fn() + settle_timeout_s
+    last_snapshot: tuple[int | None, int | None, int, int] = initial
+    last_err: Exception | None = None
+
+    while now_fn() < deadline:
+        try:
+            gen_a, gen_b, rel_sessions, probed_total = sample_state()
+            last_snapshot = (gen_a, gen_b, rel_sessions, probed_total)
+            last_err = None
+        except InfraError as exc:
+            last_err = exc
+            sleep_fn(interval_s)
+            continue
+
+        if gen_a is not None and gen_b is not None and rel_sessions >= 1:
+            current_gens = (gen_a, gen_b)
+            if current_gens != tracked_gens:
+                tracked_gens = current_gens
+                probed_baseline = probed_total
+                probe_observed_at = None
+            if probed_total > probed_baseline:
+                if rel_sessions >= 2:
+                    return tracked_gens
+                if probe_observed_at is None:
+                    probe_observed_at = now_fn()
+                elif now_fn() - probe_observed_at >= single_session_grace_s:
+                    return tracked_gens
+        sleep_fn(interval_s)
+
+    extra = f", last_err={last_err}" if last_err is not None else ""
+    raise AssertionFailure(
+        f"timed out after {settle_timeout_s}s waiting for x3 Stage 1 migration task to settle "
+        f"(last={last_snapshot}{extra})"
+    )
+
+
+def _wait_external_addr(node: X0xdHandle, expected_ip: str, timeout_s: float = 20.0) -> str:
+    prefix = f"{expected_ip}:"
+
+    def check() -> str | None:
+        for addr in node.diag().get("external_addrs", []):
+            if str(addr).startswith(prefix):
+                return str(addr)
+        return None
+
+    return wait_until(
+        check,
+        timeout_s,
+        interval_s=0.3,
+        desc=f"{node.name} observed external address {expected_ip}",
+    )
+
+
+def _wait_gossip_discover(
+    src: X0xdHandle,
+    target: X0xdHandle,
+    timeout_s: float = 35.0,
+    *,
+    required_addr_prefix: str | None = None,
+) -> None:
     deadline = time.monotonic() + timeout_s
     step = 0
     last_err: Exception | None = None
@@ -633,8 +769,13 @@ def _wait_gossip_discover(src: X0xdHandle, target: X0xdHandle, timeout_s: float 
                 src.announce()
                 target.announce()
             discovered = src.api_get("/agents/discovered").get("agents", [])
-            if any(a.get("agent_id") == target.agent_id for a in discovered):
-                return
+            for entry in discovered:
+                if entry.get("agent_id") != target.agent_id:
+                    continue
+                if required_addr_prefix is None or any(
+                    str(addr).startswith(required_addr_prefix) for addr in entry.get("addresses", [])
+                ):
+                    return
             last_err = None
         except InfraError as exc:
             last_err = exc
@@ -746,8 +887,11 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
         def check_promoted() -> dict[str, Any] | None:
             gdiag = comm.gossip_diag()
             cdiag = comm.diag()
+            participation = gdiag.get("participation", {})
             if (
-                gdiag.get("participation", {}).get("auto_promoted") is True
+                participation.get("auto_promoted") is True
+                and participation.get("mode") == "leaf"
+                and participation.get("reason") == "auto_promoted_relay"
                 and cdiag.get("services", {}).get("relay_enabled") is True
             ):
                 return {"gossip": gdiag.get("participation"), "services": cdiag.get("services")}
@@ -804,7 +948,7 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
         peer_row = assert_peer_mtu_healthy(da.diag(), db.machine_id, max_mtu=1280, label="X2")
 
         return {
-            "promoted_to_full": True,
+            "promoted_to_relay": True,
             "promotion": promo_snap,
             "community_relay_sessions": sessions_after,
             "community_relay_bytes_delta": bytes_delta,
@@ -852,26 +996,40 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             "relay", core["rel"], bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=True
         )
         da = lab.start_daemon(
-            "peer_a", pa_ns, bind_address="0.0.0.0:5483", bootstrap_peers=["198.52.3.10:5483"]
+            "peer_a",
+            pa_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            wait_ready=False,
         )
         db = lab.start_daemon(
-            "peer_b", pb_ns, bind_address="0.0.0.0:5483", bootstrap_peers=["198.52.3.10:5483"]
+            "peer_b",
+            pb_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            wait_ready=False,
+        )
+        da.wait_ready()
+        db.wait_ready()
+
+        _wait_external_addr(da, wan_a)
+        _wait_external_addr(db, wan_b)
+        _wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
+        _wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
+
+        def fallback_connect() -> None:
+            resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
+            assert_connect_ok(resp, "X3")
+
+        wait_x3_stage1_settled(
+            lambda: (da.diag(), db.diag(), rel.diag()),
+            da.machine_id,
+            db.machine_id,
+            fallback_connect,
         )
 
-        _wait_gossip_discover(da, db, timeout_s=35.0)
-        _wait_gossip_discover(db, da, timeout_s=20.0)
         conn_resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
         assert_connect_ok(conn_resp, "X3")
-
-        wait_until(
-            lambda: any(
-                p.get("peer_id") == db.machine_id and p.get("connected")
-                for p in da.diag().get("per_peer_transport", [])
-            )
-            and int(rel.diag().get("relay", {}).get("sessions", 0)) >= 1,
-            25.0,
-            desc="x3 Stage 1 relayed connection",
-        )
 
         rel_bytes_s1_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
         pre_dm1 = da.send_dm(db.agent_id, "x3-relayed-1-" + ("R" * 512))
@@ -882,29 +1040,35 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         if rel_bytes_s1_delta <= 0:
             raise AssertionFailure("X3 Stage 1 relay forwarded 0 bytes during relayed DMs")
 
-        def get_gen(node: X0xdHandle, peer_machine: str) -> int | None:
-            for row in node.diag().get("per_peer_transport", []):
-                if row.get("peer_id") == peer_machine:
-                    return row.get("generation")
-            return None
-
-        gen_a_before = get_gen(da, db.machine_id)
+        gen_a_before = peer_transport_generation(da.diag(), db.machine_id)
         if gen_a_before is None:
             raise AssertionFailure("X3 Stage 1 peer_a generation for peer_b was None")
 
-        # Stage 2: Lift WAN direct block -> AQPM + 0x50C6 migrates live relayed connection to Direct!
-        # Note: connections.relayed is a cumulative establishment counter in ant-quic and does not
-        # decrement on in-place migration; prove direct delivery directly via WAN vs relay byte deltas.
         set_direct_block(False)
+        try:
+            migrated_side = wait_until(
+                lambda: migration_successful_side(da.diag(), db.diag()),
+                35.0,
+                interval_s=0.5,
+                desc="x3 Stage 2 AQPM 0x50C6 relay->direct migration",
+            )
+        except AssertionFailure as exc:
+            diag_a = da.diag()
+            diag_b = db.diag()
+            diag_r = rel.diag()
+            raise AssertionFailure(
+                f"{exc}; migration_a={diag_a.get('migration')}, migration_b={diag_b.get('migration')}, "
+                f"connections_a={diag_a.get('connections')}, connections_b={diag_b.get('connections')}, "
+                f"relay={diag_r.get('relay')}"
+            ) from exc
+
         wait_until(
-            lambda: (da.diag().get("migration", {}).get("successful", 0) >= 1)
-            or (db.diag().get("migration", {}).get("successful", 0) >= 1),
-            30.0,
-            interval_s=1.0,
-            desc="x3 Stage 2 AQPM 0x50C6 relay->direct migration",
+            lambda: parse_nft_counter(lab.dump_nft(core["wan"]), "direct_allow_ab")[0] >= 2
+            and parse_nft_counter(lab.dump_nft(core["wan"]), "direct_allow_ba")[0] >= 2,
+            5.0,
+            interval_s=0.1,
+            desc="x3 Stage 2 direct WAN path activation",
         )
-        # Brief settle so both peers switch active TX path to the newly validated direct path.
-        time.sleep(0.5)
 
         wan_before = lab.dump_nft(core["wan"])
         direct_ab_before, direct_ab_bytes_before = parse_nft_counter(wan_before, "direct_allow_ab")
@@ -934,27 +1098,29 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
                 f"direct_bytes_delta={direct_bytes_delta}, rel_bytes_delta={rel_bytes_s2_delta}"
             )
 
-        gen_a_mid = get_gen(da, db.machine_id)
+        gen_a_mid = peer_transport_generation(da.diag(), db.machine_id)
         assert_generation_preserved(gen_a_before, gen_a_mid, "X3 Stage 2 migration")
 
-        # Stage 3: Blackhole direct A<->B -> 0x50C7 standby relay failover keeps bidirectional DMs delivering!
         set_direct_block(True)
         rel_bytes_s3_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
         block_before = parse_nft_counter(lab.dump_nft(core["wan"]), "direct_block")[0]
         failover_ab_ok = 0
         failover_ba_ok = 0
+        first_side, second_side = stage3_failover_order(migrated_side)
+        peers_by_side = {"a": (da, db, "ab", "A->B"), "b": (db, da, "ba", "B->A")}
         for i in range(1, 5):
-            r_ab = da.send_dm(db.agent_id, f"x3-failover-ab-{i}-" + ("F" * 768), raw_ack_ms=6000)
-            assert_dm_raw_quic(r_ab, f"X3 Stage 3 failover DM A->B #{i}")
-            failover_ab_ok += 1
-            r_ba = db.send_dm(da.agent_id, f"x3-failover-ba-{i}-" + ("F" * 768), raw_ack_ms=6000)
-            assert_dm_raw_quic(r_ba, f"X3 Stage 3 failover DM B->A #{i}")
-            failover_ba_ok += 1
-            time.sleep(0.3)
+            for side in (first_side, second_side):
+                sender, receiver, tag, label = peers_by_side[side]
+                resp = sender.send_dm(receiver.agent_id, f"x3-failover-{tag}-{i}-" + ("F" * 768), raw_ack_ms=6000)
+                assert_dm_raw_quic(resp, f"X3 Stage 3 failover DM {label} #{i}")
+                if side == "a":
+                    failover_ab_ok += 1
+                else:
+                    failover_ba_ok += 1
 
         block_delta = parse_nft_counter(lab.dump_nft(core["wan"]), "direct_block")[0] - block_before
         rel_bytes_s3_delta = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0)) - rel_bytes_s3_before
-        gen_a_after = get_gen(da, db.machine_id)
+        gen_a_after = peer_transport_generation(da.diag(), db.machine_id)
         if block_delta <= 0:
             raise AssertionFailure(f"X3 Stage 3 direct_block counter did not increase (delta={block_delta})")
         if rel_bytes_s3_delta <= 0:
@@ -968,6 +1134,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             "gen_a_after_migrate": gen_a_mid,
             "gen_a_after_failover": gen_a_after,
             "generation_preserved": True,
+            "migrated_side": migrated_side,
             "stage1_relay_bytes_delta": rel_bytes_s1_delta,
             "stage2_direct_ab_delta": direct_ab_delta,
             "stage2_direct_ba_delta": direct_ba_delta,

@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.
+### Changed
+
+- **Auto-promotion is relay-only (D5, A06 amendment of 9 Dec 2026).** A reachable home node that `PublicAutoPromoteTracker` promotes now keeps `Leaf` gossip participation, its `Leaf` egress budget and byte policy, and its upload cap (`3.0` Mbps default when `max_upload_mbps` is unset). It only enables bounded community MASQUE relay serving (`8` sessions, `250_000 B/s` aggregate, `62_500 B/s` per session). `GET /diagnostics/gossip` reports `participation.reason = "auto_promoted_relay"` only while that relay serving runs. Configured `Full` nodes are unchanged. `UploadCap::set_enforcement_bypass` is removed; `PubSubManager::apply_auto_promote_transition` is added.
 
 ## [0.62.1] - 2026-12-09
 

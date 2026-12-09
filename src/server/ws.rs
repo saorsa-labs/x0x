@@ -2641,7 +2641,7 @@ pub(super) async fn arm_full_queue_banner_reveal(state: &Arc<AppState>) -> FullQ
 // ---------------------------------------------------------------------------
 
 /// The embedded GUI HTML, compiled into the binary.
-const GUI_HTML: &str = include_str!("../gui/x0x-gui.html");
+const GUI_HTML: &str = x0x_gui::INDEX_HTML;
 
 /// GET /gui — serve the embedded GUI shell.
 ///

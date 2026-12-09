@@ -74,7 +74,7 @@ test('gui can import card and send direct message', async ({ page }) => {
 // No daemon: run the real renderers in a browser with inert startup IO.
 test('agent names preserve labels, update peer names and escape HTML', async ({ page }) => {
   await page.route('**/*', route => route.abort());
-  const html = readFileSync(new URL('../../src/gui/x0x-gui.html', import.meta.url), 'utf8');
+  const html = readFileSync(new URL('../../crates/x0x-gui/assets/x0x-gui.html', import.meta.url), 'utf8');
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   // Keep every real function; omit only the startup calls and interval timers.
   await page.setContent('<table><tbody id="h-agents"></tbody></table><div id="rows"></div><div id="detail"></div>');

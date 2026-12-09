@@ -6,7 +6,7 @@
 //! Anything else is `invalid_view`.
 
 /// Top-level hash views accepted by `applyHashRoute` (keep in lock-step with
-/// `HASH_VIEWS` in `src/gui/x0x-gui.html`).
+/// `HASH_VIEWS` in `crates/x0x-gui/assets/x0x-gui.html`).
 pub const HASH_VIEWS: &[&str] = &[
     "home",
     "homespace",
@@ -22,7 +22,7 @@ pub const HASH_VIEWS: &[&str] = &[
 ];
 
 /// Space-app suffixes accepted under `#/groups/<id>/<app>` (keep in lock-step
-/// with `HASH_SPACE_APPS` in `src/gui/x0x-gui.html`).
+/// with `HASH_SPACE_APPS` in `crates/x0x-gui/assets/x0x-gui.html`).
 pub const HASH_SPACE_APPS: &[&str] = &[
     "chat", "board", "files", "swarm", "feed", "wiki", "web", "scratch",
 ];
@@ -180,7 +180,7 @@ mod tests {
         assert!(parse("scratch/zz").is_err());
         assert!(parse("scratch").is_err());
         assert!(parse(&format!("scratch/{hex}/x")).is_err());
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         assert!(
             html.contains("if(p[0]==='scratch'&&p.length===2&&hex(p[1])){navigateSpace(p[1].toLowerCase(),'scratch')"),
             "x0x-gui.html applyHashRoute must accept the same alias"
@@ -200,7 +200,7 @@ mod tests {
 
     #[test]
     fn grammar_parity_with_x0x_gui_html() {
-        let html = include_str!("x0x-gui.html");
+        let html = x0x_gui::INDEX_HTML;
         let views = extract_js_string_array(html, "HASH_VIEWS");
         let apps = extract_js_string_array(html, "HASH_SPACE_APPS");
         assert_eq!(
