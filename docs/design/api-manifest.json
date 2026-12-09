@@ -832,7 +832,81 @@
       "method": "POST",
       "path": "/owner/harnesses",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "label",
+            "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "sub_agent_id",
+            "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "group_id",
+            "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "bin",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "bin_path",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "cwd",
+            "required": false
+          },
+          {
+            "cli": "--no-auto-wake",
+            "in": "body",
+            "name": "auto_wake",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "allow_foreign_wake",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "foreign_wake_profile",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "wake_delay_secs",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_wakes_per_hour",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "max_wakes_per_day",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -862,7 +936,33 @@
       "method": "GET",
       "path": "/rider/inbox",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "after_id",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "scope",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "query",
+            "name": "include_acked",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -872,7 +972,21 @@
       "method": "POST",
       "path": "/rider/inbox/ack",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "up_to_id",
+            "required": false
+          },
+          {
+            "cli": "--msg-id",
+            "in": "body",
+            "name": "msg_ids",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -882,7 +996,15 @@
       "method": "GET",
       "path": "/rider/events",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "after_id",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -892,7 +1014,15 @@
       "method": "POST",
       "path": "/rider/status",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "state",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -902,7 +1032,33 @@
       "method": "POST",
       "path": "/rider/refresh",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "groups",
+            "required": false
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "scopes",
+            "required": false
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "ttl_secs",
+            "required": false
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "delegation",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -912,7 +1068,27 @@
       "method": "POST",
       "path": "/rider/veto",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "target_sub_agent_id",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "family_id",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "reason",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -922,7 +1098,27 @@
       "method": "POST",
       "path": "/rider/dm/send",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "daemon_agent_id",
+            "required": true
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "target_sub_agent_id",
+            "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "body",
+            "required": true
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
@@ -3341,6 +3537,12 @@
             "cli": "default",
             "in": "body",
             "name": "delegation",
+            "required": false
+          },
+          {
+            "cli": "api-only",
+            "in": "body",
+            "name": "to_agent",
             "required": false
           }
         ],

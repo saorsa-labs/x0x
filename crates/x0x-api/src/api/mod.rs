@@ -72,6 +72,9 @@ pub enum CliExpose {
     /// must expose it as a value-taking `--flag <true|false>` so `false` is
     /// reachable (a bare SetTrue flag could only restate the default).
     BoolValue,
+    /// Honoured by the handler but deliberately reachable only through the
+    /// REST API: no CLI flag, positional or dispatch sets it.
+    ApiOnly,
 }
 
 /// One named request field an endpoint accepts, beyond its path parameters.
@@ -199,6 +202,26 @@ impl RequestField {
             location: FieldLocation::Query,
             required: false,
             cli: CliExpose::Ignored,
+        }
+    }
+
+    /// Optional body field reachable only through the REST API.
+    pub const fn body_api_only(name: &'static str) -> Self {
+        Self {
+            name,
+            location: FieldLocation::Body,
+            required: false,
+            cli: CliExpose::ApiOnly,
+        }
+    }
+
+    /// Optional query field reachable only through the REST API.
+    pub const fn query_api_only(name: &'static str) -> Self {
+        Self {
+            name,
+            location: FieldLocation::Query,
+            required: false,
+            cli: CliExpose::ApiOnly,
         }
     }
 }
@@ -619,7 +642,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness enrol",
         description: "Register or update a local harness in x0xd's bundled in-process wake supervisor (durable owner only)",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body("label", true), RequestField::body_derived("sub_agent_id", true), RequestField::body_derived("group_id", true), RequestField::body_derived("bin", true), RequestField::body("bin_path", false), RequestField::body("cwd", false), RequestField::body_as("auto_wake", false, "--no-auto-wake"), RequestField::body("allow_foreign_wake", false), RequestField::body("foreign_wake_profile", false), RequestField::body_api_only("wake_delay_secs"), RequestField::body_api_only("max_wakes_per_hour"), RequestField::body_api_only("max_wakes_per_day")]),
     },
     EndpointDef {
         method: Method::Delete,
@@ -643,7 +666,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness inbox",
         description: "Durable per-rider inbox within granted group and rider-DM scopes (inbox:read)",
         category: "identity",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query("limit", false), RequestField::query_api_only("after_id"), RequestField::query_api_only("scope"), RequestField::query_api_only("include_acked")]),
     },
     EndpointDef {
         method: Method::Post,
@@ -651,7 +674,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness ack",
         description: "Monotonically acknowledge processed rider inbox rows (inbox:read)",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body("up_to_id", false), RequestField::body_as("msg_ids", false, "--msg-id")]),
     },
     EndpointDef {
         method: Method::Get,
@@ -659,7 +682,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness events",
         description: "Scoped per-rider SSE event stream with live revocation termination (inbox:read)",
         category: "identity",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[RequestField::query("after_id", false)]),
     },
     EndpointDef {
         method: Method::Post,
@@ -667,7 +690,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness status",
         description: "Self-reported closed-enum adapter state for wake suppression (inbox:read)",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body("state", true)]),
     },
     EndpointDef {
         method: Method::Post,
@@ -675,7 +698,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness refresh",
         description: "ML-DSA-65 proof-of-possession rider token rotation within immutable family ceilings",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body_derived("groups", false), RequestField::body_derived("scopes", false), RequestField::body_derived("ttl_secs", false), RequestField::body_derived("delegation", true)]),
     },
     EndpointDef {
         method: Method::Post,
@@ -683,7 +706,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness veto",
         description: "Peer-agent advisory anomaly veto pausing auto-refresh for a target rider family",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body("target_sub_agent_id", true), RequestField::body("family_id", true), RequestField::body("reason", true)]),
     },
     EndpointDef {
         method: Method::Post,
@@ -691,7 +714,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness dm",
         description: "Attributed rider direct message with verified RiderProvenance (dm:send)",
         category: "identity",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body("daemon_agent_id", true), RequestField::body("target_sub_agent_id", true), RequestField::body_derived("body", true)]),
     },
     EndpointDef {
         method: Method::Post,
@@ -1848,7 +1871,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "tasks claim / tasks complete",
         description: "Claim or complete a task (action: claim|complete)",
         category: "tasks",
-        request: RequestSpec::Fields(&[RequestField::body_derived("action", true), RequestField::body("fence_token", false), RequestField::body("delegation", false)]),
+        request: RequestSpec::Fields(&[RequestField::body_derived("action", true), RequestField::body("fence_token", false), RequestField::body("delegation", false), RequestField::body_api_only("to_agent")]),
     },
     // ── Key-value stores ────────────────────────────────────────────────
     EndpointDef {

@@ -233,7 +233,7 @@ fn parse_help_surface(help: &str) -> HelpSurface {
 /// Assert one `RequestField` is visible in the structural CLI surface.
 fn field_exposed(surface: &HelpSurface, field: &x0x::api::RequestField) -> Result<(), String> {
     match &field.cli {
-        CliExpose::Derived | CliExpose::Ignored | CliExpose::JsonDoc => Ok(()),
+        CliExpose::Derived | CliExpose::Ignored | CliExpose::JsonDoc | CliExpose::ApiOnly => Ok(()),
         CliExpose::BoolValue => {
             let flag = format!("--{}", kebab(field.name));
             if surface.flags.contains(&flag) {
@@ -645,6 +645,50 @@ const DISPATCH_EXEMPT: &[(&str, &str, &str)] = &[
         "/groups/:id/secure/send",
         "cli/commands/harness.rs::send (fallback route)",
     ),
+    // `x0x harness enrol` posts to `/owner/harnesses` only after it reads
+    // `/agent`, resolves the group, adds the member and mints a rider token.
+    (
+        "POST",
+        "/owner/harnesses",
+        "cli/commands/harness.rs::enrol (final step of a multi-request flow)",
+    ),
+    // The `x0x harness` rider commands send through RiderClient with the
+    // enrolled harness's own rider token; RiderClient has no --dump-request.
+    (
+        "GET",
+        "/rider/inbox",
+        "cli/commands/harness.rs::inbox (RiderClient)",
+    ),
+    (
+        "POST",
+        "/rider/inbox/ack",
+        "cli/commands/harness.rs::ack (RiderClient)",
+    ),
+    (
+        "GET",
+        "/rider/events",
+        "cli/commands/harness.rs::events (RiderClient)",
+    ),
+    (
+        "POST",
+        "/rider/status",
+        "cli/commands/harness.rs::status (RiderClient)",
+    ),
+    (
+        "POST",
+        "/rider/refresh",
+        "cli/commands/harness.rs::refresh (RiderClient)",
+    ),
+    (
+        "POST",
+        "/rider/veto",
+        "cli/commands/harness.rs::veto (RiderClient)",
+    ),
+    (
+        "POST",
+        "/rider/dm/send",
+        "cli/commands/harness.rs::dm (RiderClient)",
+    ),
 ];
 
 /// WHY (review r3, item 1): presence checks cannot prove the DISPATCH
@@ -693,6 +737,26 @@ fn dispatched_requests_carry_every_registry_field() {
                             .map(|p| p.contains(&format!("{}=", field.name)))
                             .unwrap_or(false)
                 });
+                if matches!(field.cli, CliExpose::ApiOnly) {
+                    let on_wire = variants.iter().any(|d| {
+                        d["body"]
+                            .as_object()
+                            .is_some_and(|o| o.contains_key(field.name))
+                            || d["path"]
+                                .as_str()
+                                .is_some_and(|p| query_has_key(p, field.name))
+                    });
+                    if on_wire {
+                        failures.push(format!(
+                            "  {} {}: API-only field `{}` reaches the wire request built by `x0x {}`",
+                            ep.method,
+                            ep.path,
+                            field.name,
+                            tokens.join(" ")
+                        ));
+                    }
+                    continue;
+                }
                 if !present {
                     failures.push(format!(
                         "  {} {}: field `{}` never reaches the wire request built by `x0x {}`",
@@ -1133,9 +1197,18 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-#[test]
-fn registry_request_metadata_matches_handler_structs() {
-    let sources: Vec<(String, String)> = SERVER_SOURCES
+const API_ONLY_FIELDS: &[(&str, &str, &str)] = &[
+    ("PATCH", "/task-lists/:id/tasks/:tid", "to_agent"),
+    ("POST", "/owner/harnesses", "wake_delay_secs"),
+    ("POST", "/owner/harnesses", "max_wakes_per_hour"),
+    ("POST", "/owner/harnesses", "max_wakes_per_day"),
+    ("GET", "/rider/inbox", "after_id"),
+    ("GET", "/rider/inbox", "scope"),
+    ("GET", "/rider/inbox", "include_acked"),
+];
+
+fn server_sources() -> Vec<(String, String)> {
+    SERVER_SOURCES
         .iter()
         .map(|rel| {
             let p = crate_root(rel);
@@ -1144,7 +1217,200 @@ fn registry_request_metadata_matches_handler_structs() {
                 std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("failed to read {p}: {e}")),
             )
         })
+        .collect()
+}
+
+fn query_has_key(path: &str, key: &str) -> bool {
+    path.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|pair| pair.split('=').next() == Some(key))
+    })
+}
+
+fn api_only_violations(
+    ep: &EndpointDef,
+    field: &x0x::api::RequestField,
+    handler_struct: Option<(&FieldLocation, &BTreeMap<String, String>)>,
+    surfaces: &[(Vec<String>, HelpSurface)],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let method = ep.method.to_string().to_uppercase();
+    match handler_struct {
+        Some((location, fields)) => {
+            if !fields.contains_key(field.name) {
+                out.push(format!(
+                    "  {method} {}: API-only field `{}` is not a field of the handler request struct",
+                    ep.path, field.name
+                ));
+            }
+            if field.location != *location {
+                out.push(format!(
+                    "  {method} {}: API-only field `{}` is {} in the registry but the handler extracts it from the {}",
+                    ep.path,
+                    field.name,
+                    field.location.as_str(),
+                    location.as_str()
+                ));
+            }
+        }
+        None => out.push(format!(
+            "  {method} {}: API-only field `{}` has no resolvable handler request struct",
+            ep.path, field.name
+        )),
+    }
+    if field.required {
+        out.push(format!(
+            "  {method} {}: API-only field `{}` is required, so the CLI could never call this endpoint",
+            ep.path, field.name
+        ));
+    }
+    let flags = [
+        format!("--{}", kebab(field.name)),
+        format!("--{}", field.name),
+    ];
+    for (tokens, surface) in surfaces {
+        for flag in &flags {
+            if surface.flags.contains(flag) {
+                out.push(format!(
+                    "  {method} {}: API-only field `{}` is exposed by `x0x {}` as `{flag}`",
+                    ep.path,
+                    field.name,
+                    tokens.join(" ")
+                ));
+            }
+        }
+        if surface.positionals.contains(field.name) {
+            out.push(format!(
+                "  {method} {}: API-only field `{}` is exposed by `x0x {}` as a positional",
+                ep.path,
+                field.name,
+                tokens.join(" ")
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn api_only_fields_are_handler_fields_unreachable_from_the_cli() {
+    let sources = server_sources();
+    let server_mod = sources
+        .iter()
+        .find(|(p, _)| p.ends_with("src/server/mod.rs"))
+        .expect("server/mod.rs in source set")
+        .1
+        .clone();
+    let routes = router_handlers(&server_mod);
+    let extractors = handler_extractors(&sources);
+    let structs = struct_fields(&sources);
+
+    let mut failures = Vec::new();
+    let mut checked: Vec<(String, String, String)> = Vec::new();
+    for ep in ENDPOINTS {
+        let RequestSpec::Fields(fields) = &ep.request else {
+            continue;
+        };
+        if !fields.iter().any(|f| matches!(f.cli, CliExpose::ApiOnly)) {
+            continue;
+        }
+        let method = ep.method.to_string().to_uppercase();
+        let handler_struct = routes
+            .get(&(method, ep.path.to_string()))
+            .and_then(|handlers| handlers.first())
+            .and_then(|(_, handler)| extractors.get(handler.rsplit("::").next().unwrap_or(handler)))
+            .and_then(|extracted| match extracted {
+                Extracted::Struct(location, name) => structs.get(name).map(|f| (location, f)),
+                _ => None,
+            });
+        let surfaces: Vec<(Vec<String>, HelpSurface)> = tokenize_cli_name(ep.cli_name)
+            .into_iter()
+            .map(|tokens| {
+                let surface = parse_help_surface(&cached_help(&tokens));
+                (tokens, surface)
+            })
+            .collect();
+        for field in fields
+            .iter()
+            .filter(|f| matches!(f.cli, CliExpose::ApiOnly))
+        {
+            checked.push((
+                ep.method.to_string().to_uppercase(),
+                ep.path.to_string(),
+                field.name.to_string(),
+            ));
+            failures.extend(api_only_violations(ep, field, handler_struct, &surfaces));
+        }
+    }
+    checked.sort();
+    let mut pinned: Vec<(String, String, String)> = API_ONLY_FIELDS
+        .iter()
+        .map(|(m, p, f)| (m.to_string(), p.to_string(), f.to_string()))
         .collect();
+    pinned.sort();
+    assert_eq!(
+        checked, pinned,
+        "the set of CliExpose::ApiOnly fields changed; update API_ONLY_FIELDS consciously"
+    );
+    assert!(
+        failures.is_empty(),
+        "\n\nAPI-only field violations ({}):\n{}\n",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn api_only_check_rejects_a_field_the_cli_exposes() {
+    let surface = parse_help_surface(
+        "Usage: x0x tasks claim [OPTIONS] <LIST_ID> <TASK_ID>\n\nArguments:\n  <LIST_ID>  List\n  <TASK_ID>  Task\n\nOptions:\n      --to-agent <TO_AGENT>  Target agent\n",
+    );
+    let ep = ENDPOINTS
+        .iter()
+        .find(|e| e.path == "/task-lists/:id/tasks/:tid")
+        .expect("task PATCH endpoint");
+    let field = x0x::api::RequestField::body_api_only("to_agent");
+    let struct_fields: BTreeMap<String, String> =
+        [("to_agent".to_string(), "Option<String>".to_string())].into();
+    let violations = api_only_violations(
+        ep,
+        &field,
+        Some((&FieldLocation::Body, &struct_fields)),
+        &[(vec!["tasks".into(), "claim".into()], surface)],
+    );
+    assert_eq!(violations.len(), 1, "{violations:?}");
+    assert!(violations[0].contains("as `--to-agent`"), "{violations:?}");
+
+    let hidden = || {
+        vec![(
+            vec!["tasks".to_string(), "claim".to_string()],
+            parse_help_surface("Usage: x0x tasks claim <LIST_ID> <TASK_ID>\n"),
+        )]
+    };
+    assert!(api_only_violations(
+        ep,
+        &field,
+        Some((&FieldLocation::Body, &struct_fields)),
+        &hidden(),
+    )
+    .is_empty());
+    assert_eq!(
+        api_only_violations(
+            ep,
+            &field,
+            Some((&FieldLocation::Body, &BTreeMap::new())),
+            &hidden(),
+        )
+        .len(),
+        1
+    );
+    assert!(query_has_key("/rider/inbox?limit=5&scope=x", "scope"));
+    assert!(!query_has_key("/rider/inbox?subscope=x", "scope"));
+}
+
+#[test]
+fn registry_request_metadata_matches_handler_structs() {
+    let sources = server_sources();
     let server_mod = sources
         .iter()
         .find(|(p, _)| p.ends_with("src/server/mod.rs"))
