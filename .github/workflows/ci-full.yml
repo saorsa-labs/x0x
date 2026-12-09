@@ -1500,7 +1500,8 @@ jobs:
           try {
             $curVer = [regex]::Match($toml, '(?m)^version = "([^"]+)"').Groups[1].Value
             $patchedToml = [regex]::new('(?m)^version = "[^"]+"').Replace($toml, 'version = "0.1.0"', 1)
-            $patchedLock = $lock -replace "name = `"x0x`"\r?\nversion = `"$([regex]::Escape($curVer))`"", "name = `"x0x`"`nversion = `"0.1.0`""
+            $patchedToml = $patchedToml -replace "version = `"=$([regex]::Escape($curVer))`"", 'version = "=0.1.0"'
+            $patchedLock = $lock -replace "(name = `"x0x(?:-[a-z]+)?`"\r?\nversion = `")$([regex]::Escape($curVer))(`")", '${1}0.1.0${2}'
             Set-Content -NoNewline -Encoding utf8 Cargo.toml $patchedToml
             Set-Content -NoNewline -Encoding utf8 Cargo.lock $patchedLock
             cargo build --locked --bin x0xd --bin x0x

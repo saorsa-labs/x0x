@@ -25,7 +25,7 @@
     "skill",
     "anthropic"
   ],
-  "author": "David Irvine <david@saorsalabs.com>",
+  "author": "Saorsa Labs Ltd <david@saorsalabs.com> (https://saorsalabs.com)",
   "license": "MIT OR Apache-2.0",
   "bugs": {
     "url": "https://github.com/saorsa-labs/x0x/issues"
