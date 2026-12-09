@@ -43,7 +43,7 @@ mod h_s3_home_fixture;
 mod sidecar_resume;
 
 /// The worker tick.
-const TICK: Duration = Duration::from_secs(2);
+pub(in crate::server) const TICK: Duration = Duration::from_secs(2);
 /// How long the subject waits for one target's answer before it asks the
 /// next target in the round.
 const ANSWER_WAIT: Duration = Duration::from_secs(10);

@@ -31,6 +31,8 @@ pub(in crate::server) use direct_metadata_lanes::{
 pub(in crate::server) use fair_admission::FairAdmission;
 #[cfg(test)]
 pub(in crate::server) use group_recovery::open_staging_journal_for_test;
+#[cfg(test)]
+pub(in crate::server) use group_recovery::TICK as GROUP_RECOVERY_TICK;
 pub(in crate::server) use group_recovery::{
     get_group_recovery, reseat_group_member,
     restore_containment as restore_group_recovery_containment, run_group_recovery_worker,
