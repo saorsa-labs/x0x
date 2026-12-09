@@ -1275,29 +1275,49 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
-fn systemd_service_lines(unit: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut in_service = false;
-    let mut pending = String::new();
+fn systemd_logical_lines(unit: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut pending: Option<String> = None;
     for raw in unit.lines() {
-        let line = raw.trim();
-        if pending.is_empty() && (line.starts_with('#') || line.starts_with(';')) {
+        let stripped = raw.trim_start();
+        if stripped.starts_with('#') || stripped.starts_with(';') {
             continue;
         }
-        if let Some(head) = line.strip_suffix('\\') {
-            pending.push_str(head.trim_end());
-            pending.push(' ');
-            continue;
-        }
-        pending.push_str(line);
-        let logical = std::mem::take(&mut pending);
-        if logical.starts_with('[') {
-            in_service = logical == "[Service]";
-        } else if in_service && !logical.is_empty() {
-            lines.push(logical);
+        let mut line = pending.take().unwrap_or_default();
+        let backslashes = raw.len() - raw.trim_end_matches('\\').len();
+        if backslashes % 2 == 1 {
+            line.push_str(&raw[..raw.len() - 1]);
+            line.push(' ');
+            pending = Some(line);
+        } else {
+            line.push_str(raw);
+            logical.push(line.trim().to_string());
         }
     }
-    lines
+    logical.extend(pending.map(|line| line.trim().to_string()));
+    logical
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_service_lines(unit: &str) -> Vec<String> {
+    let mut in_service = false;
+    systemd_logical_lines(unit)
+        .into_iter()
+        .filter(|line| {
+            if line.starts_with('[') {
+                in_service = line == "[Service]";
+                false
+            } else {
+                in_service && !line.is_empty()
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_directive(line: &str) -> Option<(&str, &str)> {
+    line.split_once('=')
+        .map(|(key, value)| (key.trim(), value.trim()))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1331,6 +1351,22 @@ fn systemd_environment_words(value: &str) -> Vec<&str> {
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn systemd_unquote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (c, quote) {
+            ('\\', _) => out.extend(chars.next()),
+            ('"' | '\'', None) => quote = Some(c),
+            (c, Some(q)) if c == q => quote = None,
+            (c, _) => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(any(test, target_os = "linux"))]
 fn render_systemd_unit_keeping_environment(
     executable: &str,
     args: &[String],
@@ -1340,10 +1376,18 @@ fn render_systemd_unit_keeping_environment(
     let Some(existing) = existing else {
         return Ok(rendered);
     };
-    let exec_start = |unit: &str| -> Vec<String> {
+    let exec_start = |unit: &str| -> Vec<Vec<String>> {
         systemd_service_lines(unit)
-            .into_iter()
-            .filter(|line| line.starts_with("ExecStart="))
+            .iter()
+            .filter_map(|line| match systemd_directive(line) {
+                Some(("ExecStart", value)) => Some(
+                    systemd_environment_words(value)
+                        .into_iter()
+                        .map(systemd_unquote)
+                        .collect(),
+                ),
+                _ => None,
+            })
             .collect()
     };
     if exec_start(existing) != exec_start(&rendered) {
@@ -1353,35 +1397,55 @@ fn render_systemd_unit_keeping_environment(
     let managed_prefix = format!("{managed_key}=");
     let mut carried = String::new();
     for line in systemd_service_lines(existing) {
-        let kept = if line.starts_with("EnvironmentFile=") {
-            line
-        } else if let Some(value) = line.strip_prefix("Environment=") {
-            let words = systemd_environment_words(value);
-            let user_words: Vec<&str> = words
-                .iter()
-                .copied()
-                .filter(|word| {
-                    !word
-                        .trim_start_matches(['"', '\''])
-                        .starts_with(&managed_prefix)
-                })
-                .collect();
-            if user_words.len() == words.len() {
-                line
-            } else if user_words.is_empty() {
-                continue;
-            } else {
-                format!("Environment={}", user_words.join(" "))
+        let kept = match systemd_directive(&line) {
+            Some(("EnvironmentFile", _)) => line,
+            Some(("Environment", value)) => {
+                let words = systemd_environment_words(value);
+                let mut user_words: Vec<String> = words
+                    .iter()
+                    .filter(|word| !systemd_unquote(word).starts_with(&managed_prefix))
+                    .map(|word| word.to_string())
+                    .collect();
+                let mut changed = user_words.len() != words.len();
+                if let Some(last) = user_words.last_mut() {
+                    let backslashes = last.len() - last.trim_end_matches('\\').len();
+                    if backslashes > 0 && backslashes % 2 == 0 && !last.contains(['"', '\'']) {
+                        *last = format!("\"{last}\"");
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    line
+                } else if user_words.is_empty() {
+                    continue;
+                } else {
+                    format!("Environment={}", user_words.join(" "))
+                }
             }
-        } else {
-            continue;
+            _ => continue,
         };
         validate_autostart_value(&kept)?;
+        if kept.ends_with('\\') {
+            anyhow::bail!(
+                "an Environment line of the existing x0xd.service ends in a backslash; edit the unit and run autostart again"
+            );
+        }
         carried.push_str(&kept);
         carried.push('\n');
     }
     let managed_line = format!("Environment={managed_prefix}{AUTOSTART_TEMPLATE_VERSION}\n");
     Ok(rendered.replacen(&managed_line, &format!("{carried}{managed_line}"), 1))
+}
+
+#[cfg(all(unix, any(test, target_os = "linux")))]
+fn write_systemd_unit(path: &Path, unit: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = match std::fs::metadata(path) {
+        Ok(meta) => (meta.permissions().mode() & 0o600) | 0o400,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0o600,
+        Err(error) => return Err(error).with_context(|| format!("stat {}", path.display())),
+    };
+    write_file_atomically(path, unit.as_bytes(), mode)
 }
 
 #[cfg(test)]
@@ -1761,7 +1825,7 @@ fn instance_config_path(name: Option<&str>, home: &Path) -> std::path::PathBuf {
 }
 
 /// A file's text, `None` when it does not exist.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn read_optional(path: &Path) -> Result<Option<String>> {
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -1854,15 +1918,9 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         std::fs::create_dir_all(&unit_dir)?;
 
         let unit_path = unit_dir.join("x0xd.service");
-        let existing = match std::fs::read_to_string(&unit_path) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("read {}", unit_path.display()));
-            }
-        };
+        let existing = read_optional(&unit_path)?;
         let unit = render_systemd_unit_keeping_environment(&x0xd, &args, existing.as_deref())?;
-        write_file_atomically(&unit_path, unit.as_bytes(), 0o644)?;
+        write_systemd_unit(&unit_path, &unit)?;
 
         let status = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
@@ -5625,45 +5683,34 @@ mod tests {
         )
     }
 
+    fn rerender_alice(existing: &str) -> Result<String> {
+        render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), Some(existing))
+    }
+
+    fn raw_environment_lines(unit: &str) -> Vec<&str> {
+        unit.lines()
+            .filter(|line| line.starts_with("Environment"))
+            .collect()
+    }
+
     #[test]
     fn systemd_rerender_keeps_user_environment_lines() {
         let existing = user_edited_unit(
             "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"\nEnvironmentFile=-/home/u/.config/x0x/env\nEnvironment=FOO=1 \\\n  BAR=2\n",
         );
-        let unit = render_systemd_unit_keeping_environment(
-            "/opt/x0x/x0xd",
-            &alice_args(),
-            Some(&existing),
-        )
-        .expect("re-render");
-        let service = systemd_service_lines(&unit);
+        let unit = rerender_alice(&existing).expect("re-render");
         let managed = managed_env_line();
-        let managed_at = service
-            .iter()
-            .position(|line| *line == managed)
-            .expect("managed line present");
-        for wanted in [
-            "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"",
-            "EnvironmentFile=-/home/u/.config/x0x/env",
-            "Environment=FOO=1 BAR=2",
-        ] {
-            let at = service
-                .iter()
-                .position(|line| line == wanted)
-                .unwrap_or_else(|| panic!("missing {wanted} in {unit}"));
-            assert!(at < managed_at, "{wanted} must precede the managed line");
-        }
         assert_eq!(
-            service
-                .iter()
-                .filter(|line| line.starts_with("Environment"))
-                .count(),
-            4
+            raw_environment_lines(&unit),
+            vec![
+                "Environment=\"PATH=/home/u/.local/bin:/usr/bin\"",
+                "EnvironmentFile=-/home/u/.config/x0x/env",
+                "Environment=FOO=1    BAR=2",
+                managed.as_str(),
+            ]
         );
-        let again =
-            render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), Some(&unit))
-                .expect("idempotent re-render");
-        assert_eq!(again, unit);
+        assert!(unit.lines().all(|line| !line.ends_with('\\')));
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
     }
 
     #[test]
@@ -5674,28 +5721,23 @@ mod tests {
             .replace(
                 &managed_env_line(),
                 &format!(
-                    "Environment={key}=99\nEnvironment=\"{key}=98\" PATH=/usr/local/bin \"KEEP=a b\""
+                    "Environment={key}=99\nEnvironment=\"{key}=98\" PATH=/usr/local/bin \"KEEP=a b\"\nEnvironment=\"{key}\"=97 A=1\nEnvironment={key}\\=96 B=2\nEnvironment='{key}=95'"
                 ),
             );
-        let unit = render_systemd_unit_keeping_environment(
-            "/opt/x0x/x0xd",
-            &alice_args(),
-            Some(&existing),
-        )
-        .expect("re-render");
-        let service = systemd_service_lines(&unit);
-        let env: Vec<&String> = service
-            .iter()
-            .filter(|line| line.starts_with("Environment"))
-            .collect();
+        let unit = rerender_alice(&existing).expect("re-render");
+        let managed = managed_env_line();
         assert_eq!(
-            env,
+            raw_environment_lines(&unit),
             vec![
                 "Environment=PATH=/usr/local/bin \"KEEP=a b\"",
-                managed_env_line().as_str(),
+                "Environment=A=1",
+                "Environment=B=2",
+                managed.as_str(),
             ]
         );
-        assert!(!unit.contains("=99") && !unit.contains("=98"));
+        for stale in ["=99", "=98", "=97", "=96", "=95"] {
+            assert!(!unit.contains(stale), "{stale} left in {unit}");
+        }
     }
 
     #[test]
@@ -5712,19 +5754,141 @@ mod tests {
             .replace("\"--name\" \"alice\"", "\"--name\" \"bob\"");
         let foreign = "[Unit]\nDescription=something else\n\n[Service]\nExecStart=/usr/bin/other\nEnvironment=PATH=/other\n";
         for existing in [other_binary.as_str(), other_name.as_str(), foreign] {
-            let unit = render_systemd_unit_keeping_environment(
-                "/opt/x0x/x0xd",
-                &alice_args(),
-                Some(existing),
-            )
-            .expect("re-render");
-            assert_eq!(unit, fresh);
+            assert_eq!(rerender_alice(existing).expect("re-render"), fresh);
         }
         assert_eq!(
             render_systemd_unit_keeping_environment("/opt/x0x/x0xd", &alice_args(), None)
                 .expect("fresh render"),
             fresh
         );
+    }
+
+    #[test]
+    fn systemd_rerender_never_emits_a_trailing_backslash() {
+        let key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY;
+        let managed = managed_env_line();
+        let spliced = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(&managed, &format!("Environment=FOO=bar\\\\ {key}=1"));
+        let unit = rerender_alice(&spliced).expect("re-render");
+        assert!(unit.lines().all(|line| !line.ends_with('\\')), "{unit}");
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec!["Environment=\"FOO=bar\\\\\"", managed.as_str()]
+        );
+        assert!(systemd_service_lines(&unit).contains(&managed));
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+
+        let verbatim = user_edited_unit("Environment=A=1 BAR=x\\\\\n");
+        let unit = rerender_alice(&verbatim).expect("re-render");
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec!["Environment=A=1 \"BAR=x\\\\\"", managed.as_str()]
+        );
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+
+        for refused in [
+            "Environment=FOO=a\\ \n",
+            "EnvironmentFile=/home/u/env\\\\\n",
+            "Environment='FOO=a'\\\\\n",
+        ] {
+            assert!(
+                rerender_alice(&user_edited_unit(refused)).is_err(),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn systemd_rerender_refuses_control_characters_in_carried_lines() {
+        for bad in [
+            "Environment=FOO=a\u{1}b\n",
+            "EnvironmentFile=/home/u/e\u{7f}nv\n",
+            "Environment=FOO=a\rEnvironment=BAR=b\n",
+        ] {
+            assert!(rerender_alice(&user_edited_unit(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn systemd_rerender_carries_only_live_service_environment() {
+        let fresh = render_systemd_unit("/opt/x0x/x0xd", &alice_args()).expect("render");
+        let existing = user_edited_unit(
+            "# Environment=COMMENTED=1\n  ; Environment=ALSO=1\n[Install]\nEnvironment=INSTALL=1\n",
+        )
+        .replacen(
+            "[Unit]\n",
+            "[Unit]\nEnvironment=UNIT=1\nEnvironmentFile=/unit/env\n",
+            1,
+        );
+        assert_eq!(rerender_alice(&existing).expect("re-render"), fresh);
+    }
+
+    #[test]
+    fn systemd_rerender_accepts_spaced_directives_and_unquoted_exec_start() {
+        let managed = managed_env_line();
+        let existing = render_systemd_unit("/opt/x0x/x0xd", &alice_args())
+            .expect("render base unit")
+            .replace(
+                "ExecStart=\"/opt/x0x/x0xd\" \"--name\" \"alice\"",
+                "ExecStart = /opt/x0x/x0xd --name alice\nEnvironment = PATH=/x\nEnvironmentFile =/home/u/env",
+            );
+        let unit = rerender_alice(&existing).expect("re-render");
+        assert!(unit
+            .lines()
+            .any(|line| line == "ExecStart=\"/opt/x0x/x0xd\" \"--name\" \"alice\""));
+        assert_eq!(
+            raw_environment_lines(&unit),
+            vec![
+                "Environment = PATH=/x",
+                "EnvironmentFile =/home/u/env",
+                managed.as_str()
+            ]
+        );
+        assert_eq!(rerender_alice(&unit).expect("idempotent re-render"), unit);
+    }
+
+    #[test]
+    fn systemd_service_lines_follow_systemd_continuations() {
+        let unit = "[Unit]\nEnvironment=U=1\n[Service]\nEnvironment=A=1\\ \nType=simple\nEnvironment=B=b\\\\\nRestart=always\nEnvironment=C=1 \\\n# skipped\n; skipped\n  D=2\n# Environment=E=1\nEnvironment=F=1 \\";
+        assert_eq!(
+            systemd_service_lines(unit),
+            vec![
+                "Environment=A=1\\",
+                "Type=simple",
+                "Environment=B=b\\\\",
+                "Restart=always",
+                "Environment=C=1    D=2",
+                "Environment=F=1",
+            ]
+        );
+    }
+
+    #[test]
+    fn systemd_unquote_strips_quotes_and_escapes() {
+        assert_eq!(systemd_unquote(r#""K"=1"#), "K=1");
+        assert_eq!(systemd_unquote(r"K\=1"), "K=1");
+        assert_eq!(systemd_unquote(r#"'K=a b'"#), "K=a b");
+        assert_eq!(systemd_unquote(r#""a\"b""#), "a\"b");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_unit_write_never_widens_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("x0xd.service");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        write_systemd_unit(&path, "new\n").expect("write new");
+        assert_eq!(mode(&path), 0o600);
+        for (before, after) in [(0o644, 0o600), (0o600, 0o600), (0o400, 0o400)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before))
+                .expect("chmod");
+            write_systemd_unit(&path, "again\n").expect("rewrite");
+            assert_eq!(mode(&path), after, "{before:o}");
+            assert_eq!(std::fs::read_to_string(&path).expect("read"), "again\n");
+        }
     }
 
     #[test]
