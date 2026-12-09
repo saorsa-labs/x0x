@@ -109,6 +109,17 @@ coordinate through each other, or to keep that efficient and self-sustaining.
   lifecycle, a notes UI, GUI show) may ship inside `x0xd` as a default-off
   reference application. New protocol surface needs an ADR that names an R or
   goal E.
+- **Local inference sidecar note (9 Dec 2026).** David Irvine (9 Dec 2026
+  11:52 London: "Go on the local models decisions D1, D2, D7, D12, D13, D14,
+  D16, D17 as recommended") amended
+  [A01](../adr/consolidated/A01-r01-purpose-and-product-limits.md) and
+  [A04](../adr/consolidated/A04-r01-agent-attachment-and-inbound-events.md).
+  `x0xd` may supervise an off-by-default, out-of-process `llama-server`
+  sidecar, and the `x0x` CLI hosts the `x0x ai` local-model agent loop on
+  `fluers`. `x0xd` never links an inference engine, loads weights in-process,
+  or defines task meaning, and archived ADR 0095 stands unchanged. All
+  local-model workstreams are accepted targets and not shipped yet. See
+  [local-models-threat-model.md](local-models-threat-model.md).
 
 ## 4. Invariants
 
