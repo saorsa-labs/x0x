@@ -406,6 +406,92 @@ fn poisoned() -> io::Error {
 }
 
 pub(crate) const DEFAULT_ROTATE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const DEFAULT_LOG_FILE_NAME: &str = "x0xd.log";
+pub(crate) const JOURNAL_STREAM_ENV: &str = "JOURNAL_STREAM";
+
+pub(crate) fn journal_stream_active() -> bool {
+    std::env::var_os(JOURNAL_STREAM_ENV).is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(unix)]
+pub(crate) fn fd_is_null_device(fd: impl std::os::fd::AsFd) -> bool {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+    let Ok(owned) = fd.as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    let file = File::from(owned);
+    let (Ok(meta), Ok(null_meta)) = (file.metadata(), std::fs::metadata("/dev/null")) else {
+        return false;
+    };
+    meta.file_type().is_char_device()
+        && null_meta.file_type().is_char_device()
+        && meta.dev() == null_meta.dev()
+        && meta.ino() == null_meta.ino()
+        && meta.rdev() == null_meta.rdev()
+}
+
+#[cfg(windows)]
+fn handle_is_null_or_invalid(stream: &impl std::os::windows::io::AsRawHandle) -> bool {
+    let handle = stream.as_raw_handle();
+    handle.is_null() || handle == (-1_isize as *mut std::ffi::c_void)
+}
+
+pub(crate) fn stdout_is_null_device() -> bool {
+    #[cfg(unix)]
+    {
+        fd_is_null_device(io::stdout())
+    }
+    #[cfg(windows)]
+    {
+        handle_is_null_or_invalid(&io::stdout())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+pub(crate) fn stderr_is_null_device() -> bool {
+    #[cfg(unix)]
+    {
+        fd_is_null_device(io::stderr())
+    }
+    #[cfg(windows)]
+    {
+        handle_is_null_or_invalid(&io::stderr())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+pub(crate) fn create_private_log_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+pub(crate) fn open_default_log_file(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
 
 struct FileRotation {
     path: PathBuf,
@@ -414,7 +500,7 @@ struct FileRotation {
 }
 
 struct FileSink {
-    file: Option<File>,
+    file: File,
     parent: Option<File>,
     rotation: Option<FileRotation>,
 }
@@ -426,55 +512,37 @@ fn rotated_path(path: &Path) -> PathBuf {
 }
 
 impl FileSink {
-    fn rotate(&mut self) -> io::Result<()> {
+    fn try_rotate(&mut self) {
         let Some(rotation) = self.rotation.as_mut() else {
-            return Ok(());
+            return;
         };
-        let prev = rotated_path(&rotation.path);
-        #[cfg(unix)]
-        {
-            if let Some(file) = self.file.as_mut() {
-                file.flush()?;
-            }
-            std::fs::rename(&rotation.path, &prev)?;
-            let fresh = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&rotation.path)?;
-            self.file = Some(fresh);
+        if self.file.flush().is_err() {
             rotation.written = 0;
-            if let Some(parent) = self.parent.as_ref() {
-                let _ = parent.sync_all();
-            }
-            Ok(())
+            return;
         }
-        #[cfg(not(unix))]
-        {
-            if let Some(mut file) = self.file.take() {
-                let _ = file.flush();
-            }
-            let _ = std::fs::remove_file(&prev);
-            if let Err(error) = std::fs::rename(&rotation.path, &prev) {
-                self.file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&rotation.path)
-                    .ok();
-                return Err(error);
-            }
-            let fresh = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .write(true)
-                .open(&rotation.path)?;
-            self.file = Some(fresh);
+        let prev = rotated_path(&rotation.path);
+        if std::fs::rename(&rotation.path, &prev).is_err() {
             rotation.written = 0;
-            Ok(())
+            return;
+        }
+        match open_default_log_file(&rotation.path) {
+            Ok(fresh) => {
+                self.file = fresh;
+                rotation.written = self.file.metadata().map(|m| m.len()).unwrap_or(0);
+                #[cfg(unix)]
+                if let Some(parent) = self.parent.as_ref() {
+                    let _ = parent.sync_all();
+                }
+            }
+            Err(_) => {
+                rotation.written = 0;
+            }
         }
     }
 }
 
+// An unavailable directory handle is warned about at setup. It must not disable
+// file logging or block upgrades; the file still receives its durability barrier.
 pub(crate) fn acknowledged_file(
     file: File,
     parent: Option<File>,
@@ -525,14 +593,13 @@ fn acknowledged_file_with_rotation(
     }
     start(
         FileSink {
-            file: Some(file),
+            file,
             parent,
             rotation,
         },
         |sink| {
-            let file = sink.file.as_mut().ok_or_else(unavailable)?;
-            file.flush()?;
-            file.sync_all()?;
+            sink.file.flush()?;
+            sink.file.sync_all()?;
             sink.parent.as_ref().map_or(Ok(()), File::sync_all)
         },
         MAX_MESSAGES,
@@ -545,6 +612,25 @@ fn acknowledged_file_with_rotation(
 #[cfg(unix)]
 pub(crate) fn prepare_log_dir(
     dir: &Path,
+    sync: impl FnMut(&Path) -> io::Result<()>,
+    warn: impl FnMut(&Path, &io::Error),
+) -> io::Result<()> {
+    prepare_log_dir_with_mode(dir, None, sync, warn)
+}
+
+#[cfg(unix)]
+pub(crate) fn prepare_private_log_dir(
+    dir: &Path,
+    sync: impl FnMut(&Path) -> io::Result<()>,
+    warn: impl FnMut(&Path, &io::Error),
+) -> io::Result<()> {
+    prepare_log_dir_with_mode(dir, Some(0o700), sync, warn)
+}
+
+#[cfg(unix)]
+fn prepare_log_dir_with_mode(
+    dir: &Path,
+    dir_mode: Option<u32>,
     mut sync: impl FnMut(&Path) -> io::Result<()>,
     mut warn: impl FnMut(&Path, &io::Error),
 ) -> io::Result<()> {
@@ -571,7 +657,13 @@ pub(crate) fn prepare_log_dir(
     }
     let mut created = Vec::new();
     for path in missing.iter().rev() {
-        match std::fs::create_dir(path) {
+        let create_result = if let Some(mode) = dir_mode {
+            use std::os::unix::fs::DirBuilderExt as _;
+            std::fs::DirBuilder::new().mode(mode).create(path)
+        } else {
+            std::fs::create_dir(path)
+        };
+        match create_result {
             Ok(()) => created.push(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
             Err(error) => return Err(error),
@@ -590,19 +682,17 @@ impl Write for FileSink {
             if rotation.written > 0
                 && rotation.written.saturating_add(bytes.len() as u64) > rotation.max_bytes
             {
-                self.rotate()?;
+                self.try_rotate();
             }
         }
-        let file = self.file.as_mut().ok_or_else(unavailable)?;
-        let written = file.write(bytes)?;
+        let written = self.file.write(bytes)?;
         if let Some(rotation) = self.rotation.as_mut() {
             rotation.written = rotation.written.saturating_add(written as u64);
         }
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
-        let file = self.file.as_mut().ok_or_else(unavailable)?;
-        file.flush()
+        self.file.flush()
     }
 }
 
@@ -704,12 +794,8 @@ mod rotation_tests {
     #[test]
     fn rotating_file_sink_bounds_size_and_keeps_one_previous_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("x0xd-test.log");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .expect("open log");
+        let path = dir.path().join(DEFAULT_LOG_FILE_NAME);
+        let file = open_default_log_file(&path).expect("open log");
         #[cfg(unix)]
         let parent = std::fs::File::open(dir.path()).ok();
         #[cfg(not(unix))]
@@ -729,11 +815,151 @@ mod rotation_tests {
         assert_eq!(active, "line-3-cccccccccccc\n");
         assert_eq!(previous, "line-2-bbbbbbbbbbbb\n");
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(rotated_path(&path))
+                    .expect("meta .1")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+
         let mut names: Vec<String> = std::fs::read_dir(dir.path())
             .expect("read dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, vec!["x0xd-test.log", "x0xd-test.log.1"]);
+        assert_eq!(names, vec!["x0xd.log", "x0xd.log.1"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_rotation_continues_on_current_handle_and_backs_off() {
+        use std::io::Read as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs_dir = dir.path().join("logs");
+        create_private_log_dir(&logs_dir).expect("create logs dir");
+        let path = logs_dir.join(DEFAULT_LOG_FILE_NAME);
+        let file = open_default_log_file(&path).expect("open log");
+        let mut original_inode = File::open(&path).expect("open original inode");
+        let parent = File::open(&logs_dir).ok();
+
+        let (mut writer, mut guard) =
+            acknowledged_rotating_file(path.clone(), file, parent, 32).expect("rotating sink");
+        let barrier = FlushLayer::new(vec![writer.clone()]).expect("flush layer");
+
+        writer
+            .write_all(b"first-12345678901234\n")
+            .expect("write 1");
+        flush_captured(&barrier.callback, Instant::now() + Duration::from_secs(5))
+            .expect("flush 1");
+
+        std::fs::remove_dir_all(&logs_dir).expect("remove logs dir under sink");
+
+        writer
+            .write_all(b"second-1234567890123\n")
+            .expect("write 2");
+        flush_captured(&barrier.callback, Instant::now() + Duration::from_secs(5))
+            .expect("flush 2 after failed rotation");
+
+        create_private_log_dir(&logs_dir).expect("recreate logs dir");
+        std::fs::write(&path, b"sentinel\n").expect("write sentinel");
+
+        writer.write_all(b"tiny\n").expect("write 3");
+        flush_captured(&barrier.callback, Instant::now() + Duration::from_secs(5))
+            .expect("flush 3");
+
+        assert!(!rotated_path(&path).exists());
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("sentinel"),
+            "sentinel\n"
+        );
+
+        let mut original_contents = String::new();
+        original_inode
+            .read_to_string(&mut original_contents)
+            .expect("read original inode");
+        assert_eq!(
+            original_contents,
+            "first-12345678901234\nsecond-1234567890123\ntiny\n"
+        );
+
+        writer
+            .write_all(b"recovery-12345678901\n")
+            .expect("write 4");
+        guard
+            .shutdown_until(Instant::now() + Duration::from_secs(5))
+            .expect("shutdown");
+
+        assert_eq!(
+            std::fs::read_to_string(rotated_path(&path)).expect("rotated sentinel"),
+            "sentinel\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("recovered active"),
+            "recovery-12345678901\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fd_is_null_device_matches_dev_null_only() {
+        let dev_null = File::open("/dev/null").expect("open /dev/null");
+        assert!(fd_is_null_device(&dev_null));
+
+        let (pipe_r, pipe_w) = io::pipe().expect("pipe");
+        assert!(!fd_is_null_device(&pipe_r));
+        assert!(!fd_is_null_device(&pipe_w));
+
+        let (sock_a, sock_b) = std::os::unix::net::UnixStream::pair().expect("unix socket pair");
+        assert!(!fd_is_null_device(&sock_a));
+        assert!(!fd_is_null_device(&sock_b));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let regular = File::create(dir.path().join("stdout.log")).expect("regular file");
+        assert!(!fd_is_null_device(&regular));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_log_dir_and_file_use_restricted_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let logs_dir = dir.path().join("logs");
+        prepare_private_log_dir(
+            &logs_dir,
+            |path| File::open(path)?.sync_all(),
+            |_, error| panic!("unexpected warning: {error}"),
+        )
+        .expect("prepare private log dir");
+        let log_file = logs_dir.join(DEFAULT_LOG_FILE_NAME);
+        let _file = open_default_log_file(&log_file).expect("open default log file");
+
+        assert_eq!(
+            std::fs::metadata(&logs_dir)
+                .expect("logs dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&log_file)
+                .expect("log file meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
     }
 }
