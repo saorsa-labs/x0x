@@ -51,6 +51,15 @@ pub enum MlsError {
     SaorsaMls(String),
 }
 
+impl From<x0x_identity::mls_member::MlsMemberError> for MlsError {
+    fn from(err: x0x_identity::mls_member::MlsMemberError) -> Self {
+        match err {
+            x0x_identity::mls_member::MlsMemberError::Identity(msg) => Self::Identity(msg),
+            x0x_identity::mls_member::MlsMemberError::Encode(msg) => Self::MlsOperation(msg),
+        }
+    }
+}
+
 /// Type alias for Results using MlsError.
 pub type Result<T> = std::result::Result<T, MlsError>;
 

@@ -60,7 +60,7 @@ pub mod error;
 /// This module provides the cryptographic identity foundation for x0x:
 /// - [`crate::identity::MachineId`]: Machine-pinned identity for QUIC authentication
 /// - [`crate::identity::AgentId`]: Portable agent identity for cross-machine persistence
-pub mod identity;
+pub use x0x_identity::identity;
 
 /// Key storage serialization for x0x identities.
 ///

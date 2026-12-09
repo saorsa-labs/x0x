@@ -72,7 +72,7 @@ pub fn agent_id_confirmation_hint(x0x_home: Option<&Path>) -> anyhow::Result<Str
     let key_path = x0x_home.join("agent.key");
     let data = std::fs::read(&key_path)
         .with_context(|| format!("failed to read {}", key_path.display()))?;
-    let keypair = crate::storage::deserialize_agent_keypair(&data)
+    let keypair = x0x_identity::storage::deserialize_agent_keypair(&data)
         .with_context(|| format!("failed to parse {}", key_path.display()))?;
 
     Ok(hex::encode(&keypair.agent_id().as_bytes()[..4]))
@@ -87,8 +87,8 @@ fn push_existing_dir(paths: &mut Vec<PurgePath>, kind: PurgePathKind, path: Path
 #[cfg(test)]
 mod tests {
     use super::{agent_id_confirmation_hint, collect_purge_paths, PurgePathKind};
-    use crate::identity::AgentKeypair;
-    use crate::storage::serialize_agent_keypair;
+    use x0x_identity::identity::AgentKeypair;
+    use x0x_identity::storage::serialize_agent_keypair;
 
     #[test]
     fn includes_named_instance_data_dirs() -> std::io::Result<()> {

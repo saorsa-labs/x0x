@@ -95,7 +95,11 @@ class SourceTests(unittest.TestCase):
         self.tree = SyntheticTree(self)
 
     def test_clean_tree_passes(self):
-        self.tree.write("src/cli/mod.rs", "use crate::cli::commands::x;\nuse super::*;\n")
+        self.tree.write(
+            "src/cli/mod.rs",
+            "use crate::cli::commands::x;\nmod tests {\n    use super::*;\n}\n",
+        )
+        self.tree.write("src/cli/commands/find.rs", "fn f() { super::identity::g(); }\n")
         self.tree.write("src/bin/x0x.rs", "use x0x::cli::run;\n")
         self.tree.write("src/bin/x0xd.rs", "use x0x::server::serve;\n")
         self.assertEqual(self.tree.violations(), [])
@@ -151,6 +155,64 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.tree.violations(), [])
         self.assertEqual(len(CHECK.load_allowlist(self.tree.root)), 2)
 
+    def test_super_escaping_cli_root_fails(self):
+        self.tree.write("src/cli/mod.rs", "use super::server::X;\nuse super::*;\n")
+        self.assert_violation("src/cli/mod.rs", 1, "crate::server::X")
+        self.assert_violation("src/cli/mod.rs", 2, "crate::*")
+        self.assertEqual(len(self.tree.violations()), 2)
+
+    def test_super_escaping_from_nested_module_fails(self):
+        self.tree.write(
+            "src/cli/commands/new.rs",
+            (
+                "use super::super::super::server::X;\n"
+                "use super::super::{super::storage::Y, DaemonClient};\n"
+                "mod tests {\n"
+                "    use super::*;\n"
+                "    use super::super::super::super::error::IdentityError;\n"
+                "}\n"
+            ),
+        )
+        self.assert_violation("src/cli/commands/new.rs", 1, "crate::server::X")
+        self.assert_violation("src/cli/commands/new.rs", 2, "crate::storage::Y")
+        self.assert_violation("src/cli/commands/new.rs", 5, "crate::error::IdentityError")
+        self.assertEqual(len(self.tree.violations()), 3)
+
+    def test_super_staying_inside_cli_passes(self):
+        self.tree.write(
+            "src/cli/mod.rs",
+            "use super::cli::commands::x;\nmod tests {\n    use super::*;\n}\n",
+        )
+        self.tree.write(
+            "src/cli/commands/new.rs",
+            "use super::identity::f;\nuse super::super::DaemonClient;\n",
+        )
+        self.assertEqual(self.tree.violations(), [])
+
+    def test_use_crate_as_alias_fails(self):
+        self.tree.write(
+            "src/cli/commands/new.rs",
+            "use crate as root;\nuse root::server::X;\n",
+        )
+        self.assert_violation("src/cli/commands/new.rs", 1, "crate")
+        self.assert_violation("src/cli/commands/new.rs", 2, "crate::server::X")
+        self.assertEqual(len(self.tree.violations()), 2)
+
+    def test_use_x0x_as_alias_in_bin_fails(self):
+        self.tree.write(
+            "src/bin/new-tool.rs",
+            "use x0x as core_crate;\nuse core_crate::server::serve;\n",
+        )
+        self.assert_violation("src/bin/new-tool.rs", 1, "x0x")
+        self.assert_violation("src/bin/new-tool.rs", 2, "x0x::server::serve")
+        self.assertEqual(len(self.tree.violations()), 2)
+
+    def test_use_super_as_alias_escaping_cli_fails(self):
+        self.tree.write("src/cli/mod.rs", "use super as root;\nuse root::server::X;\n")
+        self.assert_violation("src/cli/mod.rs", 1, "crate")
+        self.assert_violation("src/cli/mod.rs", 2, "crate::server::X")
+        self.assertEqual(len(self.tree.violations()), 2)
+
 
 class MetadataTests(unittest.TestCase):
     core = package("x0x", WS)
@@ -199,6 +261,19 @@ class MetadataTests(unittest.TestCase):
         api = package("x0x-api", f"{WS}/crates/x0x-api")
         api["dependencies"].append({"name": "x0xd", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": None, "path": None})
         self.assertEqual(len(CHECK.check_metadata(metadata(self.core, api))), 1)
+
+    def test_registry_x0x_dependency_fails(self):
+        api = package("x0x-api", f"{WS}/crates/x0x-api")
+        api["dependencies"].append({"name": "x0x", "source": "registry+https://github.com/rust-lang/crates.io-index", "kind": None, "path": None})
+        errors = CHECK.check_metadata(metadata(self.core, api))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("x0x (registry)", errors[0])
+
+    def test_nested_directory_under_crates_is_permissive(self):
+        nested = package("x0x-nested-helper", f"{WS}/crates/sub/x0x-nested-helper", [("x0x", WS, None)])
+        errors = CHECK.check_metadata(metadata(self.core, nested))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("x0x-nested-helper reaches the core", errors[0])
 
 
 class RealTreeTests(unittest.TestCase):

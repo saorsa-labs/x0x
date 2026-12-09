@@ -1,0 +1,32 @@
+[package]
+name = "x0x-identity"
+version.workspace = true
+edition = "2021"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "Cryptographic identity, key storage, rider delegation signing, and MLS member preparation for x0x"
+repository = "https://github.com/saorsa-labs/x0x"
+homepage = "https://saorsalabs.com"
+documentation = "https://docs.rs/x0x-identity"
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
+
+[dependencies]
+ant-quic = "=0.37.2"
+base64 = "0.22"
+bincode = "1.3"
+blake3 = "1.5"
+dirs = "5.0"
+fips204 = { version = "0.4.6", default-features = false, features = ["ml-dsa-65"] }
+four-word-networking = "2.7.0"
+hex = "0.4"
+postcard = { version = "1.1", features = ["use-std"] }
+saorsa-mls = "0.3.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0"
+tokio = { version = "1", features = ["fs", "io-util"] }
+zeroize = "1.8.2"
+
+[dev-dependencies]
+tempfile = "3.14"
+tokio = { version = "1", features = ["macros", "rt"] }

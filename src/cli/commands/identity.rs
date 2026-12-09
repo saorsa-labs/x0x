@@ -335,10 +335,10 @@ pub async fn rebuild_revocation_store(
             .with_context(|| format!("could not read {}", path.display()))?
     };
     let dir = match instance {
-        Some(name) => crate::storage::x0x_instance_dir(name).with_context(|| {
+        Some(name) => x0x_identity::storage::default_instance_dir(name).with_context(|| {
             format!("could not resolve identity directory for instance '{name}'")
         })?,
-        None => crate::storage::x0x_home_dir()
+        None => x0x_identity::storage::default_home_dir()
             .context("could not determine default identity directory")?,
     };
     if !dir.is_dir() {
