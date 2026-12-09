@@ -896,8 +896,9 @@ pub(super) struct Frame {
     /// sender of any other write.
     pub(super) origin: Key,
     pub(super) dst: Key,
-    /// The pubsub topic of the write, if it is a pubsub write.
+    /// The pubsub topic and message ID of the write, if it is a pubsub write.
     pub(super) topic: Option<[u8; 32]>,
+    pub(super) msg_id: Option<[u8; 32]>,
     pub(super) class: crate::network::sim::LaneClass,
 }
 
@@ -939,6 +940,7 @@ impl OriginHold {
                 origin,
                 dst: write.lane.dst,
                 topic: msg.map(|(topic, _)| topic),
+                msg_id: msg.map(|(_, msg_id)| msg_id),
                 class: write.lane.class,
             };
             let drop = policy.lock().map_or(true, |policy| policy(&frame));
