@@ -3136,7 +3136,21 @@
       "method": "POST",
       "path": "/groups/:id/secure/send",
       "request": {
-        "kind": "passthrough"
+        "fields": [
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "body",
+            "required": true
+          },
+          {
+            "cli": "derived",
+            "in": "body",
+            "name": "mentions",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {

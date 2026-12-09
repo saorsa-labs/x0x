@@ -638,6 +638,13 @@ const DISPATCH_EXEMPT: &[(&str, &str, &str)] = &[
         "/ws/direct",
         "ws/commands/ws.rs::direct (URL printer)",
     ),
+    // `x0x harness send` posts to `/groups/:id/send` and reaches
+    // `/groups/:id/secure/send` only when the daemon answers "not SignedPublic".
+    (
+        "POST",
+        "/groups/:id/secure/send",
+        "cli/commands/harness.rs::send (fallback route)",
+    ),
 ];
 
 /// WHY (review r3, item 1): presence checks cannot prove the DISPATCH
@@ -761,6 +768,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/mod.rs",
     "src/server/auth.rs",
     "src/server/delegations.rs",
+    "src/server/harness_supervisor.rs",
     "src/server/data_read.rs",
     "src/server/report.rs",
     "src/server/sse.rs",
@@ -792,6 +800,7 @@ const SERVER_SOURCES: &[&str] = &[
     "src/server/routes/presence.rs",
     "src/server/routes/profile.rs",
     "src/server/routes/public_group_bootstrap_outbox.rs",
+    "src/server/routes/rider.rs",
     "src/server/routes/sidecar_quarantine.rs",
     "src/server/routes/status.rs",
     "src/server/routes/stores.rs",

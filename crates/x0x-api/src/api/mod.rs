@@ -1780,7 +1780,7 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "harness send",
         description: "Encrypt and publish an attributed message to an MlsEncrypted (TreeKEM/GSS) group",
         category: "named-groups",
-        request: RequestSpec::Passthrough,
+        request: RequestSpec::Fields(&[RequestField::body_derived("body", true), RequestField::body_derived("mentions", false)]),
     },
     EndpointDef {
         method: Method::Post,
