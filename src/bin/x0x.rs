@@ -524,6 +524,9 @@ enum HarnessSub {
         /// Executable name for headless wakes (defaults to `agy` for antigravity, else `<label>`).
         #[arg(long)]
         bin: Option<String>,
+        /// Absolute path to the harness executable (auto-resolved from PATH if omitted).
+        #[arg(long)]
+        bin_path: Option<String>,
         /// Working directory for headless wakes.
         #[arg(long)]
         cwd: Option<String>,
@@ -4163,6 +4166,7 @@ async fn run(
                 label,
                 group,
                 bin,
+                bin_path,
                 cwd,
                 ttl_days,
                 no_auto_wake,
@@ -4175,6 +4179,7 @@ async fn run(
                     &label,
                     group.as_deref(),
                     bin.as_deref(),
+                    bin_path.as_deref(),
                     cwd.as_deref(),
                     ttl_days,
                     !no_auto_wake,

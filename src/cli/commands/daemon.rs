@@ -1276,7 +1276,13 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
 
 #[cfg(test)]
 fn render_launchd_plist(executable: &str, args: &[String], log_path: &Path) -> Result<String> {
-    render_launchd_plist_with(executable, args, log_path, None)
+    render_launchd_plist_with(
+        executable,
+        args,
+        log_path,
+        None,
+        &std::collections::BTreeMap::new(),
+    )
 }
 
 /// The launcher's worst-case stop of a committed daemon: the 35 s graceful
@@ -1308,6 +1314,7 @@ fn render_launchd_plist_with(
     args: &[String],
     log_path: &Path,
     launcher: Option<&LauncherBinding<'_>>,
+    extra_env: &std::collections::BTreeMap<String, String>,
 ) -> Result<String> {
     validate_autostart_value(executable)?;
     for arg in args {
@@ -1315,6 +1322,16 @@ fn render_launchd_plist_with(
     }
     let log_path = log_path.to_string_lossy();
     validate_autostart_value(&log_path)?;
+    let mut env_vars: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for (k, v) in extra_env {
+        if k.is_empty() {
+            anyhow::bail!("autostart environment variable name must not be empty");
+        }
+        validate_autostart_value(k)?;
+        validate_autostart_value(v)?;
+        env_vars.insert(k.as_str(), v.as_str());
+    }
+    env_vars.insert(crate::upgrade::restart::SUPERVISED_ENV_VAR, "1");
     let mut program: Vec<&str> = Vec::new();
     if let Some(binding) = launcher {
         for value in [binding.launcher, binding.host_root, binding.instance] {
@@ -1357,14 +1374,23 @@ fn render_launchd_plist_with(
         .chain(args.iter().map(String::as_str))
         .map(|arg| format!("        <string>{}</string>\n", xml_escape(arg)))
         .collect::<String>();
+    let env_entries = env_vars
+        .into_iter()
+        .map(|(k, v)| {
+            format!(
+                "        <key>{}</key>\n        <string>{}</string>\n",
+                xml_escape(k),
+                xml_escape(v),
+            )
+        })
+        .collect::<String>();
     let exit_timeout = if launcher.is_some() {
         format!("    <key>ExitTimeOut</key>\n    <integer>{LAUNCHER_EXIT_TIMEOUT_SECS}</integer>\n")
     } else {
         String::new()
     };
     Ok(format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n        <key>{supervised_key}</key>\n        <string>1</string>\n    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>{log}</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
-        supervised_key = crate::upgrade::restart::SUPERVISED_ENV_VAR,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n    <key>Label</key>\n    <string>com.saorsalabs.x0xd</string>\n    <key>ProgramArguments</key>\n    <array>\n{prog_args}    </array>\n    <key>EnvironmentVariables</key>\n    <dict>\n{env_entries}    </dict>\n    <key>RunAtLoad</key>\n    <true/>\n    <key>KeepAlive</key>\n    <true/>\n{exit_timeout}    <key>{template_key}</key>\n    <integer>{template_version}</integer>\n    <key>StandardOutPath</key>\n    <string>{log}</string>\n    <key>StandardErrorPath</key>\n    <string>{log}</string>\n</dict>\n</plist>\n",
         template_key = crate::upgrade::restart::LAUNCHD_TEMPLATE_VERSION_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
         log = xml_escape(&log_path),
@@ -1789,7 +1815,9 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         }
         // Refuse to take over another instance's job (one label) or add a
         // second job alongside another x0xd launchd plist (#2276).
-        existing_job_conflict(read_plist_as_json(&plist_path)?.as_ref(), name)?;
+        let existing_job = read_plist_as_json(&plist_path)?;
+        existing_job_conflict(existing_job.as_ref(), name)?;
+        let carried_env = carried_over_env_vars(existing_job.as_ref(), name);
         other_launchd_job_conflict_in(
             &plist_dir,
             &plist_path,
@@ -1847,7 +1875,8 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
             }),
             _ => None,
         };
-        let plist = render_launchd_plist_with(&x0xd, &args, &log_path, binding.as_ref())?;
+        let plist =
+            render_launchd_plist_with(&x0xd, &args, &log_path, binding.as_ref(), &carried_env)?;
         // Replace any loaded job in this user's GUI domain and load the new
         // one so it starts now and at login; on failure the previous job
         // file is restored.
@@ -2163,6 +2192,34 @@ fn existing_job_conflict(existing: Option<&serde_json::Value>, name: Option<&str
          serves one instance, so run `x0x autostart --remove` first to replace it",
         other.as_deref().unwrap_or("default")
     )
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn carried_over_env_vars(
+    existing: Option<&serde_json::Value>,
+    name: Option<&str>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(job) = existing else {
+        return out;
+    };
+    if launchd_job_instance(job).as_ref().map(|n| n.as_deref()) != Some(name) {
+        return out;
+    }
+    let Some(env) = job.get("EnvironmentVariables").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (k, v) in env {
+        if k == crate::upgrade::restart::SUPERVISED_ENV_VAR || k.is_empty() {
+            continue;
+        }
+        if let Some(s) = v.as_str() {
+            if validate_autostart_value(k).is_ok() && validate_autostart_value(s).is_ok() {
+                out.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    out
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -4305,6 +4362,7 @@ mod tests {
             &["--name".to_string(), "a".to_string()],
             &log,
             Some(&binding),
+            &std::collections::BTreeMap::new(),
         )
         .unwrap();
         let order = [
@@ -4332,9 +4390,14 @@ mod tests {
             launcher: "x0x-launcher",
             ..binding
         };
-        assert!(
-            render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], &log, Some(&relative)).is_err()
-        );
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            &log,
+            Some(&relative),
+            &std::collections::BTreeMap::new(),
+        )
+        .is_err());
     }
 
     fn migration_host() -> MigrationHost<'static> {
@@ -4995,15 +5058,28 @@ mod tests {
             plan_anchor: Some("/Users/a/Library/LaunchAgents/com.saorsalabs.x0xd.anchor.json"),
         };
         let log = Path::new("/data/x0x/x0xd.log");
-        assert!(render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], log, Some(&binding)).is_ok());
-        assert!(render_launchd_plist_with("x0xd", &[], log, Some(&binding)).is_err());
+        let empty_env = std::collections::BTreeMap::new();
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            log,
+            Some(&binding),
+            &empty_env,
+        )
+        .is_ok());
+        assert!(render_launchd_plist_with("x0xd", &[], log, Some(&binding), &empty_env).is_err());
         let bad_instance = LauncherBinding {
             instance: "..",
             ..binding
         };
-        assert!(
-            render_launchd_plist_with("/opt/x0x/bin/x0xd", &[], log, Some(&bad_instance)).is_err()
-        );
+        assert!(render_launchd_plist_with(
+            "/opt/x0x/bin/x0xd",
+            &[],
+            log,
+            Some(&bad_instance),
+            &empty_env,
+        )
+        .is_err());
     }
 
     /// #1379: `x0x autostart --launcher` names the instance the launcher
@@ -5418,6 +5494,78 @@ mod tests {
         assert_eq!(parsed["X0XTemplateVersion"], AUTOSTART_TEMPLATE_VERSION);
         assert_eq!(parsed["StandardOutPath"], log.to_string_lossy().as_ref());
         assert_eq!(parsed["StandardErrorPath"], log.to_string_lossy().as_ref());
+    }
+
+    #[test]
+    fn plist_preserves_carried_over_env_vars_and_enforces_managed_keys() {
+        let existing = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/opt/homebrew/bin/x0xd"],
+            "EnvironmentVariables": {
+                "PATH": "/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin",
+                "RUST_LOG": "info",
+                "X0X_SUPERVISED": "0"
+            }
+        });
+        let carried = carried_over_env_vars(Some(&existing), None);
+        assert_eq!(
+            carried.get("PATH").map(String::as_str),
+            Some("/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin")
+        );
+        assert_eq!(carried.get("RUST_LOG").map(String::as_str), Some("info"));
+        assert!(!carried.contains_key(crate::upgrade::restart::SUPERVISED_ENV_VAR));
+
+        assert!(carried_over_env_vars(Some(&existing), Some("alice")).is_empty());
+        let unrelated = serde_json::json!({
+            "Label": "com.example.other",
+            "ProgramArguments": ["/usr/bin/true"],
+            "EnvironmentVariables": { "PATH": "/custom" }
+        });
+        assert!(carried_over_env_vars(Some(&unrelated), None).is_empty());
+
+        let mut direct_env = carried;
+        direct_env.insert(
+            crate::upgrade::restart::SUPERVISED_ENV_VAR.to_string(),
+            "0".to_string(),
+        );
+        let log = Path::new("/tmp/x0xd.log");
+        let rendered =
+            render_launchd_plist_with("/opt/homebrew/bin/x0xd", &[], log, None, &direct_env)
+                .expect("render plist with carried env");
+
+        assert!(rendered.contains(
+            "<key>PATH</key>\n        <string>/opt/homebrew/bin:/Users/a &amp; b/.local/bin:/usr/bin</string>"
+        ));
+        assert!(rendered.contains("<key>RUST_LOG</key>\n        <string>info</string>"));
+        assert!(rendered.contains("<key>X0X_SUPERVISED</key>\n        <string>1</string>"));
+        assert!(!rendered.contains("<key>X0X_SUPERVISED</key>\n        <string>0</string>"));
+
+        let path_pos = rendered.find("<key>PATH</key>").unwrap();
+        let rust_log_pos = rendered.find("<key>RUST_LOG</key>").unwrap();
+        let supervised_pos = rendered.find("<key>X0X_SUPERVISED</key>").unwrap();
+        assert!(path_pos < rust_log_pos && rust_log_pos < supervised_pos);
+
+        let mut bad_env = std::collections::BTreeMap::new();
+        bad_env.insert("PATH".to_string(), "/opt/bin\n/usr/bin".to_string());
+        assert!(
+            render_launchd_plist_with("/opt/homebrew/bin/x0xd", &[], log, None, &bad_env).is_err()
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            let dir = tempfile::tempdir().expect("fixture dir");
+            let path = dir.path().join("carried.plist");
+            std::fs::write(&path, &rendered).expect("write carried plist");
+            let parsed = read_plist_as_json(&path)
+                .expect("run plutil")
+                .expect("carried plist parses");
+            assert_eq!(
+                parsed["EnvironmentVariables"]["PATH"],
+                "/opt/homebrew/bin:/Users/a & b/.local/bin:/usr/bin"
+            );
+            assert_eq!(parsed["EnvironmentVariables"]["RUST_LOG"], "info");
+            assert_eq!(parsed["EnvironmentVariables"]["X0X_SUPERVISED"], "1");
+        }
     }
 
     /// The systemd template's ExecStart and Environment lines are

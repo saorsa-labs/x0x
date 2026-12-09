@@ -11,8 +11,11 @@
 //! harness CLI/adapter on disk.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::ffi::{OsStr, OsString};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+#[cfg(all(unix, not(test)))]
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, State};
@@ -32,13 +35,282 @@ const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
+#[cfg(all(unix, not(test)))]
+const LOGIN_SHELL_PROBE_TIMEOUT_SECS: u64 = 5;
 const MAX_AUTO_REPLY_CHARS: usize = 4_000;
 /// Closed allowlist of bare harness executable names so `POST /owner/harnesses`
 /// never becomes arbitrary binary execution outside the exec ACL.
 const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
+#[cfg(all(unix, not(test)))]
+static LOGIN_SHELL_BIN_CACHE: OnceLock<std::sync::Mutex<HashMap<String, Option<PathBuf>>>> =
+    OnceLock::new();
+
 fn validate_harness_bin(bin: &str) -> bool {
     ALLOWED_HARNESS_BINS.contains(&bin)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
+    if !validate_harness_bin(bin) || !bin_path.is_absolute() {
+        return false;
+    }
+    if bin_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(file_name) = bin_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    file_name == bin && validate_harness_bin(file_name) && is_executable_file(bin_path)
+}
+
+fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = vec![
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ];
+    if let Some(home) = home {
+        dirs.push(home.join(".local/bin"));
+        dirs.push(home.join(".claude/local"));
+        dirs.push(home.join(".bun/bin"));
+    }
+    dirs
+}
+
+fn resolve_harness_bin(
+    bin: &str,
+    bin_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Result<PathBuf, Vec<PathBuf>> {
+    resolve_harness_bin_in(bin, bin_path, path_env, &fallback_bin_dirs(home))
+}
+
+fn resolve_harness_bin_in(
+    bin: &str,
+    bin_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+) -> Result<PathBuf, Vec<PathBuf>> {
+    if !validate_harness_bin(bin) {
+        return Err(Vec::new());
+    }
+    if let Some(explicit) = bin_path {
+        let p = Path::new(explicit);
+        if validate_harness_bin_path(bin, p) {
+            return Ok(p.to_path_buf());
+        }
+    }
+    let mut searched = Vec::new();
+    if let Some(raw) = path_env {
+        for dir in std::env::split_paths(raw) {
+            if !dir.as_os_str().is_empty() && !searched.contains(&dir) {
+                searched.push(dir);
+            }
+        }
+    }
+    for dir in fallback_dirs {
+        if !searched.contains(dir) {
+            searched.push(dir.clone());
+        }
+    }
+    for dir in &searched {
+        let candidate = dir.join(bin);
+        if validate_harness_bin_path(bin, &candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(searched)
+}
+
+fn build_child_path(
+    resolved_bin: &Path,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_existing = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(parent) = resolved_bin.parent() {
+        push_existing(parent.to_path_buf());
+    }
+    if let Some(raw) = path_env {
+        for dir in std::env::split_paths(raw) {
+            push_existing(dir);
+        }
+    }
+    for dir in fallback_bin_dirs(home) {
+        push_existing(dir);
+    }
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+fn parse_login_shell_probe_output(bin: &str, stdout: &[u8]) -> Option<PathBuf> {
+    if !validate_harness_bin(bin) {
+        return None;
+    }
+    let text = std::str::from_utf8(stdout).ok()?;
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.len() != 1 {
+        return None;
+    }
+    let candidate = PathBuf::from(lines[0]);
+    if validate_harness_bin_path(bin, &candidate) {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+#[cfg(all(unix, not(test)))]
+fn resolve_login_shell() -> PathBuf {
+    if let Some(shell) = std::env::var_os("SHELL") {
+        let p = PathBuf::from(shell);
+        if p.is_absolute() && is_executable_file(&p) {
+            return p;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let zsh = PathBuf::from("/bin/zsh");
+        if is_executable_file(&zsh) {
+            return zsh;
+        }
+    }
+    PathBuf::from("/bin/sh")
+}
+
+#[cfg(all(unix, not(test)))]
+async fn probe_login_shell_bin(bin: &str) -> Option<PathBuf> {
+    if !validate_harness_bin(bin) {
+        return None;
+    }
+    let cache = LOGIN_SHELL_BIN_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(bin)
+        .cloned()
+    {
+        return cached.filter(|p| validate_harness_bin_path(bin, p));
+    }
+    let shell = resolve_login_shell();
+    let command_str = format!("command -v {bin}");
+    let mut cmd = tokio::process::Command::new(&shell);
+    cmd.arg("-lc")
+        .arg(&command_str)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let found = match tokio::time::timeout(
+        Duration::from_secs(LOGIN_SHELL_PROBE_TIMEOUT_SECS),
+        cmd.output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => parse_login_shell_probe_output(bin, &out.stdout),
+        _ => None,
+    };
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(bin.to_string(), found.clone());
+    found
+}
+
+#[cfg(not(all(unix, not(test))))]
+async fn probe_login_shell_bin(_bin: &str) -> Option<PathBuf> {
+    None
+}
+
+async fn resolve_harness_bin_with_probe<'a, F, Fut>(
+    bin: &'a str,
+    bin_path: Option<&str>,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+    probe: F,
+) -> Result<PathBuf, Vec<PathBuf>>
+where
+    F: FnOnce(&'a str) -> Fut,
+    Fut: std::future::Future<Output = Option<PathBuf>>,
+{
+    match resolve_harness_bin(bin, bin_path, path_env, home) {
+        Ok(path) => Ok(path),
+        Err(searched) => {
+            if let Some(found) = probe(bin).await {
+                if validate_harness_bin_path(bin, &found) {
+                    return Ok(found);
+                }
+            }
+            Err(searched)
+        }
+    }
+}
+
+fn format_searched_dirs(searched_dirs: &[PathBuf]) -> String {
+    if searched_dirs.is_empty() {
+        "(none)".to_string()
+    } else {
+        searched_dirs
+            .iter()
+            .map(|d| d.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+fn format_missing_bin_error(label: &str, bin: &str, searched_dirs: &[PathBuf]) -> String {
+    let dirs = format_searched_dirs(searched_dirs);
+    format!(
+        "harness {label:?} wake failed: executable {bin:?} not found (searched: {dirs}); re-run `x0x harness enrol {label} --bin-path <ABS_PATH>`"
+    )
+}
+
+fn format_missing_bin_notice(
+    label: &str,
+    bin: &str,
+    searched_dirs: &[PathBuf],
+    same_owner: bool,
+) -> String {
+    if same_owner {
+        let dirs = format_searched_dirs(searched_dirs);
+        format!(
+            "harness {label} could not wake: executable {bin:?} not found on this machine (searched: {dirs}). Re-run `x0x harness enrol {label}` or pass `--bin-path <ABS_PATH>`."
+        )
+    } else {
+        format!("harness {label} is unavailable on this machine")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +319,8 @@ pub(super) struct LocalHarnessEntry {
     pub sub_agent_id: String,
     pub group_id: String,
     pub bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_path: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
     #[serde(default = "default_true")]
@@ -60,6 +334,14 @@ pub(super) struct LocalHarnessEntry {
     pub max_wakes_per_hour: usize,
     #[serde(default = "default_max_day")]
     pub max_wakes_per_day: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(super) struct LocalHarnessView {
+    #[serde(flatten)]
+    pub entry: LocalHarnessEntry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_wake_error: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -88,6 +370,7 @@ pub(super) struct HarnessRegistry {
     entries: BTreeMap<String, LocalHarnessEntry>,
     wake_timestamps: HashMap<String, Vec<u64>>,
     active: HashSet<String>,
+    last_wake_errors: HashMap<String, String>,
 }
 
 impl HarnessRegistry {
@@ -101,6 +384,7 @@ impl HarnessRegistry {
             entries: parsed.map(|f| f.harnesses).unwrap_or_default(),
             wake_timestamps: HashMap::new(),
             active: HashSet::new(),
+            last_wake_errors: HashMap::new(),
         }
     }
 
@@ -114,18 +398,20 @@ impl HarnessRegistry {
     }
 
     pub(super) async fn upsert(&mut self, entry: LocalHarnessEntry) -> std::io::Result<()> {
-        let prev = self.entries.insert(entry.label.clone(), entry.clone());
+        let label = entry.label.clone();
+        let prev = self.entries.insert(label.clone(), entry);
         if let Err(e) = self.persist().await {
             match prev {
                 Some(old) => {
-                    self.entries.insert(entry.label, old);
+                    self.entries.insert(label, old);
                 }
                 None => {
-                    self.entries.remove(&entry.label);
+                    self.entries.remove(&label);
                 }
             }
             return Err(e);
         }
+        self.last_wake_errors.remove(&label);
         Ok(())
     }
 
@@ -137,11 +423,34 @@ impl HarnessRegistry {
             self.entries.insert(prev.label.clone(), prev);
             return Err(e);
         }
+        self.last_wake_errors.remove(label);
         Ok(true)
     }
 
     pub(super) fn list(&self) -> Vec<LocalHarnessEntry> {
         self.entries.values().cloned().collect()
+    }
+
+    pub(super) fn list_views(&self) -> Vec<LocalHarnessView> {
+        self.entries
+            .values()
+            .cloned()
+            .map(|entry| {
+                let last_wake_error = self.last_wake_errors.get(&entry.label).cloned();
+                LocalHarnessView {
+                    entry,
+                    last_wake_error,
+                }
+            })
+            .collect()
+    }
+
+    fn set_wake_error(&mut self, label: &str, err: String) {
+        self.last_wake_errors.insert(label.to_string(), err);
+    }
+
+    fn clear_wake_error(&mut self, label: &str) {
+        self.last_wake_errors.remove(label);
     }
 
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> bool {
@@ -359,6 +668,7 @@ pub(super) fn spawn_harness_supervisor(
                         }
                         execute_headless_wake(
                             &state_c,
+                            &reg_c,
                             &entry_c,
                             &sender_label,
                             row_id_u64,
@@ -398,8 +708,45 @@ async fn latest_global_history_id(state: &AppState) -> i64 {
     .unwrap_or(0)
 }
 
+async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str) -> bool {
+    let x0x_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("x0x")))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("x0x"));
+    match tokio::process::Command::new(x0x_bin)
+        .arg("harness")
+        .arg("send")
+        .arg("--as")
+        .arg(label)
+        .arg("--auto")
+        .arg("--")
+        .arg(sender_label)
+        .arg(message)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+    {
+        Ok(out) if out.status.success() => true,
+        Ok(out) => {
+            tracing::warn!(
+                harness = %label,
+                code = ?out.status.code(),
+                "bundled harness auto-reply send failed"
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!(harness = %label, "failed to invoke x0x harness send: {e}");
+            false
+        }
+    }
+}
+
 async fn execute_headless_wake(
     state: &AppState,
+    registry: &Arc<Mutex<HarnessRegistry>>,
     entry: &LocalHarnessEntry,
     sender_label: &str,
     row_id: u64,
@@ -410,8 +757,36 @@ async fn execute_headless_wake(
         tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
         return;
     }
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let resolved_bin = match resolve_harness_bin_with_probe(
+        &entry.bin,
+        entry.bin_path.as_deref(),
+        path_env.as_deref(),
+        home.as_deref(),
+        probe_login_shell_bin,
+    )
+    .await
+    {
+        Ok(path) => path,
+        Err(searched_dirs) => {
+            let err_msg = format_missing_bin_error(&entry.label, &entry.bin, &searched_dirs);
+            tracing::error!(
+                harness = %entry.label,
+                bin = %entry.bin,
+                searched = %format_searched_dirs(&searched_dirs),
+                "{err_msg}"
+            );
+            registry.lock().await.set_wake_error(&entry.label, err_msg);
+            let notice =
+                format_missing_bin_notice(&entry.label, &entry.bin, &searched_dirs, same_owner);
+            let _ = send_harness_auto_reply(&entry.label, sender_label, &notice).await;
+            return;
+        }
+    };
+
     let prompt = build_wake_prompt(&entry.label, sender_label, body, same_owner);
-    let mut cmd = tokio::process::Command::new(&entry.bin);
+    let mut cmd = tokio::process::Command::new(&resolved_bin);
     cmd.arg("-p")
         .arg(&prompt)
         .env("X0X_HARNESS_WAKE", "1")
@@ -421,6 +796,10 @@ async fn execute_headless_wake(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    if let Some(child_path) = build_child_path(&resolved_bin, path_env.as_deref(), home.as_deref())
+    {
+        cmd.env("PATH", child_path);
+    }
     if let Some(ref cwd) = entry.cwd {
         if Path::new(cwd).is_dir() {
             cmd.current_dir(cwd);
@@ -430,13 +809,23 @@ async fn execute_headless_wake(
     let output = match tokio::time::timeout(Duration::from_secs(WAKE_TIMEOUT_SECS), cmd.output())
         .await
     {
-        Ok(Ok(out)) => out,
+        Ok(Ok(out)) => {
+            registry.lock().await.clear_wake_error(&entry.label);
+            out
+        }
         Ok(Err(e)) => {
-            tracing::warn!(harness = %entry.label, "bundled harness wake spawn failed: {e}");
+            let err_msg = format!(
+                "bundled harness wake spawn failed for {}: {e}",
+                resolved_bin.display()
+            );
+            tracing::error!(harness = %entry.label, bin = %resolved_bin.display(), "{err_msg}");
+            registry.lock().await.set_wake_error(&entry.label, err_msg);
             return;
         }
         Err(_) => {
+            let err_msg = format!("bundled harness wake timed out after {WAKE_TIMEOUT_SECS}s");
             tracing::warn!(harness = %entry.label, "bundled harness wake timed out (child killed)");
+            registry.lock().await.set_wake_error(&entry.label, err_msg);
             return;
         }
     };
@@ -454,45 +843,11 @@ async fn execute_headless_wake(
         reply = truncated;
     }
 
-    // Invoke `x0x harness send --as <label> --auto -- <sender> <reply>` BEFORE
-    // acking so a send failure never silently drops the reply, and `--` stops
-    // replies starting with `-` from being parsed as clap flags.
-    let x0x_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("x0x")))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("x0x"));
-    match tokio::process::Command::new(x0x_bin)
-        .arg("harness")
-        .arg("send")
-        .arg("--as")
-        .arg(&entry.label)
-        .arg("--auto")
-        .arg("--")
-        .arg(sender_label)
-        .arg(&reply)
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-    {
-        Ok(out) if out.status.success() => {
-            let inbox = Arc::clone(&state.rider_inbox);
-            let sub = entry.sub_agent_id.clone();
-            let now_ms = x0x::dm::now_unix_ms();
-            let _ =
-                tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
-        }
-        Ok(out) => {
-            tracing::warn!(
-                harness = %entry.label,
-                code = ?out.status.code(),
-                "bundled harness auto-reply send failed; leaving row unacked"
-            );
-        }
-        Err(e) => {
-            tracing::warn!(harness = %entry.label, "failed to invoke x0x harness send: {e}");
-        }
+    if send_harness_auto_reply(&entry.label, sender_label, &reply).await {
+        let inbox = Arc::clone(&state.rider_inbox);
+        let sub = entry.sub_agent_id.clone();
+        let now_ms = x0x::dm::now_unix_ms();
+        let _ = tokio::task::spawn_blocking(move || inbox.ack_up_to(&sub, row_id, now_ms)).await;
     }
 }
 
@@ -607,7 +962,7 @@ pub(super) async fn owner_harnesses_list(
             "owner-admin endpoints require the durable API token",
         );
     }
-    let harnesses = state.harness_registry.lock().await.list();
+    let harnesses = state.harness_registry.lock().await.list_views();
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -643,6 +998,17 @@ pub(super) async fn owner_harnesses_register(
                 ALLOWED_HARNESS_BINS
             ),
         );
+    }
+    if let Some(ref bin_path) = entry.bin_path {
+        if !validate_harness_bin_path(&entry.bin, Path::new(bin_path)) {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "harness bin_path must be an absolute path to an existing executable regular file named {:?}",
+                    entry.bin
+                ),
+            );
+        }
     }
     if let Err(e) = state
         .harness_registry
@@ -711,6 +1077,7 @@ mod tests {
             sub_agent_id: "aa".repeat(32),
             group_id: "g1".to_string(),
             bin: "claude".to_string(),
+            bin_path: None,
             cwd: None,
             auto_wake: true,
             allow_foreign_wake: false,
@@ -738,5 +1105,270 @@ mod tests {
         assert!(!is_auto_reply_body("claude → @antigravity: ping"));
         let foreign = build_wake_prompt("claude", "remote", "hello", false);
         assert!(foreign.contains("UNTRUSTED"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(not(unix))]
+    fn write_executable(path: &Path) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn resolve_harness_bin_finds_binary_in_home_fallback_dir() {
+        let home = tempfile::tempdir().unwrap();
+        let empty_path_dir = tempfile::tempdir().unwrap();
+        let fallback_bin = home.path().join(".local/bin/claude");
+        write_executable(&fallback_bin);
+
+        let expected_fallbacks = fallback_bin_dirs(Some(home.path()));
+        assert_eq!(
+            expected_fallbacks,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+                home.path().join(".local/bin"),
+                home.path().join(".claude/local"),
+                home.path().join(".bun/bin"),
+            ]
+        );
+
+        let hermetic_fallbacks = vec![
+            home.path().join("no-brew"),
+            home.path().join("no-usr-local"),
+            home.path().join(".local/bin"),
+            home.path().join(".claude/local"),
+            home.path().join(".bun/bin"),
+        ];
+        let resolved = resolve_harness_bin_in(
+            "claude",
+            None,
+            Some(empty_path_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+        );
+        assert_eq!(resolved, Ok(fallback_bin));
+
+        if let Some(absent_bin) = ALLOWED_HARNESS_BINS.iter().copied().find(|b| {
+            !Path::new("/opt/homebrew/bin").join(b).exists()
+                && !Path::new("/usr/local/bin").join(b).exists()
+        }) {
+            let direct_bin = home.path().join(".local/bin").join(absent_bin);
+            write_executable(&direct_bin);
+            let direct = resolve_harness_bin(
+                absent_bin,
+                None,
+                Some(empty_path_dir.path().as_os_str()),
+                Some(home.path()),
+            );
+            assert_eq!(direct, Ok(direct_bin));
+        }
+    }
+
+    #[test]
+    fn resolve_harness_bin_honours_valid_bin_path_and_rejects_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let valid_bin = dir.path().join("custom/grok");
+        write_executable(&valid_bin);
+
+        let resolved = resolve_harness_bin(
+            "grok",
+            Some(valid_bin.to_str().unwrap()),
+            None,
+            Some(home.path()),
+        );
+        assert_eq!(resolved, Ok(valid_bin.clone()));
+
+        let wrong_name = dir.path().join("custom/sh");
+        write_executable(&wrong_name);
+        assert!(!validate_harness_bin_path("grok", &wrong_name));
+
+        assert!(!validate_harness_bin_path("grok", Path::new("grok")));
+        assert!(!validate_harness_bin_path("grok", Path::new("./grok")));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let non_exec = dir.path().join("noexec/grok");
+            std::fs::create_dir_all(non_exec.parent().unwrap()).unwrap();
+            std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!validate_harness_bin_path("grok", &non_exec));
+        }
+
+        let dir_as_bin = dir.path().join("isdir/grok");
+        std::fs::create_dir_all(&dir_as_bin).unwrap();
+        assert!(!validate_harness_bin_path("grok", &dir_as_bin));
+    }
+
+    #[test]
+    fn resolve_harness_bin_returns_searched_dirs_when_missing() {
+        let home = tempfile::tempdir().unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let hermetic_fallbacks = vec![
+            home.path().join("no-brew"),
+            home.path().join("no-usr-local"),
+            home.path().join(".local/bin"),
+            home.path().join(".claude/local"),
+            home.path().join(".bun/bin"),
+        ];
+        let err = resolve_harness_bin_in(
+            "codex",
+            Some("/nonexistent/path/codex"),
+            Some(empty_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+        )
+        .unwrap_err();
+
+        assert!(err.contains(&empty_dir.path().to_path_buf()));
+        for dir in &hermetic_fallbacks {
+            assert!(err.contains(dir));
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_harness_bin_with_probe_uses_injected_probe_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_dir = tempfile::tempdir().unwrap();
+        let probed_bin = dir.path().join("nvm/cursor");
+        write_executable(&probed_bin);
+
+        let probe_target = probed_bin.clone();
+        let resolved = resolve_harness_bin_with_probe(
+            "cursor",
+            None,
+            Some(empty_dir.path().as_os_str()),
+            Some(dir.path()),
+            |_| async move { Some(probe_target) },
+        )
+        .await;
+        if let Ok(found) = resolved {
+            assert_eq!(found.file_name().and_then(|n| n.to_str()), Some("cursor"));
+        } else {
+            panic!("expected probe or system dir to resolve cursor");
+        }
+    }
+
+    #[test]
+    fn build_child_path_prepends_resolved_dir_and_dedups_existing_dirs() {
+        let home = tempfile::tempdir().unwrap();
+        let custom_dir = tempfile::tempdir().unwrap();
+        let daemon_dir = tempfile::tempdir().unwrap();
+        let local_bin = home.path().join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let bin = custom_dir.path().join("claude");
+        write_executable(&bin);
+
+        let daemon_path =
+            std::env::join_paths([daemon_dir.path(), custom_dir.path(), &local_bin]).unwrap();
+        let child_path = build_child_path(&bin, Some(&daemon_path), Some(home.path())).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&child_path).collect();
+
+        assert_eq!(parts[0], custom_dir.path());
+        assert_eq!(parts[1], daemon_dir.path());
+        assert!(parts.contains(&local_bin));
+        let unique: HashSet<&PathBuf> = parts.iter().collect();
+        assert_eq!(unique.len(), parts.len());
+    }
+
+    #[test]
+    fn parse_login_shell_probe_output_validates_single_absolute_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        write_executable(&bin);
+        let ok_stdout = format!("{}\n", bin.display());
+        assert_eq!(
+            parse_login_shell_probe_output("claude", ok_stdout.as_bytes()),
+            Some(bin.clone())
+        );
+
+        let multi = format!("welcome\n{}\n", bin.display());
+        assert_eq!(
+            parse_login_shell_probe_output("claude", multi.as_bytes()),
+            None
+        );
+
+        let wrong = dir.path().join("sh");
+        write_executable(&wrong);
+        assert_eq!(
+            parse_login_shell_probe_output("claude", format!("{}\n", wrong.display()).as_bytes()),
+            None
+        );
+
+        assert_eq!(parse_login_shell_probe_output("claude", b"claude\n"), None);
+    }
+
+    #[test]
+    fn missing_bin_error_and_same_owner_vs_foreign_notices() {
+        let searched = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/Users/alice/.local/bin"),
+        ];
+        let err = format_missing_bin_error("claude", "claude", &searched);
+        assert!(err.contains("claude"));
+        assert!(err.contains("/opt/homebrew/bin"));
+        assert!(err.contains("/Users/alice/.local/bin"));
+
+        let owner_notice = format_missing_bin_notice("claude", "claude", &searched, true);
+        assert!(owner_notice.contains("claude"));
+        assert!(owner_notice.contains("/opt/homebrew/bin"));
+        assert!(owner_notice.contains("/Users/alice/.local/bin"));
+
+        let foreign_notice = format_missing_bin_notice("claude", "claude", &searched, false);
+        assert_eq!(
+            foreign_notice,
+            "harness claude is unavailable on this machine"
+        );
+        assert!(!foreign_notice.contains("/opt/homebrew/bin"));
+        assert!(!foreign_notice.contains("/Users/alice/.local/bin"));
+    }
+
+    #[tokio::test]
+    async fn legacy_harnesses_json_without_bin_path_still_loads_and_tracks_wake_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HARNESSES_FILE);
+        let legacy_json = serde_json::json!({
+            "harnesses": {
+                "claude": {
+                    "label": "claude",
+                    "sub_agent_id": "bb".repeat(32),
+                    "group_id": "g1",
+                    "bin": "claude",
+                    "cwd": null,
+                    "auto_wake": true,
+                    "allow_foreign_wake": false,
+                    "wake_delay_secs": 30,
+                    "max_wakes_per_hour": 6,
+                    "max_wakes_per_day": 40
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let mut reg = HarnessRegistry::load(path).await;
+        let list = reg.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].label, "claude");
+        assert_eq!(list[0].bin_path, None);
+
+        reg.set_wake_error("claude", "missing claude".to_string());
+        let views = reg.list_views();
+        assert_eq!(views[0].last_wake_error.as_deref(), Some("missing claude"));
+
+        reg.clear_wake_error("claude");
+        let views = reg.list_views();
+        assert_eq!(views[0].last_wake_error, None);
     }
 }
