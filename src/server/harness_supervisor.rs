@@ -35,9 +35,14 @@ const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
+const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 30;
 #[cfg(all(unix, not(test)))]
 const LOGIN_SHELL_PROBE_TIMEOUT_SECS: u64 = 5;
 const MAX_AUTO_REPLY_CHARS: usize = 4_000;
+const MAX_CAPTURED_STDERR_BYTES: usize = 2_048;
+const MAX_CAPTURED_STDOUT_BYTES: usize = 256 * 1024;
+const MAX_LOG_STDERR_CHARS: usize = 512;
+const MAX_NOTICE_STDERR_CHARS: usize = 200;
 /// Closed allowlist of bare harness executable names so `POST /owner/harnesses`
 /// never becomes arbitrary binary execution outside the exec ACL.
 const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
@@ -373,10 +378,200 @@ where
     resolve_harness_bin_with_probe_in(bin, bin_path, path_env, &fallback_dirs, probe).await
 }
 
-fn format_wake_exit_error(label: &str, bin: &str, code: Option<i32>) -> String {
-    match code {
-        Some(code) => format!("harness {label:?} wake failed: {bin:?} exited with code {code}"),
-        None => format!("harness {label:?} wake failed: {bin:?} terminated by signal"),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeFailureKind {
+    BinaryNotFound,
+    SpawnError,
+    Timeout,
+    NonZeroExit,
+    EmptyOutput,
+    BusyRetryDeadline,
+}
+
+impl WakeFailureKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BinaryNotFound => "binary_not_found",
+            Self::SpawnError => "spawn_error",
+            Self::Timeout => "timeout",
+            Self::NonZeroExit => "non_zero_exit",
+            Self::EmptyOutput => "empty_output",
+            Self::BusyRetryDeadline => "busy_retry_deadline",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeFailureReport {
+    log_line: String,
+    notice_text: String,
+    last_wake_error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HarnessChildOutcome {
+    Success {
+        stdout: String,
+    },
+    Failed {
+        kind: WakeFailureKind,
+        exit_code: Option<i32>,
+        stderr: String,
+        spawn_error: Option<String>,
+    },
+}
+
+fn append_bounded_tail(dst: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) {
+    if max_bytes == 0 {
+        dst.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        dst.clear();
+        dst.extend_from_slice(&chunk[chunk.len() - max_bytes..]);
+        return;
+    }
+    let total = dst.len() + chunk.len();
+    if total > max_bytes {
+        dst.drain(..total - max_bytes);
+    }
+    dst.extend_from_slice(chunk);
+}
+
+fn bound_stderr_lossy(raw: &[u8], max_bytes: usize) -> String {
+    if max_bytes == 0 || raw.is_empty() {
+        return String::new();
+    }
+    let slice = if raw.len() > max_bytes {
+        let mut start = raw.len() - max_bytes;
+        while start < raw.len() && (raw[start] & 0xC0) == 0x80 {
+            start += 1;
+        }
+        &raw[start..]
+    } else {
+        raw
+    };
+    String::from_utf8_lossy(slice).into_owned()
+}
+
+fn is_secret_token(lower: &str) -> bool {
+    lower.contains("key=")
+        || lower.contains("token")
+        || lower.contains("bearer")
+        || lower.contains("sk-")
+        || lower.contains("api_key")
+}
+
+fn expects_following_secret_value(lower: &str) -> bool {
+    let trimmed = lower.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '{' | '}' | '[' | ']' | ',' | '(' | ')' | ';'
+        )
+    });
+    if trimmed.ends_with(':') || trimmed.ends_with('=') {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "bearer" | "token" | "api_key" | "apikey" | "access_token" | "auth_token" | "refresh_token"
+    )
+}
+
+fn sanitize_and_redact_stderr(stderr: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    let mut redact_next = false;
+
+    for token in stderr.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if is_secret_token(&lower) {
+            if out.last().copied() != Some("[redacted]") {
+                out.push("[redacted]");
+            }
+            redact_next = expects_following_secret_value(&lower);
+            continue;
+        }
+        if redact_next {
+            if out.last().copied() != Some("[redacted]") {
+                out.push("[redacted]");
+            }
+            if token == "=" || token == ":" {
+                continue;
+            }
+            redact_next = false;
+            continue;
+        }
+        out.push(token);
+    }
+
+    out.join(" ")
+}
+
+fn tail_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 || s.is_empty() {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars <= 3 {
+        return s.chars().skip(count - max_chars).collect();
+    }
+    let keep = max_chars - 3;
+    let tail: String = s.chars().skip(count - keep).collect();
+    format!("...{tail}")
+}
+
+fn format_wake_failure(
+    label: &str,
+    kind: WakeFailureKind,
+    exit_code: Option<i32>,
+    stderr: &str,
+    same_owner: bool,
+) -> WakeFailureReport {
+    let bounded_stderr = bound_stderr_lossy(stderr.as_bytes(), MAX_CAPTURED_STDERR_BYTES);
+    let sanitized_stderr = sanitize_and_redact_stderr(&bounded_stderr);
+    let log_stderr = tail_chars(&sanitized_stderr, MAX_LOG_STDERR_CHARS);
+    let notice_stderr = tail_chars(&sanitized_stderr, MAX_NOTICE_STDERR_CHARS);
+
+    let code_detail = match (kind, exit_code) {
+        (_, Some(code)) => format!(", exit_code={code}"),
+        (WakeFailureKind::NonZeroExit, None) => ", terminated by signal".to_string(),
+        _ => String::new(),
+    };
+
+    let last_wake_error = format!(
+        "harness {label:?} wake failed ({}{code_detail})",
+        kind.as_str()
+    );
+
+    let log_line = if log_stderr.is_empty() {
+        last_wake_error.clone()
+    } else {
+        format!("{last_wake_error}: stderr={log_stderr:?}")
+    };
+
+    let notice_text = if same_owner {
+        if notice_stderr.is_empty() {
+            format!(
+                "harness {label} wake failed ({}{code_detail})",
+                kind.as_str()
+            )
+        } else {
+            format!(
+                "harness {label} wake failed ({}{code_detail}): {notice_stderr}",
+                kind.as_str()
+            )
+        }
+    } else {
+        format!("harness {label} wake failed on this machine")
+    };
+
+    WakeFailureReport {
+        log_line,
+        notice_text,
+        last_wake_error,
     }
 }
 
@@ -389,29 +584,6 @@ fn format_searched_dirs(searched_dirs: &[PathBuf]) -> String {
             .map(|d| d.display().to_string())
             .collect::<Vec<_>>()
             .join(", ")
-    }
-}
-
-fn format_missing_bin_error(label: &str, bin: &str, searched_dirs: &[PathBuf]) -> String {
-    let dirs = format_searched_dirs(searched_dirs);
-    format!(
-        "harness {label:?} wake failed: executable {bin:?} not found (searched: {dirs}); re-run `x0x harness enrol {label} --bin-path <ABS_PATH>`"
-    )
-}
-
-fn format_missing_bin_notice(
-    label: &str,
-    bin: &str,
-    searched_dirs: &[PathBuf],
-    same_owner: bool,
-) -> String {
-    if same_owner {
-        let dirs = format_searched_dirs(searched_dirs);
-        format!(
-            "harness {label} could not wake: executable {bin:?} not found on this machine (searched: {dirs}). Re-run `x0x harness enrol {label}` or pass `--bin-path <ABS_PATH>`."
-        )
-    } else {
-        format!("harness {label} is unavailable on this machine")
     }
 }
 
@@ -553,14 +725,6 @@ impl HarnessRegistry {
 
     fn clear_wake_error(&mut self, label: &str) {
         self.last_wake_errors.remove(label);
-    }
-
-    fn record_wake_outcome(&mut self, label: &str, bin: &str, success: bool, code: Option<i32>) {
-        if success {
-            self.clear_wake_error(label);
-        } else {
-            self.set_wake_error(label, format_wake_exit_error(label, bin, code));
-        }
     }
 
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> bool {
@@ -770,6 +934,17 @@ pub(super) fn spawn_harness_supervisor(
                                 Some(false) => return,
                                 None => {
                                     if tokio::time::Instant::now() >= deadline {
+                                        report_wake_failure(
+                                            &reg_c,
+                                            &entry_c.label,
+                                            &sender_label,
+                                            WakeFailureKind::BusyRetryDeadline,
+                                            None,
+                                            "",
+                                            same_owner,
+                                            None,
+                                        )
+                                        .await;
                                         return;
                                     }
                                     tokio::time::sleep(Duration::from_secs(5)).await;
@@ -824,8 +999,8 @@ async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str)
         .and_then(|p| p.parent().map(|d| d.join("x0x")))
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from("x0x"));
-    match tokio::process::Command::new(x0x_bin)
-        .arg("harness")
+    let mut cmd = tokio::process::Command::new(x0x_bin);
+    cmd.arg("harness")
         .arg("send")
         .arg("--as")
         .arg(label)
@@ -834,22 +1009,188 @@ async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str)
         .arg(sender_label)
         .arg(message)
         .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(
+        Duration::from_secs(AUTO_REPLY_SEND_TIMEOUT_SECS),
+        cmd.status(),
+    )
+    .await
     {
-        Ok(out) if out.status.success() => true,
-        Ok(out) => {
+        Ok(Ok(status)) if status.success() => true,
+        Ok(Ok(status)) => {
             tracing::warn!(
                 harness = %label,
-                code = ?out.status.code(),
+                code = ?status.code(),
                 "bundled harness auto-reply send failed"
             );
             false
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             tracing::warn!(harness = %label, "failed to invoke x0x harness send: {e}");
             false
+        }
+        Err(_) => {
+            tracing::warn!(harness = %label, "bundled harness auto-reply send timed out");
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_wake_failure(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    label: &str,
+    sender_label: &str,
+    kind: WakeFailureKind,
+    exit_code: Option<i32>,
+    stderr: &str,
+    same_owner: bool,
+    extra_context: Option<&str>,
+) {
+    let report = format_wake_failure(label, kind, exit_code, stderr, same_owner);
+    tracing::error!(
+        harness = %label,
+        kind = kind.as_str(),
+        exit_code = ?exit_code,
+        context = extra_context.unwrap_or(""),
+        "{}",
+        report.log_line
+    );
+    registry
+        .lock()
+        .await
+        .set_wake_error(label, report.last_wake_error);
+    let _ = send_harness_auto_reply(label, sender_label, &report.notice_text).await;
+}
+
+async fn run_harness_child(
+    resolved_bin: &Path,
+    prompt: &str,
+    child_path: Option<&OsStr>,
+    cwd: Option<&Path>,
+    timeout: Duration,
+) -> HarnessChildOutcome {
+    let mut cmd = tokio::process::Command::new(resolved_bin);
+    cmd.arg("-p")
+        .arg(prompt)
+        .env("X0X_HARNESS_WAKE", "1")
+        .env_remove("CLAUDECODE")
+        .env_remove("CLAUDE_CODE_ENTRYPOINT")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(path) = child_path {
+        cmd.env("PATH", path);
+    }
+    if let Some(dir) = cwd {
+        if dir.is_dir() {
+            cmd.current_dir(dir);
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return HarnessChildOutcome::Failed {
+                kind: WakeFailureKind::SpawnError,
+                exit_code: None,
+                stderr: String::new(),
+                spawn_error: Some(e.to_string()),
+            };
+        }
+    };
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let stderr_buf_reader = Arc::clone(&stderr_buf);
+
+    let wait_and_read = async {
+        let read_stdout = async {
+            let mut out = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() < MAX_CAPTURED_STDOUT_BYTES {
+                        let remaining = MAX_CAPTURED_STDOUT_BYTES - out.len();
+                        out.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                }
+            }
+            out
+        };
+        let read_stderr = async {
+            if let Some(mut pipe) = stderr_pipe {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = tokio::io::AsyncReadExt::read(&mut pipe, &mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut guard = stderr_buf_reader.lock().unwrap_or_else(|e| e.into_inner());
+                    append_bounded_tail(&mut guard, &chunk[..n], MAX_CAPTURED_STDERR_BYTES);
+                }
+            }
+        };
+        let (status, stdout_bytes, ()) = tokio::join!(child.wait(), read_stdout, read_stderr);
+        (status, stdout_bytes)
+    };
+
+    match tokio::time::timeout(timeout, wait_and_read).await {
+        Ok((Ok(status), stdout_bytes)) => {
+            let stderr = {
+                let guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                bound_stderr_lossy(&guard, MAX_CAPTURED_STDERR_BYTES)
+            };
+            if !status.success() {
+                return HarnessChildOutcome::Failed {
+                    kind: WakeFailureKind::NonZeroExit,
+                    exit_code: status.code(),
+                    stderr,
+                    spawn_error: None,
+                };
+            }
+            let reply = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+            if reply.is_empty() {
+                return HarnessChildOutcome::Failed {
+                    kind: WakeFailureKind::EmptyOutput,
+                    exit_code: status.code(),
+                    stderr,
+                    spawn_error: None,
+                };
+            }
+            HarnessChildOutcome::Success { stdout: reply }
+        }
+        Ok((Err(e), _)) => {
+            let stderr = {
+                let guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                bound_stderr_lossy(&guard, MAX_CAPTURED_STDERR_BYTES)
+            };
+            HarnessChildOutcome::Failed {
+                kind: WakeFailureKind::SpawnError,
+                exit_code: None,
+                stderr,
+                spawn_error: Some(e.to_string()),
+            }
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+            let stderr = {
+                let guard = stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
+                bound_stderr_lossy(&guard, MAX_CAPTURED_STDERR_BYTES)
+            };
+            HarnessChildOutcome::Failed {
+                kind: WakeFailureKind::Timeout,
+                exit_code: None,
+                stderr,
+                spawn_error: None,
+            }
         }
     }
 }
@@ -880,84 +1221,66 @@ async fn execute_headless_wake(
     {
         Ok(path) => path,
         Err(searched_dirs) => {
-            let err_msg = format_missing_bin_error(&entry.label, &entry.bin, &searched_dirs);
-            tracing::error!(
-                harness = %entry.label,
-                bin = %entry.bin,
-                searched = %format_searched_dirs(&searched_dirs),
-                "{err_msg}"
-            );
-            registry.lock().await.set_wake_error(&entry.label, err_msg);
-            let notice =
-                format_missing_bin_notice(&entry.label, &entry.bin, &searched_dirs, same_owner);
-            let _ = send_harness_auto_reply(&entry.label, sender_label, &notice).await;
+            let searched = format!("searched={}", format_searched_dirs(&searched_dirs));
+            report_wake_failure(
+                registry,
+                &entry.label,
+                sender_label,
+                WakeFailureKind::BinaryNotFound,
+                None,
+                "",
+                same_owner,
+                Some(&searched),
+            )
+            .await;
             return;
         }
     };
 
     let prompt = build_wake_prompt(&entry.label, sender_label, body, same_owner);
-    let mut cmd = tokio::process::Command::new(&resolved_bin);
-    cmd.arg("-p")
-        .arg(&prompt)
-        .env("X0X_HARNESS_WAKE", "1")
-        .env_remove("CLAUDECODE")
-        .env_remove("CLAUDE_CODE_ENTRYPOINT")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(child_path) = build_child_path(&resolved_bin, path_env.as_deref(), home.as_deref())
+    let child_path = build_child_path(&resolved_bin, path_env.as_deref(), home.as_deref());
+    let cwd = entry.cwd.as_deref().map(Path::new);
+    let mut reply = match run_harness_child(
+        &resolved_bin,
+        &prompt,
+        child_path.as_deref(),
+        cwd,
+        Duration::from_secs(WAKE_TIMEOUT_SECS),
+    )
+    .await
     {
-        cmd.env("PATH", child_path);
-    }
-    if let Some(ref cwd) = entry.cwd {
-        if Path::new(cwd).is_dir() {
-            cmd.current_dir(cwd);
+        HarnessChildOutcome::Success { stdout } => {
+            registry.lock().await.clear_wake_error(&entry.label);
+            stdout
         }
-    }
-
-    let output = match tokio::time::timeout(Duration::from_secs(WAKE_TIMEOUT_SECS), cmd.output())
-        .await
-    {
-        Ok(Ok(out)) => {
-            registry.lock().await.record_wake_outcome(
+        HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            spawn_error,
+        } => {
+            let extra = match (kind, spawn_error) {
+                (WakeFailureKind::SpawnError, Some(err)) => {
+                    Some(format!("bin={}, error={err}", resolved_bin.display()))
+                }
+                (WakeFailureKind::Timeout, _) => Some(format!("timeout_secs={WAKE_TIMEOUT_SECS}")),
+                _ => None,
+            };
+            report_wake_failure(
+                registry,
                 &entry.label,
-                &entry.bin,
-                out.status.success(),
-                out.status.code(),
-            );
-            if !out.status.success() {
-                tracing::warn!(
-                    harness = %entry.label,
-                    bin = %entry.bin,
-                    code = ?out.status.code(),
-                    "bundled harness wake exited non-zero"
-                );
-                return;
-            }
-            out
-        }
-        Ok(Err(e)) => {
-            let err_msg = format!(
-                "bundled harness wake spawn failed for {}: {e}",
-                resolved_bin.display()
-            );
-            tracing::error!(harness = %entry.label, bin = %resolved_bin.display(), "{err_msg}");
-            registry.lock().await.set_wake_error(&entry.label, err_msg);
-            return;
-        }
-        Err(_) => {
-            let err_msg = format!("bundled harness wake timed out after {WAKE_TIMEOUT_SECS}s");
-            tracing::warn!(harness = %entry.label, "bundled harness wake timed out (child killed)");
-            registry.lock().await.set_wake_error(&entry.label, err_msg);
+                sender_label,
+                kind,
+                exit_code,
+                &stderr,
+                same_owner,
+                extra.as_deref(),
+            )
+            .await;
             return;
         }
     };
 
-    let mut reply = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if reply.is_empty() {
-        return;
-    }
     if reply.chars().count() > MAX_AUTO_REPLY_CHARS {
         let mut truncated: String = reply
             .chars()
@@ -1511,7 +1834,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn record_wake_outcome_clears_only_on_success_and_records_nonzero_exit() {
+    async fn wake_error_records_failure_kinds_and_clears_only_on_success() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(HARNESSES_FILE);
         let mut reg = HarnessRegistry::load(path).await;
@@ -1531,18 +1854,40 @@ mod tests {
         .await
         .unwrap();
 
-        reg.record_wake_outcome("claude", "claude", false, Some(2));
+        let nonzero = format_wake_failure(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(2),
+            "secret stderr detail",
+            true,
+        );
+        reg.set_wake_error("claude", nonzero.last_wake_error);
         let views = reg.list_views();
         let err = views[0].last_wake_error.as_deref().unwrap();
+        assert!(err.contains("non_zero_exit"));
         assert!(err.contains("2"));
-        assert!(err.contains("claude"));
+        assert!(!err.contains("secret stderr detail"));
 
-        reg.record_wake_outcome("claude", "claude", false, None);
+        let sig = format_wake_failure("claude", WakeFailureKind::NonZeroExit, None, "", true);
+        reg.set_wake_error("claude", sig.last_wake_error);
         let views = reg.list_views();
         let sig_err = views[0].last_wake_error.as_deref().unwrap();
         assert!(sig_err.contains("signal"));
 
-        reg.record_wake_outcome("claude", "claude", true, Some(0));
+        let empty = format_wake_failure(
+            "claude",
+            WakeFailureKind::EmptyOutput,
+            Some(0),
+            "auth failed",
+            true,
+        );
+        reg.set_wake_error("claude", empty.last_wake_error);
+        let views = reg.list_views();
+        let empty_err = views[0].last_wake_error.as_deref().unwrap();
+        assert!(empty_err.contains("empty_output"));
+        assert!(!empty_err.contains("auth failed"));
+
+        reg.clear_wake_error("claude");
         let views = reg.list_views();
         assert_eq!(views[0].last_wake_error, None);
     }
@@ -1597,29 +1942,210 @@ mod tests {
     }
 
     #[test]
-    fn missing_bin_error_and_same_owner_vs_foreign_notices() {
-        let searched = vec![
-            PathBuf::from("/usr/bin"),
-            PathBuf::from("/opt/homebrew/bin"),
-            PathBuf::from("/Users/alice/.local/bin"),
+    fn format_wake_failure_covers_all_kinds_and_gates_foreign_vs_same_owner() {
+        let cases = [
+            (WakeFailureKind::BinaryNotFound, None, "binary_not_found"),
+            (WakeFailureKind::SpawnError, None, "spawn_error"),
+            (WakeFailureKind::Timeout, None, "timeout"),
+            (WakeFailureKind::NonZeroExit, Some(42), "non_zero_exit"),
+            (WakeFailureKind::NonZeroExit, None, "non_zero_exit"),
+            (WakeFailureKind::EmptyOutput, Some(0), "empty_output"),
+            (
+                WakeFailureKind::BusyRetryDeadline,
+                None,
+                "busy_retry_deadline",
+            ),
         ];
-        let err = format_missing_bin_error("claude", "claude", &searched);
-        assert!(err.contains("claude"));
-        assert!(err.contains("/opt/homebrew/bin"));
-        assert!(err.contains("/Users/alice/.local/bin"));
 
-        let owner_notice = format_missing_bin_notice("claude", "claude", &searched, true);
-        assert!(owner_notice.contains("claude"));
-        assert!(owner_notice.contains("/opt/homebrew/bin"));
-        assert!(owner_notice.contains("/Users/alice/.local/bin"));
+        for (kind, code, kind_name) in cases {
+            let stderr = "line1\n  detail from /Users/alice/private";
+            let owner = format_wake_failure("claude", kind, code, stderr, true);
+            assert!(owner.log_line.contains("claude"));
+            assert!(owner.log_line.contains(kind_name));
+            assert!(owner.log_line.contains("detail from /Users/alice/private"));
+            assert!(!owner.log_line.contains('\n'));
 
-        let foreign_notice = format_missing_bin_notice("claude", "claude", &searched, false);
-        assert_eq!(
-            foreign_notice,
-            "harness claude is unavailable on this machine"
+            assert!(owner.last_wake_error.contains("claude"));
+            assert!(owner.last_wake_error.contains(kind_name));
+            assert!(!owner.last_wake_error.contains("detail from"));
+            assert!(!owner.last_wake_error.contains("/Users/alice"));
+
+            assert!(owner.notice_text.contains("claude"));
+            assert!(owner.notice_text.contains(kind_name));
+            assert!(owner.notice_text.contains("detail from"));
+            assert!(!owner.notice_text.contains('\n'));
+            if let Some(c) = code {
+                assert!(owner.last_wake_error.contains(&c.to_string()));
+                assert!(owner.notice_text.contains(&c.to_string()));
+                assert!(owner.log_line.contains(&c.to_string()));
+            }
+
+            let foreign = format_wake_failure("claude", kind, code, stderr, false);
+            assert_eq!(
+                foreign.notice_text,
+                "harness claude wake failed on this machine"
+            );
+            assert!(!foreign.notice_text.contains(kind_name));
+            assert!(!foreign.notice_text.contains("detail from"));
+            assert!(!foreign.notice_text.contains("/Users/alice"));
+            assert!(!foreign.notice_text.contains("42"));
+            assert_eq!(foreign.last_wake_error, owner.last_wake_error);
+        }
+    }
+
+    #[test]
+    fn format_wake_failure_redacts_secrets_case_insensitively() {
+        let stderr = "auth failed\n\
+            API_KEY=secret_alpha\n\
+            key=secret_beta\n\
+            Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret_gamma\n\
+            X-Auth-Token: secret_delta\n\
+            bad SK-proj-secret_epsilon\n\
+            api_key = secret_zeta\n\
+            please re-authenticate";
+        let report = format_wake_failure(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(1),
+            stderr,
+            true,
         );
-        assert!(!foreign_notice.contains("/opt/homebrew/bin"));
-        assert!(!foreign_notice.contains("/Users/alice/.local/bin"));
+        for leaked in [
+            "secret_alpha",
+            "secret_beta",
+            "secret_gamma",
+            "secret_delta",
+            "secret_epsilon",
+            "secret_zeta",
+        ] {
+            assert!(!report.notice_text.contains(leaked));
+            assert!(!report.log_line.contains(leaked));
+            assert!(!report.last_wake_error.contains(leaked));
+        }
+        assert!(report.notice_text.contains("[redacted]"));
+        assert!(report.notice_text.contains("auth failed"));
+        assert!(report.notice_text.contains("please re-authenticate"));
+        assert!(report.log_line.contains("[redacted]"));
+    }
+
+    #[test]
+    fn format_wake_failure_bounds_stderr_bytes_and_tail_lengths() {
+        let mut raw = String::from("PREFIX_MARKER ");
+        for i in 0..300 {
+            raw.push_str(&format!("line_{i:03}_padding_text\n"));
+        }
+        raw.push_str("TAIL_MARKER");
+        assert!(raw.len() > MAX_CAPTURED_STDERR_BYTES * 2);
+
+        let bounded = bound_stderr_lossy(raw.as_bytes(), MAX_CAPTURED_STDERR_BYTES);
+        assert!(bounded.len() <= MAX_CAPTURED_STDERR_BYTES);
+        assert!(bounded.contains("TAIL_MARKER"));
+        assert!(!bounded.contains("PREFIX_MARKER"));
+
+        let report =
+            format_wake_failure("claude", WakeFailureKind::NonZeroExit, Some(1), &raw, true);
+        assert!(!report.log_line.contains('\n'));
+        assert!(!report.notice_text.contains('\n'));
+        assert!(report.log_line.contains("TAIL_MARKER"));
+        assert!(!report.log_line.contains("PREFIX_MARKER"));
+        assert!(report.notice_text.contains("TAIL_MARKER"));
+        assert!(!report.notice_text.contains("PREFIX_MARKER"));
+        assert!(!report.last_wake_error.contains("TAIL_MARKER"));
+        assert!(!report.last_wake_error.contains("PREFIX_MARKER"));
+
+        let notice_tail = report.notice_text.split_once("): ").unwrap().1;
+        assert!(notice_tail.chars().count() <= MAX_NOTICE_STDERR_CHARS);
+
+        let log_prefix = format!("{}: stderr=", report.last_wake_error);
+        let log_tail_quoted = report.log_line.strip_prefix(&log_prefix).unwrap();
+        let log_tail: String = serde_json::from_str(log_tail_quoted).unwrap();
+        assert!(log_tail.chars().count() <= MAX_LOG_STDERR_CHARS);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_harness_child_captures_bounded_stderr_on_nonzero_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let script = "#!/bin/sh\n\
+            i=0\n\
+            while [ \"$i\" -lt 120 ]; do\n\
+              printf 'old_noise_line_%03d_aaaaaaaaaaaaaaaaaaaa\\n' \"$i\" >&2\n\
+              i=$((i + 1))\n\
+            done\n\
+            printf 'Authorization: Bearer supersecret999\\nfinal_stderr_line\\n' >&2\n\
+            exit 1\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved =
+            resolve_harness_bin_in("claude", None, None, &[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(resolved, bin);
+
+        let outcome =
+            run_harness_child(&resolved, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            ..
+        } = outcome
+        else {
+            panic!("expected failure outcome");
+        };
+        assert_eq!(kind, WakeFailureKind::NonZeroExit);
+        assert_eq!(exit_code, Some(1));
+        assert!(stderr.len() <= MAX_CAPTURED_STDERR_BYTES);
+        assert!(stderr.contains("final_stderr_line"));
+        assert!(!stderr.contains("old_noise_line_000"));
+
+        let owner_report = format_wake_failure("claude", kind, exit_code, &stderr, true);
+        assert!(owner_report.notice_text.contains("non_zero_exit"));
+        assert!(owner_report.notice_text.contains("exit_code=1"));
+        assert!(owner_report.notice_text.contains("final_stderr_line"));
+        assert!(owner_report.notice_text.contains("[redacted]"));
+        assert!(!owner_report.notice_text.contains("supersecret999"));
+        assert!(!owner_report.last_wake_error.contains("final_stderr_line"));
+
+        let foreign_report = format_wake_failure("claude", kind, exit_code, &stderr, false);
+        assert_eq!(
+            foreign_report.notice_text,
+            "harness claude wake failed on this machine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_harness_child_classifies_empty_stdout_with_zero_exit_as_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        let script =
+            "#!/bin/sh\nprintf 'auth failed please login\\n' >&2\nprintf '   \\n'\nexit 0\n";
+        std::fs::write(&bin, script).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resolved =
+            resolve_harness_bin_in("claude", None, None, &[dir.path().to_path_buf()]).unwrap();
+        assert_eq!(resolved, bin);
+
+        let outcome =
+            run_harness_child(&resolved, "ping", None, None, Duration::from_secs(15)).await;
+        let HarnessChildOutcome::Failed {
+            kind,
+            exit_code,
+            stderr,
+            ..
+        } = outcome
+        else {
+            panic!("expected empty output failure outcome");
+        };
+        assert_eq!(kind, WakeFailureKind::EmptyOutput);
+        assert_eq!(exit_code, Some(0));
+        assert!(stderr.contains("auth failed please login"));
     }
 
     #[tokio::test]
