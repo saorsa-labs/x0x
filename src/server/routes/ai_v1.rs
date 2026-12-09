@@ -582,16 +582,22 @@ fn translate_message(message: AnthropicMessage, out: &mut Vec<ChatMessage>) -> R
     Ok(())
 }
 
-fn translate_tool_choice(choice: &Value) -> Option<Value> {
-    match choice.get("type").and_then(Value::as_str) {
-        Some("auto") => Some(json!("auto")),
-        Some("any") => Some(json!("required")),
-        Some("none") => Some(json!("none")),
-        Some("tool") => choice
-            .get("name")
-            .and_then(Value::as_str)
-            .map(|name| json!({"type": "function", "function": {"name": name}})),
-        _ => None,
+fn translate_tool_choice(choice: &Value) -> Result<Value, String> {
+    let Some(obj) = choice.as_object() else {
+        return Err("tool_choice must be an object".to_string());
+    };
+    match obj.get("type").and_then(Value::as_str) {
+        Some("auto") => Ok(json!("auto")),
+        Some("any") => Ok(json!("required")),
+        Some("none") => Ok(json!("none")),
+        Some("tool") => match obj.get("name").and_then(Value::as_str) {
+            Some(name) if !name.trim().is_empty() => {
+                Ok(json!({"type": "function", "function": {"name": name}}))
+            }
+            _ => Err("tool_choice with type \"tool\" requires a non-empty string name".to_string()),
+        },
+        Some(other) => Err(format!("unsupported tool_choice type {other:?}")),
+        None => Err("tool_choice must have a string type".to_string()),
     }
 }
 
@@ -625,11 +631,16 @@ fn anthropic_to_chat(request: MessagesRequest) -> Result<ChatCompletionRequest, 
             })
             .collect()
     });
+    let tool_choice = request
+        .tool_choice
+        .as_ref()
+        .map(translate_tool_choice)
+        .transpose()?;
     Ok(ChatCompletionRequest {
         model: request.model,
         messages,
         tools,
-        tool_choice: request.tool_choice.as_ref().and_then(translate_tool_choice),
+        tool_choice,
         temperature: request.temperature,
         max_tokens: Some(request.max_tokens),
         stream: request.stream,
