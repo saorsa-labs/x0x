@@ -24,6 +24,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use x0x::history::{Direction, HistoryQuery, HistoryRecord, Provenance, Scope};
+use x0x_api::harness::{
+    harness_bin_name_matches, is_executable_file, validate_harness_bin, ALLOWED_HARNESS_BINS,
+};
 
 use crate as x0x;
 use crate::server::api_error;
@@ -39,7 +42,8 @@ const DEFAULT_WAKE_DELAY_SECS: u64 = 30;
 const DEFAULT_MAX_WAKES_PER_HOUR: usize = 6;
 const DEFAULT_MAX_WAKES_PER_DAY: usize = 40;
 const WAKE_TIMEOUT_SECS: u64 = 600;
-const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 30;
+const AUTO_REPLY_SEND_TIMEOUT_SECS: u64 = 300;
+const FAILURE_NOTICE_COOLDOWN_SECS: u64 = 60;
 const CATCHUP_MAX_AGE_MS: i64 = 15 * 60 * 1_000;
 const HISTORY_QUERY_PAGE_SIZE: usize = 50;
 const HARNESS_WAKE_QUEUE_CAPACITY: usize = 32;
@@ -53,35 +57,10 @@ const MAX_CAPTURED_STDERR_BYTES: usize = 2_048;
 const MAX_CAPTURED_STDOUT_BYTES: usize = 256 * 1024;
 const MAX_LOG_STDERR_CHARS: usize = 512;
 const MAX_NOTICE_STDERR_CHARS: usize = 200;
-/// Closed allowlist of bare harness executable names so `POST /owner/harnesses`
-/// never becomes arbitrary binary execution outside the exec ACL.
-const ALLOWED_HARNESS_BINS: [&str; 6] = ["claude", "agy", "gemini", "grok", "codex", "cursor"];
 
 #[cfg(all(unix, not(test)))]
 static LOGIN_SHELL_BIN_CACHE: OnceLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
     OnceLock::new();
-
-fn validate_harness_bin(bin: &str) -> bool {
-    ALLOWED_HARNESS_BINS.contains(&bin)
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
 
 #[cfg(unix)]
 fn is_allowed_owner_uid(file_uid: u32, daemon_uid: u32) -> bool {
@@ -104,6 +83,7 @@ fn is_safe_harness_bin_target(bin_path: &Path) -> bool {
     if meta.permissions().mode() & 0o002 != 0 {
         return false;
     }
+    // SAFETY: geteuid has no preconditions and cannot fail.
     let daemon_uid = unsafe { libc::geteuid() };
     if !is_allowed_owner_uid(meta.uid(), daemon_uid) {
         return false;
@@ -135,6 +115,14 @@ fn is_safe_harness_bin_target(_bin_path: &Path) -> bool {
     true
 }
 
+fn harness_bin_candidates_for_platform(bin: &str, windows: bool) -> Vec<String> {
+    if windows {
+        vec![format!("{bin}.exe"), bin.to_string()]
+    } else {
+        vec![bin.to_string()]
+    }
+}
+
 fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
     if !validate_harness_bin(bin) || !bin_path.is_absolute() {
         return false;
@@ -145,11 +133,7 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
     {
         return false;
     }
-    let Some(file_name) = bin_path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    file_name == bin
-        && validate_harness_bin(file_name)
+    harness_bin_name_matches(bin_path, bin)
         && is_executable_file(bin_path)
         && is_safe_harness_bin_target(bin_path)
 }
@@ -205,19 +189,22 @@ fn resolve_harness_bin_in(
             searched.push(dir.clone());
         }
     }
+    let candidates = harness_bin_candidates_for_platform(bin, cfg!(windows));
     for dir in &searched {
-        let candidate = dir.join(bin);
-        if validate_harness_bin_path(bin, &candidate) {
-            return Ok(candidate);
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if validate_harness_bin_path(bin, &candidate) {
+                return Ok(candidate);
+            }
         }
     }
     Err(searched)
 }
 
-fn build_child_path(
+fn build_child_path_with(
     resolved_bin: &Path,
     path_env: Option<&OsStr>,
-    home: Option<&Path>,
+    fallback_dirs: &[PathBuf],
 ) -> Option<OsString> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_existing = |dir: PathBuf| {
@@ -233,13 +220,22 @@ fn build_child_path(
             push_existing(dir);
         }
     }
-    for dir in fallback_bin_dirs(home) {
-        push_existing(dir);
+    for dir in fallback_dirs {
+        push_existing(dir.clone());
     }
     if dirs.is_empty() {
         return None;
     }
     std::env::join_paths(dirs).ok()
+}
+
+#[cfg(test)]
+fn build_child_path(
+    resolved_bin: &Path,
+    path_env: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<OsString> {
+    build_child_path_with(resolved_bin, path_env, &fallback_bin_dirs(home))
 }
 
 #[cfg(any(test, unix))]
@@ -373,22 +369,7 @@ where
     }
 }
 
-async fn resolve_harness_bin_with_probe<'a, F, Fut>(
-    bin: &'a str,
-    bin_path: Option<&str>,
-    path_env: Option<&OsStr>,
-    home: Option<&Path>,
-    probe: F,
-) -> Result<PathBuf, Vec<PathBuf>>
-where
-    F: FnOnce(&'a str) -> Fut,
-    Fut: std::future::Future<Output = Option<PathBuf>>,
-{
-    let fallback_dirs = fallback_bin_dirs(home);
-    resolve_harness_bin_with_probe_in(bin, bin_path, path_env, &fallback_dirs, probe).await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WakeFailureKind {
     BinaryNotFound,
     SpawnError,
@@ -478,8 +459,26 @@ fn format_rate_limit_detail(exceeded: RateLimitExceeded) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WakeFailureReport {
     log_line: String,
-    notice_text: String,
+    group_notice_text: String,
+    owner_dm_text: Option<String>,
     last_wake_error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeSender {
+    label: String,
+    reply_target: String,
+    same_owner: bool,
+    daemon_agent_id: String,
+    sub_agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WakeFailureNotice {
+    harness_label: String,
+    sender_label: String,
+    group_text: String,
+    owner_dm: Option<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -603,6 +602,7 @@ fn format_wake_failure(
     exit_code: Option<i32>,
     stderr: &str,
     same_owner: bool,
+    extra_context: Option<&str>,
 ) -> WakeFailureReport {
     let bounded_stderr = bound_stderr_lossy(stderr.as_bytes(), MAX_CAPTURED_STDERR_BYTES);
     let sanitized_stderr = sanitize_and_redact_stderr(&bounded_stderr);
@@ -615,10 +615,20 @@ fn format_wake_failure(
         _ => String::new(),
     };
 
-    let last_wake_error = format!(
-        "harness {label:?} wake failed ({}{code_detail})",
-        kind.as_str()
-    );
+    let clean_context = extra_context
+        .map(|s| s.replace(['\r', '\n'], " "))
+        .filter(|s| !s.is_empty());
+
+    let last_wake_error = match (kind, clean_context.as_deref()) {
+        (WakeFailureKind::BinaryNotFound, Some(ctx)) => format!(
+            "harness {label:?} wake failed ({}{code_detail}): {ctx}",
+            kind.as_str()
+        ),
+        _ => format!(
+            "harness {label:?} wake failed ({}{code_detail})",
+            kind.as_str()
+        ),
+    };
 
     let log_line = if log_stderr.is_empty() {
         last_wake_error.clone()
@@ -626,25 +636,31 @@ fn format_wake_failure(
         format!("{last_wake_error}: stderr={log_stderr:?}")
     };
 
-    let notice_text = if same_owner {
-        if notice_stderr.is_empty() {
-            format!(
-                "harness {label} wake failed ({}{code_detail})",
+    let group_notice_text = format!("harness {label} wake failed on this machine");
+
+    let owner_dm_text = if same_owner {
+        Some(match (kind, clean_context.as_deref()) {
+            (WakeFailureKind::BinaryNotFound, Some(ctx)) => format!(
+                "[auto] harness {label} wake failed ({}{code_detail}): {ctx}",
                 kind.as_str()
-            )
-        } else {
-            format!(
-                "harness {label} wake failed ({}{code_detail}): {notice_stderr}",
+            ),
+            _ if !notice_stderr.is_empty() => format!(
+                "[auto] harness {label} wake failed ({}{code_detail}): {notice_stderr}",
                 kind.as_str()
-            )
-        }
+            ),
+            _ => format!(
+                "[auto] harness {label} wake failed ({}{code_detail})",
+                kind.as_str()
+            ),
+        })
     } else {
-        format!("harness {label} wake failed on this machine")
+        None
     };
 
     WakeFailureReport {
         log_line,
-        notice_text,
+        group_notice_text,
+        owner_dm_text,
         last_wake_error,
     }
 }
@@ -769,6 +785,7 @@ pub(super) struct HarnessRegistry {
     persisted_cursor: Option<i64>,
     active: HashSet<String>,
     last_wake_errors: HashMap<String, String>,
+    last_failure_notices: HashMap<(String, WakeFailureKind), u64>,
 }
 
 impl HarnessRegistry {
@@ -788,6 +805,7 @@ impl HarnessRegistry {
             persisted_cursor,
             active: HashSet::new(),
             last_wake_errors: HashMap::new(),
+            last_failure_notices: HashMap::new(),
         }
     }
 
@@ -867,6 +885,7 @@ impl HarnessRegistry {
             return Err(e);
         }
         self.last_wake_errors.remove(label);
+        self.last_failure_notices.retain(|(l, _), _| l != label);
         Ok(true)
     }
 
@@ -898,6 +917,22 @@ impl HarnessRegistry {
 
     fn clear_wake_error(&mut self, label: &str) {
         self.last_wake_errors.remove(label);
+    }
+
+    fn should_send_failure_notice(
+        &mut self,
+        label: &str,
+        kind: WakeFailureKind,
+        now_unix: u64,
+    ) -> bool {
+        let key = (label.to_string(), kind);
+        if let Some(&last_sent) = self.last_failure_notices.get(&key) {
+            if now_unix.saturating_sub(last_sent) < FAILURE_NOTICE_COOLDOWN_SECS {
+                return false;
+            }
+        }
+        self.last_failure_notices.insert(key, now_unix);
+        true
     }
 
     fn try_acquire_wake(&mut self, entry: &LocalHarnessEntry, now_unix: u64) -> WakeAcquireOutcome {
@@ -1161,22 +1196,29 @@ fn build_wake_prompt(label: &str, sender: &str, body: &str, same_owner: bool) ->
     )
 }
 
-fn resolve_sender_identity(
-    entries: &[LocalHarnessEntry],
-    candidate: &WakeCandidate,
-) -> (String, String) {
-    if let Some(sender_sub) = candidate.sender_sub.as_deref().filter(|s| !s.is_empty()) {
-        if let Some(matched) = entries
-            .iter()
-            .find(|e| e.sub_agent_id.eq_ignore_ascii_case(sender_sub))
-        {
-            return (matched.label.clone(), matched.label.clone());
-        }
-        let display: String = sender_sub.chars().take(12).collect();
-        return (display, sender_sub.to_string());
+fn resolve_sender_identity(entries: &[LocalHarnessEntry], candidate: &WakeCandidate) -> WakeSender {
+    let (label, reply_target) =
+        if let Some(sender_sub) = candidate.sender_sub.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(matched) = entries
+                .iter()
+                .find(|e| e.sub_agent_id.eq_ignore_ascii_case(sender_sub))
+            {
+                (matched.label.clone(), matched.label.clone())
+            } else {
+                let display: String = sender_sub.chars().take(12).collect();
+                (display, sender_sub.to_string())
+            }
+        } else {
+            let display: String = candidate.author.chars().take(12).collect();
+            (display, candidate.author.clone())
+        };
+    WakeSender {
+        label,
+        reply_target,
+        same_owner: candidate.same_owner,
+        daemon_agent_id: candidate.author.clone(),
+        sub_agent_id: candidate.sender_sub.clone(),
     }
-    let display: String = candidate.author.chars().take(12).collect();
-    (display, candidate.author.clone())
 }
 
 fn is_within_catchup_age(record: &HistoryRecord, cutoff_ms: i64) -> bool {
@@ -1260,10 +1302,8 @@ fn fetch_group_rows_since(
 struct WakeJob {
     entry: LocalHarnessEntry,
     row_id: u64,
-    sender_display: String,
-    reply_target: String,
+    sender: WakeSender,
     body: String,
-    same_owner: bool,
     enqueued_at: tokio::time::Instant,
 }
 
@@ -1271,7 +1311,7 @@ struct WakeJob {
 trait WakeActionExecutor: Send + Sync + 'static {
     async fn execute_wake(&self, registry: &Arc<Mutex<HarnessRegistry>>, job: &WakeJob);
 
-    async fn send_notice(&self, label: &str, reply_target: &str, message: &str) -> bool;
+    async fn send_failure_notice(&self, notice: WakeFailureNotice);
 }
 
 struct ProdWakeExecutor {
@@ -1284,19 +1324,16 @@ impl WakeActionExecutor for ProdWakeExecutor {
         execute_headless_wake(
             &self.state,
             registry,
-            self,
             &job.entry,
-            &job.sender_display,
-            &job.reply_target,
+            &job.sender,
             job.row_id,
             &job.body,
-            job.same_owner,
         )
         .await;
     }
 
-    async fn send_notice(&self, label: &str, reply_target: &str, message: &str) -> bool {
-        send_harness_auto_reply(label, reply_target, message).await
+    async fn send_failure_notice(&self, notice: WakeFailureNotice) {
+        dispatch_wake_failure_notice(notice).await;
     }
 }
 
@@ -1395,11 +1432,10 @@ impl HarnessQueueManager {
                 &reg,
                 exec.as_ref(),
                 &dropped.entry.label,
-                &dropped.reply_target,
+                &dropped.sender,
                 WakeFailureKind::QueueFull,
                 None,
                 &detail,
-                dropped.same_owner,
                 None,
             )
             .await;
@@ -1470,11 +1506,10 @@ async fn run_harness_worker(
                         &registry,
                         executor.as_ref(),
                         &active_entry.label,
-                        &job.reply_target,
+                        &job.sender,
                         WakeFailureKind::RateLimited,
                         None,
                         &detail,
-                        job.same_owner,
                         None,
                     )
                     .await;
@@ -1486,11 +1521,10 @@ async fn run_harness_worker(
                             &registry,
                             executor.as_ref(),
                             &active_entry.label,
-                            &job.reply_target,
+                            &job.sender,
                             WakeFailureKind::BusyRetryDeadline,
                             None,
                             "",
-                            job.same_owner,
                             None,
                         )
                         .await;
@@ -1617,8 +1651,7 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
             if is_auto_reply_body(&candidate.body) {
                 continue;
             }
-            let same_owner = candidate.same_owner;
-            let (sender_display, reply_target) = resolve_sender_identity(&entries, &candidate);
+            let sender = resolve_sender_identity(&entries, &candidate);
 
             for entry in &entries {
                 if !entry_matches_candidate(entry, gid, &candidate) {
@@ -1631,10 +1664,8 @@ async fn run_harness_supervisor_loop(ctx: SupervisorContext) {
                 queue_manager.enqueue(WakeJob {
                     entry: entry.clone(),
                     row_id: u64::try_from(row.id).unwrap_or(0),
-                    sender_display: sender_display.clone(),
-                    reply_target: reply_target.clone(),
+                    sender: sender.clone(),
                     body: candidate.body.clone(),
-                    same_owner,
                     enqueued_at: tokio::time::Instant::now(),
                 });
             }
@@ -1705,12 +1736,17 @@ async fn latest_global_history_id_in(store: &Arc<x0x::history::Store>) -> i64 {
     .unwrap_or(0)
 }
 
-async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str) -> bool {
-    let x0x_bin = std::env::current_exe()
+fn sibling_x0x_bin() -> PathBuf {
+    let exe_name = format!("x0x{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("x0x")))
+        .and_then(|p| p.parent().map(|d| d.join(&exe_name)))
         .filter(|p| p.exists())
-        .unwrap_or_else(|| PathBuf::from("x0x"));
+        .unwrap_or_else(|| PathBuf::from(exe_name))
+}
+
+async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str) -> bool {
+    let x0x_bin = sibling_x0x_bin();
     let mut cmd = tokio::process::Command::new(x0x_bin);
     cmd.arg("harness")
         .arg("send")
@@ -1750,19 +1786,93 @@ async fn send_harness_auto_reply(label: &str, sender_label: &str, message: &str)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn report_wake_failure(
-    registry: &Arc<Mutex<HarnessRegistry>>,
-    executor: &dyn WakeActionExecutor,
+async fn send_harness_owner_dm(
     label: &str,
-    reply_target: &str,
+    daemon_agent_id: &str,
+    target_sub_agent_id: &str,
+    message: &str,
+) -> bool {
+    let x0x_bin = sibling_x0x_bin();
+    let mut cmd = tokio::process::Command::new(x0x_bin);
+    cmd.arg("harness")
+        .arg("dm")
+        .arg("--as")
+        .arg(label)
+        .arg("--")
+        .arg(daemon_agent_id)
+        .arg(target_sub_agent_id)
+        .arg(message)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(
+        Duration::from_secs(AUTO_REPLY_SEND_TIMEOUT_SECS),
+        cmd.status(),
+    )
+    .await
+    {
+        Ok(Ok(status)) if status.success() => true,
+        Ok(Ok(status)) => {
+            tracing::warn!(
+                harness = %label,
+                code = ?status.code(),
+                "bundled harness owner failure DM failed"
+            );
+            false
+        }
+        Ok(Err(e)) => {
+            tracing::warn!(harness = %label, "failed to invoke x0x harness dm: {e}");
+            false
+        }
+        Err(_) => {
+            tracing::warn!(harness = %label, "bundled harness owner failure DM timed out");
+            false
+        }
+    }
+}
+
+async fn dispatch_wake_failure_notice(notice: WakeFailureNotice) {
+    let _ = send_harness_auto_reply(
+        &notice.harness_label,
+        &notice.sender_label,
+        &notice.group_text,
+    )
+    .await;
+    if let Some((daemon_agent_id, target_sub_agent_id, detail_text)) = notice.owner_dm {
+        let _ = send_harness_owner_dm(
+            &notice.harness_label,
+            &daemon_agent_id,
+            &target_sub_agent_id,
+            &detail_text,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_wake_failure_with<N, NFut>(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    label: &str,
+    sender: &WakeSender,
     kind: WakeFailureKind,
     exit_code: Option<i32>,
     stderr: &str,
-    same_owner: bool,
     extra_context: Option<&str>,
-) {
-    let report = format_wake_failure(label, kind, exit_code, stderr, same_owner);
+    now_unix: u64,
+    send_notice: N,
+) where
+    N: FnOnce(WakeFailureNotice) -> NFut,
+    NFut: std::future::Future<Output = ()>,
+{
+    let report = format_wake_failure(
+        label,
+        kind,
+        exit_code,
+        stderr,
+        sender.same_owner,
+        extra_context,
+    );
     tracing::error!(
         harness = %label,
         kind = kind.as_str(),
@@ -1771,13 +1881,58 @@ async fn report_wake_failure(
         "{}",
         report.log_line
     );
-    registry
-        .lock()
-        .await
-        .set_wake_error(label, report.last_wake_error);
-    let _ = executor
-        .send_notice(label, reply_target, &report.notice_text)
-        .await;
+    let allow_notice = {
+        let mut reg = registry.lock().await;
+        reg.set_wake_error(label, report.last_wake_error);
+        reg.should_send_failure_notice(label, kind, now_unix)
+    };
+    if !allow_notice {
+        return;
+    }
+    let owner_dm = match (
+        sender.same_owner,
+        sender.sub_agent_id.as_deref(),
+        report.owner_dm_text,
+    ) {
+        (true, Some(sub), Some(detail))
+            if !sub.is_empty() && !sender.daemon_agent_id.is_empty() =>
+        {
+            Some((sender.daemon_agent_id.clone(), sub.to_string(), detail))
+        }
+        _ => None,
+    };
+    send_notice(WakeFailureNotice {
+        harness_label: label.to_string(),
+        sender_label: sender.reply_target.clone(),
+        group_text: report.group_notice_text,
+        owner_dm,
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn report_wake_failure(
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    executor: &dyn WakeActionExecutor,
+    label: &str,
+    sender: &WakeSender,
+    kind: WakeFailureKind,
+    exit_code: Option<i32>,
+    stderr: &str,
+    extra_context: Option<&str>,
+) {
+    report_wake_failure_with(
+        registry,
+        label,
+        sender,
+        kind,
+        exit_code,
+        stderr,
+        extra_context,
+        unix_now_secs(),
+        |notice| executor.send_failure_notice(notice),
+    )
+    .await;
 }
 
 async fn run_harness_child(
@@ -1911,53 +2066,64 @@ async fn run_harness_child(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_headless_wake(
-    state: &AppState,
+async fn execute_headless_wake_with<'a, P, PFut, N, NFut, R, RFut>(
     registry: &Arc<Mutex<HarnessRegistry>>,
-    executor: &dyn WakeActionExecutor,
-    entry: &LocalHarnessEntry,
-    sender_display: &str,
-    reply_target: &str,
-    row_id: u64,
+    entry: &'a LocalHarnessEntry,
+    sender: &WakeSender,
     body: &str,
-    same_owner: bool,
-) {
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    now_unix: u64,
+    probe: P,
+    send_failure_notice: N,
+    send_reply: R,
+) -> bool
+where
+    P: FnOnce(&'a str) -> PFut,
+    PFut: std::future::Future<Output = Option<PathBuf>>,
+    N: FnOnce(WakeFailureNotice) -> NFut,
+    NFut: std::future::Future<Output = ()>,
+    R: FnOnce(String, String, String) -> RFut,
+    RFut: std::future::Future<Output = bool>,
+{
     if !validate_harness_bin(&entry.bin) {
         tracing::warn!(harness = %entry.label, bin = %entry.bin, "refusing non-allowlisted harness binary");
-        return;
+        return false;
     }
-    let path_env = std::env::var_os("PATH");
-    let home = dirs::home_dir();
-    let resolved_bin = match resolve_harness_bin_with_probe(
+    let resolved_bin = match resolve_harness_bin_with_probe_in(
         &entry.bin,
         entry.bin_path.as_deref(),
-        path_env.as_deref(),
-        home.as_deref(),
-        probe_login_shell_bin,
+        path_env,
+        fallback_dirs,
+        probe,
     )
     .await
     {
         Ok(path) => path,
         Err(searched_dirs) => {
-            let searched = format!("searched={}", format_searched_dirs(&searched_dirs));
-            report_wake_failure(
+            let searched = format!(
+                "bin={:?}, searched={}",
+                entry.bin,
+                format_searched_dirs(&searched_dirs)
+            );
+            report_wake_failure_with(
                 registry,
-                executor,
                 &entry.label,
-                reply_target,
+                sender,
                 WakeFailureKind::BinaryNotFound,
                 None,
                 "",
-                same_owner,
                 Some(&searched),
+                now_unix,
+                send_failure_notice,
             )
             .await;
-            return;
+            return false;
         }
     };
 
-    let prompt = build_wake_prompt(&entry.label, sender_display, body, same_owner);
-    let child_path = build_child_path(&resolved_bin, path_env.as_deref(), home.as_deref());
+    let prompt = build_wake_prompt(&entry.label, &sender.label, body, sender.same_owner);
+    let child_path = build_child_path_with(&resolved_bin, path_env, fallback_dirs);
     let cwd = entry.cwd.as_deref().map(Path::new);
     let mut reply = match run_harness_child(
         &resolved_bin,
@@ -1985,19 +2151,19 @@ async fn execute_headless_wake(
                 (WakeFailureKind::Timeout, _) => Some(format!("timeout_secs={WAKE_TIMEOUT_SECS}")),
                 _ => None,
             };
-            report_wake_failure(
+            report_wake_failure_with(
                 registry,
-                executor,
                 &entry.label,
-                reply_target,
+                sender,
                 kind,
                 exit_code,
                 &stderr,
-                same_owner,
                 extra.as_deref(),
+                now_unix,
+                send_failure_notice,
             )
             .await;
-            return;
+            return false;
         }
     };
 
@@ -2010,10 +2176,36 @@ async fn execute_headless_wake(
         reply = truncated;
     }
 
-    if executor
-        .send_notice(&entry.label, reply_target, &reply)
-        .await
-    {
+    send_reply(entry.label.clone(), sender.reply_target.clone(), reply).await
+}
+
+async fn execute_headless_wake(
+    state: &AppState,
+    registry: &Arc<Mutex<HarnessRegistry>>,
+    entry: &LocalHarnessEntry,
+    sender: &WakeSender,
+    row_id: u64,
+    body: &str,
+) {
+    let path_env = std::env::var_os("PATH");
+    let home = dirs::home_dir();
+    let fallback_dirs = fallback_bin_dirs(home.as_deref());
+    let sent = execute_headless_wake_with(
+        registry,
+        entry,
+        sender,
+        body,
+        path_env.as_deref(),
+        &fallback_dirs,
+        unix_now_secs(),
+        probe_login_shell_bin,
+        dispatch_wake_failure_notice,
+        |label, reply_target, reply| async move {
+            send_harness_auto_reply(&label, &reply_target, &reply).await
+        },
+    )
+    .await;
+    if sent {
         let inbox = Arc::clone(&state.rider_inbox);
         let sub = entry.sub_agent_id.clone();
         let now_ms = x0x::dm::now_unix_ms();
@@ -2236,6 +2428,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+    use x0x_api::harness::harness_bin_name_matches_for_platform;
 
     #[tokio::test]
     async fn harness_registry_persists_and_enforces_rate_limits() {
@@ -2597,6 +2790,7 @@ mod tests {
             Some(2),
             "secret stderr detail",
             true,
+            None,
         );
         reg.set_wake_error("claude", nonzero.last_wake_error);
         let views = reg.list_views();
@@ -2605,7 +2799,7 @@ mod tests {
         assert!(err.contains("2"));
         assert!(!err.contains("secret stderr detail"));
 
-        let sig = format_wake_failure("claude", WakeFailureKind::NonZeroExit, None, "", true);
+        let sig = format_wake_failure("claude", WakeFailureKind::NonZeroExit, None, "", true, None);
         reg.set_wake_error("claude", sig.last_wake_error);
         let views = reg.list_views();
         let sig_err = views[0].last_wake_error.as_deref().unwrap();
@@ -2617,6 +2811,7 @@ mod tests {
             Some(0),
             "auth failed",
             true,
+            None,
         );
         reg.set_wake_error("claude", empty.last_wake_error);
         let views = reg.list_views();
@@ -2698,7 +2893,12 @@ mod tests {
 
         for (kind, code, kind_name) in cases {
             let stderr = "line1\n  detail from /Users/alice/private";
-            let owner = format_wake_failure("claude", kind, code, stderr, true);
+            let ctx = if kind == WakeFailureKind::BinaryNotFound {
+                Some("bin=\"claude\", searched=/a, /b")
+            } else {
+                None
+            };
+            let owner = format_wake_failure("claude", kind, code, stderr, true, ctx);
             assert!(owner.log_line.contains("claude"));
             assert!(owner.log_line.contains(kind_name));
             assert!(owner.log_line.contains("detail from /Users/alice/private"));
@@ -2708,26 +2908,43 @@ mod tests {
             assert!(owner.last_wake_error.contains(kind_name));
             assert!(!owner.last_wake_error.contains("detail from"));
             assert!(!owner.last_wake_error.contains("/Users/alice"));
+            if kind == WakeFailureKind::BinaryNotFound {
+                assert!(owner.last_wake_error.contains("bin=\"claude\""));
+                assert!(owner.last_wake_error.contains("/a, /b"));
+            }
 
-            assert!(owner.notice_text.contains("claude"));
-            assert!(owner.notice_text.contains(kind_name));
-            assert!(owner.notice_text.contains("detail from"));
-            assert!(!owner.notice_text.contains('\n'));
+            assert_eq!(
+                owner.group_notice_text,
+                "harness claude wake failed on this machine"
+            );
+            assert!(!owner.group_notice_text.contains(kind_name));
+            assert!(!owner.group_notice_text.contains("detail from"));
+            assert!(!owner.group_notice_text.contains("/Users/alice"));
+            assert!(!owner.group_notice_text.contains("42"));
+            assert!(!owner.group_notice_text.contains("/a, /b"));
+
+            let owner_dm = owner.owner_dm_text.as_deref().unwrap();
+            assert!(owner_dm.contains("[auto]"));
+            assert!(owner_dm.contains("claude"));
+            assert!(owner_dm.contains(kind_name));
+            assert!(!owner_dm.contains('\n'));
+            if kind == WakeFailureKind::BinaryNotFound {
+                assert!(owner_dm.contains("bin=\"claude\""));
+            } else {
+                assert!(owner_dm.contains("detail from"));
+            }
             if let Some(c) = code {
                 assert!(owner.last_wake_error.contains(&c.to_string()));
-                assert!(owner.notice_text.contains(&c.to_string()));
+                assert!(owner_dm.contains(&c.to_string()));
                 assert!(owner.log_line.contains(&c.to_string()));
             }
 
-            let foreign = format_wake_failure("claude", kind, code, stderr, false);
+            let foreign = format_wake_failure("claude", kind, code, stderr, false, ctx);
             assert_eq!(
-                foreign.notice_text,
+                foreign.group_notice_text,
                 "harness claude wake failed on this machine"
             );
-            assert!(!foreign.notice_text.contains(kind_name));
-            assert!(!foreign.notice_text.contains("detail from"));
-            assert!(!foreign.notice_text.contains("/Users/alice"));
-            assert!(!foreign.notice_text.contains("42"));
+            assert!(foreign.owner_dm_text.is_none());
             assert_eq!(foreign.last_wake_error, owner.last_wake_error);
         }
     }
@@ -2748,7 +2965,9 @@ mod tests {
             Some(1),
             stderr,
             true,
+            None,
         );
+        let owner_dm = report.owner_dm_text.as_deref().unwrap();
         for leaked in [
             "secret_alpha",
             "secret_beta",
@@ -2757,14 +2976,19 @@ mod tests {
             "secret_epsilon",
             "secret_zeta",
         ] {
-            assert!(!report.notice_text.contains(leaked));
+            assert!(!owner_dm.contains(leaked));
+            assert!(!report.group_notice_text.contains(leaked));
             assert!(!report.log_line.contains(leaked));
             assert!(!report.last_wake_error.contains(leaked));
         }
-        assert!(report.notice_text.contains("[redacted]"));
-        assert!(report.notice_text.contains("auth failed"));
-        assert!(report.notice_text.contains("please re-authenticate"));
+        assert!(owner_dm.contains("[redacted]"));
+        assert!(owner_dm.contains("auth failed"));
+        assert!(owner_dm.contains("please re-authenticate"));
         assert!(report.log_line.contains("[redacted]"));
+        assert_eq!(
+            report.group_notice_text,
+            "harness claude wake failed on this machine"
+        );
     }
 
     #[test]
@@ -2781,18 +3005,29 @@ mod tests {
         assert!(bounded.contains("TAIL_MARKER"));
         assert!(!bounded.contains("PREFIX_MARKER"));
 
-        let report =
-            format_wake_failure("claude", WakeFailureKind::NonZeroExit, Some(1), &raw, true);
+        let report = format_wake_failure(
+            "claude",
+            WakeFailureKind::NonZeroExit,
+            Some(1),
+            &raw,
+            true,
+            None,
+        );
+        let owner_dm = report.owner_dm_text.as_deref().unwrap();
         assert!(!report.log_line.contains('\n'));
-        assert!(!report.notice_text.contains('\n'));
+        assert!(!owner_dm.contains('\n'));
         assert!(report.log_line.contains("TAIL_MARKER"));
         assert!(!report.log_line.contains("PREFIX_MARKER"));
-        assert!(report.notice_text.contains("TAIL_MARKER"));
-        assert!(!report.notice_text.contains("PREFIX_MARKER"));
+        assert!(owner_dm.contains("TAIL_MARKER"));
+        assert!(!owner_dm.contains("PREFIX_MARKER"));
         assert!(!report.last_wake_error.contains("TAIL_MARKER"));
         assert!(!report.last_wake_error.contains("PREFIX_MARKER"));
+        assert_eq!(
+            report.group_notice_text,
+            "harness claude wake failed on this machine"
+        );
 
-        let notice_tail = report.notice_text.split_once("): ").unwrap().1;
+        let notice_tail = owner_dm.split_once("): ").unwrap().1;
         assert!(notice_tail.chars().count() <= MAX_NOTICE_STDERR_CHARS);
 
         let log_prefix = format!("{}: stderr=", report.last_wake_error);
@@ -2840,19 +3075,25 @@ mod tests {
         assert!(stderr.contains("final_stderr_line"));
         assert!(!stderr.contains("old_noise_line_000"));
 
-        let owner_report = format_wake_failure("claude", kind, exit_code, &stderr, true);
-        assert!(owner_report.notice_text.contains("non_zero_exit"));
-        assert!(owner_report.notice_text.contains("exit_code=1"));
-        assert!(owner_report.notice_text.contains("final_stderr_line"));
-        assert!(owner_report.notice_text.contains("[redacted]"));
-        assert!(!owner_report.notice_text.contains("supersecret999"));
-        assert!(!owner_report.last_wake_error.contains("final_stderr_line"));
-
-        let foreign_report = format_wake_failure("claude", kind, exit_code, &stderr, false);
+        let owner_report = format_wake_failure("claude", kind, exit_code, &stderr, true, None);
         assert_eq!(
-            foreign_report.notice_text,
+            owner_report.group_notice_text,
             "harness claude wake failed on this machine"
         );
+        let owner_dm = owner_report.owner_dm_text.as_deref().unwrap();
+        assert!(owner_dm.contains("non_zero_exit"));
+        assert!(owner_dm.contains("exit_code=1"));
+        assert!(owner_dm.contains("final_stderr_line"));
+        assert!(owner_dm.contains("[redacted]"));
+        assert!(!owner_dm.contains("supersecret999"));
+        assert!(!owner_report.last_wake_error.contains("final_stderr_line"));
+
+        let foreign_report = format_wake_failure("claude", kind, exit_code, &stderr, false, None);
+        assert_eq!(
+            foreign_report.group_notice_text,
+            "harness claude wake failed on this machine"
+        );
+        assert!(foreign_report.owner_dm_text.is_none());
     }
 
     #[cfg(unix)]
@@ -3366,17 +3607,10 @@ mod tests {
         row_id: u64,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
-    struct RecordedNotice {
-        label: String,
-        reply_target: String,
-        message: String,
-    }
-
     #[derive(Clone, Default)]
     struct RecordedExecutor {
         wakes: Arc<std::sync::Mutex<Vec<RecordedWake>>>,
-        notices: Arc<std::sync::Mutex<Vec<RecordedNotice>>>,
+        notices: Arc<std::sync::Mutex<Vec<WakeFailureNotice>>>,
         wake_notify: Arc<tokio::sync::Notify>,
         notice_notify: Arc<tokio::sync::Notify>,
         in_flight: Arc<std::sync::atomic::AtomicUsize>,
@@ -3406,8 +3640,8 @@ mod tests {
                 tokio::time::sleep(self.wake_delay).await;
             }
             self.wakes.lock().unwrap().push(RecordedWake {
-                sender_display: job.sender_display.clone(),
-                reply_target: job.reply_target.clone(),
+                sender_display: job.sender.label.clone(),
+                reply_target: job.sender.reply_target.clone(),
                 body: job.body.clone(),
                 row_id: job.row_id,
             });
@@ -3415,14 +3649,9 @@ mod tests {
             self.wake_notify.notify_waiters();
         }
 
-        async fn send_notice(&self, label: &str, reply_target: &str, message: &str) -> bool {
-            self.notices.lock().unwrap().push(RecordedNotice {
-                label: label.to_string(),
-                reply_target: reply_target.to_string(),
-                message: message.to_string(),
-            });
+        async fn send_failure_notice(&self, notice: WakeFailureNotice) {
+            self.notices.lock().unwrap().push(notice);
             self.notice_notify.notify_waiters();
-            true
         }
     }
 
@@ -3881,6 +4110,33 @@ mod tests {
             now_ms + 1,
             Direction::Outbound,
         );
+        let _ = wake_tx.send(());
+
+        wait_for_len(&executor.wakes, &executor.wake_notify, 1).await;
+        wait_for_len(&executor.notices, &executor.notice_notify, 1).await;
+
+        insert_encrypted_mention_row(
+            &history,
+            "g-rl",
+            "rl-2b-cooldown",
+            &foreign_hex,
+            None,
+            &target_sub,
+            "foreign suppressed by cooldown",
+            now_ms + 2,
+            now_ms + 2,
+            Direction::Inbound,
+        );
+        let _ = wake_tx.send(());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(executor.notices.lock().unwrap().len(), 1);
+
+        registry
+            .lock()
+            .await
+            .last_failure_notices
+            .remove(&("claude".to_string(), WakeFailureKind::RateLimited));
+
         insert_encrypted_mention_row(
             &history,
             "g-rl",
@@ -3889,13 +4145,12 @@ mod tests {
             None,
             &target_sub,
             "third foreign blocked",
-            now_ms + 2,
-            now_ms + 2,
+            now_ms + 3,
+            now_ms + 3,
             Direction::Inbound,
         );
         let _ = wake_tx.send(());
 
-        wait_for_len(&executor.wakes, &executor.wake_notify, 1).await;
         wait_for_len(&executor.notices, &executor.notice_notify, 2).await;
 
         let _ = shutdown_tx.send(true);
@@ -3904,18 +4159,26 @@ mod tests {
         assert_eq!(executor.wakes.lock().unwrap().len(), 1);
         let notices = executor.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 2);
-        assert_eq!(notices[0].label, "claude");
-        assert_eq!(notices[0].reply_target, sender_sub);
-        assert!(notices[0].message.contains("rate_limited"));
-        assert!(notices[0].message.contains("hourly limit (1/hour)"));
-        assert!(notices[0].message.contains("retry in"));
-
-        assert_eq!(notices[1].label, "claude");
-        assert_eq!(notices[1].reply_target, foreign_hex);
+        assert_eq!(notices[0].harness_label, "claude");
+        assert_eq!(notices[0].sender_label, sender_sub);
         assert_eq!(
-            notices[1].message,
+            notices[0].group_text,
             "harness claude wake failed on this machine"
         );
+        let (dm_daemon, dm_sub, dm_body) = notices[0].owner_dm.as_ref().unwrap();
+        assert_eq!(dm_daemon, &local_hex);
+        assert_eq!(dm_sub, &sender_sub);
+        assert!(dm_body.contains("rate_limited"));
+        assert!(dm_body.contains("hourly limit (1/hour)"));
+        assert!(dm_body.contains("retry in"));
+
+        assert_eq!(notices[1].harness_label, "claude");
+        assert_eq!(notices[1].sender_label, foreign_hex);
+        assert_eq!(
+            notices[1].group_text,
+            "harness claude wake failed on this machine"
+        );
+        assert!(notices[1].owner_dm.is_none());
 
         let views = registry.lock().await.list_views();
         assert!(views[0]
@@ -4215,6 +4478,16 @@ mod tests {
             now_ms + 3,
             Direction::Outbound,
         );
+        let _ = wake_tx.send(());
+
+        wait_for_len(&executor.notices, &executor.notice_notify, 1).await;
+
+        registry
+            .lock()
+            .await
+            .last_failure_notices
+            .remove(&("claude".to_string(), WakeFailureKind::QueueFull));
+
         insert_encrypted_mention_row(
             &history,
             "g-ovf",
@@ -4249,19 +4522,25 @@ mod tests {
         assert_eq!(notices.len(), 2);
         let owner_notice = notices
             .iter()
-            .find(|n| n.reply_target == sender_sub)
+            .find(|n| n.sender_label == sender_sub)
             .expect("owner overflow notice");
-        assert!(owner_notice.message.contains("queue_full"));
-        assert!(owner_notice.message.contains("capacity 2"));
+        assert_eq!(
+            owner_notice.group_text,
+            "harness claude wake failed on this machine"
+        );
+        let (_, _, dm_body) = owner_notice.owner_dm.as_ref().unwrap();
+        assert!(dm_body.contains("queue_full"));
+        assert!(dm_body.contains("capacity 2"));
 
         let foreign_notice = notices
             .iter()
-            .find(|n| n.reply_target == foreign_hex)
+            .find(|n| n.sender_label == foreign_hex)
             .expect("foreign overflow notice");
         assert_eq!(
-            foreign_notice.message,
+            foreign_notice.group_text,
             "harness claude wake failed on this machine"
         );
+        assert!(foreign_notice.owner_dm.is_none());
     }
 
     #[tokio::test]
@@ -4347,6 +4626,295 @@ mod tests {
 
         let notices = executor.notices.lock().unwrap().clone();
         assert_eq!(notices.len(), 1);
-        assert!(notices[0].message.contains("busy_retry_deadline"));
+        assert_eq!(
+            notices[0].group_text,
+            "harness claude wake failed on this machine"
+        );
+        assert!(notices[0]
+            .owner_dm
+            .as_ref()
+            .unwrap()
+            .2
+            .contains("busy_retry_deadline"));
+    }
+
+    #[test]
+    fn harness_bin_name_matching_and_candidates_across_platforms() {
+        assert!(harness_bin_name_matches_for_platform(
+            "claude", "claude", false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "CLAUDE", "claude", false
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.sh",
+            "claude",
+            false
+        ));
+        assert!(!harness_bin_name_matches_for_platform("sh", "sh", false));
+        assert!(!harness_bin_name_matches_for_platform(
+            "sh", "claude", false
+        ));
+
+        assert!(harness_bin_name_matches_for_platform(
+            "claude", "claude", true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "claude.exe",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "claude.EXE",
+            "claude",
+            true
+        ));
+        assert!(harness_bin_name_matches_for_platform(
+            "Claude.exe",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.bat",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.cmd",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.exe.exe",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "myclaude.exe",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude2.exe",
+            "claude",
+            true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "sh.exe", "claude", true
+        ));
+        assert!(!harness_bin_name_matches_for_platform("sh.exe", "sh", true));
+        assert!(!harness_bin_name_matches_for_platform(
+            ".exe", "claude", true
+        ));
+        assert!(!harness_bin_name_matches_for_platform(
+            "claude.", "claude", true
+        ));
+
+        assert_eq!(
+            harness_bin_candidates_for_platform("claude", false),
+            vec!["claude".to_string()]
+        );
+        assert_eq!(
+            harness_bin_candidates_for_platform("claude", true),
+            vec!["claude.exe".to_string(), "claude".to_string()]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_validate_and_resolve_accepts_exe_and_rejects_other_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_bin = dir.path().join("bin/claude.exe");
+        write_executable(&exe_bin);
+        let bat_bin = dir.path().join("bin/claude.bat");
+        write_executable(&bat_bin);
+        let sh_exe = dir.path().join("bin/sh.exe");
+        write_executable(&sh_exe);
+
+        assert!(validate_harness_bin_path("claude", &exe_bin));
+        assert!(!validate_harness_bin_path("claude", &bat_bin));
+        assert!(!validate_harness_bin_path("claude", &sh_exe));
+        assert!(!validate_harness_bin_path("sh", &sh_exe));
+
+        let resolved = resolve_harness_bin_in(
+            "claude",
+            None,
+            Some(dir.path().join("bin").as_os_str()),
+            &[],
+        );
+        assert_eq!(resolved, Ok(exe_bin.clone()));
+
+        let resolved_explicit = resolve_harness_bin_in("claude", exe_bin.to_str(), None, &[]);
+        assert_eq!(resolved_explicit, Ok(exe_bin));
+    }
+
+    #[tokio::test]
+    async fn failure_notice_rate_limit_enforces_cooldown_per_harness_and_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reg = HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await;
+
+        assert!(reg.should_send_failure_notice(
+            "claude",
+            WakeFailureKind::BusyRetryDeadline,
+            1_000
+        ));
+        assert!(!reg.should_send_failure_notice(
+            "claude",
+            WakeFailureKind::BusyRetryDeadline,
+            1_059
+        ));
+        assert!(reg.should_send_failure_notice("claude", WakeFailureKind::BinaryNotFound, 1_010));
+        assert!(reg.should_send_failure_notice(
+            "gemini",
+            WakeFailureKind::BusyRetryDeadline,
+            1_010
+        ));
+        assert!(reg.should_send_failure_notice(
+            "claude",
+            WakeFailureKind::BusyRetryDeadline,
+            1_060
+        ));
+    }
+
+    #[tokio::test]
+    async fn execute_headless_wake_missing_binary_records_error_and_keeps_group_notice_generic() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_path_dir = tempfile::tempdir().unwrap();
+        let missing_dir_a = dir.path().join("missing-a");
+        let missing_dir_b = dir.path().join("missing-b");
+        let hermetic_fallbacks = vec![missing_dir_a.clone(), missing_dir_b.clone()];
+
+        let reg = Arc::new(Mutex::new(
+            HarnessRegistry::load(dir.path().join(HARNESSES_FILE)).await,
+        ));
+        let entry = LocalHarnessEntry {
+            label: "claude".to_string(),
+            sub_agent_id: "aa".repeat(32),
+            group_id: "g1".to_string(),
+            bin: "claude".to_string(),
+            bin_path: Some("/nonexistent/bin/claude".to_string()),
+            cwd: None,
+            auto_wake: true,
+            allow_foreign_wake: true,
+            wake_delay_secs: 0,
+            max_wakes_per_hour: 6,
+            max_wakes_per_day: 40,
+        };
+        reg.lock().await.upsert(entry.clone()).await.unwrap();
+
+        let owner_sender = WakeSender {
+            label: "antigravity".to_string(),
+            reply_target: "antigravity".to_string(),
+            same_owner: true,
+            daemon_agent_id: "11".repeat(32),
+            sub_agent_id: Some("22".repeat(32)),
+        };
+
+        let notices: Arc<Mutex<Vec<WakeFailureNotice>>> = Arc::new(Mutex::new(Vec::new()));
+        let notices_first = Arc::clone(&notices);
+        let sent = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &owner_sender,
+            "ping",
+            Some(empty_path_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+            2_000,
+            |_| async { None },
+            |notice| async move {
+                notices_first.lock().await.push(notice);
+            },
+            |_, _, _| async {
+                panic!("normal reply must not be sent when binary is missing");
+            },
+        )
+        .await;
+        assert!(!sent);
+
+        let views = reg.lock().await.list_views();
+        let err = views[0].last_wake_error.as_deref().unwrap();
+        assert!(err.contains("binary_not_found"));
+        assert!(err.contains("claude"));
+        assert!(err.contains(&empty_path_dir.path().display().to_string()));
+        assert!(err.contains(&missing_dir_a.display().to_string()));
+        assert!(err.contains(&missing_dir_b.display().to_string()));
+
+        {
+            let captured = notices.lock().await;
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].harness_label, "claude");
+            assert_eq!(captured[0].sender_label, "antigravity");
+            assert_eq!(
+                captured[0].group_text,
+                "harness claude wake failed on this machine"
+            );
+            assert!(!captured[0].group_text.contains("binary_not_found"));
+            assert!(!captured[0].group_text.contains("searched"));
+            assert!(!captured[0]
+                .group_text
+                .contains(&missing_dir_a.display().to_string()));
+            let (dm_daemon, dm_sub, dm_body) = captured[0].owner_dm.as_ref().unwrap();
+            assert_eq!(dm_daemon, &"11".repeat(32));
+            assert_eq!(dm_sub, &"22".repeat(32));
+            assert!(dm_body.contains("binary_not_found"));
+            assert!(dm_body.contains("claude"));
+        }
+
+        let notices_second = Arc::clone(&notices);
+        let sent_again = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &owner_sender,
+            "ping again",
+            Some(empty_path_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+            2_030,
+            |_| async { None },
+            |notice| async move {
+                notices_second.lock().await.push(notice);
+            },
+            |_, _, _| async { false },
+        )
+        .await;
+        assert!(!sent_again);
+        assert_eq!(notices.lock().await.len(), 1);
+
+        let foreign_sender = WakeSender {
+            label: "remote".to_string(),
+            reply_target: "remote".to_string(),
+            same_owner: false,
+            daemon_agent_id: "33".repeat(32),
+            sub_agent_id: Some("44".repeat(32)),
+        };
+        let notices_foreign = Arc::clone(&notices);
+        let sent_foreign = execute_headless_wake_with(
+            &reg,
+            &entry,
+            &foreign_sender,
+            "ping from foreign",
+            Some(empty_path_dir.path().as_os_str()),
+            &hermetic_fallbacks,
+            2_061,
+            |_| async { None },
+            |notice| async move {
+                notices_foreign.lock().await.push(notice);
+            },
+            |_, _, _| async { false },
+        )
+        .await;
+        assert!(!sent_foreign);
+
+        let captured = notices.lock().await;
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[1].group_text,
+            "harness claude wake failed on this machine"
+        );
+        assert!(captured[1].owner_dm.is_none());
     }
 }

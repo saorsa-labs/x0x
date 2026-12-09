@@ -1,0 +1,25 @@
+#![allow(clippy::unwrap_used)]
+#![allow(clippy::expect_used)]
+
+//! Shared REST API registry, constants, and pure validators for x0x.
+
+/// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
+pub mod api;
+
+/// The x0x Constitution — The Four Laws of Intelligent Coexistence — embedded at compile time.
+pub mod constitution;
+
+/// Pure exact-agent filter parser for DM digest diagnostics.
+pub mod dm_digest_diagnostics;
+
+/// Shared harness binary allowlist and path validation helpers.
+pub mod harness;
+
+/// Shared `/health` detail redaction rules.
+pub mod health_verdict;
+
+/// Pure DNS-label and `[agent:|machine:]<label>.<owner>` name parser and error types.
+pub mod names;
+
+/// Pure onboarding card file-name validator.
+pub mod onboard;

@@ -1,10 +1,10 @@
 //! Constitution display command.
 
 use crate::cli::DaemonClient;
-use crate::constitution::{CONSTITUTION_MD, CONSTITUTION_STATUS, CONSTITUTION_VERSION};
 use anyhow::Result;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use x0x_api::constitution::{CONSTITUTION_MD, CONSTITUTION_STATUS, CONSTITUTION_VERSION};
 
 /// Display the x0x Constitution.
 ///

@@ -10,7 +10,7 @@ on:
     paths:
       - 'examples/python-client/**'
       - '.github/workflows/python-client-example.yml'
-      - 'src/api/**'
+      - 'crates/x0x-api/**'
       - 'src/server/**'
       - 'docs/api-reference.md'
       - 'src/lib.rs'
@@ -22,7 +22,7 @@ on:
     paths:
       - 'examples/python-client/**'
       - '.github/workflows/python-client-example.yml'
-      - 'src/api/**'
+      - 'crates/x0x-api/**'
       - 'src/server/**'
       - 'docs/api-reference.md'
       - 'src/lib.rs'
