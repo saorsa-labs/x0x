@@ -13,8 +13,8 @@
 use super::config::LeafBytePolicy;
 use super::egress::{EgressMeter, PubSubTransport};
 use super::participation::{
-    classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, ParticipationMode,
-    ParticipationSnapshot, RELAY_BYTES_SEMANTICS,
+    classify_outbound_relay_json, leaf_refuses_unsubscribed_passthrough, AutoPromoteTransition,
+    ParticipationMode, ParticipationSnapshot, RELAY_BYTES_SEMANTICS,
 };
 use super::{ContentBoundMsgIdPolicy, GossipConfig};
 use crate::contacts::{ContactStore, TrustLevel};
@@ -41,6 +41,8 @@ pub(crate) const ZERO_FANOUT_WARN_WINDOW: Duration = Duration::from_secs(30);
 
 /// ant-quic accepts a 4 MiB application stream; x0x prepends one type byte.
 pub(crate) const MAX_LEAF_GOSSIP_FRAME_BYTES: usize = 4 * 1024 * 1024 - 1;
+
+const AUTO_PROMOTED_RELAY_REASON: &str = "auto_promoted_relay";
 
 const fn sg_content_bound_msg_id_policy(
     policy: ContentBoundMsgIdPolicy,
@@ -2129,6 +2131,58 @@ impl PubSubManager {
     pub fn set_auto_promote_state(&self, enabled: bool, promoted: bool) {
         self.auto_promote_public.store(enabled, Ordering::Relaxed);
         self.auto_promoted.store(promoted, Ordering::Relaxed);
+    }
+
+    /// Apply a [`AutoPromoteTransition`] for an auto-promotable `Leaf` node.
+    ///
+    /// Promotion keeps `Leaf` gossip participation, the `Leaf` egress
+    /// configuration and the upload cap, and only enables bounded community
+    /// MASQUE relay serving (unless `explicit_relay_service` is set).
+    /// Demotion disables relay serving again when it was not set explicitly.
+    pub async fn apply_auto_promote_transition(
+        &self,
+        transition: AutoPromoteTransition,
+        auto_promote_enabled: bool,
+        explicit_relay_service: Option<bool>,
+        explicit_upload_mbps: Option<f64>,
+    ) {
+        match transition {
+            AutoPromoteTransition::None => {}
+            AutoPromoteTransition::Promote => {
+                self.set_participation(ParticipationMode::Leaf, AUTO_PROMOTED_RELAY_REASON)
+                    .await;
+                self.set_auto_promote_state(auto_promote_enabled, true);
+                let quota = crate::network::compute_community_relay_quota(explicit_upload_mbps);
+                if crate::network::should_auto_enable_community_relay(
+                    explicit_relay_service,
+                    auto_promote_enabled,
+                    true,
+                    quota,
+                ) && !self
+                    .network
+                    .set_relay_service_enabled_with_quota(true, quota)
+                    .await
+                {
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
+                    );
+                }
+            }
+            AutoPromoteTransition::Demote => {
+                self.set_participation(ParticipationMode::Leaf, "default_leaf")
+                    .await;
+                self.set_auto_promote_state(auto_promote_enabled, false);
+                if explicit_relay_service.is_none()
+                    && !self.network.set_relay_service_enabled(false).await
+                {
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        "auto-demotion could not disable community MASQUE relay (QUIC node unavailable)"
+                    );
+                }
+            }
+        }
     }
 
     fn install_inbound_topic_filter(&self) {
@@ -5434,6 +5488,15 @@ mod tests {
     /// frame proves the carrier class.
     #[tokio::test]
     async fn shed_normal_leaf_forwards_revocation_carriers_under_byte_pressure() {
+        assert_shed_normal_forwards_revocation_carriers(false).await;
+    }
+
+    #[tokio::test]
+    async fn auto_promoted_relay_sheds_normal_but_forwards_revocation_carriers() {
+        assert_shed_normal_forwards_revocation_carriers(true).await;
+    }
+
+    async fn assert_shed_normal_forwards_revocation_carriers(auto_promoted: bool) {
         let mut manager = PubSubManager::new(test_node().await, test_signing()).expect("manager");
         manager
             .configure_egress(&GossipConfig {
@@ -5445,6 +5508,12 @@ mod tests {
             })
             .await
             .expect("opted-in Leaf sheds forwarded Normal");
+        if auto_promoted {
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await;
+            assert!(manager.participation_snapshot().auto_promoted);
+        }
         assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
 
         let forward_to = PeerId::new([0x22; 32]);
@@ -13021,6 +13090,173 @@ mod auto_promote_tests {
         let snap = manager.participation_snapshot();
         assert!(snap.auto_promote_public);
         assert!(snap.auto_promoted);
+    }
+
+    async fn auto_promote_test_node(max_upload_mbps: Option<f64>) -> Arc<NetworkNode> {
+        Arc::new(
+            NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    relay_service_enabled: false,
+                    max_upload_mbps,
+                    ..NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("test node"),
+        )
+    }
+
+    async fn relay_serving(manager: &PubSubManager) -> bool {
+        manager
+            .network
+            .node_status()
+            .await
+            .expect("status")
+            .relay_service_enabled
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_keeps_default_upload_cap_enforced() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+
+        manager
+            .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+            .await;
+
+        let status = manager.network.upload_cap_status();
+        assert!(status.enabled);
+        assert_eq!(
+            status.max_upload_mbps,
+            Some(crate::network::upload_cap::DEFAULT_LEAF_MAX_UPLOAD_MBPS)
+        );
+        assert_eq!(status.cap_bytes_per_sec, 375_000);
+        assert!(manager.network.upload_cap().is_enabled());
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_stays_leaf_and_serves_bounded_relay() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_hard_bytes_per_sec: 100_000,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure");
+        assert!(!relay_serving(&manager).await);
+
+        manager
+            .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+            .await;
+
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        for kind in [MessageKind::Eager, MessageKind::IHave, MessageKind::IWant] {
+            assert!(leaf_refuses_unsubscribed_passthrough(
+                manager.participation(),
+                false,
+                kind
+            ));
+        }
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Leaf);
+        assert_eq!(snap.reason, "auto_promoted_relay");
+        assert!(snap.auto_promoted);
+
+        assert!(relay_serving(&manager).await);
+        let quota = manager
+            .network
+            .relay_service_quota()
+            .await
+            .expect("relay quota");
+        assert_eq!(quota.max_sessions, 8);
+        assert_eq!(quota.max_global_bytes_per_sec, 250_000);
+        assert!(quota.max_session_bytes_per_sec <= 250_000);
+
+        manager
+            .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+            .await;
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.reason, "default_leaf");
+        assert!(!snap.auto_promoted);
+        assert!(!relay_serving(&manager).await);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_honours_explicit_relay_service_off() {
+        let manager = PubSubManager::new(
+            auto_promote_test_node(None).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, Some(false), None)
+            .await;
+        assert!(!relay_serving(&manager).await);
+        assert!(manager.participation_snapshot().auto_promoted);
+    }
+
+    #[tokio::test]
+    async fn configured_full_backbone_stays_uncapped_pass_through() {
+        let full_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Full);
+        let mut manager = PubSubManager::new_with_participation(
+            auto_promote_test_node(full_cap).await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "seed",
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                participation: ParticipationMode::Full,
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_hard_bytes_per_sec: 100_000,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure");
+
+        let mut tracker = crate::gossip::PublicAutoPromoteTracker::new(true, true);
+        for _ in 0..4 {
+            let transition = tracker.tick(true);
+            assert_eq!(transition, AutoPromoteTransition::None);
+            manager
+                .apply_auto_promote_transition(transition, true, None, None)
+                .await;
+        }
+
+        assert_eq!(manager.participation(), ParticipationMode::Full);
+        assert_eq!(manager.participation_snapshot().reason, "seed");
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        assert!(!leaf_refuses_unsubscribed_passthrough(
+            manager.participation(),
+            false,
+            MessageKind::Eager
+        ));
+        let status = manager.network.upload_cap_status();
+        assert!(!status.enabled);
+        assert_eq!(status.max_upload_mbps, None);
     }
 
     #[tokio::test]
