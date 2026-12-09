@@ -12,7 +12,10 @@ mod supervisor;
 
 use std::path::PathBuf;
 
-pub use fetch::{fetch_sidecar, ByteStream, ReqwestSidecarFetcher, SidecarFetcher};
+pub use fetch::{
+    fetch_sidecar, sha256_file_hex, ByteStream, InstalledSidecar, ReqwestSidecarFetcher,
+    SidecarFetcher,
+};
 pub use manifest::{
     sidecar_manifest_signing_payload, verify_signed_sidecar_manifest,
     verify_signed_sidecar_manifest_with_release_key, ArchiveFormat, SidecarArtifact,
@@ -124,6 +127,21 @@ pub enum SidecarError {
         /// Computed lowercase hex SHA-256.
         actual: String,
     },
+
+    /// Extracted or installed sidecar binary SHA-256 does not match the signed manifest.
+    #[error("sidecar binary SHA-256 mismatch for {}: expected {expected}, got {actual}", path.display())]
+    BinarySha256Mismatch {
+        /// Path to the extracted archive entry or installed executable.
+        path: PathBuf,
+        /// Expected lowercase hex SHA-256 from the manifest.
+        expected: String,
+        /// Computed lowercase hex SHA-256.
+        actual: String,
+    },
+
+    /// Managed sidecar spawn requested without an expected binary SHA-256 hash.
+    #[error("managed sidecar requires expected_binary_sha256 in configuration")]
+    MissingExpectedBinaryHash,
 
     /// Archive contains an entry with an unsafe or traversing path.
     #[error("unsafe path in sidecar archive: {path:?}")]

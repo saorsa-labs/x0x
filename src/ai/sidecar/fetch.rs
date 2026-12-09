@@ -1,7 +1,7 @@
 //! Streaming, hash-verified fetch and hardened single-binary extraction for `llama-server`.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
@@ -18,8 +18,98 @@ use crate::ai::sidecar::{SidecarArtifact, SidecarError, SidecarManifest};
 const TEMP_FILE_ATTEMPTS: usize = 32;
 const MAX_EXTRACTED_BINARY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const EXTRACT_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_FETCH_REDIRECTS: usize = 5;
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Receipt returned by [`fetch_sidecar`] after verifying archive and extracted binary hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledSidecar {
+    /// Final path of the installed executable (`<dest_dir>/llama-server-<tag>`).
+    pub path: PathBuf,
+    /// Pinned `llama.cpp` release tag from the verified manifest.
+    pub llama_cpp_tag: String,
+    /// Verified 64-character lowercase hex SHA-256 digest of the installed binary.
+    pub binary_sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RedirectDecision {
+    Follow,
+    RejectNonHttps,
+    TooManyRedirects,
+}
+
+fn evaluate_https_redirect(target_scheme: &str, previous_len: usize) -> RedirectDecision {
+    if target_scheme != "https" {
+        return RedirectDecision::RejectNonHttps;
+    }
+    // `attempt.previous()` includes the initial URL, so `previous_len > MAX_FETCH_REDIRECTS`
+    // matches `reqwest::redirect::Policy::limited(MAX_FETCH_REDIRECTS)`.
+    if previous_len > MAX_FETCH_REDIRECTS {
+        return RedirectDecision::TooManyRedirects;
+    }
+    RedirectDecision::Follow
+}
+
+fn https_only_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_https_redirect(attempt.url().scheme(), attempt.previous().len()) {
+            RedirectDecision::Follow => attempt.follow(),
+            RedirectDecision::RejectNonHttps => {
+                let msg = format!(
+                    "refusing redirect to non-HTTPS scheme {:?}",
+                    attempt.url().scheme()
+                );
+                attempt.error(msg)
+            }
+            RedirectDecision::TooManyRedirects => {
+                attempt.error(format!("exceeded {MAX_FETCH_REDIRECTS} redirects"))
+            }
+        }
+    })
+}
+
+/// Compute the lowercase hex SHA-256 digest of a regular file on disk.
+pub fn sha256_file_hex(path: &Path) -> Result<String, SidecarError> {
+    let mut file = File::open(path).map_err(|source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| SidecarError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(SidecarError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    Ok(hex::encode(sha256_reader(&mut file, path)?))
+}
+
+pub(crate) fn sha256_reader<R: Read>(
+    reader: &mut R,
+    path: &Path,
+) -> Result<[u8; 32], SidecarError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; EXTRACT_CHUNK_SIZE];
+    loop {
+        let n = reader.read(&mut buf).map_err(|source| SidecarError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
 
 /// Streaming byte source returned by a [`SidecarFetcher`].
 pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, SidecarError>> + Send>>;
@@ -38,12 +128,13 @@ pub struct ReqwestSidecarFetcher {
 }
 
 impl ReqwestSidecarFetcher {
-    /// Build a fetcher with bounded redirects and conservative timeouts.
+    /// Build an HTTPS-only fetcher with bounded HTTPS-only redirects and conservative timeouts.
     pub fn new() -> Result<Self, SidecarError> {
         let client = reqwest::Client::builder()
+            .https_only(true)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .read_timeout(DEFAULT_READ_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(https_only_redirect_policy())
             .build()
             .map_err(|e| SidecarError::Fetch(format!("failed to build HTTP client: {e}")))?;
         Ok(Self { client })
@@ -81,17 +172,18 @@ impl SidecarFetcher for ReqwestSidecarFetcher {
 /// Fetch, verify, extract, and atomically install the pinned `llama-server` binary.
 ///
 /// Streams the archive to a `.part` file in `dest_dir`, verifies exact byte length
-/// and SHA-256 **before** touching any archive parser, extracts only the single
-/// named binary after rejecting path traversal across the entire archive, sets mode
-/// `0o700` on Unix, and atomically renames to `<dest_dir>/llama-server-<tag>`.
-/// Nothing is executed during fetch, and any failure removes all temporary files and
-/// leaves nothing installed.
+/// and archive SHA-256 **before** touching any archive parser, extracts only the single
+/// named binary from the same open file handle (no re-open by path between check and
+/// extraction) after rejecting path traversal across the entire archive, verifies the
+/// extracted binary's SHA-256 against `artifact.binary_sha256`, sets mode `0o700` on
+/// Unix, and atomically renames to `<dest_dir>/llama-server-<tag>`. Nothing is executed
+/// during fetch, and any failure removes all temporary files and leaves nothing installed.
 pub async fn fetch_sidecar<F: SidecarFetcher + ?Sized>(
     manifest: &SidecarManifest,
     target: &str,
     fetcher: &F,
     dest_dir: &Path,
-) -> Result<PathBuf, SidecarError> {
+) -> Result<InstalledSidecar, SidecarError> {
     manifest.validate()?;
     let artifact = manifest
         .artifact_for_target(target)
@@ -148,7 +240,6 @@ pub async fn fetch_sidecar<F: SidecarFetcher + ?Sized>(
         path: part_path.clone(),
         source,
     })?;
-    drop(part_file);
 
     let actual_digest = hasher.finalize();
     let expected_digest = hex::decode(&artifact.sha256)
@@ -160,14 +251,23 @@ pub async fn fetch_sidecar<F: SidecarFetcher + ?Sized>(
         });
     }
 
+    part_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| SidecarError::Io {
+            path: part_path.clone(),
+            source,
+        })?;
+
     let final_path = dest_dir.join(format!("llama-server-{}", manifest.llama_cpp_tag));
     let dest_dir_owned = dest_dir.to_path_buf();
     let tag_owned = manifest.llama_cpp_tag.clone();
     let part_path_owned = part_path.clone();
     let final_path_owned = final_path.clone();
+    let binary_sha256 = artifact.binary_sha256.clone();
 
     tokio::task::spawn_blocking(move || {
-        extract_and_install(
+        extract_and_install_from_file(
+            part_file,
             &part_path_owned,
             &dest_dir_owned,
             &tag_owned,
@@ -179,10 +279,15 @@ pub async fn fetch_sidecar<F: SidecarFetcher + ?Sized>(
     .await
     .map_err(|e| SidecarError::Internal(format!("extraction task failed: {e}")))??;
 
-    Ok(final_path)
+    Ok(InstalledSidecar {
+        path: final_path,
+        llama_cpp_tag: manifest.llama_cpp_tag.clone(),
+        binary_sha256,
+    })
 }
 
-fn extract_and_install(
+fn extract_and_install_from_file(
+    mut archive_file: File,
     archive_path: &Path,
     dest_dir: &Path,
     tag: &str,
@@ -190,24 +295,41 @@ fn extract_and_install(
     format: ArchiveFormat,
     final_path: &Path,
 ) -> Result<(), SidecarError> {
+    archive_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|source| SidecarError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+
     let (stage_path, mut stage_file) = create_unique_temp_file(dest_dir, tag, "stage", 0o700)?;
     let mut stage_guard = TempFileGuard::new(stage_path.clone());
 
-    match format {
-        ArchiveFormat::TarGz => {
-            extract_single_from_tar_gz(
-                archive_path,
-                &artifact.binary_path_in_archive,
-                &mut stage_file,
-            )?;
-        }
-        ArchiveFormat::Zip => {
-            extract_single_from_zip(
-                archive_path,
-                &artifact.binary_path_in_archive,
-                &mut stage_file,
-            )?;
-        }
+    let actual_binary_digest = match format {
+        ArchiveFormat::TarGz => extract_single_from_tar_gz(
+            archive_file,
+            &artifact.binary_path_in_archive,
+            &mut stage_file,
+        )?,
+        ArchiveFormat::Zip => extract_single_from_zip(
+            archive_file,
+            &artifact.binary_path_in_archive,
+            &mut stage_file,
+        )?,
+    };
+
+    let expected_binary_digest = hex::decode(&artifact.binary_sha256)
+        .map_err(|_| SidecarError::InvalidSha256(artifact.binary_sha256.clone()))?;
+    if !bool::from(
+        actual_binary_digest
+            .as_slice()
+            .ct_eq(expected_binary_digest.as_slice()),
+    ) {
+        return Err(SidecarError::BinarySha256Mismatch {
+            path: PathBuf::from(&artifact.binary_path_in_archive),
+            expected: artifact.binary_sha256.clone(),
+            actual: hex::encode(actual_binary_digest),
+        });
     }
 
     stage_file.flush().map_err(|source| SidecarError::Io {
@@ -248,18 +370,14 @@ fn extract_and_install(
 }
 
 fn extract_single_from_tar_gz(
-    archive_path: &Path,
+    file: File,
     binary_path_in_archive: &str,
     output: &mut File,
-) -> Result<(), SidecarError> {
-    let file = File::open(archive_path).map_err(|source| SidecarError::Io {
-        path: archive_path.to_path_buf(),
-        source,
-    })?;
+) -> Result<[u8; 32], SidecarError> {
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
 
-    let mut extracted = false;
+    let mut extracted_digest: Option<[u8; 32]> = None;
     let entries = archive
         .entries()
         .map_err(|e| SidecarError::Archive(format!("failed to read tar entries: {e}")))?;
@@ -291,35 +409,27 @@ fn extract_single_from_tar_gz(
                 reason: format!("expected regular file, found {entry_type:?}"),
             });
         }
-        if extracted {
+        if extracted_digest.is_some() {
             return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
         }
 
-        copy_bounded(&mut entry, output, &normalized)?;
-        extracted = true;
+        extracted_digest = Some(copy_bounded(&mut entry, output, &normalized)?);
     }
 
-    if !extracted {
-        return Err(SidecarError::MissingBinaryInArchive {
-            path: binary_path_in_archive.to_string(),
-        });
-    }
-    Ok(())
+    extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
+        path: binary_path_in_archive.to_string(),
+    })
 }
 
 fn extract_single_from_zip(
-    archive_path: &Path,
+    file: File,
     binary_path_in_archive: &str,
     output: &mut File,
-) -> Result<(), SidecarError> {
-    let file = File::open(archive_path).map_err(|source| SidecarError::Io {
-        path: archive_path.to_path_buf(),
-        source,
-    })?;
+) -> Result<[u8; 32], SidecarError> {
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| SidecarError::Archive(format!("failed to open zip archive: {e}")))?;
 
-    let mut extracted = false;
+    let mut extracted_digest: Option<[u8; 32]> = None;
     for i in 0..archive.len() {
         let mut entry = archive
             .by_index(i)
@@ -352,30 +462,27 @@ fn extract_single_from_zip(
                 reason: "expected regular file, found non-regular or symlink entry".to_string(),
             });
         }
-        if extracted {
+        if extracted_digest.is_some() {
             return Err(SidecarError::DuplicateArchiveEntry { path: normalized });
         }
 
-        copy_bounded(&mut entry, output, &normalized)?;
-        extracted = true;
+        extracted_digest = Some(copy_bounded(&mut entry, output, &normalized)?);
     }
 
-    if !extracted {
-        return Err(SidecarError::MissingBinaryInArchive {
-            path: binary_path_in_archive.to_string(),
-        });
-    }
-    Ok(())
+    extracted_digest.ok_or_else(|| SidecarError::MissingBinaryInArchive {
+        path: binary_path_in_archive.to_string(),
+    })
 }
 
 fn copy_bounded<R: Read>(
     reader: &mut R,
     output: &mut File,
     entry_path: &str,
-) -> Result<(), SidecarError> {
+) -> Result<[u8; 32], SidecarError> {
     let mut limited = reader.take(MAX_EXTRACTED_BINARY_BYTES + 1);
     let mut buf = vec![0u8; EXTRACT_CHUNK_SIZE];
     let mut total: u64 = 0;
+    let mut hasher = Sha256::new();
 
     loop {
         let n = limited.read(&mut buf).map_err(|e| {
@@ -391,6 +498,7 @@ fn copy_bounded<R: Read>(
                 reason: format!("extracted binary exceeds {MAX_EXTRACTED_BINARY_BYTES} byte limit"),
             });
         }
+        hasher.update(&buf[..n]);
         output.write_all(&buf[..n]).map_err(|e| {
             SidecarError::Archive(format!(
                 "failed writing extracted binary {entry_path:?}: {e}"
@@ -404,7 +512,10 @@ fn copy_bounded<R: Read>(
             reason: "extracted binary is empty".to_string(),
         });
     }
-    Ok(())
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
 }
 
 /// Validate an archive entry path against traversal, absolute paths, and unsafe characters.
@@ -479,7 +590,7 @@ fn create_unique_temp_file(
             rand::random::<u64>()
         ));
         let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
+        options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -640,6 +751,7 @@ mod tests {
         url_path: &str,
         archive_bytes: &[u8],
         binary_path: &str,
+        binary_bytes: &[u8],
     ) -> SidecarManifest {
         SidecarManifest {
             schema: SIDECAR_MANIFEST_SCHEMA,
@@ -651,6 +763,7 @@ mod tests {
                 sha256: hex::encode(Sha256::digest(archive_bytes)),
                 size_bytes: archive_bytes.len() as u64,
                 binary_path_in_archive: binary_path.to_string(),
+                binary_sha256: hex::encode(Sha256::digest(binary_bytes)),
             }],
         }
     }
@@ -688,19 +801,34 @@ mod tests {
         let (addr, server) = spawn_fixture_server(routes).await;
         let fetcher = LoopbackRedirectFetcher::new(addr);
 
+        let expected_binary_sha = hex::encode(Sha256::digest(binary_bytes));
+
         let dest_tar = TempDir::new().unwrap();
-        let m_tar =
-            manifest_for_archive("/dl/llama-b5000.tar.gz", &tar_gz, "build/bin/llama-server");
+        let m_tar = manifest_for_archive(
+            "/dl/llama-b5000.tar.gz",
+            &tar_gz,
+            "build/bin/llama-server",
+            binary_bytes,
+        );
         let installed_tar =
             fetch_sidecar(&m_tar, "aarch64-apple-darwin", &fetcher, dest_tar.path())
                 .await
                 .unwrap();
-        assert_eq!(installed_tar, dest_tar.path().join("llama-server-b5000"));
-        assert_eq!(std::fs::read(&installed_tar).unwrap(), binary_bytes);
+        assert_eq!(
+            installed_tar.path,
+            dest_tar.path().join("llama-server-b5000")
+        );
+        assert_eq!(installed_tar.llama_cpp_tag, "b5000");
+        assert_eq!(installed_tar.binary_sha256, expected_binary_sha);
+        assert_eq!(std::fs::read(&installed_tar.path).unwrap(), binary_bytes);
+        assert_eq!(
+            sha256_file_hex(&installed_tar.path).unwrap(),
+            expected_binary_sha
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&installed_tar)
+            let mode = std::fs::metadata(&installed_tar.path)
                 .unwrap()
                 .permissions()
                 .mode()
@@ -710,18 +838,27 @@ mod tests {
         assert_eq!(std::fs::read_dir(dest_tar.path()).unwrap().count(), 1);
 
         let dest_zip = TempDir::new().unwrap();
-        let m_zip =
-            manifest_for_archive("/dl/llama-b5000.zip", &zip_bytes, "build/bin/llama-server");
+        let m_zip = manifest_for_archive(
+            "/dl/llama-b5000.zip",
+            &zip_bytes,
+            "build/bin/llama-server",
+            binary_bytes,
+        );
         let installed_zip =
             fetch_sidecar(&m_zip, "aarch64-apple-darwin", &fetcher, dest_zip.path())
                 .await
                 .unwrap();
-        assert_eq!(installed_zip, dest_zip.path().join("llama-server-b5000"));
-        assert_eq!(std::fs::read(&installed_zip).unwrap(), binary_bytes);
+        assert_eq!(
+            installed_zip.path,
+            dest_zip.path().join("llama-server-b5000")
+        );
+        assert_eq!(installed_zip.llama_cpp_tag, "b5000");
+        assert_eq!(installed_zip.binary_sha256, expected_binary_sha);
+        assert_eq!(std::fs::read(&installed_zip.path).unwrap(), binary_bytes);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&installed_zip)
+            let mode = std::fs::metadata(&installed_zip.path)
                 .unwrap()
                 .permissions()
                 .mode()
@@ -735,7 +872,9 @@ mod tests {
 
     #[tokio::test]
     async fn fetch_sidecar_fails_closed_on_tampered_hash_and_wrong_size() {
-        let tar_gz = build_tar_gz(&[("llama-server", tar::EntryType::Regular, b"binary-bytes")]);
+        let bin = b"binary-bytes";
+        let tar_gz = build_tar_gz(&[("llama-server", tar::EntryType::Regular, bin)]);
+        let zip_bytes = build_zip(&[("llama-server", bin, Some(0o100_755))]);
         let mut tampered = tar_gz.clone();
         tampered[0] ^= 0xff;
         let truncated = tar_gz[..tar_gz.len() - 1].to_vec();
@@ -746,28 +885,58 @@ mod tests {
         routes.insert("/dl/tampered.tar.gz".to_string(), tampered);
         routes.insert("/dl/truncated.tar.gz".to_string(), truncated);
         routes.insert("/dl/oversized.tar.gz".to_string(), oversized);
+        routes.insert("/dl/good.tar.gz".to_string(), tar_gz.clone());
+        routes.insert("/dl/good.zip".to_string(), zip_bytes.clone());
         let (addr, server) = spawn_fixture_server(routes).await;
         let fetcher = LoopbackRedirectFetcher::new(addr);
 
         let dest = TempDir::new().unwrap();
-        let m_tampered = manifest_for_archive("/dl/tampered.tar.gz", &tar_gz, "llama-server");
+        let m_tampered = manifest_for_archive("/dl/tampered.tar.gz", &tar_gz, "llama-server", bin);
         assert!(matches!(
             fetch_sidecar(&m_tampered, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::Sha256Mismatch { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m_trunc = manifest_for_archive("/dl/truncated.tar.gz", &tar_gz, "llama-server");
+        let m_trunc = manifest_for_archive("/dl/truncated.tar.gz", &tar_gz, "llama-server", bin);
         assert!(matches!(
             fetch_sidecar(&m_trunc, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::SizeMismatch { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m_over = manifest_for_archive("/dl/oversized.tar.gz", &tar_gz, "llama-server");
+        let m_over = manifest_for_archive("/dl/oversized.tar.gz", &tar_gz, "llama-server", bin);
         assert!(matches!(
             fetch_sidecar(&m_over, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::SizeMismatch { .. })
+        ));
+        assert_dir_empty(dest.path());
+
+        let m_wrong_bin_tar =
+            manifest_for_archive("/dl/good.tar.gz", &tar_gz, "llama-server", b"wrong-binary");
+        assert!(matches!(
+            fetch_sidecar(
+                &m_wrong_bin_tar,
+                "aarch64-apple-darwin",
+                &fetcher,
+                dest.path()
+            )
+            .await,
+            Err(SidecarError::BinarySha256Mismatch { .. })
+        ));
+        assert_dir_empty(dest.path());
+
+        let m_wrong_bin_zip =
+            manifest_for_archive("/dl/good.zip", &zip_bytes, "llama-server", b"wrong-binary");
+        assert!(matches!(
+            fetch_sidecar(
+                &m_wrong_bin_zip,
+                "aarch64-apple-darwin",
+                &fetcher,
+                dest.path()
+            )
+            .await,
+            Err(SidecarError::BinarySha256Mismatch { .. })
         ));
         assert_dir_empty(dest.path());
 
@@ -810,56 +979,61 @@ mod tests {
         let fetcher = LoopbackRedirectFetcher::new(addr);
         let dest = TempDir::new().unwrap();
 
-        let m = manifest_for_archive("/dl/tar-trav.tar.gz", &tar_traversal, "llama-server");
+        let m = manifest_for_archive("/dl/tar-trav.tar.gz", &tar_traversal, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::ArchivePathTraversal { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/tar-abs.tar.gz", &tar_abs, "llama-server");
+        let m = manifest_for_archive("/dl/tar-abs.tar.gz", &tar_abs, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::ArchivePathTraversal { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/tar-sym.tar.gz", &tar_symlink, "llama-server");
+        let m = manifest_for_archive("/dl/tar-sym.tar.gz", &tar_symlink, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::InvalidArchiveEntry { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/tar-dup.tar.gz", &tar_duplicate, "llama-server");
+        let m = manifest_for_archive(
+            "/dl/tar-dup.tar.gz",
+            &tar_duplicate,
+            "llama-server",
+            b"first",
+        );
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::DuplicateArchiveEntry { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/tar-miss.tar.gz", &tar_missing, "llama-server");
+        let m = manifest_for_archive("/dl/tar-miss.tar.gz", &tar_missing, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::MissingBinaryInArchive { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/zip-trav.zip", &zip_traversal, "llama-server");
+        let m = manifest_for_archive("/dl/zip-trav.zip", &zip_traversal, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::ArchivePathTraversal { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/zip-sym.zip", &zip_symlink, "llama-server");
+        let m = manifest_for_archive("/dl/zip-sym.zip", &zip_symlink, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::InvalidArchiveEntry { .. })
         ));
         assert_dir_empty(dest.path());
 
-        let m = manifest_for_archive("/dl/zip-miss.zip", &zip_missing, "llama-server");
+        let m = manifest_for_archive("/dl/zip-miss.zip", &zip_missing, "llama-server", b"ok");
         assert!(matches!(
             fetch_sidecar(&m, "aarch64-apple-darwin", &fetcher, dest.path()).await,
             Err(SidecarError::MissingBinaryInArchive { .. })
@@ -871,6 +1045,127 @@ mod tests {
             Err(SidecarError::TargetNotFound { .. })
         ));
         assert_dir_empty(dest.path());
+
+        server.abort();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_uses_open_handle_not_path_after_hash() {
+        let original_bin = b"#!/bin/sh\necho original-verified-binary\n";
+        let tampered_bin = b"#!/bin/sh\necho tampered-after-hash\n";
+        let cases = [
+            (
+                ArchiveFormat::TarGz,
+                "/dl/a.tar.gz",
+                build_tar_gz(&[("llama-server", tar::EntryType::Regular, original_bin)]),
+                build_tar_gz(&[("llama-server", tar::EntryType::Regular, tampered_bin)]),
+            ),
+            (
+                ArchiveFormat::Zip,
+                "/dl/a.zip",
+                build_zip(&[("llama-server", original_bin, Some(0o100_755))]),
+                build_zip(&[("llama-server", tampered_bin, Some(0o100_755))]),
+            ),
+        ];
+
+        for (format, url_path, original_archive, tampered_archive) in cases {
+            let dest = TempDir::new().unwrap();
+            let manifest =
+                manifest_for_archive(url_path, &original_archive, "llama-server", original_bin);
+            let artifact = &manifest.artifacts[0];
+
+            let (part_path, mut part_file) =
+                create_unique_temp_file(dest.path(), "b5000", "part", 0o600).unwrap();
+            part_file.write_all(&original_archive).unwrap();
+            part_file.flush().unwrap();
+            part_file.seek(SeekFrom::Start(0)).unwrap();
+
+            // Replace the directory entry at `part_path` with a new inode containing a
+            // different archive while keeping `part_file` open on the verified inode.
+            std::fs::remove_file(&part_path).unwrap();
+            std::fs::write(&part_path, &tampered_archive).unwrap();
+
+            let final_path = dest.path().join("llama-server-b5000");
+            extract_and_install_from_file(
+                part_file,
+                &part_path,
+                dest.path(),
+                "b5000",
+                artifact,
+                format,
+                &final_path,
+            )
+            .unwrap();
+
+            assert_eq!(std::fs::read(&final_path).unwrap(), original_bin);
+        }
+    }
+
+    #[test]
+    fn https_redirect_policy_enforces_scheme_and_hop_cap() {
+        for hops in 1..=MAX_FETCH_REDIRECTS {
+            assert_eq!(
+                evaluate_https_redirect("https", hops),
+                RedirectDecision::Follow
+            );
+        }
+        assert_eq!(
+            evaluate_https_redirect("https", MAX_FETCH_REDIRECTS + 1),
+            RedirectDecision::TooManyRedirects
+        );
+        for scheme in ["http", "file", "ftp", "data", ""] {
+            assert_eq!(
+                evaluate_https_redirect(scheme, 1),
+                RedirectDecision::RejectNonHttps
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn production_fetcher_enforces_https_only_and_rejects_http_redirects() {
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/target")],
+                    )
+                }),
+            )
+            .route(
+                "/target",
+                get(|| async { (StatusCode::OK, b"secret".as_slice()) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let prod_fetcher = ReqwestSidecarFetcher::new().unwrap();
+        let direct_http = format!("http://{addr}/target");
+        assert!(
+            matches!(
+                prod_fetcher.fetch(&direct_http).await,
+                Err(SidecarError::Fetch(_))
+            ),
+            "production fetcher must reject plain http:// URLs"
+        );
+
+        let redirect_client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(https_only_redirect_policy())
+            .build()
+            .unwrap();
+        let redirect_fetcher = ReqwestSidecarFetcher::with_client(redirect_client);
+        let redirect_url = format!("http://{addr}/redirect");
+        let err = redirect_fetcher.fetch(&redirect_url).await.err().unwrap();
+        assert!(
+            matches!(err, SidecarError::Fetch(ref msg) if msg.contains("non-HTTPS") || msg.contains("redirect")),
+            "expected redirect policy to reject http:// hop, got {err:?}"
+        );
 
         server.abort();
     }

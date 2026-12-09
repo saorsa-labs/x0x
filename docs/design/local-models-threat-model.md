@@ -25,9 +25,10 @@ Six trust boundaries govern this design:
 
 - **Threat:** Upstream compromise, tag moving, or local tampering swaps `llama-server` for malicious code, or a C++ memory bug takes down `x0xd`.
 - **Controls:**
-  - `x0xd` fetches a pinned `llama-server` release binary and verifies its SHA-256 against an ML-DSA-65 signed Saorsa manifest before execution.
+  - `x0xd` fetches a pinned `llama-server` release archive over HTTPS-only transport (rejecting any non-HTTPS redirect hop), verifies the archive SHA-256 against an ML-DSA-65 signed Saorsa manifest, extracts the single pinned binary from the same open file handle, and verifies the extracted binary's SHA-256 against the signed manifest's `binary_sha256` before installation.
+  - Before every run (initial start and each crash restart), the supervisor re-hashes the installed executable from an open file handle using constant-time comparison against the manifest's `binary_sha256` and refuses to spawn on mismatch. Because macOS lacks `fexecve(2)`, a narrow residual TOCTOU window remains between open+hash and `execve(path)`, mitigated by keeping the installed binary inside the daemon-owned `0700` directory.
   - `x0xd` never auto-follows upstream tags. Sidecar versions upgrade separately from `x0xd`.
-  - Any hash or signature mismatch fails closed and refuses to start the binary.
+  - Any hash or signature mismatch fails closed and refuses to start or restart the binary.
   - `x0xd` never links `llama.cpp` or loads model weights in-process. A sidecar segfault or OOM kills only the child; `x0xd` reclaims orphans and reports a clean error (`fae` ADR-010).
   - The sidecar is off by default and runs only as a child process started and stopped by `x0xd` (never a separate service, listener daemon of ours, LaunchAgent, or autostart entry, D2). When `fae`'s shared per-machine router is already running, `x0xd` reuses it instead of spawning a second router.
   - Optional ML-DSA-87 or SLH-DSA co-signatures on release manifests are **pending decision D10**. Hybrid X25519MLKEM768 on external HTTPS downloads is **pending decision D11**; integrity still relies on ML-DSA-65 signed manifests regardless of D11.
