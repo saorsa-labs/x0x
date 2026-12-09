@@ -1052,6 +1052,29 @@ pub(crate) fn millis_since(start: Instant) -> u64 {
 /// builds its message from this constant.
 pub(crate) const RECIPIENT_PAIRING_DENIED: &str = "recipient pairing denied";
 
+/// Classification of why a direct-message send timed out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeoutReason {
+    NoLivePath,
+    AdvertExpired,
+    AckTimeout,
+    Deadline,
+}
+
+impl TimeoutReason {
+    /// Stable wire/diagnostic string for this timeout reason.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoLivePath => "no_live_path",
+            Self::AdvertExpired => "advert_expired",
+            Self::AckTimeout => "ack_timeout",
+            Self::Deadline => "deadline",
+        }
+    }
+}
+
 /// Errors surfaced by the gossip DM path. See design doc §"Error model".
 #[derive(Debug, thiserror::Error)]
 pub enum DmError {
@@ -1130,7 +1153,12 @@ pub enum DmError {
     /// MAY or may not have been delivered; the sender cannot distinguish.
     /// Safe to retry (recipient dedupes on `request_id`).
     #[error("timed out after {retries} retries over {elapsed:?}")]
-    Timeout { retries: u8, elapsed: Duration },
+    Timeout {
+        retries: u8,
+        elapsed: Duration,
+        reason: TimeoutReason,
+        stages: Option<DurableSendStages>,
+    },
 
     /// Presence/identity data says the peer is probably offline before we
     /// start a transport attempt.
@@ -4050,6 +4078,8 @@ mod tests {
         let err = DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(16),
+            reason: TimeoutReason::AckTimeout,
+            stages: None,
         };
         assert_eq!(err.to_string(), "timed out after 1 retries over 16s");
     }

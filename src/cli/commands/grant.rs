@@ -391,7 +391,7 @@ mod tests {
             ("grant data put", "/grants/data/:agent/:group/:store/:key"),
             ("grant data rm", "/grants/data/:agent/:group/:store/:key"),
         ] {
-            let ep = crate::api::find_by_cli_name(cli).expect("registered");
+            let ep = x0x_api::api::find_by_cli_name(cli).expect("registered");
             assert_eq!(ep.path, path, "{cli}");
         }
     }

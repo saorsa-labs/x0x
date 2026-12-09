@@ -67,7 +67,7 @@
 //! ```
 
 use crate::connectivity::ObservedOrigin;
-use crate::dm::{DmPath, DurableSendStages};
+use crate::dm::{DmError, DmPath, DurableSendStages, TimeoutReason};
 use crate::error::{NetworkError, NetworkResult};
 use crate::identity::{AgentId, MachineId};
 use crate::trust::TrustDecision;
@@ -1071,6 +1071,89 @@ pub struct DmPeerDiagnostics {
     pub observed_origin: Option<ObservedOrigin>,
 }
 
+/// Maximum number of per-recipient durable send diagnostic records retained.
+pub const MAX_DURABLE_SEND_RECORDS: usize = 32;
+
+/// Per-recipient durable send diagnostic record exported on `/diagnostics/dm`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableSendRecord {
+    pub recipient: String,
+    pub outcome: String,
+    pub stages: DurableSendStages,
+}
+
+impl DurableSendRecord {
+    /// JSON object exported on `/diagnostics/dm`.
+    #[must_use]
+    pub fn to_export_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "recipient": self.recipient,
+            "outcome": self.outcome,
+            "strict_gate_ms": self.stages.strict_gate_ms,
+            "publish_ms": self.stages.publish_ms,
+            "ack_wait_ms": self.stages.ack_wait_ms,
+            "elapsed_ms": self.stages.elapsed_ms,
+            "budget_stage": self.stages.budget_stage(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DurableSendOutcome {
+    Ok,
+    Timeout(TimeoutReason),
+    Refused(&'static str),
+    Error(&'static str),
+}
+
+impl DurableSendOutcome {
+    pub(crate) fn from_dm_error(err: &DmError) -> Self {
+        match err {
+            DmError::Timeout { reason, .. } => Self::Timeout(*reason),
+            DmError::RecipientKeyUnavailable(_) => Self::Refused("404:recipient_key_unavailable"),
+            DmError::AckSemanticsUnavailable(_) => {
+                Self::Refused("409:recipient_ack_semantics_unavailable")
+            }
+            DmError::IdempotencyConflict(_) => Self::Refused("409:idempotency_conflict"),
+            DmError::RecipientUpgradeRequired { .. } => {
+                Self::Refused("409:recipient_upgrade_required")
+            }
+            DmError::RecipientCapabilityPending { .. } => {
+                Self::Refused("409:recipient_capability_pending")
+            }
+            DmError::RecipientCapabilityUnavailable { .. } => {
+                Self::Refused("409:recipient_capability_unavailable")
+            }
+            DmError::RecipientKeyInvalid(_) => Self::Refused("409:recipient_key_invalid"),
+            DmError::RecipientRejected { .. } => Self::Refused("403:recipient_rejected"),
+            DmError::RecipientPairingDenied { .. } => Self::Refused("403:recipient_pairing_denied"),
+            DmError::RecipientMachineRevoked { .. } => {
+                Self::Refused("403:recipient_machine_revoked")
+            }
+            DmError::PayloadTooLarge { .. } => Self::Refused("413:payload_too_large"),
+            DmError::RecipientUndiscovered(_) => Self::Error("recipient_undiscovered"),
+            DmError::PeerLikelyOffline { .. } => Self::Error("peer_likely_offline"),
+            DmError::PeerDisconnected { .. } => Self::Error("peer_disconnected"),
+            DmError::ReceiverBackpressured { .. } => Self::Error("receiver_backpressured"),
+            DmError::LocalGossipUnavailable(_) => Self::Error("local_gossip_unavailable"),
+            DmError::EnvelopeConstruction(_) => Self::Error("envelope_construction"),
+            DmError::NoConnectivity(_) => Self::Error("no_connectivity"),
+            DmError::PublishFailed(_) => Self::Error("publish_failed"),
+            DmError::NoRelayCandidate => Self::Error("no_relay_candidate"),
+            DmError::RelayBuildFailed(_) => Self::Error("relay_build_failed"),
+        }
+    }
+
+    fn into_code(self) -> String {
+        match self {
+            Self::Ok => "ok".to_string(),
+            Self::Timeout(reason) => format!("timeout:{}", reason.as_str()),
+            Self::Refused(code) => format!("refusal:{code}"),
+            Self::Error(code) => format!("error:{code}"),
+        }
+    }
+}
+
 /// Snapshot of the direct-message diagnostics surface.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct DmDiagnosticsSnapshot {
@@ -1078,9 +1161,12 @@ pub struct DmDiagnosticsSnapshot {
     pub per_peer: BTreeMap<String, DmPeerDiagnostics>,
     pub subscriber_count: usize,
     pub subscriber_capacity: usize,
-    /// #336 phase 1: last durable gossip-inbox send's named stage timers.
+    /// Most recent strict durable send on this daemon with recipient and outcome.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_durable_send: Option<DurableSendStages>,
+    pub last_durable_send: Option<DurableSendRecord>,
+    /// Bounded per-recipient record of recent strict durable sends.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub durable_sends: Vec<DurableSendRecord>,
     /// #336 phase 1: last durable (v2) ACK publish duration on this daemon.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ack_publish_ms: Option<u64>,
@@ -1134,8 +1220,7 @@ pub struct DirectMessaging {
     /// Internal receiver (owned by the processing task).
     internal_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<DirectMessage>>>,
 
-    /// #336 phase 1: last durable send's named stage timers.
-    last_durable_send: Mutex<Option<DurableSendStages>>,
+    durable_sends: Mutex<VecDeque<DurableSendRecord>>,
 
     /// #336 phase 1: last durable ACK publish duration (receiver side).
     last_ack_publish_ms: Mutex<Option<u64>>,
@@ -1208,7 +1293,7 @@ impl DirectMessaging {
             raw_quic_ack_race_test_hook: Arc::new(Mutex::new(None)),
             internal_tx,
             internal_rx: Arc::new(tokio::sync::Mutex::new(internal_rx)),
-            last_durable_send: Mutex::new(None),
+            durable_sends: Mutex::new(VecDeque::new()),
             last_ack_publish_ms: Mutex::new(None),
         }
     }
@@ -1448,6 +1533,20 @@ impl DirectMessaging {
                 0
             }
         }
+    }
+
+    pub(crate) fn recent_outbound_dm_agents(&self, min_ts_ms: u64) -> HashMap<AgentId, u64> {
+        let Ok(guard) = self.peer_diagnostics.lock() else {
+            return HashMap::new();
+        };
+        guard
+            .iter()
+            .filter_map(|(&agent_id, peer)| {
+                peer.last_send_at_ms
+                    .filter(|&ts| ts >= min_ts_ms)
+                    .map(|ts| (agent_id, ts))
+            })
+            .collect()
     }
 
     /// Record that a logical outgoing DM was accepted for sending.
@@ -1715,10 +1814,26 @@ impl DirectMessaging {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// #336 phase 1: remember the named stages of the last durable send.
-    pub(crate) fn record_durable_send_stages(&self, stages: DurableSendStages) {
-        match self.last_durable_send.lock() {
-            Ok(mut guard) => *guard = Some(stages),
+    pub(crate) fn record_durable_send(
+        &self,
+        recipient: AgentId,
+        outcome: DurableSendOutcome,
+        stages: DurableSendStages,
+    ) {
+        let recipient_hex = hex::encode(recipient.as_bytes());
+        let record = DurableSendRecord {
+            recipient: recipient_hex.clone(),
+            outcome: outcome.into_code(),
+            stages,
+        };
+        match self.durable_sends.lock() {
+            Ok(mut guard) => {
+                guard.retain(|entry| entry.recipient != recipient_hex);
+                guard.push_back(record);
+                while guard.len() > MAX_DURABLE_SEND_RECORDS {
+                    guard.pop_front();
+                }
+            }
             Err(e) => {
                 tracing::error!("durable send stage diagnostics poisoned: {e}");
             }
@@ -1896,11 +2011,15 @@ impl DirectMessaging {
             }
         };
 
-        let last_durable_send = match self.last_durable_send.lock() {
-            Ok(guard) => *guard,
+        let (durable_sends, last_durable_send) = match self.durable_sends.lock() {
+            Ok(guard) => {
+                let list: Vec<DurableSendRecord> = guard.iter().cloned().collect();
+                let last = list.last().cloned();
+                (list, last)
+            }
             Err(e) => {
                 tracing::error!("durable send stage diagnostics poisoned: {e}");
-                None
+                (Vec::new(), None)
             }
         };
         let last_ack_publish_ms = match self.last_ack_publish_ms.lock() {
@@ -1917,6 +2036,7 @@ impl DirectMessaging {
             subscriber_count: self.subscriber_count(),
             subscriber_capacity: self.subscriber_capacity,
             last_durable_send,
+            durable_sends,
             last_ack_publish_ms,
         }
     }
@@ -2269,20 +2389,30 @@ mod tests {
     #[test]
     fn diagnostics_snapshot_includes_last_durable_send_stages() {
         let dm = DirectMessaging::new();
+        let recipient = AgentId([0x44; 32]);
         let stages = DurableSendStages {
             strict_gate_ms: 10,
             publish_ms: 20,
             ack_wait_ms: 30,
             elapsed_ms: 60,
         };
-        dm.record_durable_send_stages(stages);
+        dm.record_durable_send(recipient, DurableSendOutcome::Ok, stages);
         dm.record_ack_publish_ms(7);
         let snap = dm.diagnostics_snapshot();
-        assert_eq!(snap.last_durable_send, Some(stages));
+        let expected = DurableSendRecord {
+            recipient: hex::encode(recipient.as_bytes()),
+            outcome: "ok".to_string(),
+            stages,
+        };
+        assert_eq!(snap.last_durable_send, Some(expected.clone()));
+        assert_eq!(snap.durable_sends, vec![expected]);
         assert_eq!(snap.last_ack_publish_ms, Some(7));
         assert_eq!(snap.stats.ack_publish_route_failed, 0);
         assert_eq!(
-            snap.last_durable_send.expect("recorded").budget_stage(),
+            snap.last_durable_send
+                .expect("recorded")
+                .stages
+                .budget_stage(),
             "ack_wait_ms"
         );
 
@@ -2294,6 +2424,85 @@ mod tests {
             Some(7),
             "route-failed must not clear last_ack_publish_ms; gates compare the two"
         );
+    }
+
+    #[test]
+    fn per_recipient_durable_send_records_stay_bounded_and_separate_refusals() {
+        let dm = DirectMessaging::new();
+        let total = MAX_DURABLE_SEND_RECORDS + 8;
+        for i in 0..total {
+            let mut id = [0u8; 32];
+            id[0] = u8::try_from(i).expect("index fits u8");
+            let stages = DurableSendStages {
+                strict_gate_ms: i as u64,
+                publish_ms: 10,
+                ack_wait_ms: 20,
+                elapsed_ms: i as u64 + 30,
+            };
+            let outcome = if i % 2 == 0 {
+                DurableSendOutcome::Timeout(TimeoutReason::NoLivePath)
+            } else {
+                DurableSendOutcome::Ok
+            };
+            dm.record_durable_send(AgentId(id), outcome, stages);
+        }
+
+        let snap = dm.diagnostics_snapshot();
+        assert_eq!(snap.durable_sends.len(), MAX_DURABLE_SEND_RECORDS);
+        let first_retained = {
+            let mut id = [0u8; 32];
+            id[0] = 8;
+            hex::encode(id)
+        };
+        let newest = {
+            let mut id = [0u8; 32];
+            id[0] = u8::try_from(total - 1).expect("index fits u8");
+            hex::encode(id)
+        };
+        assert_eq!(
+            snap.durable_sends.first().unwrap().recipient,
+            first_retained
+        );
+        assert_eq!(snap.durable_sends.last().unwrap().recipient, newest);
+        assert_eq!(snap.last_durable_send.as_ref().unwrap().recipient, newest);
+        assert_eq!(snap.last_durable_send.as_ref().unwrap().outcome, "ok");
+
+        let mut refused_id = [0u8; 32];
+        refused_id[0] = 10;
+        let refused_stages = DurableSendStages {
+            strict_gate_ms: 3001,
+            publish_ms: 0,
+            ack_wait_ms: 0,
+            elapsed_ms: 3001,
+        };
+        dm.record_durable_send(
+            AgentId(refused_id),
+            DurableSendOutcome::Refused("409:recipient_ack_semantics_unavailable"),
+            refused_stages,
+        );
+        let after = dm.diagnostics_snapshot();
+        assert_eq!(after.durable_sends.len(), MAX_DURABLE_SEND_RECORDS);
+        let refused_hex = hex::encode(refused_id);
+        assert_eq!(
+            after
+                .durable_sends
+                .iter()
+                .filter(|r| r.recipient == refused_hex)
+                .count(),
+            1
+        );
+        let last = after.last_durable_send.expect("last recorded");
+        assert_eq!(last.recipient, refused_hex);
+        assert_eq!(
+            last.outcome,
+            "refusal:409:recipient_ack_semantics_unavailable"
+        );
+        assert_eq!(last.stages, refused_stages);
+        assert_eq!(
+            last.to_export_json()["outcome"],
+            "refusal:409:recipient_ack_semantics_unavailable"
+        );
+        assert_eq!(last.to_export_json()["recipient"], refused_hex);
     }
 
     #[test]

@@ -1073,6 +1073,7 @@ async fn serve_with_options_inner(
     let connect_diagnostics = Arc::new(x0x::connect::ConnectDiagnostics::new(
         connect_policy.summary(),
     ));
+    connect_diagnostics.attach_reconnector(agent.reconnect_diagnostics());
     let forward_service = if connect_policy.enabled() {
         let fs = match x0x::forward::ForwardService::new(
             Arc::clone(&agent),
@@ -2417,7 +2418,6 @@ async fn serve_with_options_inner(
     {
         let auto_promote_enabled = config.network.auto_promote_public;
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
-        let explicit_upload_cap = config.network.max_upload_mbps.is_some();
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
         let loopback_auto_promote = bind_address.ip().is_loopback()
@@ -2457,9 +2457,9 @@ async fn serve_with_options_inner(
                     _ = shutdown_rx.changed() => break,
                     _ = ticker.tick() => {}
                 }
-                if promote_state.agent.pubsub().is_none() {
+                let Some(pubsub) = promote_state.agent.pubsub() else {
                     continue;
-                }
+                };
                 let Some(network) = promote_state.agent.network() else {
                     continue;
                 };
@@ -2472,39 +2472,22 @@ async fn serve_with_options_inner(
                         .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global)))
                     || (loopback_auto_promote && ns.connected_peers > 0);
                 let transition = tracker.tick(is_global_direct);
+                if !pubsub
+                    .apply_auto_promote_transition(
+                        transition,
+                        auto_promote_enabled,
+                        explicit_relay_service,
+                        explicit_upload_mbps,
+                    )
+                    .await
+                {
+                    continue;
+                }
                 match transition {
                     x0x::gossip::AutoPromoteTransition::Promote => {
-                        if let Some(pubsub) = promote_state.agent.pubsub() {
-                            pubsub
-                                .set_participation(
-                                    x0x::gossip::ParticipationMode::Full,
-                                    "auto_promoted_public",
-                                )
-                                .await;
-                            pubsub.set_auto_promote_state(auto_promote_enabled, true);
-                        }
-                        if !explicit_upload_cap {
-                            network.upload_cap().set_enforcement_bypass(true);
-                        }
-                        let community_quota =
-                            x0x::network::compute_community_relay_quota(explicit_upload_mbps);
-                        if x0x::network::should_auto_enable_community_relay(
-                            explicit_relay_service,
-                            auto_promote_enabled,
-                            true,
-                            community_quota,
-                        ) && !network
-                            .set_relay_service_enabled_with_quota(true, community_quota)
-                            .await
-                        {
-                            tracing::warn!(
-                                target: "x0x::auto_promote",
-                                "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
-                            );
-                        }
                         tracing::info!(
                             target: "x0x::auto_promote",
-                            "auto-promoted Leaf → Full (sustained global direct reachability)"
+                            "auto-promoted to bounded relay duty, gossip stays Leaf (sustained global direct reachability)"
                         );
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,
@@ -2528,29 +2511,9 @@ async fn serve_with_options_inner(
                         }
                     }
                     x0x::gossip::AutoPromoteTransition::Demote => {
-                        if let Some(pubsub) = promote_state.agent.pubsub() {
-                            pubsub
-                                .set_participation(
-                                    x0x::gossip::ParticipationMode::Leaf,
-                                    "default_leaf",
-                                )
-                                .await;
-                            pubsub.set_auto_promote_state(auto_promote_enabled, false);
-                        }
-                        if !explicit_upload_cap {
-                            network.upload_cap().set_enforcement_bypass(false);
-                        }
-                        if explicit_relay_service.is_none()
-                            && !network.set_relay_service_enabled(false).await
-                        {
-                            tracing::warn!(
-                                target: "x0x::auto_promote",
-                                "auto-demotion could not disable community MASQUE relay (QUIC node unavailable)"
-                            );
-                        }
                         tracing::info!(
                             target: "x0x::auto_promote",
-                            "auto-demoted Full → Leaf (lost global direct reachability)"
+                            "auto-demoted from bounded relay duty (lost global direct reachability)"
                         );
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,

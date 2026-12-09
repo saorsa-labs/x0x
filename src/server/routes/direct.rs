@@ -706,27 +706,31 @@ pub(in crate::server) async fn direct_send(
             );
             (StatusCode::OK, Json(body))
         }
-        Err(e) => {
-            let (status, err_kind) = dm_error_status_code(&e);
-            tracing::error!("direct_send failed ({err_kind}): {e}");
-            let snap = state.agent.direct_messaging().diagnostics_snapshot();
-            let timeout_stages = matches!(e, x0x::dm::DmError::Timeout { .. })
-                .then_some(snap.last_durable_send)
-                .flatten();
-            let mut body = dm_error_body(err_kind, &e, timeout_stages);
-            if matches!(e, x0x::dm::DmError::Timeout { .. }) {
-                attach_recipient_ack_diagnostics(
-                    &mut body,
-                    snap.last_ack_publish_ms,
-                    snap.stats.ack_publish_route_failed,
-                );
-                if durable {
-                    attach_ack_unknown(&mut body, req.logical_id.as_deref());
-                }
-            }
-            (status, Json(body))
+        Err(e) => direct_send_error_response(&state, &e, durable, req.logical_id.as_deref()),
+    }
+}
+
+fn direct_send_error_response(
+    state: &AppState,
+    e: &x0x::dm::DmError,
+    durable: bool,
+    logical_id: Option<&str>,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let (status, err_kind) = dm_error_status_code(e);
+    tracing::error!("direct_send failed ({err_kind}): {e}");
+    let mut body = dm_error_body(err_kind, e);
+    if matches!(e, x0x::dm::DmError::Timeout { .. }) {
+        let snap = state.agent.direct_messaging().diagnostics_snapshot();
+        attach_recipient_ack_diagnostics(
+            &mut body,
+            snap.last_ack_publish_ms,
+            snap.stats.ack_publish_route_failed,
+        );
+        if durable {
+            attach_ack_unknown(&mut body, logical_id);
         }
     }
+    (status, Json(body))
 }
 
 /// The HTTP status and stable error code `/direct/send` answers for a
@@ -1010,22 +1014,21 @@ async fn cancel_queued_send(
     }
 }
 
-fn dm_error_body(
-    err_kind: &str,
-    e: &x0x::dm::DmError,
-    timeout_stages: Option<x0x::dm::DurableSendStages>,
-) -> serde_json::Value {
+fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
     let mut body = serde_json::json!({
         "ok": false,
         "error": err_kind,
         "detail": e.to_string(),
     });
-    if let Some(stages) = timeout_stages {
-        body["strict_gate_ms"] = serde_json::json!(stages.strict_gate_ms);
-        body["publish_ms"] = serde_json::json!(stages.publish_ms);
-        body["ack_wait_ms"] = serde_json::json!(stages.ack_wait_ms);
-        body["elapsed_ms"] = serde_json::json!(stages.elapsed_ms);
-        body["budget_stage"] = serde_json::json!(stages.budget_stage());
+    if let x0x::dm::DmError::Timeout { reason, stages, .. } = e {
+        body["reason"] = serde_json::json!(reason.as_str());
+        if let Some(stages) = stages {
+            body["strict_gate_ms"] = serde_json::json!(stages.strict_gate_ms);
+            body["publish_ms"] = serde_json::json!(stages.publish_ms);
+            body["ack_wait_ms"] = serde_json::json!(stages.ack_wait_ms);
+            body["elapsed_ms"] = serde_json::json!(stages.elapsed_ms);
+            body["budget_stage"] = serde_json::json!(stages.budget_stage());
+        }
     }
     body
 }
@@ -1327,10 +1330,13 @@ mod tests {
         let err = x0x::dm::DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(16),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: Some(stages),
         };
-        let mut body = dm_error_body("timeout", &err, Some(stages));
+        let mut body = dm_error_body("timeout", &err);
         assert_eq!(body["ok"], false);
         assert_eq!(body["error"], "timeout");
+        assert_eq!(body["reason"], "ack_timeout");
         assert_eq!(
             body["detail"], "timed out after 1 retries over 16s",
             "detail must stay the existing Display contract"
@@ -1347,10 +1353,13 @@ mod tests {
         let bare = x0x::dm::DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(16),
+            reason: x0x::dm::TimeoutReason::Deadline,
+            stages: None,
         };
-        let bare_body = dm_error_body("timeout", &bare, None);
+        let bare_body = dm_error_body("timeout", &bare);
         assert!(bare_body.get("strict_gate_ms").is_none());
         assert_eq!(bare_body["error"], "timeout");
+        assert_eq!(bare_body["reason"], "deadline");
     }
 
     #[test]
@@ -1363,8 +1372,10 @@ mod tests {
         let err = x0x::dm::DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(16),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: None,
         };
-        let mut timeout = dm_error_body("timeout", &err, None);
+        let mut timeout = dm_error_body("timeout", &err);
         attach_recipient_ack_diagnostics(&mut timeout, Some(7), 1);
         assert_eq!(timeout["last_ack_publish_ms"], 7);
         assert_eq!(timeout["ack_publish_route_failed"], 1);
@@ -1552,13 +1563,16 @@ mod tests {
         let err = x0x::dm::DmError::Timeout {
             retries: 1,
             elapsed: Duration::from_secs(16),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: None,
         };
-        let mut body = dm_error_body("timeout", &err, None);
+        let mut body = dm_error_body("timeout", &err);
         attach_ack_unknown(&mut body, Some("order-42"));
         assert_eq!(body["error"], "timeout");
+        assert_eq!(body["reason"], "ack_timeout");
         assert_eq!(body["outcome"], "ack_unknown");
         assert_eq!(body["logical_id"], "order-42");
-        let mut anonymous = dm_error_body("timeout", &err, None);
+        let mut anonymous = dm_error_body("timeout", &err);
         attach_ack_unknown(&mut anonymous, None);
         assert!(anonymous["logical_id"].is_null());
     }
@@ -1858,5 +1872,111 @@ mod tests {
             .await;
         assert_eq!(receipt.status, "failed");
         assert_eq!(receipt.error.as_deref(), Some("recipient_blocked"));
+    }
+
+    #[tokio::test]
+    async fn gate_refusal_409_does_not_leak_stages_into_subsequent_504_body() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+
+        let refused_peer = x0x::identity::AgentKeypair::generate()
+            .expect("refused keygen")
+            .agent_id();
+        state
+            .agent
+            .contact_store()
+            .write()
+            .await
+            .add(x0x::contacts::Contact {
+                agent_id: refused_peer,
+                trust_level: TrustLevel::Trusted,
+                label: None,
+                added_at: x0x::dm::now_unix_ms() / 1_000,
+                last_seen: None,
+                identity_type: x0x::contacts::IdentityType::Known,
+                machines: Vec::new(),
+                dm_capabilities: None,
+            });
+
+        let refusal_resp = direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Json(DirectSendRequest {
+                agent_id: hex::encode(refused_peer.as_bytes()),
+                payload: base64::engine::general_purpose::STANDARD.encode(b"refused"),
+                prefer_raw_quic_if_connected: None,
+                raw_quic_receive_ack_ms: None,
+                stop_fallback_on_raw_error: false,
+                require_gossip: false,
+                require_gossip_ack: None,
+                require_ack_ms: None,
+                require_durable_app_ack: Some(true),
+                logical_id: None,
+                deliver_until_ms: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(refusal_resp.status(), StatusCode::CONFLICT);
+        let refusal_bytes = axum::body::to_bytes(refusal_resp.into_body(), usize::MAX)
+            .await
+            .expect("read refusal body");
+        let refusal_body: serde_json::Value =
+            serde_json::from_slice(&refusal_bytes).expect("decode refusal body");
+        assert_eq!(refusal_body["error"], "recipient_ack_semantics_unavailable");
+
+        let diag_after_refusal = super::super::network::dm_diagnostics(
+            State(Arc::clone(&state)),
+            axum::extract::Query(Default::default()),
+        )
+        .await
+        .into_response();
+        let diag_bytes = axum::body::to_bytes(diag_after_refusal.into_body(), usize::MAX)
+            .await
+            .expect("read diag body");
+        let diag_json: serde_json::Value =
+            serde_json::from_slice(&diag_bytes).expect("decode diag body");
+        assert_eq!(
+            diag_json["last_durable_send"]["recipient"],
+            hex::encode(refused_peer.as_bytes())
+        );
+        assert_eq!(
+            diag_json["last_durable_send"]["outcome"],
+            "refusal:409:recipient_ack_semantics_unavailable"
+        );
+        assert_eq!(diag_json["last_durable_send"]["publish_ms"], 0);
+        assert_eq!(diag_json["last_durable_send"]["ack_wait_ms"], 0);
+
+        let timeout_stages = x0x::dm::DurableSendStages {
+            strict_gate_ms: 15,
+            publish_ms: 45,
+            ack_wait_ms: 8_000,
+            elapsed_ms: 8_060,
+        };
+        let timeout_err = x0x::dm::DmError::Timeout {
+            retries: 1,
+            elapsed: Duration::from_millis(8_060),
+            reason: x0x::dm::TimeoutReason::NoLivePath,
+            stages: Some(timeout_stages),
+        };
+        let (status, Json(timeout_body)) =
+            direct_send_error_response(&state, &timeout_err, true, Some("order-2315"));
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(timeout_body["ok"], false);
+        assert_eq!(timeout_body["error"], "timeout");
+        assert_eq!(timeout_body["reason"], "no_live_path");
+        assert_eq!(timeout_body["strict_gate_ms"], 15);
+        assert_eq!(timeout_body["publish_ms"], 45);
+        assert_eq!(timeout_body["ack_wait_ms"], 8_000);
+        assert_eq!(timeout_body["elapsed_ms"], 8_060);
+        assert_eq!(timeout_body["budget_stage"], "ack_wait_ms");
+        assert_eq!(timeout_body["outcome"], "ack_unknown");
+        assert_eq!(timeout_body["logical_id"], "order-2315");
     }
 }

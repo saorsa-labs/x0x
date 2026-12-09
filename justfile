@@ -17,7 +17,7 @@ fmt-check:
     cargo fmt --all -- --check
 
 lint:
-    cargo clippy --all-targets --all-features -- -D warnings
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
     python3 scripts/dev/test-isolated.py nextest --all-features --workspace --
@@ -76,7 +76,7 @@ build-release:
     cargo build --release --features jemalloc,profile-heap,voice
 
 doc:
-    cargo doc --all-features --no-deps
+    cargo doc --workspace --all-features --no-deps
 
 clean:
     cargo clean
@@ -166,14 +166,14 @@ coverage-clean RUN:
 
 # ── GUI coverage (API-surface, not line coverage) ─────────────────────────
 
-# Build the coverage tool and run it against src/gui/x0x-gui.html.
+# Build the coverage tool and run it against crates/x0x-gui/assets/x0x-gui.html.
 gui-coverage:
-    cargo build --release --bin gui-coverage
+    cargo build --release -p x0x-gui --bin gui-coverage
     ./target/release/gui-coverage
 
 # Same but emit JSON for CI consumption.
 gui-coverage-json:
-    cargo build --release --bin gui-coverage
+    cargo build --release -p x0x-gui --bin gui-coverage
     ./target/release/gui-coverage --json
 
 # ── Routes inspection ─────────────────────────────────────────────────────

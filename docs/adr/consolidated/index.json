@@ -12,7 +12,7 @@
       "revision": 1,
       "path": "A01-r01-purpose-and-product-limits.md",
       "title": "Purpose and Product Limits",
-      "sha256": "6f6e4ec3fcad0fa3f537811f59e931a2e263c3559766242f4068e7568c05097d"
+      "sha256": "97d6400def9b73c54d8b4473f61c0cd737f5b719ec39155b599ac25d2389d721"
     },
     {
       "id": "A02",
@@ -33,7 +33,7 @@
       "revision": 1,
       "path": "A04-r01-agent-attachment-and-inbound-events.md",
       "title": "Agent Attachment and Inbound Events",
-      "sha256": "bac07da76769eb26654502657387c4ba17de24917321cb8a158bfa244359dfbc"
+      "sha256": "93076f1f03f5e4822b62074c673693a6911772d3c57347166c28103fabaf7e68"
     },
     {
       "id": "A05",
@@ -47,7 +47,7 @@
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "324988e93c4adf03da1273853812e3730a5c7e4bde9003407de21a0bc7b89422"
+      "sha256": "78477c342a78d3fd3211301f4bdc575d14b039561e67d2ea19e740e6bba06e35"
     },
     {
       "id": "A07",
@@ -110,7 +110,7 @@
       "revision": 1,
       "path": "A15-r01-compatibility-validation-and-decision-rules.md",
       "title": "Compatibility Validation and Decision Rules",
-      "sha256": "70d67cdc709935f8cd0d2a56119dbe15be587b320fa7e73329a03ee130a68a97"
+      "sha256": "f5c07f87c7cf91f29f443e38bcf36f663982c74c48a201fc458e5d74e4ca2b61"
     }
   ]
 }

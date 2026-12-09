@@ -1334,11 +1334,12 @@ impl CommunityRelayQuotaPolicy {
 }
 
 /// Default bounded community relay quota parameters for auto-promoted public nodes.
-pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 16;
-/// Default per-session cap (256 KiB/s) for auto-promoted community relays.
-pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 256 * 1024;
-/// Default aggregate cap (~8 Mbps / 1 MB/s) when `max_upload_mbps` is unset or disabled.
-pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 1_000_000;
+pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 8;
+/// Per-session cap (62,500 B/s, a quarter of the aggregate) so at least four
+/// sessions share an auto-promoted community relay.
+pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 62_500;
+/// Aggregate relay ceiling (2 Mbit/s) for auto-promoted community relays.
+pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 250_000;
 /// Floor for positive explicit upload-cap derivations (64 KiB/s) unless the upload cap itself is smaller.
 pub const MIN_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 64 * 1024;
 /// Default idle session timeout (120 s) for auto-promoted community relays.
@@ -1346,11 +1347,11 @@ pub const DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS: u64 = 120;
 
 /// Compute bounded community MASQUE relay quotas for an auto-promoted public node.
 ///
+/// The aggregate relay budget never exceeds [`DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS`].
 /// When `max_upload_mbps` is explicitly configured to a positive finite value, the
-/// aggregate relay budget is capped at 30% of that upload ceiling (floored at
+/// budget is also capped at 30% of that upload ceiling (floored at
 /// [`MIN_COMMUNITY_RELAY_GLOBAL_BPS`] without ever exceeding the configured upload
-/// ceiling). Otherwise [`DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS`] is used. Per-session
-/// throughput is always clamped to `<= max_global_bytes_per_sec`.
+/// ceiling). Per-session throughput is always clamped to `<= max_global_bytes_per_sec`.
 #[must_use]
 pub fn compute_community_relay_quota(max_upload_mbps: Option<f64>) -> CommunityRelayQuotaPolicy {
     let max_global_bytes_per_sec = match max_upload_mbps {
@@ -1360,6 +1361,7 @@ pub fn compute_community_relay_quota(max_upload_mbps: Option<f64>) -> CommunityR
             thirty_pct
                 .max(MIN_COMMUNITY_RELAY_GLOBAL_BPS)
                 .min(total_bps)
+                .min(DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS)
         }
         _ => DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS,
     };
@@ -3199,6 +3201,7 @@ async fn disconnect_pool_candidates(
     event_sender: &broadcast::Sender<NetworkEvent>,
     connection_pool: &ConnectionPool,
     reconnect_suppressions: &Mutex<HashMap<[u8; 32], ReconnectSuppression>>,
+    last_disconnect_reasons: &Mutex<HashMap<[u8; 32], DisconnectReason>>,
     peer_ids: Vec<AntPeerId>,
     reason: &'static str,
 ) {
@@ -3209,6 +3212,9 @@ async fn disconnect_pool_candidates(
         // arm sees a non-transport reason. Without this, proactive redial
         // would immediately undo the LRU/idle eviction (review: "eviction
         // does not churn").
+        if let Ok(mut map) = last_disconnect_reasons.lock() {
+            map.insert(peer_id.0, DisconnectReason::PoolEviction);
+        }
         if let Ok(mut map) = reconnect_suppressions.lock() {
             map.insert(
                 peer_id.0,
@@ -3361,6 +3367,7 @@ pub struct NetworkNode {
     /// churning an LRU eviction, or ignoring an operator teardown. See
     /// [`DisconnectReason`] and [`NetworkNode::is_reconnect_suppressed`].
     reconnect_suppressions: Arc<Mutex<HashMap<[u8; 32], ReconnectSuppression>>>,
+    last_disconnect_reasons: Arc<Mutex<HashMap<[u8; 32], DisconnectReason>>>,
     /// Short-lived markers for connections closed intentionally by the
     /// background feeler probe so the `PeerLifecycleEvent::Closed` watcher
     /// skips proactive `schedule_reconnect` without writing a suppression
@@ -3872,6 +3879,7 @@ impl NetworkNode {
             #[cfg(test)]
             one_sided_probe_pause: Arc::new(Mutex::new(Duration::ZERO)),
             reconnect_suppressions: Arc::new(Mutex::new(HashMap::new())),
+            last_disconnect_reasons: Arc::new(Mutex::new(HashMap::new())),
             feeler_probe_closes: Arc::new(Mutex::new(HashMap::new())),
             seed_pin_rejections: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -5100,6 +5108,15 @@ impl NetworkNode {
     ///
     /// * `event` - The event to emit.
     pub fn emit_event(&self, event: NetworkEvent) {
+        match &event {
+            NetworkEvent::PeerConnected { peer_id, .. } => {
+                self.clear_last_disconnect_reason(*peer_id);
+            }
+            NetworkEvent::PeerDisconnected { peer_id, reason } => {
+                self.record_disconnect_reason(*peer_id, *reason);
+            }
+            _ => {}
+        }
         let _ = self.event_sender.send(event);
     }
 
@@ -5223,6 +5240,7 @@ impl NetworkNode {
             &self.event_sender,
             &self.connection_pool,
             self.reconnect_suppressions.as_ref(),
+            self.last_disconnect_reasons.as_ref(),
             peer_ids,
             reason,
         )
@@ -6162,8 +6180,24 @@ impl NetworkNode {
         peer_id: AntPeerId,
         addrs: Vec<SocketAddr>,
     ) -> NetworkResult<(SocketAddr, AntPeerId)> {
+        self.connect_peer_with_addrs_with_method(peer_id, addrs, false)
+            .await
+            .map(|(addr, peer, _)| (addr, peer))
+    }
+
+    pub(crate) async fn connect_peer_with_addrs_with_method(
+        &self,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+        direct_only: bool,
+    ) -> NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)> {
+        let strategy = if direct_only {
+            "peer_direct_only"
+        } else {
+            "peer_with_addrs"
+        };
         // Issue #292 invariant C: refuse pre-socket when the id is known.
-        self.dial_gated(&peer_id, "peer_with_addrs").await?;
+        self.dial_gated(&peer_id, strategy).await?;
         // #484 (code review r1 item 4): normalize v4-mapped addresses at
         // this shared boundary — verified-announcement auto-connect and
         // every other addrs caller route through here.
@@ -6172,7 +6206,7 @@ impl NetworkNode {
         let v6_count = addrs.len() - v4_count;
         tracing::debug!(
             target: "x0x::connect",
-            strategy = "peer_with_addrs",
+            strategy,
             peer_id_prefix = %hex_prefix(&peer_id.0, 4),
             addr_count = addrs.len(),
             v4_count,
@@ -6194,10 +6228,17 @@ impl NetworkNode {
 
         let start = std::time::Instant::now();
         let Some(peer_conn_res) = self
-            .dial_until_teardown(self.dial_peer_with_fallback_addrs(&node, peer_id, addrs))
+            .dial_until_teardown(async {
+                if direct_only {
+                    self.dial_peer_direct_only(&node, peer_id, addrs).await
+                } else {
+                    self.dial_peer_with_fallback_addrs(&node, peer_id, addrs)
+                        .await
+                }
+            })
             .await
         else {
-            return Err(dial_abandoned("peer_with_addrs"));
+            return Err(dial_abandoned(strategy));
         };
         let dur_ms = start.elapsed().as_millis() as u64;
 
@@ -6206,7 +6247,7 @@ impl NetworkNode {
             Err(e) => {
                 tracing::info!(
                     target: "x0x::connect",
-                    strategy = "peer_with_addrs",
+                    strategy,
                     peer_id_prefix = %hex_prefix(&peer_id.0, 4),
                     dur_ms,
                     outcome = "fail",
@@ -6222,7 +6263,7 @@ impl NetworkNode {
             _ => {
                 tracing::warn!(
                     target: "x0x::connect",
-                    strategy = "peer_with_addrs",
+                    strategy,
                     peer_id_prefix = %crate::logging::LogTransportPeerId::from(&peer_id),
                     dur_ms,
                     "connected but transport type unsupported"
@@ -6236,7 +6277,7 @@ impl NetworkNode {
         // Issue #292 invariant C: re-check the answered id after the
         // handshake and before any bookkeeping so a tombstone that landed
         // mid-dial never admits.
-        self.dial_gated_answered(&node, &peer_conn.peer_id, "peer_with_addrs")
+        self.dial_gated_answered(&node, &peer_conn.peer_id, strategy)
             .await?;
 
         // Identity gate — verify the responding peer is the one we requested
@@ -6255,7 +6296,7 @@ impl NetworkNode {
             let was_pre_existing = pre_dial_connected.contains(&peer_conn.peer_id);
             tracing::warn!(
                 target: "x0x::connect",
-                strategy = "peer_with_addrs",
+                strategy,
                 requested_prefix = %hex_prefix(&peer_id.0, 4),
                 actual_prefix = %hex_prefix(&peer_conn.peer_id.0, 4),
                 %addr,
@@ -6295,13 +6336,8 @@ impl NetworkNode {
         // internally-enriched landing on a pinned seed address is
         // refused (closed, never reusable as transport assistance)
         // exactly like an address-seam dial.
-        self.enforce_seed_pin_on_answered_id_dial(
-            &node,
-            addr,
-            &peer_conn.peer_id,
-            "peer_with_addrs",
-        )
-        .await?;
+        self.enforce_seed_pin_on_answered_id_dial(&node, addr, &peer_conn.peer_id, strategy)
+            .await?;
         // #1112 (round 11): leave source-session evidence for the frame
         // guard — id-based dials never pass the address-dial seam.
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
@@ -6328,7 +6364,7 @@ impl NetworkNode {
 
         tracing::info!(
             target: "x0x::connect",
-            strategy = "peer_with_addrs",
+            strategy,
             peer_id_prefix = %hex_prefix(&peer_id.0, 4),
             verified_prefix = %hex_prefix(&peer_conn.peer_id.0, 4),
             selected_addr = %addr,
@@ -6338,7 +6374,50 @@ impl NetworkNode {
             "peer-authenticated dial succeeded"
         );
 
-        Ok((addr, peer_conn.peer_id))
+        Ok((addr, peer_conn.peer_id, peer_conn.traversal_method))
+    }
+
+    async fn dial_peer_direct_only(
+        &self,
+        node: &LinkNode,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<ant_quic::PeerConnection, ant_quic::NodeError> {
+        let Some(quic) = node.quic() else {
+            return node.connect_peer_with_addrs(peer_id, addrs).await;
+        };
+        if quic.is_connected(&peer_id).await {
+            if let Some(existing) = quic
+                .connected_peers()
+                .await
+                .into_iter()
+                .find(|conn| conn.peer_id == peer_id)
+            {
+                return Ok(existing);
+            }
+        }
+        let mut candidates = Vec::new();
+        for raw in addrs {
+            let addr = normalize_v4_mapped_addr(raw);
+            if matches!(
+                seed_pin_gate(addr, peer_id.0),
+                SeedPinVerdict::Mismatch { .. }
+            ) {
+                continue;
+            }
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(ant_quic::NodeError::Connection(
+                "no direct candidate addresses".to_string(),
+            ));
+        }
+        quic.inner_endpoint()
+            .connect_dual_stack(&candidates, Some(peer_id))
+            .await
+            .map_err(ant_quic::NodeError::Endpoint)
     }
 
     async fn measured_connection_rtt_ms(
@@ -6506,6 +6585,7 @@ impl NetworkNode {
         peer_id: &AntPeerId,
         reason: DisconnectReason,
     ) -> NetworkResult<()> {
+        self.record_disconnect_reason(peer_id.0, reason);
         self.suppress_reconnect(peer_id.0, reason);
 
         let node = self.require_node().await?;
@@ -6571,6 +6651,7 @@ impl NetworkNode {
         if reason.reconnect_eligible() {
             return;
         }
+        self.record_disconnect_reason(peer_id, reason);
         if let Ok(mut map) = self.reconnect_suppressions.lock() {
             map.insert(
                 peer_id,
@@ -6579,6 +6660,58 @@ impl NetworkNode {
                     set_at: Instant::now(),
                 },
             );
+        }
+    }
+
+    pub(crate) fn last_disconnect_reason(&self, peer_id: [u8; 32]) -> Option<DisconnectReason> {
+        self.last_disconnect_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&peer_id)
+            .copied()
+    }
+
+    pub(crate) fn record_disconnect_reason(&self, peer_id: [u8; 32], reason: DisconnectReason) {
+        self.last_disconnect_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer_id, reason);
+    }
+
+    pub(crate) fn record_transport_disconnect_if_clear(&self, peer_id: [u8; 32]) {
+        let mut map = self
+            .last_disconnect_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if map
+            .get(&peer_id)
+            .is_none_or(|reason| reason.reconnect_eligible())
+        {
+            map.insert(peer_id, DisconnectReason::Transport);
+        }
+    }
+
+    pub(crate) fn clear_last_disconnect_reason(&self, peer_id: [u8; 32]) {
+        self.last_disconnect_reasons
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&peer_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_reconnect_suppression_for_test(&self, peer_id: [u8; 32]) {
+        let mut map = self
+            .reconnect_suppressions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&peer_id) {
+            if let Some(expired) = Instant::now()
+                .checked_sub(RECONNECT_SUPPRESSION_BOUNDED_TTL + Duration::from_secs(1))
+            {
+                entry.set_at = expired;
+            } else {
+                map.remove(&peer_id);
+            }
         }
     }
 
@@ -8787,6 +8920,7 @@ impl NetworkNode {
         let event_sender = self.event_sender.clone();
         let bootstrap_cache = self.bootstrap_cache.clone();
         let reconnect_suppressions = Arc::clone(&self.reconnect_suppressions);
+        let last_disconnect_reasons = Arc::clone(&self.last_disconnect_reasons);
         let connection_pool = Arc::clone(&self.connection_pool);
         let inbound_allowlist = self.config.inbound_allowlist.clone();
         let session_addr_ledger = Arc::clone(&self.session_addr_ledger);
@@ -9000,12 +9134,17 @@ impl NetworkNode {
                             .await;
                             continue;
                         };
+                        last_disconnect_reasons
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&peer_conn.peer_id.0);
                         if !evicted.is_empty() {
                             disconnect_pool_candidates(
                                 node_ref,
                                 &event_sender,
                                 connection_pool.as_ref(),
                                 reconnect_suppressions.as_ref(),
+                                last_disconnect_reasons.as_ref(),
                                 evicted,
                                 "lru",
                             )
@@ -9046,6 +9185,7 @@ impl NetworkNode {
         let node = Arc::clone(&self.node);
         let event_sender = self.event_sender.clone();
         let reconnect_suppressions = Arc::clone(&self.reconnect_suppressions);
+        let last_disconnect_reasons = Arc::clone(&self.last_disconnect_reasons);
         let connection_pool = Arc::clone(&self.connection_pool);
 
         tokio::spawn(async move {
@@ -9070,6 +9210,7 @@ impl NetworkNode {
                     &event_sender,
                     connection_pool.as_ref(),
                     reconnect_suppressions.as_ref(),
+                    last_disconnect_reasons.as_ref(),
                     lru_evicted,
                     "lru",
                 )
@@ -9082,6 +9223,7 @@ impl NetworkNode {
                     &event_sender,
                     connection_pool.as_ref(),
                     reconnect_suppressions.as_ref(),
+                    last_disconnect_reasons.as_ref(),
                     idle_evicted,
                     "idle",
                 )
@@ -17518,10 +17660,10 @@ mod message_tests {
             uncapped.max_global_bytes_per_sec,
             DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS
         );
-        assert_eq!(
-            uncapped.max_session_bytes_per_sec,
-            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
-        );
+        assert_eq!(uncapped.max_sessions, 8);
+        assert_eq!(uncapped.max_global_bytes_per_sec, 250_000);
+        assert_eq!(uncapped.max_session_bytes_per_sec, 62_500);
+        assert!(uncapped.max_global_bytes_per_sec / uncapped.max_session_bytes_per_sec >= 4);
         assert_eq!(
             uncapped.session_idle_timeout_secs,
             DEFAULT_COMMUNITY_RELAY_IDLE_TIMEOUT_SECS
@@ -17530,13 +17672,13 @@ mod message_tests {
         let disabled = compute_community_relay_quota(Some(0.0));
         assert_eq!(disabled, uncapped);
 
-        // 10 Mbps = 1_250_000 B/s -> 30% = 375_000 B/s; per-session stays 256 KiB/s.
         let ten_mbps = compute_community_relay_quota(Some(10.0));
-        assert_eq!(ten_mbps.max_global_bytes_per_sec, 375_000);
-        assert_eq!(
-            ten_mbps.max_session_bytes_per_sec,
-            DEFAULT_COMMUNITY_RELAY_SESSION_BPS
-        );
+        assert_eq!(ten_mbps.max_global_bytes_per_sec, 250_000);
+        assert_eq!(ten_mbps.max_session_bytes_per_sec, 62_500);
+
+        let five_mbps = compute_community_relay_quota(Some(5.0));
+        assert_eq!(five_mbps.max_global_bytes_per_sec, 187_500);
+        assert_eq!(five_mbps.max_session_bytes_per_sec, 62_500);
 
         // 1 Mbps = 125_000 B/s -> 30% = 37_500 B/s -> floored to 64 KiB/s (65_536 <= 125_000).
         let one_mbps = compute_community_relay_quota(Some(1.0));
@@ -17544,10 +17686,7 @@ mod message_tests {
             one_mbps.max_global_bytes_per_sec,
             MIN_COMMUNITY_RELAY_GLOBAL_BPS
         );
-        assert_eq!(
-            one_mbps.max_session_bytes_per_sec,
-            MIN_COMMUNITY_RELAY_GLOBAL_BPS
-        );
+        assert_eq!(one_mbps.max_session_bytes_per_sec, 62_500);
 
         // Tiny 0.1 Mbps = 12_500 B/s -> never exceeds configured upload cap.
         let tiny = compute_community_relay_quota(Some(0.1));

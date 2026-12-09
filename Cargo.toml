@@ -1,6 +1,6 @@
 [package]
 name = "x0x"
-version = "0.62.1"
+version.workspace = true
 edition = "2021"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/x0x"
 readme = "README.md"
 keywords = ["gossip", "ai-agents", "p2p", "decentralised", "post-quantum"]
 categories = ["network-programming", "asynchronous"]
-authors = ["David Irvine <david@saorsalabs.com>"]
+authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 exclude = [
     "proofs/**",
     "tests/**",
@@ -30,7 +30,20 @@ exclude = [
     "target/**",
 ]
 
+[workspace]
+members = [
+    ".",
+    "crates/x0x-api",
+    "crates/x0x-gui",
+    "tests/harness",
+]
+
+[workspace.package]
+version = "0.62.1"
+
 [dependencies]
+x0x-api = { path = "crates/x0x-api", version = "=0.62.1" }
+x0x-gui = { path = "crates/x0x-gui", version = "=0.62.1" }
 anyhow = "1.0"
 # 0.36.0 ships Phase 2 NAT traversal & dual-stack connectivity (ant-quic #401,
 # #402, ADR-024): runtime-toggleable MasqueRelayServer with RelayServiceQuota
@@ -51,7 +64,7 @@ anyhow = "1.0"
 # (deterministic observed-port ordering, per-IP opener budget 16 -> 48,
 # relay-IP exclusion & ascending >8 overflow cap, and dual-stack target IP
 # selection) caught by Phase 4 Linux netns NAT-matrix testing.
-# saorsa-gossip 0.7.10 pins ant-quic =0.37.2; saorsa-webrtc-core 0.6.1 (voice
+# saorsa-gossip 0.7.10 pins ant-quic =0.37.2; saorsa-webrtc-core 0.7.0 (voice
 # only) still uses 0.28.
 # src/voice/link_transport.rs routes voice datagrams through LinkConn (#2188 F2);
 # x0x defaults relay forward mode to `Hybrid`, `auto_migrate`,
@@ -135,7 +148,7 @@ tikv-jemalloc-ctl = { version = "0.6", optional = true }
 # Voice adapters (saorsa-webrtc V1.1/V1.2): trait surfaces only — no
 # webrtc-rs, no codecs. `quic-native` matches x0x's transport philosophy.
 [dependencies.saorsa-webrtc-core]
-version = "0.6.1"
+version = "0.7.0"
 optional = true
 default-features = false
 features = ["quic-native"]
@@ -144,7 +157,7 @@ features = ["quic-native"]
 # apps get the codec matching the transport without a second dep to pin).
 # Default features = real Opus only; no video codecs.
 [dependencies.saorsa-webrtc-codecs]
-version = "0.6.1"
+version = "0.7.0"
 optional = true
 
 [features]
@@ -206,11 +219,6 @@ path = "src/bin/x0x.rs"
 test = false
 
 [[bin]]
-name = "gui-coverage"
-path = "src/bin/gui_coverage.rs"
-test = false
-
-[[bin]]
 name = "x0xd-forge-injector"
 path = "src/bin/x0xd_forge_injector.rs"
 test = false
@@ -243,13 +251,6 @@ required-features = ["voice"]
 [[test]]
 name = "voice_datagram_e2e"
 required-features = ["voice"]
-
-[workspace]
-members = [
-    ".",
-    "tests/harness",
-]
-
 
 # #703: the 100k signing-path test spends most CPU time in Keccak. Optimize
 # only its concrete crypto path in `test`; dev and release stay unchanged.

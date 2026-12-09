@@ -462,6 +462,13 @@ struct CachedAdvert {
     created_at_unix_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum CapabilityLookupStatus {
+    Fresh(CapabilityBinding),
+    Expired,
+    Missing,
+}
+
 /// TTL-validated capability material together with the machine binding signed
 /// into the same advert.
 ///
@@ -840,20 +847,53 @@ impl CapabilityStore {
         self.lookup_binding_at(agent_id, Instant::now())
     }
 
-    /// Testable clock seam for [`Self::lookup_binding`].
-    pub fn lookup_binding_at(&self, agent_id: &AgentId, now: Instant) -> Option<CapabilityBinding> {
+    pub(crate) fn lookup_binding_status(&self, agent_id: &AgentId) -> CapabilityLookupStatus {
+        self.lookup_binding_status_at(agent_id, Instant::now())
+    }
+
+    pub(crate) fn lookup_binding_status_at(
+        &self,
+        agent_id: &AgentId,
+        now: Instant,
+    ) -> CapabilityLookupStatus {
         let Ok(mut inner) = self.inner.lock() else {
-            return None;
+            return CapabilityLookupStatus::Missing;
         };
-        let entry = inner.adverts.get_mut(agent_id.as_bytes())?;
+        let Some(entry) = inner.adverts.get(agent_id.as_bytes()) else {
+            return CapabilityLookupStatus::Missing;
+        };
         if now > entry.expires_at {
             inner.adverts.remove(agent_id.as_bytes());
-            return None;
+            return CapabilityLookupStatus::Expired;
         }
-        Some(CapabilityBinding {
+        CapabilityLookupStatus::Fresh(CapabilityBinding {
             capabilities: entry.capabilities.clone(),
             machine_id: MachineId(entry.machine_id),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_advert_for_test(&self, agent_id: &AgentId) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let Some(entry) = inner.adverts.get_mut(agent_id.as_bytes()) else {
+            return false;
+        };
+        if let Some(past) = Instant::now().checked_sub(Duration::from_secs(1)) {
+            entry.expires_at = past;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Testable clock seam for [`Self::lookup_binding`].
+    pub fn lookup_binding_at(&self, agent_id: &AgentId, now: Instant) -> Option<CapabilityBinding> {
+        match self.lookup_binding_status_at(agent_id, now) {
+            CapabilityLookupStatus::Fresh(binding) => Some(binding),
+            CapabilityLookupStatus::Expired | CapabilityLookupStatus::Missing => None,
+        }
     }
 
     /// Look up a peer's capability as of `now`.

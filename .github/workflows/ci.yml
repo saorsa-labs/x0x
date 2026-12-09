@@ -50,6 +50,11 @@ jobs:
           # nextest controls (X0X_MESH_GROUP_LIVE=1) where binaries exist.
           python3 -B scripts/ci/test_nextest_mesh_serialization.py -v
 
+      - name: Check GUI asset paths
+        run: |
+          python3 -B scripts/ci/test_check_gui_asset_paths.py -v
+          python3 scripts/ci/check-gui-asset-paths.py
+
       # #1871: the apt retry paths, with fake dpkg-query, apt-get and sleep
       # commands. It changes no runner packages and does not wait.
       - name: Test the apt-install.sh retry paths
@@ -102,12 +107,12 @@ jobs:
             ${{ runner.os }}-target-clippy-
 
       - name: Run clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
       # W3-H idle-step code is behind `tokio_unstable`. The plain clippy
       # above does not build it (#1245, #1654).
       - name: Run clippy under tokio_unstable
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
         env:
           RUSTFLAGS: --cfg tokio_unstable
 
@@ -217,7 +222,7 @@ jobs:
           X0X_ISOLATION_ROLE: hosted-lib
           X0X_RUNTIME_TIMEOUT_SECONDS: 2400
         run: >-
-          bash scripts/ci/nextest-isolated.sh --locked --all-features --lib --cargo-profile ci-hosted --
+          bash scripts/ci/nextest-isolated.sh --locked --workspace --all-features --lib --cargo-profile ci-hosted --
           --no-tests=fail --no-fail-fast
           -E "not test(/(^|::)w3h_/) and not (${X0X_HOSTED_SKIP})"
 
@@ -330,7 +335,17 @@ jobs:
       - name: Build documentation
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --all-features --no-deps
+        run: cargo doc --workspace --all-features --no-deps
+
+      - name: Verify x0x-api crate packaging
+        run: |
+          cargo package --list -p x0x-api --locked | grep -qx 'CONSTITUTION.md'
+          cargo package -p x0x-api --locked
+
+      - name: Verify x0x-gui crate packaging
+        run: |
+          cargo package --list -p x0x-gui --locked | grep -qx 'assets/x0x-gui.html'
+          cargo package --list -p x0x-gui --locked | grep -qx 'assets/coverage-whitelist.txt'
 
   parity:
     # Phase 7 parity gate. Surfaces a focused subset of the test suite
