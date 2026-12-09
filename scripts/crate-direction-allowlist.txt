@@ -3,7 +3,6 @@
 # This list only shrinks. Regenerate: python3 scripts/check-crate-direction.py --write-allowlist
 src/bin/x0x.rs x0x::VERSION
 src/bin/x0x.rs x0x::server::run_cli_runtime
-src/bin/x0x.rs x0x::storage::x0x_home_dir
 src/bin/x0x.rs x0x::upgrade::verification_probe::run_if_requested
 src/cli/commands/daemon.rs crate::VERSION
 src/cli/commands/daemon.rs crate::upgrade::companion_failure::RECORD
