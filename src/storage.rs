@@ -179,97 +179,15 @@ mod w3h_fs {
     }
 }
 
-/// Serialized keypair representation for storage (legacy v1 format).
-///
-/// Uses raw bytes for efficiency rather than base64 encoding. This is the
-/// on-disk shape produced by every x0x release to date: a bare
-/// `bincode(public_key, secret_key)` with no version marker. New code keeps
-/// writing exactly these bytes whenever no expiry is recorded, so existing
-/// `~/.x0x/*.key` files stay byte-for-byte compatible.
+#[cfg(test)]
 #[derive(Serialize, Deserialize)]
 struct SerializedKeypair {
-    /// Raw public key bytes
-    public_key: Vec<u8>,
-    /// Raw secret key bytes
-    secret_key: Vec<u8>,
-}
-
-/// Serialized keypair representation carrying a local expiry (v2 format).
-///
-/// Only written when a `not_after` is recorded. The on-disk encoding is
-/// [`KEYFILE_V2_MAGIC`] followed by `bincode(public_key, secret_key,
-/// not_after)`. The magic marker lets the loader distinguish this from the
-/// legacy format without ambiguity.
-#[derive(Serialize, Deserialize)]
-struct SerializedKeypairV2 {
-    /// Raw public key bytes
-    public_key: Vec<u8>,
-    /// Raw secret key bytes
-    secret_key: Vec<u8>,
-    /// Unix timestamp after which this key material is considered expired.
-    ///
-    /// This is a **local record only** — key-file expiry is never enforced
-    /// over the network (only [`crate::identity::AgentCertificate`] expiry is).
-    not_after: u64,
-}
-
-/// Magic marker prefixing a v2 (expiry-carrying) key file.
-///
-/// A legacy v1 file begins with the bincode length prefix of the ML-DSA-65
-/// public key (`0xA0 0x07 …`), so it can never collide with this marker; a
-/// missing marker therefore unambiguously means "legacy, no expiry".
-const KEYFILE_V2_MAGIC: &[u8; 4] = b"X0K2";
-
-/// Encode raw key material with an optional local expiry.
-///
-/// `None` produces the legacy v1 bytes verbatim (no marker, no extra bytes)
-/// so existing deployments' files are unchanged. `Some` produces the v2
-/// format ([`KEYFILE_V2_MAGIC`] + bincode with the trailing `not_after`).
-fn encode_keypair_bytes(
     public_key: Vec<u8>,
     secret_key: Vec<u8>,
-    not_after: Option<u64>,
-) -> Result<Vec<u8>> {
-    match not_after {
-        None => {
-            let data = SerializedKeypair {
-                public_key,
-                secret_key,
-            };
-            bincode::serialize(&data).map_err(|e| IdentityError::Serialization(e.to_string()))
-        }
-        Some(not_after) => {
-            let data = SerializedKeypairV2 {
-                public_key,
-                secret_key,
-                not_after,
-            };
-            let body = bincode::serialize(&data)
-                .map_err(|e| IdentityError::Serialization(e.to_string()))?;
-            let mut out = Vec::with_capacity(KEYFILE_V2_MAGIC.len() + body.len());
-            out.extend_from_slice(KEYFILE_V2_MAGIC);
-            out.extend_from_slice(&body);
-            Ok(out)
-        }
-    }
 }
 
-/// Decode key-file bytes into raw key material plus an optional local expiry.
-///
-/// Detects the v2 magic marker; when absent the bytes are the legacy v1
-/// format and `not_after` is `None` (absence of expiry ⇒ never expires).
-fn decode_keypair_bytes(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Option<u64>)> {
-    if bytes.len() >= KEYFILE_V2_MAGIC.len() && &bytes[..KEYFILE_V2_MAGIC.len()] == KEYFILE_V2_MAGIC
-    {
-        let data: SerializedKeypairV2 = bincode::deserialize(&bytes[KEYFILE_V2_MAGIC.len()..])
-            .map_err(|e| IdentityError::Serialization(e.to_string()))?;
-        Ok((data.public_key, data.secret_key, Some(data.not_after)))
-    } else {
-        let data: SerializedKeypair =
-            bincode::deserialize(bytes).map_err(|e| IdentityError::Serialization(e.to_string()))?;
-        Ok((data.public_key, data.secret_key, None))
-    }
-}
+#[cfg(test)]
+use x0x_identity::storage::KEYFILE_V2_MAGIC;
 
 /// Serialize a MachineKeypair to bytes for storage.
 ///
@@ -281,11 +199,7 @@ fn decode_keypair_bytes(bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>, Option<u64>)>
 ///
 /// A vector containing the serialized keypair data
 pub fn serialize_machine_keypair(kp: &MachineKeypair) -> Result<Vec<u8>> {
-    encode_keypair_bytes(
-        kp.public_key().as_bytes().to_vec(),
-        kp.secret_key().as_bytes().to_vec(),
-        None,
-    )
+    x0x_identity::storage::serialize_machine_keypair(kp).map_err(IdentityError::from)
 }
 
 /// Deserialize a MachineKeypair from bytes.
@@ -298,8 +212,7 @@ pub fn serialize_machine_keypair(kp: &MachineKeypair) -> Result<Vec<u8>> {
 ///
 /// A deserialized MachineKeypair
 pub fn deserialize_machine_keypair(bytes: &[u8]) -> Result<MachineKeypair> {
-    let (public_key, secret_key, _not_after) = decode_keypair_bytes(bytes)?;
-    MachineKeypair::from_bytes(&public_key, &secret_key)
+    x0x_identity::storage::deserialize_machine_keypair(bytes).map_err(IdentityError::from)
 }
 
 /// Deserialize a MachineKeypair along with its optional local expiry.
@@ -314,11 +227,8 @@ pub fn deserialize_machine_keypair(bytes: &[u8]) -> Result<MachineKeypair> {
 pub fn deserialize_machine_keypair_with_expiry(
     bytes: &[u8],
 ) -> Result<(MachineKeypair, Option<u64>)> {
-    let (public_key, secret_key, not_after) = decode_keypair_bytes(bytes)?;
-    Ok((
-        MachineKeypair::from_bytes(&public_key, &secret_key)?,
-        not_after,
-    ))
+    x0x_identity::storage::deserialize_machine_keypair_with_expiry(bytes)
+        .map_err(IdentityError::from)
 }
 
 /// Serialize a MachineKeypair recording an optional local expiry.
@@ -333,11 +243,8 @@ pub fn serialize_machine_keypair_with_expiry(
     kp: &MachineKeypair,
     not_after: Option<u64>,
 ) -> Result<Vec<u8>> {
-    encode_keypair_bytes(
-        kp.public_key().as_bytes().to_vec(),
-        kp.secret_key().as_bytes().to_vec(),
-        not_after,
-    )
+    x0x_identity::storage::serialize_machine_keypair_with_expiry(kp, not_after)
+        .map_err(IdentityError::from)
 }
 
 /// Serialize an AgentKeypair to bytes for storage.
@@ -350,11 +257,7 @@ pub fn serialize_machine_keypair_with_expiry(
 ///
 /// A vector containing the serialized keypair data
 pub fn serialize_agent_keypair(kp: &AgentKeypair) -> Result<Vec<u8>> {
-    encode_keypair_bytes(
-        kp.public_key().as_bytes().to_vec(),
-        kp.secret_key().as_bytes().to_vec(),
-        None,
-    )
+    x0x_identity::storage::serialize_agent_keypair(kp).map_err(IdentityError::from)
 }
 
 /// Serialize an AgentKeypair recording an optional local expiry.
@@ -369,11 +272,8 @@ pub fn serialize_agent_keypair_with_expiry(
     kp: &AgentKeypair,
     not_after: Option<u64>,
 ) -> Result<Vec<u8>> {
-    encode_keypair_bytes(
-        kp.public_key().as_bytes().to_vec(),
-        kp.secret_key().as_bytes().to_vec(),
-        not_after,
-    )
+    x0x_identity::storage::serialize_agent_keypair_with_expiry(kp, not_after)
+        .map_err(IdentityError::from)
 }
 
 /// Deserialize an AgentKeypair from bytes.
@@ -386,8 +286,7 @@ pub fn serialize_agent_keypair_with_expiry(
 ///
 /// A deserialized AgentKeypair
 pub fn deserialize_agent_keypair(bytes: &[u8]) -> Result<AgentKeypair> {
-    let (public_key, secret_key, _not_after) = decode_keypair_bytes(bytes)?;
-    AgentKeypair::from_bytes(&public_key, &secret_key)
+    x0x_identity::storage::deserialize_agent_keypair(bytes).map_err(IdentityError::from)
 }
 
 /// Deserialize an AgentKeypair along with its optional local expiry.
@@ -400,27 +299,10 @@ pub fn deserialize_agent_keypair(bytes: &[u8]) -> Result<AgentKeypair> {
 /// Returns [`IdentityError::Serialization`] if the bytes are not a valid
 /// key file, or a key-material error if the embedded bytes are malformed.
 pub fn deserialize_agent_keypair_with_expiry(bytes: &[u8]) -> Result<(AgentKeypair, Option<u64>)> {
-    let (public_key, secret_key, not_after) = decode_keypair_bytes(bytes)?;
-    Ok((
-        AgentKeypair::from_bytes(&public_key, &secret_key)?,
-        not_after,
-    ))
+    x0x_identity::storage::deserialize_agent_keypair_with_expiry(bytes).map_err(IdentityError::from)
 }
 
-/// x0x configuration directory path.
-const X0X_DIR: &str = ".x0x";
-
-/// Machine keypair file name.
-const MACHINE_KEY_FILE: &str = "machine.key";
-
-/// Agent keypair file name.
-const AGENT_KEY_FILE: &str = "agent.key";
-
-/// User keypair file name.
-const USER_KEY_FILE: &str = "user.key";
-
-/// Agent certificate file name.
-const AGENT_CERT_FILE: &str = "agent.cert";
+use x0x_identity::storage::{AGENT_CERT_FILE, AGENT_KEY_FILE, MACHINE_KEY_FILE, USER_KEY_FILE};
 
 /// Revocation set file name.
 const REVOCATION_FILE: &str = "revocations.bin";
@@ -429,50 +311,59 @@ static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
     let _revocation_guard = revocation_write_guard(path).await?;
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .await
-        .map_err(IdentityError::from)?;
-
-    let file_name = path.file_name().ok_or_else(|| {
-        IdentityError::from(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid path: missing file name",
-        ))
-    })?;
-    let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        unique
-    ));
-
-    fs::write(&tmp_path, bytes)
-        .await
-        .map_err(IdentityError::from)?;
-
-    #[cfg(unix)]
+    #[cfg(not(test))]
     {
-        let mut perms = fs::metadata(&tmp_path)
+        x0x_identity::storage::write_private_file(path, bytes)
             .await
-            .map_err(IdentityError::from)?
-            .permissions();
-        perms.set_mode(0o600);
-        fs::set_permissions(&tmp_path, perms)
+            .map_err(IdentityError::from)
+    }
+    #[cfg(test)]
+    {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)
             .await
             .map_err(IdentityError::from)?;
-    }
 
-    if let Err(err) = fs::rename(&tmp_path, path).await {
-        let _ = fs::remove_file(&tmp_path).await;
-        return Err(IdentityError::from(err));
-    }
+        let file_name = path.file_name().ok_or_else(|| {
+            IdentityError::from(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid path: missing file name",
+            ))
+        })?;
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(
+            ".{}.{}.{}.tmp",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            unique
+        ));
 
-    Ok(())
+        fs::write(&tmp_path, bytes)
+            .await
+            .map_err(IdentityError::from)?;
+
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&tmp_path)
+                .await
+                .map_err(IdentityError::from)?
+                .permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&tmp_path, perms)
+                .await
+                .map_err(IdentityError::from)?;
+        }
+
+        if let Err(err) = fs::rename(&tmp_path, path).await {
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(IdentityError::from(err));
+        }
+
+        Ok(())
+    }
 }
 
 /// Which half of a durable atomic write failed — the two halves have
@@ -1532,22 +1423,7 @@ pub async fn write_private_bytes(path: &Path, bytes: Vec<u8>) -> Result<()> {
     write_private_file(path, bytes).await
 }
 
-/// Pure resolution core for [`x0x_home_dir`] (issue #456): the default x0x
-/// identity directory is `$X0X_HOME` when set, else `<home>/.x0x`.
-///
-/// Split out so tests can exercise precedence without racing the process
-/// environment (unit tests run multi-threaded; `std::env::set_var` is
-/// process-global).
-#[must_use]
-pub fn resolve_x0x_home(
-    env_override: Option<&str>,
-    home: Option<std::path::PathBuf>,
-) -> Option<std::path::PathBuf> {
-    let overridden = env_override
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from);
-    overridden.or_else(|| home.map(|h| h.join(X0X_DIR)))
-}
+pub use x0x_identity::storage::{resolve_x0x_home, resolve_x0x_instance_dir};
 
 /// The process-wide default x0x identity directory (issue #456).
 ///
@@ -1589,20 +1465,6 @@ pub fn x0x_home_dir() -> Option<std::path::PathBuf> {
     }
 }
 
-/// The identity directory of a NAMED daemon instance (issue #456): a
-/// sibling of the default x0x home named `.x0x-<name>`. With `X0X_HOME`
-/// set, instances live beside the override's parent — the same "instances
-/// sit next to the default dir" rule as `~/.x0x-<name>` on a real home.
-#[must_use]
-pub fn resolve_x0x_instance_dir(
-    home: Option<std::path::PathBuf>,
-    name: &str,
-) -> Option<std::path::PathBuf> {
-    let home = home?;
-    let parent = home.parent().map(std::path::Path::to_path_buf)?;
-    Some(parent.join(format!(".x0x-{name}")))
-}
-
 /// See [`resolve_x0x_instance_dir`]; resolves the default home first.
 #[must_use]
 pub fn x0x_instance_dir(name: &str) -> Option<std::path::PathBuf> {
@@ -1617,12 +1479,7 @@ pub fn x0x_instance_dir(name: &str) -> Option<std::path::PathBuf> {
 ///
 /// The path to the .x0x directory (default identity directory)
 pub(crate) async fn x0x_dir() -> Result<std::path::PathBuf> {
-    x0x_home_dir().ok_or_else(|| {
-        IdentityError::from(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "no home directory and no X0X_HOME override",
-        ))
-    })
+    x0x_identity::storage::require_x0x_dir(x0x_home_dir()).map_err(IdentityError::from)
 }
 
 /// Save a MachineKeypair to the default storage location.
@@ -1823,11 +1680,7 @@ pub async fn load_agent_keypair_from<P: AsRef<Path>>(path: P) -> Result<AgentKey
 ///
 /// A vector containing the serialized keypair data
 pub fn serialize_user_keypair(kp: &UserKeypair) -> Result<Vec<u8>> {
-    encode_keypair_bytes(
-        kp.public_key().as_bytes().to_vec(),
-        kp.secret_key().as_bytes().to_vec(),
-        None,
-    )
+    x0x_identity::storage::serialize_user_keypair(kp).map_err(IdentityError::from)
 }
 
 /// Deserialize a UserKeypair from bytes.
@@ -1840,8 +1693,7 @@ pub fn serialize_user_keypair(kp: &UserKeypair) -> Result<Vec<u8>> {
 ///
 /// A deserialized UserKeypair
 pub fn deserialize_user_keypair(bytes: &[u8]) -> Result<UserKeypair> {
-    let (public_key, secret_key, _not_after) = decode_keypair_bytes(bytes)?;
-    UserKeypair::from_bytes(&public_key, &secret_key)
+    x0x_identity::storage::deserialize_user_keypair(bytes).map_err(IdentityError::from)
 }
 
 /// Save a UserKeypair to the default storage location (`~/.x0x/user.key`).
@@ -1907,7 +1759,7 @@ pub(crate) async fn default_agent_certificate_path() -> Result<std::path::PathBu
 pub async fn load_agent_certificate() -> Result<AgentCertificate> {
     let path = x0x_dir().await?.join(AGENT_CERT_FILE);
     let bytes = fs::read(&path).await.map_err(IdentityError::from)?;
-    AgentCertificate::from_storage_bytes(&bytes)
+    AgentCertificate::from_storage_bytes(&bytes).map_err(IdentityError::from)
 }
 
 /// Check if an agent certificate exists in the default storage location.
@@ -1932,7 +1784,7 @@ pub async fn save_agent_certificate_to<P: AsRef<Path> + Clone>(
 /// Load an AgentCertificate from the specified file path.
 pub async fn load_agent_certificate_from<P: AsRef<Path>>(path: P) -> Result<AgentCertificate> {
     let bytes = fs::read(path).await.map_err(IdentityError::from)?;
-    AgentCertificate::from_storage_bytes(&bytes)
+    AgentCertificate::from_storage_bytes(&bytes).map_err(IdentityError::from)
 }
 
 // ── User-identity disclosure consent (#1107) ──

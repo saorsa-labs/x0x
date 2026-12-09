@@ -27,6 +27,7 @@ import json
 import re
 import subprocess
 import sys
+from bisect import bisect_right
 from collections import deque
 from pathlib import Path
 from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
@@ -37,6 +38,7 @@ PERMISSIVE_NAMES = frozenset(
     {"x0x-api", "x0x-client", "x0x-cli", "x0x-identity", "x0x-release", "x0x-gui"}
 )
 CORE_NAMES = frozenset({"x0xd"})
+REGISTRY_CORE_NAMES = frozenset({"x0xd", "x0x"})
 PERMISSIVE_DIR = "crates"
 CLI_DIR = "src/cli"
 BIN_DIR = "src/bin"
@@ -46,6 +48,13 @@ ALLOWED_PREFIXES = {"crate": ("crate::cli",), "x0x": ("x0x::cli",)}
 IDENT = re.compile(r"r#[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_][A-Za-z0-9_]*")
 CRATE_ROOT = re.compile(r"(?<![\w$])crate\s*::")
 X0X_ROOT = re.compile(r"(?<![\w])(?:::\s*)?x0x\s*::")
+SUPER_ROOT = re.compile(r"(?<![\w$])super\s*::")
+USE_CRATE_ALIAS = re.compile(r"(?<![\w$])use\s+crate\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+USE_X0X_ALIAS = re.compile(
+    r"(?<![\w$])(?:use\s+(?:::\s*)?|extern\s+crate\s+)x0x\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)"
+)
+USE_SUPER_ALIAS = re.compile(r"(?<![\w$])use\s+super\s+as\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)")
+INLINE_MOD = re.compile(r"(?<![\w$])mod\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)\s*\{")
 STRING_PREFIX = re.compile(r"(?:br|r|b)(#*)\"")
 CHAR_LITERAL = re.compile(r"'(?:\\u\{[0-9a-fA-F]+\}|\\x[0-9a-fA-F]{2}|\\.|[^\\'\n])'")
 ALIAS = re.compile(r"as\s+(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
@@ -206,7 +215,68 @@ class PathParser:
                 i += 1
 
 
-def scan_text(text: str, root: str) -> List[Tuple[str, int]]:
+def file_module_path(rel: str) -> Optional[List[str]]:
+    if not rel.startswith("src/") or not rel.endswith(".rs"):
+        return None
+    if rel.startswith(BIN_DIR + "/"):
+        return None
+    parts = rel[4:-3].split("/")
+    if parts and parts[-1] == "mod":
+        parts.pop()
+    return parts
+
+
+def module_spans(code: str, base_mod: List[str]) -> Tuple[List[int], List[List[str]]]:
+    offsets = [0]
+    paths = [list(base_mod)]
+    brace_depth = 0
+    mod_stack: List[Tuple[int, str]] = []
+    i = 0
+    n = len(code)
+    while i < n:
+        c = code[i]
+        if c == "m" and (i == 0 or not (code[i - 1].isalnum() or code[i - 1] == "_")):
+            m = INLINE_MOD.match(code, i)
+            if m:
+                brace_depth += 1
+                mod_stack.append((brace_depth, m.group(1)))
+                offsets.append(m.end())
+                paths.append(base_mod + [name for _, name in mod_stack])
+                i = m.end()
+                continue
+        if c == "{":
+            brace_depth += 1
+        elif c == "}":
+            if mod_stack and mod_stack[-1][0] == brace_depth:
+                mod_stack.pop()
+                offsets.append(i + 1)
+                paths.append(base_mod + [name for _, name in mod_stack])
+            brace_depth = max(0, brace_depth - 1)
+        i += 1
+    return offsets, paths
+
+
+def mod_path_at(offsets: List[int], paths: List[List[str]], pos: int) -> List[str]:
+    idx = bisect_right(offsets, pos) - 1
+    return paths[max(0, idx)]
+
+
+def scan_alias_uses(code: str, parser: PathParser, root: str, aliases: Set[str]) -> List[Tuple[str, int]]:
+    out: List[Tuple[str, int]] = []
+    for alias in sorted(aliases):
+        if alias == "_":
+            continue
+        pat = re.compile(rf"(?<![\w$])(?:r#)?{re.escape(alias)}\s*::")
+        for m in pat.finditer(code):
+            if code[: m.start()].rstrip().endswith("::"):
+                continue
+            start = parser.skip_ws(m.end())
+            for path, offset in parser.tree([root], start)[0]:
+                out.append((path, code.count("\n", 0, offset) + 1))
+    return out
+
+
+def scan_text(text: str, root: str, mod_path: Optional[List[str]] = None) -> List[Tuple[str, int]]:
     code = blank_non_code(text)
     pattern = CRATE_ROOT if root == "crate" else X0X_ROOT
     parser = PathParser(code)
@@ -215,6 +285,39 @@ def scan_text(text: str, root: str) -> List[Tuple[str, int]]:
         start = parser.skip_ws(m.end())
         for path, offset in parser.tree([root], start)[0]:
             out.append((path, code.count("\n", 0, offset) + 1))
+
+    aliases: Set[str] = set()
+    alias_pat = USE_CRATE_ALIAS if root == "crate" else USE_X0X_ALIAS
+    for m in alias_pat.finditer(code):
+        out.append((root, code.count("\n", 0, m.start()) + 1))
+        aliases.add(m.group(1))
+
+    if root == "crate" and mod_path is not None:
+        offsets, paths = module_spans(code, mod_path)
+        for m in SUPER_ROOT.finditer(code):
+            if code[: m.start()].rstrip().endswith("::"):
+                continue
+            cur_mod = mod_path_at(offsets, paths, m.start())
+            start = parser.skip_ws(m.end())
+            for path, offset in parser.tree(["super"], start)[0]:
+                segs = path.split("::")
+                k = 0
+                while k < len(segs) and segs[k] == "super":
+                    k += 1
+                tail = segs[k:]
+                if k < len(cur_mod):
+                    resolved = ["crate"] + cur_mod[: len(cur_mod) - k] + tail
+                else:
+                    resolved = ["crate"] + tail
+                out.append(("::".join(resolved), code.count("\n", 0, offset) + 1))
+        for m in USE_SUPER_ALIAS.finditer(code):
+            cur_mod = mod_path_at(offsets, paths, m.start())
+            if len(cur_mod) <= 1:
+                out.append(("crate", code.count("\n", 0, m.start()) + 1))
+                aliases.add(m.group(1))
+
+    if aliases:
+        out.extend(scan_alias_uses(code, parser, root, aliases))
     return out
 
 
@@ -241,7 +344,8 @@ def find_couplings(root: Path) -> List[Finding]:
     for path, kind in scanned_files(root):
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8")
-        for p, line in scan_text(text, kind):
+        mod_path = file_module_path(rel) if kind == "crate" else None
+        for p, line in scan_text(text, kind, mod_path=mod_path):
             if not any(is_under(p, a) for a in ALLOWED_PREFIXES[kind]):
                 found.append(Finding(rel, line, p))
     return found
@@ -305,10 +409,10 @@ def workspace_graph(metadata: dict) -> Tuple[Dict[str, dict], Dict[str, List[Tup
             target = None
             if dep.get("path"):
                 target = by_dir.get(str(Path(dep["path"])))
-            if target is None and dep["name"] in CORE_NAMES:
-                target = f"external:{dep['name']}"
             if target is None and dep.get("source") is None and dep["name"] in by_name:
                 target = by_name[dep["name"]]
+            if target is None and dep["name"] in REGISTRY_CORE_NAMES:
+                target = f"external:{dep['name']}"
             if target is not None:
                 out.append((target, kind))
         edges[pid] = out
@@ -317,13 +421,14 @@ def workspace_graph(metadata: dict) -> Tuple[Dict[str, dict], Dict[str, List[Tup
 
 def classify(metadata: dict, packages: Dict[str, dict]) -> Tuple[Set[str], Set[str]]:
     root_dir = Path(metadata.get("workspace_root", ""))
+    permissive_root = root_dir / PERMISSIVE_DIR
     core: Set[str] = set()
     permissive: Set[str] = set()
     for pid, p in packages.items():
         pdir = Path(p["manifest_path"]).parent
         if pdir == root_dir or p["name"] in CORE_NAMES:
             core.add(pid)
-        elif p["name"] in PERMISSIVE_NAMES or pdir.parent == root_dir / PERMISSIVE_DIR:
+        elif p["name"] in PERMISSIVE_NAMES or permissive_root in pdir.parents:
             permissive.add(pid)
     return core, permissive
 

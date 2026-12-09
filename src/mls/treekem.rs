@@ -45,7 +45,7 @@ use crate::identity::AgentId;
 use crate::mls::{MlsError, Result};
 use saorsa_mls::{
     treekem_group::{ApplicationCiphertext, TreeKemCommit, TreeKemGroup, TreeKemWelcome},
-    CipherSuite, KeyPackage, MemberIdentity,
+    KeyPackage, MemberIdentity,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -69,24 +69,9 @@ pub fn derive_identity_seed(agent_secret: &[u8], group_id: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-/// Derive the per-group saorsa-mls `MemberId` (16 bytes) from the identity
-/// `seed`.
-///
-/// Unlike the legacy GSS plane's `crate::mls::agent_id_to_member_id` (the
-/// stable first-16-bytes-of-`AgentId` label, identical across an agent's
-/// groups), this binds the `MemberId` to the per-group seed — which already
-/// folds in the agent's secret and the `group_id` (see [`derive_identity_seed`]).
-/// The result is a `MemberId` that is **unlinkable across groups** yet
-/// deterministic, so a restored identity re-derives the same label and
-/// re-attaches to its leaf. Resolves ADR-0012 review finding #2. The BLAKE3
-/// derive-key mode domain-separates this from other uses of the seed.
+#[cfg(test)]
 fn member_id_from_seed(seed: &[u8; 32]) -> saorsa_mls::MemberId {
-    let mut hasher = blake3::Hasher::new_derive_key("x0x treekem member-id v1");
-    hasher.update(seed);
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest.as_bytes()[..16]);
-    saorsa_mls::MemberId::from_bytes(bytes)
+    x0x_identity::mls_member::member_id_from_seed(seed)
 }
 
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
@@ -171,44 +156,7 @@ struct PersistedTreeKemSnapshot {
 const PERSISTED_SNAPSHOT_VERSION: u8 = 1;
 const PERSISTED_SNAPSHOT_MAGIC: &[u8; 4] = b"XTK1";
 
-/// A member's freshly-minted identity plus the public key package to hand to an
-/// inviter. The holder keeps the (private) identity until a `Welcome` arrives,
-/// then consumes it via [`TreeKemMlsGroup::join_from_welcome`].
-///
-/// Carries the agent's KEM/signing **secret** key material in memory; never
-/// serialize this to disk in the clear.
-pub struct PreparedMember {
-    agent: AgentId,
-    identity: MemberIdentity,
-    key_package_bytes: Vec<u8>,
-}
-
-impl PreparedMember {
-    /// The serialized public `KeyPackage` to publish / hand to the inviter so
-    /// they can call [`TreeKemMlsGroup::add_member`].
-    #[must_use]
-    pub fn key_package_bytes(&self) -> &[u8] {
-        &self.key_package_bytes
-    }
-
-    /// The agent this prepared identity belongs to.
-    #[must_use]
-    pub fn agent(&self) -> &AgentId {
-        &self.agent
-    }
-}
-
-impl std::fmt::Debug for PreparedMember {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PreparedMember")
-            .field("agent", &self.agent)
-            .field(
-                "key_package_bytes",
-                &format!("{} bytes", self.key_package_bytes.len()),
-            )
-            .finish_non_exhaustive()
-    }
-}
+pub use x0x_identity::mls_member::PreparedMember;
 
 /// Output of [`TreeKemMlsGroup::add_member`]: a `Commit` for existing members
 /// and a `Welcome` for the joiner, both postcard-encoded.
@@ -245,12 +193,6 @@ impl std::fmt::Debug for TreeKemMlsGroup {
 }
 
 impl TreeKemMlsGroup {
-    /// Cipher suite used for all x0x TreeKEM groups: ML-KEM-768 + ML-DSA-65 +
-    /// ChaCha20-Poly1305 (saorsa-mls SPEC-2 default, `0x0B01`).
-    fn suite() -> CipherSuite {
-        CipherSuite::default()
-    }
-
     /// Deterministically derive a `MemberIdentity` from a per-group `seed`. The
     /// same `seed` always yields an identity with the same `MemberId` and the
     /// same public keys, so it re-attaches to its leaf after a restart
@@ -259,9 +201,7 @@ impl TreeKemMlsGroup {
     /// (`member_id_from_seed`) and the keys are bound to the seed, giving
     /// per-group unlinkability (ADR-0012 finding #2).
     fn identity_from_seed(seed: &[u8; 32]) -> Result<MemberIdentity> {
-        let member_id = member_id_from_seed(seed);
-        MemberIdentity::from_seed(member_id, Self::suite(), seed)
-            .map_err(|e| MlsError::Identity(format!("from_seed: {e}")))
+        x0x_identity::mls_member::identity_from_seed(seed).map_err(MlsError::from)
     }
 
     /// Create a fresh single-member group owned by `creator` (leaf 0).
@@ -297,13 +237,7 @@ impl TreeKemMlsGroup {
     /// # Errors
     /// Returns [`MlsError`] if identity derivation or key-package encoding fails.
     pub fn prepare_member(agent: AgentId, seed: &[u8; 32]) -> Result<PreparedMember> {
-        let identity = Self::identity_from_seed(seed)?;
-        let key_package_bytes = encode(&identity.key_package, "key package")?;
-        Ok(PreparedMember {
-            agent,
-            identity,
-            key_package_bytes,
-        })
+        x0x_identity::mls_member::prepare_member(agent, seed).map_err(MlsError::from)
     }
 
     /// Add `joiner` (identified by their published key-package bytes) to the
@@ -363,8 +297,8 @@ impl TreeKemMlsGroup {
     /// Returns [`MlsError`] if the welcome is malformed or fails verification.
     pub fn join_from_welcome(prepared: PreparedMember, welcome: &[u8]) -> Result<Self> {
         let welcome: TreeKemWelcome = decode(welcome, "welcome")?;
-        let joiner = prepared.agent;
-        let inner = TreeKemGroup::from_welcome(&welcome, prepared.identity)
+        let (joiner, identity) = prepared.into_parts();
+        let inner = TreeKemGroup::from_welcome(&welcome, identity)
             .map_err(|e| MlsError::Welcome(format!("treekem from_welcome: {e}")))?;
 
         let mut agent_to_leaf = HashMap::new();

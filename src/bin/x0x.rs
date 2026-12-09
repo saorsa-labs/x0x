@@ -4436,7 +4436,7 @@ async fn uninstall() -> anyhow::Result<()> {
         eprintln!();
         eprintln!("Data preserved at: {}", data_dir.display());
     }
-    if let Some(home) = x0x::storage::x0x_home_dir() {
+    if let Some(home) = x0x_identity::storage::default_home_dir() {
         if home.exists() {
             eprintln!("Keys preserved at: {}", home.display());
         }
@@ -4501,8 +4501,8 @@ async fn purge() -> anyhow::Result<()> {
     // identity directory itself — with X0X_HOME=/tmp/site/x0x that is
     // /tmp/site/x0x, not /tmp/site/.x0x. Passing the override's parent
     // made purge miss the override and read the wrong confirmation key.
-    let x0x_home =
-        x0x::storage::x0x_home_dir().or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
+    let x0x_home = x0x_identity::storage::default_home_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
     let paths_to_remove =
         commands::purge::collect_purge_paths(data_dir.as_deref(), x0x_home.as_deref());
     for purge_path in &paths_to_remove {

@@ -18,19 +18,19 @@ use hex;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-#[cfg(test)]
-pub(crate) mod ml_dsa_verify_count {
+#[doc(hidden)]
+pub mod ml_dsa_verify_count {
     use std::cell::Cell;
 
     thread_local! {
         static COUNT: Cell<u64> = const { Cell::new(0) };
     }
 
-    pub(crate) fn bump() {
+    pub fn bump() {
         COUNT.with(|c| c.set(c.get() + 1));
     }
 
-    pub(crate) fn get() -> u64 {
+    pub fn get() -> u64 {
         COUNT.with(Cell::get)
     }
 }
@@ -78,12 +78,12 @@ impl MachineId {
         self.0.to_vec()
     }
     /// Verify that this MachineId matches the given public key.
-    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::IdentityError> {
+    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::KeyError> {
         let derived = Self::from_public_key(pubkey);
         if *self == derived {
             Ok(())
         } else {
-            Err(crate::error::IdentityError::PeerIdMismatch)
+            Err(crate::error::KeyError::PeerIdMismatch)
         }
     }
 }
@@ -108,12 +108,12 @@ impl AgentId {
         self.0.to_vec()
     }
     /// Verify that this AgentId matches the given public key.
-    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::IdentityError> {
+    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::KeyError> {
         let derived = Self::from_public_key(pubkey);
         if *self == derived {
             Ok(())
         } else {
-            Err(crate::error::IdentityError::PeerIdMismatch)
+            Err(crate::error::KeyError::PeerIdMismatch)
         }
     }
 }
@@ -138,12 +138,12 @@ impl UserId {
         self.0.to_vec()
     }
     /// Verify that this UserId matches the given public key.
-    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::IdentityError> {
+    pub fn verify(&self, pubkey: &MlDsaPublicKey) -> Result<(), crate::error::KeyError> {
         let derived = Self::from_public_key(pubkey);
         if *self == derived {
             Ok(())
         } else {
-            Err(crate::error::IdentityError::PeerIdMismatch)
+            Err(crate::error::KeyError::PeerIdMismatch)
         }
     }
 }
@@ -223,9 +223,9 @@ impl Drop for MachineKeypair {
 
 impl MachineKeypair {
     /// Generate a new random MachineKeypair.
-    pub fn generate() -> Result<Self, crate::error::IdentityError> {
+    pub fn generate() -> Result<Self, crate::error::KeyError> {
         let (public_key, secret_key) = ant_quic::generate_ml_dsa_keypair()
-            .map_err(|e| crate::error::IdentityError::KeyGeneration(format!("{:?}", e)))?;
+            .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{:?}", e)))?;
         Ok(Self {
             public_key,
             secret_key,
@@ -253,12 +253,12 @@ impl MachineKeypair {
     pub fn from_bytes(
         public_key_bytes: &[u8],
         secret_key_bytes: &[u8],
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         let public_key = MlDsaPublicKey::from_bytes(public_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidPublicKey("failed to parse public key".to_string())
+            crate::error::KeyError::InvalidPublicKey("failed to parse public key".to_string())
         })?;
         let secret_key = MlDsaSecretKey::from_bytes(secret_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidSecretKey("failed to parse secret key".to_string())
+            crate::error::KeyError::InvalidSecretKey("failed to parse secret key".to_string())
         })?;
         Ok(Self {
             public_key,
@@ -298,9 +298,9 @@ impl Drop for AgentKeypair {
 
 impl AgentKeypair {
     /// Generate a new random AgentKeypair.
-    pub fn generate() -> Result<Self, crate::error::IdentityError> {
+    pub fn generate() -> Result<Self, crate::error::KeyError> {
         let (public_key, secret_key) = ant_quic::generate_ml_dsa_keypair()
-            .map_err(|e| crate::error::IdentityError::KeyGeneration(format!("{:?}", e)))?;
+            .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{:?}", e)))?;
         Ok(Self {
             public_key,
             secret_key,
@@ -328,12 +328,12 @@ impl AgentKeypair {
     pub fn from_bytes(
         public_key_bytes: &[u8],
         secret_key_bytes: &[u8],
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         let public_key = MlDsaPublicKey::from_bytes(public_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidPublicKey("failed to parse public key".to_string())
+            crate::error::KeyError::InvalidPublicKey("failed to parse public key".to_string())
         })?;
         let secret_key = MlDsaSecretKey::from_bytes(secret_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidSecretKey("failed to parse secret key".to_string())
+            crate::error::KeyError::InvalidSecretKey("failed to parse secret key".to_string())
         })?;
         Ok(Self {
             public_key,
@@ -377,9 +377,9 @@ impl Drop for UserKeypair {
 
 impl UserKeypair {
     /// Generate a new random UserKeypair.
-    pub fn generate() -> Result<Self, crate::error::IdentityError> {
+    pub fn generate() -> Result<Self, crate::error::KeyError> {
         let (public_key, secret_key) = ant_quic::generate_ml_dsa_keypair()
-            .map_err(|e| crate::error::IdentityError::KeyGeneration(format!("{:?}", e)))?;
+            .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{:?}", e)))?;
         Ok(Self {
             public_key,
             secret_key,
@@ -402,13 +402,13 @@ impl UserKeypair {
     ///
     /// Returns an error if the generated key bytes cannot be converted
     /// into the transport key types (never expected for a valid seed).
-    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, crate::error::IdentityError> {
+    pub fn from_seed(seed: &[u8; 32]) -> Result<Self, crate::error::KeyError> {
         use fips204::traits::{KeyGen, SerDes};
         let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(seed);
         let public_key = MlDsaPublicKey::from_bytes(&pk.into_bytes())
-            .map_err(|e| crate::error::IdentityError::KeyGeneration(format!("{e:?}")))?;
+            .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{e:?}")))?;
         let secret_key = MlDsaSecretKey::from_bytes(&sk.into_bytes())
-            .map_err(|e| crate::error::IdentityError::KeyGeneration(format!("{e:?}")))?;
+            .map_err(|e| crate::error::KeyError::KeyGeneration(format!("{e:?}")))?;
         Ok(Self {
             public_key,
             secret_key,
@@ -436,12 +436,12 @@ impl UserKeypair {
     pub fn from_bytes(
         public_key_bytes: &[u8],
         secret_key_bytes: &[u8],
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         let public_key = MlDsaPublicKey::from_bytes(public_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidPublicKey("failed to parse public key".to_string())
+            crate::error::KeyError::InvalidPublicKey("failed to parse public key".to_string())
         })?;
         let secret_key = MlDsaSecretKey::from_bytes(secret_key_bytes).map_err(|_| {
-            crate::error::IdentityError::InvalidSecretKey("failed to parse secret key".to_string())
+            crate::error::KeyError::InvalidSecretKey("failed to parse secret key".to_string())
         })?;
         Ok(Self {
             public_key,
@@ -565,7 +565,7 @@ impl AgentCertificate {
     pub fn issue(
         user_kp: &UserKeypair,
         agent_kp: &AgentKeypair,
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         Self::issue_with_expiry(user_kp, agent_kp, None)
     }
 
@@ -578,20 +578,17 @@ impl AgentCertificate {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::IdentityError::CertificateVerification`] if the
+    /// Returns [`crate::error::KeyError::CertificateVerification`] if the
     /// system clock is before the Unix epoch or signing fails.
     pub fn issue_with_expiry(
         user_kp: &UserKeypair,
         agent_kp: &AgentKeypair,
         not_after: Option<u64>,
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         let issued_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| {
-                crate::error::IdentityError::CertificateVerification(format!(
-                    "system time error: {}",
-                    e
-                ))
+                crate::error::KeyError::CertificateVerification(format!("system time error: {}", e))
             })?
             .as_secs();
 
@@ -605,7 +602,7 @@ impl AgentCertificate {
             &message,
         )
         .map_err(|e| {
-            crate::error::IdentityError::CertificateVerification(format!("signing failed: {:?}", e))
+            crate::error::KeyError::CertificateVerification(format!("signing failed: {:?}", e))
         })?;
 
         Ok(Self {
@@ -631,27 +628,24 @@ impl AgentCertificate {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::IdentityError::CertificateVerification`] if
+    /// Returns [`crate::error::KeyError::CertificateVerification`] if
     /// the submitted key does not parse as an ML-DSA-65 public key, the
     /// system clock is before the Unix epoch, or signing fails.
     pub fn issue_for_public_key(
         user_kp: &UserKeypair,
         agent_public_key_bytes: &[u8],
         not_after: Option<u64>,
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         // Fail closed on a malformed key rather than certifying garbage.
         if MlDsaPublicKey::from_bytes(agent_public_key_bytes).is_err() {
-            return Err(crate::error::IdentityError::CertificateVerification(
+            return Err(crate::error::KeyError::CertificateVerification(
                 "submitted agent public key is not a valid ML-DSA-65 key".to_string(),
             ));
         }
         let issued_at = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|e| {
-                crate::error::IdentityError::CertificateVerification(format!(
-                    "system time error: {}",
-                    e
-                ))
+                crate::error::KeyError::CertificateVerification(format!("system time error: {}", e))
             })?
             .as_secs();
 
@@ -665,7 +659,7 @@ impl AgentCertificate {
             &message,
         )
         .map_err(|e| {
-            crate::error::IdentityError::CertificateVerification(format!("signing failed: {:?}", e))
+            crate::error::KeyError::CertificateVerification(format!("signing failed: {:?}", e))
         })?;
 
         Ok(Self {
@@ -681,9 +675,9 @@ impl AgentCertificate {
     ///
     /// Reconstructs the signed message and verifies the ML-DSA-65 signature
     /// against the stored user public key.
-    pub fn verify(&self) -> Result<(), crate::error::IdentityError> {
+    pub fn verify(&self) -> Result<(), crate::error::KeyError> {
         let user_pubkey = MlDsaPublicKey::from_bytes(&self.user_public_key).map_err(|_| {
-            crate::error::IdentityError::CertificateVerification(
+            crate::error::KeyError::CertificateVerification(
                 "invalid user public key in certificate".to_string(),
             )
         })?;
@@ -691,7 +685,7 @@ impl AgentCertificate {
         let signature =
             ant_quic::crypto::raw_public_keys::pqc::MlDsaSignature::from_bytes(&self.signature)
                 .map_err(|e| {
-                    crate::error::IdentityError::CertificateVerification(format!(
+                    crate::error::KeyError::CertificateVerification(format!(
                         "invalid signature format: {:?}",
                         e
                     ))
@@ -704,7 +698,6 @@ impl AgentCertificate {
             self.not_after,
         );
 
-        #[cfg(test)]
         ml_dsa_verify_count::bump();
         ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(
             &user_pubkey,
@@ -712,7 +705,7 @@ impl AgentCertificate {
             &signature,
         )
         .map_err(|e| {
-            crate::error::IdentityError::CertificateVerification(format!(
+            crate::error::KeyError::CertificateVerification(format!(
                 "signature verification failed: {:?}",
                 e
             ))
@@ -720,9 +713,9 @@ impl AgentCertificate {
     }
 
     /// Derive the UserId from the stored user public key.
-    pub fn user_id(&self) -> Result<UserId, crate::error::IdentityError> {
+    pub fn user_id(&self) -> Result<UserId, crate::error::KeyError> {
         let pubkey = MlDsaPublicKey::from_bytes(&self.user_public_key).map_err(|_| {
-            crate::error::IdentityError::CertificateVerification(
+            crate::error::KeyError::CertificateVerification(
                 "invalid user public key in certificate".to_string(),
             )
         })?;
@@ -730,9 +723,9 @@ impl AgentCertificate {
     }
 
     /// Derive the AgentId from the stored agent public key.
-    pub fn agent_id(&self) -> Result<AgentId, crate::error::IdentityError> {
+    pub fn agent_id(&self) -> Result<AgentId, crate::error::KeyError> {
         let pubkey = MlDsaPublicKey::from_bytes(&self.agent_public_key).map_err(|_| {
-            crate::error::IdentityError::CertificateVerification(
+            crate::error::KeyError::CertificateVerification(
                 "invalid agent public key in certificate".to_string(),
             )
         })?;
@@ -790,8 +783,8 @@ impl AgentCertificate {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::IdentityError::Serialization`] on encode failure.
-    pub fn to_storage_bytes(&self) -> Result<Vec<u8>, crate::error::IdentityError> {
+    /// Returns [`crate::error::KeyError::Serialization`] on encode failure.
+    pub fn to_storage_bytes(&self) -> Result<Vec<u8>, crate::error::KeyError> {
         match self.not_after {
             None => {
                 let v1 = AgentCertificateV1Disk {
@@ -801,11 +794,11 @@ impl AgentCertificate {
                     issued_at: self.issued_at,
                 };
                 bincode::serialize(&v1)
-                    .map_err(|e| crate::error::IdentityError::Serialization(e.to_string()))
+                    .map_err(|e| crate::error::KeyError::Serialization(e.to_string()))
             }
             Some(_) => {
                 let body = bincode::serialize(self)
-                    .map_err(|e| crate::error::IdentityError::Serialization(e.to_string()))?;
+                    .map_err(|e| crate::error::KeyError::Serialization(e.to_string()))?;
                 let mut out = Vec::with_capacity(Self::CERT_DISK_V2_MAGIC.len() + body.len());
                 out.extend_from_slice(Self::CERT_DISK_V2_MAGIC);
                 out.extend_from_slice(&body);
@@ -821,16 +814,16 @@ impl AgentCertificate {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::error::IdentityError::Serialization`] on decode failure.
-    pub fn from_storage_bytes(bytes: &[u8]) -> Result<Self, crate::error::IdentityError> {
+    /// Returns [`crate::error::KeyError::Serialization`] on decode failure.
+    pub fn from_storage_bytes(bytes: &[u8]) -> Result<Self, crate::error::KeyError> {
         if bytes.len() >= Self::CERT_DISK_V2_MAGIC.len()
             && &bytes[..Self::CERT_DISK_V2_MAGIC.len()] == Self::CERT_DISK_V2_MAGIC
         {
             bincode::deserialize(&bytes[Self::CERT_DISK_V2_MAGIC.len()..])
-                .map_err(|e| crate::error::IdentityError::Serialization(e.to_string()))
+                .map_err(|e| crate::error::KeyError::Serialization(e.to_string()))
         } else {
             let v1: AgentCertificateV1Disk = bincode::deserialize(bytes)
-                .map_err(|e| crate::error::IdentityError::Serialization(e.to_string()))?;
+                .map_err(|e| crate::error::KeyError::Serialization(e.to_string()))?;
             Ok(Self {
                 user_public_key: v1.user_public_key,
                 agent_public_key: v1.agent_public_key,
@@ -984,7 +977,7 @@ impl Identity {
     /// not the owner's user key: a certificate-only device (#1860, A02).
     /// The agent builder creates one when `agent.cert` binds this agent and
     /// verifies; the owner key stays on another device.
-    pub(crate) fn new_with_certificate(
+    pub fn new_with_certificate(
         machine_keypair: MachineKeypair,
         agent_keypair: AgentKeypair,
         agent_certificate: AgentCertificate,
@@ -1000,8 +993,8 @@ impl Identity {
     /// Generate a new Identity with fresh machine and agent keypairs.
     ///
     /// User keys are not auto-generated — creating a human identity
-    /// is an intentional act via [`crate::AgentBuilder::with_user_key`].
-    pub fn generate() -> Result<Self, crate::error::IdentityError> {
+    /// is an intentional act via `AgentBuilder::with_user_key`.
+    pub fn generate() -> Result<Self, crate::error::KeyError> {
         Ok(Self {
             machine_keypair: MachineKeypair::generate()?,
             agent_keypair: AgentKeypair::generate()?,
@@ -1031,7 +1024,7 @@ impl Identity {
     /// The user ID an identity announce discloses: the user key's, else
     /// the issuer of this agent's certificate (a certificate-only device,
     /// see [`Self::new_with_certificate`]).
-    pub(crate) fn disclosed_user_id(&self) -> Option<UserId> {
+    pub fn disclosed_user_id(&self) -> Option<UserId> {
         self.user_id().or_else(|| {
             self.agent_certificate()
                 .and_then(|cert| cert.user_id().ok())
@@ -1240,9 +1233,9 @@ impl IntroductionCard {
 
     fn canonical_message(
         unsigned: &IntroductionCardUnsigned,
-    ) -> Result<Vec<u8>, crate::error::IdentityError> {
+    ) -> Result<Vec<u8>, crate::error::KeyError> {
         let body = bincode::serialize(unsigned).map_err(|e| {
-            crate::error::IdentityError::Serialization(format!(
+            crate::error::KeyError::Serialization(format!(
                 "failed to serialise introduction card for signing: {e}"
             ))
         })?;
@@ -1262,7 +1255,7 @@ impl IntroductionCard {
         identity: &Identity,
         display_name: Option<String>,
         services: Vec<ServiceEntry>,
-    ) -> Result<Self, crate::error::IdentityError> {
+    ) -> Result<Self, crate::error::KeyError> {
         let agent_id = identity.agent_id();
         let machine_id = identity.machine_id();
         let user_id = identity.user_id();
@@ -1298,7 +1291,7 @@ impl IntroductionCard {
             &message,
         )
         .map_err(|e| {
-            crate::error::IdentityError::CertificateVerification(format!(
+            crate::error::KeyError::CertificateVerification(format!(
                 "failed to sign introduction card: {e:?}"
             ))
         })?
@@ -1330,15 +1323,15 @@ impl IntroductionCard {
     /// # Errors
     ///
     /// Returns an error describing which check failed.
-    pub fn verify(&self) -> Result<(), crate::error::IdentityError> {
+    pub fn verify(&self) -> Result<(), crate::error::KeyError> {
         let machine_pub = MlDsaPublicKey::from_bytes(&self.machine_public_key).map_err(|_| {
-            crate::error::IdentityError::CertificateVerification(
+            crate::error::KeyError::CertificateVerification(
                 "invalid machine public key in introduction card".to_string(),
             )
         })?;
         let derived_machine_id = MachineId::from_public_key(&machine_pub);
         if derived_machine_id != self.machine_id {
-            return Err(crate::error::IdentityError::CertificateVerification(
+            return Err(crate::error::KeyError::CertificateVerification(
                 "machine_id does not match machine public key in introduction card".to_string(),
             ));
         }
@@ -1347,7 +1340,7 @@ impl IntroductionCard {
         let signature =
             ant_quic::crypto::raw_public_keys::pqc::MlDsaSignature::from_bytes(&self.signature)
                 .map_err(|e| {
-                    crate::error::IdentityError::CertificateVerification(format!(
+                    crate::error::KeyError::CertificateVerification(format!(
                         "invalid introduction card signature format: {e:?}"
                     ))
                 })?;
@@ -1357,7 +1350,7 @@ impl IntroductionCard {
             &signature,
         )
         .map_err(|e| {
-            crate::error::IdentityError::CertificateVerification(format!(
+            crate::error::KeyError::CertificateVerification(format!(
                 "introduction card signature verification failed: {e:?}"
             ))
         })?;
@@ -1367,20 +1360,20 @@ impl IntroductionCard {
                 cert.verify()?;
                 let cert_agent_id = cert.agent_id()?;
                 if cert_agent_id != self.agent_id {
-                    return Err(crate::error::IdentityError::CertificateVerification(
+                    return Err(crate::error::KeyError::CertificateVerification(
                         "introduction card certificate agent_id mismatch".to_string(),
                     ));
                 }
                 let cert_user_id = cert.user_id()?;
                 if cert_user_id != user_id {
-                    return Err(crate::error::IdentityError::CertificateVerification(
+                    return Err(crate::error::KeyError::CertificateVerification(
                         "introduction card certificate user_id mismatch".to_string(),
                     ));
                 }
                 Ok(())
             }
             (None, None) => Ok(()),
-            _ => Err(crate::error::IdentityError::CertificateVerification(
+            _ => Err(crate::error::KeyError::CertificateVerification(
                 "introduction card: user disclosure without matching certificate".to_string(),
             )),
         }
@@ -1908,7 +1901,7 @@ mod tests {
             .verify()
             .expect_err("corrupted signature must fail verify");
         assert!(
-            matches!(err, crate::error::IdentityError::CertificateVerification(_)),
+            matches!(err, crate::error::KeyError::CertificateVerification(_)),
             "corrupted signature must surface as CertificateVerification, got {err:?}"
         );
     }
@@ -1928,7 +1921,7 @@ mod tests {
             .verify()
             .expect_err("wrong-length signature must fail verify");
         assert!(
-            matches!(err, crate::error::IdentityError::CertificateVerification(_)),
+            matches!(err, crate::error::KeyError::CertificateVerification(_)),
             "wrong-length signature must surface as CertificateVerification, got {err:?}"
         );
     }
