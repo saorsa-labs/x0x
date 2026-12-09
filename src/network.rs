@@ -3450,7 +3450,90 @@ pub struct NetworkNode {
     /// [`NetworkNode::pause_shutdown_after_registry_clear_for_test`]).
     #[cfg(test)]
     registry_clear_pause_for_test: Arc<Mutex<Option<RegistryClearPause>>>,
+    in_flight_peer_dials: Arc<Mutex<InFlightPeerDialTable>>,
+    #[cfg(test)]
+    peer_dial_pause_for_test: Arc<Mutex<HashMap<AntPeerId, PeerDialPause>>>,
+    #[cfg(test)]
+    peer_dial_executions_for_test: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+#[derive(Debug, Clone)]
+enum CoalescedDialError {
+    ConnectionFailed(String),
+    NodeError(String),
+    NodeCreation(String),
+}
+
+impl CoalescedDialError {
+    fn from_network_error(err: NetworkError) -> Self {
+        match err {
+            NetworkError::ConnectionFailed(msg) => Self::ConnectionFailed(msg),
+            NetworkError::NodeError(msg) => Self::NodeError(msg),
+            NetworkError::NodeCreation(msg) => Self::NodeCreation(msg),
+            other => Self::ConnectionFailed(other.to_string()),
+        }
+    }
+
+    fn into_network_error(self) -> NetworkError {
+        match self {
+            Self::ConnectionFailed(msg) => NetworkError::ConnectionFailed(msg),
+            Self::NodeError(msg) => NetworkError::NodeError(msg),
+            Self::NodeCreation(msg) => NetworkError::NodeCreation(msg),
+        }
+    }
+}
+
+type CoalescedDialOutput =
+    Result<(SocketAddr, AntPeerId, ant_quic::TraversalMethod), CoalescedDialError>;
+
+#[derive(Debug)]
+struct InFlightPeerDial {
+    direct_only: bool,
+    addrs: Vec<SocketAddr>,
+    result_rx: tokio::sync::watch::Receiver<Option<CoalescedDialOutput>>,
+    cancel: tokio_util::sync::CancellationToken,
+    waiters: std::sync::atomic::AtomicUsize,
+}
+
+#[derive(Debug, Default)]
+struct InFlightPeerDialTable {
+    shutting_down: bool,
+    next_id: u64,
+    active: HashMap<AntPeerId, Arc<InFlightPeerDial>>,
+    tasks: HashMap<u64, tokio::task::JoinHandle<()>>,
+}
+
+struct PeerDialWaiterGuard {
+    table: Arc<Mutex<InFlightPeerDialTable>>,
+    peer_id: AntPeerId,
+    flight: Arc<InFlightPeerDial>,
+}
+
+impl Drop for PeerDialWaiterGuard {
+    fn drop(&mut self) {
+        let mut table = self
+            .table
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let remaining = self.flight.waiters.fetch_sub(1, Ordering::AcqRel) - 1;
+        if remaining == 0 {
+            self.flight.cancel.cancel();
+            if table
+                .active
+                .get(&self.peer_id)
+                .is_some_and(|cur| Arc::ptr_eq(cur, &self.flight))
+            {
+                table.active.remove(&self.peer_id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+type PeerDialPause = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// #1277 test seam: the worker reports on the sender that it cleared the
 /// session registry, then waits on the receiver before it shuts the
@@ -3904,6 +3987,11 @@ impl NetworkNode {
             sim_link,
             #[cfg(test)]
             registry_clear_pause_for_test: Arc::new(Mutex::new(None)),
+            in_flight_peer_dials: Arc::new(Mutex::new(InFlightPeerDialTable::default())),
+            #[cfg(test)]
+            peer_dial_pause_for_test: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            peer_dial_executions_for_test: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
 
         let receiver = network_node.spawn_receiver();
@@ -5754,8 +5842,10 @@ impl NetworkNode {
     /// Returns `NetworkError` if connection fails or node is not initialized.
     pub async fn connect_addr(&self, addr: SocketAddr) -> NetworkResult<AntPeerId> {
         // #484: normalize v4-mapped addresses at the explicit dial boundary.
-        self.connect_addr_with_origin(normalize_v4_mapped_addr(addr), "manual")
-            .await
+        let fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = NetworkResult<AntPeerId>> + Send + '_>,
+        > = Box::pin(self.connect_addr_with_origin(normalize_v4_mapped_addr(addr), "manual"));
+        fut.await
     }
 
     /// Address-only dial carrying the #292 refusal-log origin (eager-set,
@@ -6081,92 +6171,9 @@ impl NetworkNode {
     ///
     /// Returns `NetworkError` if connection fails.
     pub async fn connect_peer(&self, peer_id: AntPeerId) -> NetworkResult<(SocketAddr, AntPeerId)> {
-        // Issue #292 invariant C: refuse pre-socket when the id is known.
-        self.dial_gated(&peer_id, "peer").await?;
-        let node = self.require_node().await?;
-        let start = std::time::Instant::now();
-        let peer_conn = self
-            .dial_until_teardown(self.dial_peer_with_fallback_addrs(&node, peer_id, Vec::new()))
+        self.connect_peer_coalesced(peer_id, Vec::new(), false, "peer")
             .await
-            .ok_or_else(|| dial_abandoned("peer"))?
-            .map_err(|e| NetworkError::ConnectionFailed(e.to_string()))?;
-
-        // Issue #292 invariant C: a tombstone that landed mid-handshake
-        // must not admit — re-check the answered id before any bookkeeping.
-        self.dial_gated_answered(&node, &peer_conn.peer_id, "peer")
-            .await?;
-
-        let addr = match peer_conn.remote_addr {
-            TransportAddr::Udp(socket_addr) => socket_addr,
-            _ => {
-                return Err(NetworkError::ConnectionFailed(
-                    "Unsupported transport type".to_string(),
-                ))
-            }
-        };
-
-        // Identity gate — verify the responding peer is the one we requested,
-        // same as connect_peer_with_addrs. ant-quic performs QUIC-level
-        // authentication, so a mismatch here would be unexpected, but the
-        // guard ensures no cache bookkeeping or PeerConnected runs if it
-        // ever occurs (e.g., a reused connection whose far end rotated keys).
-        if peer_conn.peer_id != peer_id {
-            tracing::warn!(
-                target: "x0x::connect",
-                strategy = "peer",
-                requested_prefix = %hex_prefix(&peer_id.0, 4),
-                actual_prefix = %hex_prefix(&peer_conn.peer_id.0, 4),
-                %addr,
-                "identity mismatch on connect_peer: no cache bookkeeping"
-            );
-            if let Some(ref cache) = self.bootstrap_cache {
-                cache.record_failure(&peer_id).await;
-            }
-            return Err(NetworkError::ConnectionFailed(format!(
-                "identity mismatch: expected {:?} but {:?} answered",
-                peer_id, peer_conn.peer_id,
-            )));
-        }
-
-        // Record in bootstrap cache so future connections use the cached address
-        let dial_dur_ms = start.elapsed().as_millis() as u64;
-        let rtt_ms = Self::measured_connection_rtt_ms(
-            &node,
-            &peer_conn.peer_id,
-            peer_conn.traversal_method.is_direct(),
-            dial_dur_ms,
-        )
-        .await;
-        // #1112 (round 22): this dial has no address hints — ant-quic
-        // picked the address internally, so the pin verdict can only run
-        // on the ANSWERED connection's remote address.
-        self.enforce_seed_pin_on_answered_id_dial(&node, addr, &peer_conn.peer_id, "peer")
-            .await?;
-        // #1112 (round 11): leave source-session evidence for the frame
-        // guard — id-based dials never pass the address-dial seam.
-        self.note_observed_connection(&node, &peer_conn.peer_id, addr);
-        if let Some(ref cache) = self.bootstrap_cache {
-            if peer_conn.traversal_method.is_direct() {
-                merge_peer_addresses_in_cache(
-                    cache,
-                    peer_conn.peer_id,
-                    vec![addr],
-                    PeerSource::Connection,
-                )
-                .await;
-            }
-            cache
-                .record_success(&peer_conn.peer_id, rtt_ms.max(1))
-                .await;
-        }
-
-        self.emit_event(NetworkEvent::PeerConnected {
-            peer_id: peer_conn.peer_id.0,
-            address: addr,
-        });
-        self.note_connection_pool_activity(peer_conn.peer_id).await;
-
-        Ok((addr, peer_conn.peer_id))
+            .map(|(addr, peer, _)| (addr, peer))
     }
 
     /// Connect to a specific peer by ID using explicit address hints.
@@ -6196,12 +6203,147 @@ impl NetworkNode {
         } else {
             "peer_with_addrs"
         };
-        // Issue #292 invariant C: refuse pre-socket when the id is known.
+        self.connect_peer_coalesced(peer_id, addrs, direct_only, strategy)
+            .await
+    }
+
+    async fn connect_peer_coalesced(
+        &self,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+        direct_only: bool,
+        strategy: &'static str,
+    ) -> NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)> {
         self.dial_gated(&peer_id, strategy).await?;
-        // #484 (code review r1 item 4): normalize v4-mapped addresses at
-        // this shared boundary — verified-announcement auto-connect and
-        // every other addrs caller route through here.
-        let addrs: Vec<SocketAddr> = addrs.into_iter().map(normalize_v4_mapped_addr).collect();
+        let mut normalized_addrs = Vec::with_capacity(addrs.len());
+        for raw in addrs {
+            let addr = normalize_v4_mapped_addr(raw);
+            if !normalized_addrs.contains(&addr) {
+                normalized_addrs.push(addr);
+            }
+        }
+
+        let mut retried_after_narrower = false;
+        loop {
+            let node = self.require_node().await?;
+            let (flight, mut result_rx, is_follower) = {
+                let mut table = self
+                    .in_flight_peer_dials
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if table.shutting_down || self.shutdown_state.started.load(Ordering::Acquire) {
+                    return Err(dial_abandoned(strategy));
+                }
+                if let Some(existing) = table.active.get(&peer_id) {
+                    existing.waiters.fetch_add(1, Ordering::AcqRel);
+                    (Arc::clone(existing), existing.result_rx.clone(), true)
+                } else {
+                    let id = table.next_id;
+                    table.next_id = table.next_id.wrapping_add(1);
+                    let (result_tx, result_rx) = tokio::sync::watch::channel(None);
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let flight = Arc::new(InFlightPeerDial {
+                        direct_only,
+                        addrs: normalized_addrs.clone(),
+                        result_rx: result_rx.clone(),
+                        cancel: cancel.clone(),
+                        waiters: std::sync::atomic::AtomicUsize::new(1),
+                    });
+                    table.active.insert(peer_id, Arc::clone(&flight));
+
+                    let this = self.clone();
+                    let flight_for_task = Arc::clone(&flight);
+                    let task_addrs = normalized_addrs.clone();
+                    let handle = tokio::spawn(async move {
+                        let outcome = this
+                            .run_coalesced_peer_dial(
+                                node,
+                                peer_id,
+                                task_addrs,
+                                direct_only,
+                                strategy,
+                                cancel,
+                            )
+                            .await;
+                        let mut table = this
+                            .in_flight_peer_dials
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if table
+                            .active
+                            .get(&peer_id)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &flight_for_task))
+                        {
+                            table.active.remove(&peer_id);
+                        }
+                        table.tasks.remove(&id);
+                        drop(table);
+                        let _ = result_tx.send(Some(outcome));
+                    });
+                    table.tasks.insert(id, handle);
+                    (flight, result_rx, false)
+                }
+            };
+
+            let waiter_guard = PeerDialWaiterGuard {
+                table: Arc::clone(&self.in_flight_peer_dials),
+                peer_id,
+                flight: Arc::clone(&flight),
+            };
+
+            let outcome = tokio::select! {
+                biased;
+                () = self.shutdown_state.teardown.cancelled() => {
+                    return Err(dial_abandoned(strategy));
+                }
+                changed = result_rx.wait_for(Option::is_some) => match changed {
+                    Ok(value) => value
+                        .clone()
+                        .unwrap_or_else(|| Err(CoalescedDialError::from_network_error(dial_abandoned(strategy)))),
+                    Err(_) => {
+                        return Err(dial_abandoned(strategy));
+                    }
+                }
+            };
+
+            drop(waiter_guard);
+
+            match outcome {
+                Ok((addr, connected_peer, method)) => {
+                    if is_follower {
+                        self.dial_gated(&connected_peer, strategy).await?;
+                    }
+                    return Ok((addr, connected_peer, method));
+                }
+                Err(err) => {
+                    let flight_was_narrower = is_follower
+                        && ((flight.direct_only && !direct_only)
+                            || normalized_addrs
+                                .iter()
+                                .any(|addr| !flight.addrs.contains(addr)));
+                    if flight_was_narrower
+                        && !retried_after_narrower
+                        && !self.shutdown_state.started.load(Ordering::Acquire)
+                    {
+                        retried_after_narrower = true;
+                        self.dial_gated(&peer_id, strategy).await?;
+                        continue;
+                    }
+                    return Err(err.into_network_error());
+                }
+            }
+        }
+    }
+
+    async fn run_coalesced_peer_dial(
+        &self,
+        node: LinkNode,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+        direct_only: bool,
+        strategy: &'static str,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> CoalescedDialOutput {
         let v4_count = addrs.iter().filter(|a| a.is_ipv4()).count();
         let v6_count = addrs.len() - v4_count;
         tracing::debug!(
@@ -6212,13 +6354,6 @@ impl NetworkNode {
             v4_count,
             v6_count,
         );
-        let node = self.require_node().await?;
-        // Snapshot which peers are already connected BEFORE the dial. ant-quic
-        // may return a pre-existing reused connection (connect_orchestrated scans
-        // connected_peers by remote address). If the returned peer_id mismatches,
-        // we must NOT disconnect a connection that existed before our dial —
-        // that would be #206-class reconnect churn on a healthy peer that simply
-        // happened to share the cached address. We only close a NEW connection.
         let pre_dial_connected: std::collections::HashSet<AntPeerId> = node
             .connected_peers()
             .await
@@ -6227,18 +6362,36 @@ impl NetworkNode {
             .collect();
 
         let start = std::time::Instant::now();
-        let Some(peer_conn_res) = self
-            .dial_until_teardown(async {
+        let Some(peer_conn_res) = (tokio::select! {
+            biased;
+            () = self.shutdown_state.teardown.cancelled() => None,
+            () = cancel.cancelled() => None,
+            res = async {
+                #[cfg(test)]
+                {
+                    self.peer_dial_executions_for_test
+                        .fetch_add(1, Ordering::AcqRel);
+                    let pause = self
+                        .peer_dial_pause_for_test
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&peer_id);
+                    if let Some((reached, resume)) = pause {
+                        let _ = reached.send(());
+                        let _ = resume.await;
+                    }
+                }
                 if direct_only {
                     self.dial_peer_direct_only(&node, peer_id, addrs).await
                 } else {
                     self.dial_peer_with_fallback_addrs(&node, peer_id, addrs)
                         .await
                 }
-            })
-            .await
-        else {
-            return Err(dial_abandoned(strategy));
+            } => Some(res),
+        }) else {
+            return Err(CoalescedDialError::from_network_error(dial_abandoned(
+                strategy,
+            )));
         };
         let dur_ms = start.elapsed().as_millis() as u64;
 
@@ -6254,7 +6407,7 @@ impl NetworkNode {
                     error = %e,
                     "peer-authenticated dial failed"
                 );
-                return Err(NetworkError::ConnectionFailed(e.to_string()));
+                return Err(CoalescedDialError::ConnectionFailed(e.to_string()));
             }
         };
 
@@ -6268,31 +6421,17 @@ impl NetworkNode {
                     dur_ms,
                     "connected but transport type unsupported"
                 );
-                return Err(NetworkError::ConnectionFailed(
+                return Err(CoalescedDialError::ConnectionFailed(
                     "Unsupported transport type".to_string(),
                 ));
             }
         };
 
-        // Issue #292 invariant C: re-check the answered id after the
-        // handshake and before any bookkeeping so a tombstone that landed
-        // mid-dial never admits.
         self.dial_gated_answered(&node, &peer_conn.peer_id, strategy)
-            .await?;
+            .await
+            .map_err(CoalescedDialError::from_network_error)?;
 
-        // Identity gate — verify the responding peer is the one we requested
-        // BEFORE running any cache bookkeeping or emitting PeerConnected.
-        // Running bookkeeping first (the previous order) allowed a stale cache
-        // entry pointing at a different host ("Carol") to give Carol a
-        // record_success entry and a live connection, while the requested peer
-        // ("Alice") received record_failure, inverting cache quality. Fixes #302.
         if peer_conn.peer_id != peer_id {
-            // Only close the connection if it was NOT pre-existing before our
-            // dial. ant-quic's connect_orchestrated can return a live connection
-            // to a peer that shares the cached address ("Carol"). Tearing down a
-            // connection we did not open risks #206-class reconnect churn on a
-            // healthy, actively-used peer. A pre-existing connection is healthy;
-            // the fault is in the stale cache entry only.
             let was_pre_existing = pre_dial_connected.contains(&peer_conn.peer_id);
             tracing::warn!(
                 target: "x0x::connect",
@@ -6305,17 +6444,12 @@ impl NetworkNode {
                 "identity mismatch: skipping bookkeeping"
             );
             if !was_pre_existing {
-                // Connection was newly established by this dial — safe to close.
-                // Use plain disconnect (transport-level); the remote peer is not
-                // at fault, only the cache entry was stale.
                 let _ = node.disconnect(&peer_conn.peer_id).await;
             }
-            // Degrade the REQUESTED peer's cache quality: the stored address
-            // proved to lead to a different host. Do NOT penalise peer_conn.peer_id.
             if let Some(ref cache) = self.bootstrap_cache {
                 cache.record_failure(&peer_id).await;
             }
-            return Err(NetworkError::ConnectionFailed(format!(
+            return Err(CoalescedDialError::ConnectionFailed(format!(
                 "identity mismatch: expected {:?} but {:?} answered at {}",
                 peer_id, peer_conn.peer_id, addr,
             )));
@@ -6329,17 +6463,9 @@ impl NetworkNode {
             dur_ms,
         )
         .await;
-        // #1112 (round 22, Codex P2: id dials answered outside the
-        // address seam): the identity gate above proved WHO answered;
-        // this proves the pair is allowed where it answered — the
-        // answered connection's own remote address, so an
-        // internally-enriched landing on a pinned seed address is
-        // refused (closed, never reusable as transport assistance)
-        // exactly like an address-seam dial.
         self.enforce_seed_pin_on_answered_id_dial(&node, addr, &peer_conn.peer_id, strategy)
-            .await?;
-        // #1112 (round 11): leave source-session evidence for the frame
-        // guard — id-based dials never pass the address-dial seam.
+            .await
+            .map_err(CoalescedDialError::from_network_error)?;
         self.note_observed_connection(&node, &peer_conn.peer_id, addr);
         if let Some(ref cache) = self.bootstrap_cache {
             if peer_conn.traversal_method.is_direct() {
@@ -7757,6 +7883,7 @@ impl NetworkNode {
         let background_tasks = Arc::clone(&self.background_tasks);
         let one_sided_repair_task = Arc::clone(&self.one_sided_repair_task);
         let one_sided_probe_flights = Arc::clone(&self.one_sided_probe_flights);
+        let in_flight_peer_dials = Arc::clone(&self.in_flight_peer_dials);
         let authenticated_sessions = Arc::clone(&self.authenticated_sessions);
         #[cfg(test)]
         let shutdown_failure = Arc::clone(&self.shutdown_failure_for_test);
@@ -7786,6 +7913,23 @@ impl NetworkNode {
                 }
                 for flight in flights {
                     let _ = flight.await;
+                }
+                let peer_dial_handles: Vec<tokio::task::JoinHandle<()>> = {
+                    let mut table = in_flight_peer_dials
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    table.shutting_down = true;
+                    for flight in table.active.values() {
+                        flight.cancel.cancel();
+                    }
+                    table.active.clear();
+                    table.tasks.drain().map(|(_, handle)| handle).collect()
+                };
+                for handle in &peer_dial_handles {
+                    handle.abort();
+                }
+                for handle in peer_dial_handles {
+                    let _ = handle.await;
                 }
                 let handles: Vec<tokio::task::JoinHandle<()>> = match background_tasks.lock() {
                     Ok(mut tasks) => tasks.drain(..).collect(),
@@ -7866,6 +8010,43 @@ impl NetworkNode {
             .registry_clear_pause_for_test
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((cleared, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_next_peer_dial_for_test(
+        &self,
+        peer_id: AntPeerId,
+        reached: tokio::sync::oneshot::Sender<()>,
+        resume: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        self.peer_dial_pause_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer_id, (reached, resume));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peer_dial_executions_for_test(&self) -> usize {
+        self.peer_dial_executions_for_test.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_peer_dial_count_for_test(&self) -> usize {
+        self.in_flight_peer_dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_flight_peer_dial_waiters_for_test(&self, peer_id: &AntPeerId) -> usize {
+        self.in_flight_peer_dials
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .active
+            .get(peer_id)
+            .map_or(0, |flight| flight.waiters.load(Ordering::Acquire))
     }
 
     /// Drive one outbound dial unless network teardown has started (#1262).
@@ -18834,5 +19015,433 @@ mod merge_peer_tests {
         assert_eq!(*slot.lock().unwrap(), None);
         notify.notified().await;
         assert_eq!(NetworkNode::clear_relay_public_addr(&slot, &notify), None);
+    }
+
+    mod peer_dial_coalescing_tests {
+        use super::*;
+        use saorsa_gossip_transport::GossipTransport;
+
+        async fn sim_node(plane: &str, host: u8) -> (NetworkNode, SocketAddr) {
+            let addr = SocketAddr::from(([198, 18, 0, host], 5483));
+            let config = NetworkConfig {
+                bind_addr: Some(addr),
+                network_id: Some(plane.to_string()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..NetworkConfig::default()
+            };
+            let node = NetworkNode::new(config, None, None).await.unwrap();
+            (node, addr)
+        }
+
+        async fn wait_for_waiters(node: &NetworkNode, peer_id: &AntPeerId, expected: usize) {
+            for _ in 0..1024 {
+                if node.in_flight_peer_dial_waiters_for_test(peer_id) == expected {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+            panic!(
+                "expected {} waiters for {:?}, observed {}",
+                expected,
+                peer_id,
+                node.in_flight_peer_dial_waiters_for_test(peer_id)
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn concurrent_dials_same_peer_coalesce_into_single_flight() {
+            let plane = "coalesce-same-peer";
+            let fabric = sim::SimFabric::new(233501);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+            let bob_gossip = ant_to_gossip_peer_id(&bob_peer);
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower_addrs =
+                tokio::spawn(
+                    async move { a2.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            let a3 = alice.clone();
+            let follower_gossip =
+                tokio::spawn(async move { GossipTransport::dial(&a3, bob_gossip, bob_addr).await });
+            let a4 = alice.clone();
+            let follower_peer = tokio::spawn(async move { a4.connect_peer(bob_peer).await });
+
+            wait_for_waiters(&alice, &bob_peer, 4).await;
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 1);
+
+            let _ = resume_tx.send(());
+
+            let (r1, r2, r3, r4) =
+                tokio::join!(leader, follower_addrs, follower_gossip, follower_peer);
+            assert_eq!(r1.unwrap().unwrap(), (bob_addr, bob_peer));
+            assert_eq!(r2.unwrap().unwrap(), (bob_addr, bob_peer));
+            r3.unwrap().unwrap();
+            assert_eq!(r4.unwrap().unwrap(), (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn concurrent_dials_different_peers_run_independently() {
+            let plane = "coalesce-diff-peers";
+            let fabric = sim::SimFabric::new(233502);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let (carol, carol_addr) = sim_node(plane, 3).await;
+            let bob_peer = bob.peer_id();
+            let carol_peer = carol.peer_id();
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let bob_dial =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let carol_res = alice
+                .connect_peer_with_addrs(carol_peer, vec![carol_addr])
+                .await
+                .unwrap();
+            assert_eq!(carol_res, (carol_addr, carol_peer));
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 1);
+
+            let _ = resume_tx.send(());
+            assert_eq!(bob_dial.await.unwrap().unwrap(), (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 2);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+            carol.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn leader_cancellation_keeps_flight_alive_for_follower() {
+            let plane = "coalesce-leader-cancel";
+            let fabric = sim::SimFabric::new(233503);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower =
+                tokio::spawn(
+                    async move { a2.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            wait_for_waiters(&alice, &bob_peer, 2).await;
+
+            leader.abort();
+            assert!(leader.await.unwrap_err().is_cancelled());
+            wait_for_waiters(&alice, &bob_peer, 1).await;
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 1);
+
+            let _ = resume_tx.send(());
+            assert_eq!(follower.await.unwrap().unwrap(), (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn last_waiter_cancellation_aborts_flight_and_clears_slot() {
+            let plane = "coalesce-last-waiter-cancel";
+            let fabric = sim::SimFabric::new(233504);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let only_caller =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            only_caller.abort();
+            assert!(only_caller.await.unwrap_err().is_cancelled());
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+            for _ in 0..64 {
+                if resume_tx.is_closed() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(resume_tx.is_closed());
+
+            let next = alice
+                .connect_peer_with_addrs(bob_peer, vec![bob_addr])
+                .await
+                .unwrap();
+            assert_eq!(next, (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 2);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn identical_failed_dials_coalesce_without_retry() {
+            let plane = "coalesce-failed-same";
+            let fabric = sim::SimFabric::new(233505);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let missing_peer = ant_quic::PeerId([0x77u8; 32]);
+            let dead_addr = SocketAddr::from(([198, 18, 0, 99], 5483));
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(missing_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader = tokio::spawn(async move {
+                a1.connect_peer_with_addrs(missing_peer, vec![dead_addr])
+                    .await
+            });
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower = tokio::spawn(async move {
+                a2.connect_peer_with_addrs(missing_peer, vec![dead_addr])
+                    .await
+            });
+            wait_for_waiters(&alice, &missing_peer, 2).await;
+
+            let _ = resume_tx.send(());
+            let (r1, r2) = tokio::join!(leader, follower);
+            assert!(r1.unwrap().is_err());
+            assert!(r2.unwrap().is_err());
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn follower_with_additional_addrs_retries_after_narrower_flight_fails() {
+            let plane = "coalesce-broader-addrs";
+            let fabric = sim::SimFabric::new(233506);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+            let dead_addr = SocketAddr::from(([198, 18, 0, 99], 5483));
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![dead_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower = tokio::spawn(async move {
+                a2.connect_peer_with_addrs(bob_peer, vec![dead_addr, bob_addr])
+                    .await
+            });
+            wait_for_waiters(&alice, &bob_peer, 2).await;
+
+            let _ = resume_tx.send(());
+            let (r1, r2) = tokio::join!(leader, follower);
+            assert!(r1.unwrap().is_err());
+            assert_eq!(r2.unwrap().unwrap(), (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 2);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn full_dial_follower_retries_after_direct_only_flight_fails() {
+            let plane = "coalesce-direct-only-retry";
+            let fabric = sim::SimFabric::new(233507);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+            let dead_addr = SocketAddr::from(([198, 18, 0, 99], 5483));
+
+            let (reached1_tx, reached1_rx) = tokio::sync::oneshot::channel();
+            let (resume1_tx, resume1_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached1_tx, resume1_rx);
+
+            let a1 = alice.clone();
+            let leader = tokio::spawn(async move {
+                a1.connect_peer_with_addrs_with_method(bob_peer, vec![dead_addr], true)
+                    .await
+            });
+            reached1_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower = tokio::spawn(async move {
+                a2.connect_peer_with_addrs_with_method(bob_peer, vec![dead_addr], false)
+                    .await
+            });
+            wait_for_waiters(&alice, &bob_peer, 2).await;
+
+            let (reached2_tx, reached2_rx) = tokio::sync::oneshot::channel();
+            let (resume2_tx, resume2_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached2_tx, resume2_rx);
+
+            let _ = resume1_tx.send(());
+            assert!(leader.await.unwrap().is_err());
+
+            reached2_rx.await.unwrap();
+            alice
+                .upsert_peer_hints(bob_peer, vec![bob_addr], None)
+                .await
+                .unwrap();
+            let _ = resume2_tx.send(());
+
+            let (addr, peer, _) = follower.await.unwrap().unwrap();
+            assert_eq!((addr, peer), (bob_addr, bob_peer));
+            assert_eq!(alice.peer_dial_executions_for_test(), 2);
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn shutdown_aborts_in_flight_coalesced_dial_cleanly() {
+            let plane = "coalesce-shutdown";
+            let fabric = sim::SimFabric::new(233508);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (_resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower =
+                tokio::spawn(
+                    async move { a2.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            wait_for_waiters(&alice, &bob_peer, 2).await;
+
+            alice.try_shutdown().await.unwrap();
+
+            let (r1, r2) = tokio::join!(leader, follower);
+            let e1 = r1.unwrap().unwrap_err().to_string();
+            let e2 = r2.unwrap().unwrap_err().to_string();
+            assert!(
+                e1.contains("dial abandoned"),
+                "unexpected leader error: {e1}"
+            );
+            assert!(
+                e2.contains("dial abandoned"),
+                "unexpected follower error: {e2}"
+            );
+            assert_eq!(alice.in_flight_peer_dial_count_for_test(), 0);
+
+            bob.try_shutdown().await.unwrap();
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        async fn suppressed_peer_refused_before_and_mid_flight() {
+            let plane = "coalesce-suppression";
+            let fabric = sim::SimFabric::new(233509);
+            sim::register(plane, &fabric);
+            let (alice, _) = sim_node(plane, 1).await;
+            let (bob, bob_addr) = sim_node(plane, 2).await;
+            let bob_peer = bob.peer_id();
+
+            let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+            let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+            alice.pause_next_peer_dial_for_test(bob_peer, reached_tx, resume_rx);
+
+            let a1 = alice.clone();
+            let leader =
+                tokio::spawn(
+                    async move { a1.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            reached_rx.await.unwrap();
+
+            let a2 = alice.clone();
+            let follower =
+                tokio::spawn(
+                    async move { a2.connect_peer_with_addrs(bob_peer, vec![bob_addr]).await },
+                );
+            wait_for_waiters(&alice, &bob_peer, 2).await;
+
+            alice
+                .disconnect_with_reason(&bob_peer, DisconnectReason::PolicyRejection)
+                .await
+                .unwrap();
+
+            let refused_new = alice
+                .connect_peer_with_addrs(bob_peer, vec![bob_addr])
+                .await;
+            assert!(refused_new.is_err());
+
+            let _ = resume_tx.send(());
+            let (r1, r2) = tokio::join!(leader, follower);
+            assert!(r1.unwrap().is_err());
+            assert!(r2.unwrap().is_err());
+            assert_eq!(alice.peer_dial_executions_for_test(), 1);
+            assert!(!alice.is_connected(&bob_peer).await);
+
+            alice.try_shutdown().await.unwrap();
+            bob.try_shutdown().await.unwrap();
+        }
     }
 }
