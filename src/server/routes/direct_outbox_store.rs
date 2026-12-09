@@ -97,6 +97,42 @@ struct ReadDbState {
     has_expired_ledger_rows: bool,
 }
 
+#[cfg(test)]
+pub(super) struct StorePragmas {
+    pub(super) journal_mode: String,
+    pub(super) synchronous: i64,
+    pub(super) fullfsync: i64,
+    pub(super) checkpoint_fullfsync: i64,
+    pub(super) user_version: i32,
+}
+
+#[cfg(test)]
+pub(super) type PostCommitHook = (
+    tokio::sync::oneshot::Sender<()>,
+    std::sync::mpsc::Receiver<()>,
+);
+
+struct StoreOpenError {
+    corrupt: bool,
+    message: String,
+}
+
+impl StoreOpenError {
+    fn corrupt(message: impl Into<String>) -> Self {
+        Self {
+            corrupt: true,
+            message: message.into(),
+        }
+    }
+
+    fn transient(message: impl Into<String>) -> Self {
+        Self {
+            corrupt: false,
+            message: message.into(),
+        }
+    }
+}
+
 pub(super) struct SqliteOutboxStore {
     db_path: PathBuf,
     legacy_outbox_path: PathBuf,
@@ -104,7 +140,13 @@ pub(super) struct SqliteOutboxStore {
     conn: Arc<StdMutex<Option<Connection>>>,
     #[cfg(test)]
     skip_migration_rename: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    busy_timeout_ms: Arc<std::sync::atomic::AtomicI64>,
+    #[cfg(test)]
+    after_enqueue_commit_hook: Arc<StdMutex<Option<PostCommitHook>>>,
 }
+
+const DEFAULT_BUSY_TIMEOUT_MS: i64 = 5_000;
 
 impl SqliteOutboxStore {
     pub(super) fn new(path: PathBuf) -> Self {
@@ -129,6 +171,22 @@ impl SqliteOutboxStore {
             conn: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             skip_migration_rename: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            busy_timeout_ms: Arc::new(std::sync::atomic::AtomicI64::new(DEFAULT_BUSY_TIMEOUT_MS)),
+            #[cfg(test)]
+            after_enqueue_commit_hook: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    fn current_busy_timeout_ms(&self) -> i64 {
+        #[cfg(test)]
+        {
+            self.busy_timeout_ms
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            DEFAULT_BUSY_TIMEOUT_MS
         }
     }
 
@@ -144,24 +202,57 @@ impl SqliteOutboxStore {
     }
 
     #[cfg(test)]
-    pub(super) async fn pragmas(&self) -> Result<(String, i64, i32), String> {
+    pub(super) fn set_busy_timeout_ms(&self, ms: i64) {
+        self.busy_timeout_ms
+            .store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_after_enqueue_commit_hook(&self, hook: PostCommitHook) {
+        let mut guard = self
+            .after_enqueue_commit_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(hook);
+    }
+
+    #[cfg(test)]
+    pub(super) fn sync_parent_dir_for_test(&self) -> Result<(), String> {
+        sync_parent_dir(&self.db_path)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn pragmas(&self) -> Result<StorePragmas, String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
-            let journal: String = conn
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
+            let journal_mode: String = conn
                 .pragma_query_value(None, "journal_mode", |r| r.get(0))
                 .map_err(|e| format!("read journal_mode: {e}"))?;
-            let sync: i64 = conn
+            let synchronous: i64 = conn
                 .pragma_query_value(None, "synchronous", |r| r.get(0))
                 .map_err(|e| format!("read synchronous: {e}"))?;
-            let version: i32 = conn
+            let fullfsync: i64 = conn
+                .pragma_query_value(None, "fullfsync", |r| r.get(0))
+                .map_err(|e| format!("read fullfsync: {e}"))?;
+            let checkpoint_fullfsync: i64 = conn
+                .pragma_query_value(None, "checkpoint_fullfsync", |r| r.get(0))
+                .map_err(|e| format!("read checkpoint_fullfsync: {e}"))?;
+            let user_version: i32 = conn
                 .pragma_query_value(None, "user_version", |r| r.get(0))
                 .map_err(|e| format!("read user_version: {e}"))?;
-            Ok((journal, sync, version))
+            Ok(StorePragmas {
+                journal_mode,
+                synchronous,
+                fullfsync,
+                checkpoint_fullfsync,
+                user_version,
+            })
         })
         .await
     }
@@ -170,11 +261,12 @@ impl SqliteOutboxStore {
     pub(super) async fn set_read_only(&self, read_only: bool) -> Result<(), String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
             let pragma = if read_only { "ON" } else { "OFF" };
             conn.pragma_update(None, "query_only", pragma)
                 .map_err(|e| format!("set query_only={pragma}: {e}"))
@@ -191,6 +283,7 @@ impl SqliteOutboxStore {
         let legacy_outbox_path = self.legacy_outbox_path.clone();
         let legacy_outcomes_path = self.legacy_outcomes_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         #[cfg(test)]
         let skip_rename = self
             .skip_migration_rename
@@ -210,6 +303,7 @@ impl SqliteOutboxStore {
                 &legacy_outcomes_path,
                 now.wall_ms,
                 wall_now_ms,
+                busy_timeout_ms,
                 skip_rename,
             ))
         })
@@ -233,11 +327,20 @@ impl SqliteOutboxStore {
     ) -> Result<(), String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
+        #[cfg(test)]
+        let hook = {
+            let mut guard = self
+                .after_enqueue_commit_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take()
+        };
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("begin enqueue tx: {e}"))?;
@@ -248,10 +351,23 @@ impl SqliteOutboxStore {
                 )
                 .map_err(|e| format!("forget prior outcome: {e}"))?;
             }
-            upsert_obligation_tx(&tx, &obligation, None)?;
+            let existing_last_real: Option<u64> = tx
+                .query_row(
+                    "SELECT MAX(last_real_attempt_wall_ms) FROM obligations WHERE recipient = ?1",
+                    params![&obligation.recipient],
+                    |row| row.get::<_, Option<i64>>(0),
+                )
+                .map_err(|e| format!("read recipient last_real_attempt_wall_ms: {e}"))?
+                .and_then(|v| u64::try_from(v).ok());
+            upsert_obligation_tx(&tx, &obligation, existing_last_real)?;
             prune_and_cap_ledger_tx(&tx, wall_now_ms)?;
             tx.commit().map_err(|e| format!("commit enqueue tx: {e}"))?;
             enforce_wal_permissions(&db_path);
+            #[cfg(test)]
+            if let Some((entered_tx, proceed_rx)) = hook {
+                let _ = entered_tx.send(());
+                let _ = proceed_rx.recv();
+            }
             Ok(())
         })
         .await
@@ -266,11 +382,12 @@ impl SqliteOutboxStore {
     ) -> Result<(), String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("begin settle tx: {e}"))?;
@@ -310,11 +427,12 @@ impl SqliteOutboxStore {
     ) -> Result<(), String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("begin record_attempts tx: {e}"))?;
@@ -353,11 +471,12 @@ impl SqliteOutboxStore {
     ) -> Result<(), String> {
         let db_path = self.db_path.clone();
         let conn = Arc::clone(&self.conn);
+        let busy_timeout_ms = self.current_busy_timeout_ms();
         run_blocking(move || {
             let mut guard = conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let conn = ensure_open(&mut guard, &db_path)?;
+            let conn = ensure_open(&mut guard, &db_path, busy_timeout_ms)?;
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| format!("begin settle_pass tx: {e}"))?;
@@ -419,27 +538,68 @@ async fn run_blocking<T: Send + 'static>(
         .map_err(|e| format!("outbox db task failed: {e}"))?
 }
 
+fn is_corrupt_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(ffi, _)
+            if matches!(
+                ffi.code,
+                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+            )
+    )
+}
+
+fn classify_sqlite_error(context: &str, err: rusqlite::Error) -> StoreOpenError {
+    StoreOpenError {
+        corrupt: is_corrupt_sqlite_error(&err),
+        message: format!("{context}: {err}"),
+    }
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir = std::fs::File::open(parent)
+        .map_err(|e| format!("open outbox dir {} for fsync: {e}", parent.display()))?;
+    dir.sync_all()
+        .map_err(|e| format!("fsync outbox dir {}: {e}", parent.display()))
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
+
 fn ensure_open<'a>(
     slot: &'a mut Option<Connection>,
     db_path: &Path,
+    busy_timeout_ms: i64,
 ) -> Result<&'a mut Connection, String> {
     if slot.is_none() {
-        *slot = Some(open_and_init(db_path)?);
+        *slot = Some(open_and_init(db_path, busy_timeout_ms).map_err(|e| e.message)?);
     }
     slot.as_mut()
         .ok_or_else(|| "outbox db connection unavailable".to_string())
 }
 
-fn open_and_init(db_path: &Path) -> Result<Connection, String> {
+fn open_and_init(db_path: &Path, busy_timeout_ms: i64) -> Result<Connection, StoreOpenError> {
     if let Some(parent) = db_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create outbox dir {}: {e}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            StoreOpenError::transient(format!("create outbox dir {}: {e}", parent.display()))
+        })?;
     }
     if db_path.is_dir() {
-        return Err(format!("{} is a directory", db_path.display()));
+        return Err(StoreOpenError::transient(format!(
+            "{} is a directory",
+            db_path.display()
+        )));
     }
+    let existed = db_path.exists();
     #[cfg(unix)]
-    if !db_path.exists() {
+    if !existed {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .create(true)
@@ -447,35 +607,52 @@ fn open_and_init(db_path: &Path) -> Result<Connection, String> {
             .write(true)
             .mode(0o600)
             .open(db_path)
-            .map_err(|e| format!("create private {}: {e}", db_path.display()))?;
+            .map_err(|e| {
+                StoreOpenError::transient(format!("create private {}: {e}", db_path.display()))
+            })?;
     }
-    let mut conn =
-        Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
-    conn.pragma_update(None, "busy_timeout", 5_000i64)
-        .map_err(|e| format!("set busy_timeout: {e}"))?;
-    let _: String = conn
+    let mut conn = Connection::open(db_path)
+        .map_err(|e| classify_sqlite_error(&format!("open {}", db_path.display()), e))?;
+    conn.pragma_update(None, "busy_timeout", busy_timeout_ms)
+        .map_err(|e| classify_sqlite_error("set busy_timeout", e))?;
+    let journal_mode: String = conn
         .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-        .map_err(|e| format!("set journal_mode=WAL: {e}"))?;
+        .map_err(|e| classify_sqlite_error("set journal_mode=WAL", e))?;
+    if !journal_mode.eq_ignore_ascii_case("wal") {
+        return Err(StoreOpenError::transient(format!(
+            "set journal_mode=WAL returned {journal_mode:?}"
+        )));
+    }
     conn.pragma_update(None, "synchronous", "FULL")
-        .map_err(|e| format!("set synchronous=FULL: {e}"))?;
+        .map_err(|e| classify_sqlite_error("set synchronous=FULL", e))?;
+    // On macOS, synchronous=FULL uses plain fsync unless fullfsync/checkpoint_fullfsync
+    // are enabled (F_FULLFSYNC); both pragmas are no-ops on Linux.
+    conn.pragma_update(None, "fullfsync", "ON")
+        .map_err(|e| classify_sqlite_error("set fullfsync=ON", e))?;
+    conn.pragma_update(None, "checkpoint_fullfsync", "ON")
+        .map_err(|e| classify_sqlite_error("set checkpoint_fullfsync=ON", e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("chmod 0600 {}: {e}", db_path.display()))?;
+        std::fs::set_permissions(db_path, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            StoreOpenError::transient(format!("chmod 0600 {}: {e}", db_path.display()))
+        })?;
     }
     enforce_wal_permissions(db_path);
 
     let check: String = conn
         .pragma_query_value(None, "quick_check", |row| row.get(0))
-        .map_err(|e| format!("quick_check failed: {e}"))?;
+        .map_err(|e| classify_sqlite_error("quick_check failed", e))?;
     if check != "ok" {
-        return Err(format!("quick_check reported: {check}"));
+        return Err(StoreOpenError::corrupt(format!(
+            "quick_check reported: {check}"
+        )));
     }
 
     let version: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| format!("read user_version: {e}"))?;
+        .map_err(|e| classify_sqlite_error("read user_version", e))?;
+    let mut initialized_schema = false;
     match version {
         0 => {
             let user_tables: i64 = conn
@@ -485,20 +662,23 @@ fn open_and_init(db_path: &Path) -> Result<Connection, String> {
                     [],
                     |row| row.get(0),
                 )
-                .map_err(|e| format!("inspect schema tables: {e}"))?;
+                .map_err(|e| classify_sqlite_error("inspect schema tables", e))?;
             if user_tables > 0 {
-                return Err("unexpected tables with user_version 0".to_string());
+                return Err(StoreOpenError::corrupt(
+                    "unexpected tables with user_version 0",
+                ));
             }
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|e| format!("begin schema init tx: {e}"))?;
+                .map_err(|e| classify_sqlite_error("begin schema init tx", e))?;
             tx.execute_batch(SCHEMA_SQL)
-                .map_err(|e| format!("init schema: {e}"))?;
+                .map_err(|e| classify_sqlite_error("init schema", e))?;
             tx.pragma_update(None, "user_version", OUTBOX_DB_SCHEMA_VERSION)
-                .map_err(|e| format!("set user_version: {e}"))?;
+                .map_err(|e| classify_sqlite_error("set user_version", e))?;
             tx.commit()
-                .map_err(|e| format!("commit schema init: {e}"))?;
+                .map_err(|e| classify_sqlite_error("commit schema init", e))?;
             enforce_wal_permissions(db_path);
+            initialized_schema = true;
         }
         OUTBOX_DB_SCHEMA_VERSION => {
             for table in REQUIRED_TABLES {
@@ -508,21 +688,27 @@ fn open_and_init(db_path: &Path) -> Result<Connection, String> {
                         params![table],
                         |row| row.get(0),
                     )
-                    .map_err(|e| format!("verify table {table}: {e}"))?;
+                    .map_err(|e| classify_sqlite_error(&format!("verify table {table}"), e))?;
                 if exists == 0 {
-                    return Err(format!("missing required table {table}"));
+                    return Err(StoreOpenError::corrupt(format!(
+                        "missing required table {table}"
+                    )));
                 }
             }
         }
         other => {
-            return Err(format!(
+            return Err(StoreOpenError::corrupt(format!(
                 "unsupported schema version {other} (expected {OUTBOX_DB_SCHEMA_VERSION})"
-            ));
+            )));
         }
+    }
+    if !existed || initialized_schema {
+        sync_parent_dir(db_path).map_err(StoreOpenError::transient)?;
     }
     Ok(conn)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_and_migrate_sync(
     slot: &mut Option<Connection>,
     db_path: &Path,
@@ -530,36 +716,37 @@ fn load_and_migrate_sync(
     legacy_outcomes_path: &Path,
     aside_stamp_ms: u64,
     wall_now_ms: u64,
+    busy_timeout_ms: i64,
     skip_rename: bool,
 ) -> LoadedOutbox {
     let mut errors = Vec::new();
     let existed = db_path.exists();
-    let mut conn = match open_and_init(db_path)
-        .and_then(|c| read_and_validate_db(&c, wall_now_ms).map(|state| (c, state)))
-    {
-        Ok((c, _)) => c,
+    let mut conn = match open_and_init(db_path, busy_timeout_ms) {
+        Ok(c) => c,
         Err(err) => {
-            if existed {
+            if err.corrupt && existed {
                 let aside = move_db_aside(db_path, aside_stamp_ms);
                 tracing::warn!(
                     path = %db_path.display(),
                     aside = %aside.display(),
-                    error = %err,
-                    "direct send outbox db corrupt or unreadable; moved aside and starting empty"
+                    error = %err.message,
+                    "direct send outbox db corrupt or unsupported schema; moved aside and starting empty"
                 );
                 errors.push(format!(
-                    "{}: direct send outbox db {err} (file moved aside to {})",
+                    "{}: direct send outbox db {} (file moved aside to {})",
                     db_path.display(),
+                    err.message,
                     aside.display()
                 ));
-                match open_and_init(db_path) {
+                match open_and_init(db_path, busy_timeout_ms) {
                     Ok(fresh) => {
                         *slot = Some(fresh);
                     }
                     Err(reopen_err) => {
                         errors.push(format!(
-                            "failed to open fresh outbox db {}: {reopen_err}",
-                            db_path.display()
+                            "failed to open fresh outbox db {}: {}",
+                            db_path.display(),
+                            reopen_err.message
                         ));
                     }
                 }
@@ -572,10 +759,10 @@ fn load_and_migrate_sync(
             }
             tracing::warn!(
                 path = %db_path.display(),
-                error = %err,
-                "failed to open direct send outbox db"
+                error = %err.message,
+                "failed to open direct send outbox db; keeping file in place"
             );
-            errors.push(err);
+            errors.push(err.message);
             return LoadedOutbox {
                 entries: HashMap::new(),
                 last_real_attempt_walls: HashMap::new(),
@@ -595,27 +782,62 @@ fn load_and_migrate_sync(
         skip_rename,
         &mut errors,
     ) {
-        errors.push(err);
-    }
-
-    let mut state = match read_and_validate_db(&conn, wall_now_ms) {
-        Ok(state) => state,
-        Err(err) => {
+        if err.corrupt {
             drop(conn);
             let aside = move_db_aside(db_path, aside_stamp_ms);
             tracing::warn!(
                 path = %db_path.display(),
                 aside = %aside.display(),
-                error = %err,
-                "direct send outbox db failed post-migration validation; moved aside"
+                error = %err.message,
+                "direct send outbox db corrupt during migration; moved aside"
             );
             errors.push(format!(
-                "{}: direct send outbox db {err} (file moved aside to {})",
+                "{}: direct send outbox db {} (file moved aside to {})",
                 db_path.display(),
+                err.message,
                 aside.display()
             ));
-            if let Ok(fresh) = open_and_init(db_path) {
+            if let Ok(fresh) = open_and_init(db_path, busy_timeout_ms) {
                 *slot = Some(fresh);
+            }
+            return LoadedOutbox {
+                entries: HashMap::new(),
+                last_real_attempt_walls: HashMap::new(),
+                terminal: TerminalLedger::default(),
+                errors,
+            };
+        }
+        errors.push(err.message);
+    }
+
+    let mut state = match read_and_validate_db(&conn, db_path, wall_now_ms) {
+        Ok(state) => state,
+        Err(err) => {
+            drop(conn);
+            if err.corrupt {
+                let aside = move_db_aside(db_path, aside_stamp_ms);
+                tracing::warn!(
+                    path = %db_path.display(),
+                    aside = %aside.display(),
+                    error = %err.message,
+                    "direct send outbox db corrupt on load; moved aside"
+                );
+                errors.push(format!(
+                    "{}: direct send outbox db {} (file moved aside to {})",
+                    db_path.display(),
+                    err.message,
+                    aside.display()
+                ));
+                if let Ok(fresh) = open_and_init(db_path, busy_timeout_ms) {
+                    *slot = Some(fresh);
+                }
+            } else {
+                tracing::warn!(
+                    path = %db_path.display(),
+                    error = %err.message,
+                    "failed to read direct send outbox db; keeping file in place"
+                );
+                errors.push(err.message);
             }
             return LoadedOutbox {
                 entries: HashMap::new(),
@@ -695,7 +917,7 @@ fn maybe_migrate_legacy_json(
     wall_now_ms: u64,
     skip_rename: bool,
     errors: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<(), StoreOpenError> {
     let migrated: Option<String> = conn
         .query_row(
             "SELECT value FROM outbox_meta WHERE key = ?1",
@@ -703,8 +925,27 @@ fn maybe_migrate_legacy_json(
             |row| row.get(0),
         )
         .optional()
-        .map_err(|e| format!("read outbox_meta: {e}"))?;
+        .map_err(|e| classify_sqlite_error("read outbox_meta", e))?;
     if migrated.is_some() {
+        for path in [legacy_outbox_path, legacy_outcomes_path] {
+            if path.exists() {
+                tracing::warn!(
+                    path = %path.display(),
+                    "legacy direct send JSON exists while migration marker is already set; skipping import"
+                );
+                if !skip_rename {
+                    let dst = migrated_aside_path(path, aside_stamp_ms);
+                    if let Err(err) = std::fs::rename(path, &dst) {
+                        tracing::warn!(
+                            path = %path.display(),
+                            aside = %dst.display(),
+                            error = %err,
+                            "failed to rename leftover legacy direct send JSON"
+                        );
+                    }
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -765,76 +1006,67 @@ fn maybe_migrate_legacy_json(
         }
     }
 
-    if legacy_obligations.is_some() || legacy_ledger.is_some() {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("begin legacy migration tx: {e}"))?;
-        if let Some(map) = &legacy_obligations {
-            for list in map.values() {
-                for obligation in list {
-                    insert_ignore_obligation_tx(&tx, obligation)?;
-                }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| classify_sqlite_error("begin legacy migration tx", e))?;
+    if let Some(map) = &legacy_obligations {
+        for list in map.values() {
+            for obligation in list {
+                insert_ignore_obligation_tx(&tx, obligation).map_err(StoreOpenError::transient)?;
             }
         }
-        if let Some(ledger) = &legacy_ledger {
-            let max_seq: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(seq), -1) FROM terminal_outcomes",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read max outcome seq: {e}"))?;
-            let mut next_seq = u64::try_from(max_seq.saturating_add(1)).unwrap_or(0);
-            for (request_id, outcome, digest, recorded_at_ms) in ledger.ordered_outcomes() {
-                let row = OutcomeRow {
-                    request_id,
-                    outcome,
-                    digest,
-                    recorded_at_ms,
-                    seq: next_seq,
-                };
-                next_seq = next_seq.saturating_add(1);
-                insert_ignore_outcome_tx(&tx, &row)?;
-            }
-            for (request_id, attempt) in &ledger.attempts {
-                insert_ignore_attempt_tx(&tx, request_id, attempt)?;
-            }
-        }
-        prune_and_cap_ledger_tx(&tx, wall_now_ms)?;
-        tx.commit()
-            .map_err(|e| format!("commit legacy migration tx: {e}"))?;
-        enforce_wal_permissions(db_path);
     }
+    if let Some(ledger) = &legacy_ledger {
+        let max_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), -1) FROM terminal_outcomes",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| classify_sqlite_error("read max outcome seq", e))?;
+        let mut next_seq = u64::try_from(max_seq.saturating_add(1)).unwrap_or(0);
+        for (request_id, outcome, digest, recorded_at_ms) in ledger.ordered_outcomes() {
+            let row = OutcomeRow {
+                request_id,
+                outcome,
+                digest,
+                recorded_at_ms,
+                seq: next_seq,
+            };
+            next_seq = next_seq.saturating_add(1);
+            insert_ignore_outcome_tx(&tx, &row).map_err(StoreOpenError::transient)?;
+        }
+        for (request_id, attempt) in &ledger.attempts {
+            insert_ignore_attempt_tx(&tx, request_id, attempt)
+                .map_err(StoreOpenError::transient)?;
+        }
+    }
+    prune_and_cap_ledger_tx(&tx, wall_now_ms).map_err(StoreOpenError::transient)?;
+    // Marker commits atomically with the imported rows so a failed cosmetic
+    // rename can never re-import already-settled obligations on a later boot.
+    tx.execute(
+        "INSERT OR REPLACE INTO outbox_meta (key, value) VALUES (?1, ?2)",
+        params![META_JSON_MIGRATED, aside_stamp_ms.to_string()],
+    )
+    .map_err(|e| classify_sqlite_error("write migration marker", e))?;
+    tx.commit()
+        .map_err(|e| classify_sqlite_error("commit legacy migration tx", e))?;
+    enforce_wal_permissions(db_path);
 
     if skip_rename {
         return Ok(());
     }
 
-    let mut all_renamed = true;
     for path in valid_paths {
         let dst = migrated_aside_path(path, aside_stamp_ms);
         if let Err(err) = std::fs::rename(path, &dst) {
-            all_renamed = false;
-            errors.push(format!(
-                "failed to rename migrated {} to {}: {err}",
-                path.display(),
-                dst.display()
-            ));
+            tracing::warn!(
+                path = %path.display(),
+                aside = %dst.display(),
+                error = %err,
+                "failed to rename migrated legacy direct send JSON; will retry on next startup"
+            );
         }
-    }
-
-    if all_renamed {
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|e| format!("begin migration marker tx: {e}"))?;
-        tx.execute(
-            "INSERT OR REPLACE INTO outbox_meta (key, value) VALUES (?1, ?2)",
-            params![META_JSON_MIGRATED, aside_stamp_ms.to_string()],
-        )
-        .map_err(|e| format!("write migration marker: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("commit migration marker tx: {e}"))?;
-        enforce_wal_permissions(db_path);
     }
 
     Ok(())
@@ -895,9 +1127,132 @@ fn validate_obligations_map(
     Ok(())
 }
 
-fn read_and_validate_db(conn: &Connection, wall_now_ms: u64) -> Result<ReadDbState, String> {
+fn decode_obligation_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<(DirectSendObligation, Option<u64>), String> {
+    let recipient: String = row.get(0).map_err(|e| format!("recipient: {e}"))?;
+    let request_id: String = row.get(1).map_err(|e| format!("request_id: {e}"))?;
+    let logical_id: String = row.get(2).map_err(|e| format!("logical_id: {e}"))?;
+    let payload: Vec<u8> = row.get(3).map_err(|e| format!("payload: {e}"))?;
+    let deliver_until_raw: i64 = row.get(4).map_err(|e| format!("deliver_until_ms: {e}"))?;
+    let first_seen_raw: i64 = row.get(5).map_err(|e| format!("first_seen_ms: {e}"))?;
+    let retry_count_raw: i64 = row.get(6).map_err(|e| format!("retry_count: {e}"))?;
+    let next_retry_raw: i64 = row.get(7).map_err(|e| format!("next_retry_at_ms: {e}"))?;
+    let last_error: Option<String> = row.get(8).map_err(|e| format!("last_error: {e}"))?;
+    let options_json: String = row.get(9).map_err(|e| format!("options_json: {e}"))?;
+    let last_real_raw: Option<i64> = row
+        .get(10)
+        .map_err(|e| format!("last_real_attempt_wall_ms: {e}"))?;
+
+    let deliver_until_ms = i64_to_u64(deliver_until_raw, "deliver_until_ms")?;
+    let first_seen_ms = i64_to_u64(first_seen_raw, "first_seen_ms")?;
+    let retry_count = u32::try_from(retry_count_raw)
+        .map_err(|_| format!("invalid retry_count {retry_count_raw}"))?;
+    let next_retry_at_ms = i64_to_u64(next_retry_raw, "next_retry_at_ms")?;
+    let options: DirectSendOptions = serde_json::from_str(&options_json)
+        .map_err(|e| format!("invalid options_json on {request_id}: {e}"))?;
+    let last_real_wall = match last_real_raw {
+        Some(raw) => Some(i64_to_u64(raw, "last_real_attempt_wall_ms")?),
+        None => None,
+    };
+    let obligation = DirectSendObligation {
+        recipient,
+        logical_id,
+        request_id,
+        payload,
+        deliver_until_ms,
+        first_seen_ms,
+        retry_count,
+        next_retry_at_ms,
+        last_error,
+        options,
+    };
+    obligation.check()?;
+    Ok((obligation, last_real_wall))
+}
+
+fn decode_outcome_row(row: &rusqlite::Row<'_>) -> Result<OutcomeRow, String> {
+    let rid_blob: Vec<u8> = row.get(0).map_err(|e| format!("request_id: {e}"))?;
+    let status: String = row.get(1).map_err(|e| format!("status: {e}"))?;
+    let error: Option<String> = row.get(2).map_err(|e| format!("error: {e}"))?;
+    let digest_blob: Vec<u8> = row.get(3).map_err(|e| format!("payload_digest: {e}"))?;
+    let recorded_raw: i64 = row.get(4).map_err(|e| format!("recorded_at_ms: {e}"))?;
+    let seq_raw: i64 = row.get(5).map_err(|e| format!("seq: {e}"))?;
+
+    let request_id: [u8; 16] = rid_blob
+        .try_into()
+        .map_err(|_| "invalid terminal_outcomes request_id length".to_string())?;
+    let digest: [u8; 32] = digest_blob
+        .try_into()
+        .map_err(|_| "invalid terminal_outcomes payload_digest length".to_string())?;
+    let outcome = DirectSendTerminal::from_wire(&status, error)
+        .ok_or_else(|| format!("invalid terminal_outcomes status {status}"))?;
+    let recorded_at_ms = i64_to_u64(recorded_raw, "recorded_at_ms")?;
+    let seq = i64_to_u64(seq_raw, "seq")?;
+    Ok(OutcomeRow {
+        request_id,
+        outcome,
+        digest,
+        recorded_at_ms,
+        seq,
+    })
+}
+
+fn decode_attempt_row(row: &rusqlite::Row<'_>) -> Result<([u8; 16], AttemptEntry), String> {
+    let rid_blob: Vec<u8> = row.get(0).map_err(|e| format!("request_id: {e}"))?;
+    let recipient: String = row.get(1).map_err(|e| format!("recipient: {e}"))?;
+    let digests_json: String = row.get(2).map_err(|e| format!("digests_json: {e}"))?;
+    let machines_json: String = row.get(3).map_err(|e| format!("machines_json: {e}"))?;
+    let last_raw: i64 = row.get(4).map_err(|e| format!("last_ms: {e}"))?;
+
+    let request_id: [u8; 16] = rid_blob
+        .try_into()
+        .map_err(|_| "invalid attempt_records request_id length".to_string())?;
+    if decode_hex_array::<32>(&recipient).is_none() {
+        return Err("invalid attempt_records recipient".to_string());
+    }
+    let digest_hexes: Vec<String> = serde_json::from_str(&digests_json)
+        .map_err(|e| format!("invalid attempt_records digests_json: {e}"))?;
+    let digests = digest_hexes
+        .iter()
+        .map(|d| decode_hex_array::<32>(d))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "invalid attempt_records digest hex".to_string())?;
+    if digests.is_empty() || digests.len() > DIRECT_SEND_ATTEMPT_DIGESTS_CAP {
+        return Err("invalid attempt_records digest count".to_string());
+    }
+    let machine_hexes: Vec<String> = serde_json::from_str(&machines_json)
+        .map_err(|e| format!("invalid attempt_records machines_json: {e}"))?;
+    let machines = machine_hexes
+        .iter()
+        .map(|m| decode_hex_array::<32>(m).map(MachineId))
+        .collect::<Option<Vec<_>>>()
+        .filter(|m| m.len() <= DIRECT_SEND_ATTEMPT_MACHINES_CAP)
+        .ok_or_else(|| "invalid attempt_records machines".to_string())?;
+    let last_ms = i64_to_u64(last_raw, "last_ms")?;
+    Ok((
+        request_id,
+        AttemptEntry {
+            recipient,
+            digests,
+            machines,
+            last_ms,
+        },
+    ))
+}
+
+fn read_and_validate_db(
+    conn: &Connection,
+    db_path: &Path,
+    wall_now_ms: u64,
+) -> Result<ReadDbState, StoreOpenError> {
+    let caps = DIRECT_SEND_OUTBOX_CAPS;
     let mut entries: OutboxMap<DirectSendObligation> = HashMap::new();
     let mut last_real_attempt_walls: HashMap<String, u64> = HashMap::new();
+    let mut part_usage: HashMap<String, (usize, usize)> = HashMap::new();
+    let mut total_count = 0usize;
+    let mut total_bytes = 0usize;
+    let mut skipped_over_cap = 0usize;
     {
         let mut stmt = conn
             .prepare(
@@ -906,71 +1261,72 @@ fn read_and_validate_db(conn: &Connection, wall_now_ms: u64) -> Result<ReadDbSta
                         next_retry_at_ms, last_error, options_json,
                         last_real_attempt_wall_ms
                  FROM obligations
-                 ORDER BY recipient ASC, first_seen_ms ASC, request_id ASC",
+                 ORDER BY first_seen_ms ASC, recipient ASC, request_id ASC",
             )
-            .map_err(|e| format!("prepare read obligations: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, i64>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, Option<i64>>(10)?,
-                ))
-            })
-            .map_err(|e| format!("query obligations: {e}"))?;
-        for row in rows {
-            let (
-                recipient,
-                request_id,
-                logical_id,
-                payload,
-                deliver_until_raw,
-                first_seen_raw,
-                retry_count_raw,
-                next_retry_raw,
-                last_error,
-                options_json,
-                last_real_raw,
-            ) = row.map_err(|e| format!("decode obligation row: {e}"))?;
-            let deliver_until_ms = i64_to_u64(deliver_until_raw, "deliver_until_ms")?;
-            let first_seen_ms = i64_to_u64(first_seen_raw, "first_seen_ms")?;
-            let retry_count = u32::try_from(retry_count_raw)
-                .map_err(|_| format!("invalid retry_count {retry_count_raw}"))?;
-            let next_retry_at_ms = i64_to_u64(next_retry_raw, "next_retry_at_ms")?;
-            let options: DirectSendOptions = serde_json::from_str(&options_json)
-                .map_err(|e| format!("invalid options_json on {request_id}: {e}"))?;
-            let obligation = DirectSendObligation {
-                recipient: recipient.clone(),
-                logical_id,
-                request_id,
-                payload,
-                deliver_until_ms,
-                first_seen_ms,
-                retry_count,
-                next_retry_at_ms,
-                last_error,
-                options,
+            .map_err(|e| classify_sqlite_error("prepare read obligations", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| classify_sqlite_error("query obligations", e))?;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| classify_sqlite_error("step obligations", e))?
+        {
+            let (obligation, last_real_wall) = match decode_obligation_row(row) {
+                Ok(decoded) => decoded,
+                Err(reason) => {
+                    tracing::warn!(
+                        path = %db_path.display(),
+                        error = %reason,
+                        "skipping invalid obligation row at load"
+                    );
+                    continue;
+                }
             };
-            obligation.check()?;
-            if let Some(raw_wall) = last_real_raw {
-                let wall = i64_to_u64(raw_wall, "last_real_attempt_wall_ms")?;
+            let size = obligation.byte_size();
+            let (part_count, part_bytes) = part_usage
+                .get(&obligation.recipient)
+                .copied()
+                .unwrap_or((0, 0));
+            if part_count >= caps.per_partition
+                || part_bytes.saturating_add(size) > caps.per_partition_bytes
+                || total_count >= caps.total
+                || total_bytes.saturating_add(size) > caps.total_bytes
+            {
+                skipped_over_cap += 1;
+                tracing::warn!(
+                    path = %db_path.display(),
+                    recipient = %obligation.recipient,
+                    request_id = %obligation.request_id,
+                    "skipping over-cap obligation row at load"
+                );
+                continue;
+            }
+            part_usage.insert(
+                obligation.recipient.clone(),
+                (part_count + 1, part_bytes.saturating_add(size)),
+            );
+            total_count += 1;
+            total_bytes = total_bytes.saturating_add(size);
+            if let Some(wall) = last_real_wall {
                 last_real_attempt_walls
-                    .entry(recipient.clone())
+                    .entry(obligation.recipient.clone())
                     .and_modify(|existing| *existing = (*existing).max(wall))
                     .or_insert(wall);
             }
-            entries.entry(recipient).or_default().push(obligation);
+            entries
+                .entry(obligation.recipient.clone())
+                .or_default()
+                .push(obligation);
         }
     }
-    validate_obligations_map(&entries, Path::new(DIRECT_SEND_OUTBOX_FILE))?;
+    if skipped_over_cap > 0 {
+        tracing::warn!(
+            path = %db_path.display(),
+            skipped = skipped_over_cap,
+            loaded = total_count,
+            "trimmed over-cap obligation rows at load"
+        );
+    }
 
     let mut terminal = TerminalLedger::default();
     let mut has_expired_ledger_rows = false;
@@ -979,44 +1335,55 @@ fn read_and_validate_db(conn: &Connection, wall_now_ms: u64) -> Result<ReadDbSta
             .prepare(
                 "SELECT request_id, status, error, payload_digest, recorded_at_ms, seq
                  FROM terminal_outcomes
-                 ORDER BY seq ASC",
+                 ORDER BY seq DESC",
             )
-            .map_err(|e| format!("prepare read terminal_outcomes: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                    row.get::<_, Vec<u8>>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, i64>(5)?,
-                ))
-            })
-            .map_err(|e| format!("query terminal_outcomes: {e}"))?;
-        let mut outcome_count = 0usize;
-        for row in rows {
-            outcome_count += 1;
-            if outcome_count > DIRECT_SEND_OUTCOMES_CAP {
-                return Err("terminal_outcomes exceeds record cap".to_string());
-            }
-            let (rid_blob, status, error, digest_blob, recorded_raw, seq_raw) =
-                row.map_err(|e| format!("decode terminal_outcomes row: {e}"))?;
-            let request_id: [u8; 16] = rid_blob
-                .try_into()
-                .map_err(|_| "invalid terminal_outcomes request_id length".to_string())?;
-            let digest: [u8; 32] = digest_blob
-                .try_into()
-                .map_err(|_| "invalid terminal_outcomes payload_digest length".to_string())?;
-            let outcome = DirectSendTerminal::from_wire(&status, error)
-                .ok_or_else(|| format!("invalid terminal_outcomes status {status}"))?;
-            let recorded_at_ms = i64_to_u64(recorded_raw, "recorded_at_ms")?;
-            let seq = i64_to_u64(seq_raw, "seq")?;
-            if kept(recorded_at_ms, wall_now_ms) {
-                terminal.restore_outcome(request_id, outcome, digest, recorded_at_ms, seq);
-            } else {
+            .map_err(|e| classify_sqlite_error("prepare read terminal_outcomes", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| classify_sqlite_error("query terminal_outcomes", e))?;
+        let mut kept_outcomes = Vec::new();
+        let mut skipped_over_cap_outcomes = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| classify_sqlite_error("step terminal_outcomes", e))?
+        {
+            let outcome_row = match decode_outcome_row(row) {
+                Ok(decoded) => decoded,
+                Err(reason) => {
+                    tracing::warn!(
+                        path = %db_path.display(),
+                        error = %reason,
+                        "skipping invalid terminal_outcomes row at load"
+                    );
+                    continue;
+                }
+            };
+            if !kept(outcome_row.recorded_at_ms, wall_now_ms) {
                 has_expired_ledger_rows = true;
+                continue;
             }
+            if kept_outcomes.len() >= DIRECT_SEND_OUTCOMES_CAP {
+                skipped_over_cap_outcomes += 1;
+                has_expired_ledger_rows = true;
+                continue;
+            }
+            kept_outcomes.push(outcome_row);
+        }
+        if skipped_over_cap_outcomes > 0 {
+            tracing::warn!(
+                path = %db_path.display(),
+                skipped = skipped_over_cap_outcomes,
+                "trimmed over-cap terminal_outcomes rows at load"
+            );
+        }
+        for row in kept_outcomes.into_iter().rev() {
+            terminal.restore_outcome(
+                row.request_id,
+                row.outcome,
+                row.digest,
+                row.recorded_at_ms,
+                row.seq,
+            );
         }
     }
 
@@ -1024,66 +1391,46 @@ fn read_and_validate_db(conn: &Connection, wall_now_ms: u64) -> Result<ReadDbSta
         let mut stmt = conn
             .prepare(
                 "SELECT request_id, recipient, digests_json, machines_json, last_ms
-                 FROM attempt_records",
+                 FROM attempt_records
+                 ORDER BY last_ms DESC, request_id DESC",
             )
-            .map_err(|e| format!("prepare read attempt_records: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i64>(4)?,
-                ))
-            })
-            .map_err(|e| format!("query attempt_records: {e}"))?;
-        let mut attempt_count = 0usize;
-        for row in rows {
-            attempt_count += 1;
-            if attempt_count > DIRECT_SEND_OUTCOMES_CAP {
-                return Err("attempt_records exceeds record cap".to_string());
-            }
-            let (rid_blob, recipient, digests_json, machines_json, last_raw) =
-                row.map_err(|e| format!("decode attempt_records row: {e}"))?;
-            let request_id: [u8; 16] = rid_blob
-                .try_into()
-                .map_err(|_| "invalid attempt_records request_id length".to_string())?;
-            if decode_hex_array::<32>(&recipient).is_none() {
-                return Err("invalid attempt_records recipient".to_string());
-            }
-            let digest_hexes: Vec<String> = serde_json::from_str(&digests_json)
-                .map_err(|e| format!("invalid attempt_records digests_json: {e}"))?;
-            let digests = digest_hexes
-                .iter()
-                .map(|d| decode_hex_array::<32>(d))
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| "invalid attempt_records digest hex".to_string())?;
-            if digests.is_empty() || digests.len() > DIRECT_SEND_ATTEMPT_DIGESTS_CAP {
-                return Err("invalid attempt_records digest count".to_string());
-            }
-            let machine_hexes: Vec<String> = serde_json::from_str(&machines_json)
-                .map_err(|e| format!("invalid attempt_records machines_json: {e}"))?;
-            let machines = machine_hexes
-                .iter()
-                .map(|m| decode_hex_array::<32>(m).map(MachineId))
-                .collect::<Option<Vec<_>>>()
-                .filter(|m| m.len() <= DIRECT_SEND_ATTEMPT_MACHINES_CAP)
-                .ok_or_else(|| "invalid attempt_records machines".to_string())?;
-            let last_ms = i64_to_u64(last_raw, "last_ms")?;
-            if kept(last_ms, wall_now_ms) {
-                terminal.attempts.insert(
-                    request_id,
-                    AttemptEntry {
-                        recipient,
-                        digests,
-                        machines,
-                        last_ms,
-                    },
-                );
-            } else {
+            .map_err(|e| classify_sqlite_error("prepare read attempt_records", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| classify_sqlite_error("query attempt_records", e))?;
+        let mut skipped_over_cap_attempts = 0usize;
+        while let Some(row) = rows
+            .next()
+            .map_err(|e| classify_sqlite_error("step attempt_records", e))?
+        {
+            let (request_id, attempt) = match decode_attempt_row(row) {
+                Ok(decoded) => decoded,
+                Err(reason) => {
+                    tracing::warn!(
+                        path = %db_path.display(),
+                        error = %reason,
+                        "skipping invalid attempt_records row at load"
+                    );
+                    continue;
+                }
+            };
+            if !kept(attempt.last_ms, wall_now_ms) {
                 has_expired_ledger_rows = true;
+                continue;
             }
+            if terminal.attempts.len() >= DIRECT_SEND_OUTCOMES_CAP {
+                skipped_over_cap_attempts += 1;
+                has_expired_ledger_rows = true;
+                continue;
+            }
+            terminal.attempts.insert(request_id, attempt);
+        }
+        if skipped_over_cap_attempts > 0 {
+            tracing::warn!(
+                path = %db_path.display(),
+                skipped = skipped_over_cap_attempts,
+                "trimmed over-cap attempt_records rows at load"
+            );
         }
     }
 
@@ -1296,8 +1643,10 @@ fn i64_to_u64(value: i64, field: &str) -> Result<u64, String> {
     u64::try_from(value).map_err(|_| format!("negative {field} {value}"))
 }
 
-fn aside_corrupt_path(path: &Path, stamp: u64) -> PathBuf {
-    path.with_extension(format!("corrupt-{stamp}"))
+pub(super) fn aside_corrupt_path(path: &Path, stamp: u64) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt-{stamp}"));
+    PathBuf::from(name)
 }
 
 pub(super) fn migrated_aside_path(path: &Path, stamp: u64) -> PathBuf {
@@ -1312,7 +1661,7 @@ fn companion_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn move_db_aside(db_path: &Path, stamp: u64) -> PathBuf {
+pub(super) fn move_db_aside(db_path: &Path, stamp: u64) -> PathBuf {
     let aside = aside_corrupt_path(db_path, stamp);
     let _ = std::fs::rename(db_path, &aside);
     // Companion WAL/SHM files must move with the main db so a fresh db never replays corrupt WAL frames.

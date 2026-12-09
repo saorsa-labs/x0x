@@ -457,6 +457,7 @@ fn held_obligation(daemon: &DaemonFixture, request_id: &str) -> Option<Value> {
     let flags =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = rusqlite::Connection::open_with_flags(&db_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_secs(5));
     conn.query_row(
         "SELECT request_id, recipient, logical_id, retry_count, deliver_until_ms, first_seen_ms, last_error
          FROM obligations

@@ -1116,7 +1116,7 @@ async fn issue1109_corrupt_outcomes_sidecar_is_moved_aside() {
         .expect_err("a corrupt sidecar is reported");
     assert!(error.contains("moved aside"), "{error}");
     assert!(!path.exists());
-    assert!(path.with_extension("corrupt-42").exists());
+    assert!(store::aside_corrupt_path(&path, 42).exists());
     assert_eq!(
         outbox
             .enqueue(
@@ -2753,7 +2753,6 @@ async fn d20_g1_peer_connected_filters_held_sends_before_32_limit() {
     worker.await.expect("worker ends");
 }
 
-/// WHY: queued obligations and their retry state survive a daemon restart on SQLite and deliver once online.
 #[tokio::test]
 async fn d20_g2_restart_survival_offline_then_online_delivers() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2822,7 +2821,6 @@ async fn d20_g2_restart_survival_offline_then_online_delivers() {
     );
 }
 
-/// WHY: the per-recipient offline gate anchor persists across restart while a fresh recipient with no prior attempt still probes immediately.
 #[tokio::test]
 async fn d20_g2_last_real_attempt_persists_across_restart() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2933,7 +2931,6 @@ async fn d20_g2_last_real_attempt_persists_across_restart() {
     assert_eq!(status(&after, peer, &rid2).await.status, "queued");
 }
 
-/// WHY: SQLite WAL mode with synchronous=FULL rolls back uncommitted writes cleanly across crashes.
 #[tokio::test]
 async fn d20_g2_sqlite_pragmas_and_crash_atomicity() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -2942,44 +2939,43 @@ async fn d20_g2_sqlite_pragmas_and_crash_atomicity() {
     let settled_rid = request_id_for("g2-atom-2", peer);
     let uncommitted_rid = request_id_for("g2-atom-uncommitted", peer);
 
-    let db_path = {
-        let outbox = outbox_in(&dir);
-        assert_eq!(
-            outbox
-                .enqueue(obligation("g2-atom-1", peer, NOW + 3_600_000), no_record(),)
-                .await,
-            EnqueueOutcome::Queued
-        );
-        assert_eq!(
-            outbox
-                .enqueue(obligation("g2-atom-2", peer, NOW + 3_600_000), no_record(),)
-                .await,
-            EnqueueOutcome::Queued
-        );
-        assert_eq!(
-            outbox.cancel(&peer, &settled_rid).await,
-            CancelOutcome::Cancelled
-        );
-        let transport = ScriptedTransport::with(vec![Err(timeout())]);
-        outbox.step(at(NOW, 0), &pinned, &transport).await;
-        let (journal, sync, version) = outbox.pragmas_for_test().await.expect("pragmas");
-        assert_eq!(journal.to_ascii_lowercase(), "wal");
-        assert_eq!(sync, 2);
-        assert_eq!(version, 1);
-        outbox.db_path().to_path_buf()
-    };
+    let outbox = outbox_in(&dir);
+    assert_eq!(
+        outbox
+            .enqueue(obligation("g2-atom-1", peer, NOW + 3_600_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(obligation("g2-atom-2", peer, NOW + 3_600_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox.cancel(&peer, &settled_rid).await,
+        CancelOutcome::Cancelled
+    );
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    outbox.step(at(NOW, 0), &pinned, &transport).await;
 
+    let pragmas = outbox.pragmas_for_test().await.expect("pragmas");
+    assert_eq!(pragmas.journal_mode.to_ascii_lowercase(), "wal");
+    assert_eq!(pragmas.synchronous, 2);
+    assert_eq!(pragmas.fullfsync, 1);
+    assert_eq!(pragmas.checkpoint_fullfsync, 1);
+    assert_eq!(pragmas.user_version, 1);
+    outbox
+        .sync_parent_dir_for_test()
+        .expect("parent dir fsync succeeds");
+    let db_path = outbox.db_path().to_path_buf();
+    let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
+
+    let crash_dir = tempfile::tempdir().expect("crash tempdir");
     {
         let conn = rusqlite::Connection::open(&db_path).expect("open db");
-        let journal: String = conn
-            .pragma_query_value(None, "journal_mode", |r| r.get(0))
-            .expect("journal_mode");
-        assert_eq!(journal.to_ascii_lowercase(), "wal");
-        let version: i32 = conn
-            .pragma_query_value(None, "user_version", |r| r.get(0))
-            .expect("user_version");
-        assert_eq!(version, 1);
-
+        conn.pragma_update(None, "cache_size", 1i64)
+            .expect("small cache_size");
         conn.execute_batch("BEGIN IMMEDIATE;").expect("begin tx");
         conn.execute(
             "INSERT INTO obligations (
@@ -2992,7 +2988,7 @@ async fn d20_g2_sqlite_pragmas_and_crash_atomicity() {
                 hex::encode(peer.as_bytes()),
                 hex::encode(uncommitted_rid),
                 "g2-atom-uncommitted",
-                b"never committed".as_slice(),
+                vec![0xCCu8; 32 * 1024],
                 (NOW + 60_000) as i64,
                 NOW as i64,
             ],
@@ -3003,23 +2999,65 @@ async fn d20_g2_sqlite_pragmas_and_crash_atomicity() {
             rusqlite::params![hex::encode(committed_rid)],
         )
         .expect("uncommitted delete");
+
+        assert!(
+            wal_path.exists(),
+            "hot WAL must exist during uncommitted tx"
+        );
+        std::fs::copy(&db_path, crash_dir.path().join(DIRECT_SEND_OUTBOX_FILE)).expect("copy db");
+        std::fs::copy(
+            &wal_path,
+            crash_dir
+                .path()
+                .join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal")),
+        )
+        .expect("copy hot wal");
     }
 
-    let reopened = outbox_in(&dir);
-    reopened.load(NOW).await.expect("reopen after crash");
-    let held = reopened.snapshot().await;
+    let crash_reopened = outbox_in(&crash_dir);
+    crash_reopened
+        .load(NOW)
+        .await
+        .expect("reopen from hot WAL crash snapshot");
+    let held = crash_reopened.snapshot().await;
     assert_eq!(held.len(), 1);
     assert_eq!(held[0].request_id, hex::encode(committed_rid));
     assert_eq!(held[0].retry_count, 1);
     assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
     assert_eq!(
-        status(&reopened, peer, &settled_rid).await.status,
+        status(&crash_reopened, peer, &settled_rid).await.status,
         "cancelled"
     );
     assert_eq!(
-        status(&reopened, peer, &uncommitted_rid).await.status,
+        status(&crash_reopened, peer, &uncommitted_rid).await.status,
         "unknown"
     );
+
+    #[cfg(unix)]
+    {
+        std::mem::forget(outbox);
+        assert!(
+            std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0),
+            "WAL remains hot after forgetting connection"
+        );
+        let reopened = outbox_in(&dir);
+        reopened.load(NOW).await.expect("reopen over hot WAL");
+        let held = reopened.snapshot().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].request_id, hex::encode(committed_rid));
+        assert_eq!(held[0].retry_count, 1);
+        assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
+        assert_eq!(
+            status(&reopened, peer, &settled_rid).await.status,
+            "cancelled"
+        );
+        assert_eq!(
+            status(&reopened, peer, &uncommitted_rid).await.status,
+            "unknown"
+        );
+    }
+    #[cfg(not(unix))]
+    drop(outbox);
 }
 
 #[tokio::test]
@@ -3036,13 +3074,18 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
         o.options.stop_fallback_on_raw_error = true;
         o
     };
+    let cancel_after_ob = obligation("mig-cancel-after-import", peer, wall_now + 3_600_000);
     let held_rid = request_id_for("mig-held", peer);
+    let cancel_after_rid = request_id_for("mig-cancel-after-import", peer);
     let done_rid = request_id_for("mig-done", peer);
     let failed_rid = request_id_for("mig-failed", peer);
     let attempt_rid = request_id_for("mig-attempted", peer);
 
     let mut legacy_map: OutboxMap<DirectSendObligation> = HashMap::new();
-    legacy_map.insert(held_ob.recipient.clone(), vec![held_ob.clone()]);
+    legacy_map.insert(
+        held_ob.recipient.clone(),
+        vec![held_ob.clone(), cancel_after_ob.clone()],
+    );
     let outbox_bytes = DirectSendObligation::encode(&legacy_map).expect("encode legacy outbox");
 
     let mut legacy_ledger = TerminalLedger::default();
@@ -3079,18 +3122,33 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
         crashed
             .load(100)
             .await
-            .expect("first migration pass commits");
+            .expect("first migration pass commits import and marker");
         assert!(legacy_outbox_path.exists(), "not renamed before crash");
         assert!(legacy_outcomes_path.exists(), "not renamed before crash");
-        assert_eq!(crashed.snapshot().await.len(), 1);
+        assert_eq!(crashed.snapshot().await.len(), 2);
+        assert_eq!(
+            crashed.cancel(&peer, &cancel_after_rid).await,
+            CancelOutcome::Cancelled
+        );
     }
+
+    let extra_before_retry = obligation("mig-never-reimport", peer, wall_now + 3_600_000);
+    legacy_map
+        .entry(extra_before_retry.recipient.clone())
+        .or_default()
+        .push(extra_before_retry);
+    std::fs::write(
+        &legacy_outbox_path,
+        DirectSendObligation::encode(&legacy_map).expect("rewrite legacy outbox"),
+    )
+    .expect("rewrite legacy outbox");
 
     {
         let migrated = outbox_in(&dir);
         migrated
             .load(200)
             .await
-            .expect("second migration pass succeeds without duplicates");
+            .expect("second start skips re-import and retries rename");
         assert!(!legacy_outbox_path.exists());
         assert!(!legacy_outcomes_path.exists());
         assert!(dir
@@ -3109,6 +3167,10 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
         assert_eq!(held[0].retry_count, 3);
         assert_eq!(held[0].last_error.as_deref(), Some("timeout"));
         assert!(held[0].options.stop_fallback_on_raw_error);
+        assert_eq!(
+            status(&migrated, peer, &cancel_after_rid).await.status,
+            "cancelled"
+        );
 
         let r_done = status(&migrated, peer, &done_rid).await;
         assert_eq!(r_done.status, "delivered");
@@ -3136,7 +3198,7 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
             .query_row("SELECT COUNT(*) FROM attempt_records", [], |r| r.get(0))
             .expect("count attempts");
         assert_eq!(ob_count, 1);
-        assert_eq!(out_count, 2);
+        assert_eq!(out_count, 3);
         assert_eq!(att_count, 1);
     }
 
@@ -3154,8 +3216,12 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
     assert_eq!(third.snapshot().await.len(), 1);
     assert_eq!(third.snapshot().await[0].logical_id, "mig-held");
     assert!(
-        legacy_outbox_path.exists(),
-        "json is untouched once migrated marker is set"
+        !legacy_outbox_path.exists()
+            && dir
+                .path()
+                .join(format!("{DIRECT_SEND_OUTBOX_LEGACY_FILE}.migrated-300"))
+                .exists(),
+        "leftover legacy json is moved aside without importing once marker is set"
     );
 }
 
@@ -3163,6 +3229,12 @@ async fn d20_g2_legacy_json_migration_once_and_crash_before_rename() {
 async fn d20_g2_corrupt_or_bad_version_db_is_moved_aside_and_starts_empty() {
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join(DIRECT_SEND_OUTBOX_FILE);
+    let legacy_path = dir.path().join(DIRECT_SEND_OUTBOX_LEGACY_FILE);
+    assert_ne!(
+        store::aside_corrupt_path(&db_path, 77),
+        store::aside_corrupt_path(&legacy_path, 77),
+        "db and legacy json corrupt aside paths must not collide"
+    );
     std::fs::write(&db_path, b"not a sqlite db at all").expect("write garbage db");
     let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
     std::fs::write(&wal_path, b"garbage wal").expect("write garbage wal");
@@ -3173,7 +3245,7 @@ async fn d20_g2_corrupt_or_bad_version_db_is_moved_aside_and_starts_empty() {
         .await
         .expect_err("corrupt db error is reported");
     assert!(err.contains("moved aside"), "{err}");
-    assert!(db_path.with_extension("corrupt-77").exists());
+    assert!(store::aside_corrupt_path(&db_path, 77).exists());
     assert!(
         std::fs::read(&wal_path).ok().as_deref() != Some(b"garbage wal".as_slice()),
         "stale garbage wal must not remain active"
@@ -3201,7 +3273,7 @@ async fn d20_g2_corrupt_or_bad_version_db_is_moved_aside_and_starts_empty() {
         .await
         .expect_err("bad schema version reported");
     assert!(err2.contains("moved aside"), "{err2}");
-    assert!(db_path.with_extension("corrupt-88").exists());
+    assert!(store::aside_corrupt_path(&db_path, 88).exists());
     assert!(outbox2.snapshot().await.is_empty());
     assert_eq!(
         outbox2
@@ -3212,11 +3284,40 @@ async fn d20_g2_corrupt_or_bad_version_db_is_moved_aside_and_starts_empty() {
             .await,
         EnqueueOutcome::Queued
     );
+
+    let comp_dir = tempfile::tempdir().expect("companion tempdir");
+    let comp_db = comp_dir.path().join(DIRECT_SEND_OUTBOX_FILE);
+    let comp_wal = comp_dir
+        .path()
+        .join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
+    let comp_shm = comp_dir
+        .path()
+        .join(format!("{DIRECT_SEND_OUTBOX_FILE}-shm"));
+    std::fs::write(&comp_db, b"corrupt").expect("write db");
+    std::fs::write(&comp_wal, b"stale wal").expect("write wal");
+    std::fs::write(&comp_shm, b"stale shm").expect("write shm");
+    let moved = store::move_db_aside(&comp_db, 99);
+    assert_eq!(
+        moved,
+        comp_dir
+            .path()
+            .join(format!("{DIRECT_SEND_OUTBOX_FILE}.corrupt-99"))
+    );
+    assert!(moved.exists());
+    assert!(comp_dir
+        .path()
+        .join(format!("{DIRECT_SEND_OUTBOX_FILE}.corrupt-99-wal"))
+        .exists());
+    assert!(comp_dir
+        .path()
+        .join(format!("{DIRECT_SEND_OUTBOX_FILE}.corrupt-99-shm"))
+        .exists());
+    assert!(!comp_wal.exists() && !comp_shm.exists());
 }
 
 #[cfg(unix)]
 #[tokio::test]
-async fn d20_g2_db_file_mode_is_0600_and_unreadable_db_moves_aside() {
+async fn d20_g2_db_file_mode_is_0600_and_non_corrupt_open_errors_keep_db() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -3248,29 +3349,324 @@ async fn d20_g2_db_file_mode_is_0600_and_unreadable_db_moves_aside() {
     }
 
     std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).expect("chmod 000");
-    let wal_path = dir.path().join(format!("{DIRECT_SEND_OUTBOX_FILE}-wal"));
-    std::fs::write(&wal_path, vec![0xABu8; 4096]).expect("seed wal companion");
-    let outbox2 = outbox_in(&dir);
-    let err = outbox2
-        .load(99)
+    if std::fs::OpenOptions::new()
+        .read(true)
+        .open(&db_path)
+        .is_err()
+    {
+        let outbox2 = outbox_in(&dir);
+        let err = outbox2
+            .load(99)
+            .await
+            .expect_err("permission denied is reported");
+        assert!(
+            !err.contains("moved aside"),
+            "permission error must not move db aside: {err}"
+        );
+        assert!(db_path.exists(), "db must stay in place");
+        assert!(!store::aside_corrupt_path(&db_path, 99).exists());
+    }
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+    {
+        let locker = rusqlite::Connection::open(&db_path).expect("open locker");
+        locker
+            .execute_batch(
+                "PRAGMA locking_mode = EXCLUSIVE;
+                 BEGIN EXCLUSIVE;
+                 UPDATE obligations SET retry_count = retry_count;",
+            )
+            .expect("acquire exclusive lock");
+        let busy_outbox = outbox_in(&dir);
+        busy_outbox.set_busy_timeout_ms_for_test(50);
+        let err = busy_outbox
+            .load(101)
+            .await
+            .expect_err("busy db error is reported");
+        assert!(
+            !err.contains("moved aside"),
+            "busy error must not move db aside: {err}"
+        );
+        assert!(db_path.exists(), "busy db must stay in place");
+        assert!(!store::aside_corrupt_path(&db_path, 101).exists());
+    }
+
+    let recovered = outbox_in(&dir);
+    recovered
+        .load(102)
         .await
-        .expect_err("unreadable db is reported");
-    assert!(err.contains("moved aside"), "{err}");
-    let aside = db_path.with_extension("corrupt-99");
-    assert!(aside.exists());
+        .expect("reopen succeeds once error clears");
+    let held = recovered.snapshot().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].logical_id, "mode-check");
+}
+
+#[tokio::test]
+async fn d20_g2_enqueue_is_cancel_safe_after_commit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let ob = obligation("cancel-safe-enqueue", peer, NOW + 60_000);
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (proceed_tx, proceed_rx) = std::sync::mpsc::channel();
+    outbox.set_after_enqueue_commit_hook_for_test((entered_tx, proceed_rx));
+
+    let dropped_after_commit = tokio::select! {
+        _ = outbox.enqueue(ob.clone(), no_record()) => false,
+        res = entered_rx => res.is_ok(),
+    };
     assert!(
-        dir.path()
-            .join("direct_send_outbox.corrupt-99-wal")
-            .exists(),
-        "companion wal moved aside with unreadable db"
+        dropped_after_commit,
+        "caller future must be dropped after SQLite commit"
     );
-    let _ = std::fs::set_permissions(&aside, std::fs::Permissions::from_mode(0o600));
-    assert!(outbox2.snapshot().await.is_empty());
-    let fresh_mode = std::fs::metadata(&db_path)
-        .expect("fresh db metadata")
-        .permissions()
-        .mode();
-    assert_eq!(fresh_mode & 0o777, 0o600);
+    let _ = proceed_tx.send(());
+
+    assert_eq!(
+        outbox.enqueue(ob.clone(), no_record()).await,
+        EnqueueOutcome::AlreadyQueued {
+            deliver_until_ms: ob.deliver_until_ms
+        }
+    );
+    let held = outbox.snapshot().await;
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].request_id, ob.request_id);
+
+    let conn = rusqlite::Connection::open(outbox.db_path()).expect("open db");
+    let db_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM obligations", [], |r| r.get(0))
+        .expect("count obligations");
+    assert_eq!(db_count, 1);
+}
+
+#[tokio::test]
+async fn d20_g2_load_skips_bad_and_over_cap_rows_without_moving_db_aside() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let wall_now = now_unix_ms();
+
+    let db_path = {
+        let before = outbox_in(&dir);
+        for i in 0..DIRECT_SEND_OUTBOX_CAPS.per_partition {
+            let mut ob = obligation(&format!("in-cap-{i}"), peer, wall_now + 60_000);
+            ob.first_seen_ms = wall_now + i as u64;
+            assert_eq!(
+                before.enqueue(ob, no_record()).await,
+                EnqueueOutcome::Queued
+            );
+        }
+        before.db_path().to_path_buf()
+    };
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        for extra in 0..2u64 {
+            let ob = obligation(&format!("overflow-{extra}"), peer, wall_now + 60_000);
+            conn.execute(
+                "INSERT INTO obligations (
+                     recipient, request_id, logical_id, payload,
+                     deliver_until_ms, first_seen_ms, retry_count,
+                     next_retry_at_ms, last_error, options_json,
+                     last_real_attempt_wall_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, NULL, '{}', NULL)",
+                rusqlite::params![
+                    &ob.recipient,
+                    &ob.request_id,
+                    &ob.logical_id,
+                    &ob.payload,
+                    ob.deliver_until_ms as i64,
+                    (wall_now + 10_000 + extra) as i64,
+                ],
+            )
+            .expect("insert overflow row");
+        }
+        conn.execute(
+            "INSERT INTO obligations (
+                 recipient, request_id, logical_id, payload,
+                 deliver_until_ms, first_seen_ms, retry_count,
+                 next_retry_at_ms, last_error, options_json,
+                 last_real_attempt_wall_ms
+             ) VALUES ('not-hex', 'bad-rid', 'bad', X'00', 1, 1, 0, 0, NULL, '{bad json', NULL)",
+            [],
+        )
+        .expect("insert invalid obligation row");
+        conn.execute(
+            "INSERT INTO terminal_outcomes (
+                 request_id, status, error, payload_digest, recorded_at_ms, seq
+             ) VALUES (X'01', 'invalid_status', NULL, X'02', ?1, 999)",
+            rusqlite::params![wall_now as i64],
+        )
+        .expect("insert invalid outcome row");
+        conn.execute(
+            "INSERT INTO attempt_records (
+                 request_id, recipient, digests_json, machines_json, last_ms
+             ) VALUES (X'01', 'not-hex', '[]', '[]', ?1)",
+            rusqlite::params![wall_now as i64],
+        )
+        .expect("insert invalid attempt row");
+    }
+
+    let after = outbox_in(&dir);
+    after
+        .load(500)
+        .await
+        .expect("bad and overflow rows skipped without moving db aside");
+    assert!(!store::aside_corrupt_path(&db_path, 500).exists());
+    let held = after.snapshot().await;
+    assert_eq!(held.len(), DIRECT_SEND_OUTBOX_CAPS.per_partition);
+    assert!(held.iter().all(|o| o.logical_id.starts_with("in-cap-")));
+}
+
+#[tokio::test]
+async fn d20_g2_enqueue_preserves_recipient_last_real_attempt_wall_ms() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let peer = agent(2);
+    let rid1 = request_id_for("preserve-attempt-1", peer);
+    let rid2 = request_id_for("preserve-attempt-2", peer);
+    let deadline = NOW + 20_000_000;
+
+    {
+        let before = outbox_in(&dir);
+        assert_eq!(
+            before
+                .enqueue(
+                    obligation("preserve-attempt-1", peer, deadline),
+                    no_record()
+                )
+                .await,
+            EnqueueOutcome::Queued
+        );
+        let transport = ScriptedTransport::with(vec![Err(timeout())]);
+        before.step(at(NOW, 0), &pinned, &transport).await;
+        assert_eq!(transport.calls(), 1);
+
+        assert_eq!(
+            before
+                .enqueue(
+                    obligation("preserve-attempt-2", peer, deadline),
+                    no_record()
+                )
+                .await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(before.cancel(&peer, &rid1).await, CancelOutcome::Cancelled);
+
+        let conn = rusqlite::Connection::open(before.db_path()).expect("open db");
+        let persisted_wall: Option<i64> = conn
+            .query_row(
+                "SELECT last_real_attempt_wall_ms FROM obligations WHERE request_id = ?1",
+                rusqlite::params![hex::encode(rid2)],
+                |r| r.get(0),
+            )
+            .expect("query last_real_attempt_wall_ms");
+        assert_eq!(persisted_wall, Some(NOW as i64));
+    }
+
+    let restart_wall = NOW + 600_000;
+    let after = outbox_in(&dir);
+    after.load_at(at(restart_wall, 0)).await.expect("reopen");
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    transport.offline.store(true, Ordering::SeqCst);
+    let due = after.snapshot().await[0].next_retry_at_ms;
+    after
+        .step(at(restart_wall + due, due), &unknown, &transport)
+        .await;
+    assert_eq!(
+        transport.calls(),
+        0,
+        "persisted last_real_attempt_wall_ms still gates offline recipient after restart"
+    );
+}
+
+#[tokio::test]
+async fn d20_g2_concurrent_cancel_not_overwritten_by_expired_pass() {
+    struct PausingTransport {
+        started: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    }
+
+    impl DirectSendTransport for PausingTransport {
+        fn recipient_blocked(&self, _recipient: AgentId) -> TransportFuture<'_, bool> {
+            Box::pin(async { false })
+        }
+
+        fn send(
+            &self,
+            _recipient: AgentId,
+            _payload: Vec<u8>,
+            _config: DmSendConfig,
+            _budget: Duration,
+        ) -> TransportFuture<'_, Result<(), DmError>> {
+            let started = self.started.lock().expect("started lock").take();
+            let release = self.release.lock().expect("release lock").take();
+            Box::pin(async move {
+                if let Some(tx) = started {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release {
+                    let _ = rx.await;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = std::sync::Arc::new(outbox_in(&dir));
+    let peer = agent(2);
+    let expiring_rid = request_id_for("race-expiring", peer);
+    let sending_rid = request_id_for("race-sending", peer);
+    assert_eq!(
+        outbox
+            .enqueue(obligation("race-expiring", peer, NOW), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+    assert_eq!(
+        outbox
+            .enqueue(obligation("race-sending", peer, NOW + 60_000), no_record())
+            .await,
+        EnqueueOutcome::Queued
+    );
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let transport = std::sync::Arc::new(PausingTransport {
+        started: std::sync::Mutex::new(Some(started_tx)),
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let step_task = {
+        let outbox = std::sync::Arc::clone(&outbox);
+        let transport = std::sync::Arc::clone(&transport);
+        tokio::spawn(async move {
+            outbox.step(at(NOW, 0), &unknown, transport.as_ref()).await;
+        })
+    };
+
+    started_rx.await.expect("send started");
+    assert_eq!(
+        outbox.cancel(&peer, &expiring_rid).await,
+        CancelOutcome::Cancelled
+    );
+    let _ = release_tx.send(());
+    step_task.await.expect("step completes");
+
+    assert_eq!(
+        status(&outbox, peer, &sending_rid).await.status,
+        "delivered"
+    );
+    assert_eq!(
+        status(&outbox, peer, &expiring_rid).await.status,
+        "cancelled",
+        "expired outcome from pass must not overwrite concurrent cancel"
+    );
+
+    let reopened = outbox_in(&dir);
+    reopened.load(NOW + 1_000).await.expect("reopen");
+    assert_eq!(
+        status(&reopened, peer, &expiring_rid).await.status,
+        "cancelled"
+    );
 }
 
 #[tokio::test]

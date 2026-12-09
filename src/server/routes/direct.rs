@@ -305,18 +305,6 @@ async fn queue_direct_send(
             )
             .into_response();
         }
-        EnqueueOutcome::NotDurable(detail) => {
-            return rejection(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "outbox_not_durable",
-                format!(
-                    "the send is held and may still be sent, but its durability is not \
-                     confirmed (directory fsync failed): {detail}; check \
-                     GET /direct/receipts/{logical_id} or cancel it"
-                ),
-            )
-            .into_response();
-        }
         EnqueueOutcome::WriteFailed(detail) => {
             return rejection(
                 StatusCode::INTERNAL_SERVER_ERROR,
