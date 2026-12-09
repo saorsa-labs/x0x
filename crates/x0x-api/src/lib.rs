@@ -6,6 +6,9 @@
 /// Shared local-model catalogue and `models.lock` types and validators.
 pub mod ai_catalogue;
 
+/// Built-in local-model catalogue, `models.lock` IO, and streaming file verification.
+pub mod ai_store;
+
 /// Shared API endpoint registry consumed by both x0xd and the x0x CLI.
 pub mod api;
 
