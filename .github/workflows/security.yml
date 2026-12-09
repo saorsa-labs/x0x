@@ -65,3 +65,19 @@ jobs:
 
       - name: Run panic scanner
         run: ./scripts/check-panics.sh
+
+  crate-direction:
+    name: Crate Direction
+    if: *run-unless-train-bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test crate direction checker on synthetic sources
+        run: python3 scripts/test_check_crate_direction.py
+
+      - name: Run crate direction checker
+        run: python3 scripts/check-crate-direction.py
