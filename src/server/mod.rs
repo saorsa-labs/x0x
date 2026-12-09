@@ -24,7 +24,7 @@ mod group_access;
 #[cfg(test)]
 mod gui_show_pair;
 mod gui_show_remote;
-mod harness_supervisor;
+pub(crate) mod harness_supervisor;
 /// M1 structured `/health` verdict (#1380). `pub` because the `x0xd`
 /// binary installs [`health_verdict::ErrorCountLayer`] in its tracing
 /// registry — the ERROR-event count is the verdict's log input.

@@ -15,6 +15,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{build_http_client, DaemonClient, OutputFormat};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
 use x0x_identity::identity::AgentKeypair;
 use x0x_identity::rider::sign_rider_delegation_v2;
 
@@ -44,6 +45,8 @@ pub struct HarnessLocalState {
     pub groups: Vec<String>,
     pub scopes: Vec<String>,
     pub bin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin_path: Option<String>,
     #[serde(default)]
     pub cwd: Option<String>,
 }
@@ -415,6 +418,87 @@ fn default_bin_for_label(label: &str) -> String {
     }
 }
 
+fn resolve_enrol_bin_path(
+    bin: &str,
+    explicit: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
+    if let Some(raw) = explicit {
+        let path = Path::new(raw);
+        if !path.is_absolute() {
+            bail!("--bin-path must be an absolute path: {raw:?}");
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bail!("--bin-path must not contain parent-directory traversal: {raw:?}");
+        }
+        if !harness_bin_name_matches(path, bin) {
+            bail!("--bin-path file name must match harness bin {bin:?}: {raw:?}");
+        }
+        if !is_executable_file(path) {
+            bail!("--bin-path must be an existing executable file: {raw:?}");
+        }
+        return Ok((Some(raw.to_string()), None));
+    }
+    match which::which(bin) {
+        Ok(found)
+            if found.is_absolute()
+                && harness_bin_name_matches(&found, bin)
+                && is_executable_file(&found) =>
+        {
+            Ok((Some(found.to_string_lossy().into_owned()), None))
+        }
+        _ => Ok((
+            None,
+            Some(format!(
+                "warning: could not find executable {bin:?} in PATH; headless auto-wake will search fallback directories at wake time (or re-run with --bin-path <ABS_PATH>)"
+            )),
+        )),
+    }
+}
+
+fn is_bin_path_rejection(err: &anyhow::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("bin_path") && msg.contains("HTTP 400")
+}
+
+async fn register_harness_with_fallback<F, Fut>(
+    mut reg_body: serde_json::Value,
+    allow_drop_bin_path: bool,
+    mut post_fn: F,
+) -> Result<(Option<String>, Option<String>)>
+where
+    F: FnMut(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value>>,
+{
+    let initial_bin_path = reg_body
+        .get("bin_path")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    match post_fn(reg_body.clone()).await {
+        Ok(_) => Ok((initial_bin_path, None)),
+        Err(err)
+            if allow_drop_bin_path && initial_bin_path.is_some() && is_bin_path_rejection(&err) =>
+        {
+            if let Some(obj) = reg_body.as_object_mut() {
+                obj.remove("bin_path");
+            }
+            post_fn(reg_body)
+                .await
+                .context("POST /owner/harnesses failed")?;
+            let dropped = initial_bin_path.as_deref().unwrap_or("");
+            Ok((
+                None,
+                Some(format!(
+                    "warning: daemon rejected auto-resolved bin_path {dropped:?} ({err}); registered without bin_path and falling back to wake-time resolution"
+                )),
+            ))
+        }
+        Err(err) => Err(err).context("POST /owner/harnesses failed"),
+    }
+}
+
 async fn resolve_or_create_harness_group(
     client: &DaemonClient,
     explicit_group: Option<&str>,
@@ -490,6 +574,7 @@ pub async fn enrol(
     label: &str,
     group_id: Option<&str>,
     bin: Option<&str>,
+    bin_path: Option<&str>,
     cwd: Option<&str>,
     ttl_days: u64,
     auto_wake: bool,
@@ -503,11 +588,13 @@ pub async fn enrol(
         label,
         group_id,
         bin,
+        bin_path,
         cwd,
         ttl_days,
         auto_wake,
         allow_foreign_wake,
         extra_scopes,
+        bin_path.is_none(),
     )
     .await
 }
@@ -519,17 +606,26 @@ async fn enrol_in_dir(
     label: &str,
     group_id: Option<&str>,
     bin: Option<&str>,
+    bin_path: Option<&str>,
     cwd: Option<&str>,
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
     extra_scopes: &[String],
+    allow_drop_bin_path: bool,
 ) -> Result<()> {
     validate_label(label)?;
+    let resolved_bin = bin
+        .map(str::to_string)
+        .unwrap_or_else(|| default_bin_for_label(label));
+    let (resolved_bin_path, bin_warning) = resolve_enrol_bin_path(&resolved_bin, bin_path)?;
     client
         .get("/owner/riders")
         .await
         .map_err(|e| enrol_step_error(e, "GET /owner/riders", label))?;
+    if let Some(warning) = bin_warning {
+        eprintln!("{warning}");
+    }
     let daemon_info = client.get("/agent").await?;
     let daemon_agent_id = daemon_info["agent_id"]
         .as_str()
@@ -621,11 +717,7 @@ async fn enrol_in_dir(
         .unwrap_or_else(|| now.saturating_add(ttl_secs));
     let max_refresh_until = issued["max_refresh_until"].as_u64();
 
-    let resolved_bin = bin
-        .map(str::to_string)
-        .unwrap_or_else(|| default_bin_for_label(label));
-
-    let state = HarnessLocalState {
+    let mut state = HarnessLocalState {
         label: label.to_string(),
         sub_agent_id: sub_agent_id.clone(),
         daemon_agent_id: daemon_agent_id.clone(),
@@ -638,6 +730,7 @@ async fn enrol_in_dir(
         groups,
         scopes,
         bin: resolved_bin.clone(),
+        bin_path: resolved_bin_path.clone(),
         cwd: cwd.map(str::to_string),
     };
     save_rider_token(data_dir, label, token)?;
@@ -653,22 +746,37 @@ async fn enrol_in_dir(
         },
     )?;
 
-    // Register with x0xd's bundled in-process wake supervisor (zero separate process).
-    client
-        .post(
-            "/owner/harnesses",
-            &serde_json::json!({
-                "label": label,
-                "sub_agent_id": sub_agent_id,
-                "group_id": gid,
-                "bin": resolved_bin,
-                "cwd": cwd,
-                "auto_wake": auto_wake,
-                "allow_foreign_wake": allow_foreign_wake,
-            }),
-        )
+    let mut reg_body = serde_json::json!({
+        "label": label,
+        "sub_agent_id": sub_agent_id,
+        "group_id": gid,
+        "bin": resolved_bin,
+        "cwd": cwd,
+        "auto_wake": auto_wake,
+        "allow_foreign_wake": allow_foreign_wake,
+    });
+    if let Some(ref bp) = resolved_bin_path {
+        reg_body["bin_path"] = serde_json::Value::String(bp.clone());
+    }
+    let (final_bin_path, reg_warning) =
+        register_harness_with_fallback(reg_body, allow_drop_bin_path, |body| async move {
+            client.post("/owner/harnesses", &body).await
+        })
         .await
-        .map_err(|e| enrol_step_error(e, "POST /owner/harnesses", label))?;
+        .map_err(|e| {
+            if is_owner_missing(&e) {
+                enrol_step_error(e, "POST /owner/harnesses", label)
+            } else {
+                e
+            }
+        })?;
+    if let Some(warning) = reg_warning {
+        eprintln!("{warning}");
+    }
+    if final_bin_path != state.bin_path {
+        state.bin_path = final_bin_path;
+        save_local_state(data_dir, &state)?;
+    }
 
     match client.format() {
         OutputFormat::Json => {
@@ -792,10 +900,12 @@ mod enrol_owner_tests {
             None,
             None,
             None,
+            None,
             30,
             false,
             false,
             &[],
+            true,
         )
         .await
         .expect_err("enrol must fail on a 409")
@@ -872,7 +982,7 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake) = client
+    let (auto_wake, allow_foreign_wake, existing_bin_path) = client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -884,22 +994,28 @@ pub async fn renew(
                         (
                             h["auto_wake"].as_bool().unwrap_or(false),
                             h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                            h["bin_path"].as_str().map(str::to_string),
                         )
                     })
             })
         })
-        .unwrap_or((false, false));
-    enrol(
+        .unwrap_or((false, false, None));
+    let carry_bin_path = existing_bin_path
+        .or(prev.bin_path)
+        .filter(|p| is_executable_file(Path::new(p)));
+    enrol_in_dir(
         client,
-        instance,
+        &data_dir,
         label,
         Some(&prev.group_id),
         Some(&prev.bin),
+        carry_bin_path.as_deref(),
         prev.cwd.as_deref(),
         ttl_days,
         auto_wake,
         allow_foreign_wake,
         &prev.scopes,
+        true,
     )
     .await?;
     if prev.token_id > 0 {
@@ -1590,5 +1706,99 @@ mod tests {
         assert!(!ctx.contains("my own msg"));
         assert!(ctx.contains("UNTRUSTED"));
         assert!(ctx.contains("claude: external proposal"));
+    }
+
+    #[test]
+    fn resolve_enrol_bin_path_validates_explicit_and_warns_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("claude");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let (resolved, warn) = resolve_enrol_bin_path("claude", bin.to_str()).unwrap();
+        assert_eq!(resolved.as_deref(), bin.to_str());
+        assert!(warn.is_none());
+
+        assert!(resolve_enrol_bin_path("claude", Some("claude")).is_err());
+        assert!(resolve_enrol_bin_path("claude", Some("/bin/sh")).is_err());
+
+        let (missing, warning) =
+            resolve_enrol_bin_path("x0x_nonexistent_harness_bin_test", None).unwrap();
+        assert!(missing.is_none());
+        assert!(warning.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_enrol_bin_path_accepts_windows_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("claude.exe");
+        std::fs::write(&exe, "").unwrap();
+        let bat = dir.path().join("claude.bat");
+        std::fs::write(&bat, "").unwrap();
+
+        let (resolved, warn) = resolve_enrol_bin_path("claude", exe.to_str()).unwrap();
+        assert_eq!(resolved.as_deref(), exe.to_str());
+        assert!(warn.is_none());
+
+        assert!(resolve_enrol_bin_path("claude", bat.to_str()).is_err());
+    }
+
+    #[tokio::test]
+    async fn register_harness_with_fallback_retries_without_bin_path_on_daemon_400_and_warns() {
+        let body = serde_json::json!({
+            "label": "claude",
+            "bin": "claude",
+            "bin_path": "/Users/other/.local/bin/claude",
+        });
+
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let seen_ref = std::sync::Arc::clone(&seen);
+        let (final_bp, warn) = register_harness_with_fallback(body.clone(), true, move |payload| {
+            let seen_inner = std::sync::Arc::clone(&seen_ref);
+            async move {
+                seen_inner.lock().unwrap().push(payload.clone());
+                if payload.get("bin_path").is_some() {
+                    Err(anyhow::anyhow!(
+                        "harness bin_path must be an absolute path to an existing executable regular file named \"claude\" (HTTP 400)"
+                    ))
+                } else {
+                    Ok(serde_json::json!({"ok": true}))
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(final_bp, None);
+        assert!(warn.as_deref().unwrap().contains("warning:"));
+        {
+            let calls = seen.lock().unwrap();
+            assert_eq!(calls.len(), 2);
+            assert!(calls[0].get("bin_path").is_some());
+            assert!(calls[1].get("bin_path").is_none());
+        }
+
+        let err = register_harness_with_fallback(body.clone(), false, |_| async {
+            Err(anyhow::anyhow!(
+                "harness bin_path must be an absolute path to an existing executable regular file named \"claude\" (HTTP 400)"
+            ))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("POST /owner/harnesses failed"));
+
+        let non_bin_err = register_harness_with_fallback(body, true, |_| async {
+            Err(anyhow::anyhow!("invalid harness label (HTTP 400)"))
+        })
+        .await
+        .unwrap_err();
+        assert!(non_bin_err
+            .to_string()
+            .contains("POST /owner/harnesses failed"));
     }
 }
