@@ -790,6 +790,9 @@ pub struct Agent {
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
+    online_reconnector_started: std::sync::atomic::AtomicBool,
+    online_reconnector_diagnostics: std::sync::Arc<connect::ReconnectDiagnostics>,
+    online_reconnector_wake: std::sync::Arc<tokio::sync::Notify>,
     /// Ensures direct message listener is spawned once.
     direct_listener_started: std::sync::atomic::AtomicBool,
     /// Issue #120: opt-in gate for surfacing the transport-observed peer
@@ -2202,7 +2205,7 @@ const fn should_publish_identity_on_legacy(source: IdentityAnnouncementSource) -
 /// at read time) into bounded working-set + retention-window structures.
 const DISCOVERY_CACHE_REAPER_INTERVAL_SECS: u64 = 120;
 
-fn discovery_record_is_live(_announced_at: u64, last_seen: u64, cutoff: u64) -> bool {
+pub(crate) fn discovery_record_is_live(_announced_at: u64, last_seen: u64, cutoff: u64) -> bool {
     last_seen >= cutoff
 }
 
@@ -9438,6 +9441,12 @@ impl Agent {
             .and_then(|rt| rt.pubsub().egress_budget_warning())
     }
 
+    /// Shared diagnostics counters for the background online-peer reconnector.
+    #[must_use]
+    pub fn reconnect_diagnostics(&self) -> std::sync::Arc<connect::ReconnectDiagnostics> {
+        std::sync::Arc::clone(&self.online_reconnector_diagnostics)
+    }
+
     /// Outbound upload-cap status and per-class traffic counters (`[network] max_upload_mbps`).
     #[must_use]
     pub fn upload_cap_status(&self) -> network::upload_cap::UploadCapStatus {
@@ -9729,223 +9738,16 @@ impl Agent {
         network: &network::NetworkNode,
         target: &DiscoveredAgent,
     ) -> error::Result<()> {
-        #[derive(Default)]
-        struct HelperHintEntry {
-            addrs: Vec<std::net::SocketAddr>,
-            caps: ant_quic::bootstrap_cache::PeerCapabilities,
-            sources: std::collections::BTreeSet<&'static str>,
-        }
-
-        fn merge_helper_hint(
-            hints: &mut std::collections::HashMap<ant_quic::PeerId, HelperHintEntry>,
-            peer_id: ant_quic::PeerId,
-            source: &'static str,
-            addrs: impl IntoIterator<Item = std::net::SocketAddr>,
-            supports_coordination: bool,
-            supports_relay: bool,
-        ) {
-            let entry = hints.entry(peer_id).or_default();
-            entry.sources.insert(source);
-            for addr in addrs {
-                if !entry.addrs.contains(&addr) {
-                    entry.addrs.push(addr);
-                }
-            }
-            if supports_coordination {
-                entry.caps.supports_coordination = true;
-            }
-            if supports_relay {
-                entry.caps.supports_relay = true;
-            }
-        }
-
-        let target_agent_prefix = network::hex_prefix(&target.agent_id.0, 4);
-        let target_machine_prefix = network::hex_prefix(&target.machine_id.0, 4);
-        let target_peer_id = ant_quic::PeerId(target.machine_id.0);
-        if target.machine_id.0 != [0u8; 32] {
-            network
-                .upsert_peer_hints(target_peer_id, target.addresses.clone(), None)
-                .await
-                .map_err(|e| {
-                    error::IdentityError::Storage(std::io::Error::other(format!(
-                        "failed to upsert target peer hints: {e}"
-                    )))
-                })?;
-            tracing::debug!(
-                target: "x0x::connect",
-                stage = "seed_target_hints",
-                %target_agent_prefix,
-                %target_machine_prefix,
-                target_addr_count = target.addresses.len(),
-                "upserted direct target hints"
-            );
-        }
-
-        let mut helper_hints: std::collections::HashMap<ant_quic::PeerId, HelperHintEntry> =
-            std::collections::HashMap::new();
-
-        // #1112 round 25: ant-quic's selectors return unverified fallback
-        // rows by design ("measure, don't trust"), and ant-quic itself keeps
-        // those as plain address candidates. A capability mark reaches
-        // ant-quic only on the row's own fresh Global-scope direct
-        // observation — evidence THIS node's outbound dial created and no
-        // announcement can forge. Every other row stays an address hint, so
-        // an address-only announcement can never be promoted into a
-        // persistent helper here (Codex P2 at d722045).
-        let mut cache_selector_verified = 0usize;
-        let mut cache_selector_address_only = 0usize;
-        if let Some(ref cache) = self.bootstrap_cache {
-            for peer in cache.select_coordinators(6).await {
-                let verified = cache_row_has_verified_helper_evidence(&peer);
-                if verified {
-                    cache_selector_verified += 1;
-                } else {
-                    cache_selector_address_only += 1;
-                }
-                merge_helper_hint(
-                    &mut helper_hints,
-                    peer.peer_id,
-                    "bootstrap_cache:coordinator",
-                    peer.preferred_addresses(),
-                    verified,
-                    false,
-                );
-            }
-            for peer in cache.select_relay_peers(6).await {
-                let verified = cache_row_has_verified_helper_evidence(&peer);
-                if verified {
-                    cache_selector_verified += 1;
-                } else {
-                    cache_selector_address_only += 1;
-                }
-                merge_helper_hint(
-                    &mut helper_hints,
-                    peer.peer_id,
-                    "bootstrap_cache:relay",
-                    peer.preferred_addresses(),
-                    false,
-                    verified,
-                );
-            }
-        }
-
-        if let Some(ref adapter) = self.gossip_cache_adapter {
-            let mut adverts = adapter.get_all_adverts();
-            adverts.sort_by_key(|a| std::cmp::Reverse(a.score));
-            for advert in adverts.into_iter().take(12) {
-                let advert_peer_id = ant_quic::PeerId(*advert.peer.as_bytes());
-                if advert_peer_id == target_peer_id {
-                    continue;
-                }
-                // David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct
-                // 2026) replaces ADR 0071's community flag tiers: the
-                // advert's self-asserted roles mark nothing — it only
-                // contributes address hints.
-                merge_helper_hint(
-                    &mut helper_hints,
-                    advert_peer_id,
-                    "gossip_cache_advert",
-                    advert
-                        .addr_hints
-                        .into_iter()
-                        .map(|hint| hint.addr)
-                        .filter(|addr| is_publicly_advertisable(*addr)),
-                    false,
-                    false,
-                );
-            }
-        }
-
-        let discovered: Vec<DiscoveredMachine> = {
-            let cache = self.machine_discovery_cache.read().await;
-            cache.values().cloned().collect()
-        };
-        for candidate in discovered {
-            if candidate.machine_id == target.machine_id || candidate.machine_id.0 == [0u8; 32] {
-                continue;
-            }
-            // David's 20 Oct 2026 #1112 ruling (confirmed 22 Oct 2026)
-            // replaces ADR 0071's community flag tiers: the machine
-            // cache's self-asserted flag fields mark nothing — the
-            // candidate only contributes address hints. Coordinator and
-            // relay capability reaches ant-quic only through the loop
-            // above, gated on the cache row's own direct evidence.
-            merge_helper_hint(
-                &mut helper_hints,
-                ant_quic::PeerId(candidate.machine_id.0),
-                "machine_discovery_cache",
-                candidate.addresses.iter().copied(),
-                false,
-                false,
-            );
-        }
-
-        let helper_candidate_count = helper_hints.len();
-        let helper_addr_total: usize = helper_hints.values().map(|entry| entry.addrs.len()).sum();
-        tracing::info!(
-            target: "x0x::connect",
-            stage = "seed_target_hints",
-            %target_agent_prefix,
-            %target_machine_prefix,
-            target_addr_count = target.addresses.len(),
-            helper_candidate_count,
-            helper_addr_total,
-            cache_selector_verified,
-            cache_selector_address_only,
-            "prepared helper hints for peer-authenticated dial"
-        );
-
-        for (peer_id, entry) in &helper_hints {
-            tracing::debug!(
-                target: "x0x::connect",
-                stage = "seed_target_hints",
-                helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
-                helper_addr_count = entry.addrs.len(),
-                supports_coordination = entry.caps.supports_coordination,
-                supports_relay = entry.caps.supports_relay,
-                sources = %entry.sources.iter().copied().collect::<Vec<_>>().join(","),
-                "helper candidate discovered"
-            );
-        }
-
-        for (peer_id, entry) in helper_hints {
-            let HelperHintEntry {
-                mut addrs,
-                caps,
-                sources,
-            } = entry;
-            addrs.retain(|addr| !target.addresses.contains(addr));
-            if addrs.is_empty() && !caps.supports_coordination && !caps.supports_relay {
-                tracing::debug!(
-                    target: "x0x::connect",
-                    stage = "seed_target_hints",
-                    helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
-                    sources = %sources.iter().copied().collect::<Vec<_>>().join(","),
-                    "skipping helper with no remaining addresses or assist capability"
-                );
-                continue;
-            }
-            tracing::debug!(
-                target: "x0x::connect",
-                stage = "seed_target_hints",
-                helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
-                helper_addr_count = addrs.len(),
-                supports_coordination = caps.supports_coordination,
-                supports_relay = caps.supports_relay,
-                sources = %sources.iter().copied().collect::<Vec<_>>().join(","),
-                "upserting helper peer hints"
-            );
-            network
-                .upsert_peer_hints(peer_id, addrs, Some(caps))
-                .await
-                .map_err(|e| {
-                    error::IdentityError::Storage(std::io::Error::other(format!(
-                        "failed to upsert helper peer hints: {e}"
-                    )))
-                })?;
-        }
-
-        Ok(())
+        seed_transport_peer_hints_from(
+            network,
+            target.agent_id,
+            target.machine_id,
+            &target.addresses,
+            self.bootstrap_cache.as_ref(),
+            self.gossip_cache_adapter.as_ref(),
+            &self.machine_discovery_cache,
+        )
+        .await
     }
 
     /// When a live Direct path exists to a Trusted peer, join reverse-ACK
@@ -10840,44 +10642,13 @@ impl Agent {
         reachable_via: &[identity::MachineId],
         agent_prefix: &str,
     ) -> bool {
-        let mut resolved_any = false;
-        for coord in reachable_via {
-            let coord_machine = {
-                self.machine_discovery_cache
-                    .read()
-                    .await
-                    .get(coord)
-                    .cloned()
-            };
-            let Some(coord_machine) = coord_machine else {
-                continue;
-            };
-            resolved_any = true;
-            if coord_machine.addresses.is_empty() {
-                continue;
-            }
-            let coord_caps = ant_quic::bootstrap_cache::PeerCapabilities {
-                supports_coordination: true,
-                ..Default::default()
-            };
-            if let Err(e) = network
-                .upsert_peer_hints(
-                    ant_quic::PeerId(coord_machine.machine_id.0),
-                    coord_machine.addresses,
-                    Some(coord_caps),
-                )
-                .await
-            {
-                tracing::debug!(
-                    target: "x0x::connect",
-                    %agent_prefix,
-                    coord_prefix = %network::hex_prefix(&coord.0, 4),
-                    error = %e,
-                    "failed to seed coordinator hints from reachable_via"
-                );
-            }
-        }
-        resolved_any
+        seed_reachable_via_coordinators_from(
+            &self.machine_discovery_cache,
+            network,
+            reachable_via,
+            agent_prefix,
+        )
+        .await
     }
 
     pub async fn connect_to_machine(
@@ -17987,6 +17758,7 @@ impl Agent {
         }
         self.start_identity_listener().await?;
         self.start_network_event_listener();
+        self.start_online_reconnector();
         self.start_direct_listener();
         self.start_stream_accept_loop();
 
@@ -22234,6 +22006,8 @@ impl Agent {
         // Clones for the lifecycle watcher task (Task 1 moves the originals).
         let lifecycle_machine_cache = std::sync::Arc::clone(&machine_cache);
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
+        let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         self.spawn_tracked(async move {
             let mut rx = network.subscribe();
             tracing::info!("Network event reconciliation listener started");
@@ -22299,6 +22073,7 @@ impl Agent {
                                 handle.abort();
                             }
                         }
+                        event_online_wake.notify_one();
                         // Record the peer's observed remote address into the
                         // machine discovery cache so the proactive-reconnect
                         // path (lib.rs candidate_addrs loop) finds a non-empty
@@ -22373,6 +22148,7 @@ impl Agent {
                                 peer_id,
                                 std::sync::Arc::clone(&active_reconnects),
                             );
+                            event_online_wake.notify_one();
                         }
                     }
                     _ => {}
@@ -22444,6 +22220,7 @@ impl Agent {
                                 peer_id.0,
                                 std::sync::Arc::clone(&lifecycle_reconnects),
                             );
+                            lifecycle_online_wake.notify_one();
                         }
                     }
                     ant_quic::PeerLifecycleEvent::ReaderExited { generation } => {
@@ -26042,6 +25819,632 @@ fn schedule_reconnect(
     tracker.insert(peer_id_bytes, handle);
 }
 
+async fn seed_reachable_via_coordinators_from(
+    machine_cache: &tokio::sync::RwLock<
+        std::collections::HashMap<identity::MachineId, DiscoveredMachine>,
+    >,
+    network: &network::NetworkNode,
+    reachable_via: &[identity::MachineId],
+    agent_prefix: &str,
+) -> bool {
+    let mut resolved_any = false;
+    for coord in reachable_via {
+        let coord_machine = { machine_cache.read().await.get(coord).cloned() };
+        let Some(coord_machine) = coord_machine else {
+            continue;
+        };
+        resolved_any = true;
+        if coord_machine.addresses.is_empty() {
+            continue;
+        }
+        let coord_caps = ant_quic::bootstrap_cache::PeerCapabilities {
+            supports_coordination: true,
+            ..Default::default()
+        };
+        if let Err(e) = network
+            .upsert_peer_hints(
+                ant_quic::PeerId(coord_machine.machine_id.0),
+                coord_machine.addresses,
+                Some(coord_caps),
+            )
+            .await
+        {
+            tracing::debug!(
+                target: "x0x::connect",
+                %agent_prefix,
+                coord_prefix = %network::hex_prefix(&coord.0, 4),
+                error = %e,
+                "failed to seed coordinator hints from reachable_via"
+            );
+        }
+    }
+    resolved_any
+}
+
+async fn seed_transport_peer_hints_from(
+    network: &network::NetworkNode,
+    target_agent_id: identity::AgentId,
+    target_machine_id: identity::MachineId,
+    target_addresses: &[std::net::SocketAddr],
+    bootstrap_cache: Option<&std::sync::Arc<ant_quic::BootstrapCache>>,
+    gossip_cache_adapter: Option<&saorsa_gossip_coordinator::GossipCacheAdapter>,
+    machine_cache: &tokio::sync::RwLock<
+        std::collections::HashMap<identity::MachineId, DiscoveredMachine>,
+    >,
+) -> error::Result<()> {
+    #[derive(Default)]
+    struct HelperHintEntry {
+        addrs: Vec<std::net::SocketAddr>,
+        caps: ant_quic::bootstrap_cache::PeerCapabilities,
+        sources: std::collections::BTreeSet<&'static str>,
+    }
+
+    fn merge_helper_hint(
+        hints: &mut std::collections::HashMap<ant_quic::PeerId, HelperHintEntry>,
+        peer_id: ant_quic::PeerId,
+        source: &'static str,
+        addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+        supports_coordination: bool,
+        supports_relay: bool,
+    ) {
+        let entry = hints.entry(peer_id).or_default();
+        entry.sources.insert(source);
+        for addr in addrs {
+            if !entry.addrs.contains(&addr) {
+                entry.addrs.push(addr);
+            }
+        }
+        if supports_coordination {
+            entry.caps.supports_coordination = true;
+        }
+        if supports_relay {
+            entry.caps.supports_relay = true;
+        }
+    }
+
+    let target_agent_prefix = network::hex_prefix(&target_agent_id.0, 4);
+    let target_machine_prefix = network::hex_prefix(&target_machine_id.0, 4);
+    let target_peer_id = ant_quic::PeerId(target_machine_id.0);
+    if target_machine_id.0 != [0u8; 32] {
+        network
+            .upsert_peer_hints(target_peer_id, target_addresses.to_vec(), None)
+            .await
+            .map_err(|e| {
+                error::IdentityError::Storage(std::io::Error::other(format!(
+                    "failed to upsert target peer hints: {e}"
+                )))
+            })?;
+        tracing::debug!(
+            target: "x0x::connect",
+            stage = "seed_target_hints",
+            %target_agent_prefix,
+            %target_machine_prefix,
+            target_addr_count = target_addresses.len(),
+            "upserted direct target hints"
+        );
+    }
+
+    let mut helper_hints: std::collections::HashMap<ant_quic::PeerId, HelperHintEntry> =
+        std::collections::HashMap::new();
+    let mut cache_selector_verified = 0usize;
+    let mut cache_selector_address_only = 0usize;
+    if let Some(cache) = bootstrap_cache {
+        for peer in cache.select_coordinators(6).await {
+            let verified = cache_row_has_verified_helper_evidence(&peer);
+            if verified {
+                cache_selector_verified += 1;
+            } else {
+                cache_selector_address_only += 1;
+            }
+            merge_helper_hint(
+                &mut helper_hints,
+                peer.peer_id,
+                "bootstrap_cache:coordinator",
+                peer.preferred_addresses(),
+                verified,
+                false,
+            );
+        }
+        for peer in cache.select_relay_peers(6).await {
+            let verified = cache_row_has_verified_helper_evidence(&peer);
+            if verified {
+                cache_selector_verified += 1;
+            } else {
+                cache_selector_address_only += 1;
+            }
+            merge_helper_hint(
+                &mut helper_hints,
+                peer.peer_id,
+                "bootstrap_cache:relay",
+                peer.preferred_addresses(),
+                false,
+                verified,
+            );
+        }
+    }
+
+    if let Some(adapter) = gossip_cache_adapter {
+        let mut adverts = adapter.get_all_adverts();
+        adverts.sort_by_key(|a| std::cmp::Reverse(a.score));
+        for advert in adverts.into_iter().take(12) {
+            let advert_peer_id = ant_quic::PeerId(*advert.peer.as_bytes());
+            if advert_peer_id == target_peer_id {
+                continue;
+            }
+            merge_helper_hint(
+                &mut helper_hints,
+                advert_peer_id,
+                "gossip_cache_advert",
+                advert
+                    .addr_hints
+                    .into_iter()
+                    .map(|hint| hint.addr)
+                    .filter(|addr| is_publicly_advertisable(*addr)),
+                false,
+                false,
+            );
+        }
+    }
+
+    let discovered: Vec<DiscoveredMachine> = {
+        let cache = machine_cache.read().await;
+        cache.values().cloned().collect()
+    };
+    for candidate in discovered {
+        if candidate.machine_id == target_machine_id || candidate.machine_id.0 == [0u8; 32] {
+            continue;
+        }
+        merge_helper_hint(
+            &mut helper_hints,
+            ant_quic::PeerId(candidate.machine_id.0),
+            "machine_discovery_cache",
+            candidate.addresses.iter().copied(),
+            false,
+            false,
+        );
+    }
+
+    let helper_candidate_count = helper_hints.len();
+    let helper_addr_total: usize = helper_hints.values().map(|entry| entry.addrs.len()).sum();
+    tracing::info!(
+        target: "x0x::connect",
+        stage = "seed_target_hints",
+        %target_agent_prefix,
+        %target_machine_prefix,
+        target_addr_count = target_addresses.len(),
+        helper_candidate_count,
+        helper_addr_total,
+        cache_selector_verified,
+        cache_selector_address_only,
+        "prepared helper hints for peer-authenticated dial"
+    );
+
+    for (peer_id, entry) in helper_hints {
+        let HelperHintEntry {
+            mut addrs,
+            caps,
+            sources,
+        } = entry;
+        addrs.retain(|addr| !target_addresses.contains(addr));
+        if addrs.is_empty() && !caps.supports_coordination && !caps.supports_relay {
+            tracing::debug!(
+                target: "x0x::connect",
+                stage = "seed_target_hints",
+                helper_peer_prefix = %network::hex_prefix(&peer_id.0, 4),
+                sources = %sources.iter().copied().collect::<Vec<_>>().join(","),
+                "skipping helper with no remaining addresses or assist capability"
+            );
+            continue;
+        }
+        network
+            .upsert_peer_hints(peer_id, addrs, Some(caps))
+            .await
+            .map_err(|e| {
+                error::IdentityError::Storage(std::io::Error::other(format!(
+                    "failed to upsert helper peer hints: {e}"
+                )))
+            })?;
+    }
+
+    Ok(())
+}
+
+const ONLINE_RECONNECT_DIRECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const ONLINE_RECONNECT_COORDINATED_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(20);
+
+struct AgentReconnectPeerSource {
+    own_machine_id: identity::MachineId,
+    network: std::sync::Arc<network::NetworkNode>,
+    identity_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    >,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+    direct_messaging: std::sync::Arc<direct::DirectMessaging>,
+    revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+    move_state: std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+    presence: Option<std::sync::Arc<presence::PresenceWrapper>>,
+    gossip_runtime: Option<std::sync::Arc<gossip::GossipRuntime>>,
+    heartbeat_interval_secs: u64,
+}
+
+#[async_trait::async_trait]
+impl connect::reconnector::ReconnectPeerSource for AgentReconnectPeerSource {
+    async fn snapshot(&self) -> connect::reconnector::ReconnectScanSnapshot {
+        let now_secs = Agent::unix_timestamp_secs();
+        let connected: std::collections::HashSet<identity::MachineId> = self
+            .network
+            .connected_peers()
+            .await
+            .into_iter()
+            .map(|p| identity::MachineId(p.0))
+            .collect();
+
+        let mut live_presence: std::collections::HashSet<identity::MachineId> =
+            std::collections::HashSet::new();
+        if let Some(ref pw) = self.presence {
+            let records = pw
+                .manager()
+                .get_group_presence(presence::global_presence_topic())
+                .await;
+            for (peer_id, record) in records {
+                if record.expires >= now_secs {
+                    live_presence.insert(identity::MachineId(*peer_id.as_bytes()));
+                }
+            }
+        }
+
+        let agents: Vec<DiscoveredAgent> =
+            { self.identity_cache.read().await.values().cloned().collect() };
+        let machines: std::collections::HashMap<identity::MachineId, DiscoveredMachine> =
+            { self.machine_cache.read().await.clone() };
+
+        let mut by_machine: std::collections::HashMap<
+            identity::MachineId,
+            connect::reconnector::ReconnectCandidate,
+        > = std::collections::HashMap::new();
+
+        for agent in agents {
+            let machine_id = agent.machine_id;
+            if machine_id == self.own_machine_id || machine_id.0 == [0u8; 32] {
+                continue;
+            }
+            let machine_entry = machines.get(&machine_id);
+            let addresses = if agent.addresses.is_empty() {
+                machine_entry
+                    .map(|m| m.addresses.clone())
+                    .unwrap_or_default()
+            } else {
+                agent.addresses.clone()
+            };
+            let nat_type = agent
+                .nat_type
+                .clone()
+                .or_else(|| machine_entry.and_then(|m| m.nat_type.clone()));
+            let can_receive_direct = agent
+                .can_receive_direct
+                .or_else(|| machine_entry.and_then(|m| m.can_receive_direct));
+            let reachable_via = if agent.reachable_via.is_empty() {
+                machine_entry
+                    .map(|m| m.reachable_via.clone())
+                    .unwrap_or_default()
+            } else {
+                agent.reachable_via.clone()
+            };
+            let relay_candidates = if agent.relay_candidates.is_empty() {
+                machine_entry
+                    .map(|m| m.relay_candidates.clone())
+                    .unwrap_or_default()
+            } else {
+                agent.relay_candidates.clone()
+            };
+            let last_seen =
+                machine_entry.map_or(agent.last_seen, |m| agent.last_seen.max(m.last_seen));
+
+            let (machine_revoked, agent_revoked, pairing_denied) = {
+                let revoked = self.revocation_set.read().await;
+                let placements = self.move_state.read().await;
+                let m_rev = revoked.is_machine_revoked(&machine_id);
+                let a_rev = revoked.is_agent_revoked(&agent.agent_id);
+                let pairing = key_move::enforce_pairing(
+                    &revoked,
+                    placements.placement_view(),
+                    &agent.agent_id,
+                    &machine_id,
+                )
+                .is_some();
+                (m_rev, a_rev, pairing)
+            };
+
+            let (contact_revoked, is_contact, trust_denied) = {
+                let contacts = self.contact_store.read().await;
+                let c_rev = contacts.is_revoked(&agent.agent_id);
+                let contact_ok = contacts.get(&agent.agent_id).is_some_and(|c| {
+                    matches!(
+                        c.trust_level,
+                        contacts::TrustLevel::Known | contacts::TrustLevel::Trusted
+                    )
+                });
+                let decision =
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: &agent.agent_id,
+                        machine_id: &machine_id,
+                    });
+                let denied = matches!(
+                    decision,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                );
+                (c_rev, contact_ok, denied)
+            };
+
+            let candidate = connect::reconnector::ReconnectCandidate {
+                agent_id: agent.agent_id,
+                machine_id,
+                addresses,
+                announced_at: agent.announced_at,
+                last_seen,
+                has_live_presence: live_presence.contains(&machine_id),
+                nat_type,
+                can_receive_direct,
+                reachable_via,
+                relay_candidates,
+                is_contact,
+                last_dm_activity_ms: self.direct_messaging.last_dm_activity_ms(&agent.agent_id),
+                is_connected: connected.contains(&machine_id),
+                is_revoked: machine_revoked || agent_revoked || contact_revoked,
+                is_denied: trust_denied || pairing_denied,
+                is_suppressed: self.network.is_reconnect_suppressed(machine_id.0),
+            };
+
+            match by_machine.get(&machine_id) {
+                Some(existing)
+                    if existing.is_revoked || existing.is_denied || existing.is_suppressed => {}
+                Some(_)
+                    if candidate.is_revoked || candidate.is_denied || candidate.is_suppressed =>
+                {
+                    by_machine.insert(machine_id, candidate);
+                }
+                Some(existing)
+                    if (
+                        existing.is_contact,
+                        existing.last_dm_activity_ms,
+                        existing.last_seen,
+                    ) >= (
+                        candidate.is_contact,
+                        candidate.last_dm_activity_ms,
+                        candidate.last_seen,
+                    ) => {}
+                _ => {
+                    by_machine.insert(machine_id, candidate);
+                }
+            }
+        }
+
+        let leaf_mode = self
+            .gossip_runtime
+            .as_ref()
+            .is_some_and(|rt| rt.pubsub().participation() == gossip::ParticipationMode::Leaf);
+
+        connect::reconnector::ReconnectScanSnapshot {
+            candidates: by_machine.into_values().collect(),
+            announce_freshness_secs: self.heartbeat_interval_secs.saturating_mul(2).max(1),
+            leaf_mode,
+        }
+    }
+}
+
+struct AgentReconnectDialer {
+    network: std::sync::Arc<network::NetworkNode>,
+    machine_cache: std::sync::Arc<
+        tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
+    >,
+    bootstrap_cache: Option<std::sync::Arc<ant_quic::BootstrapCache>>,
+    contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
+    revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+    move_state: std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
+    estimated_dial_bytes: u64,
+}
+
+#[async_trait::async_trait]
+impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
+    async fn pre_dial(
+        &self,
+        candidate: &connect::reconnector::ReconnectCandidate,
+        _path: connect::reconnector::DialPath,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> bool {
+        if shutdown.is_cancelled() {
+            return false;
+        }
+        if self.network.upload_cap().is_enabled() {
+            let cap = std::sync::Arc::clone(self.network.upload_cap());
+            let paced = tokio::select! {
+                biased;
+                () = shutdown.cancelled() => false,
+                () = cap.pace_local_publish(
+                    network::upload_cap::UploadClass::HoldBack,
+                    self.estimated_dial_bytes,
+                ) => true,
+            };
+            if !paced {
+                return false;
+            }
+        }
+        let peer_id = ant_quic::PeerId(candidate.machine_id.0);
+        if self.network.is_connected(&peer_id).await
+            || self.network.is_reconnect_suppressed(candidate.machine_id.0)
+            || self
+                .network
+                .one_sided_repair_backoff_remaining(candidate.machine_id.0)
+                .is_some()
+        {
+            return false;
+        }
+        let blocked_by_revocation_or_pairing = {
+            let revoked = self.revocation_set.read().await;
+            let placements = self.move_state.read().await;
+            revoked.is_machine_revoked(&candidate.machine_id)
+                || revoked.is_agent_revoked(&candidate.agent_id)
+                || key_move::enforce_pairing(
+                    &revoked,
+                    placements.placement_view(),
+                    &candidate.agent_id,
+                    &candidate.machine_id,
+                )
+                .is_some()
+        };
+        if blocked_by_revocation_or_pairing {
+            return false;
+        }
+        let blocked_by_trust = {
+            let contacts = self.contact_store.read().await;
+            if contacts.is_revoked(&candidate.agent_id) {
+                true
+            } else {
+                let decision =
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id: &candidate.agent_id,
+                        machine_id: &candidate.machine_id,
+                    });
+                matches!(
+                    decision,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                )
+            }
+        };
+        !blocked_by_trust
+    }
+
+    async fn dial(
+        &self,
+        candidate: &connect::reconnector::ReconnectCandidate,
+        path: connect::reconnector::DialPath,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> connect::reconnector::DialOutcome {
+        let peer_id = ant_quic::PeerId(candidate.machine_id.0);
+        let agent_prefix = network::hex_prefix(&candidate.agent_id.0, 4);
+        if self.network.upload_cap().is_enabled() {
+            self.network.upload_cap().record_sent(
+                network::upload_cap::UploadClass::HoldBack,
+                self.estimated_dial_bytes,
+            );
+        }
+
+        let (direct_only, timeout) = match path {
+            connect::reconnector::DialPath::Direct => (true, ONLINE_RECONNECT_DIRECT_TIMEOUT),
+            connect::reconnector::DialPath::Coordinated => {
+                let _ = seed_reachable_via_coordinators_from(
+                    &self.machine_cache,
+                    &self.network,
+                    &candidate.reachable_via,
+                    &agent_prefix,
+                )
+                .await;
+                let _ = seed_transport_peer_hints_from(
+                    &self.network,
+                    candidate.agent_id,
+                    candidate.machine_id,
+                    &candidate.addresses,
+                    self.bootstrap_cache.as_ref(),
+                    None,
+                    &self.machine_cache,
+                )
+                .await;
+                (false, ONLINE_RECONNECT_COORDINATED_TIMEOUT)
+            }
+        };
+
+        let result = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return connect::reconnector::DialOutcome::Skipped,
+            res = tokio::time::timeout(
+                timeout,
+                self.network.connect_peer_with_addrs_with_method(
+                    peer_id,
+                    candidate.addresses.clone(),
+                    direct_only,
+                ),
+            ) => res,
+        };
+
+        match result {
+            Ok(Ok((_, connected_peer, method))) if connected_peer == peer_id => {
+                let established = match method {
+                    ant_quic::TraversalMethod::HolePunch
+                    | ant_quic::TraversalMethod::PortPrediction => {
+                        connect::reconnector::EstablishedPath::HolePunch
+                    }
+                    ant_quic::TraversalMethod::Relay => {
+                        connect::reconnector::EstablishedPath::Relay
+                    }
+                    ant_quic::TraversalMethod::Direct => match path {
+                        connect::reconnector::DialPath::Direct => {
+                            connect::reconnector::EstablishedPath::Direct
+                        }
+                        connect::reconnector::DialPath::Coordinated => {
+                            connect::reconnector::EstablishedPath::Coordinated
+                        }
+                    },
+                };
+                connect::reconnector::DialOutcome::Connected(established)
+            }
+            _ => connect::reconnector::DialOutcome::Failed,
+        }
+    }
+}
+
+impl Agent {
+    fn start_online_reconnector(&self) {
+        if self
+            .online_reconnector_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        let Some(network) = self.network.as_ref().map(std::sync::Arc::clone) else {
+            return;
+        };
+        let config = connect::ReconnectorConfig::default();
+        let source = std::sync::Arc::new(AgentReconnectPeerSource {
+            own_machine_id: self.machine_id(),
+            network: std::sync::Arc::clone(&network),
+            identity_cache: std::sync::Arc::clone(&self.identity_discovery_cache),
+            machine_cache: std::sync::Arc::clone(&self.machine_discovery_cache),
+            contact_store: std::sync::Arc::clone(&self.contact_store),
+            direct_messaging: std::sync::Arc::clone(&self.direct_messaging),
+            revocation_set: std::sync::Arc::clone(&self.revocation_set),
+            move_state: std::sync::Arc::clone(&self.move_state),
+            presence: self.presence.clone(),
+            gossip_runtime: self.gossip_runtime.clone(),
+            heartbeat_interval_secs: self.heartbeat_interval_secs,
+        });
+        let dialer = std::sync::Arc::new(AgentReconnectDialer {
+            network,
+            machine_cache: std::sync::Arc::clone(&self.machine_discovery_cache),
+            bootstrap_cache: self.bootstrap_cache.clone(),
+            contact_store: std::sync::Arc::clone(&self.contact_store),
+            revocation_set: std::sync::Arc::clone(&self.revocation_set),
+            move_state: std::sync::Arc::clone(&self.move_state),
+            estimated_dial_bytes: config.estimated_dial_bytes,
+        });
+        let reconnector = connect::OnlineReconnector::new(
+            config,
+            std::sync::Arc::new(connect::reconnector::SystemReconnectClock::new()),
+            source,
+            dialer,
+            std::sync::Arc::clone(&self.online_reconnector_diagnostics),
+        );
+        let wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let shutdown = self.shutdown_token.clone();
+        self.spawn_tracked(reconnector.run(wake, shutdown));
+    }
+}
+
 /// The owner-issued certificate a certificate-only device (no user key)
 /// loads from `path` (#1860, A02): only when it binds `agent` and its owner
 /// signature verifies. Any other file (another agent's certificate, a bad
@@ -27155,6 +27558,11 @@ impl AgentBuilder {
             contact_store,
             direct_messaging,
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            online_reconnector_started: std::sync::atomic::AtomicBool::new(false),
+            online_reconnector_diagnostics: std::sync::Arc::new(
+                connect::ReconnectDiagnostics::new(),
+            ),
+            online_reconnector_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             direct_listener_started: std::sync::atomic::AtomicBool::new(false),
             observed_prefix_enabled,
             presence,

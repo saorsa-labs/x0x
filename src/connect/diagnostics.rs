@@ -9,12 +9,13 @@
 //! only).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
 
 use crate::connect::acl::ConnectAclSummary;
 use crate::connect::gate::ConnectDenialReason;
+use crate::connect::reconnector::{ReconnectDiagnostics, ReconnectDiagnosticsSnapshot};
 use crate::exec::acl::AclReloadStatus;
 
 /// Atomic allow/deny counters + per-reason denial breakdown.
@@ -25,6 +26,7 @@ pub struct ConnectDiagnostics {
     denial_breakdown: Mutex<HashMap<ConnectDenialReason, u64>>,
     acl_summary: Mutex<ConnectAclSummary>,
     acl_reload: Mutex<AclReloadStatus>,
+    reconnector: Mutex<Option<Arc<ReconnectDiagnostics>>>,
 }
 
 impl ConnectDiagnostics {
@@ -37,7 +39,16 @@ impl ConnectDiagnostics {
             denial_breakdown: Mutex::new(HashMap::new()),
             acl_summary: Mutex::new(summary),
             acl_reload: Mutex::new(AclReloadStatus::default()),
+            reconnector: Mutex::new(None),
         }
+    }
+
+    /// Attach live background-reconnector counters to `/diagnostics/connect`.
+    pub fn attach_reconnector(&self, reconnector: Arc<ReconnectDiagnostics>) {
+        *self
+            .reconnector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reconnector);
     }
 
     /// Replace the policy summary after an ADR-0070 hot reload or API edit.
@@ -85,6 +96,12 @@ impl ConnectDiagnostics {
             .lock()
             .map(|m| m.iter().map(|(k, v)| (*k, *v)).collect())
             .unwrap_or_default();
+        let reconnect = self
+            .reconnector
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or_else(ReconnectDiagnosticsSnapshot::default, |r| r.snapshot());
         ConnectDiagnosticsSnapshot {
             streams_allowed: allowed,
             streams_denied: denied,
@@ -99,6 +116,7 @@ impl ConnectDiagnostics {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            reconnect,
         }
     }
 }
@@ -112,6 +130,7 @@ pub struct ConnectDiagnosticsSnapshot {
     pub acl_summary: ConnectAclSummary,
     /// ADR-0070 §3 hot-reload status (last error, counters).
     pub acl_reload: AclReloadStatus,
+    pub reconnect: ReconnectDiagnosticsSnapshot,
 }
 
 #[cfg(test)]
@@ -147,5 +166,19 @@ mod tests {
             Some(&1)
         );
         assert!(snap.acl_summary.enabled);
+        assert_eq!(snap.reconnect.attempts, 0);
+
+        let reconnector = Arc::new(ReconnectDiagnostics::new());
+        reconnector.record_attempt(crate::connect::reconnector::DialPath::Coordinated);
+        reconnector.record_success(crate::connect::reconnector::EstablishedPath::HolePunch);
+        reconnector.set_peers_tracked(2);
+        diag.attach_reconnector(reconnector);
+
+        let updated = diag.snapshot();
+        assert_eq!(updated.reconnect.attempts, 1);
+        assert_eq!(updated.reconnect.successes, 1);
+        assert_eq!(updated.reconnect.path_used.coordinated, 1);
+        assert_eq!(updated.reconnect.path_used.hole_punch, 1);
+        assert_eq!(updated.reconnect.peers_tracked, 2);
     }
 }

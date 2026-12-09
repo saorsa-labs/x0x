@@ -6162,6 +6162,17 @@ impl NetworkNode {
         peer_id: AntPeerId,
         addrs: Vec<SocketAddr>,
     ) -> NetworkResult<(SocketAddr, AntPeerId)> {
+        self.connect_peer_with_addrs_with_method(peer_id, addrs, false)
+            .await
+            .map(|(addr, peer, _)| (addr, peer))
+    }
+
+    pub(crate) async fn connect_peer_with_addrs_with_method(
+        &self,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+        direct_only: bool,
+    ) -> NetworkResult<(SocketAddr, AntPeerId, ant_quic::TraversalMethod)> {
         // Issue #292 invariant C: refuse pre-socket when the id is known.
         self.dial_gated(&peer_id, "peer_with_addrs").await?;
         // #484 (code review r1 item 4): normalize v4-mapped addresses at
@@ -6172,7 +6183,7 @@ impl NetworkNode {
         let v6_count = addrs.len() - v4_count;
         tracing::debug!(
             target: "x0x::connect",
-            strategy = "peer_with_addrs",
+            strategy = if direct_only { "peer_direct_only" } else { "peer_with_addrs" },
             peer_id_prefix = %hex_prefix(&peer_id.0, 4),
             addr_count = addrs.len(),
             v4_count,
@@ -6194,7 +6205,14 @@ impl NetworkNode {
 
         let start = std::time::Instant::now();
         let Some(peer_conn_res) = self
-            .dial_until_teardown(self.dial_peer_with_fallback_addrs(&node, peer_id, addrs))
+            .dial_until_teardown(async {
+                if direct_only {
+                    self.dial_peer_direct_only(&node, peer_id, addrs).await
+                } else {
+                    self.dial_peer_with_fallback_addrs(&node, peer_id, addrs)
+                        .await
+                }
+            })
             .await
         else {
             return Err(dial_abandoned("peer_with_addrs"));
@@ -6338,7 +6356,46 @@ impl NetworkNode {
             "peer-authenticated dial succeeded"
         );
 
-        Ok((addr, peer_conn.peer_id))
+        Ok((addr, peer_conn.peer_id, peer_conn.traversal_method))
+    }
+
+    async fn dial_peer_direct_only(
+        &self,
+        node: &LinkNode,
+        peer_id: AntPeerId,
+        addrs: Vec<SocketAddr>,
+    ) -> Result<ant_quic::PeerConnection, ant_quic::NodeError> {
+        let Some(quic) = node.quic() else {
+            return node.connect_peer_with_addrs(peer_id, addrs).await;
+        };
+        let connected = quic.connected_peers().await;
+        if quic.is_connected(&peer_id).await {
+            if let Some(existing) = connected.iter().find(|conn| conn.peer_id == peer_id) {
+                return Ok(existing.clone());
+            }
+        }
+        let mut candidates = Vec::new();
+        for raw in addrs {
+            let addr = normalize_v4_mapped_addr(raw);
+            if matches!(
+                seed_pin_gate(addr, peer_id.0),
+                SeedPinVerdict::Mismatch { .. }
+            ) {
+                continue;
+            }
+            if !candidates.contains(&addr) {
+                candidates.push(addr);
+            }
+        }
+        if candidates.is_empty() {
+            return Err(ant_quic::NodeError::Connection(
+                "no direct candidate addresses".to_string(),
+            ));
+        }
+        quic.inner_endpoint()
+            .connect_dual_stack(&candidates, Some(peer_id))
+            .await
+            .map_err(ant_quic::NodeError::Endpoint)
     }
 
     async fn measured_connection_rtt_ms(

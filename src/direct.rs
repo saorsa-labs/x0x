@@ -1264,6 +1264,13 @@ impl DirectMessaging {
         }
     }
 
+    pub(crate) fn last_dm_activity_ms(&self, agent_id: &AgentId) -> Option<u64> {
+        self.peer_diagnostics
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(agent_id).and_then(|peer| peer.last_activity_ms()))
+    }
+
     /// Record that a logical outgoing DM was accepted for sending.
     pub(crate) fn record_outgoing_started(&self, agent_id: AgentId, avg_rtt_ms: Option<u32>) {
         self.diagnostics
