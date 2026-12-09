@@ -524,11 +524,9 @@ mod tests {
         let json = serde_json::to_vec(&manifest).unwrap();
         let sig = sign_manifest(&sk, &json);
 
-        // Happy path.
         let verified = verify_signed_sidecar_manifest(&json, &sig, &pk).unwrap();
         assert_eq!(verified, manifest);
 
-        // Tampered JSON.
         let mut tampered_json = json.clone();
         tampered_json[0] ^= 0x01;
         assert!(matches!(
@@ -536,7 +534,6 @@ mod tests {
             Err(SidecarError::Signature(_))
         ));
 
-        // Tampered signature.
         let mut tampered_sig = sig.clone();
         tampered_sig[0] ^= 0xff;
         assert!(matches!(
@@ -544,14 +541,12 @@ mod tests {
             Err(SidecarError::Signature(_))
         ));
 
-        // Wrong key.
         let (other_pk, _other_sk) = generate_test_keypair();
         assert!(matches!(
             verify_signed_sidecar_manifest(&json, &sig, &other_pk),
             Err(SidecarError::Signature(_))
         ));
 
-        // Signature without domain prefix (e.g. raw JSON or wrong domain).
         let raw_sig = sign_with_context(&sk, &json).unwrap();
         assert!(matches!(
             verify_signed_sidecar_manifest(&json, &raw_sig, &pk),
@@ -565,7 +560,6 @@ mod tests {
             Err(SidecarError::Signature(_))
         ));
 
-        // Signed but semantically invalid manifest fails closed after signature check.
         let invalid_json = br#"{"schema":1,"llama_cpp_tag":"b5000","issued_at":1,"artifacts":[]}"#;
         let invalid_sig = sign_manifest(&sk, invalid_json);
         assert!(matches!(
@@ -573,7 +567,6 @@ mod tests {
             Err(SidecarError::EmptyArtifacts)
         ));
 
-        // Release-key convenience wrapper rejects non-release test key.
         assert!(matches!(
             verify_signed_sidecar_manifest_with_release_key(&json, &sig),
             Err(SidecarError::Signature(_))

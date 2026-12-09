@@ -688,7 +688,6 @@ mod tests {
         let (addr, server) = spawn_fixture_server(routes).await;
         let fetcher = LoopbackRedirectFetcher::new(addr);
 
-        // tar.gz
         let dest_tar = TempDir::new().unwrap();
         let m_tar =
             manifest_for_archive("/dl/llama-b5000.tar.gz", &tar_gz, "build/bin/llama-server");
@@ -710,7 +709,6 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(dest_tar.path()).unwrap().count(), 1);
 
-        // zip
         let dest_zip = TempDir::new().unwrap();
         let m_zip =
             manifest_for_archive("/dl/llama-b5000.zip", &zip_bytes, "build/bin/llama-server");
@@ -868,7 +866,6 @@ mod tests {
         ));
         assert_dir_empty(dest.path());
 
-        // Missing target also fails closed without leaving files.
         assert!(matches!(
             fetch_sidecar(&m, "x86_64-unknown-linux-gnu", &fetcher, dest.path()).await,
             Err(SidecarError::TargetNotFound { .. })

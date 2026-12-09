@@ -165,7 +165,6 @@ mod tests {
             .is_none());
         server2.abort();
 
-        // Non-loopback URL is rejected before any network attempt.
         assert!(
             probe_shared_router_url("http://example.com:8080", Duration::from_millis(200))
                 .await

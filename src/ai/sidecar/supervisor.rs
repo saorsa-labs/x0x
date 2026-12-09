@@ -1,5 +1,6 @@
 //! Child-process supervisor for the pinned `llama-server` sidecar (E2a, D13).
 
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::ai::sidecar::pidfile::{
-    reclaim_orphan, remove_pidfile, terminate_process_group, write_pidfile, SidecarPidRecord,
+    reclaim_orphan, remove_pidfile, write_pidfile, SidecarPidRecord,
 };
 use crate::ai::sidecar::router::{discover_shared_router, probe_shared_router_url};
 use crate::ai::sidecar::SidecarError;
@@ -44,6 +45,91 @@ pub const FORBIDDEN_SIDECAR_FLAGS: &[&str] = &[
 
 const BEARER_KEY_BYTES: usize = 32;
 const SHUTDOWN_REAP_POLL: Duration = Duration::from_millis(20);
+
+#[cfg(target_os = "macos")]
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "TZ",
+    "USER",
+    "__CF_USER_TEXT_ENCODING",
+    "DARWIN_USER_CACHE_DIR",
+    "DARWIN_USER_TEMP_DIR",
+];
+
+#[cfg(target_os = "linux")]
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "TZ",
+    "USER",
+    "XDG_CACHE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
+#[cfg(target_os = "windows")]
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "TZ",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+];
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+const SIDECAR_ENV_ALLOWLIST: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "TZ"];
+
+const ALLOWED_LC_VARS: &[&str] = &[
+    "LC_ALL",
+    "LC_COLLATE",
+    "LC_CTYPE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "LC_ADDRESS",
+    "LC_IDENTIFICATION",
+    "LC_MEASUREMENT",
+    "LC_NAME",
+    "LC_PAPER",
+    "LC_TELEPHONE",
+];
+
+fn is_allowed_env_key(key: &OsStr) -> bool {
+    let Some(name) = key.to_str() else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        SIDECAR_ENV_ALLOWLIST
+            .iter()
+            .chain(ALLOWED_LC_VARS.iter())
+            .any(|allowed| allowed.eq_ignore_ascii_case(name))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        SIDECAR_ENV_ALLOWLIST.contains(&name) || ALLOWED_LC_VARS.contains(&name)
+    }
+}
+
+fn collect_sanitized_env<I>(vars: I) -> Vec<(OsString, OsString)>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    vars.into_iter()
+        .filter(|(k, _)| is_allowed_env_key(k))
+        .collect()
+}
 
 /// Callback invoked when the sidecar remains idle past `idle_unload_timeout`.
 pub type IdleUnloadHook = Arc<dyn Fn() + Send + Sync>;
@@ -215,7 +301,7 @@ pub struct SidecarSupervisor {
     shutdown_tx: Option<watch::Sender<bool>>,
     task: Option<JoinHandle<()>>,
     bearer_key: Option<SidecarBearerKey>,
-    active_pid: Arc<AtomicU32>,
+    active_pgid: Arc<AtomicU32>,
     last_activity: Arc<Mutex<Instant>>,
     idle_unload_hook: Option<IdleUnloadHook>,
 }
@@ -237,7 +323,7 @@ impl SidecarSupervisor {
             shutdown_tx: None,
             task: None,
             bearer_key: None,
-            active_pid: Arc::new(AtomicU32::new(0)),
+            active_pgid: Arc::new(AtomicU32::new(0)),
             last_activity: Arc::new(Mutex::new(Instant::now())),
             idle_unload_hook: None,
         })
@@ -282,7 +368,10 @@ impl SidecarSupervisor {
     /// Per-boot bearer key when running a managed child (`None` in external or stopped mode).
     #[must_use]
     pub fn bearer_key(&self) -> Option<&SidecarBearerKey> {
-        self.bearer_key.as_ref()
+        match *self.mode_rx.borrow() {
+            SidecarMode::Managed { .. } => self.bearer_key.as_ref(),
+            SidecarMode::External { .. } | SidecarMode::Stopped { .. } => None,
+        }
     }
 
     /// Record inference activity to reset the idle-unload timer.
@@ -294,6 +383,17 @@ impl SidecarSupervisor {
 
     /// Start supervision: reuse a healthy shared router if available, otherwise spawn and supervise.
     pub async fn start(&mut self) -> Result<SidecarMode, SidecarError> {
+        if matches!(self.mode(), SidecarMode::Stopped { .. })
+            || self.task.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+            self.shutdown_tx = None;
+            self.bearer_key = None;
+            self.active_pgid.store(0, Ordering::Release);
+        }
+
         if self.task.is_some() || !matches!(self.mode(), SidecarMode::Stopped { .. }) {
             return Ok(self.mode());
         }
@@ -339,7 +439,8 @@ impl SidecarSupervisor {
             }
         };
 
-        self.active_pid.store(spawned.pid, Ordering::Release);
+        self.active_pgid
+            .store(spawned.pgid.unwrap_or(0), Ordering::Release);
         self.record_activity();
         let initial_mode = SidecarMode::Managed {
             base_url: spawned.base_url.clone(),
@@ -357,11 +458,12 @@ impl SidecarSupervisor {
             bearer_key,
             mode_tx: self.mode_tx.clone(),
             shutdown_rx,
-            active_pid: Arc::clone(&self.active_pid),
+            active_pgid: Arc::clone(&self.active_pgid),
             last_activity: Arc::clone(&self.last_activity),
             idle_unload_hook: self.idle_unload_hook.clone(),
             child: spawned.child,
             current_pid: spawned.pid,
+            current_pgid: spawned.pgid,
         }));
         self.task = Some(task);
 
@@ -390,9 +492,11 @@ impl SidecarSupervisor {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        self.active_pid.store(0, Ordering::Release);
+        self.active_pgid.store(0, Ordering::Release);
         self.bearer_key = None;
-        let _ = self.mode_tx.send(SidecarMode::Stopped { reason: None });
+        if !matches!(self.mode(), SidecarMode::Stopped { reason: Some(_) }) {
+            let _ = self.mode_tx.send(SidecarMode::Stopped { reason: None });
+        }
         Ok(())
     }
 }
@@ -402,9 +506,9 @@ impl Drop for SidecarSupervisor {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
-        let pid = self.active_pid.swap(0, Ordering::AcqRel);
-        if pid != 0 {
-            terminate_process_group(pid, Duration::from_millis(100));
+        let pgid = self.active_pgid.swap(0, Ordering::AcqRel);
+        if pgid != 0 {
+            terminate_owned_process_group_blocking(pgid, Duration::from_millis(100));
             let _ = remove_pidfile(&self.config.pidfile);
         }
     }
@@ -413,6 +517,7 @@ impl Drop for SidecarSupervisor {
 struct SpawnedChild {
     child: Child,
     pid: u32,
+    pgid: Option<u32>,
     base_url: String,
 }
 
@@ -422,11 +527,12 @@ struct SupervisorLoopCtx {
     bearer_key: SidecarBearerKey,
     mode_tx: watch::Sender<SidecarMode>,
     shutdown_rx: watch::Receiver<bool>,
-    active_pid: Arc<AtomicU32>,
+    active_pgid: Arc<AtomicU32>,
     last_activity: Arc<Mutex<Instant>>,
     idle_unload_hook: Option<IdleUnloadHook>,
     child: Child,
     current_pid: u32,
+    current_pgid: Option<u32>,
 }
 
 async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
@@ -460,8 +566,14 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
         tokio::select! {
             _ = ctx.shutdown_rx.changed() => {
                 if *ctx.shutdown_rx.borrow() {
-                    stop_child_and_group(&mut ctx.child, ctx.current_pid, ctx.config.shutdown_grace_period).await;
-                    ctx.active_pid.store(0, Ordering::Release);
+                    stop_child_and_group(
+                        &mut ctx.child,
+                        ctx.current_pid,
+                        ctx.current_pgid,
+                        ctx.config.shutdown_grace_period,
+                    )
+                    .await;
+                    ctx.active_pgid.store(0, Ordering::Release);
                     let _ = remove_pidfile(&ctx.config.pidfile);
                     let _ = ctx.mode_tx.send(SidecarMode::Stopped { reason: None });
                     return;
@@ -473,15 +585,16 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
                     Err(e) => format!("wait error: {e}"),
                 };
                 warn!(pid = ctx.current_pid, status = %status_str, "sidecar child exited unexpectedly");
-                terminate_process_group(ctx.current_pid, Duration::from_millis(100));
-                ctx.active_pid.store(0, Ordering::Release);
+                terminate_owned_process_group(ctx.current_pgid, Duration::from_millis(100)).await;
+                ctx.active_pgid.store(0, Ordering::Release);
                 let _ = remove_pidfile(&ctx.config.pidfile);
 
                 match restart_with_backoff(&mut ctx, &mut restart_count).await {
                     RestartOutcome::Restarted(spawned) => {
                         ctx.child = spawned.child;
                         ctx.current_pid = spawned.pid;
-                        ctx.active_pid.store(spawned.pid, Ordering::Release);
+                        ctx.current_pgid = spawned.pgid;
+                        ctx.active_pgid.store(spawned.pgid.unwrap_or(0), Ordering::Release);
                         if let Ok(mut guard) = ctx.last_activity.lock() {
                             *guard = Instant::now();
                             last_seen_activity = *guard;
@@ -591,7 +704,10 @@ async fn spawn_and_wait_healthy(
     let base_url = format!("http://127.0.0.1:{port}");
 
     let mut cmd = Command::new(&config.executable);
+    // Clear inherited env so daemon secrets and LLAMA_ARG_* overrides cannot reach the sidecar.
     cmd.args(&args)
+        .env_clear()
+        .envs(collect_sanitized_env(std::env::vars_os()))
         .env(LLAMA_API_KEY_ENV, bearer_key.expose())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -600,7 +716,7 @@ async fn spawn_and_wait_healthy(
 
     #[cfg(unix)]
     {
-        // Put the child in its own process group so shutdown cleanly terminates grandchildren too.
+        // Put the child in its own process group so shutdown and crash cleanup terminate grandchildren too.
         cmd.process_group(0);
     }
 
@@ -611,6 +727,10 @@ async fn spawn_and_wait_healthy(
     let pid = child
         .id()
         .ok_or_else(|| SidecarError::Internal("spawned sidecar child had no OS pid".to_string()))?;
+    #[cfg(unix)]
+    let pgid = Some(pid);
+    #[cfg(not(unix))]
+    let pgid = None;
 
     write_pidfile(
         &config.pidfile,
@@ -624,7 +744,7 @@ async fn spawn_and_wait_healthy(
     loop {
         if let Some(rx) = shutdown_rx.as_deref() {
             if *rx.borrow() {
-                stop_child_and_group(&mut child, pid, config.shutdown_grace_period).await;
+                stop_child_and_group(&mut child, pid, pgid, config.shutdown_grace_period).await;
                 let _ = remove_pidfile(&config.pidfile);
                 return Err(SidecarError::NotRunning);
             }
@@ -634,6 +754,7 @@ async fn spawn_and_wait_healthy(
             .try_wait()
             .map_err(|e| SidecarError::Internal(format!("failed checking child status: {e}")))?
         {
+            terminate_owned_process_group(pgid, Duration::from_millis(100)).await;
             let _ = remove_pidfile(&config.pidfile);
             return Err(SidecarError::ChildExitedEarly {
                 status: status.to_string(),
@@ -642,7 +763,7 @@ async fn spawn_and_wait_healthy(
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            stop_child_and_group(&mut child, pid, config.shutdown_grace_period).await;
+            stop_child_and_group(&mut child, pid, pgid, config.shutdown_grace_period).await;
             let _ = remove_pidfile(&config.pidfile);
             return Err(SidecarError::StartupHealthTimeout {
                 timeout_ms: config.startup_health_timeout.as_millis() as u64,
@@ -657,6 +778,7 @@ async fn spawn_and_wait_healthy(
             return Ok(SpawnedChild {
                 child,
                 pid,
+                pgid,
                 base_url,
             });
         }
@@ -718,32 +840,132 @@ fn allocate_loopback_port() -> Result<u16, SidecarError> {
     Ok(port)
 }
 
-async fn stop_child_and_group(child: &mut Child, pid: u32, grace_period: Duration) {
+#[cfg(unix)]
+fn is_owned_process_group_alive(raw_pgid: libc::pid_t) -> bool {
+    // SAFETY: `getpgrp` has no preconditions; `killpg(pgid, 0)` checks group existence
+    // and ownership without delivering a signal.
+    if raw_pgid <= 1 || raw_pgid == unsafe { libc::getpgrp() } {
+        return false;
+    }
+    unsafe { libc::killpg(raw_pgid, 0) == 0 }
+}
+
+#[cfg(unix)]
+async fn terminate_owned_process_group(pgid: Option<u32>, grace_period: Duration) {
+    let Some(pgid) = pgid else {
+        return;
+    };
+    let Ok(raw_pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    // While any member of our process group still lives, the kernel cannot reassign
+    // `raw_pgid`; checking `killpg(pgid, 0) == 0` avoids signalling an empty or foreign group.
+    if !is_owned_process_group_alive(raw_pgid) {
+        return;
+    }
+    // SAFETY: `raw_pgid` is validated > 1, not our own pgrp, and has live members we own.
+    if unsafe { libc::killpg(raw_pgid, libc::SIGTERM) } != 0 {
+        return;
+    }
+
+    let deadline = Instant::now() + grace_period;
+    while Instant::now() < deadline {
+        if !is_owned_process_group_alive(raw_pgid) {
+            return;
+        }
+        tokio::time::sleep(SHUTDOWN_REAP_POLL).await;
+    }
+
+    if is_owned_process_group_alive(raw_pgid) {
+        // SAFETY: `raw_pgid` is validated above and still has live members we own.
+        let _ = unsafe { libc::killpg(raw_pgid, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+async fn terminate_owned_process_group(_pgid: Option<u32>, _grace_period: Duration) {}
+
+#[cfg(unix)]
+fn terminate_owned_process_group_blocking(pgid: u32, grace_period: Duration) {
+    let Ok(raw_pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    if !is_owned_process_group_alive(raw_pgid) {
+        return;
+    }
+    // SAFETY: `raw_pgid` is validated > 1, not our own pgrp, and has live members we own.
+    if unsafe { libc::killpg(raw_pgid, libc::SIGTERM) } != 0 {
+        return;
+    }
+
+    let deadline = Instant::now() + grace_period;
+    while Instant::now() < deadline {
+        if !is_owned_process_group_alive(raw_pgid) {
+            return;
+        }
+        std::thread::sleep(SHUTDOWN_REAP_POLL);
+    }
+
+    if is_owned_process_group_alive(raw_pgid) {
+        // SAFETY: `raw_pgid` is validated above and still has live members we own.
+        let _ = unsafe { libc::killpg(raw_pgid, libc::SIGKILL) };
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_owned_process_group_blocking(_pgid: u32, _grace_period: Duration) {}
+
+async fn stop_child_and_group(
+    child: &mut Child,
+    pid: u32,
+    pgid: Option<u32>,
+    grace_period: Duration,
+) {
     #[cfg(unix)]
     {
-        if let Ok(raw_pid) = libc::pid_t::try_from(pid) {
-            if raw_pid > 1 {
-                // SAFETY: `getpgid` reads kernel metadata; `kill(-raw_pid, SIGTERM)` targets
-                // only the child's own process group when `raw_pid` is group leader.
-                let pgid = unsafe { libc::getpgid(raw_pid) };
-                let target = if pgid == raw_pid { -raw_pid } else { raw_pid };
-                let _ = unsafe { libc::kill(target, libc::SIGTERM) };
+        // SAFETY: `getpgrp` has no preconditions.
+        let own_pgrp = unsafe { libc::getpgrp() };
+        let raw_pgid = pgid
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+            .filter(|&p| p > 1 && p != own_pgrp);
+        let raw_pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 1);
 
-                let deadline = Instant::now() + grace_period;
-                while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        // Ensure any straggler grandchildren in the process group are gone.
-                        if pgid == raw_pid {
-                            let _ = unsafe { libc::kill(-raw_pid, libc::SIGKILL) };
-                        }
-                        return;
-                    }
-                    tokio::time::sleep(SHUTDOWN_REAP_POLL).await;
-                }
-                let _ = unsafe { libc::kill(target, libc::SIGKILL) };
+        if let Some(pgrp) = raw_pgid {
+            if is_owned_process_group_alive(pgrp) {
+                // SAFETY: `pgrp` is validated > 1, not our own pgrp, and has live members we own.
+                let _ = unsafe { libc::killpg(pgrp, libc::SIGTERM) };
             }
+        } else if let Some(p) = raw_pid {
+            // SAFETY: `p > 1` targets only the child process.
+            let _ = unsafe { libc::kill(p, libc::SIGTERM) };
+        }
+
+        let deadline = Instant::now() + grace_period;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Some(pgrp) = raw_pgid {
+                    if is_owned_process_group_alive(pgrp) {
+                        // SAFETY: `pgrp` is validated above and still has live members we own.
+                        let _ = unsafe { libc::killpg(pgrp, libc::SIGKILL) };
+                    }
+                }
+                return;
+            }
+            tokio::time::sleep(SHUTDOWN_REAP_POLL).await;
+        }
+
+        if let Some(pgrp) = raw_pgid {
+            if is_owned_process_group_alive(pgrp) {
+                // SAFETY: `pgrp` is validated above and still has live members we own.
+                let _ = unsafe { libc::killpg(pgrp, libc::SIGKILL) };
+            }
+        } else if let Some(p) = raw_pid {
+            // SAFETY: `p > 1` targets only the child process.
+            let _ = unsafe { libc::kill(p, libc::SIGKILL) };
         }
     }
+    #[cfg(not(unix))]
+    let _ = (pid, pgid, grace_period);
     let _ = child.start_kill();
     let _ = child.wait().await;
 }
@@ -769,21 +991,36 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use tempfile::TempDir;
 
-    /// Write a tiny Python HTTP fake child that binds `--host`/`--port`, requires
-    /// `LLAMA_API_KEY` in env, serves `/health`, and optionally spawns a grandchild
-    /// `sleep` in the same process group to prove group teardown.
-    fn write_fake_sidecar(dir: &Path, spawn_grandchild: bool, healthy: bool) -> (PathBuf, PathBuf) {
+    fn write_fake_sidecar(
+        dir: &Path,
+        spawn_grandchild: bool,
+        healthy: bool,
+        dump_env: bool,
+    ) -> PathBuf {
         let script_path = dir.join("fake-llama-server");
-        let grandchild_pid_file = dir.join("grandchild.pid");
         let health_status = if healthy { 200 } else { 503 };
+        let dir_str = dir.to_string_lossy();
+        let env_dump_block = if dump_env {
+            format!(
+                r#"
+env_path = os.path.join({dir_str:?}, f"env-{{os.getpid()}}.json")
+with open(env_path + ".tmp", "w") as f:
+    json.dump(dict(os.environ), f)
+os.replace(env_path + ".tmp", env_path)
+"#
+            )
+        } else {
+            String::new()
+        };
         let grandchild_block = if spawn_grandchild {
             format!(
                 r#"
 gc = subprocess.Popen(["/bin/sleep", "60"])
-with open({gc_path:?}, "w") as f:
+gc_path = os.path.join({dir_str:?}, f"grandchild-{{os.getpid()}}.pid")
+with open(gc_path + ".tmp", "w") as f:
     f.write(str(gc.pid))
-"#,
-                gc_path = grandchild_pid_file.to_string_lossy()
+os.replace(gc_path + ".tmp", gc_path)
+"#
             )
         } else {
             String::new()
@@ -791,7 +1028,7 @@ with open({gc_path:?}, "w") as f:
 
         let script = format!(
             r#"#!/usr/bin/env python3
-import http.server, os, signal, subprocess, sys
+import http.server, json, os, signal, subprocess, sys
 
 host = "127.0.0.1"
 port = 0
@@ -811,6 +1048,7 @@ api_key = os.environ.get("LLAMA_API_KEY", "")
 if not api_key or len(api_key) != 64:
     sys.exit(42)
 
+{env_dump_block}
 {grandchild_block}
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -842,7 +1080,55 @@ server.serve_forever()
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        (script_path, grandchild_pid_file)
+        script_path
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn read_grandchild_pid(dir: &Path, child_pid: u32) -> u32 {
+        let gc_pid_file = dir.join(format!("grandchild-{child_pid}.pid"));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&gc_pid_file) {
+                    if let Ok(p) = text.trim().parse::<u32>() {
+                        if is_process_alive(p) {
+                            break p;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake child did not write grandchild pid")
+    }
+
+    #[cfg(unix)]
+    struct EnvVarGuard {
+        saved: Vec<(String, Option<OsString>)>,
+    }
+
+    #[cfg(unix)]
+    impl EnvVarGuard {
+        fn set(pairs: &[(&str, &str)]) -> Self {
+            let mut saved = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                saved.push(((*k).to_string(), std::env::var_os(k)));
+                std::env::set_var(k, v);
+            }
+            Self { saved }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            for (k, prev) in self.saved.drain(..).rev() {
+                match prev {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -874,7 +1160,7 @@ server.serve_forever()
         };
         assert_eq!(rc, 0, "sysctl KERN_PROCARGS2 read failed");
         let argc = i32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
-        // Skip exec_path (NUL-terminated) and trailing NUL padding before argv[0].
+        // KERN_PROCARGS2 layout: i32 argc, NUL-terminated exec_path, NUL padding, then argv.
         let mut pos = 4;
         while pos < size && buf[pos] != 0 {
             pos += 1;
@@ -965,6 +1251,117 @@ server.serve_forever()
         assert_eq!(compute_backoff(init, max, 100), Duration::from_millis(500));
     }
 
+    #[test]
+    fn sanitized_env_allows_only_minimal_vars_and_strips_secrets_and_llama_args() {
+        let synthetic = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin:/bin")),
+            (OsString::from("HOME"), OsString::from("/Users/test")),
+            (OsString::from("TMPDIR"), OsString::from("/tmp")),
+            (OsString::from("LANG"), OsString::from("en_US.UTF-8")),
+            (OsString::from("LC_ALL"), OsString::from("C.UTF-8")),
+            (OsString::from("LC_CTYPE"), OsString::from("UTF-8")),
+            (OsString::from("LC_TOKEN"), OsString::from("nope")),
+            (OsString::from("X0X_API_TOKEN"), OsString::from("secret")),
+            (OsString::from("X0X_DATA_DIR"), OsString::from("/var/x0x")),
+            (OsString::from("LLAMA_ARG_TOOLS"), OsString::from("all")),
+            (OsString::from("LLAMA_ARG_HOST"), OsString::from("0.0.0.0")),
+            (OsString::from("LLAMA_API_KEY"), OsString::from("stale")),
+            (OsString::from("GITHUB_TOKEN"), OsString::from("ghp_123")),
+            (
+                OsString::from("DYLD_INSERT_LIBRARIES"),
+                OsString::from("/tmp/evil.dylib"),
+            ),
+            (OsString::from("LD_PRELOAD"), OsString::from("/tmp/evil.so")),
+        ];
+        let kept: std::collections::BTreeMap<String, String> = collect_sanitized_env(synthetic)
+            .into_iter()
+            .map(|(k, v)| (k.into_string().unwrap(), v.into_string().unwrap()))
+            .collect();
+
+        assert_eq!(kept.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+        assert_eq!(kept.get("HOME").map(String::as_str), Some("/Users/test"));
+        assert_eq!(kept.get("TMPDIR").map(String::as_str), Some("/tmp"));
+        assert_eq!(kept.get("LANG").map(String::as_str), Some("en_US.UTF-8"));
+        assert_eq!(kept.get("LC_ALL").map(String::as_str), Some("C.UTF-8"));
+        assert_eq!(kept.get("LC_CTYPE").map(String::as_str), Some("UTF-8"));
+
+        for blocked in [
+            "LC_TOKEN",
+            "X0X_API_TOKEN",
+            "X0X_DATA_DIR",
+            "LLAMA_ARG_TOOLS",
+            "LLAMA_ARG_HOST",
+            "LLAMA_API_KEY",
+            "GITHUB_TOKEN",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+        ] {
+            assert!(
+                !kept.contains_key(blocked),
+                "blocked env var {blocked} leaked into allowlist"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn supervisor_clears_child_env_and_injects_only_allowlist_and_bearer_key() {
+        let _env_guard = EnvVarGuard::set(&[
+            ("X0X_E2A_SENTINEL_SECRET", "daemon-secret-must-not-leak"),
+            ("LLAMA_ARG_TOOLS", "forbidden-override"),
+            ("LLAMA_ARG_HOST", "0.0.0.0"),
+        ]);
+
+        let dir = TempDir::new().unwrap();
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&models_dir).unwrap();
+        let pidfile = dir.path().join("sidecar.pid");
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, true);
+
+        let cfg = fast_test_config(fake_exe, models_dir, pidfile);
+        let mut sup = SidecarSupervisor::new(cfg).unwrap();
+        let pid = match sup.start().await.unwrap() {
+            SidecarMode::Managed { pid, .. } => pid,
+            other => panic!("expected Managed mode, got {other:?}"),
+        };
+
+        let expected_key = sup.bearer_key().unwrap().expose().to_string();
+        let env_file = dir.path().join(format!("env-{pid}.json"));
+        let env_text = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&env_file) {
+                    break text;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake child did not dump environment");
+
+        let child_env: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(&env_text).unwrap();
+
+        assert_eq!(
+            child_env.get(LLAMA_API_KEY_ENV).map(String::as_str),
+            Some(expected_key.as_str())
+        );
+        assert!(!child_env.contains_key("X0X_E2A_SENTINEL_SECRET"));
+        assert!(!child_env.contains_key("LLAMA_ARG_TOOLS"));
+        assert!(!child_env.contains_key("LLAMA_ARG_HOST"));
+        assert!(
+            !child_env
+                .keys()
+                .any(|k| k.starts_with("LLAMA_ARG_") || k.starts_with("X0X_")),
+            "unexpected parent var leaked into sidecar child env: {:?}",
+            child_env.keys().collect::<Vec<_>>()
+        );
+        if std::env::var_os("PATH").is_some() {
+            assert!(child_env.contains_key("PATH"));
+        }
+
+        sup.shutdown().await.unwrap();
+    }
+
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn supervisor_starts_hides_key_from_cmdline_restarts_after_sigkill_and_shuts_down_group()
@@ -973,7 +1370,7 @@ server.serve_forever()
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let pidfile = dir.path().join("sidecar.pid");
-        let (fake_exe, gc_pid_file) = write_fake_sidecar(dir.path(), true, true);
+        let fake_exe = write_fake_sidecar(dir.path(), true, true, false);
 
         let cfg = fast_test_config(fake_exe, models_dir, pidfile.clone());
         let mut sup = SidecarSupervisor::new(cfg).unwrap();
@@ -996,7 +1393,12 @@ server.serve_forever()
         sup.probe_health().await.unwrap();
         assert!(pidfile.exists());
 
-        // Inspect the live child's OS argv to prove LLAMA_API_KEY is never in cmdline.
+        let first_gc_pid = read_grandchild_pid(dir.path(), first_pid).await;
+        assert_eq!(
+            unsafe { libc::getpgid(first_gc_pid as libc::pid_t) },
+            first_pid as libc::pid_t
+        );
+
         let key_plain = sup.bearer_key().unwrap().expose().to_string();
         let live_argv = inspect_live_process_argv(first_pid);
         assert!(
@@ -1009,10 +1411,17 @@ server.serve_forever()
             assert!(!live_argv.iter().any(|arg| arg == forbidden));
         }
 
-        // Kill child with SIGKILL and assert supervisor restarts it with a new PID.
         unsafe {
             libc::kill(first_pid as libc::pid_t, libc::SIGKILL);
         }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while is_process_alive(first_gc_pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("grandchild survived child SIGKILL; crash-path group cleanup did not fire");
 
         let restarted_pid = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
@@ -1036,21 +1445,7 @@ server.serve_forever()
 
         sup.probe_health().await.unwrap();
 
-        // Read the restarted child's grandchild PID so we verify group shutdown kills it too.
-        let gc_pid: u32 = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Ok(text) = std::fs::read_to_string(&gc_pid_file) {
-                    if let Ok(p) = text.trim().parse::<u32>() {
-                        if is_process_alive(p) {
-                            break p;
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("fake child did not write grandchild pid");
+        let gc_pid = read_grandchild_pid(dir.path(), restarted_pid).await;
 
         sup.shutdown().await.unwrap();
         assert!(matches!(sup.mode(), SidecarMode::Stopped { reason: None }));
@@ -1059,7 +1454,6 @@ server.serve_forever()
             !is_process_alive(restarted_pid),
             "sidecar child survived shutdown"
         );
-        // Wait briefly for OS to finish reaping grandchild killed by SIGKILL to -pgid.
         tokio::time::timeout(Duration::from_secs(2), async {
             while is_process_alive(gc_pid) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1071,12 +1465,12 @@ server.serve_forever()
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn supervisor_respects_restart_cap_and_leaves_daemon_unaffected() {
+    async fn supervisor_respects_restart_cap_keeps_reason_on_shutdown_and_can_restart() {
         let dir = TempDir::new().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let pidfile = dir.path().join("sidecar.pid");
-        let (fake_exe, _) = write_fake_sidecar(dir.path(), false, true);
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
 
         let mut cfg = fast_test_config(fake_exe, models_dir, pidfile.clone());
         cfg.max_restarts = 1;
@@ -1088,7 +1482,6 @@ server.serve_forever()
             other => panic!("expected Managed, got {other:?}"),
         };
 
-        // First crash -> restarts (restart_count == 1).
         unsafe {
             libc::kill(first_pid as libc::pid_t, libc::SIGKILL);
         }
@@ -1108,9 +1501,66 @@ server.serve_forever()
         .await
         .expect("first restart timed out");
 
-        // Second crash -> cap (1) exhausted -> transitions cleanly to Stopped with reason.
         unsafe {
             libc::kill(second_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let cap_reason = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                mode_rx.changed().await.unwrap();
+                if let SidecarMode::Stopped {
+                    reason: Some(reason),
+                } = mode_rx.borrow().clone()
+                {
+                    break reason;
+                }
+            }
+        })
+        .await
+        .expect("restart cap exhaustion not reported");
+
+        assert!(!pidfile.exists());
+        assert!(sup.bearer_key().is_none());
+
+        sup.shutdown().await.unwrap();
+        assert_eq!(
+            sup.mode(),
+            SidecarMode::Stopped {
+                reason: Some(cap_reason.clone())
+            }
+        );
+
+        let restarted_after_shutdown = sup.start().await.unwrap();
+        let third_pid = match restarted_after_shutdown {
+            SidecarMode::Managed {
+                pid,
+                restart_count: 0,
+                ..
+            } => pid,
+            other => panic!("expected Managed with restart_count 0, got {other:?}"),
+        };
+        sup.probe_health().await.unwrap();
+
+        unsafe {
+            libc::kill(third_pid as libc::pid_t, libc::SIGKILL);
+        }
+        let fourth_pid = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                mode_rx.changed().await.unwrap();
+                if let SidecarMode::Managed {
+                    pid,
+                    restart_count: 1,
+                    ..
+                } = mode_rx.borrow().clone()
+                {
+                    break pid;
+                }
+            }
+        })
+        .await
+        .expect("second cycle first restart timed out");
+
+        unsafe {
+            libc::kill(fourth_pid as libc::pid_t, libc::SIGKILL);
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -1121,10 +1571,19 @@ server.serve_forever()
             }
         })
         .await
-        .expect("restart cap exhaustion not reported");
+        .expect("second cycle restart cap exhaustion not reported");
 
-        assert!(!pidfile.exists());
+        let direct_restart = sup.start().await.unwrap();
+        assert!(matches!(
+            direct_restart,
+            SidecarMode::Managed {
+                restart_count: 0,
+                ..
+            }
+        ));
+        sup.probe_health().await.unwrap();
         sup.shutdown().await.unwrap();
+        assert_eq!(sup.mode(), SidecarMode::Stopped { reason: None });
     }
 
     #[tokio::test]
@@ -1140,7 +1599,6 @@ server.serve_forever()
         let pidfile = dir.path().join("sidecar.pid");
         let shared_url = format!("http://127.0.0.1:{}", addr.port());
 
-        // Deliberately point executable at a nonexistent path: external mode MUST NOT spawn it.
         let mut cfg = fast_test_config(
             dir.path().join("nonexistent-llama-server"),
             dir.path().join("models"),
@@ -1173,9 +1631,8 @@ server.serve_forever()
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let pidfile = dir.path().join("sidecar.pid");
-        let (fake_exe, _) = write_fake_sidecar(dir.path(), false, true);
+        let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
 
-        // Pre-seed a stale pidfile pointing at a dead PID.
         let mut dead = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg("exit 0")
@@ -1213,7 +1670,6 @@ server.serve_forever()
         .await
         .expect("idle-unload callback did not fire");
 
-        // Firing once does not spam continuously until activity rearms the timer.
         tokio::time::sleep(Duration::from_millis(120)).await;
         assert_eq!(idle_fires.load(Ordering::SeqCst), 1);
 
@@ -1236,7 +1692,7 @@ server.serve_forever()
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
         let pidfile = dir.path().join("sidecar.pid");
-        let (fake_exe, _) = write_fake_sidecar(dir.path(), false, false);
+        let fake_exe = write_fake_sidecar(dir.path(), false, false, false);
 
         let mut cfg = fast_test_config(fake_exe, models_dir, pidfile.clone());
         cfg.startup_health_timeout = Duration::from_millis(300);

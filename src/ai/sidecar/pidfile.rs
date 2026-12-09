@@ -333,7 +333,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let pidfile = dir.path().join("sidecar.pid");
 
-        // Dead process pidfile is cleaned up.
         let mut short_lived = Command::new("/bin/sh")
             .arg("-c")
             .arg("exit 0")
@@ -361,7 +360,6 @@ mod tests {
         );
         assert!(!pidfile.exists());
 
-        // Live process with a different executable MUST NOT be killed; stale pidfile removed.
         let mut unrelated = Command::new("/bin/sleep")
             .arg("30")
             .process_group(0)
