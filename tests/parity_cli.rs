@@ -301,3 +301,106 @@ fn group_policy_rejects_empty_patch_before_daemon_check() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn ai_models_subcommands_parse_and_operate_hermetically_offline() {
+    for sub in [
+        &["ai", "models", "--help"][..],
+        &["ai", "models", "list", "--help"][..],
+        &["ai", "models", "pull", "--help"][..],
+        &["ai", "models", "rm", "--help"][..],
+        &["ai", "models", "verify", "--help"][..],
+    ] {
+        let out = run_cli(sub).expect("spawn x0x ai models --help");
+        assert!(
+            out.status.success(),
+            "`x0x {}` failed: {}",
+            sub.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let scratch = tempfile::tempdir().expect("scratch home");
+    let scratch_str = scratch.path().to_string_lossy().to_string();
+
+    let run_ai = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("HOME", &scratch_str)
+            .env("X0X_HOME", &scratch_str)
+            .env("XDG_DATA_HOME", &scratch_str)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn x0x ai models")
+    };
+
+    let list_out = run_ai(&["ai", "models", "list", "--json"]);
+    assert!(
+        list_out.status.success(),
+        "list --json failed: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list_out.stdout).expect("list stdout is valid JSON");
+    let models = list_json["models"]
+        .as_array()
+        .expect("models array present");
+    assert_eq!(models.len(), 4);
+    assert!(models.iter().all(|m| m["installed"] == false));
+
+    let empty_verify = run_ai(&["ai", "models", "verify", "--json"]);
+    assert!(empty_verify.status.success());
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&empty_verify.stdout).expect("verify stdout is valid JSON");
+    assert_eq!(empty_json["verified"], true);
+
+    let models_dir = scratch.path().join("models");
+    std::fs::create_dir_all(&models_dir).expect("create models dir");
+    let bytes = b"fake-gguf-contents-for-cli-test";
+    std::fs::write(models_dir.join("cli-test.gguf"), bytes).expect("write fake model");
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes));
+    let lock = x0x::ai::ModelsLock {
+        schema: x0x::ai::MODELS_LOCK_SCHEMA,
+        models: vec![x0x::ai::LockedModel {
+            id: "tiny-cli-test".to_string(),
+            sha256: digest,
+            size_bytes: bytes.len() as u64,
+            file: "cli-test.gguf".to_string(),
+            licence: "Apache-2.0".to_string(),
+            repo: "saorsa-test/Cli-Test-GGUF".to_string(),
+            revision: "3885219b6810b007914f3a7950a8d1b469d598a5".to_string(),
+        }],
+    };
+    x0x::ai::write_models_lock(&x0x::ai::models_lock_path(&models_dir), &lock).expect("write lock");
+
+    let verify_ok = run_ai(&["ai", "models", "verify", "tiny-cli-test", "--json"]);
+    assert!(verify_ok.status.success());
+    let verify_ok_json: serde_json::Value =
+        serde_json::from_slice(&verify_ok.stdout).expect("verify ok json");
+    assert_eq!(verify_ok_json["verified"], true);
+
+    std::fs::write(
+        models_dir.join("cli-test.gguf"),
+        b"tampered-contents-for-cli-test!",
+    )
+    .expect("tamper model");
+    let verify_bad = run_ai(&["ai", "models", "verify", "--json"]);
+    assert!(
+        !verify_bad.status.success(),
+        "verify must fail on tampered model"
+    );
+    let verify_bad_json: serde_json::Value =
+        serde_json::from_slice(&verify_bad.stdout).expect("verify bad json");
+    assert_eq!(verify_bad_json["verified"], false);
+
+    let rm_out = run_ai(&["ai", "models", "rm", "tiny-cli-test", "--json"]);
+    assert!(
+        rm_out.status.success(),
+        "rm failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    assert!(!models_dir.join("cli-test.gguf").exists());
+    let lock_after =
+        x0x::ai::read_models_lock(&x0x::ai::models_lock_path(&models_dir)).expect("read lock");
+    assert!(lock_after.models.is_empty());
+}
