@@ -1636,6 +1636,7 @@ pub(in crate::server) async fn dm_diagnostics(
         subscriber_count,
         subscriber_capacity,
         last_durable_send,
+        durable_sends,
         last_ack_publish_ms,
     } = state.agent.direct_messaging().diagnostics_snapshot();
     let mut body = serde_json::json!({
@@ -1651,9 +1652,13 @@ pub(in crate::server) async fn dm_diagnostics(
             .capability_store()
             .prefiltered_stale_adverts(),
         "per_peer_digest": digest,
+        "durable_sends": durable_sends
+            .iter()
+            .map(x0x::direct::DurableSendRecord::to_export_json)
+            .collect::<Vec<_>>(),
     });
-    if let Some(stages) = last_durable_send {
-        body["last_durable_send"] = stages.to_export_json();
+    if let Some(record) = last_durable_send {
+        body["last_durable_send"] = record.to_export_json();
     }
     // C5c: Tester captures these on every durable result (504 and 200).
     // Always present so absence is not confused with "ACK never scheduled".

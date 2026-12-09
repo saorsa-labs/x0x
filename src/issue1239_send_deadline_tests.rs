@@ -79,7 +79,13 @@ async fn held_revocation_wait_ends_the_entire_send_at_one_absolute_deadline(
     tokio::time::advance(Duration::from_millis(2)).await;
     let result = futures::poll!(&mut send);
     assert!(
-        matches!(result, Poll::Ready(Err(dm::DmError::Timeout { .. }))),
+        matches!(
+            result,
+            Poll::Ready(Err(dm::DmError::Timeout {
+                reason: dm::TimeoutReason::Deadline,
+                ..
+            }))
+        ),
         "one absolute deadline must end the entire send past its budget: {result:?}"
     );
     let diagnostics = agent.direct_messaging.diagnostics_snapshot();
@@ -178,7 +184,13 @@ async fn relay_fallback_deadline_records_each_failure_once(
     tokio::time::advance(Duration::from_millis(2)).await;
     let result = futures::poll!(&mut send);
     assert!(
-        matches!(result, Poll::Ready(Err(dm::DmError::Timeout { .. }))),
+        matches!(
+            result,
+            Poll::Ready(Err(dm::DmError::Timeout {
+                reason: dm::TimeoutReason::Deadline,
+                ..
+            }))
+        ),
         "the relay wait must end at the absolute deadline: {result:?}"
     );
     let diagnostics = agent.direct_messaging.diagnostics_snapshot();
@@ -188,6 +200,52 @@ async fn relay_fallback_deadline_records_each_failure_once(
         1
     );
     assert_eq!(agent.peer_relay().direct_failure_samples(&recipient), 1);
+    drop(held);
+    agent.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn strict_send_outer_deadline_carries_reason_stages_and_per_recipient_record(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let agent = agent_in(dir.path()).await?;
+    assert!(agent.network.is_none());
+    let recipient = identity::AgentId([0x3c; 32]);
+    seed_discovered_recipient(&agent, recipient).await;
+    let config = dm::DmSendConfig {
+        timeout_per_attempt: Duration::from_secs(2),
+        raw_quic_receive_ack_timeout: None,
+        require_durable_app_ack: true,
+        ..Default::default()
+    };
+    let budget = dm_evidence::ordinary_send_budget(&config, None);
+    tokio::time::pause();
+
+    let held = agent.revocation_set.write().await;
+    let send = agent.send_direct_with_config(&recipient, vec![1], config);
+    tokio::pin!(send);
+    assert!(futures::poll!(&mut send).is_pending());
+
+    tokio::time::advance(budget + Duration::from_millis(2)).await;
+    let result = futures::poll!(&mut send);
+    let stages = match result {
+        Poll::Ready(Err(dm::DmError::Timeout {
+            reason: dm::TimeoutReason::Deadline,
+            stages: Some(stages),
+            ..
+        })) => stages,
+        other => panic!("expected strict Deadline timeout with stages, got {other:?}"),
+    };
+    let snap = agent.direct_messaging.diagnostics_snapshot();
+    let expected_hex = hex::encode(recipient.as_bytes());
+    let last = snap
+        .last_durable_send
+        .expect("strict deadline must record last_durable_send");
+    assert_eq!(last.recipient, expected_hex);
+    assert_eq!(last.outcome, "timeout:deadline");
+    assert_eq!(last.stages, stages);
+    assert_eq!(snap.durable_sends, vec![last]);
     drop(held);
     agent.shutdown().await;
     Ok(())

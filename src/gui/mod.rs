@@ -1,6 +1,6 @@
 //! Embedded GUI assets and the ADR 0083 show surface.
 //!
-//! The HTML shell lives beside this module (`x0x-gui.html`) and is served by
+//! The HTML shell lives in the `x0x-gui` crate (`crates/x0x-gui/assets/x0x-gui.html`) and is served by
 //! `GET /gui`. Slice 1 of ADR 0083 adds a Rust view grammar and the local
 //! `POST /gui/show` runtime (config, rate limit, opener seam). Slice 3
 //! adds the remote show typed DMs.
