@@ -15,9 +15,9 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{build_http_client, DaemonClient, OutputFormat};
-use crate::groups::sign_rider_delegation_v2;
-use crate::identity::AgentKeypair;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
+use x0x_identity::identity::AgentKeypair;
+use x0x_identity::rider::sign_rider_delegation_v2;
 
 const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
 const DEFAULT_TTL_DAYS: u64 = 30;
@@ -173,11 +173,11 @@ fn load_or_generate_keypair(data_dir: &Path, label: &str) -> Result<AgentKeypair
     let path = harness_dir(data_dir, label).join("agent.key");
     if path.exists() {
         let bytes = std::fs::read(&path)?;
-        return crate::storage::deserialize_agent_keypair(&bytes)
+        return x0x_identity::storage::deserialize_agent_keypair(&bytes)
             .context("failed to deserialize harness agent.key");
     }
     let kp = AgentKeypair::generate().context("failed to generate ML-DSA-65 harness keypair")?;
-    let bytes = crate::storage::serialize_agent_keypair(&kp)
+    let bytes = x0x_identity::storage::serialize_agent_keypair(&kp)
         .context("failed to serialize harness agent.key")?;
     write_secret_file(&path, &bytes)?;
     Ok(kp)
@@ -633,7 +633,7 @@ async fn enrol_inner(
     // admit the sub-agent cleanly too.
     let tk_seed =
         *blake3::hash(format!("x0x.harness.tk|{sub_agent_id}|{gid}").as_bytes()).as_bytes();
-    let tk_kp_b64 = crate::mls::TreeKemMlsGroup::prepare_member(kp.agent_id(), &tk_seed)
+    let tk_kp_b64 = x0x_identity::mls_member::prepare_member(kp.agent_id(), &tk_seed)
         .ok()
         .map(|pm| BASE64.encode(pm.key_package_bytes()));
     let mut member_body = serde_json::json!({

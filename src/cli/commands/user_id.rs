@@ -3,14 +3,15 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 
-use crate::identity::UserKeypair;
-use crate::storage::{load_user_keypair_from, save_user_keypair_to};
+use x0x_identity::identity::UserKeypair;
+use x0x_identity::profile::OwnerProfile;
+use x0x_identity::storage::{load_user_keypair_from, save_user_keypair_to};
 
 /// Default user identity key path (`<x0x home>/user.key`; the x0x home is
 /// `$X0X_HOME` when set, else `~/.x0x` — issue #456).
 pub fn default_user_key_path() -> Result<PathBuf> {
-    let home =
-        crate::storage::x0x_home_dir().context("could not determine default identity directory")?;
+    let home = x0x_identity::storage::default_home_dir()
+        .context("could not determine default identity directory")?;
     Ok(home.join("user.key"))
 }
 
@@ -18,7 +19,7 @@ pub fn default_user_key_path() -> Result<PathBuf> {
 /// `--name` target for `x0x user-id create` mirrors the daemon's instance
 /// identity-dir rule (`.x0x-<name>` beside the default x0x home).
 pub fn instance_user_key_path(name: &str) -> Result<PathBuf> {
-    let dir = crate::storage::x0x_instance_dir(name)
+    let dir = x0x_identity::storage::default_instance_dir(name)
         .with_context(|| format!("could not resolve identity directory for instance '{name}'"))?;
     Ok(dir.join("user.key"))
 }
@@ -125,7 +126,7 @@ impl Drop for RotateLock {
 /// same seed → same keypair on any machine. Without it, random keygen.
 ///
 /// ADR-0036 owner singleton: the first create records an
-/// [`OwnerProfile`](crate::profile::OwnerProfile) beside the key
+/// [`OwnerProfile`] beside the key
 /// (`owner.json`). A later create that would install a DIFFERENT `UserId`
 /// refuses unless `rotate_owner` is set — replacing the owner is a
 /// deliberate act, and the agent certificates are re-issued on the next
@@ -166,8 +167,8 @@ pub async fn create(
     // ADR-0036: one owner per install. The record lives beside the key so a
     // custom PATH scopes the owner to that identity directory (which is the
     // instance data dir for named daemon installs).
-    let owner_path = crate::profile::OwnerProfile::path_for_key(&path);
-    let existing_owner = crate::profile::OwnerProfile::load_from(&owner_path)
+    let owner_path = OwnerProfile::path_for_key(&path);
+    let existing_owner = OwnerProfile::load_from(&owner_path)
         .await
         .with_context(|| format!("failed to read owner profile at {}", owner_path.display()))?;
     let new_user_id = hex::encode(keypair.user_id().as_bytes());
@@ -221,7 +222,7 @@ pub async fn create(
     // Record (or re-affirm) the owner. A rotation keeps the recorded
     // human_name — the name belongs to whoever manages the install and can
     // be changed separately via `PUT /profile`.
-    let owner = crate::profile::OwnerProfile {
+    let owner = OwnerProfile {
         user_id: new_user_id,
         human_name: existing_owner.and_then(|o| o.human_name),
     };
@@ -428,12 +429,10 @@ mod tests {
         );
 
         // The original owner record and key survive the refusal.
-        let owner = crate::profile::OwnerProfile::load_from(
-            &crate::profile::OwnerProfile::path_for_key(&path),
-        )
-        .await
-        .unwrap()
-        .expect("owner record survives");
+        let owner = OwnerProfile::load_from(&OwnerProfile::path_for_key(&path))
+            .await
+            .unwrap()
+            .expect("owner record survives");
         let id_a = load_user_keypair_from(&path).await.unwrap().user_id();
         assert_eq!(owner.user_id, hex::encode(id_a.as_bytes()));
     }
@@ -448,11 +447,8 @@ mod tests {
         create(Some(path.clone()), Some(SEED_A), false)
             .await
             .unwrap();
-        let owner_path = crate::profile::OwnerProfile::path_for_key(&path);
-        let mut owner = crate::profile::OwnerProfile::load_from(&owner_path)
-            .await
-            .unwrap()
-            .unwrap();
+        let owner_path = OwnerProfile::path_for_key(&path);
+        let mut owner = OwnerProfile::load_from(&owner_path).await.unwrap().unwrap();
         owner.human_name = Some("David Irvine".to_string());
         owner.save_to(&owner_path).await.unwrap();
 
@@ -460,7 +456,7 @@ mod tests {
             .await
             .unwrap();
 
-        let rotated = crate::profile::OwnerProfile::load_from(&owner_path)
+        let rotated = OwnerProfile::load_from(&owner_path)
             .await
             .unwrap()
             .expect("rotated owner record exists");
@@ -497,7 +493,7 @@ mod tests {
         create(Some(path.clone()), Some(SEED_A), false)
             .await
             .unwrap();
-        let owner_path = crate::profile::OwnerProfile::path_for_key(&path);
+        let owner_path = OwnerProfile::path_for_key(&path);
         tokio::fs::remove_file(&owner_path).await.unwrap();
 
         let err = create(Some(path.clone()), Some(SEED_B), false)

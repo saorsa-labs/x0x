@@ -875,6 +875,14 @@ pub enum ApplyError {
     },
 }
 
+impl From<x0x_identity::RiderSignError> for ApplyError {
+    fn from(err: x0x_identity::RiderSignError) -> Self {
+        match err {
+            x0x_identity::RiderSignError::InvalidSignature(msg) => Self::InvalidSignature(msg),
+        }
+    }
+}
+
 /// Classification of a privileged action, for authorisation checks.
 ///
 /// Each variant names the minimum role required. These are checked at

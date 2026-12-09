@@ -1,14 +1,12 @@
-//! Signed local-model catalogue verification and built-in default catalogue.
+//! Signed local-model catalogue verification.
 
-use x0x_api::ai_catalogue::{CatalogueEntry, MemoryTier, ModelCatalogue};
+use x0x_api::ai_catalogue::ModelCatalogue;
 
 use crate::ai::AiError;
 use crate::upgrade::signature::{verify_bytes_signature_with_key, RELEASE_SIGNING_KEY};
 
 /// Domain-separation prefix prepended to raw catalogue JSON bytes before signing.
 pub const CATALOGUE_SIGNING_DOMAIN: &[u8] = b"x0x-model-catalogue-v1\0";
-
-const DEFAULT_CATALOGUE_JSON: &str = include_str!("default-catalogue.json");
 
 /// Build the domain-separated byte sequence signed for a model catalogue.
 #[must_use]
@@ -40,26 +38,10 @@ pub fn verify_signed_catalogue_with_release_key(
     verify_signed_catalogue(json, signature, RELEASE_SIGNING_KEY)
 }
 
-/// Return the built-in default catalogue compiled into the binary.
-#[must_use]
-pub fn builtin_catalogue() -> ModelCatalogue {
-    // Fallback returns a schema-0 empty catalogue so `validate()` fails closed if ever corrupted.
-    serde_json::from_str(DEFAULT_CATALOGUE_JSON).unwrap_or_else(|_| ModelCatalogue {
-        schema: 0,
-        issued_at: 0,
-        entries: Vec::new(),
-    })
-}
-
-/// Return the default catalogue entry for the requested memory tier, if present.
-#[must_use]
-pub fn default_for_tier(catalogue: &ModelCatalogue, tier: MemoryTier) -> Option<&CatalogueEntry> {
-    catalogue.entries.iter().find(|entry| entry.tier == tier)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai::{builtin_catalogue, DEFAULT_CATALOGUE_JSON};
     use crate::upgrade::signature::sign_with_context;
     use saorsa_pqc::api::sig::ml_dsa_65;
     use x0x_api::ai_catalogue::CatalogueError;
@@ -76,38 +58,13 @@ mod tests {
     }
 
     #[test]
-    fn builtin_catalogue_validates_and_has_one_entry_per_tier() {
-        let parsed: ModelCatalogue = serde_json::from_str(DEFAULT_CATALOGUE_JSON).unwrap();
-        let cat = builtin_catalogue();
-        assert_eq!(cat, parsed);
-        cat.validate().unwrap();
-        assert_eq!(cat.schema, 1);
-        assert_eq!(cat.issued_at, 1_796_774_400);
-        assert_eq!(cat.entries.len(), 4);
-
-        let expected = [
-            (MemoryTier::Gb16, "qwen3.5-9b-q4_k_m"),
-            (MemoryTier::Gb32, "qwen3.8-27b-ud-q4_k_m"),
-            (MemoryTier::Gb64, "qwen3.6-35b-a3b-ud-q6_k"),
-            (MemoryTier::Helper, "qwen3.5-2b-q4_k_m"),
-        ];
-        for (tier, expected_id) in expected {
-            let matching: Vec<_> = cat.entries.iter().filter(|e| e.tier == tier).collect();
-            assert_eq!(matching.len(), 1);
-            let entry = default_for_tier(&cat, tier).unwrap();
-            assert_eq!(entry.id, expected_id);
-            assert!(entry.shareable_by_default());
-        }
-    }
-
-    #[test]
     fn verify_signed_catalogue_accepts_valid_signature() {
         let (pk, sk) = generate_test_keypair();
         let json = DEFAULT_CATALOGUE_JSON.as_bytes();
         let sig = sign_catalogue(&sk, json);
 
         let verified = verify_signed_catalogue(json, &sig, &pk).unwrap();
-        assert_eq!(verified, builtin_catalogue());
+        assert_eq!(verified, builtin_catalogue().unwrap());
     }
 
     #[test]
@@ -184,13 +141,5 @@ mod tests {
             verify_signed_catalogue_with_release_key(json, &sig),
             Err(AiError::Signature(_))
         ));
-    }
-
-    #[test]
-    fn default_for_tier_returns_none_when_tier_absent() {
-        let mut cat = builtin_catalogue();
-        cat.entries.retain(|e| e.tier != MemoryTier::Helper);
-        assert!(default_for_tier(&cat, MemoryTier::Helper).is_none());
-        assert!(default_for_tier(&cat, MemoryTier::Gb16).is_some());
     }
 }
