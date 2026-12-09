@@ -2270,6 +2270,22 @@ impl DirectSendOutbox {
                     .iter()
                     .map(|(_, outcome)| outcome.clone())
                     .collect();
+                let expired_for_log: Vec<(String, String, String, u32, Option<String>)> =
+                    active_ending
+                        .iter()
+                        .filter(|(_, (_, outcome, _))| {
+                            matches!(outcome, DirectSendTerminal::Expired)
+                        })
+                        .map(|(o, _)| {
+                            (
+                                o.logical_id.clone(),
+                                o.request_id.clone(),
+                                o.recipient[..o.recipient.len().min(8)].to_string(),
+                                o.retry_count,
+                                o.last_error.clone(),
+                            )
+                        })
+                        .collect();
                 let mut resolved: Vec<DirectSendObligation> = finished;
                 resolved.extend(active_ending.into_iter().map(|(o, _)| o));
 
@@ -2428,6 +2444,23 @@ impl DirectSendOutbox {
                                 }
                             }
                             inner.prune_unresponsive().await;
+                            for (
+                                logical_id,
+                                request_id,
+                                recipient_prefix,
+                                retry_count,
+                                last_error,
+                            ) in expired_for_log
+                            {
+                                tracing::warn!(
+                                    logical_id = %logical_id,
+                                    request_id = %request_id,
+                                    recipient = %recipient_prefix,
+                                    retry_count,
+                                    last_error = %last_error.as_deref().unwrap_or("none"),
+                                    "queued direct send expired past deliver_until_ms (retry_count counts failed attempts and offline-gated skips)"
+                                );
+                            }
                         }
                         Err(e) => {
                             tracing::error!(

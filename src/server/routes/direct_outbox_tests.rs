@@ -3775,3 +3775,104 @@ async fn d20_g2_dedup_conflict_caps_and_outcome_prune_across_restart() {
     ));
     assert!(blocked_outbox.snapshot().await.is_empty());
 }
+
+/// WHY: expiring a held send past `deliver_until_ms` must emit one WARN line with logical id, 8-hex recipient prefix, attempt count, and last_error, without leaking payload bytes or full recipient id.
+#[tokio::test]
+async fn d20_expiry_emits_warn_with_fields_and_no_payload() {
+    #[derive(Clone, Default)]
+    struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log sink").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogSink {
+        type Writer = LogSink;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = AgentId([0xab; 32]);
+    let peer_hex = hex::encode(peer.as_bytes());
+    let peer_prefix = &peer_hex[..8];
+    let logical_id = "d20-expire-warn-1";
+    let rid = request_id_for(logical_id, peer);
+    let rid_hex = hex::encode(rid);
+    let secret = b"secret-payload-never-log";
+    let mut entry = obligation(logical_id, peer, NOW + 60_000);
+    entry.payload = secret.to_vec();
+    assert_eq!(
+        outbox.enqueue(entry, no_record()).await,
+        EnqueueOutcome::Queued
+    );
+
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    transport.offline.store(true, Ordering::SeqCst);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(transport.calls(), 1);
+    let first_due = outbox.snapshot().await[0].next_retry_at_ms;
+    outbox
+        .step(at(NOW + first_due, first_due), &unknown, &transport)
+        .await;
+    assert_eq!(transport.calls(), 1);
+    assert_eq!(outbox.snapshot().await[0].retry_count, 2);
+
+    let sink = LogSink::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(sink.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    outbox
+        .step(at(NOW + 60_000, 60_000), &unknown, &transport)
+        .await;
+    drop(guard);
+
+    assert!(outbox.snapshot().await.is_empty());
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+
+    let logs = String::from_utf8_lossy(&sink.0.lock().expect("log sink")).into_owned();
+    let warn_lines: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("expired past deliver_until_ms"))
+        .collect();
+    assert_eq!(warn_lines.len(), 1, "expected one expiry WARN line: {logs}");
+    let line = warn_lines[0];
+    assert!(line.contains("WARN"), "expected WARN level: {line}");
+    assert!(
+        line.contains(&format!("logical_id={logical_id}")),
+        "expected logical_id: {line}"
+    );
+    assert!(
+        line.contains(&format!("request_id={rid_hex}")),
+        "expected hex request_id: {line}"
+    );
+    assert!(
+        line.contains(&format!("recipient={peer_prefix}")),
+        "expected 8-hex recipient prefix: {line}"
+    );
+    assert!(
+        !line.contains(&peer_hex),
+        "must not log full recipient id: {line}"
+    );
+    assert!(
+        line.contains("retry_count=2"),
+        "expected attempt/skip count: {line}"
+    );
+    assert!(
+        line.contains("last_error=peer_likely_offline"),
+        "expected last_error: {line}"
+    );
+    assert!(
+        !logs.contains("secret-payload-never-log"),
+        "must not log payload bytes: {logs}"
+    );
+}
