@@ -5430,8 +5430,19 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which",
+ "x0x-api",
  "zeroize",
  "zip",
+]
+
+[[package]]
+name = "x0x-api"
+version = "0.62.1"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]

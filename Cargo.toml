@@ -1,6 +1,6 @@
 [package]
 name = "x0x"
-version = "0.62.1"
+version.workspace = true
 edition = "2021"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
@@ -30,7 +30,18 @@ exclude = [
     "target/**",
 ]
 
+[workspace]
+members = [
+    ".",
+    "crates/x0x-api",
+    "tests/harness",
+]
+
+[workspace.package]
+version = "0.62.1"
+
 [dependencies]
+x0x-api = { path = "crates/x0x-api", version = "=0.62.1" }
 anyhow = "1.0"
 # 0.36.0 ships Phase 2 NAT traversal & dual-stack connectivity (ant-quic #401,
 # #402, ADR-024): runtime-toggleable MasqueRelayServer with RelayServiceQuota
@@ -243,13 +254,6 @@ required-features = ["voice"]
 [[test]]
 name = "voice_datagram_e2e"
 required-features = ["voice"]
-
-[workspace]
-members = [
-    ".",
-    "tests/harness",
-]
-
 
 # #703: the 100k signing-path test spends most CPU time in Keccak. Optimize
 # only its concrete crypto path in `test`; dev and release stay unchanged.

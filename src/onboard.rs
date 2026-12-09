@@ -63,21 +63,7 @@ pub fn validate_card_link(link: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The card file NAME is single-quoted inside the recipe's `cat` command
-/// and travels in the `GET /onboard?card_file=` query string, so it must
-/// stay a bare, URL-safe file name: ASCII alphanumeric plus `.`, `-`, `_`.
-pub fn validate_card_file_name(name: &str) -> Result<(), String> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-    {
-        return Err(format!(
-            "invalid card file name {name:?}: use only ASCII letters, digits, '.', '-' and '_'"
-        ));
-    }
-    Ok(())
-}
+pub use x0x_api::onboard::validate_card_file_name;
 
 /// Build the ordered recipe steps for inviter `agent_id`.
 ///
