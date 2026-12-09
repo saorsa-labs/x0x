@@ -2420,6 +2420,18 @@ async fn serve_with_options_inner(
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
+        let loopback_auto_promote = bind_address.ip().is_loopback()
+            && std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").as_deref() == Ok("1");
+        let auto_promote_interval = if loopback_auto_promote {
+            std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|&s| s >= 1)
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::from_secs(30))
+        } else {
+            Duration::from_secs(30)
+        };
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push(spawn_built(move || async move {
@@ -2438,7 +2450,7 @@ async fn serve_with_options_inner(
             }
             let mut tracker =
                 x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
-            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            let mut ticker = tokio::time::interval(auto_promote_interval);
             ticker.tick().await;
             loop {
                 tokio::select! {
@@ -2454,10 +2466,11 @@ async fn serve_with_options_inner(
                 let Some(ns) = network.node_status().await else {
                     continue;
                 };
-                let is_global_direct = ns.can_receive_direct
+                let is_global_direct = (ns.can_receive_direct
                     && ns
                         .direct_reachability_scope
-                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global));
+                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global)))
+                    || (loopback_auto_promote && ns.connected_peers > 0);
                 let transition = tracker.tick(is_global_direct);
                 if !pubsub
                     .apply_auto_promote_transition(
