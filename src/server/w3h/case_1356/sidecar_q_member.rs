@@ -44,10 +44,21 @@
 //! **Holds.** An origin hold (gossip relays included) drops every message
 //! between B and {A, J}. A's r+2 reaches J by gossip; from then on every
 //! write to J on the group's metadata topic is dropped, so only S3 moves
-//! J. While A seals r+3 and r+4 and until their resends end, every write
-//! to J (except membership and plane hello frames) is dropped: the first
-//! VM run showed a confirmed member gets A's commits by a route other
-//! than the metadata topic. B's messages then reach J (not A), so B's r+2′ reaches J. J's
+//! J. While A seals r+3, and then r+4, each until its resends end, every
+//! write to J (except membership and plane hello frames) is dropped: the
+//! first VM run showed a confirmed member gets A's commits by a route
+//! other than the metadata topic. Gossip replays the messages of those
+//! windows (A's direct deliveries on J's DM inbox and the DM bus) later,
+//! from A, M1 and M2. A replay to J is dropped until J shows
+//! `catching_up`; then the replays of the r+3 window pass, delivered a
+//! quarter tick after one of J's S3 worker ticks, and those of the r+4
+//! window stay held until the restart. Thus J applies r+3 only after it
+//! arms A's ATA (a replay that came first let J apply r+3 unarmed, with no
+//! `.grecov`, in about 1 run in 8), and the case stops J before its next
+//! tick: J is a confirmed member, so it keeps no queued terminal, and that
+//! tick retires the converged one-link ATA and removes the `.grecov`
+//! (about 1 run in 25 when r+3 landed just before a tick).
+//! B's messages then reach J (not A), so B's r+2′ reaches J. J's
 //! writes are dropped from its first write at r+3 until its graceful stop
 //! ([`MuteAtEnd`]), so J cannot ask for r+4 before the restart, and every
 //! write to J is dropped from the first one that finds J at r+3 until the
@@ -65,7 +76,8 @@ use super::*;
 use crate::groups::recovery::{
     decode_sidecar, AtaMaxLinksOverride, GATE_STALL, GROUP_RECOVERY_EXTENSION,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::server::routes::named_groups::GROUP_RECOVERY_TICK;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const LABELS: &[&str] = &["A", "M1", "M2", "B", "J"];
 /// The test segment length (H-S3-q (2)).
@@ -153,6 +165,51 @@ fn deaf_at_end(sim: &Sim, group: &str, end: u64) -> Result<Arc<AtomicBool>> {
     Ok(released)
 }
 
+/// Delay each released replay to J (a held message of the r+3 window, see
+/// [`Policy::held`]) until a quarter of a worker tick after J's next S3
+/// worker tick, which runs every [`GROUP_RECOVERY_TICK`] from J's start.
+/// J then applies r+3 well before its next tick retires the converged
+/// one-link ATA, and the case stops J first.
+fn replays_after_s3_tick(sim: &Sim, policy: &Policy, j_started: Duration) -> Result<()> {
+    use crate::network::sim::{Fault, LaneClass};
+    let j = sim.peer("J")?.0;
+    let held = Arc::clone(&policy.held);
+    let released = Arc::clone(&policy.released);
+    let tick = GROUP_RECOVERY_TICK.as_micros();
+    sim.fabric().add_rule(move |write| {
+        let released = released.load(Ordering::SeqCst);
+        if write.lane.dst != j || write.lane.class != LaneClass::PubSub || released == u64::MAX {
+            return Fault::Pass;
+        }
+        let replay = pubsub_header(&write.bytes).is_some_and(|(_, msg_id)| {
+            held.lock().is_ok_and(|held| {
+                held.get(&msg_id)
+                    .is_some_and(|revision| *revision <= released)
+            })
+        });
+        if !replay {
+            return Fault::Pass;
+        }
+        let phase = write.at.saturating_sub(j_started).as_micros() % tick;
+        let wait = (tick / 4 + tick - phase) % tick;
+        Fault::Delay(Duration::from_micros(u64::try_from(wait).unwrap_or(0)))
+    });
+    sim.fabric().mark(
+        "fault: released replays to J delivered a quarter tick after J's S3 tick".to_string(),
+    );
+    Ok(())
+}
+
+/// The wait from `now` to the next poll of J: 100 ms, or less when 1 ms
+/// before J's next S3 worker tick comes sooner.
+fn until_before_s3_tick(now: Duration, j_started: Duration) -> Duration {
+    let tick = GROUP_RECOVERY_TICK.as_micros();
+    let lead = Duration::from_millis(1).as_micros();
+    let phase = (now.saturating_sub(j_started).as_micros() + lead) % tick;
+    let to_tick = Duration::from_micros(u64::try_from(tick - phase).unwrap_or(0));
+    to_tick.min(Duration::from_millis(100))
+}
+
 /// Whether the hold drops `frame`.
 #[derive(Clone)]
 struct Policy {
@@ -167,9 +224,29 @@ struct Policy {
     b_to_j: bool,
     /// Drop every write to J (except membership and plane hello frames).
     all_to_j: bool,
+    /// The revision A is sealing while `all_to_j`.
+    sealing: u64,
+    /// Each pubsub message carried by any node while `all_to_j`, with the
+    /// revision A was sealing when it was first carried. Gossip replays
+    /// them to J later; a replay reaches J only when its revision is at most
+    /// `released`.
+    held: Arc<std::sync::Mutex<std::collections::HashMap<[u8; 32], u64>>>,
+    released: Arc<AtomicU64>,
 }
 
 impl Policy {
+    fn replay_held(&self, msg_id: [u8; 32], to_j: bool) -> bool {
+        let Ok(mut held) = self.held.lock() else {
+            return true;
+        };
+        if self.all_to_j {
+            held.entry(msg_id).or_insert(self.sealing);
+        }
+        to_j && held
+            .get(&msg_id)
+            .is_some_and(|revision| *revision > self.released.load(Ordering::SeqCst))
+    }
+
     fn drops(&self, f: &Frame) -> bool {
         let from_b = f.origin == self.b && self.a_and_j.contains(&f.dst);
         let to_b = self.a_and_j.contains(&f.origin) && f.dst == self.b;
@@ -185,7 +262,10 @@ impl Policy {
                 crate::network::sim::LaneClass::Membership
                     | crate::network::sim::LaneClass::PlaneHello
             );
-        b_cut || meta || all
+        let replay = f
+            .msg_id
+            .is_some_and(|id| self.replay_held(id, f.dst == self.j));
+        b_cut || meta || all || replay
     }
 
     fn set(&self, hold: &OriginHold, sim: &Sim, what: &str) {
@@ -323,6 +403,7 @@ impl Run {
 async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     // J asks capable admins lowest agent ID first (D40). The row has J ask
     // A, so A takes the lower agent ID of the two admins.
+    let j_started = sim.fabric().now();
     start_ranked(sim, LABELS, &["A", "B"]).await?;
     mesh(sim, LABELS).await?;
     let group = create_group(sim, "A").await?;
@@ -369,14 +450,24 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
         meta_to_j: false,
         b_to_j: false,
         all_to_j: false,
+        sealing: 0,
+        held: Arc::default(),
+        released: Arc::default(),
     };
     policy.set(&hold, sim, "every message between B and {A, J} held");
     rename(sim, "A", &group, "w3h q2 A r+2").await?;
     settled(sim, &["J"], &group, "J holds A's r+2").await?;
     policy.meta_to_j = true;
     policy.all_to_j = true;
-    policy.set(&hold, sim, "and every write to J");
+    policy.sealing = run.sealed + 2;
+    policy.set(&hold, sim, "and every write to J (A seals r+3)");
     rename(sim, "A", &group, "w3h q2 A r+3").await?;
+    sim.within("the r+3 resends end", RESENDS_DONE + secs(2), async {
+        tokio::time::sleep(RESENDS_DONE).await;
+    })
+    .await?;
+    policy.sealing = run.sealed + 3;
+    policy.set(&hold, sim, "and every write to J (A seals r+4)");
     rename(sim, "A", &group, "w3h q2 A r+4").await?;
     run.terminal = view(sim, "A", &group).await?.state_revision;
     settled(sim, &["M1", "M2"], &group, "M1 and M2 hold A's r+4").await?;
@@ -391,7 +482,7 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     policy.set(
         &hold,
         sim,
-        "writes to J pass again, except the metadata topic",
+        "writes to J pass again, except the metadata topic and replays of held messages",
     );
     rename(sim, "B", &group, "w3h q2 B r+2'").await?;
     let fork = view(sim, "B", &group).await?;
@@ -412,6 +503,7 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     let r3 = run.sealed + 2;
     let mute = MuteAtEnd::install(sim, &group, r3)?;
     let deaf = deaf_at_end(sim, &group, r3)?;
+    replays_after_s3_tick(sim, &policy, j_started)?;
     let mut rx = sim.state("J")?.agent.subscribe_direct();
     let a_id = sim.ids("A")?.0;
     policy.b_to_j = true;
@@ -433,24 +525,30 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
     // J reaches r+3 or later. The case stops J at once: from r+3 on every
     // write to J is dropped, so J moves no further, and its S3 state is
     // still on disk (a run that waited 30 s found no `.grecov` left).
+    let released = Arc::clone(&policy.released);
     let _ = sim
-        .until(
-            "J applies its one-link segment",
-            WINDOW + WINDOW,
-            async |s: &Sim| {
+        .within("J applies its one-link segment", WINDOW + WINDOW, async {
+            loop {
                 drain_answers(&mut rx, &a_id, &mut run.answered_before);
-                let Some((j, _, text)) = poll_j(s, &group).await else {
-                    return false;
-                };
-                if run.states_before.last() != Some(&text) {
-                    run.states_before.push(text);
+                if let Some((j, _, text)) = poll_j(sim, &group).await {
+                    if text == "catching_up" && released.swap(r3, Ordering::SeqCst) < r3 {
+                        sim.fabric().mark(
+                            "fault: J armed A's ATA; held replays of r+3 reach J".to_string(),
+                        );
+                    }
+                    if run.states_before.last() != Some(&text) {
+                        run.states_before.push(text);
+                    }
+                    if run.heads_before.last().map(|h| h.0) != Some(j.state_revision) {
+                        run.heads_before.push((j.state_revision, at(sim)));
+                    }
+                    if j.state_revision >= r3 {
+                        return;
+                    }
                 }
-                if run.heads_before.last().map(|h| h.0) != Some(j.state_revision) {
-                    run.heads_before.push((j.state_revision, at(s)));
-                }
-                j.state_revision >= r3
-            },
-        )
+                tokio::time::sleep(until_before_s3_tick(sim.fabric().now(), j_started)).await;
+            }
+        })
         .await;
     drain_answers(&mut rx, &a_id, &mut run.answered_before);
     let stopped = view(sim, "J", &group).await?;
@@ -505,6 +603,7 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt) -> Result<()> {
         .mark(format!("case: J's {file} replaced with 64 junk bytes"));
     let _held = mute.release(sim);
     deaf.store(true, Ordering::SeqCst);
+    policy.released.store(u64::MAX, Ordering::SeqCst);
     sim.fabric()
         .mark("fault: writes to J pass again (metadata topic still held)".to_string());
     sim.start_again("J").await?;
@@ -686,6 +785,13 @@ fn w3h_1356_q_member_shapes() {
     run.exit = Some("x".to_string());
     assert!(!run.asking(), "an exit is named");
 
+    let ms = Duration::from_millis;
+    assert_eq!(until_before_s3_tick(ms(500), ms(0)), ms(100));
+    assert_eq!(until_before_s3_tick(ms(1950), ms(0)), ms(49));
+    assert_eq!(until_before_s3_tick(ms(1998), ms(0)), ms(1));
+    assert_eq!(until_before_s3_tick(ms(1999), ms(0)), ms(100));
+    assert_eq!(until_before_s3_tick(ms(4950), ms(1000)), ms(49));
+
     let key = |b: u8| -> Key { [b; 32] };
     let (a, b, j) = (key(1), key(2), key(3));
     let mut policy = Policy {
@@ -696,11 +802,15 @@ fn w3h_1356_q_member_shapes() {
         meta_to_j: false,
         b_to_j: false,
         all_to_j: false,
+        sealing: 0,
+        held: Arc::default(),
+        released: Arc::default(),
     };
     let frame = |origin, dst, topic: Option<[u8; 32]>| Frame {
         origin,
         dst,
         topic,
+        msg_id: topic,
         class: crate::network::sim::LaneClass::PubSub,
     };
     assert!(policy.drops(&frame(b, j, None)), "B to J held");
@@ -719,6 +829,7 @@ fn w3h_1356_q_member_shapes() {
         "another topic passes"
     );
     policy.all_to_j = true;
+    policy.sealing = 3;
     assert!(
         policy.drops(&frame(a, j, Some([8; 32]))),
         "every write to J held"
@@ -728,7 +839,50 @@ fn w3h_1356_q_member_shapes() {
         ..frame(a, j, None)
     };
     assert!(!policy.drops(&membership), "membership passes");
+    assert!(
+        !policy.drops(&frame(a, key(4), Some([6; 32]))),
+        "a message between other nodes passes"
+    );
+    policy.sealing = 4;
+    assert!(
+        !policy.drops(&frame(a, key(4), Some([5; 32]))),
+        "a message of the r+4 window between other nodes passes"
+    );
+    assert!(
+        !policy.drops(&frame(a, key(4), Some([8; 32]))),
+        "a replay keeps the window it was first carried in"
+    );
     policy.all_to_j = false;
+    assert!(
+        policy.drops(&frame(key(4), j, Some([6; 32]))),
+        "its later relay to J is held"
+    );
+    assert!(
+        policy.drops(&frame(a, j, Some([8; 32]))),
+        "a replay of a held message stays held"
+    );
+    assert!(
+        !policy.drops(&frame(a, j, Some([7; 32]))),
+        "a new message passes"
+    );
+    assert!(
+        !policy.drops(&frame(a, key(4), Some([8; 32]))),
+        "the held message reaches other nodes"
+    );
+    policy.released.store(3, Ordering::SeqCst);
+    assert!(
+        !policy.drops(&frame(a, j, Some([8; 32]))),
+        "once J is armed a replay of the r+3 window passes"
+    );
+    assert!(
+        policy.drops(&frame(a, j, Some([5; 32]))),
+        "a replay of the r+4 window stays held"
+    );
+    policy.released.store(u64::MAX, Ordering::SeqCst);
+    assert!(
+        !policy.drops(&frame(a, j, Some([5; 32]))),
+        "after the restart every replay passes"
+    );
     policy.b_to_j = true;
     assert!(
         !policy.drops(&frame(b, j, Some([9; 32]))),

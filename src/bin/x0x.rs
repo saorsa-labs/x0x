@@ -579,9 +579,18 @@ enum HarnessSub {
         /// Allow cross-user messages to trigger headless auto-wake (OFF by default).
         #[arg(long)]
         allow_foreign_wake: bool,
+        /// Per-harness foreign wake profile (`off` or `text-only`; default: `off`).
+        #[arg(long, value_name = "PROFILE", default_value = "off")]
+        foreign_wake_profile: String,
         /// Extra rider scopes to include in the delegation.
         #[arg(long = "scope")]
         scopes: Vec<String>,
+    },
+    /// Set a registered harness's foreign wake profile (`text-only` or `off`).
+    ForeignWake {
+        label: String,
+        #[arg(value_name = "text-only|off")]
+        profile: String,
     },
     /// Owner-signed renewal for a revoked or envelope-exhausted harness.
     Renew {
@@ -2631,7 +2640,7 @@ fn reset_sigpipe_to_default() {
 }
 
 fn main() -> ExitCode {
-    if let Some(result) = x0x::upgrade::verification_probe::run_if_requested() {
+    if let Some(result) = x0x_release::verification_probe::run_if_requested(x0x::VERSION) {
         return match result {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
@@ -2954,6 +2963,7 @@ async fn run(
             }
             // Owner-authenticated harness subcommands fall through to DaemonClient below.
             HarnessSub::Enrol { .. }
+            | HarnessSub::ForeignWake { .. }
             | HarnessSub::Renew { .. }
             | HarnessSub::Remove { .. }
             | HarnessSub::List => {}
@@ -4232,8 +4242,15 @@ async fn run(
                 ttl_days,
                 no_auto_wake,
                 allow_foreign_wake,
+                foreign_wake_profile,
                 scopes,
             } => {
+                let profile = x0x_api::harness::ForeignWakeProfile::parse_cli(&foreign_wake_profile)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid --foreign-wake-profile {foreign_wake_profile:?}: expected 'off' or 'text-only'"
+                        )
+                    })?;
                 commands::harness::enrol(
                     &client,
                     name,
@@ -4245,9 +4262,19 @@ async fn run(
                     ttl_days,
                     !no_auto_wake,
                     allow_foreign_wake,
+                    profile,
                     &scopes,
                 )
                 .await
+            }
+            HarnessSub::ForeignWake { label, profile } => {
+                let parsed = x0x_api::harness::ForeignWakeProfile::parse_cli(&profile)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid foreign-wake profile {profile:?}: expected 'off' or 'text-only'"
+                        )
+                    })?;
+                commands::harness::foreign_wake(&client, &label, parsed).await
             }
             HarnessSub::Renew { label, ttl_days } => {
                 commands::harness::renew(&client, name, &label, ttl_days).await

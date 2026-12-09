@@ -6,21 +6,25 @@
 //! in-process wake supervisor all live inside `x0x`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
-use crate::cli::{build_http_client, DaemonClient, OutputFormat};
-use x0x_api::harness::{harness_bin_name_matches, is_executable_file};
-use x0x_identity::identity::AgentKeypair;
+use crate::cli::{DaemonClient, OutputFormat};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+pub use x0x_client::rider::{
+    harness_dir, load_local_state, load_rider_token, resolve_daemon_base_url, resolve_data_dir,
+    HarnessLocalState, RiderClient,
+};
+use x0x_client::rider::{
+    load_or_generate_keypair, save_local_state, save_rider_token, validate_label, write_secret_file,
+};
 use x0x_identity::rider::sign_rider_delegation_v2;
 
-const REFRESH_LEAD_SECS: u64 = 7 * 86_400;
-const DEFAULT_TTL_DAYS: u64 = 30;
 const DEFAULT_SCOPES: &[&str] = &[
     "inbox:read",
     "dm:read",
@@ -29,27 +33,6 @@ const DEFAULT_SCOPES: &[&str] = &[
     "tasks:read",
     "tasks:write",
 ];
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HarnessLocalState {
-    pub label: String,
-    pub sub_agent_id: String,
-    pub daemon_agent_id: String,
-    pub group_id: String,
-    pub token_id: u64,
-    pub family_id: u64,
-    pub refresh_seq: u64,
-    pub expires_at_unix: u64,
-    #[serde(default)]
-    pub max_refresh_until: Option<u64>,
-    pub groups: Vec<String>,
-    pub scopes: Vec<String>,
-    pub bin: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bin_path: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct HarnessPeerEntry {
@@ -73,116 +56,6 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn validate_label(label: &str) -> Result<()> {
-    if label.is_empty()
-        || label.len() > 32
-        || label == "all"
-        || !label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
-    {
-        bail!(
-            "invalid harness label {label:?}: use 1..=32 lowercase ASCII alphanumeric, '-', or '_' chars (not 'all')"
-        );
-    }
-    Ok(())
-}
-
-/// Resolve the local x0x data directory without reading `api-token`.
-pub fn resolve_data_dir(instance: Option<&str>) -> Result<PathBuf> {
-    if let Ok(home) = std::env::var("X0X_HOME") {
-        if !home.is_empty() {
-            return Ok(PathBuf::from(home));
-        }
-    }
-    let base = dirs::data_dir().context("cannot determine x0x data directory")?;
-    let dir_name = match instance {
-        Some(n) => format!("x0x-{n}"),
-        None => "x0x".to_string(),
-    };
-    Ok(base.join(dir_name))
-}
-
-/// Resolve daemon base URL for rider-only commands without reading `api-token`.
-pub fn resolve_daemon_base_url(
-    instance: Option<&str>,
-    api_override: Option<&str>,
-) -> Result<String> {
-    let data_dir = dirs::data_dir().context("cannot determine data directory")?;
-    DaemonClient::resolve_base_url(instance, api_override, &data_dir)
-}
-
-pub fn harness_dir(data_dir: &Path, label: &str) -> PathBuf {
-    data_dir.join("harnesses").join(label)
-}
-
-fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-pub fn load_local_state(data_dir: &Path, label: &str) -> Result<HarnessLocalState> {
-    let path = harness_dir(data_dir, label).join("state.json");
-    let raw = std::fs::read_to_string(&path).with_context(|| {
-        format!(
-            "harness {label:?} is not enrolled (missing {})",
-            path.display()
-        )
-    })?;
-    serde_json::from_str(&raw).context("failed to parse harness state.json")
-}
-
-fn save_local_state(data_dir: &Path, state: &HarnessLocalState) -> Result<()> {
-    let path = harness_dir(data_dir, &state.label).join("state.json");
-    let bytes = serde_json::to_vec_pretty(state)?;
-    write_secret_file(&path, &bytes)
-}
-
-pub fn load_rider_token(data_dir: &Path, label: &str) -> Result<String> {
-    let path = harness_dir(data_dir, label).join("rider.token");
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("missing rider token for {label:?} ({})", path.display()))?;
-    let tok = raw.trim().to_string();
-    if tok.is_empty() {
-        bail!("rider token for {label:?} is empty");
-    }
-    Ok(tok)
-}
-
-fn save_rider_token(data_dir: &Path, label: &str, token: &str) -> Result<()> {
-    let path = harness_dir(data_dir, label).join("rider.token");
-    write_secret_file(&path, format!("{token}\n").as_bytes())
-}
-
-fn load_or_generate_keypair(data_dir: &Path, label: &str) -> Result<AgentKeypair> {
-    let path = harness_dir(data_dir, label).join("agent.key");
-    if path.exists() {
-        let bytes = std::fs::read(&path)?;
-        return x0x_identity::storage::deserialize_agent_keypair(&bytes)
-            .context("failed to deserialize harness agent.key");
-    }
-    let kp = AgentKeypair::generate().context("failed to generate ML-DSA-65 harness keypair")?;
-    let bytes = x0x_identity::storage::serialize_agent_keypair(&kp)
-        .context("failed to serialize harness agent.key")?;
-    write_secret_file(&path, &bytes)?;
-    Ok(kp)
-}
-
 fn load_peers(data_dir: &Path) -> PeersFile {
     let path = data_dir.join("harnesses").join("peers.json");
     std::fs::read_to_string(path)
@@ -197,218 +70,6 @@ fn upsert_peer(data_dir: &Path, entry: HarnessPeerEntry) -> Result<()> {
     file.peers.insert(entry.label.clone(), entry);
     let bytes = serde_json::to_vec_pretty(&file)?;
     write_secret_file(&path, &bytes)
-}
-
-/// Rider-only HTTP client that holds ONLY the rider's own bearer token and
-/// never touches the owner's `api-token`.
-pub struct RiderClient {
-    http: reqwest::Client,
-    base_url: String,
-    data_dir: PathBuf,
-    label: String,
-    token: String,
-    pub state: HarnessLocalState,
-}
-
-impl RiderClient {
-    pub fn open(instance: Option<&str>, api_override: Option<&str>, label: &str) -> Result<Self> {
-        validate_label(label)?;
-        let data_dir = resolve_data_dir(instance)?;
-        let base_url = resolve_daemon_base_url(instance, api_override)?;
-        let state = load_local_state(&data_dir, label)?;
-        let token = load_rider_token(&data_dir, label)?;
-        let http = build_http_client(
-            &base_url,
-            reqwest::Client::builder().timeout(Duration::from_secs(30)),
-        )?;
-        Ok(Self {
-            http,
-            base_url,
-            data_dir,
-            label: label.to_string(),
-            token,
-            state,
-        })
-    }
-
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    /// Reload the latest persisted rider token and state from disk so long-lived
-    /// callers (like `x0x mcp`) never present a token rotated by another process.
-    pub fn reload_from_disk(&mut self) -> Result<()> {
-        self.state = load_local_state(&self.data_dir, &self.label)?;
-        self.token = load_rider_token(&self.data_dir, &self.label)?;
-        Ok(())
-    }
-
-    /// Transparently rotate the rider token via PoP when within `REFRESH_LEAD_SECS`
-    /// of expiry. Silent on success so healthy riders never interrupt the user.
-    pub async fn maybe_auto_refresh(&mut self) -> Result<()> {
-        let _ = self.reload_from_disk();
-        let now = unix_now_secs();
-        if now.saturating_add(REFRESH_LEAD_SECS) < self.state.expires_at_unix {
-            return Ok(());
-        }
-        if let Err(e) = self.refresh_now().await {
-            tracing::warn!(harness = %self.label, "proactive rider refresh skipped: {e}");
-        }
-        Ok(())
-    }
-
-    /// Perform an explicit ML-DSA-65 proof-of-possession token rotation,
-    /// serialized across concurrent hook/MCP processes via an advisory file lock.
-    pub async fn refresh_now(&mut self) -> Result<serde_json::Value> {
-        let lock_path = harness_dir(&self.data_dir, &self.label).join("refresh.lock");
-        if let Some(parent) = lock_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let lock_file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .context("open refresh.lock")?;
-        lock_file.lock().context("acquire exclusive refresh.lock")?;
-
-        let prev_token_id = self.state.token_id;
-        self.reload_from_disk()?;
-        if self.state.token_id != prev_token_id
-            && unix_now_secs().saturating_add(REFRESH_LEAD_SECS) < self.state.expires_at_unix
-        {
-            let _ = lock_file.unlock();
-            return Ok(serde_json::json!({
-                "ok": true,
-                "token_id": self.state.token_id,
-                "refresh_seq": self.state.refresh_seq,
-                "already_rotated": true,
-            }));
-        }
-
-        let kp = load_or_generate_keypair(&self.data_dir, &self.label)?;
-        let now = unix_now_secs();
-        let ttl_secs = DEFAULT_TTL_DAYS * 86_400;
-        let next_seq = self.state.refresh_seq.saturating_add(1);
-        let not_after = now.saturating_add(ttl_secs);
-        let (payload_b64, signature) = sign_rider_delegation_v2(
-            &kp,
-            &self.state.daemon_agent_id,
-            &self.state.groups,
-            &self.state.scopes,
-            self.state.family_id,
-            self.state.token_id,
-            next_seq,
-            not_after,
-        )
-        .map_err(|e| anyhow::anyhow!("sign v2 delegation failed: {e}"))?;
-
-        let body = serde_json::json!({
-            "groups": self.state.groups,
-            "scopes": self.state.scopes,
-            "ttl_secs": ttl_secs,
-            "delegation": {
-                "payload_b64": payload_b64,
-                "signature": signature,
-            }
-        });
-        let resp = self
-            .http
-            .post(format!("{}/rider/refresh", self.base_url))
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-            .context("POST /rider/refresh failed");
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = lock_file.unlock();
-                return Err(e);
-            }
-        };
-        let status = resp.status();
-        let val: serde_json::Value = resp.json().await.unwrap_or_default();
-        if !status.is_success() {
-            let _ = lock_file.unlock();
-            let reason = val["reason"].as_str().unwrap_or("");
-            let err = val["error"].as_str().unwrap_or("refresh rejected");
-            if reason == "refresh_vetoed" {
-                bail!("auto-refresh paused by peer anomaly veto ({err}); owner can inspect or clear vetoes");
-            }
-            if reason == "refresh_envelope_exhausted" {
-                bail!(
-                    "refresh envelope exhausted ({err}); run `x0x harness renew {}`",
-                    self.label
-                );
-            }
-            if reason == "token_reuse_revoked" {
-                bail!(
-                    "rider token family revoked after superseded token reuse (for example, a dropped refresh response or stolen bearer) ({err}); run `x0x harness renew {}`",
-                    self.label
-                );
-            }
-            bail!("POST /rider/refresh returned {status}: {err}");
-        }
-        let new_token = val["token"]
-            .as_str()
-            .context("refresh response missing token")?
-            .to_string();
-        save_rider_token(&self.data_dir, &self.label, &new_token)?;
-        self.token = new_token;
-        self.state.token_id = val["token_id"].as_u64().unwrap_or(self.state.token_id);
-        self.state.family_id = val["family_id"].as_u64().unwrap_or(self.state.family_id);
-        self.state.refresh_seq = val["refresh_seq"].as_u64().unwrap_or(next_seq);
-        self.state.expires_at_unix = val["expires_at_unix"]
-            .as_u64()
-            .unwrap_or(self.state.expires_at_unix);
-        if let Some(cap) = val["max_refresh_until"].as_u64() {
-            self.state.max_refresh_until = Some(cap);
-        }
-        save_local_state(&self.data_dir, &self.state)?;
-        let _ = lock_file.unlock();
-        Ok(val)
-    }
-
-    pub async fn get_json(&mut self, path: &str) -> Result<serde_json::Value> {
-        self.maybe_auto_refresh().await?;
-        let resp = self
-            .http
-            .get(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
-        let status = resp.status();
-        let val: serde_json::Value = resp.json().await.unwrap_or_default();
-        if !status.is_success() {
-            let err = val["error"].as_str().unwrap_or("request failed");
-            bail!("GET {path} returned {status}: {err}");
-        }
-        Ok(val)
-    }
-
-    pub async fn post_json(
-        &mut self,
-        path: &str,
-        body: &serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        self.maybe_auto_refresh().await?;
-        let resp = self
-            .http
-            .post(format!("{}{path}", self.base_url))
-            .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await?;
-        let status = resp.status();
-        let val: serde_json::Value = resp.json().await.unwrap_or_default();
-        if !status.is_success() {
-            let err = val["error"].as_str().unwrap_or("request failed");
-            bail!("POST {path} returned {status}: {err}");
-        }
-        Ok(val)
-    }
 }
 
 fn default_bin_for_label(label: &str) -> String {
@@ -579,6 +240,7 @@ pub async fn enrol(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
 ) -> Result<()> {
     let data_dir = resolve_data_dir(instance)?;
@@ -593,6 +255,7 @@ pub async fn enrol(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         extra_scopes,
         bin_path.is_none(),
     )
@@ -611,6 +274,7 @@ async fn enrol_in_dir(
     ttl_days: u64,
     auto_wake: bool,
     allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
     extra_scopes: &[String],
     allow_drop_bin_path: bool,
 ) -> Result<()> {
@@ -754,6 +418,7 @@ async fn enrol_in_dir(
         "cwd": cwd,
         "auto_wake": auto_wake,
         "allow_foreign_wake": allow_foreign_wake,
+        "foreign_wake_profile": foreign_wake_profile,
     });
     if let Some(ref bp) = resolved_bin_path {
         reg_body["bin_path"] = serde_json::Value::String(bp.clone());
@@ -771,6 +436,11 @@ async fn enrol_in_dir(
             }
         })?;
     if let Some(warning) = reg_warning {
+        eprintln!("{warning}");
+    }
+    if let Some(warning) =
+        foreign_wake_master_switch_warning(label, allow_foreign_wake, foreign_wake_profile)
+    {
         eprintln!("{warning}");
     }
     if final_bin_path != state.bin_path {
@@ -904,6 +574,7 @@ mod enrol_owner_tests {
             30,
             false,
             false,
+            ForeignWakeProfile::Off,
             &[],
             true,
         )
@@ -968,6 +639,86 @@ mod enrol_owner_tests {
             "harness label already enrolled (HTTP 409)"
         )));
     }
+
+    #[test]
+    fn foreign_wake_master_switch_warning_only_when_text_only_and_switch_off() {
+        let warn =
+            foreign_wake_master_switch_warning("claude", false, ForeignWakeProfile::TextOnly)
+                .expect("must warn when allow_foreign_wake is off");
+        assert!(warn.contains("allow_foreign_wake is off"));
+        assert!(warn.contains("--allow-foreign-wake"));
+
+        assert!(
+            foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::TextOnly)
+                .is_none()
+        );
+        assert!(
+            foreign_wake_master_switch_warning("claude", false, ForeignWakeProfile::Off).is_none()
+        );
+        assert!(
+            foreign_wake_master_switch_warning("claude", true, ForeignWakeProfile::Off).is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_wake_subcommand_warns_only_when_master_switch_is_off() {
+        let off_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": false,
+                "foreign_wake_profile": "off",
+                "last_wake_error": "previous error"
+            }]
+        });
+        let mock_off = routed_server(vec![
+            ("GET /owner/harnesses", 200, off_entry.to_string()),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ])
+        .await;
+        let client_off = DaemonClient::new(None, Some(&mock_off.url), OutputFormat::Json).unwrap();
+        let (_, warn_off) =
+            foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::TextOnly)
+                .await
+                .unwrap();
+        assert!(warn_off
+            .as_deref()
+            .is_some_and(|w| w.contains("allow_foreign_wake is off")));
+
+        let (_, no_warn_when_off) =
+            foreign_wake_with_warning(&client_off, "claude", ForeignWakeProfile::Off)
+                .await
+                .unwrap();
+        assert!(no_warn_when_off.is_none());
+
+        let on_entry = serde_json::json!({
+            "ok": true,
+            "harnesses": [{
+                "label": "claude",
+                "sub_agent_id": DAEMON_AGENT_ID,
+                "group_id": "g1",
+                "bin": "claude",
+                "auto_wake": true,
+                "allow_foreign_wake": true,
+                "foreign_wake_profile": "off"
+            }]
+        });
+        let mock_on = routed_server(vec![
+            ("GET /owner/harnesses", 200, on_entry.to_string()),
+            ("POST /owner/harnesses", 200, r#"{"ok":true}"#.into()),
+        ])
+        .await;
+        let client_on = DaemonClient::new(None, Some(&mock_on.url), OutputFormat::Json).unwrap();
+        let (_, warn_on) =
+            foreign_wake_with_warning(&client_on, "claude", ForeignWakeProfile::TextOnly)
+                .await
+                .unwrap();
+        assert!(warn_on.is_none());
+    }
 }
 
 /// `x0x harness renew <label>` — owner-signed renewal when revoked or envelope exhausted.
@@ -982,7 +733,7 @@ pub async fn renew(
     validate_label(label)?;
     let data_dir = resolve_data_dir(instance)?;
     let prev = load_local_state(&data_dir, label)?;
-    let (auto_wake, allow_foreign_wake, existing_bin_path) = client
+    let (auto_wake, allow_foreign_wake, foreign_wake_profile, existing_bin_path) = client
         .get("/owner/harnesses")
         .await
         .ok()
@@ -991,15 +742,22 @@ pub async fn renew(
                 arr.iter()
                     .find(|h| h["label"].as_str() == Some(label))
                     .map(|h| {
+                        let profile = h
+                            .get("foreign_wake_profile")
+                            .and_then(|p| {
+                                serde_json::from_value::<ForeignWakeProfile>(p.clone()).ok()
+                            })
+                            .unwrap_or_default();
                         (
                             h["auto_wake"].as_bool().unwrap_or(false),
                             h["allow_foreign_wake"].as_bool().unwrap_or(false),
+                            profile,
                             h["bin_path"].as_str().map(str::to_string),
                         )
                     })
             })
         })
-        .unwrap_or((false, false, None));
+        .unwrap_or((false, false, ForeignWakeProfile::Off, None));
     let carry_bin_path = existing_bin_path
         .or(prev.bin_path)
         .filter(|p| is_executable_file(Path::new(p)));
@@ -1014,6 +772,7 @@ pub async fn renew(
         ttl_days,
         auto_wake,
         allow_foreign_wake,
+        foreign_wake_profile,
         &prev.scopes,
         true,
     )
@@ -1023,6 +782,62 @@ pub async fn renew(
             .delete(&format!("/owner/riders/{}", prev.token_id))
             .await;
     }
+    Ok(())
+}
+
+fn foreign_wake_master_switch_warning(
+    label: &str,
+    allow_foreign_wake: bool,
+    profile: ForeignWakeProfile,
+) -> Option<String> {
+    if profile == ForeignWakeProfile::TextOnly && !allow_foreign_wake {
+        Some(format!(
+            "warning: harness {label:?} has foreign_wake_profile=text_only while allow_foreign_wake is off; foreign wakes remain disabled until re-enrolled with --allow-foreign-wake"
+        ))
+    } else {
+        None
+    }
+}
+
+async fn foreign_wake_with_warning(
+    client: &DaemonClient,
+    label: &str,
+    profile: ForeignWakeProfile,
+) -> Result<(serde_json::Value, Option<String>)> {
+    validate_label(label)?;
+    let listed = client.get("/owner/harnesses").await?;
+    let mut entry = listed["harnesses"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|h| h["label"].as_str() == Some(label)))
+        .cloned()
+        .with_context(|| format!("unknown harness label {label:?}"))?;
+    let allow_foreign_wake = entry["allow_foreign_wake"].as_bool().unwrap_or(false);
+    let warning = foreign_wake_master_switch_warning(label, allow_foreign_wake, profile);
+    if let Some(obj) = entry.as_object_mut() {
+        obj.remove("last_wake_error");
+        obj.insert(
+            "foreign_wake_profile".to_string(),
+            serde_json::to_value(profile)?,
+        );
+    }
+    let resp = client
+        .post("/owner/harnesses", &entry)
+        .await
+        .context("POST /owner/harnesses failed")?;
+    Ok((resp, warning))
+}
+
+/// `x0x harness foreign-wake <label> <text-only|off>` — update a harness's foreign wake profile.
+pub async fn foreign_wake(
+    client: &DaemonClient,
+    label: &str,
+    profile: ForeignWakeProfile,
+) -> Result<()> {
+    let (resp, warning) = foreign_wake_with_warning(client, label, profile).await?;
+    if let Some(warning) = warning {
+        eprintln!("{warning}");
+    }
+    crate::cli::print_value(client.format(), &resp);
     Ok(())
 }
 
@@ -1080,23 +895,7 @@ pub async fn events(
     after_id: Option<u64>,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, label)?;
-    rc.maybe_auto_refresh().await?;
-    let mut url = format!("{}/rider/events", rc.base_url);
-    if let Some(after) = after_id {
-        url.push_str(&format!("?after_id={after}"));
-    }
-    let mut resp = rc
-        .http
-        .get(url)
-        .bearer_auth(&rc.token)
-        .send()
-        .await
-        .context("GET /rider/events failed")?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        bail!("GET /rider/events returned {status}: {text}");
-    }
+    let mut resp = rc.get_events_stream(after_id).await?;
     while let Some(chunk) = resp.chunk().await? {
         print!("{}", String::from_utf8_lossy(&chunk));
     }

@@ -353,6 +353,13 @@ pub(super) async fn auth_middleware(
                         )
                             .into_response();
                     }
+                    if x0x_api::ai_openai::is_v1_route(method.as_str(), &path) {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(super::rider_auth::missing_infer_scope_body()),
+                        )
+                            .into_response();
+                    }
                     return (
                         StatusCode::FORBIDDEN,
                         Json(serde_json::json!({

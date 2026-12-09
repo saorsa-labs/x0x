@@ -31,6 +31,8 @@ pub(in crate::server) use direct_metadata_lanes::{
 pub(in crate::server) use fair_admission::FairAdmission;
 #[cfg(test)]
 pub(in crate::server) use group_recovery::open_staging_journal_for_test;
+#[cfg(test)]
+pub(in crate::server) use group_recovery::TICK as GROUP_RECOVERY_TICK;
 pub(in crate::server) use group_recovery::{
     get_group_recovery, reseat_group_member,
     restore_containment as restore_group_recovery_containment, run_group_recovery_worker,
@@ -58996,6 +58998,7 @@ pub(in crate::server) mod tests {
             x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
 
         let state = Arc::new(AppState {
+            inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
             // the move-route wiring tests exercise real behavior; the
             // default-off posture is covered by key_move::tests gate tests.
