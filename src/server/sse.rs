@@ -136,17 +136,18 @@ pub(super) async fn presence_events(
 /// Decide whether a live direct message should be emitted on `/direct/events`
 /// or `/ws/direct`, returning its stream `content_type` when accepted.
 ///
-/// Protocol filtering runs before the backfill dedupe check so a suppressed
-/// protocol frame cannot clear `dedupe` early and duplicate overlapping chat
-/// rows.
+/// Protocol frames are never stored in DM history, so they bypass the backfill
+/// dedupe set whether dropped or opted in; otherwise a protocol frame arriving
+/// in the backfill overlap window would miss `dedupe`, clear it early, and
+/// emit overlapping chat rows twice.
 pub(super) fn accept_live_direct_message(
     msg: &crate::direct::DirectMessage,
     include_protocol: bool,
     dedupe: &mut Option<std::collections::HashSet<[u8; 32]>>,
 ) -> Option<&'static str> {
     let class = crate::history::classify::classify_dm_content(&msg.payload);
-    if class.is_protocol && !include_protocol {
-        return None;
+    if class.is_protocol {
+        return include_protocol.then_some(class.content_type);
     }
     if let Some(set) = dedupe.as_mut() {
         let h = *blake3::hash(&msg.payload).as_bytes();
@@ -185,10 +186,10 @@ fn direct_message_event_data_with_type(
 /// Serialize a received [`crate::direct::DirectMessage`] into the JSON
 /// payload carried by the `/direct/events` SSE `direct_message` event.
 ///
-/// Issue #120: `observed_origin` is inserted only when the message carries
-/// the opt-in coarsened origin token — when the token is absent the key never
-/// appears, not even as `null`. The token never reaches gossip, announcements,
-/// or `/peers`.
+/// `observed_origin` is inserted only when the message carries the opt-in
+/// coarsened origin token — when the token is absent the key never appears,
+/// not even as `null`. The token never reaches gossip, announcements, or
+/// `/peers`.
 #[cfg(test)]
 fn direct_message_event_data(msg: &crate::direct::DirectMessage) -> serde_json::Value {
     let class = crate::history::classify::classify_dm_content(&msg.payload);
@@ -404,9 +405,8 @@ mod tests {
 
     #[test]
     fn direct_message_event_data_is_byte_identical_without_origin() {
-        // Issue #120 acceptance: with the token absent (the default — the
-        // daemon has not opted in) no `observed_origin` key serializes, not
-        // even as null.
+        // When the opt-in coarsened origin token is absent, no
+        // `observed_origin` key serializes, not even as null.
         let data = direct_message_event_data(&dm_with_origin(None));
         let s = data.to_string();
         assert!(
@@ -522,6 +522,49 @@ mod tests {
         assert_eq!(
             accept_live_direct_message(&binary, false, &mut dedupe),
             Some("binary")
+        );
+    }
+
+    #[test]
+    fn live_direct_filter_preserves_backfill_dedupe_when_include_protocol_is_true() {
+        let chat_payload = b"hello backfilled".to_vec();
+        let mut dedupe = Some(std::collections::HashSet::from([*blake3::hash(
+            &chat_payload,
+        )
+        .as_bytes()]));
+
+        let protocol_msg = DirectMessage::new(
+            AgentId([0x11; 32]),
+            MachineId([0x22; 32]),
+            br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#.to_vec(),
+        );
+        assert_eq!(
+            accept_live_direct_message(&protocol_msg, true, &mut dedupe),
+            Some("protocol/treekem_catchup"),
+            "opted-in protocol frame must be emitted"
+        );
+        assert!(
+            dedupe.is_some(),
+            "opted-in protocol frame must not clear backfill dedupe state"
+        );
+
+        let overlapping_chat =
+            DirectMessage::new(AgentId([0x11; 32]), MachineId([0x22; 32]), chat_payload);
+        assert_eq!(
+            accept_live_direct_message(&overlapping_chat, true, &mut dedupe),
+            None,
+            "overlapping chat row after an opted-in protocol frame must still be deduplicated"
+        );
+        assert!(dedupe.is_none());
+
+        let fresh_chat = DirectMessage::new(
+            AgentId([0x11; 32]),
+            MachineId([0x22; 32]),
+            b"fresh live chat".to_vec(),
+        );
+        assert_eq!(
+            accept_live_direct_message(&fresh_chat, true, &mut dedupe),
+            Some("chat")
         );
     }
 }
