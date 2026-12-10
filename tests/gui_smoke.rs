@@ -797,3 +797,317 @@ function makeElem(tag){
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+#[test]
+fn gui_signed_public_structured_mentions_behavior() {
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const mentionStart=html.indexOf('const MAX_MENTIONS=');
+const mentionEnd=html.indexOf('function renderSidebar()',mentionStart);
+assert(mentionStart>=0&&mentionEnd>mentionStart,'mention resolver section exists');
+const sendStart=html.indexOf('async function sendSpaceChatSignedPublic(');
+const sendEnd=html.indexOf('let signedPublicPollTimer=null;',sendStart);
+assert(sendStart>=0&&sendEnd>sendStart,'sendSpaceChatSignedPublic exists');
+const threadStart=html.indexOf('async function sendThreadReply(');
+const threadEnd=html.indexOf('async function showAgentDetail(',threadStart);
+assert(threadStart>=0&&threadEnd>threadStart,'sendThreadReply exists');
+const source=html.slice(mentionStart,mentionEnd)+'\n'+html.slice(sendStart,sendEnd)+'\n'+html.slice(threadStart,threadEnd);
+
+(async()=>{
+  const SELF='00'.repeat(32);
+  const A='aa'.repeat(32);
+  const B='bb'.repeat(32);
+  const C='cc'.repeat(32);
+  const D='dd'.repeat(32);
+  const ROOT='11'.repeat(32);
+  const stateMap=new Map([
+    ['agentId',SELF],
+    ['view','space'],
+    ['spaceId','g1'],
+    ['threadId',ROOT],
+    ['channel','general'],
+  ]);
+  const apiCalls=[];
+  const toasts=[];
+  const threadInput={value:'',focused:false,focus(){this.focused=true}};
+  const membersResponses={};
+  const ctx=vm.createContext({
+    S:{get:k=>stateMap.get(k),set:(k,v)=>stateMap.set(k,v)},
+    LS:{get:(_k,d)=>d,set(){}},
+    currentSpaceConfidentiality:'signed_public',
+    currentSpaceMembers:{},
+    encSeg:s=>encodeURIComponent(String(s)),
+    esc:s=>String(s),
+    escJs:s=>String(s),
+    short:s=>String(s).slice(0,8),
+    isCanonicalMsgId:id=>typeof id==='string'&&/^[0-9a-f]{64}$/.test(id),
+    clearQuote(){},
+    signedPublicPoll(){},
+    loadSignedPublicThreadReplies(){},
+    sendTypingEvent(){},
+    toast(msg,type){toasts.push({msg,type})},
+    document:{
+      getElementById(id){
+        if(id==='thread-in')return threadInput;
+        return null;
+      },
+    },
+    async api(path,opt){
+      if(path.endsWith('/members')){
+        apiCalls.push({path,method:'GET'});
+        return membersResponses[path]||{ok:true,members:[]};
+      }
+      const parsed=opt&&opt.body?JSON.parse(opt.body):null;
+      apiCalls.push({path,method:opt&&opt.method||'GET',body:parsed});
+      return {ok:true};
+    },
+  });
+  vm.runInContext(source,ctx);
+
+  function makeInp(val){return {value:val,focused:false,focus(){this.focused=true}}}
+  function lastPost(){
+    const posts=apiCalls.filter(c=>c.method==='POST');
+    return posts[posts.length-1];
+  }
+
+  // (a) Message with @alice resolves to [A] and keeps body unchanged.
+  ctx.currentSpaceMembers['g1']={[SELF]:'me',[A]:'alice',[C]:'carol'};
+  await ctx.sendSpaceChatSignedPublic('g1','hey @alice please look',makeInp('hey @alice please look'));
+  let post=lastPost();
+  assert.equal(post.path,'/groups/g1/send');
+  assert.equal(post.body.body,'hey @alice please look','body unchanged');
+  assert.deepEqual(post.body.mentions,[A],'resolved @alice to [A]');
+  assert.equal(toasts.length,0,'no toast for unambiguous mention');
+
+  // (b) No mentions field when none resolve (plain text and unknown @name).
+  await ctx.sendSpaceChatSignedPublic('g1','hello everyone',makeInp('hello everyone'));
+  post=lastPost();
+  assert.equal('mentions' in post.body,false,'omit mentions when no @ token');
+  await ctx.sendSpaceChatSignedPublic('g1','hey @nobody and user@alice',makeInp('hey @nobody and user@alice'));
+  post=lastPost();
+  assert.equal('mentions' in post.body,false,'omit mentions for unknown name or email');
+  assert.equal(toasts.length,0,'no toast for unknown name');
+
+  // (c) Ambiguous duplicate names produce no mention for that token and show a toast.
+  ctx.currentSpaceMembers['g1']={[SELF]:'me',[A]:'alice',[B]:'Alice',[C]:'carol'};
+  await ctx.sendSpaceChatSignedPublic('g1','hey @alice please look',makeInp('hey @alice please look'));
+  post=lastPost();
+  assert.equal('mentions' in post.body,false,'no mention sent when only token is ambiguous');
+  assert.equal(toasts.length,1,'ambiguity toast shown');
+  assert(/ambiguous/i.test(toasts[0].msg),'toast explains ambiguity');
+
+  toasts.length=0;
+  await ctx.sendSpaceChatSignedPublic('g1','@alice and @carol',makeInp('@alice and @carol'));
+  post=lastPost();
+  assert.deepEqual(post.body.mentions,[C],'unambiguous @carol still sent while @alice skipped');
+  assert.equal(toasts.length,1,'ambiguity toast shown for @alice');
+
+  // (d) Explicit @<64-hex> works (case-insensitive, lowercased) even if not in display-name map.
+  toasts.length=0;
+  ctx.currentSpaceMembers['g1']={[SELF]:'me',[A]:'alice'};
+  const upperD=D.toUpperCase();
+  await ctx.sendSpaceChatSignedPublic('g1','ping @'+upperD+'.',makeInp('ping @'+upperD+'.'));
+  post=lastPost();
+  assert.deepEqual(post.body.mentions,[D],'explicit @<64-hex> resolves and lowercases');
+
+  // (e) Thread reply includes mentions when resolved, omits when empty.
+  threadInput.value='@alice check this thread';
+  await ctx.sendThreadReply();
+  post=lastPost();
+  assert.equal(post.path,'/groups/g1/send');
+  assert.equal(post.body.thread_root,ROOT,'thread_root preserved');
+  assert.equal(post.body.body,'@alice check this thread','thread body unchanged');
+  assert.deepEqual(post.body.mentions,[A],'thread reply includes resolved mentions');
+
+  threadInput.value='plain thread reply';
+  await ctx.sendThreadReply();
+  post=lastPost();
+  assert.equal(post.body.thread_root,ROOT,'thread_root preserved');
+  assert.equal('mentions' in post.body,false,'thread reply omits mentions when empty');
+
+  // (f) Sender itself is excluded by both display name and explicit 64-hex.
+  await ctx.sendSpaceChatSignedPublic('g1','@me and @'+SELF+' and @alice',makeInp(''));
+  post=lastPost();
+  assert.deepEqual(post.body.mentions,[A],'self excluded from mentions');
+
+  await ctx.sendSpaceChatSignedPublic('g1','@me @'+SELF,makeInp(''));
+  post=lastPost();
+  assert.equal('mentions' in post.body,false,'only-self mentions omit field');
+
+  // (g) Duplicate tokens dedupe across case and name/hex aliases.
+  await ctx.sendSpaceChatSignedPublic('g1','@alice @ALICE @alice. @'+A,makeInp(''));
+  post=lastPost();
+  assert.deepEqual(post.body.mentions,[A],'duplicate tokens deduped');
+
+  // Cap at 20 and ignore non-64-hex roster keys.
+  const manyText=Array.from({length:25},(_,i)=>'@'+(i+1).toString(16).padStart(64,'0')).join(' ');
+  const capped=ctx.resolveMentions(manyText,{'not-hex':'bad',[A]:'alice'},SELF);
+  assert.equal(capped.mentions.length,20,'mentions capped at 20');
+  const badRoster=ctx.resolveMentions('@bad',{'not-hex':'bad'},SELF);
+  assert.deepEqual(Array.from(badRoster.mentions),[],'invalid non-64-hex roster ids never emitted');
+
+  // Lazy /groups/:id/members fallback when currentSpaceMembers[sid] is not loaded.
+  membersResponses['/groups/g2/members']={ok:true,members:[{agent_id:A,display_name:'alice',state:'active'}]};
+  await ctx.sendSpaceChatSignedPublic('g2','hi @alice',makeInp('hi @alice'));
+  post=lastPost();
+  assert.equal(post.path,'/groups/g2/send');
+  assert.deepEqual(post.body.mentions,[A],'resolved via lazy /members fetch');
+
+  console.log('ALL STRUCTURED MENTION CHECKS PASSED');
+})();
+"#)
+        .env(
+            "X0X_GUI_HTML_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
+        )
+        .output()
+        .expect("Node is required for the offline GUI behavior check");
+    assert!(
+        output.status.success(),
+        "Structured mentions GUI behavior check failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn gui_mention_autocomplete_round_trips_through_resolver() {
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const mentionStart=html.indexOf('const MAX_MENTIONS=');
+const mentionEnd=html.indexOf('function renderSidebar()',mentionStart);
+assert(mentionStart>=0&&mentionEnd>mentionStart,'mention section exists');
+const source=html.slice(mentionStart,mentionEnd);
+
+const SELF='00'.repeat(32);
+const A='aa'.repeat(32);
+const B1='b1'.repeat(32);
+const B2='b2'.repeat(32);
+const C='cc'.repeat(32);
+const D='dd'.repeat(32);
+
+const stateMap=new Map([['agentId',SELF],['view','space'],['spaceId','g1']]);
+const classes=new Set();
+let acItems=[];
+const acEl={
+  _html:'',
+  classList:{add:c=>classes.add(c),remove:c=>classes.delete(c),contains:c=>classes.has(c)},
+  set innerHTML(v){
+    this._html=v;
+    acItems=[];
+    const re=/<div class="ac-item([^"]*)"[^>]*data-token="([^"]*)"[^>]*><span class="ac-name">([^<]*)<\/span>/g;
+    let m;
+    while((m=re.exec(v))!==null){
+      const itemClasses=new Set(m[1].trim().split(/\s+/).filter(Boolean));
+      const token=m[2];
+      const name=m[3];
+      acItems.push({
+        classList:{toggle:(c,on)=>on?itemClasses.add(c):itemClasses.delete(c)},
+        getAttribute:a=>a==='data-token'?token:null,
+        querySelector:sel=>sel==='.ac-name'?{textContent:name}:null,
+      });
+    }
+  },
+  get innerHTML(){return this._html},
+  querySelectorAll:sel=>sel==='.ac-item'?acItems:[],
+};
+const chatIn={value:'',selectionStart:0,selectionEnd:0,focus(){}};
+
+const ctx=vm.createContext({
+  S:{get:k=>stateMap.get(k),set:(k,v)=>stateMap.set(k,v)},
+  LS:{get:(_k,d)=>d,set(){}},
+  currentSpaceMembers:{
+    g1:{
+      [SELF]:'me',
+      [A]:'alice',
+      [B1]:'bob',
+      [B2]:'bob',
+      [C]:'Alice Smith',
+      [D]:'code-bot.1',
+    },
+  },
+  esc:s=>String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'),
+  escJs:s=>String(s).replace(/\\/g,'\\\\').replace(/'/g,"\\'"),
+  short:(s,n)=>String(s).slice(0,n||8),
+  sendTypingEvent(){},
+  document:{
+    getElementById(id){
+      if(id==='mention-ac')return acEl;
+      if(id==='chat-in')return chatIn;
+      return null;
+    },
+  },
+});
+vm.runInContext(source,ctx);
+
+function typeAndPick(prefix,arrowDowns,key){
+  chatIn.value=prefix;
+  chatIn.selectionStart=chatIn.selectionEnd=prefix.length;
+  ctx.onChatInput({target:chatIn});
+  assert(classes.has('open'),'autocomplete opens for '+prefix);
+  for(let i=0;i<arrowDowns;i++){
+    let prevented=false;
+    assert.equal(ctx.handleMentionKey({key:'ArrowDown',preventDefault(){prevented=true}}),true);
+    assert(prevented);
+  }
+  let prevented=false;
+  assert.equal(ctx.handleMentionKey({key:key||'Enter',preventDefault(){prevented=true}}),true);
+  assert(prevented);
+  assert(!classes.has('open'),'autocomplete closes after pick');
+  return chatIn.value;
+}
+
+// Self is excluded from space autocomplete.
+chatIn.value='@me';
+chatIn.selectionStart=chatIn.selectionEnd=3;
+ctx.onChatInput({target:chatIn});
+assert(!classes.has('open'),'self is not offered in space autocomplete');
+
+function resolved(text){
+  const r=ctx.resolveMentions(text,ctx.currentSpaceMembers.g1,SELF);
+  return {mentions:Array.from(r.mentions),ambiguous:Array.from(r.ambiguous)};
+}
+
+// 1. Unique simple name inserts @alice and round-trips to [A].
+let text=typeAndPick('hey @ali',0,'Enter');
+assert.equal(text,'hey @alice ');
+assert.deepEqual(resolved(text),{mentions:[A],ambiguous:[]});
+
+// 2. Dot/hyphen name stays open across '.'/'-' and round-trips to [D].
+text=typeAndPick('check @code-bot.',0,'Tab');
+assert.equal(text,'check @code-bot.1 ');
+assert.deepEqual(resolved(text),{mentions:[D],ambiguous:[]});
+
+// 3. Duplicate ambiguous names insert @<64-hex> and round-trip unambiguously to B1 and B2.
+text=typeAndPick('ping @bo',0,'Enter');
+assert.equal(text,'ping @'+B1+' ');
+assert.deepEqual(resolved(text),{mentions:[B1],ambiguous:[]});
+
+text=typeAndPick('ping @bo',1,'Enter');
+assert.equal(text,'ping @'+B2+' ');
+assert.deepEqual(resolved(text),{mentions:[B2],ambiguous:[]});
+
+// 4. Display name with spaces inserts @<64-hex> and round-trips unambiguously to [C].
+text=typeAndPick('hi @smith',0,'Enter');
+assert.equal(text,'hi @'+C+' ');
+assert.deepEqual(resolved(text),{mentions:[C],ambiguous:[]});
+
+console.log('ALL MENTION AUTOCOMPLETE ROUND-TRIP CHECKS PASSED');
+"#)
+        .env(
+            "X0X_GUI_HTML_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
+        )
+        .output()
+        .expect("Node is required for the offline GUI behavior check");
+    assert!(
+        output.status.success(),
+        "Mention autocomplete round-trip check failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
