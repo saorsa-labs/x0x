@@ -305,18 +305,6 @@ async fn queue_direct_send(
             )
             .into_response();
         }
-        EnqueueOutcome::NotDurable(detail) => {
-            return rejection(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "outbox_not_durable",
-                format!(
-                    "the send is held and may still be sent, but its durability is not \
-                     confirmed (directory fsync failed): {detail}; check \
-                     GET /direct/receipts/{logical_id} or cancel it"
-                ),
-            )
-            .into_response();
-        }
         EnqueueOutcome::WriteFailed(detail) => {
             return rejection(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1735,7 +1723,10 @@ mod tests {
     #[tokio::test]
     async fn issue1109_queued_send_answers_202_idempotently_and_409_on_conflict() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let outbox = DirectSendOutbox::new(dir.path().join("direct_send_outbox.json"));
+        let outbox = DirectSendOutbox::new(
+            dir.path()
+                .join(super::super::direct_outbox::DIRECT_SEND_OUTBOX_FILE),
+        );
         let (me, peer) = (test_agent_id(1), test_agent_id(2));
         let now = 1_800_000_000_000u64;
         let until = now + 60_000;
@@ -1798,7 +1789,10 @@ mod tests {
     #[tokio::test]
     async fn issue1109_cancel_removes_a_queued_send_and_404s_when_none() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let outbox = DirectSendOutbox::new(dir.path().join("direct_send_outbox.json"));
+        let outbox = DirectSendOutbox::new(
+            dir.path()
+                .join(super::super::direct_outbox::DIRECT_SEND_OUTBOX_FILE),
+        );
         let (me, peer) = (test_agent_id(1), test_agent_id(2));
         let now = 1_800_000_000_000u64;
         let req = parse_request(serde_json::json!({

@@ -1290,20 +1290,6 @@ pub(crate) fn queue_outcome(
             "outbox_full",
             "the durable send outbox is full for this device or daemon; retry later".to_string(),
         )),
-        EnqueueOutcome::NotDurable(detail) => {
-            delivery["outcome"] = serde_json::json!("held_not_durable");
-            Err(QueueRefusal {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: "outbox_not_durable",
-                detail: format!(
-                    "the sent copy is held and may still be sent, but its durability is not \
-                     confirmed: {detail}; check GET /direct/receipts/{{logical_id}} before \
-                     making another report"
-                ),
-                delivery: Some(delivery),
-                keep_slot: true,
-            })
-        }
         EnqueueOutcome::WriteFailed(detail) => Err(refuse(
             StatusCode::INTERNAL_SERVER_ERROR,
             "outbox_write_failed",

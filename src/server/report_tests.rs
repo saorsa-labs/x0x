@@ -1115,19 +1115,10 @@ async fn post_report_failed_enqueue_keeps_the_bundle_and_frees_the_slot() {
     assert!(claim_report_slot(report_slots(), &state.data_dir, Instant::now()).is_ok());
 }
 
-/// WHY (#2156 review): `outbox_not_durable` means the copy is held and may
-/// still be sent, so the refusal keeps the slot (an at-once retry would
-/// queue a second report) and still describes the held delivery; every
-/// other refusal gives the slot back.
 #[test]
-fn queue_refusals_keep_the_slot_only_when_the_copy_may_still_be_sent() {
+fn queue_refusals_give_the_slot_back() {
     use super::super::routes::direct_outbox::EnqueueOutcome;
     let delivery = || serde_json::json!({ "outcome": "queued", "logical_id": "x0x-report-1" });
-    let held = queue_outcome(EnqueueOutcome::NotDurable("fsync".into()), delivery()).unwrap_err();
-    assert_eq!(held.status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(held.code, "outbox_not_durable");
-    assert!(held.keep_slot);
-    assert_eq!(held.delivery.unwrap()["outcome"], "held_not_durable");
     for (outcome, code) in [
         (EnqueueOutcome::Full, "outbox_full"),
         (EnqueueOutcome::Conflict, "idempotency_conflict"),
