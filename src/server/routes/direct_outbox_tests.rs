@@ -333,8 +333,15 @@ async fn issue1109_cold_recipient_is_held_then_delivered_once() {
     for (config, budget) in configs.iter() {
         assert!(config.require_durable_app_ack);
         assert_eq!(config.logical_request_id, Some(rid));
-        assert!(*budget <= Duration::from_secs(10));
+        assert!(*budget <= DIRECT_SEND_ATTEMPT_BUDGET);
     }
+}
+
+/// WHY: #2378 one worker attempt must cover a ~3 s publish plus the
+/// route's 8 s ACK attempt; 10 s could not.
+#[test]
+fn issue2378_worker_attempt_budget_is_15s() {
+    assert_eq!(DIRECT_SEND_ATTEMPT_BUDGET, Duration::from_secs(15));
 }
 
 /// WHY: a deadline that has passed ends the obligation as `expired`

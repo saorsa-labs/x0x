@@ -118,7 +118,8 @@ pub(in crate::server) const DIRECT_SEND_TICK: Duration = Duration::from_secs(2);
 pub(in crate::server) const DIRECT_SEND_MAX_HORIZON_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The longest one worker attempt may take. The deadline can shorten it.
-const DIRECT_SEND_ATTEMPT_BUDGET: Duration = Duration::from_secs(10);
+/// #2378: it covers a ~3 s publish plus the route's 8 s ACK attempt.
+const DIRECT_SEND_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
 
 /// The most sends one worker pass starts. The others stay due.
 const DIRECT_SEND_PASS_BUDGET: usize = 16;

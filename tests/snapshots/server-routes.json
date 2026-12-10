@@ -2012,6 +2012,12 @@
           "in": "body",
           "name": "deliver_until_ms",
           "required": false
+        },
+        {
+          "cli": "default",
+          "in": "body",
+          "name": "ack_timeout_ms",
+          "required": false
         }
       ],
       "kind": "fields"
