@@ -164,8 +164,11 @@ is omitted until a strict send runs.
 Each record carries `recipient` (hex agent id), `outcome`, the three stage
 timers (`strict_gate_ms`, `publish_ms`, `ack_wait_ms`), `elapsed_ms`, and
 `budget_stage`. The three named stages partition `elapsed_ms` (daemon-side wall
-time), and `budget_stage` names the largest of the three. `outcome` uses one of
-four forms:
+time), and `budget_stage` names the largest of the three. A record also has
+`request_id` (32 hex) when the request id is known, and `logical_id` when the
+send came through `POST /direct/send` (the caller's id or the daemon's `auto:`
+id, #2378). Use them to find a lost id for `GET /direct/receipts/:logical_id`.
+`outcome` uses one of four forms:
 
 | `outcome` | Meaning |
 |---|---|
@@ -178,6 +181,12 @@ A send-timeout **504** from `POST /direct/send` carries this send's own `reason`
 and stage timer fields directly from `DmError::Timeout`, never from
 `last_durable_send`; `error` remains `timeout` and `detail` stays the existing
 Display string.
+
+Each `per_peer` entry also has `gossip_ack_ms_recent`, the ACK waits (ms) of
+the last 16 successful durable gossip-inbox sends to that peer (oldest first),
+and `gossip_ack_ms_p95`, their nearest-rank 95th percentile (#2378). Both are
+absent until the first such send. They are telemetry only: no send timeout
+reads them.
 
 `last_ack_publish_ms` is the receiver's last durable (v2) ACK publish
 duration. Compare it with the sender's `ack_wait_ms` to see whether the ACK

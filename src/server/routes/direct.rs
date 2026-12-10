@@ -386,6 +386,39 @@ fn direct_send_config_for_request(
     Ok(config)
 }
 
+/// #2378: the logical id a validated send runs under. A durable send
+/// without one gets `auto:<uuid-v4>`, and `config` takes the request id
+/// derived from it, so its 504 names a key for
+/// `GET /direct/receipts/{logical_id}`. A non-durable send stays without one.
+fn effective_logical_id(
+    req: &DirectSendRequest,
+    config: &mut x0x::dm::DmSendConfig,
+    self_agent_id: x0x::identity::AgentId,
+    recipient: x0x::identity::AgentId,
+) -> Option<String> {
+    if req.logical_id.is_some() || !config.require_durable_app_ack {
+        return req.logical_id.clone();
+    }
+    let generated = format!("auto:{}", uuid::Uuid::new_v4());
+    let logical_id = x0x::dm::DmLogicalId::parse(&generated).ok()?;
+    config.logical_request_id = Some(logical_id.request_id(self_agent_id, recipient));
+    Some(generated)
+}
+
+/// #2378: the ACK window `config` gives the gossip-inbox path: every
+/// attempt's timeout plus the backoff between attempts (24 s by default).
+fn configured_ack_window_ms(config: &x0x::dm::DmSendConfig) -> u64 {
+    let attempts = u32::from(config.max_retries) + 1;
+    let backoff = (0..config.max_retries)
+        .map(|attempt| config.backoff.delay(config.timeout_per_attempt, attempt))
+        .fold(Duration::ZERO, Duration::saturating_add);
+    let window = config
+        .timeout_per_attempt
+        .saturating_mul(attempts)
+        .saturating_add(backoff);
+    u64::try_from(window.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// POST /agents/connect — connect to a discovered agent.
 pub(in crate::server) async fn connect_agent(
     State(state): State<Arc<AppState>>,
@@ -534,16 +567,20 @@ pub(in crate::server) async fn direct_send(
     // Request-shape validation precedes trust and payload handling: a removed
     // or malformed field is refused unconditionally, so a caller debugging the
     // 400 never has to wonder whether trust state changed the answer.
-    let send_config = match direct_send_config_for_request(&req, state.agent.agent_id(), agent_id) {
-        Ok(config) => config,
-        Err(rejection) => return rejection.into_response(),
-    };
+    let mut send_config =
+        match direct_send_config_for_request(&req, state.agent.agent_id(), agent_id) {
+            Ok(config) => config,
+            Err(rejection) => return rejection.into_response(),
+        };
     let durable = send_config.require_durable_app_ack;
     let now_ms = now_unix_ms();
     let deadline = match deliver_until_for_request(&req, &send_config, now_ms) {
         Ok(deadline) => deadline,
         Err(rejection) => return rejection.into_response(),
     };
+    let logical_id = effective_logical_id(&req, &mut send_config, state.agent.agent_id(), agent_id);
+    let logical_request_id = send_config.logical_request_id;
+    let ack_window_ms = configured_ack_window_ms(&send_config);
 
     // Check trust level before sending — reject blocked agents
     {
@@ -605,11 +642,17 @@ pub(in crate::server) async fn direct_send(
         return queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
     }
 
-    match state
+    let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
-        .await
-    {
+        .await;
+    if let (Some(logical_id), Some(request_id)) = (logical_id.as_deref(), logical_request_id) {
+        state
+            .agent
+            .direct_messaging()
+            .set_durable_send_logical_id(&request_id, logical_id);
+    }
+    match result {
         Ok((receipt, observed_ack_ingress)) => {
             let path_str = match receipt.path {
                 x0x::dm::DmPath::Loopback => "loopback",
@@ -677,6 +720,9 @@ pub(in crate::server) async fn direct_send(
                 "request_id": hex::encode(receipt.request_id),
                 "require_ack": ack_result,
             });
+            if let Some(logical_id) = &logical_id {
+                body["logical_id"] = serde_json::json!(logical_id);
+            }
             // #461: observed ingress of the transport that actually carried
             // the winning durable ACK, when known. Optional: absent for
             // publish-only/unknown outcomes; `path` above remains the send
@@ -694,7 +740,14 @@ pub(in crate::server) async fn direct_send(
             );
             (StatusCode::OK, Json(body))
         }
-        Err(e) => direct_send_error_response(&state, &e, durable, req.logical_id.as_deref()),
+        Err(e) => direct_send_error_response(
+            &state,
+            &e,
+            durable,
+            logical_id.as_deref(),
+            agent_id,
+            ack_window_ms,
+        ),
     }
 }
 
@@ -703,6 +756,8 @@ fn direct_send_error_response(
     e: &x0x::dm::DmError,
     durable: bool,
     logical_id: Option<&str>,
+    recipient: x0x::identity::AgentId,
+    ack_window_ms: u64,
 ) -> (StatusCode, Json<serde_json::Value>) {
     let (status, err_kind) = dm_error_status_code(e);
     tracing::error!("direct_send failed ({err_kind}): {e}");
@@ -716,6 +771,7 @@ fn direct_send_error_response(
         );
         if durable {
             attach_ack_unknown(&mut body, logical_id);
+            attach_ack_timeout_detail(&mut body, e, recipient, ack_window_ms);
         }
     }
     (status, Json(body))
@@ -851,11 +907,39 @@ pub(in crate::server) async fn direct_connections(
 /// consumed the budget. Status and `error`/`detail` stay unchanged.
 /// #1109: a durable send that ran out of budget did not learn the outcome.
 /// The recipient may hold the message; `outcome: "ack_unknown"` says so, and
-/// `logical_id` (when the caller supplied one) is the key for
+/// `logical_id` (the caller's, or the route's `auto:` id) is the key for
 /// `GET /direct/receipts/{logical_id}`, which reports a late ACK.
 fn attach_ack_unknown(body: &mut serde_json::Value, logical_id: Option<&str>) {
     body["outcome"] = serde_json::json!("ack_unknown");
     body["logical_id"] = serde_json::json!(logical_id);
+}
+
+/// #2378: the recipient of a durable 504, and the ACK window and attempt
+/// count when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`). They are
+/// omitted when the whole-send deadline cut the send or the wait never
+/// started, because the configured values would not describe that send.
+fn attach_ack_timeout_detail(
+    body: &mut serde_json::Value,
+    e: &x0x::dm::DmError,
+    recipient: x0x::identity::AgentId,
+    ack_window_ms: u64,
+) {
+    body["agent_id"] = serde_json::json!(hex::encode(recipient.as_bytes()));
+    let x0x::dm::DmError::Timeout {
+        retries,
+        reason,
+        stages: Some(stages),
+        ..
+    } = e
+    else {
+        return;
+    };
+    if matches!(reason, x0x::dm::TimeoutReason::Deadline) || stages.ack_wait_ms == 0 {
+        return;
+    }
+    body["ack_window_ms"] = serde_json::json!(ack_window_ms);
+    body["attempts"] = serde_json::json!(u16::from(*retries) + 1);
+    body["path"] = serde_json::json!("gossip_inbox");
 }
 
 /// Query string of `GET /direct/receipts/{logical_id}`.
@@ -1959,8 +2043,14 @@ mod tests {
             reason: x0x::dm::TimeoutReason::NoLivePath,
             stages: Some(timeout_stages),
         };
-        let (status, Json(timeout_body)) =
-            direct_send_error_response(&state, &timeout_err, true, Some("order-2315"));
+        let (status, Json(timeout_body)) = direct_send_error_response(
+            &state,
+            &timeout_err,
+            true,
+            Some("order-2315"),
+            refused_peer,
+            24_000,
+        );
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
         assert_eq!(timeout_body["ok"], false);
         assert_eq!(timeout_body["error"], "timeout");
@@ -1972,5 +2062,253 @@ mod tests {
         assert_eq!(timeout_body["budget_stage"], "ack_wait_ms");
         assert_eq!(timeout_body["outcome"], "ack_unknown");
         assert_eq!(timeout_body["logical_id"], "order-2315");
+    }
+
+    fn durable_request(extra: serde_json::Value) -> DirectSendRequest {
+        let mut body = serde_json::json!({
+            "agent_id": hex::encode(test_agent_id(2).as_bytes()),
+            "payload": "aGVsbG8=",
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            body.extend(extra.clone());
+        }
+        parse_request(body)
+    }
+
+    /// WHY: #2378 a durable send that omits `logical_id` gets an `auto:` id
+    /// the caller can query receipts by; the opt-out gets none and a
+    /// caller's id is used as given.
+    #[test]
+    fn issue2378_durable_send_without_logical_id_gets_an_auto_id() {
+        let (me, peer) = (test_agent_id(1), test_agent_id(2));
+        let effective = |req: &DirectSendRequest| {
+            let mut config = direct_send_config_for_request(req, me, peer).expect("valid request");
+            let id = effective_logical_id(req, &mut config, me, peer);
+            (id, config.logical_request_id)
+        };
+
+        let (auto, rid) = effective(&durable_request(serde_json::json!({})));
+        let auto = auto.expect("a durable send gets an id");
+        let uuid = auto.strip_prefix("auto:").expect("auto: prefix");
+        assert_eq!(uuid.len(), 36);
+        assert_eq!(
+            uuid::Uuid::parse_str(uuid).map(|u| u.get_version_num()),
+            Ok(4)
+        );
+        let parsed = x0x::dm::DmLogicalId::parse(&auto).expect("a valid logical id");
+        assert_eq!(rid, Some(parsed.request_id(me, peer)));
+        let (again, _) = effective(&durable_request(serde_json::json!({})));
+        assert_ne!(again.as_deref(), Some(auto.as_str()), "fresh per send");
+
+        let (none, rid) = effective(&durable_request(
+            serde_json::json!({"require_durable_app_ack": false}),
+        ));
+        assert_eq!(none, None);
+        assert_eq!(rid, None, "the opt-out keeps a random request id");
+
+        let (given, rid) = effective(&durable_request(
+            serde_json::json!({"logical_id": "order-42"}),
+        ));
+        assert_eq!(given.as_deref(), Some("order-42"));
+        let expected = x0x::dm::DmLogicalId::parse("order-42")
+            .expect("valid")
+            .request_id(me, peer);
+        assert_eq!(rid, Some(expected));
+    }
+
+    /// WHY: #2378 an `auto:` id is a real key: after the send gives up, the
+    /// receipt query derives the same request id and finds the ledger entry.
+    #[test]
+    fn issue2378_auto_id_resolves_through_the_receipt_query() {
+        let (me, peer) = (test_agent_id(1), test_agent_id(2));
+        let req = durable_request(serde_json::json!({}));
+        let mut config = direct_send_config_for_request(&req, me, peer).expect("valid");
+        let auto = effective_logical_id(&req, &mut config, me, peer).expect("auto id");
+        let rid = config
+            .logical_request_id
+            .expect("auto id derives a request id");
+        let acks = x0x::dm::InFlightAcks::new();
+        let _rx = acks.register_for_protocol(rid, x0x::dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
+        acks.abandon(&rid);
+        let body = direct_receipt_body(&auto, &hex::encode(peer.as_bytes()), me, &acks)
+            .expect("an auto id is a valid receipt key")
+            .body;
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["request_id"], hex::encode(rid));
+        assert_eq!(body["logical_id"], auto);
+    }
+
+    /// WHY: #2378 keeps the `deliver_until_requires_logical_id` 400: the
+    /// route must check it before it generates an `auto:` id.
+    #[tokio::test]
+    async fn issue2378_deliver_until_without_logical_id_is_still_400() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let req = durable_request(serde_json::json!({
+            "deliver_until_ms": now_unix_ms() + 60_000,
+        }));
+        let resp = direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Json(req),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("decode body");
+        assert_eq!(body["error"], "deliver_until_requires_logical_id");
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    }
+
+    /// WHY: #2378 a durable 200 echoes the id the send ran under; the
+    /// opt-out 200 has no `logical_id`, as before.
+    #[tokio::test]
+    async fn issue2378_durable_200_echoes_the_auto_id() {
+        use base64::Engine as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let send = |durable: bool| {
+            let state = Arc::clone(&state);
+            async move {
+                let req = parse_request(serde_json::json!({
+                    "agent_id": hex::encode(state.agent.agent_id().as_bytes()),
+                    "payload": base64::engine::general_purpose::STANDARD.encode(b"self"),
+                    "require_durable_app_ack": durable,
+                }));
+                let resp = direct_send(
+                    State(state),
+                    axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                        durable: true,
+                    }),
+                    Json(req),
+                )
+                .await
+                .into_response();
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read body");
+                let body: serde_json::Value = serde_json::from_slice(&bytes).expect("decode body");
+                (status, body)
+            }
+        };
+        let (status, body) = send(true).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert_eq!(body["path"], "loopback");
+        let id = body["logical_id"].as_str().expect("logical_id echoed");
+        assert!(id.starts_with("auto:"), "body: {body}");
+        assert!(x0x::dm::DmLogicalId::parse(id).is_ok(), "body: {body}");
+
+        let (status, body) = send(false).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(body.get("logical_id").is_none(), "body: {body}");
+    }
+
+    /// WHY: #2378 the default product window is 8 s per attempt, two
+    /// attempts and one 8 s backoff: 24 s.
+    #[test]
+    fn issue2378_configured_ack_window_is_24s_by_default() {
+        assert_eq!(
+            configured_ack_window_ms(&direct_message_send_config()),
+            24_000
+        );
+        let mut config = direct_message_send_config();
+        config.max_retries = 0;
+        assert_eq!(configured_ack_window_ms(&config), 8_000);
+    }
+
+    /// WHY: #2378 a durable 504 names the recipient, the ACK window and the
+    /// attempts when the gossip ACK wait ran, and keeps every legacy field.
+    /// A deadline cut omits the window; a non-durable 504 is unchanged.
+    #[tokio::test]
+    async fn issue2378_durable_504_body_carries_follow_up_fields() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let peer = test_agent_id(9);
+        let peer_hex = hex::encode(peer.as_bytes());
+        let window = configured_ack_window_ms(&direct_message_send_config());
+        let stages = x0x::dm::DurableSendStages {
+            strict_gate_ms: 12,
+            publish_ms: 3_000,
+            ack_wait_ms: 24_000,
+            elapsed_ms: 27_012,
+        };
+        let timeout = |reason, stages| x0x::dm::DmError::Timeout {
+            retries: 1,
+            elapsed: Duration::from_millis(27_012),
+            reason,
+            stages,
+        };
+        let err = timeout(x0x::dm::TimeoutReason::NoLivePath, Some(stages));
+        let (status, Json(body)) = direct_send_error_response(
+            &state,
+            &err,
+            true,
+            Some("auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10"),
+            peer,
+            window,
+        );
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+        let mut legacy = dm_error_body("timeout", &err);
+        attach_recipient_ack_diagnostics(&mut legacy, None, 0);
+        attach_ack_unknown(
+            &mut legacy,
+            Some("auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10"),
+        );
+        for (key, value) in legacy.as_object().expect("object") {
+            assert_eq!(&body[key], value, "legacy field {key} changed");
+        }
+        assert_eq!(body["reason"], "no_live_path");
+        assert_eq!(body["outcome"], "ack_unknown");
+        assert_eq!(
+            body["logical_id"],
+            "auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10"
+        );
+        assert_eq!(body["agent_id"], peer_hex);
+        assert_eq!(body["ack_window_ms"], 24_000);
+        assert_eq!(body["attempts"], 2);
+        assert_eq!(body["path"], "gossip_inbox");
+
+        let cut = timeout(
+            x0x::dm::TimeoutReason::Deadline,
+            Some(x0x::dm::DurableSendStages {
+                publish_ms: 30_000,
+                elapsed_ms: 30_000,
+                ..Default::default()
+            }),
+        );
+        let (_, Json(body)) =
+            direct_send_error_response(&state, &cut, true, Some("order-1"), peer, window);
+        assert_eq!(body["agent_id"], peer_hex);
+        for key in ["ack_window_ms", "attempts", "path"] {
+            assert!(body.get(key).is_none(), "{key} must be omitted: {body}");
+        }
+
+        let (_, Json(body)) = direct_send_error_response(&state, &err, false, None, peer, window);
+        for key in [
+            "outcome",
+            "logical_id",
+            "agent_id",
+            "ack_window_ms",
+            "attempts",
+            "path",
+        ] {
+            assert!(
+                body.get(key).is_none(),
+                "non-durable 504 gained {key}: {body}"
+            );
+        }
     }
 }
