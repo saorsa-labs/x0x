@@ -14,11 +14,27 @@
 
 use crate::groups::GroupInfo;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Mutex;
 /// Unauthenticated conflict packets are replayable, so the counter takes
 /// one increment per group per window.
 const CONFLICT_UNAUTHENTICATED_WINDOW_MS: u64 = 1_000;
+
+/// Terminal join outcomes kept per group, oldest dropped first.
+pub const JOIN_OUTCOME_HISTORY_CAP: usize = 8;
+
+/// One terminal outcome of a local join attempt, as `join-status` reported
+/// it. A later attempt replaces `join-status`'s outcome; this history keeps
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JoinOutcomeRecord {
+    /// `refused`, `timed_out`, or an ADR 0109 held join state.
+    pub outcome: String,
+    /// The typed reason, when one was recorded.
+    pub reason: Option<String>,
+    /// Unix ms when the attempt ended.
+    pub finished_at_ms: u64,
+}
 
 /// Per-group counters captured by the public-message and metadata ingest
 /// pipelines. Plain `u64`s — atomic ordering is not required because the
@@ -293,6 +309,10 @@ pub struct GroupDiagnostic {
     /// recorded capability are `unknown` and never appear — the absent
     /// map entry IS that state.
     pub mandate_capability: Vec<MandateCapabilityDiagnostic>,
+    /// The local join attempts' terminal outcomes, oldest first, at most
+    /// [`JOIN_OUTCOME_HISTORY_CAP`]. Absent when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub join_outcome_history: Vec<JoinOutcomeRecord>,
 }
 
 /// One ADR-0064 §1b per-agent capability row in
@@ -323,6 +343,7 @@ pub struct GroupsDiagnostics {
     /// Not a `GroupCounters` field, so the `/diagnostics/groups` response
     /// shape is unchanged.
     member_joined_rejected_banned: Mutex<HashMap<String, u64>>,
+    join_outcome_history: Mutex<HashMap<String, VecDeque<JoinOutcomeRecord>>>,
 }
 
 fn merge_counters(dst: &mut GroupCounters, src: &GroupCounters) {
@@ -928,6 +949,32 @@ impl GroupsDiagnostics {
         *entry = entry.saturating_add(1);
     }
 
+    /// Append a terminal join outcome to `group_id`'s bounded history.
+    pub fn record_join_outcome(&self, group_id: &str, record: JoinOutcomeRecord) {
+        let mut guard = match self.join_outcome_history.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let history = guard.entry(group_id.to_string()).or_default();
+        if history.len() >= JOIN_OUTCOME_HISTORY_CAP {
+            history.pop_front();
+        }
+        history.push_back(record);
+    }
+
+    /// `group_id`'s terminal join outcomes, oldest first.
+    #[must_use]
+    pub fn join_outcome_history(&self, group_id: &str) -> Vec<JoinOutcomeRecord> {
+        let guard = match self.join_outcome_history.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard
+            .get(group_id)
+            .map(|history| history.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn member_joined_rejected_banned(&self, group_id: &str) -> u64 {
@@ -1132,6 +1179,7 @@ impl GroupsDiagnostics {
                             refusals: capability.refusals,
                         })
                         .collect(),
+                    join_outcome_history: Vec::new(),
                 });
         }
 
@@ -1149,8 +1197,32 @@ impl GroupsDiagnostics {
                     causal_queue_bytes: 0,
                     causal_relay_obligations: 0,
                     mandate_capability: Vec::new(),
+                    join_outcome_history: Vec::new(),
                 });
             merge_counters(&mut row.counters, counters);
+        }
+        drop(counters_guard);
+
+        let history_guard = match self.join_outcome_history.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for (key, history) in history_guard.iter() {
+            let stable_id = stable_for_key(key);
+            let row = rows
+                .entry(stable_id.clone())
+                .or_insert_with(|| GroupDiagnostic {
+                    group_id: stable_id,
+                    ..GroupDiagnostic::default()
+                });
+            row.join_outcome_history.extend(history.iter().cloned());
+            row.join_outcome_history
+                .sort_by_key(|record| record.finished_at_ms);
+            let excess = row
+                .join_outcome_history
+                .len()
+                .saturating_sub(JOIN_OUTCOME_HISTORY_CAP);
+            row.join_outcome_history.drain(..excess);
         }
 
         GroupsDiagnosticsSnapshot {

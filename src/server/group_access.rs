@@ -128,6 +128,9 @@ pub(in crate::server) enum MemberState {
     /// `MemberAdded` — the #821 limbo state that still earns the
     /// `GET /groups/:id` stub answer.
     PendingAuthorityCommit,
+    /// Roster-Active TreeKEM seat with no local ratchet: it earns the
+    /// `GET /groups/:id` status view only, never member content.
+    AwaitingKeys,
 }
 
 /// What a request was admitted at. S1 needs three levels; S2 adds
@@ -729,8 +732,9 @@ fn membership_required() -> (StatusCode, Json<serde_json::Value>) {
 /// `GET /groups/:id` admission. Durable owners bypass; riders are refused
 /// (defence in depth — the ADR-0039 middleware already denies riders this
 /// route, the body is kept for parity); a session bearer needs an active
-/// seat, EXCEPT that the #447/#458 `pending_authority_commit` limbo earns
-/// the stub arm — the handler answers that level with the 200 short body.
+/// seat, EXCEPT that the #447/#458 `pending_authority_commit` limbo and a
+/// keyless TreeKEM seat (`awaiting_keys`) earn the stub arm — the handler
+/// answers those levels with the 200 short status body.
 pub(in crate::server) fn admit_named_group_details(
     actor: &ActorContext,
     membership_state: &str,
@@ -745,6 +749,7 @@ pub(in crate::server) fn admit_named_group_details(
             "pending_authority_commit" => {
                 Ok(AccessLevel::Member(MemberState::PendingAuthorityCommit))
             }
+            "awaiting_keys" => Ok(AccessLevel::Member(MemberState::AwaitingKeys)),
             _ => Err(membership_required()),
         },
     }
@@ -1400,16 +1405,15 @@ async fn admit_members_route(
     actor: &ActorContext,
     id: &str,
 ) -> Result<GroupAccess, Response> {
-    let groups = state.named_groups.read().await;
-    let Some(info) = groups.get(id) else {
+    let Some(info) = state.named_groups.read().await.get(id).cloned() else {
         return Err(not_found("group not found").into_response());
     };
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
     // Session bearers need the #447/#458 seat label; the other actors are
     // decided without it (the arm they take ignores the label) — the
     // same `admit_named_group_members_of_state` arm the handler re-runs
-    // under its own lock (S5 single-sourced the shape).
-    let level = admit_named_group_members_of_state(state, info, actor)
+    // on its own read (S5 single-sourced the shape).
+    let level = admit_named_group_members_of_state(state, &info, actor)
         .await
         .map_err(IntoResponse::into_response)?;
     Ok(GroupAccess {
@@ -2429,6 +2433,7 @@ mod tests {
             "pending",
             "not_member",
             "pending_authority_commit",
+            "awaiting_keys",
         ] {
             assert_eq!(
                 admit_named_group_details(&durable(), label).unwrap(),
@@ -2444,6 +2449,11 @@ mod tests {
             admit_named_group_details(&session(), "pending_authority_commit").unwrap(),
             AccessLevel::Member(MemberState::PendingAuthorityCommit),
             "the #447 limbo earns the stub arm"
+        );
+        assert_eq!(
+            admit_named_group_details(&session(), "awaiting_keys").unwrap(),
+            AccessLevel::Member(MemberState::AwaitingKeys),
+            "a keyless TreeKEM seat earns the status view only"
         );
         for label in ["pending", "not_member"] {
             assert_refusal(
@@ -2470,6 +2480,7 @@ mod tests {
             "pending",
             "not_member",
             "pending_authority_commit",
+            "awaiting_keys",
         ] {
             assert_eq!(
                 admit_named_group_members(&durable(), label).unwrap(),
@@ -2481,7 +2492,12 @@ mod tests {
             admit_named_group_members(&session(), "active").unwrap(),
             AccessLevel::Member(MemberState::Active)
         );
-        for label in ["pending", "not_member", "pending_authority_commit"] {
+        for label in [
+            "pending",
+            "not_member",
+            "pending_authority_commit",
+            "awaiting_keys",
+        ] {
             assert_refusal(
                 admit_named_group_members(&session(), label),
                 StatusCode::FORBIDDEN,

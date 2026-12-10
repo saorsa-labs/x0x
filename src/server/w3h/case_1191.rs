@@ -5,11 +5,15 @@
 //! 1. A creates a `private_secure` group. Every frame from A to J except
 //!    plane hello is dropped, so J's first join times out with no carry and
 //!    no local row. A's roster still seats J.
-//! 2. J redeems a fresh invite whose base already seats J. J reports
-//!    `active` and installs no TreeKEM group.
+//! 2. J redeems a fresh invite whose base already seats J. J installs no
+//!    TreeKEM group, so it reports `awaiting_keys` (`membership_state`,
+//!    `join_state` and `keys_state`) and its group store is 409, never
+//!    `active`.
 //! 3. Two arms then remove J. The timeout arm waits out the 130 s keyless
-//!    poll. The superseded arm removes J about 30 s after the redeem, so
-//!    the poll exits before its deadline.
+//!    poll: the keyless seat does not suppress the typed timeout, so the
+//!    stub ends `timed_out` (`welcome_undeliverable`) and the group
+//!    diagnostics keep both attempts' outcomes. The superseded arm removes
+//!    J about 30 s after the redeem, so the poll exits before its deadline.
 //! 4. The drop lifts. A removes J and the removal is delivered. A mints
 //!    another invite and J posts `POST /groups/join` on the same process.
 //! 5. A few seconds later, J must hold a TreeKEM group, report `active`,
@@ -140,6 +144,34 @@ async fn join_outcome(sim: &Sim, group: &str) -> Result<Option<String>> {
         .map(str::to_string))
 }
 
+async fn join_reason(sim: &Sim, group: &str) -> Result<Option<String>> {
+    let (_status, body) = sim
+        .request(
+            "J",
+            Method::GET,
+            &format!("/groups/{group}/join-status"),
+            None,
+        )
+        .await?;
+    Ok(body["last_join_outcome"]["reason"]
+        .as_str()
+        .map(str::to_string))
+}
+
+fn outcome_history(sim: &Sim, group: &str) -> Result<Vec<String>> {
+    let state = sim.state("J")?;
+    Ok(state
+        .groups_diagnostics
+        .join_outcome_history(group)
+        .into_iter()
+        .map(|record| format!("{}:{}", record.outcome, record.reason.unwrap_or_default()))
+        .collect())
+}
+
+fn seated_on_j(state: Option<&str>) -> bool {
+    matches!(state, Some("active" | "awaiting_keys"))
+}
+
 async fn has_treekem(sim: &Sim, group: &str) -> Result<bool> {
     Ok(sim
         .state("J")?
@@ -229,16 +261,27 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, leg: ExitLeg) -> Result<LegO
     let redeem_state = membership(sim, "J", &group).await?;
     let redeem_attempts = attempt_ids(sim, &group)?;
     let redeem_treekem = has_treekem(sim, &group).await?;
+    let (store_status, store_body) = sim
+        .request(
+            "J",
+            Method::POST,
+            &format!("/groups/{group}/stores"),
+            Some(json!({"name": "wiki"})),
+        )
+        .await?;
     receipt.evidence(
-        "the base-seated invite reports active, installs no TreeKEM group, and leaves an attempt",
+        "the base-seated invite reports awaiting_keys, installs no TreeKEM group, refuses the store, and leaves an attempt",
         redeem_status.is_success()
-            && redeem_body["join_state"].as_str() == Some("active")
-            && redeem_state.as_deref() == Some("active")
+            && redeem_body["join_state"].as_str() == Some("awaiting_keys")
+            && redeem_body["keys_state"].as_str() == Some("awaiting_keys")
+            && redeem_state.as_deref() == Some("awaiting_keys")
+            && store_status == StatusCode::CONFLICT
             && !redeem_treekem
             && !redeem_attempts.is_empty(),
         format!(
             "status={redeem_status} body={redeem_body} membership={redeem_state:?} \
-             attempts={redeem_attempts:?} treekem={redeem_treekem}"
+             store={store_status} {store_body} attempts={redeem_attempts:?} \
+             treekem={redeem_treekem}"
         ),
         at(sim),
     );
@@ -247,31 +290,43 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, leg: ExitLeg) -> Result<LegO
     let (wait_name, evidence_name) = match leg {
         ExitLeg::TimeoutFirst => (
             "keyless poll deadline",
-            "after the keyless poll deadline J is still active and still has no TreeKEM group",
+            "after the keyless poll deadline J's stub ends timed_out (welcome_undeliverable), still keyless, and diagnostics keep both outcomes",
         ),
         ExitLeg::Superseded => (
             "superseded-leg pause before the poll deadline",
-            "30s after the base-seated redeem J is still active, still keyless, and the attempt is still registered",
+            "30s after the base-seated redeem J is still awaiting_keys, still keyless, and the attempt is still registered",
         ),
     };
     sim.within(wait_name, wait + secs(10), async {
         tokio::time::sleep(wait).await;
     })
     .await?;
-    let still_active = membership(sim, "J", &group).await?;
+    let still_seated = membership(sim, "J", &group).await?;
     let still_keyless = !has_treekem(sim, &group).await?;
     let after_wait = attempt_ids(sim, &group)?;
+    let outcome = join_outcome(sim, &group).await?;
+    let reason = join_reason(sim, &group).await?;
+    let history = outcome_history(sim, &group)?;
     let wait_ok = match leg {
-        ExitLeg::TimeoutFirst => still_active.as_deref() == Some("active") && still_keyless,
+        ExitLeg::TimeoutFirst => {
+            still_seated.is_none()
+                && still_keyless
+                && outcome.as_deref() == Some("timed_out")
+                && reason.as_deref() == Some("welcome_undeliverable")
+                && history.len() >= 2
+        }
         ExitLeg::Superseded => {
-            still_active.as_deref() == Some("active") && still_keyless && !after_wait.is_empty()
+            still_seated.as_deref() == Some("awaiting_keys")
+                && still_keyless
+                && !after_wait.is_empty()
         }
     };
     receipt.evidence(
         evidence_name,
         wait_ok,
         format!(
-            "leg={} membership={still_active:?} treekem={} attempts={after_wait:?}",
+            "leg={} membership={still_seated:?} treekem={} attempts={after_wait:?} \
+             outcome={outcome:?} reason={reason:?} history={history:?}",
             leg.name(),
             !still_keyless
         ),
@@ -303,7 +358,7 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, leg: ExitLeg) -> Result<LegO
             let gone_on_j = membership(s, "J", &group)
                 .await
                 .ok()
-                .is_some_and(|state| state.as_deref() != Some("active"));
+                .is_some_and(|state| !seated_on_j(state.as_deref()));
             let gone_on_a = listed(s, "A", &group, &j).await.ok() == Some(false);
             gone_on_j && gone_on_a
         },
@@ -313,7 +368,7 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, leg: ExitLeg) -> Result<LegO
     let a_still = listed(sim, "A", &group, &j).await?;
     receipt.request_delivered(
         &format!("{}: J applied A's MemberRemoved", leg.name()),
-        j_after.as_deref() != Some("active") && !a_still,
+        !seated_on_j(j_after.as_deref()) && !a_still,
         format!("j_membership={j_after:?} a_lists_j={a_still}"),
         at(sim),
     );
