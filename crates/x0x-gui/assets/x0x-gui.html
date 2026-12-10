@@ -1219,11 +1219,13 @@ function navigate(view,data){
   // must drop the group's signed-public gossip subscription — mountSpace
   // only unsubscribes the PREVIOUS topic when another space is mounted.
   if(view!=='space'&&signedPublicTopic)wsUnsub(signedPublicTopic);
+  hideDetail();
   S.set('view',view);
   if(data)Object.entries(data).forEach(([k,v])=>S.set(k,v));
   renderView();
   updateSidebarActive();
-  document.getElementById('sidebar').classList.remove('open');
+  const sb=document.getElementById('sidebar');
+  if(sb)sb.classList.remove('open');
 }
 function navigateSpace(id,app){navigate('space',{spaceId:id,spaceApp:app||'chat'})}
 function navigateDm(agentId){navigate('dm',{dmTarget:agentId})}
@@ -1293,8 +1295,24 @@ function copyText(text){navigator.clipboard.writeText(text).then(()=>toast('Copi
 function fmtTime(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleString():'—'}
 function fmtDate(ts){return ts?new Date(typeof ts==='number'&&ts<1e12?ts*1000:ts).toLocaleDateString():'—'}
 function fmtUp(s){if(!s&&s!==0)return'—';const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return(h?h+'h ':'')+(m+'m')}
-function trustClass(t){return'trust trust-'+(t||'unknown').toLowerCase()}
-function trustHtml(t){const sym={Trusted:'&#10003;&#10003;',Known:'&#10003;',Unknown:'?',Blocked:'&#10007;'};return '<span class="'+trustClass(t)+'">'+(sym[t]||'?')+' '+(t||'Unknown')+'</span>'}
+function normalizeTrust(t){
+  const v=String(t||'').trim().toLowerCase();
+  return v||'unknown';
+}
+function formatTrust(t){
+  const labels={blocked:'Blocked',unknown:'Unknown',known:'Known',trusted:'Trusted'};
+  const k=normalizeTrust(t);
+  return labels[k]||(t?String(t).charAt(0).toUpperCase()+String(t).slice(1):'Unknown');
+}
+function isBlockedContact(c){return !!(c&&normalizeTrust(c.trust_level)==='blocked')}
+function spaceDisplayName(gid,groupRecord){
+  const detail=S.get('detailType')==='space'&&S.get('detailData')&&S.get('detailData').groupId===gid?S.get('detailData'):null;
+  const rec=groupRecord||(S.get('groups')||[]).find(x=>x&&x.group_id===gid)||detail;
+  const name=rec&&typeof rec.name==='string'?rec.name.trim():'';
+  return name||short(gid);
+}
+function trustClass(t){return'trust trust-'+normalizeTrust(t)}
+function trustHtml(t){const k=normalizeTrust(t);const sym={trusted:'&#10003;&#10003;',known:'&#10003;',unknown:'?',blocked:'&#10007;'};return '<span class="'+trustClass(k)+'">'+(sym[k]||'?')+' '+esc(formatTrust(t))+'</span>'}
 function policyHtml(p){if(!p)return'';const t=typeof p==='string'?p:p.type||'Signed';const c=t.toLowerCase();return '<span class="policy policy-'+c+'">'+(c==='encrypted'?'&#128274; ':'')+t+'</span>'}
 function presenceHtml(online){return '<span class="presence '+(online?'online':'offline')+'"></span>'}
 function apiError(r){return r?(r.error||r.message||r.reason||('HTTP '+(r._http_status||'?'))):'network error'}
@@ -1363,14 +1381,29 @@ const EMOJI_CATS={
 };
 
 function showDetail(type,data){
+  const prevType=S.get('detailType');
+  const prevData=S.get('detailData');
+  if(prevType==='thread'&&prevData&&prevData.topic&&(type!=='thread'||!data||data.topic!==prevData.topic)&&typeof wsUnsub==='function'){
+    wsUnsub(prevData.topic);
+  }
+  if(type!=='thread')S.set('threadId','');
   S.set('detailOpen',true);S.set('detailType',type);S.set('detailData',data);
-  document.getElementById('app').classList.add('detail-open');
+  const app=document.getElementById('app');
+  if(app)app.classList.add('detail-open');
   renderDetail();
 }
 function hideDetail(){
+  const prevType=S.get('detailType');
+  const prevData=S.get('detailData');
+  if(prevType==='thread'&&prevData&&prevData.topic&&typeof wsUnsub==='function')wsUnsub(prevData.topic);
   S.set('detailOpen',false);
-  document.getElementById('app').classList.remove('detail-open');
-  document.getElementById('detail-content').innerHTML='';
+  S.set('detailType','');
+  S.set('detailData',null);
+  S.set('threadId','');
+  const app=document.getElementById('app');
+  if(app)app.classList.remove('detail-open');
+  const content=document.getElementById('detail-content');
+  if(content)content.innerHTML='';
 }
 
 function toggleSection(id){
@@ -2205,7 +2238,7 @@ function renderSidebar(){
 
   // DMs — sort by last seen (most recent first), then by name when tied or unknown
   let dh='';
-  const sortedContacts=[...contacts].filter(c=>c.trust_level!=='Blocked').sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)||comparePeople(a,b)).slice(0,20);
+  const sortedContacts=[...contacts].filter(c=>!isBlockedContact(c)).sort((a,b)=>(b.last_seen||0)-(a.last_seen||0)||comparePeople(a,b)).slice(0,20);
   sortedContacts.forEach(c=>{
     const active=S.get('view')==='dm'&&dmt===c.agent_id;
     const unread=LS.get('unread_'+c.agent_id,0);
@@ -3181,7 +3214,8 @@ function appendChatMsg(container,m,spaceId){
   d.className='chat-msg'+(isDeleted?' deleted':'');
   if(msgId)d.id='msg-'+msgId;
   const trust=getContactTrust(m.sender_id);
-  const tclass=trust==='Trusted'?'trusted':trust==='Known'?'known':'unknown';
+  const tnorm=String(trust||'').trim().toLowerCase();
+  const tclass=tnorm==='trusted'?'trusted':tnorm==='known'?'known':'unknown';
   const tc=msgId?threadCache[msgId]:null;
   const isBroadcast=m.broadcast&&m.thread_root;
   const isOwn=m.own||(m.sender_id===S.get('agentId'));
@@ -3207,7 +3241,7 @@ function appendChatMsg(container,m,spaceId){
 
   d.innerHTML=`${actionsHtml}${quoteHtml}<div class="meta">
     <span class="who ${tclass}">${isOwn?'you':esc(m.sender_name||short(m.sender_id))}</span>
-    ${!isOwn&&trust?'<span class="trust trust-'+trust.toLowerCase()+'" style="font-size:8px;padding:0 4px">'+trust+'</span>':''}
+    ${!isOwn&&trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(typeof formatTrust==='function'?formatTrust(trust):trust)+'</span>':''}
     <span>${fmtTime(m.timestamp)}</span>
     ${isBroadcast?'<span style="font-size:10px;color:var(--tx3);margin-left:4px">replied in thread</span>':''}
   </div>
@@ -3544,12 +3578,12 @@ async function refreshFileRecipients(sid){
 }
 
 function fileRecipients(){
-  return (S.get('contacts')||[]).filter(c=>c.agent_id&&c.trust_level!=='Blocked');
+  return (S.get('contacts')||[]).filter(c=>c&&c.agent_id&&!isBlockedContact(c));
 }
 
 function fileRecipientLabel(c){
   const name=c.label||short(c.agent_id,12);
-  const trust=c.trust_level||'Unknown';
+  const trust=formatTrust(c.trust_level);
   return name+' · '+short(c.agent_id,12)+' · '+trust;
 }
 
@@ -4513,7 +4547,7 @@ function renderDm(){
   const target=S.get('dmTarget');
   const contact=(S.get('contacts')||[]).find(c=>c.agent_id===target);
   const name=contact?contact.label||short(target):short(target);
-  const trust=contact?contact.trust_level:'Unknown';
+  const trust=contact?formatTrust(contact.trust_level):'Unknown';
   const cats=Object.keys(EMOJI_CATS);
   return `<div class="row mb" style="justify-content:space-between">
     <div class="row"><h2 style="margin:0">${esc(name)}</h2> ${trustHtml(trust)}</div>
@@ -4632,8 +4666,8 @@ function renderPeopleList(){
   const el=document.getElementById('people-list');if(!el)return;
 
   // Split into active and blocked
-  const active=contacts.filter(c=>c.trust_level!=='Blocked');
-  const blocked=contacts.filter(c=>c.trust_level==='Blocked');
+  const active=contacts.filter(c=>!isBlockedContact(c));
+  const blocked=contacts.filter(c=>isBlockedContact(c));
 
   // Group active contacts by user_id if available
   const byUser={};const ungrouped=[];
@@ -4715,7 +4749,7 @@ async function importCard(){
   const link=inp.value.trim();if(!link)return;
   const r=await api('/agent/card/import',{method:'POST',body:JSON.stringify({card:link,trust_level:'known'})});
   if(r&&r.ok){
-    toast('Imported: '+(r.display_name||'agent')+' ('+r.trust_level+')','success');
+    toast('Imported: '+(r.display_name||'agent')+' ('+formatTrust(r.trust_level)+')','success');
     inp.value='';
     await pollContacts();renderPeopleList();renderSidebar();
   }else{toast('Import failed: '+(r&&r.error||'unknown'),'error')}
@@ -4723,7 +4757,7 @@ async function importCard(){
 
 function getContactTrust(agentId){
   const c=(S.get('contacts')||[]).find(x=>x.agent_id===agentId);
-  return c?c.trust_level:'Unknown';
+  return c?formatTrust(c.trust_level):'Unknown';
 }
 
 /* ═══════════════════════════════════════════════════════════════════
@@ -6108,7 +6142,8 @@ function renderThreadPanel(el,data){
   const spaceId=data.spaceId;
   const replies=threadReplies[threadId]||[];
   const trust=getContactTrust(parentMsg.sender_id);
-  const tclass=trust==='Trusted'?'trusted':trust==='Known'?'known':'unknown';
+  const tnorm=trust?normalizeTrust(trust):'unknown';
+  const tclass=tnorm==='trusted'?'trusted':tnorm==='known'?'known':'unknown';
   const isSignedPub=currentSpaceConfidentiality==='signed_public'&&S.get('spaceId')===spaceId;
   const chan=isSignedPub?'general':(S.get('channel')||'general');
   el.innerHTML=`<div class="thread-panel">
@@ -6119,7 +6154,7 @@ function renderThreadPanel(el,data){
     <div class="thread-parent">
       <div class="meta" style="font-size:11px;color:var(--tx3);margin-bottom:4px">
         <span class="who ${tclass}" style="font-weight:600">${esc(parentMsg.sender_name||short(parentMsg.sender_id))}</span>
-        ${trust?'<span class="trust trust-'+trust.toLowerCase()+'" style="font-size:8px;padding:0 4px">'+trust+'</span>':''}
+        ${trust?'<span class="trust trust-'+tnorm+'" style="font-size:8px;padding:0 4px">'+esc(formatTrust(trust))+'</span>':''}
         <span>${fmtTime(parentMsg.timestamp)}</span>
       </div>
       <div style="font-size:13px">${esc(parentMsg.text||'')}</div>
@@ -6135,7 +6170,7 @@ function renderThreadPanel(el,data){
   const repliesEl=document.getElementById('thread-replies');
   replies.forEach(r=>appendChatMsg(repliesEl,r,spaceId));
   if(repliesEl)repliesEl.scrollTop=repliesEl.scrollHeight;
-  setTimeout(()=>document.getElementById('thread-in').focus(),100);
+  setTimeout(()=>{if(S.get('detailOpen')&&S.get('detailType')==='thread'){const inp=document.getElementById('thread-in');if(inp)inp.focus()}},100);
 }
 
 async function sendThreadReply(){
@@ -6235,7 +6270,8 @@ function renderAgentDetail(el,data){
   const d=data.disc;
   const aid=data.agentId;
   const name=agentDisplayName(aid,c,d);
-  const trust=c?c.trust_level:'Unknown';
+  const trust=c?formatTrust(c.trust_level):'Unknown';
+  const trustNorm=normalizeTrust(trust);
   const idType=c?c.identity_type:'Unknown';
   el.innerHTML=`<div class="detail-header">
     <h3>${esc(name)}</h3>
@@ -6263,9 +6299,10 @@ function renderAgentDetail(el,data){
     <h3>Trust Level</h3>
     <div class="card mb">
       <div class="row" style="gap:4px">
-        ${['Blocked','Unknown','Known','Trusted'].map(t=>
-          `<button class="${t===trust?'pri':''}" style="flex:1;padding:4px;font-size:10px;${t===trust?'':'border-color:var(--bd)'}" onclick="setTrust('${aid}','${t}')">${t}</button>`
-        ).join('')}
+        ${['Blocked','Unknown','Known','Trusted'].map(t=>{
+          const active=normalizeTrust(t)===trustNorm;
+          return `<button class="${active?'pri':''}" style="flex:1;padding:4px;font-size:10px;${active?'':'border-color:var(--bd)'}" onclick="setTrust('${aid}','${t}')">${t}</button>`;
+        }).join('')}
       </div>
     </div>
     ${d?`<h3>Network</h3>
@@ -6958,7 +6995,7 @@ async function nagSealState(gid){
 }
 
 async function nagWithdrawState(gid){
-  if(!confirm('Permanently delete this space for all members? This cannot be undone and withdraws its public card.'))return;
+  if(!confirm('Permanently delete the space "'+spaceDisplayName(gid)+'" for all members? This cannot be undone and withdraws its public card.'))return;
   nagSetFeedback(`[data-nag-state="${gid}"] [data-k="state-feedback"]`,'Working…');
   const r=await api('/groups/'+gid+'/state/withdraw',{method:'POST'});
   if(r&&r.ok){nagSetFeedback(`[data-nag-state="${gid}"] [data-k="state-feedback"]`,'Group deleted — public card superseded.','ok');nagRenderAdmin(gid)}
@@ -6990,7 +7027,7 @@ async function nagAddMember(gid){
 }
 
 async function nagRemoveMember(gid,aid){
-  if(!confirm('Remove member '+nagShort(aid)+' from this space? They can be re-invited later.'))return;
+  if(!confirm('Remove member '+nagShort(aid)+' from the space "'+spaceDisplayName(gid)+'"? They can be re-invited later.'))return;
   nagMemberFeedback(gid,aid,'Working…');
   const r=await api('/groups/'+encSeg(gid)+'/members/'+encSeg(aid),{method:'DELETE'});
   if(r&&r.ok){nagMemberFeedback(gid,aid,'Removed.','ok');nagRenderAdmin(gid)}
@@ -7005,7 +7042,7 @@ async function nagSetRole(gid,aid,role){
 }
 
 async function nagBan(gid,aid){
-  if(!confirm('Ban '+nagShort(aid)+' from this space?'))return;
+  if(!confirm('Ban '+nagShort(aid)+' from the space "'+spaceDisplayName(gid)+'"?'))return;
   nagMemberFeedback(gid,aid,'Working…');
   const r=await api('/groups/'+encSeg(gid)+'/ban/'+encSeg(aid),{method:'POST'});
   if(r&&r.ok){nagMemberFeedback(gid,aid,'Banned.','ok');nagRenderAdmin(gid)}
@@ -7040,7 +7077,7 @@ async function nagApproveAllRequests(gid){
   if(!host)return;
   const ids=[...host.querySelectorAll('[data-nag-req-approve]')].map(b=>b.getAttribute('data-nag-req-approve')).filter(Boolean);
   if(!ids.length)return;
-  if(!confirm('Approve all '+ids.length+' pending join requests?'))return;
+  if(!confirm('Approve all '+ids.length+' pending join requests for the space "'+spaceDisplayName(gid)+'"?'))return;
   let approved=0,failed=0;
   for(const rid of ids){
     nagRequestFeedback(gid,rid,'Approving…');
@@ -7072,9 +7109,12 @@ function spaceOwnDisplayName(g,agentId){
 
 async function renderSpaceDetail(el,data){
   const g=await api('/groups/'+encSeg(data.groupId));
+  if(!S.get('detailOpen')||S.get('detailType')!=='space'||S.get('detailData')!==data)return;
   if(!g||!g.ok){el.innerHTML='<div class="detail-body" style="color:var(--tx3)">Space not found</div>';return}
+  if(g.name)data.name=g.name;
   if(g.membership_state==='pending_authority_commit'){
     const js=await api('/groups/'+encSeg(data.groupId)+'/join-status').catch(()=>null);
+    if(!S.get('detailOpen')||S.get('detailType')!=='space'||S.get('detailData')!==data)return;
     const cause=js&&js.pending_cause&&js.pending_cause.cause?('Cause: '+esc(js.pending_cause.cause)+(js.pending_cause.detail?' — '+esc(js.pending_cause.detail):'')):'';
     const outcome=js&&js.last_join_outcome&&js.last_join_outcome.outcome?('Last outcome: '+esc(js.last_join_outcome.outcome)+(js.last_join_outcome.reason?' ('+esc(js.last_join_outcome.reason)+')':'')):'';
     el.innerHTML=`<div class="detail-header"><h3>Waiting to join</h3><button class="detail-close" onclick="hideDetail()">&#10005;</button></div>
@@ -7082,7 +7122,7 @@ async function renderSpaceDetail(el,data){
         <p>Waiting for the group authority to confirm your membership.</p>
         ${cause?'<div class="card mb" style="font-size:11px;color:var(--am)">'+cause+'</div>':''}
         ${outcome?'<div class="card mb" style="font-size:11px">'+outcome+'</div>':''}
-        <div class="mt2"><button class="danger" onclick="if(confirm('Cancel and remove this pending space?'))leaveSpace('${escJs(data.groupId)}')">Cancel join</button></div>
+        <div class="mt2"><button class="danger" onclick="confirmCancelJoin('${escJs(data.groupId)}')">Cancel join</button></div>
       </div>`;
     return;
   }
@@ -7130,12 +7170,13 @@ async function renderSpaceDetail(el,data){
     <div id="nag-admin-${esc(data.groupId)}" class="mb">
       <div class="sub" style="font-size:11px;color:var(--tx3)">Loading admin controls…</div>
     </div>
-    <div class="mt2"><button class="danger" onclick="if(confirm('Leave this space?'))leaveSpace('${escJs(data.groupId)}')">Leave Space</button></div>
+    <div class="mt2"><button class="danger" onclick="confirmLeaveSpace('${escJs(data.groupId)}')">Leave Space</button></div>
   </div>`;
   nagRenderAdmin(data.groupId,g.policy);
 }
 
 async function genSpaceInvite(gid){
+  if(!confirm('Mint a single-use invite link for the space "'+spaceDisplayName(gid)+'"?'))return;
   const r=await api('/groups/'+gid+'/invite',{method:'POST',body:JSON.stringify({})});
   const el=document.getElementById('detail-invite');
   const meta=document.getElementById('detail-invite-meta');
@@ -7177,6 +7218,15 @@ async function setSpaceDisplayName(gid){
   if(!name)return;
   await api('/groups/'+gid+'/display-name',{method:'PUT',body:JSON.stringify({name})});
   toast('Display name set','success');
+}
+
+function confirmLeaveSpace(gid){
+  if(!confirm('Leave the space "'+spaceDisplayName(gid)+'"?'))return;
+  return leaveSpace(gid);
+}
+function confirmCancelJoin(gid){
+  if(!confirm('Cancel and remove the pending space "'+spaceDisplayName(gid)+'"?'))return;
+  return leaveSpace(gid);
 }
 
 async function leaveSpace(gid){
@@ -7544,25 +7594,32 @@ async function pollGroups(){
 
 // Track new machines for alerts
 let knownMachines=LS.get('known_machines',{});
+let checkNewMachinesInFlight=false;
 async function checkNewMachines(){
-  const contacts=S.get('contacts')||[];
-  for(const c of contacts){
-    if(c.trust_level==='Blocked')continue;
-    const m=await api('/contacts/'+c.agent_id+'/machines');
-    if(m&&m.machines){
-      const known=knownMachines[c.agent_id]||[];
-      m.machines.forEach(machine=>{
-        if(!known.includes(machine.machine_id)){
-          if(known.length>0){
-            toast((c.label||short(c.agent_id))+' seen on new machine: '+short(machine.machine_id,8),'warning');
+  if(checkNewMachinesInFlight)return;
+  checkNewMachinesInFlight=true;
+  try{
+    const contacts=S.get('contacts')||[];
+    for(const c of contacts){
+      if(isBlockedContact(c))continue;
+      const m=await api('/contacts/'+c.agent_id+'/machines');
+      if(m&&m.machines){
+        const known=knownMachines[c.agent_id]||[];
+        m.machines.forEach(machine=>{
+          if(!known.includes(machine.machine_id)){
+            if(known.length>0){
+              toast((c.label||short(c.agent_id))+' seen on new machine: '+short(machine.machine_id,8),'warning');
+            }
+            known.push(machine.machine_id);
           }
-          known.push(machine.machine_id);
-        }
-      });
-      knownMachines[c.agent_id]=known;
+        });
+        knownMachines[c.agent_id]=known;
+      }
     }
+    LS.set('known_machines',knownMachines);
+  }finally{
+    checkNewMachinesInFlight=false;
   }
-  LS.set('known_machines',knownMachines);
 }
 
 // Main polling loop
