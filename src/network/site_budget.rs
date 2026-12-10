@@ -3,9 +3,10 @@
 //! Co-located `Leaf` daemons share a single ISP uplink. This module maintains
 //! a local census (`N_site`) from kernel-released same-host flock lease files,
 //! `ant-quic` mDNS discoveries, directly connected `LocalNetwork`-scope peers,
-//! and bounded observed-public-IP corroboration (only when mDNS is not
-//! browsing). The census drives both the per-site upload divisor and the
-//! single-promoter-per-site MASQUE relay election with zero wire-format changes.
+//! and bounded observed-public-IP corroboration gated on mDNS health after a
+//! 60 s startup grace (`[network] site_observed_ip`). The census drives both
+//! the per-site upload divisor and the single-promoter-per-site MASQUE relay
+//! election with zero wire-format changes.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -21,8 +22,43 @@ use crate::network::{normalize_v4_mapped_addr, PeerOrigin};
 /// Subdirectory under `<x0x base dir>` holding per-daemon flock lease files.
 pub const SITE_LEASES_DIR_NAME: &str = "site-leases";
 
-/// Maximum site peer count contributed by secondary observed-public-IP matching.
+/// Maximum site peer count contributed by secondary observed-public-IP matching
+/// (includes self: `min(1 + distinct_direct_matching_peers, 4)`).
 pub const OBSERVED_IP_SITE_CAP: usize = 4;
+
+/// Number of 30 s census ticks after daemon/census start during which secondary
+/// observed-public-IP corroboration is suppressed (60 s startup grace).
+pub const OBSERVED_IP_GRACE_TICKS: u32 = 2;
+
+/// Policy for secondary observed-public-IP corroboration (`[network] site_observed_ip`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SiteObservedIpMode {
+    /// Active post-grace only when mDNS is not both browsing and advertising
+    /// (`!browsing || !advertising`).
+    #[default]
+    Auto,
+    /// Active post-grace regardless of mDNS flags (for silent multicast
+    /// blackholes such as AP isolation or split VLANs where mDNS binds cleanly
+    /// without delivering packets).
+    Always,
+    /// Never use observed-public-IP corroboration.
+    Off,
+}
+
+/// Parse `[network] site_observed_ip` (`"auto"`, `"always"`, or `"off"`).
+///
+/// # Errors
+/// Returns a human-readable validation error for unknown values.
+pub fn parse_site_observed_ip_mode(value: &str) -> Result<SiteObservedIpMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(SiteObservedIpMode::Auto),
+        "always" => Ok(SiteObservedIpMode::Always),
+        "off" => Ok(SiteObservedIpMode::Off),
+        _ => Err(format!(
+            "network.site_observed_ip: unsupported value '{value}' (expected \"auto\", \"always\", or \"off\")"
+        )),
+    }
+}
 
 /// Blocked reason reported in `participation.auto_promote_blocked_reason` when
 /// another co-located site peer holds a lower eligible `MachineId`.
@@ -192,15 +228,35 @@ fn parse_lease_promotable(text: &str) -> bool {
 
 /// Whether secondary observed-public-IP corroboration may raise `N_site`.
 ///
-/// Applies only when mDNS is not browsing (Neon rule). Widening to Fable's
-/// variant (`!mdns_browsing || mdns_zero_peer_ticks >= 2`) is a one-line
-/// change here.
+/// Re-evaluated on every 30 s tick (never latched). Applies only to `Leaf`
+/// daemons after the [`OBSERVED_IP_GRACE_TICKS`] (60 s) startup grace:
+/// - `Off` always returns `false`.
+/// - `Always` ignores the mDNS flags post-grace (still respects the 2-tick
+///   grace) for silent multicast blackholes such as AP isolation or split VLANs.
+/// - `Auto` enables corroboration only when `!browsing || !advertising`.
 #[must_use]
 pub const fn observed_ip_corroboration_enabled(
-    mdns_browsing: bool,
-    _mdns_zero_peer_ticks: u32,
+    mode: ParticipationMode,
+    browsing: bool,
+    advertising: bool,
+    ticks_since_start: u32,
+    knob: SiteObservedIpMode,
 ) -> bool {
-    !mdns_browsing
+    if !matches!(mode, ParticipationMode::Leaf) {
+        return false;
+    }
+    if ticks_since_start < OBSERVED_IP_GRACE_TICKS {
+        return false;
+    }
+    // Loopback-only endpoints skip mDNS entirely (browsing == false && advertising == false);
+    // harmless because observed-IP matching requires globally routable non-CGNAT IPs on both sides.
+    // ant-quic does not yet clear these flags on post-startup runtime exit (saorsa-labs/ant-quic#440);
+    // operators affected by that or silent multicast blackholes can set site_observed_ip = "always".
+    match knob {
+        SiteObservedIpMode::Off => false,
+        SiteObservedIpMode::Always => true,
+        SiteObservedIpMode::Auto => !browsing || !advertising,
+    }
 }
 
 /// Normalize v4-mapped IPv6 (`::ffff:a.b.c.d`) to plain IPv4.
@@ -267,11 +323,14 @@ impl From<&PeerOrigin> for SitePeerOrigin {
 /// Pure inputs for [`collect_site_peers`].
 #[derive(Debug)]
 pub struct SiteCensusInput<'a> {
+    pub mode: ParticipationMode,
     pub self_machine_id: [u8; 32],
     pub self_promotable: bool,
     pub host_leases: &'a [HostLeasePeer],
     pub mdns_browsing: bool,
-    pub mdns_zero_peer_ticks: u32,
+    pub mdns_advertising: bool,
+    pub ticks_since_start: u32,
+    pub site_observed_ip: SiteObservedIpMode,
     pub mdns_peer_ids: &'a [[u8; 32]],
     pub connected_origins: &'a [SitePeerOrigin],
     pub self_observed_addrs: &'a [SocketAddr],
@@ -337,7 +396,13 @@ pub fn collect_site_peers(input: &SiteCensusInput<'_>) -> SiteCensusSnapshot {
     let primary_peer_count = primary_peers.len().max(1);
 
     let mut observed_ip_peer_count = 0usize;
-    if observed_ip_corroboration_enabled(input.mdns_browsing, input.mdns_zero_peer_ticks) {
+    if observed_ip_corroboration_enabled(
+        input.mode,
+        input.mdns_browsing,
+        input.mdns_advertising,
+        input.ticks_since_start,
+        input.site_observed_ip,
+    ) {
         let self_public_ips: HashSet<IpAddr> = input
             .self_observed_addrs
             .iter()
@@ -599,11 +664,14 @@ mod tests {
         ];
 
         let snap = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: self_id,
             self_promotable: true,
             host_leases: &host_leases,
             mdns_browsing: true,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
             mdns_peer_ids: &mdns_peers,
             connected_origins: &origins,
             self_observed_addrs: &["93.184.216.34:5483".parse().expect("global")],
@@ -617,11 +685,100 @@ mod tests {
     }
 
     #[test]
-    fn observed_ip_corroboration_gates_on_mdns_browsing_excludes_cgnat_and_caps_at_four() {
+    fn parse_site_observed_ip_mode_accepts_known_values_and_rejects_unknown() {
+        assert_eq!(
+            parse_site_observed_ip_mode("auto").expect("auto"),
+            SiteObservedIpMode::Auto
+        );
+        assert_eq!(
+            parse_site_observed_ip_mode(" AUTO ").expect("AUTO"),
+            SiteObservedIpMode::Auto
+        );
+        assert_eq!(
+            parse_site_observed_ip_mode("always").expect("always"),
+            SiteObservedIpMode::Always
+        );
+        assert_eq!(
+            parse_site_observed_ip_mode("off").expect("off"),
+            SiteObservedIpMode::Off
+        );
+        let err = parse_site_observed_ip_mode("sometimes").unwrap_err();
+        assert!(
+            err.contains("site_observed_ip") && err.contains("sometimes"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn observed_ip_corroboration_enabled_truth_table() {
+        use ParticipationMode::{Full, Leaf};
+        use SiteObservedIpMode::{Always, Auto, Off};
+
+        let cases: &[(ParticipationMode, bool, bool, u32, SiteObservedIpMode, bool)] = &[
+            // Auto + healthy mDNS (both browsing and advertising) -> always false.
+            (Leaf, true, true, 0, Auto, false),
+            (Leaf, true, true, 1, Auto, false),
+            (Leaf, true, true, 2, Auto, false),
+            (Leaf, true, true, 10, Auto, false),
+            // Auto + !browsing -> false during 2-tick grace, true after grace.
+            (Leaf, false, true, 0, Auto, false),
+            (Leaf, false, true, 1, Auto, false),
+            (Leaf, false, true, 2, Auto, true),
+            (Leaf, false, true, 5, Auto, true),
+            // Auto + !advertising -> false during 2-tick grace, true after grace.
+            (Leaf, true, false, 0, Auto, false),
+            (Leaf, true, false, 1, Auto, false),
+            (Leaf, true, false, 2, Auto, true),
+            (Leaf, true, false, 5, Auto, true),
+            // Auto + neither (e.g. mDNS failed or loopback-only) -> false during grace, true after.
+            (Leaf, false, false, 0, Auto, false),
+            (Leaf, false, false, 1, Auto, false),
+            (Leaf, false, false, 2, Auto, true),
+            // Always ignores mDNS flags, still respects the 2-tick startup grace.
+            (Leaf, true, true, 0, Always, false),
+            (Leaf, true, true, 1, Always, false),
+            (Leaf, true, true, 2, Always, true),
+            (Leaf, false, true, 1, Always, false),
+            (Leaf, false, true, 2, Always, true),
+            (Leaf, true, false, 2, Always, true),
+            (Leaf, false, false, 2, Always, true),
+            // Off -> always false.
+            (Leaf, true, true, 2, Off, false),
+            (Leaf, false, true, 2, Off, false),
+            (Leaf, true, false, 2, Off, false),
+            (Leaf, false, false, 0, Off, false),
+            (Leaf, false, false, 10, Off, false),
+            // Full mode -> always false regardless of flags, ticks, or knob.
+            (Full, false, false, 2, Auto, false),
+            (Full, true, true, 2, Always, false),
+            (Full, false, false, 10, Always, false),
+            (Full, false, false, 10, Off, false),
+        ];
+
+        for &(mode, browsing, advertising, ticks, knob, expected) in cases {
+            assert_eq!(
+                observed_ip_corroboration_enabled(mode, browsing, advertising, ticks, knob),
+                expected,
+                "mode={mode:?} browsing={browsing} advertising={advertising} ticks={ticks} knob={knob:?}"
+            );
+        }
+
+        // Re-evaluated each tick (not latched): recovering both flags disables it immediately.
+        assert!(observed_ip_corroboration_enabled(
+            Leaf, false, true, 2, Auto
+        ));
+        assert!(!observed_ip_corroboration_enabled(
+            Leaf, true, true, 3, Auto
+        ));
+    }
+
+    #[test]
+    fn observed_ip_corroboration_respects_grace_knobs_cgnat_v4_mapped_cap_and_no_summing() {
         let self_id = machine(0x10);
         let global_ip: SocketAddr = "93.184.216.34:5483".parse().expect("global");
         let v4_mapped_global: SocketAddr = "[::ffff:93.184.216.34]:5484".parse().expect("mapped");
         let cgnat_ip: SocketAddr = "100.64.10.20:5483".parse().expect("cgnat");
+        let lan_ip: SocketAddr = "192.168.1.50:5483".parse().expect("lan");
         let other_global: SocketAddr = "1.1.1.1:5483".parse().expect("other");
 
         let mut origins: Vec<SitePeerOrigin> = (1u8..=8)
@@ -642,64 +799,148 @@ mod tests {
             direct: true,
         });
 
-        // Neon rule: when mDNS is browsing, observed IP is NOT applied even after zero-peer ticks.
-        let while_browsing = collect_site_peers(&SiteCensusInput {
+        // Auto + healthy mDNS (browsing && advertising): observed IP is NOT applied.
+        let healthy = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: self_id,
             self_promotable: true,
             host_leases: &[],
             mdns_browsing: true,
-            mdns_zero_peer_ticks: 5,
+            mdns_advertising: true,
+            ticks_since_start: 5,
+            site_observed_ip: SiteObservedIpMode::Auto,
             mdns_peer_ids: &[],
             connected_origins: &origins,
             self_observed_addrs: &[global_ip],
         });
-        assert!(!observed_ip_corroboration_enabled(true, 5));
-        assert_eq!(while_browsing.site_peer_count, 1);
-        assert_eq!(while_browsing.observed_ip_peer_count, 0);
-        assert!(!while_browsing.observed_ip_applied);
+        assert_eq!(healthy.site_peer_count, 1);
+        assert_eq!(healthy.observed_ip_peer_count, 0);
+        assert!(!healthy.observed_ip_applied);
 
-        // When mDNS is not browsing, direct matching global peers count up to cap 4.
-        let mdns_off = collect_site_peers(&SiteCensusInput {
+        // During 2-tick startup grace, even !browsing (Auto) and Always do not apply.
+        for (browsing, advertising, knob) in [
+            (false, true, SiteObservedIpMode::Auto),
+            (true, true, SiteObservedIpMode::Always),
+        ] {
+            let in_grace = collect_site_peers(&SiteCensusInput {
+                mode: ParticipationMode::Leaf,
+                self_machine_id: self_id,
+                self_promotable: true,
+                host_leases: &[],
+                mdns_browsing: browsing,
+                mdns_advertising: advertising,
+                ticks_since_start: 1,
+                site_observed_ip: knob,
+                mdns_peer_ids: &[],
+                connected_origins: &origins,
+                self_observed_addrs: &[global_ip],
+            });
+            assert_eq!(in_grace.observed_ip_peer_count, 0);
+            assert_eq!(in_grace.site_peer_count, 1);
+            assert!(!in_grace.observed_ip_applied);
+        }
+
+        // Post-grace with !advertising (Auto) or Always (silent multicast blackhole): cap 4 includes self.
+        for (browsing, advertising, knob) in [
+            (false, true, SiteObservedIpMode::Auto),
+            (true, false, SiteObservedIpMode::Auto),
+            (true, true, SiteObservedIpMode::Always),
+        ] {
+            let active = collect_site_peers(&SiteCensusInput {
+                mode: ParticipationMode::Leaf,
+                self_machine_id: self_id,
+                self_promotable: true,
+                host_leases: &[],
+                mdns_browsing: browsing,
+                mdns_advertising: advertising,
+                ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+                site_observed_ip: knob,
+                mdns_peer_ids: &[],
+                connected_origins: &origins,
+                self_observed_addrs: &[global_ip],
+            });
+            assert_eq!(active.primary_peer_count, 1);
+            assert_eq!(active.observed_ip_peer_count, OBSERVED_IP_SITE_CAP);
+            assert_eq!(active.site_peer_count, OBSERVED_IP_SITE_CAP);
+            assert!(active.observed_ip_applied);
+        }
+
+        // Off never applies even post-grace with both mDNS flags false.
+        let off = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: self_id,
             self_promotable: true,
             host_leases: &[],
             mdns_browsing: false,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: false,
+            ticks_since_start: 10,
+            site_observed_ip: SiteObservedIpMode::Off,
             mdns_peer_ids: &[],
             connected_origins: &origins,
             self_observed_addrs: &[global_ip],
         });
-        assert!(observed_ip_corroboration_enabled(false, 0));
-        assert_eq!(mdns_off.primary_peer_count, 1);
-        assert_eq!(mdns_off.observed_ip_peer_count, OBSERVED_IP_SITE_CAP);
-        assert_eq!(mdns_off.site_peer_count, OBSERVED_IP_SITE_CAP);
-        assert!(mdns_off.observed_ip_applied);
+        assert_eq!(off.observed_ip_peer_count, 0);
+        assert_eq!(off.site_peer_count, 1);
 
-        // Relayed-only peers never trigger observed-IP corroboration.
-        let relayed_only = collect_site_peers(&SiteCensusInput {
+        // IPv4-mapped IPv6 canonicalisation works on BOTH own observed addr and peer remote_addr.
+        let v4_mapped_self = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: self_id,
             self_promotable: true,
             host_leases: &[],
             mdns_browsing: false,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
             mdns_peer_ids: &[],
             connected_origins: &[SitePeerOrigin {
                 machine_id: machine(0x21),
                 remote_addr: Some(global_ip),
-                direct: false,
+                direct: true,
             }],
-            self_observed_addrs: &[global_ip],
+            self_observed_addrs: &[v4_mapped_global],
         });
-        assert_eq!(relayed_only.site_peer_count, 1);
-        assert_eq!(relayed_only.observed_ip_peer_count, 0);
+        assert_eq!(v4_mapped_self.observed_ip_peer_count, 2);
+        assert_eq!(v4_mapped_self.site_peer_count, 2);
 
-        // CGNAT 100.64/10 and non-global addresses are always excluded.
-        let cgnat_only = collect_site_peers(&SiteCensusInput {
+        // Relayed-only peers and self-only matches never trigger observed-IP corroboration.
+        let relayed_or_self = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: self_id,
             self_promotable: true,
             host_leases: &[],
             mdns_browsing: false,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: false,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Always,
+            mdns_peer_ids: &[],
+            connected_origins: &[
+                SitePeerOrigin {
+                    machine_id: machine(0x21),
+                    remote_addr: Some(global_ip),
+                    direct: false,
+                },
+                SitePeerOrigin {
+                    machine_id: self_id,
+                    remote_addr: Some(global_ip),
+                    direct: true,
+                },
+            ],
+            self_observed_addrs: &[global_ip],
+        });
+        assert_eq!(relayed_or_self.site_peer_count, 1);
+        assert_eq!(relayed_or_self.observed_ip_peer_count, 0);
+
+        // CGNAT 100.64/10 and non-global addresses are excluded on BOTH sides.
+        let cgnat_and_non_global = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: self_id,
+            self_promotable: true,
+            host_leases: &[],
+            mdns_browsing: false,
+            mdns_advertising: false,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Always,
             mdns_peer_ids: &[],
             connected_origins: &[
                 SitePeerOrigin {
@@ -712,16 +953,90 @@ mod tests {
                     remote_addr: Some("[::ffff:100.127.255.254]:5483".parse().expect("cgnat6")),
                     direct: true,
                 },
+                SitePeerOrigin {
+                    machine_id: machine(0x24),
+                    remote_addr: Some(lan_ip),
+                    direct: true,
+                },
             ],
             self_observed_addrs: &[
                 cgnat_ip,
                 "[::ffff:100.127.255.254]:5483".parse().expect("cgnat6"),
+                lan_ip,
             ],
         });
         assert!(!is_eligible_observed_public_ip(cgnat_ip.ip()));
         assert!(!is_local_network_ip(cgnat_ip.ip()));
-        assert_eq!(cgnat_only.site_peer_count, 1);
-        assert_eq!(cgnat_only.observed_ip_peer_count, 0);
+        assert!(!is_eligible_observed_public_ip(lan_ip.ip()));
+        assert_eq!(cgnat_and_non_global.observed_ip_peer_count, 0);
+
+        // N_site = max(primary_union, N_obs) — NO summing of N_obs with the primary union.
+        let no_sum = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: self_id,
+            self_promotable: true,
+            host_leases: &[HostLeasePeer {
+                machine_id: machine(0x05),
+                promotable: true,
+            }],
+            mdns_browsing: false,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
+            mdns_peer_ids: &[],
+            connected_origins: &[
+                SitePeerOrigin {
+                    machine_id: machine(0x31),
+                    remote_addr: Some(global_ip),
+                    direct: true,
+                },
+                SitePeerOrigin {
+                    machine_id: machine(0x32),
+                    remote_addr: Some(global_ip),
+                    direct: true,
+                },
+            ],
+            self_observed_addrs: &[global_ip],
+        });
+        assert_eq!(no_sum.primary_peer_count, 2);
+        assert_eq!(no_sum.observed_ip_peer_count, 3);
+        assert_eq!(no_sum.site_peer_count, 3);
+        assert!(no_sum.observed_ip_applied);
+
+        let primary_wins = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: self_id,
+            self_promotable: true,
+            host_leases: &[
+                HostLeasePeer {
+                    machine_id: machine(0x05),
+                    promotable: true,
+                },
+                HostLeasePeer {
+                    machine_id: machine(0x06),
+                    promotable: true,
+                },
+                HostLeasePeer {
+                    machine_id: machine(0x07),
+                    promotable: true,
+                },
+            ],
+            mdns_browsing: false,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
+            mdns_peer_ids: &[],
+            connected_origins: &[SitePeerOrigin {
+                machine_id: machine(0x31),
+                remote_addr: Some(global_ip),
+                direct: true,
+            }],
+            self_observed_addrs: &[global_ip],
+        });
+        assert_eq!(primary_wins.primary_peer_count, 4);
+        assert_eq!(primary_wins.observed_ip_peer_count, 2);
+        assert_eq!(primary_wins.site_peer_count, 4);
+        assert!(!primary_wins.observed_ip_applied);
     }
 
     #[test]
@@ -741,6 +1056,7 @@ mod tests {
         // A non-promotable same-host peer with a lower MachineId counts in N_site
         // without stealing the promoter slot from an eligible peer.
         let snap_b = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: id_b,
             self_promotable: true,
             host_leases: &[
@@ -754,7 +1070,9 @@ mod tests {
                 },
             ],
             mdns_browsing: true,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
             mdns_peer_ids: &[],
             connected_origins: &[],
             self_observed_addrs: &[],
@@ -762,14 +1080,17 @@ mod tests {
         assert_eq!(snap_b.site_peer_count, 3);
         assert!(snap_b.site_promoter_elected);
 
-        // Observed-IP peers alone do not suppress single-promoter election.
+        // Observed-IP peers never suppress single-promoter election (even under Always).
         let global: SocketAddr = "93.184.216.34:5483".parse().expect("global");
         let snap_obs = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
             self_machine_id: id_b,
             self_promotable: true,
             host_leases: &[],
             mdns_browsing: false,
-            mdns_zero_peer_ticks: 0,
+            mdns_advertising: false,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Always,
             mdns_peer_ids: &[],
             connected_origins: &[SitePeerOrigin {
                 machine_id: id_a,

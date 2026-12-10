@@ -684,7 +684,12 @@ per-site sharing configured by `[network] site_max_upload_mbps` (default
 `8.0` Mbps on Leaf, `0.0` disables; live-updated every 30 s to
 `min(node_cap, max(site_max / N_site, 1.0))`, never lowering an explicit
 `max_upload_mbps` and leaving Full untouched; reported via additive
-`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`).
+`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`) and
+`[network] site_observed_ip` (`"auto"` | `"always"` | `"off"`, default
+`"auto"`, controlling post-grace secondary observed-IP corroboration:
+`"auto"` activates only when `!browsing || !advertising` after a 2-tick / 60 s
+startup grace, `"always"` ignores mDNS flags post-grace for silent multicast
+blackholes such as AP isolation or split VLANs, and `"off"` disables it).
 Outbound frames are divided into four classes: `never_wait` (membership,
 revocation carriers, and group-control commits — never waits, still
 counted), `brief_wait` (own direct messages and own publishes — bounded
@@ -1807,7 +1812,7 @@ or an illegal placement; `501` ceremony disabled.
   decimal places).
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
-`site_max_upload_mbps`, `relay_forward_mode`, `auto_migrate`,
+`site_max_upload_mbps`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
 `standby_relay_failover`, `nat64_synthesis`, and `keep_alive_policy`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
 [docs/skill/operations.md](skill/operations.md).

@@ -784,10 +784,12 @@ async fn serve_with_options_inner(
         participation.mode,
     );
     let site_max_upload_mbps = config.network.resolved_site_max_upload_mbps();
+    let site_observed_ip = config.network.resolved_site_observed_ip();
     tracing::info!(
         max_upload_mbps = ?max_upload_mbps,
         explicit = config.network.max_upload_mbps.is_some(),
         site_max_upload_mbps = ?site_max_upload_mbps,
+        site_observed_ip = ?site_observed_ip,
         "resolved upload cap"
     );
     let relay_forward_mode = config.network.resolved_relay_forward_mode();
@@ -2457,10 +2459,12 @@ async fn serve_with_options_inner(
 
     {
         let auto_promote_enabled = config.network.auto_promote_public;
-        let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
+        let participation_mode = participation.mode;
+        let static_backbone = participation_mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
         let resolved_site_max = site_max_upload_mbps;
+        let resolved_site_observed_ip = site_observed_ip;
         let leases_dir = site_leases_dir.clone();
         let loopback_env = std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").ok();
         let interval_env = std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS").ok();
@@ -2489,20 +2493,22 @@ async fn serve_with_options_inner(
             }
             let mut tracker =
                 x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
-            let mut mdns_zero_peer_ticks: u32 = 0;
+            let mut ticks_since_start: u32 = 0;
 
-            let mut run_site_census = |ns: Option<&ant_quic::NodeStatus>,
-                                       mdns: Option<ant_quic::mdns::MdnsSnapshot>,
-                                       origins: Vec<x0x::network::site_budget::SitePeerOrigin>,
-                                       network: &x0x::network::NetworkNode,
-                                       pubsub: &x0x::gossip::PubSubManager| {
+            let run_site_census = |ns: Option<&ant_quic::NodeStatus>,
+                                   mdns: Option<ant_quic::mdns::MdnsSnapshot>,
+                                   origins: Vec<x0x::network::site_budget::SitePeerOrigin>,
+                                   ticks_since_start: u32,
+                                   network: &x0x::network::NetworkNode,
+                                   pubsub: &x0x::gossip::PubSubManager| {
                 let host_leases =
                     x0x::network::site_budget::scan_host_lease_peers(&leases_dir, self_machine_id);
-                let (mdns_browsing, mdns_peer_ids) = mdns.as_ref().map_or_else(
-                    || (false, Vec::new()),
+                let (mdns_browsing, mdns_advertising, mdns_peer_ids) = mdns.as_ref().map_or_else(
+                    || (false, false, Vec::new()),
                     |snap| {
                         (
                             snap.browsing,
+                            snap.advertising,
                             x0x::network::site_budget::mdns_discovered_peer_ids(snap),
                         )
                     },
@@ -2510,24 +2516,22 @@ async fn serve_with_options_inner(
                 let observed_addrs: &[SocketAddr] = ns.map_or(&[], |s| s.external_addrs.as_slice());
                 let census = x0x::network::site_budget::collect_site_peers(
                     &x0x::network::site_budget::SiteCensusInput {
+                        mode: participation_mode,
                         self_machine_id,
                         self_promotable,
                         host_leases: &host_leases,
                         mdns_browsing,
-                        mdns_zero_peer_ticks,
+                        mdns_advertising,
+                        ticks_since_start,
+                        site_observed_ip: resolved_site_observed_ip,
                         mdns_peer_ids: &mdns_peer_ids,
                         connected_origins: &origins,
                         self_observed_addrs: observed_addrs,
                     },
                 );
-                if mdns_browsing && mdns_peer_ids.is_empty() {
-                    mdns_zero_peer_ticks = mdns_zero_peer_ticks.saturating_add(1);
-                } else {
-                    mdns_zero_peer_ticks = 0;
-                }
                 let plan = x0x::network::site_budget::resolve_site_effective_mbps(
                     explicit_upload_mbps,
-                    x0x::gossip::ParticipationMode::Leaf,
+                    participation_mode,
                     resolved_site_max,
                     census.site_peer_count,
                 );
@@ -2555,7 +2559,7 @@ async fn serve_with_options_inner(
                     .iter()
                     .map(Into::into)
                     .collect();
-                let _ = run_site_census(ns.as_ref(), mdns, origins, network, &pubsub);
+                let _ = run_site_census(ns.as_ref(), mdns, origins, ticks_since_start, network, &pubsub);
             }
 
             let mut ticker = tokio::time::interval(auto_promote_interval);
@@ -2565,6 +2569,7 @@ async fn serve_with_options_inner(
                     _ = shutdown_rx.changed() => break,
                     _ = ticker.tick() => {}
                 }
+                ticks_since_start = ticks_since_start.saturating_add(1);
                 let Some(pubsub) = promote_state.agent.pubsub() else {
                     continue;
                 };
@@ -2579,7 +2584,8 @@ async fn serve_with_options_inner(
                     .iter()
                     .map(Into::into)
                     .collect();
-                let census = run_site_census(ns.as_ref(), mdns, origins, network, &pubsub);
+                let census =
+                    run_site_census(ns.as_ref(), mdns, origins, ticks_since_start, network, &pubsub);
                 if !auto_promote_enabled {
                     continue;
                 }
