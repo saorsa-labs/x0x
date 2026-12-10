@@ -176,8 +176,11 @@ just a0-baseline
 
 Auto-promotion on loopback (`127.0.0.1`) is enabled only when a daemon binds a
 loopback address and `X0X_TEST_AUTO_PROMOTE_LOOPBACK=1` is set in the
-environment; production runs are unaffected (and require 30 consecutive 30 s
-checks, 15 min). Under D5 (#2310) and #2366, auto-promoted nodes stay in
-`mode = leaf` with `reason = auto_promoted_relay` (`auto_promoted = true`),
-enforce a `256/512 KiB/s` `shed_normal` egress budget by default, and serve
-bounded relay only.
+environment; `X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS` is honoured only under that
+same loopback opt-in (harness runs with `warmup_secs < 960` set a 1 s loopback
+tick), so non-loopback runs on production, testnet, ephemeral, and private
+networks always enforce 30 consecutive 30 s checks (15 min). Under D5 (#2310)
+and #2366, auto-promoted nodes stay in `mode = leaf` with
+`reason = auto_promoted_relay` (`auto_promoted = true`), enforce a
+`256/512 KiB/s` `shed_normal` egress budget by default, and serve bounded relay
+only.
