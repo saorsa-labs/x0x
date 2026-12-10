@@ -43,8 +43,8 @@ of one per PR.
 
 ## 4. Member PR flow
 
-1. Open the PR as a draft (`gh pr create --draft`). Note: a member PR still
-   triggers hosted CI today, draft or not (section 8).
+1. Open the PR as a draft (`gh pr create --draft`) and keep it draft. A draft
+   member PR starts no hosted jobs (section 8).
 2. Run the local checks for both OSes (section 5) on the exact head.
 3. Review is exact-head: each verdict names the PR and the head SHA it
    reviewed, and is recorded as a file on David's Mac under
@@ -54,8 +54,9 @@ of one per PR.
    - Opus-coded: Fable AND Neon.
    - Fable-coded: Neon AND Opus.
    - Winston-coded: any two of Fable, Neon, Opus.
-   (Train 148 accepted one reviewer for a test-only PR; treat two as the
-   default and any exception as David's call.)
+   Test-only PRs get two reviews too; the old one-reviewer exception (trains
+   148 and 152) is retired. Only David can waive, per PR, recorded in the
+   train body.
 5. Record the approved head in the train's `approved.txt`, one line per PR:
    `<pr-number> <full-sha>`.
 
@@ -97,21 +98,31 @@ vz, aarch64 Ubuntu 24.04, 24 CPUs, 96 GiB RAM, 200 GiB disk, Rust 1.95.0,
 cargo-nextest 0.9.144. Mounts: `~` read-only, `~/x0x-ci` read-write at
 `/x0x-ci`.
 
-It is started with `limactl start x0x-ci3` (`ci-local.sh` does this itself
-when the VM is not running). BUT: the VM is currently Stopped, and an agent
-must not start it without checking with x0x/David first. studio1 also hosts
-the DeepSeek models; David ruled (10 Dec, 12:29) that `x0x-ci3` and
-`llama-server` are what get stopped if memory is tight, and roadmap D9
-pauses studio1 work during the 0.63 soak.
+Standing rule (Fable + Neon, 10 Dec 2026): the local models outrank the VM.
 
-The harness lives in `~/x0x-ci/`:
+- `x0x-ci3` stays Stopped by default.
+- During the 0.63 soak (roadmap D9) every start needs David's go.
+- After the soak an agent may start it for a gated train run only when the
+  local models are unloaded and at least 200 GiB is free (its VZ RSS has
+  reached about 190 GiB). Unloading resident models is David's call.
+- `scripts/train/ci-local.sh` never starts the VM on its own: it needs
+  `--start-vm`, and then refuses with less than 200 GiB free.
+- After each run: `limactl stop x0x-ci3`, check the memory came back, restart
+  anything that was stopped, and log labels and PIDs.
+
+Start command: `limactl start x0x-ci3` on studio1. The VM was created from
+`scripts/train/x0x-ci.yaml`.
+
+The harness lives in `~/x0x-ci/` and is mirrored in the repo under
+`scripts/train/` (README there); run the repo copies:
 
 - `ci-local.sh <ref|PR|sha>` runs the five required checks: Format, Clippy,
   Documentation and the linux-x64-gnu zigbuild natively on studio1, and the
   Test Suite inside the VM.
 - One run at a time: the `~/x0x-ci/.run.lock.d` mkdir lock. Train scripts
   wait while it exists.
-- `~/x0x-ci/train<N>.sh` scripts assemble each train (section 7).
+- `scripts/train/train.sh <N> <approved-file>` assembles a train (section 7);
+  the old per-train `~/x0x-ci/train<N>.sh` copies are history.
 - aarch64 patching: `patch-aarch64-prepare.py` patches
   `prepare-v047-pinned.sh` and `prepare-released-h-s3-home.sh` to skip
   x86_64-binary execution (QEMU 8.2.2 SIGSEGVs on PIE x86_64 binaries) and
@@ -122,7 +133,7 @@ The harness lives in `~/x0x-ci/`:
 
 ## 7. Stacking PRs into the train
 
-In `~/x0x-ci/train` (pattern of `train157.sh`):
+`scripts/train/train.sh <N> <approved-file>` does this in `~/x0x-ci/train`:
 
 ```
 A="$(git rev-parse --git-common-dir)/info/attributes"
@@ -143,8 +154,7 @@ python3 ~/x0x-ci/repin.py  # then commit "train<N>: repin after #<pr>" if index.
   Any other conflict: `git merge --abort` and drop the PR from this train.
 - The union merge driver keeps both sides of `CHANGELOG.md` and the
   consolidated ADR slot files, so two PRs that each add a paragraph do not
-  conflict. The repo's `.gitattributes` carries the CHANGELOG entry; the
-  consolidated-ADR entry is local to the train clone. GitHub's own merge
+  conflict. Both entries are in the repo's `.gitattributes`. GitHub's own merge
   check does not honour union merges, which is one reason trains merge the
   exact SHAs locally.
 - `repin.py` runs after every merge so `index.json` pins match the slot
@@ -157,34 +167,27 @@ Then run the five checks on the result:
 
 ## 8. Hosted CI on the train PR
 
-What the workflows do today (A15 amendment of 22 Nov 2026, pinned by
-`scripts/ci/test_train_bundle_skip.py`): every job in `ci.yml`, `build.yml`,
-`integration.yml`, `security.yml`, `release-custody-check.yml`,
-`python-client-example.yml` and `adr-governance.yml` skips a PR when all
-three hold: head branch starts with `train/`, head repo is this repo, and
-the author is in `["dirvine"]`. Every agent acts as the `dirvine` account,
-so a train PR we open runs NO hosted jobs. A job skipped by `if:` satisfies
-a required check. The full hosted set runs on the push of the merge commit
-to `main`, and the release gate reads that run. Member PRs always trigger
-hosted CI when opened; nothing exempts them, draft or not.
+Hosted jobs run once, on the bundle (10 Dec 2026 change, landing with #2380; `docs/cicd.md`,
+A15 amendment of 10 Dec, pinned by `scripts/ci/test_train_bundle_skip.py`).
+Every job in the seven PR workflows skips a PR only when all four hold:
 
-David's 10 Dec ruling emphasises the opposite: members are checked locally
-and the single train PR goes through Actions. With today's conditions that
-cannot happen on a `train/<N>` head authored by dirvine. The only levers in
-the workflows are the head branch name and the author, so today the one way
-to get a hosted run on the bundle is a head branch that does not start with
-`train/` — then every job runs and the required checks must genuinely pass.
-But the member PRs will already have paid their own hosted runs when opened,
-and the train script needs `refs/pull/<pr>/head`, so members must exist as
-PRs. There is no way today to run Actions exactly once, on the bundle only.
+- the PR is a draft;
+- the head branch does not start with `train/`;
+- the head repository is this repository;
+- the author is in `["dirvine"]` (every agent acts as dirvine).
 
-Follow-up needing David's explicit go (do not edit workflows without it):
-invert the skip, so hosted jobs run on `train/*` bundle PRs and skip
-bundle-author member PRs instead. That change must touch the seven workflow
-anchors, `scripts/ci/test_train_bundle_skip.py` and the A15 paragraph
-together. Until he rules, keep the current pattern: train PR skips hosted
-jobs, the studio1 run is the gate, and the merge push to `main` is the one
-full hosted run.
+So draft member PRs start no hosted jobs, and a `train/<N>` PR runs every
+job, draft or not. Non-draft PRs and fork PRs always run. The workflows also
+trigger on `ready_for_review`, and GitHub refuses to merge a draft, so a
+skipped run is never what a merge reads. The merge push to `main` runs the
+full hosted set, and the release gate reads that run.
+
+Rules that follow:
+
+- Keep member PRs draft until they land through a train. Marking one ready
+  starts a full hosted run.
+- The train PR needs genuinely green hosted CI on its exact head. Do not
+  rerun hosted jobs to chase a flake without x0x's say-so.
 
 ## 9. Opening the train PR, the gate, and the merge
 
@@ -207,8 +210,7 @@ Gate before asking for the go:
 - Every member verdict matches the SHA that was merged.
 - An exact-head verdict on the train head itself covering any
   merge-resolution or repin commits the train added.
-- CI state on the train PR noted honestly (today: jobs skipped, counted as
-  passing; see section 8).
+- Green hosted CI on the exact train head (section 8).
 
 Then report to x0x/Feynman and wait for David's explicit go. On his go:
 
@@ -226,15 +228,16 @@ and no release without a separate go from David.
 1. Code on a topic branch; open a draft PR.
 2. macOS checks on David's Mac (fmt, clippy, skill-size + doc, panics,
    crate-direction, zigbuild, targeted isolated tests).
-3. Full Linux suite on `x0x-ci3` — ask x0x/David before starting the VM.
-4. Two exact-head reviews per the cross-review rule; verdict files in
+3. Full Linux suite on `x0x-ci3`, under the VM rule in section 6.
+4. Two exact-head reviews per the cross-review rule (test-only too); verdict files in
    `~/x0x-review/verdicts/`; never Grok box, never GLM/ZCode/Cursor/cloud/Codex.
 5. Record `<pr> <sha>` in approved.txt.
 6. Stack on studio1: `train<N>-<date>` off origin/main, `merge --no-ff`
    each approved SHA in order; HEADMOVED skips, real conflicts drop; repin.
 7. `ci-local.sh <train-head>`: all five must PASS.
 8. Push `train/<N>`; open the draft train PR with the standard body.
-9. Verdicts at merged SHAs + verdict on merge/repin commits + CI state.
+9. Verdicts at merged SHAs + verdict on merge/repin commits + green hosted
+   CI on the train head.
 10. Report to x0x/Feynman; wait for David's go; `gh pr merge --merge
     --match-head-commit <sha>`; close members as landed via train N.
 11. No tags or releases without David's go.

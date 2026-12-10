@@ -30,7 +30,7 @@ Docs are in `docs/` (start with `docs/api-reference.md`); test detail is in
 - Changes land on `main` through release trains, not single PRs: locally
   checked PRs are bundled into one `train/<N>` PR. Read `docs/release-train.md`.
 - Local gate: macOS checks on David's Mac; the full Linux suite on the studio1
-  Lima VM `x0x-ci3` (currently stopped — ask before starting). Never build or
+  Lima VM `x0x-ci3` (stopped by default; see the VM rule in the doc). Never build or
   test Rust on the shared Grok box.
 - Two exact-head reviews per PR (cross-review rule in the doc), verdicts in
   `~/x0x-review/verdicts/`; nothing merges, tags or releases without David's go.
