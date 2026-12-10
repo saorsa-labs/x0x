@@ -886,8 +886,9 @@ async fn s8a_1150_rearm_rejects_stale_attempts_and_sends_no_volley() -> anyhow::
 
 /// WHY (ADR 0107 Validation, "disabling re-arm reproduces the keyless
 /// failure"): with the re-arm switched off, the same fixture takes the
-/// pre-S8 (a) path — the remnant is cleared, the base-seat shortcut reports
-/// the snapshot seat, and the authority's ORIGINAL add is stale at the base
+/// pre-S8 (a) path — the remnant is cleared, the base-seated install reports
+/// the snapshot seat as `awaiting_keys` (no local ratchet, so no
+/// shortcut), and the authority's ORIGINAL add is stale at the base
 /// revision, so its Welcome is never consumed and the device stays keyless
 /// (#1150).
 #[tokio::test]
@@ -900,8 +901,8 @@ async fn s8a_1150_disabling_rearm_reproduces_the_keyless_failure() -> anyhow::Re
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         join_state_of(&body),
-        "active",
-        "without re-arm the base-seat shortcut reports the snapshot seat: {body}"
+        "awaiting_keys",
+        "without re-arm the keyless snapshot seat reports awaiting_keys: {body}"
     );
     let new_attempt = new_attempt.expect("the ordinary path registered an attempt");
     let from = remnant_revision(&s.j2, &s.group_key).await;
@@ -913,7 +914,7 @@ async fn s8a_1150_disabling_rearm_reproduces_the_keyless_failure() -> anyhow::Re
     assert!(serve_welcome(&s.authority, &s.j2, &s.stable, &welcome_id).await);
     let served = with_pulled_welcome(&s.authority, &s.j2, &s.stable, served).await;
     deliver(&s.j2, &s.authority_id, served, &new_attempt).await;
-    assert_eq!(local_state(&s.j2, &s.group_key).await, "active");
+    assert_eq!(local_state(&s.j2, &s.group_key).await, "awaiting_keys");
     assert!(
         !keyed(&s.j2, &s.group_key).await,
         "#1150: the original add is stale at the base revision; the device stays keyless"

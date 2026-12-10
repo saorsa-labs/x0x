@@ -4451,18 +4451,15 @@ async fn end_on_welcome_loss(
         &local,
     )
     .await;
-    state
-        .last_join_outcomes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            group_key.to_string(),
-            super::LastJoinOutcome {
-                outcome: "timed_out",
-                reason: Some(super::JOIN_REARM_TIMEOUT_REASON),
-                finished_at_ms: now_ms(),
-            },
-        );
+    super::record_last_join_outcome(
+        state,
+        group_key,
+        super::LastJoinOutcome {
+            outcome: "timed_out",
+            reason: Some(super::JOIN_REARM_TIMEOUT_REASON),
+            finished_at_ms: now_ms(),
+        },
+    );
     tracing::warn!(group_id = %LogHexId::group(group_key), "ADR 0109 S3: the sealer's staged Welcome is gone after readmission; the join attempt ends timed_out (rearm_original_result_unavailable), readmission_required (base_beyond_retention)");
     true
 }
@@ -4473,7 +4470,7 @@ async fn end_on_welcome_loss(
 /// plane an Active seat alone is not keys: the tree comes only from the
 /// node's Welcome. An unknown plane has no other keys.
 async fn holds_keys(state: &AppState, group_key: &str, info: &GroupInfo) -> bool {
-    if state.treekem_groups.read().await.contains_key(group_key) {
+    if super::holds_treekem_keys(state, group_key, info).await {
         return true;
     }
     info.secure_plane == x0x::mls::SecureGroupPlane::Gss
