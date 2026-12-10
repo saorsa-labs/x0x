@@ -41,6 +41,7 @@ fn render_request(ep: &x0x::api::EndpointDef) -> serde_json::Value {
                         CliExpose::JsonDoc => "json-doc".to_string(),
                         CliExpose::BoolValue => "bool-value".to_string(),
                         CliExpose::Ignored => "ignored".to_string(),
+                        CliExpose::ApiOnly => "api-only".to_string(),
                     };
                     serde_json::json!({
                         "name": f.name,
