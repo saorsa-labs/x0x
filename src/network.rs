@@ -1305,6 +1305,30 @@ pub struct NetworkConfig {
         with = "serde_keep_alive_policy"
     )]
     pub keep_alive_policy: ant_quic::KeepAlivePolicy,
+
+    /// Explicit operator opt-in to advertise relay/coordinator capability and
+    /// qualify as plausibly public without peer-verified global reachability
+    /// (`[network] force_advertise_public`, default `false`).
+    ///
+    /// Intended for manually port-forwarded hosts or operator-trusted edges
+    /// without forcing `Full` gossip participation.
+    #[serde(default)]
+    pub force_advertise_public: bool,
+}
+
+/// Whether a node qualifies as plausibly publicly reachable for relay/coordinator
+/// capability advertising and auto-promotion eligibility.
+///
+/// Returns `true` only when `status.direct_reachability_scope` is
+/// `Some(ant_quic::ReachabilityScope::Global)` or `explicit_opt_in` is `true`.
+/// `status.port_mapping_active` alone does not qualify because router port
+/// mappings succeed behind CGNAT without proving public reachability.
+#[must_use]
+pub fn is_plausibly_public(status: &ant_quic::NodeStatus, explicit_opt_in: bool) -> bool {
+    status
+        .direct_reachability_scope
+        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global))
+        || explicit_opt_in
 }
 
 /// Bounded community MASQUE relay quota sizing for auto-promoted public nodes.
@@ -1923,6 +1947,7 @@ impl Default for NetworkConfig {
             standby_relay_failover: default_standby_relay_failover(),
             nat64_synthesis: default_nat64_synthesis(),
             keep_alive_policy: default_keep_alive_policy(),
+            force_advertise_public: false,
         }
     }
 }
@@ -16445,6 +16470,7 @@ async fn test_mesh_connections_are_bidirectional() {
             standby_relay_failover: default_standby_relay_failover(),
             nat64_synthesis: default_nat64_synthesis(),
             keep_alive_policy: default_keep_alive_policy(),
+            force_advertise_public: false,
         };
 
         let node = NetworkNode::new(config, None, None).await.unwrap();
@@ -17831,6 +17857,44 @@ mod message_tests {
         );
         let err = parse_keep_alive_policy("BadValue").unwrap_err();
         assert!(err.contains("keep_alive_policy") && err.contains("BadValue"));
+    }
+
+    #[test]
+    fn force_advertise_public_defaults_false_and_round_trips() {
+        assert!(!NetworkConfig::default().force_advertise_public);
+        let from_empty: NetworkConfig = serde_json::from_str("{}").expect("empty JSON parses");
+        assert!(!from_empty.force_advertise_public);
+        let opted_in: NetworkConfig = serde_json::from_str(r#"{"force_advertise_public": true}"#)
+            .expect("opt-in JSON parses");
+        assert!(opted_in.force_advertise_public);
+    }
+
+    #[test]
+    fn is_plausibly_public_requires_global_scope_or_opt_in() {
+        let port_mapped_only = ant_quic::NodeStatus {
+            direct_reachability_scope: None,
+            port_mapping_active: true,
+            has_global_address: true,
+            ..ant_quic::NodeStatus::default()
+        };
+        assert!(!is_plausibly_public(&port_mapped_only, false));
+        assert!(is_plausibly_public(&port_mapped_only, true));
+
+        let local_only = ant_quic::NodeStatus {
+            direct_reachability_scope: Some(ant_quic::ReachabilityScope::LocalNetwork),
+            port_mapping_active: true,
+            can_receive_direct: true,
+            ..ant_quic::NodeStatus::default()
+        };
+        assert!(!is_plausibly_public(&local_only, false));
+        assert!(is_plausibly_public(&local_only, true));
+
+        let global = ant_quic::NodeStatus {
+            direct_reachability_scope: Some(ant_quic::ReachabilityScope::Global),
+            ..ant_quic::NodeStatus::default()
+        };
+        assert!(is_plausibly_public(&global, false));
+        assert!(is_plausibly_public(&global, true));
     }
 
     #[test]

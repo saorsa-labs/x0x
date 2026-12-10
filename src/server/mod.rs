@@ -811,6 +811,7 @@ async fn serve_with_options_inner(
         standby_relay_failover: config.network.standby_relay_failover,
         nat64_synthesis: config.network.nat64_synthesis,
         keep_alive_policy,
+        force_advertise_public: config.network.force_advertise_public,
     };
 
     let contacts_path = config.data_dir.join("contacts.json");
@@ -2418,6 +2419,7 @@ async fn serve_with_options_inner(
 
     {
         let auto_promote_enabled = config.network.auto_promote_public;
+        let force_advertise_public = config.network.force_advertise_public;
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
@@ -2467,11 +2469,9 @@ async fn serve_with_options_inner(
                 let Some(ns) = network.node_status().await else {
                     continue;
                 };
-                let is_global_direct = (ns.can_receive_direct
-                    && ns
-                        .direct_reachability_scope
-                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global)))
-                    || (loopback_auto_promote && ns.connected_peers > 0);
+                let is_global_direct =
+                    x0x::network::is_plausibly_public(&ns, force_advertise_public)
+                        || (loopback_auto_promote && ns.connected_peers > 0);
                 let transition = tracker.tick(is_global_direct);
                 if !pubsub
                     .apply_auto_promote_transition(
