@@ -6928,7 +6928,6 @@ struct SnapshotRoundPlan {
     target: [u8; 32],
     trigger: SnapshotTrigger,
     cohort: Vec<[u8; 32]>,
-    generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7230,7 +7229,6 @@ impl RevocationSnapshotGate {
                 target,
                 trigger,
                 cohort,
-                generation: current_generation,
             }),
             dropped_never_admitted,
             dropped_disconnected,
@@ -22976,6 +22974,13 @@ impl Agent {
                         target = %hex::encode(peer),
                         skipped_reason = "never_admitted",
                         "revocation snapshot: dropped peer never admitted to gossip plane"
+                    );
+                }
+                for peer in &poll.dropped_disconnected {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        skipped_reason = "disconnected",
+                        "revocation snapshot: dropped peer disconnected before snapshot"
                     );
                 }
                 for peer in &poll.skipped_cooldown {
