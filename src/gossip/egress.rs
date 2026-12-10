@@ -315,7 +315,7 @@ pub struct EgressBudgetWarning {
     pub threshold_secs: u64,
     /// Subscribed-topic egress, 60 s average, bytes per second.
     pub rate_bytes_per_sec_60s: f64,
-    /// Configured `leaf_egress_hard_bytes_per_sec`.
+    /// Active Leaf hard egress budget in bytes per second.
     pub hard_bytes_per_sec: u64,
     /// Effective byte policy (`observe_only` or `shed_normal`).
     pub byte_policy: String,

@@ -44,6 +44,12 @@ pub(crate) const MAX_LEAF_GOSSIP_FRAME_BYTES: usize = 4 * 1024 * 1024 - 1;
 
 const AUTO_PROMOTED_RELAY_REASON: &str = "auto_promoted_relay";
 
+/// Default Leaf egress soft threshold installed on auto-promotion (256 KiB/s).
+pub const AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC: u64 = 256 * 1024;
+
+/// Default Leaf egress hard threshold installed on auto-promotion (512 KiB/s).
+pub const AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC: u64 = 512 * 1024;
+
 const fn sg_content_bound_msg_id_policy(
     policy: ContentBoundMsgIdPolicy,
 ) -> SgContentBoundMsgIdPolicy {
@@ -73,6 +79,65 @@ fn effective_byte_policy(accepted: Option<LeafEgressConfig>) -> LeafBytePolicy {
     match accepted.map(|config| config.policy) {
         Some(BytePolicy::ShedNormal) => LeafBytePolicy::ShedNormal,
         Some(BytePolicy::ObserveOnly) | None => LeafBytePolicy::ObserveOnly,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PromotedEgressPlan {
+    config: LeafEgressConfig,
+    auto_promoted_budget: bool,
+    below_promoted_floor: bool,
+}
+
+fn auto_promoted_egress_plan(config: &GossipConfig) -> PromotedEgressPlan {
+    let burst_bytes = config
+        .leaf_egress_burst_bytes
+        .max(MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+    if config.byte_policy == LeafBytePolicy::ShedNormal && config.leaf_egress_hard_bytes_per_sec > 0
+    {
+        let hard_bytes_per_second = config.leaf_egress_hard_bytes_per_sec;
+        let soft_bytes_per_second = config
+            .leaf_egress_soft_bytes_per_sec
+            .min(hard_bytes_per_second);
+        let below_promoted_floor = soft_bytes_per_second < AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+            || hard_bytes_per_second < AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC;
+        PromotedEgressPlan {
+            config: LeafEgressConfig {
+                soft_bytes_per_second,
+                hard_bytes_per_second,
+                burst_bytes,
+                max_serialized_frame_bytes: MAX_LEAF_GOSSIP_FRAME_BYTES,
+                policy: BytePolicy::ShedNormal,
+            },
+            auto_promoted_budget: false,
+            below_promoted_floor,
+        }
+    } else {
+        PromotedEgressPlan {
+            config: LeafEgressConfig {
+                soft_bytes_per_second: AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC,
+                hard_bytes_per_second: AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC,
+                burst_bytes,
+                max_serialized_frame_bytes: MAX_LEAF_GOSSIP_FRAME_BYTES,
+                policy: BytePolicy::ShedNormal,
+            },
+            auto_promoted_budget: true,
+            below_promoted_floor: false,
+        }
+    }
+}
+
+fn same_leaf_egress_config(a: Option<LeafEgressConfig>, b: Option<LeafEgressConfig>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.soft_bytes_per_second == rhs.soft_bytes_per_second
+                && lhs.hard_bytes_per_second == rhs.hard_bytes_per_second
+                && lhs.burst_bytes == rhs.burst_bytes
+                && lhs.max_serialized_frame_bytes == rhs.max_serialized_frame_bytes
+                && lhs.policy == rhs.policy
+        }
+        _ => false,
     }
 }
 
@@ -1386,6 +1451,8 @@ pub struct PubSubManager {
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
     transport: Arc<PubSubTransport>,
     egress_config: GossipConfig,
+    active_egress_config: std::sync::RwLock<Option<LeafEgressConfig>>,
+    auto_promoted_budget: AtomicBool,
     effective_byte_policy_raw: AtomicU8,
     egress_meter: Mutex<EgressMeter>,
     eager_ceiling_initialized: tokio::sync::OnceCell<()>,
@@ -2093,8 +2160,13 @@ impl PubSubManager {
         cfg.participation = mode;
         let requested = leaf_egress_config(&cfg);
         if self.plumtree.configure_leaf_egress(requested) {
+            *self
+                .active_egress_config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = requested;
             self.effective_byte_policy_raw
                 .store(effective_byte_policy(requested) as u8, Ordering::Release);
+            self.auto_promoted_budget.store(false, Ordering::Release);
         } else {
             tracing::warn!(
                 ?mode,
@@ -2132,13 +2204,16 @@ impl PubSubManager {
 
     /// Apply a [`AutoPromoteTransition`] for an auto-promotable `Leaf` node.
     ///
-    /// Promotion keeps `Leaf` gossip participation, the `Leaf` egress
-    /// configuration and the upload cap, and only enables bounded community
-    /// MASQUE relay serving. It takes effect only on a `Leaf` node with
-    /// auto-promotion enabled, when relay serving is allowed (no explicit
+    /// Promotion keeps `Leaf` gossip participation and the upload cap, enables
+    /// bounded community MASQUE relay serving, and installs the ruled
+    /// `256/512 KiB/s` `shed_normal` egress budget unless the operator already
+    /// configured an explicit `shed_normal` budget with a non-zero hard limit
+    /// (which is kept as-is, with a warning if below the 256/512 KiB/s floor).
+    /// Promotion takes effect only on a `Leaf` node with auto-promotion
+    /// enabled, when relay serving is allowed (no explicit
     /// `relay_service_enabled`, usable quota) and actually starts. Demotion
-    /// undoes a promotion that took effect. Returns `true` only when the
-    /// promotion state changed.
+    /// undoes a promotion that took effect and restores the baseline Leaf
+    /// egress budget. Returns `true` only when the promotion state changed.
     pub async fn apply_auto_promote_transition(
         &self,
         transition: AutoPromoteTransition,
@@ -2176,6 +2251,22 @@ impl PubSubManager {
                     );
                     return false;
                 }
+                let plan = auto_promoted_egress_plan(&self.egress_config);
+                if plan.below_promoted_floor {
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        configured_soft_bytes_per_sec = plan.config.soft_bytes_per_second,
+                        configured_hard_bytes_per_sec = plan.config.hard_bytes_per_second,
+                        promoted_soft_bytes_per_sec = AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC,
+                        promoted_hard_bytes_per_sec = AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC,
+                        "keeping explicit shed_normal egress budget below auto-promoted 256/512 KiB/s floor"
+                    );
+                }
+                self.install_runtime_leaf_egress(
+                    Some(plan.config),
+                    plan.auto_promoted_budget,
+                    "auto-promotion",
+                );
                 self.set_participation_reason(AUTO_PROMOTED_RELAY_REASON);
                 self.set_auto_promote_state(auto_promote_enabled, true);
                 true
@@ -2184,6 +2275,10 @@ impl PubSubManager {
                 if !promoted {
                     return false;
                 }
+                let mut cfg = self.egress_config.clone();
+                cfg.participation = self.participation();
+                let baseline = leaf_egress_config(&cfg);
+                self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
                 self.set_participation_reason("default_leaf");
                 self.set_auto_promote_state(auto_promote_enabled, false);
                 if !self.network.set_relay_service_enabled(false).await {
@@ -2194,6 +2289,59 @@ impl PubSubManager {
                 }
                 true
             }
+        }
+    }
+
+    fn install_runtime_leaf_egress(
+        &self,
+        desired: Option<LeafEgressConfig>,
+        auto_promoted_budget: bool,
+        context: &str,
+    ) {
+        let current = *self
+            .active_egress_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if same_leaf_egress_config(current, desired) {
+            self.effective_byte_policy_raw
+                .store(effective_byte_policy(desired) as u8, Ordering::Release);
+            self.auto_promoted_budget
+                .store(auto_promoted_budget, Ordering::Release);
+        } else if self.plumtree.configure_leaf_egress(desired) {
+            *self
+                .active_egress_config
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = desired;
+            self.effective_byte_policy_raw
+                .store(effective_byte_policy(desired) as u8, Ordering::Release);
+            self.auto_promoted_budget
+                .store(auto_promoted_budget, Ordering::Release);
+        } else {
+            tracing::warn!(
+                target: "x0x::auto_promote",
+                context,
+                "saorsa-gossip rejected runtime leaf egress reconfiguration"
+            );
+        }
+    }
+
+    fn live_egress_limits(&self) -> (u64, u64, u64) {
+        if let Some(active) = *self
+            .active_egress_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            (
+                active.soft_bytes_per_second,
+                active.hard_bytes_per_second,
+                active.burst_bytes,
+            )
+        } else {
+            (
+                self.egress_config.leaf_egress_soft_bytes_per_sec,
+                self.egress_config.leaf_egress_hard_bytes_per_sec,
+                self.egress_config.leaf_egress_burst_bytes,
+            )
         }
     }
 
@@ -2305,6 +2453,8 @@ impl PubSubManager {
             plumtree,
             transport,
             egress_config: GossipConfig::default(),
+            active_egress_config: std::sync::RwLock::new(None),
+            auto_promoted_budget: AtomicBool::new(false),
             effective_byte_policy_raw: AtomicU8::new(LeafBytePolicy::ObserveOnly as u8),
             egress_meter: Mutex::new(EgressMeter::default()),
             eager_ceiling_initialized: tokio::sync::OnceCell::new(),
@@ -2415,6 +2565,11 @@ impl PubSubManager {
                 "saorsa-gossip rejected the normalized Leaf egress budget".to_string(),
             ));
         }
+        *self
+            .active_egress_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = accepted;
+        self.auto_promoted_budget.store(false, Ordering::Release);
         let eff = effective_byte_policy(accepted);
         self.effective_byte_policy_raw
             .store(eff as u8, Ordering::Release);
@@ -2446,8 +2601,12 @@ impl PubSubManager {
     pub(crate) fn sample_egress(&self) {
         let now = Instant::now();
         let outbound_by_topic = self.plumtree.outbound_by_topic_stats();
+        let (soft, hard, burst) = self.live_egress_limits();
         let mut config = self.egress_config.clone();
         config.participation = self.participation();
+        config.leaf_egress_soft_bytes_per_sec = soft;
+        config.leaf_egress_hard_bytes_per_sec = hard;
+        config.leaf_egress_burst_bytes = burst;
         self.egress_meter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2491,14 +2650,11 @@ impl PubSubManager {
     /// on Full nodes and with a zero hard budget, where no budget applies).
     pub fn egress_budget_warning(&self) -> Option<super::EgressBudgetWarning> {
         let names = self.topic_names_by_id();
+        let (_, hard, _) = self.live_egress_limits();
         self.egress_meter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .warning(
-                self.egress_config.leaf_egress_hard_bytes_per_sec,
-                self.effective_byte_policy().as_str(),
-                &names,
-            )
+            .warning(hard, self.effective_byte_policy().as_str(), &names)
     }
 
     /// Named subscription/outbound diagnostics. Names use stored IDs, including
@@ -2552,6 +2708,7 @@ impl PubSubManager {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let (soft, hard, burst) = self.live_egress_limits();
         let meter = self
             .egress_meter
             .lock()
@@ -2561,11 +2718,12 @@ impl PubSubManager {
             "outbound_by_topic_named": rows,
             "egress_budget": {
                 "leaf_max_eager_degree": self.egress_config.leaf_max_eager_degree,
-                "leaf_egress_soft_bytes_per_sec": self.egress_config.leaf_egress_soft_bytes_per_sec,
-                "leaf_egress_hard_bytes_per_sec": self.egress_config.leaf_egress_hard_bytes_per_sec,
-                "leaf_egress_burst_bytes": self.egress_config.leaf_egress_burst_bytes,
+                "leaf_egress_soft_bytes_per_sec": soft,
+                "leaf_egress_hard_bytes_per_sec": hard,
+                "leaf_egress_burst_bytes": burst,
                 "max_serialized_frame_bytes": MAX_LEAF_GOSSIP_FRAME_BYTES,
                 "applies_to_leaf": !self.participation().forwards_passthrough(),
+                "auto_promoted_budget": self.auto_promoted_budget.load(Ordering::Relaxed),
                 "sustained_cap_status": "experimental: published sg ceiling API; sustained-cap and field acceptance pending",
                 "byte_policy": self.effective_byte_policy().as_str(),
                 "byte_policy_requested": self.egress_config.byte_policy.as_str(),
@@ -13220,6 +13378,15 @@ mod auto_promote_tests {
         );
         assert_eq!(status.cap_bytes_per_sec, 375_000);
         assert!(manager.network.upload_cap().is_enabled());
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        let after_demote = manager.network.upload_cap_status();
+        assert!(after_demote.enabled);
+        assert_eq!(after_demote.cap_bytes_per_sec, 375_000);
     }
 
     #[tokio::test]
@@ -13387,7 +13554,7 @@ mod auto_promote_tests {
             .expect("configure");
 
         let mut tracker = crate::gossip::PublicAutoPromoteTracker::new(true, true);
-        for _ in 0..4 {
+        for _ in 0..(crate::gossip::participation::AUTO_PROMOTE_POSITIVE_THRESHOLD + 2) {
             assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
         }
         for transition in [
@@ -13406,6 +13573,10 @@ mod auto_promote_tests {
         assert!(!manager.participation_snapshot().auto_promoted);
         assert_eq!(manager.participation_snapshot().reason, "seed");
         assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(budget["applies_to_leaf"], false);
+        assert_eq!(budget["auto_promoted_budget"], false);
+        assert_eq!(budget["byte_policy"], "observe_only");
         assert!(!leaf_refuses_unsubscribed_passthrough(
             manager.participation(),
             false,
@@ -13414,6 +13585,339 @@ mod auto_promote_tests {
         let status = manager.network.upload_cap_status();
         assert!(!status.enabled);
         assert_eq!(status.max_upload_mbps, None);
+    }
+
+    #[test]
+    fn auto_promoted_egress_plan_applies_s2_rules() {
+        let default_leaf = GossipConfig::default();
+        let plan = auto_promoted_egress_plan(&default_leaf);
+        assert_eq!(
+            plan.config.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            plan.config.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(plan.config.burst_bytes >= MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+        assert!(plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+
+        // Unmetered Leaf (hard == 0, even with shed_normal and small burst) gets 256/512 KiB/s.
+        let unmetered = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 0,
+            leaf_egress_hard_bytes_per_sec: 0,
+            leaf_egress_burst_bytes: 1,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&unmetered);
+        assert_eq!(
+            plan.config.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            plan.config.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(plan.config.burst_bytes, MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+
+        // Explicit shed_normal below 256/512 KiB/s keeps operator budget and flags below_floor.
+        let mac_profile = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 128 * 1024,
+            leaf_egress_hard_bytes_per_sec: 256 * 1024,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&mac_profile);
+        assert_eq!(plan.config.soft_bytes_per_second, 128 * 1024);
+        assert_eq!(plan.config.hard_bytes_per_second, 256 * 1024);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(!plan.auto_promoted_budget);
+        assert!(plan.below_promoted_floor);
+
+        // Explicit shed_normal at or above 256/512 KiB/s keeps operator budget with no warning.
+        let high_explicit = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 512 * 1024,
+            leaf_egress_hard_bytes_per_sec: 1024 * 1024,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&high_explicit);
+        assert_eq!(plan.config.soft_bytes_per_second, 512 * 1024);
+        assert_eq!(plan.config.hard_bytes_per_second, 1024 * 1024);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(!plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_installs_and_restores_256_512_shed_normal_budget() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+
+        let before = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(before["byte_policy"], "observe_only");
+        assert_eq!(before["byte_policy_requested"], "observe_only");
+        assert_eq!(before["auto_promoted_budget"], false);
+        assert_eq!(
+            before["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            before["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["byte_policy"], "shed_normal");
+        assert_eq!(promoted["byte_policy_requested"], "observe_only");
+        assert_eq!(promoted["auto_promoted_budget"], true);
+        assert_eq!(
+            promoted["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active promoted egress config");
+        assert_eq!(
+            active.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            active.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(active.policy, BytePolicy::ShedNormal);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+        let quota = manager
+            .network
+            .relay_service_quota()
+            .await
+            .expect("relay quota");
+        assert_eq!(quota.max_global_bytes_per_sec, 250_000);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["byte_policy"], "observe_only");
+        assert_eq!(demoted["byte_policy_requested"], "observe_only");
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(
+            demoted["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            demoted["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        let restored = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("restored baseline egress config");
+        assert_eq!(
+            restored.soft_bytes_per_second,
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            restored.hard_bytes_per_second,
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        assert_eq!(restored.policy, BytePolicy::ObserveOnly);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_keeps_explicit_shed_normal_budget() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_soft_bytes_per_sec: 128 * 1024,
+                leaf_egress_hard_bytes_per_sec: 256 * 1024,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure explicit shed_normal");
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["byte_policy"], "shed_normal");
+        assert_eq!(promoted["byte_policy_requested"], "shed_normal");
+        assert_eq!(promoted["auto_promoted_budget"], false);
+        assert_eq!(promoted["leaf_egress_soft_bytes_per_sec"], 128 * 1024);
+        assert_eq!(promoted["leaf_egress_hard_bytes_per_sec"], 256 * 1024);
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active explicit egress config");
+        assert_eq!(active.soft_bytes_per_second, 128 * 1024);
+        assert_eq!(active.hard_bytes_per_second, 256 * 1024);
+        assert_eq!(active.policy, BytePolicy::ShedNormal);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(demoted["leaf_egress_soft_bytes_per_sec"], 128 * 1024);
+        assert_eq!(demoted["leaf_egress_hard_bytes_per_sec"], 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_installs_budget_when_baseline_hard_is_zero_and_restores_on_demote() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ObserveOnly,
+                leaf_egress_soft_bytes_per_sec: 0,
+                leaf_egress_hard_bytes_per_sec: 0,
+                leaf_egress_burst_bytes: 1,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure unmetered leaf");
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["auto_promoted_budget"], true);
+        assert_eq!(
+            promoted["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(demoted["leaf_egress_soft_bytes_per_sec"], 0);
+        assert_eq!(demoted["leaf_egress_hard_bytes_per_sec"], 0);
+    }
+
+    #[tokio::test]
+    async fn auto_promoted_sample_egress_uses_live_budget_without_false_exceed() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ObserveOnly,
+                leaf_egress_soft_bytes_per_sec: 1,
+                leaf_egress_hard_bytes_per_sec: 2,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure tiny observe-only leaf");
+
+        let peer = PeerId::new([0x44; 32]);
+        *manager.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: vec![peer],
+            sends: Vec::new(),
+        });
+        let topic = "x0x.autopromote.live.meter.v1";
+        let _sub = manager.subscribe(topic.to_string()).await;
+        manager
+            .set_topic_peers_for_test(TopicId::from_entity(topic.as_bytes()), vec![peer])
+            .await;
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        manager
+            .publish(
+                topic.to_string(),
+                Bytes::from_static(b"promoted-meter-check"),
+            )
+            .await
+            .expect("publish");
+        manager.sample_egress();
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert!(
+            promoted["subscribed_outbound_bytes_per_sec_60s"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 2.0,
+            "outbound rate must exceed baseline 2 B/s"
+        );
+        assert_eq!(promoted["egress_budget_soft_exceeded"], 0);
+        assert_eq!(promoted["egress_budget_hard_exceeded"], 0);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        manager.sample_egress();
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["egress_budget_soft_exceeded"], 1);
+        assert_eq!(demoted["egress_budget_hard_exceeded"], 1);
     }
 
     #[tokio::test]
