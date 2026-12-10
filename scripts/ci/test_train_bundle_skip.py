@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Pin the train/* bundle-PR skip in the PR workflows.
+"""Pin the draft member-PR skip in the PR workflows (docs/release-train.md).
 
-A job may skip only a PR that meets all three terms of RUN_UNLESS_TRAIN_BUNDLE:
-a `train/*` head branch, a head repository that is this repository, and an
-author in the bundle-author list. A branch name alone must never stand in for
-CI. Each workflow defines the condition once as the YAML anchor
-`&run-unless-train-bundle` and every other job uses `*run-unless-train-bundle`;
+Hosted jobs run on `train/*` bundle PRs, on every non-draft PR, on fork PRs
+and on pushes. A job may skip only a PR that meets all four terms of
+RUN_UNLESS_MEMBER_DRAFT: the PR is a draft, its head branch is not `train/*`,
+its head repository is this repository, and its author is in the
+bundle-author list. GitHub refuses to merge a draft, and the workflows also
+trigger on `ready_for_review`, so a skipped run can never be the result a merge
+reads. Each workflow defines the condition once as the YAML anchor
+`&run-unless-member-draft` and every other job uses `*run-unless-member-draft`;
 a workflow with one job writes the condition in place (an unused anchor is an
 actionlint error).
 
@@ -27,15 +30,16 @@ FILES = (
 
 # The bundle-author list. Change it here and in the seven anchors together.
 BUNDLE_AUTHORS = '["dirvine"]'
-RUN_UNLESS_TRAIN_BUNDLE = (
+RUN_UNLESS_MEMBER_DRAFT = (
     "${{ !(github.event_name == 'pull_request'"
-    " && startsWith(github.head_ref, 'train/')"
+    " && github.event.pull_request.draft"
+    " && !startsWith(github.head_ref, 'train/')"
     " && github.event.pull_request.head.repo.full_name == github.repository"
     " && contains(fromJSON('" + BUNDLE_AUTHORS + "'), github.event.pull_request.user.login)) }}"
 )
-ANCHOR = '    if: &run-unless-train-bundle ' + RUN_UNLESS_TRAIN_BUNDLE
-ALIAS = '    if: *run-unless-train-bundle'
-PLAIN = '    if: ' + RUN_UNLESS_TRAIN_BUNDLE
+ANCHOR = '    if: &run-unless-member-draft ' + RUN_UNLESS_MEMBER_DRAFT
+ALIAS = '    if: *run-unless-member-draft'
+PLAIN = '    if: ' + RUN_UNLESS_MEMBER_DRAFT
 
 # Jobs that never run on a pull request keep their own condition.
 OTHER_CONDITIONS = {
@@ -44,8 +48,11 @@ OTHER_CONDITIONS = {
     ('integration.yml', 'soak'): "github.event_name == 'schedule'",
 }
 
+PR_TYPES = '    types: [opened, synchronize, reopened, ready_for_review]'
+
 REQUIRED_TERMS = (
-    "startsWith(github.head_ref, 'train/')",
+    'github.event.pull_request.draft',
+    "!startsWith(github.head_ref, 'train/')",
     'github.event.pull_request.head.repo.full_name == github.repository',
     'github.event.pull_request.user.login',
 )
@@ -65,9 +72,11 @@ def violations(name, text):
             continue
         if line not in (ANCHOR, PLAIN):
             found.append(f'{name}: train/ skip differs from the pinned condition: {line.strip()}')
+    if not re.search(r'^  pull_request:\n' + re.escape(PR_TYPES) + r'\n', text, flags=re.MULTILINE):
+        found.append(f'{name}: pull_request must list ready_for_review: {PR_TYPES.strip()}')
     lines = text.splitlines()
     if lines.count(ANCHOR) != (1 if ALIAS in lines else 0):
-        found.append(f'{name}: needs one &run-unless-train-bundle anchor exactly when a job uses the alias')
+        found.append(f'{name}: needs one &run-unless-member-draft anchor exactly when a job uses the alias')
     for job, body in jobs(text).items():
         conditions = [line for line in body.splitlines() if line.startswith('    if:')]
         other = OTHER_CONDITIONS.get((name, job))
@@ -75,7 +84,7 @@ def violations(name, text):
             if conditions != ['    if: ' + other]:
                 found.append(f'{name}: {job} must keep `if: {other}`')
         elif conditions not in ([ANCHOR], [ALIAS], [PLAIN]):
-            found.append(f'{name}: {job} lacks the run-unless-train-bundle condition')
+            found.append(f'{name}: {job} lacks the run-unless-member-draft condition')
     return found
 
 
@@ -87,10 +96,10 @@ def workflow_violations():
 
 
 class TrainBundleSkip(unittest.TestCase):
-    def test_pinned_condition_has_all_three_terms(self):
+    def test_pinned_condition_has_all_four_terms(self):
         for term in REQUIRED_TERMS:
-            self.assertIn(term, RUN_UNLESS_TRAIN_BUNDLE)
-        self.assertTrue(RUN_UNLESS_TRAIN_BUNDLE.startswith("${{ !(github.event_name == 'pull_request' && "))
+            self.assertIn(term, RUN_UNLESS_MEMBER_DRAFT)
+        self.assertTrue(RUN_UNLESS_MEMBER_DRAFT.startswith("${{ !(github.event_name == 'pull_request' && "))
 
     def test_workflows_carry_the_pinned_condition(self):
         self.assertEqual(workflow_violations(), [])
@@ -100,10 +109,13 @@ class TrainBundleSkip(unittest.TestCase):
         same_repo = ' && github.event.pull_request.head.repo.full_name == github.repository'
         author = " && contains(fromJSON('" + BUNDLE_AUTHORS + "'), github.event.pull_request.user.login)"
         broken = {
+            'no draft term': text.replace(' && github.event.pull_request.draft', '', 1),
+            'train branch skipped again': text.replace("!startsWith(github.head_ref, 'train/')", "startsWith(github.head_ref, 'train/')", 1),
+            'no ready_for_review trigger': text.replace(PR_TYPES + '\n', '', 1),
             'no same-repo term': text.replace(same_repo, '', 1),
             'no author term': text.replace(author, '', 1),
             'other author': text.replace('"dirvine"', '"dirvine", "someone"', 1),
-            'branch name only': text.replace(ALIAS, "    if: ${{ !startsWith(github.head_ref, 'train/') }}", 1),
+            'branch name only': text.replace(ALIAS, "    if: ${{ startsWith(github.head_ref, 'train/') }}", 1),
             'job without condition': text.replace(ALIAS + '\n', '', 1),
             'second anchor': text.replace(ALIAS, ANCHOR, 1),
         }

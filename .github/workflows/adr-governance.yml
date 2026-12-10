@@ -2,6 +2,7 @@ name: ADR Governance
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'docs/adr/**'
       - 'docs/adr-archive/**'
@@ -36,7 +37,7 @@ concurrency:
 jobs:
   adr-governance:
     name: Validate ADRs and immutable Accepted status
-    if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
+    if: ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     env:
       # Actions event name. pull_request uses the merge-base. push uses GITHUB_BEFORE.
