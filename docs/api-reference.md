@@ -1922,7 +1922,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2023,6 +2023,29 @@ Reusing a `logical_id` for *different* payload bytes is a **409
 > reinterpreted. Choose receipt semantics with `require_durable_app_ack`
 > instead.
 
+### Per-request ACK timeout (#2378)
+
+`ack_timeout_ms` (CLI `--ack-timeout-ms`) sets the per-attempt ACK timeout
+for this one send. The daemon clamps it to 2000–20000 ms; a value out of range
+is clamped, not refused. Without it each attempt waits 8000 ms. The send makes
+two attempts with one backoff equal to the attempt timeout, so the ACK window
+is three times the value: 24 s by default, 60 s at 20000 ms. A durable 504
+reports that window as `ack_window_ms`. Other daemon senders (WebSocket,
+stores, group control) keep their own timeouts.
+
+A non-durable send (`require_durable_app_ack: false`) also waits per attempt
+for its ACK, so it accepts the field. A queued send (`deliver_until_ms`) uses
+the worker's own attempt budget (15 s, shortened by the deadline), so the two
+fields together are 400 `ack_timeout_with_deliver_until`; the CLI refuses
+`--ack-timeout-ms` with `--deliver-until-ms`.
+
+Do not confuse it with `require_ack_ms`: that field is a post-send liveness
+probe of the recipient's receive pipeline and does not change how long the
+send waits for the message ACK.
+
+`x0x direct send` waits up to 90 s for the `/direct/send` response, or the
+ACK window plus 30 s if that is longer, so it receives the 504 body.
+
 ### Direct send ACK transport diagnostics
 
 On a successful `POST /direct/send`, `path` names the payload send strategy.
@@ -2047,6 +2070,7 @@ Notable codes:
 | 400 | `deliver_until_requires_logical_id` | `deliver_until_ms` without `logical_id`. The logical id is the key of the queued send and of its receipt. |
 | 400 | `deliver_until_passed` | `deliver_until_ms` is not after the daemon's current time. |
 | 400 | `deliver_until_too_far` | `deliver_until_ms` is more than 24 h after the daemon's current time. |
+| 400 | `ack_timeout_with_deliver_until` | `ack_timeout_ms` with `deliver_until_ms`. A queued send uses the worker's attempt budget (#2378). |
 | 409 | `idempotency_conflict` (queued) | A queued send with this `logical_id` to this recipient is held, or was delivered, with different bytes. |
 | 409 | `send_in_flight` | An attempt for this queued `logical_id` and recipient is in flight. Retry after it ends; then read the receipt. |
 | 503 | `outbox_not_durable` | The queued send was written but the directory fsync failed: it is held and may still be sent, but may not survive a crash. Read its receipt or cancel it. |
@@ -2062,7 +2086,7 @@ Notable codes:
 | 409 | `recipient_capability_unavailable` | As `recipient_capability_pending`, but no verified advert arrived within one advert period (600 s). Nothing was sent. A later advert from the recipient lets a retry go. Rust callers get `DmError::RecipientCapabilityUnavailable { capability }`. |
 | 409 | `idempotency_conflict` | The recipient already holds this `logical_id` bound to different bytes. **Retrying cannot succeed.** Either resend the original bytes under this id, or pick a new `logical_id`. |
 | 413 | `payload_too_large` | Payload exceeds the DM envelope cap. |
-| 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `no_live_path` (no live direct QUIC connection existed to the recipient agent or resolved machine), then `ack_timeout` (a fresh advert and a live direct path existed, but no ACK arrived before the attempt budget expired). When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
+| 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `ack_timeout` (the envelope was published and the ACK wait ran, `ack_wait_ms > 0`, with or without a live direct path; or nothing was published but a live direct path existed), then `no_live_path` (nothing was published to the gossip inbox and no live direct QUIC connection existed to the recipient agent or resolved machine). Before #2378 a gossip-only send that published and waited the full window reported `no_live_path`. When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
 
 The two 409s prescribe opposite repairs and must not be conflated in client
 code: `recipient_ack_semantics_unavailable` means *retry later or tell the user

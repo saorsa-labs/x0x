@@ -1869,6 +1869,11 @@ enum DirectSub {
         /// Check the outcome with `x0x direct receipt`.
         #[arg(long, requires = "logical_id")]
         deliver_until_ms: Option<u64>,
+        /// Per-attempt ACK timeout for this send (#2378), clamped by the
+        /// daemon to 2000-20000 ms; the default is 8000 ms. Not
+        /// --require-ack-ms, which is a post-send liveness probe.
+        #[arg(long, conflicts_with = "deliver_until_ms")]
+        ack_timeout_ms: Option<u64>,
     },
     /// List established direct connections.
     Connections,
@@ -3507,6 +3512,7 @@ async fn run(
                 no_durable_ack,
                 logical_id,
                 deliver_until_ms,
+                ack_timeout_ms,
             } => {
                 commands::direct::send(
                     &client,
@@ -3520,6 +3526,7 @@ async fn run(
                     !no_durable_ack,
                     logical_id.as_deref(),
                     deliver_until_ms,
+                    ack_timeout_ms,
                 )
                 .await
             }
@@ -4771,6 +4778,49 @@ mod tests {
             } => Ok(()),
             _ => anyhow::bail!("expected announce with only withdraw_consent set"),
         }
+    }
+
+    // #2378: `--ack-timeout-ms` parses, and a queued send refuses it.
+    #[test]
+    fn direct_send_ack_timeout_ms_parses_and_conflicts_with_deliver_until() -> anyhow::Result<()> {
+        let agent = "aa".repeat(32);
+        let cli = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            &agent,
+            "hi",
+            "--ack-timeout-ms",
+            "15000",
+        ])?;
+        match cli.command {
+            Commands::Direct {
+                sub:
+                    DirectSub::Send {
+                        ack_timeout_ms: Some(15_000),
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected direct send with ack_timeout_ms"),
+        }
+        let refused = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            &agent,
+            "hi",
+            "--logical-id",
+            "order-1",
+            "--deliver-until-ms",
+            "1800000000000",
+            "--ack-timeout-ms",
+            "15000",
+        ]);
+        match refused {
+            Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
+            Ok(_) => anyhow::bail!("--ack-timeout-ms must conflict with --deliver-until-ms"),
+        }
+        Ok(())
     }
 
     // #1379 (#2108 review): `--dry-run` only plans a `--repair`.

@@ -120,6 +120,12 @@ pub(in crate::server) struct DirectSendRequest {
     /// durable semantics and a `logical_id`; at most 24 h ahead.
     #[serde(default)]
     pub(in crate::server) deliver_until_ms: Option<u64>,
+    /// #2378: per-attempt ACK timeout for this send only, clamped to
+    /// 2000..=20000 ms. Not `require_ack_ms`, which is the post-send
+    /// liveness probe. Refused with `deliver_until_ms`: the queued worker
+    /// owns its attempt budget.
+    #[serde(default)]
+    pub(in crate::server) ack_timeout_ms: Option<u64>,
 }
 
 /// A request the route refuses before any send is attempted, carrying the
@@ -356,6 +362,18 @@ fn direct_send_config_for_request(
         &direct_send_options(req),
         req.require_durable_app_ack.unwrap_or(true),
     );
+    if let Some(ack_timeout_ms) = req.ack_timeout_ms {
+        if req.deliver_until_ms.is_some() {
+            return Err(DirectSendRequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                code: "ack_timeout_with_deliver_until",
+                detail: "ack_timeout_ms applies to a synchronous send; a queued send \
+                         (deliver_until_ms) uses the worker's attempt budget"
+                    .to_string(),
+            });
+        }
+        config.timeout_per_attempt = x0x::dm::direct_send_ack_timeout(ack_timeout_ms);
+    }
     if let Some(raw_logical_id) = &req.logical_id {
         let logical_id = x0x::dm::DmLogicalId::parse(raw_logical_id).map_err(|detail| {
             DirectSendRequestRejection {
@@ -408,15 +426,7 @@ fn effective_logical_id(
 /// #2378: the ACK window `config` gives the gossip-inbox path: every
 /// attempt's timeout plus the backoff between attempts (24 s by default).
 fn configured_ack_window_ms(config: &x0x::dm::DmSendConfig) -> u64 {
-    let attempts = u32::from(config.max_retries) + 1;
-    let backoff = (0..config.max_retries)
-        .map(|attempt| config.backoff.delay(config.timeout_per_attempt, attempt))
-        .fold(Duration::ZERO, Duration::saturating_add);
-    let window = config
-        .timeout_per_attempt
-        .saturating_mul(attempts)
-        .saturating_add(backoff);
-    u64::try_from(window.as_millis()).unwrap_or(u64::MAX)
+    u64::try_from(config.ack_window().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// POST /agents/connect — connect to a discovered agent.
@@ -1523,6 +1533,7 @@ mod tests {
                 require_durable_app_ack: None,
                 logical_id: None,
                 deliver_until_ms: None,
+                ack_timeout_ms: None,
             }),
         )
         .await
@@ -1612,6 +1623,7 @@ mod tests {
                 require_durable_app_ack: None,
                 logical_id: None,
                 deliver_until_ms: None,
+                ack_timeout_ms: None,
             }),
         )
         .await
@@ -1997,6 +2009,7 @@ mod tests {
                 require_durable_app_ack: Some(true),
                 logical_id: None,
                 deliver_until_ms: None,
+                ack_timeout_ms: None,
             }),
         )
         .await
@@ -2251,7 +2264,7 @@ mod tests {
             reason,
             stages,
         };
-        let err = timeout(x0x::dm::TimeoutReason::NoLivePath, Some(stages));
+        let err = timeout(x0x::dm::TimeoutReason::AckTimeout, Some(stages));
         let (status, Json(body)) = direct_send_error_response(
             &state,
             &err,
@@ -2270,7 +2283,7 @@ mod tests {
         for (key, value) in legacy.as_object().expect("object") {
             assert_eq!(&body[key], value, "legacy field {key} changed");
         }
-        assert_eq!(body["reason"], "no_live_path");
+        assert_eq!(body["reason"], "ack_timeout");
         assert_eq!(body["outcome"], "ack_unknown");
         assert_eq!(
             body["logical_id"],
@@ -2310,5 +2323,101 @@ mod tests {
                 "non-durable 504 gained {key}: {body}"
             );
         }
+    }
+
+    /// WHY: #2378 `ack_timeout_ms` is clamped, not refused, and sets only
+    /// the per-attempt timeout of this request; without it the 8 s default
+    /// and every other config field stay as they were.
+    #[test]
+    fn issue2378_ack_timeout_ms_clamps_and_sets_only_the_attempt_timeout() {
+        let base = config_ok(serde_json::json!({ "agent_id": "00".repeat(32), "payload": "" }));
+        assert_eq!(base.timeout_per_attempt, Duration::from_secs(8));
+        for (asked, applied) in [
+            (0, 2_000),
+            (1_999, 2_000),
+            (2_000, 2_000),
+            (12_000, 12_000),
+            (20_000, 20_000),
+            (25_000, 20_000),
+            (u64::MAX, 20_000),
+        ] {
+            let config = config_ok(serde_json::json!({
+                "agent_id": "00".repeat(32),
+                "payload": "",
+                "ack_timeout_ms": asked,
+            }));
+            assert_eq!(config.timeout_per_attempt, Duration::from_millis(applied));
+            let expected = x0x::dm::DmSendConfig {
+                timeout_per_attempt: config.timeout_per_attempt,
+                ..base.clone()
+            };
+            assert_eq!(format!("{config:?}"), format!("{expected:?}"));
+        }
+        assert_eq!(
+            direct_message_send_config().timeout_per_attempt,
+            Duration::from_secs(8),
+            "the shared config other callers use is untouched"
+        );
+    }
+
+    /// WHY: #2378 the 504 `ack_window_ms` reports the window this request
+    /// ran with, and the send's absolute budget is not clipped below it.
+    #[test]
+    fn issue2378_ack_timeout_ms_sets_the_window_and_fits_the_send_budget() {
+        let config = config_ok(serde_json::json!({
+            "agent_id": "00".repeat(32),
+            "payload": "",
+            "ack_timeout_ms": 20_000,
+        }));
+        assert_eq!(configured_ack_window_ms(&config), 60_000);
+        let budget = crate::dm_evidence::ordinary_send_budget(&config, None);
+        assert!(budget > config.ack_window(), "budget {budget:?}");
+    }
+
+    /// WHY: #2378 the CLI restates the daemon's clamp and window; its HTTP
+    /// timeout must still outlast every window this route can run.
+    #[test]
+    fn issue2378_cli_http_timeout_covers_every_route_ack_window() {
+        for asked in [0, 1_999, 2_000, 8_000, 12_345, 20_000, 25_000, u64::MAX] {
+            let config = config_ok(serde_json::json!({
+                "agent_id": "00".repeat(32),
+                "payload": "",
+                "ack_timeout_ms": asked,
+            }));
+            let http = crate::cli::commands::direct::direct_send_http_timeout(Some(asked));
+            assert_eq!(
+                http,
+                Duration::from_secs(90)
+                    .max(config.ack_window().saturating_add(Duration::from_secs(30))),
+                "ack_timeout_ms {asked}"
+            );
+        }
+    }
+
+    /// WHY: #2378 a queued send uses the worker's attempt budget, so the
+    /// pair is refused instead of ignored; a non-durable send also waits
+    /// per attempt for its ACK, so it takes the field.
+    #[test]
+    fn issue2378_ack_timeout_ms_with_deliver_until_is_400_and_v1_accepts_it() {
+        let rejection = direct_send_config_for_request(
+            &durable_request(serde_json::json!({
+                "logical_id": "order-1",
+                "deliver_until_ms": 1_800_000_000_000u64,
+                "ack_timeout_ms": 12_000,
+            })),
+            test_agent_id(1),
+            test_agent_id(2),
+        )
+        .expect_err("queued send with ack_timeout_ms is refused");
+        assert_eq!(rejection.status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejection.code, "ack_timeout_with_deliver_until");
+
+        let v1 = config_ok(serde_json::json!({
+            "agent_id": "00".repeat(32),
+            "payload": "",
+            "require_durable_app_ack": false,
+            "ack_timeout_ms": 12_000,
+        }));
+        assert_eq!(v1.timeout_per_attempt, Duration::from_secs(12));
     }
 }
