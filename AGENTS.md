@@ -27,6 +27,13 @@ Docs are in `docs/` (start with `docs/api-reference.md`); test detail is in
   (Linux network namespace; macOS and Windows fail closed). Plain `cargo test`
   or `cargo nextest run` is only for a selector confirmed to open no network.
 - Linux cross-build: `cargo zigbuild --release --target x86_64-unknown-linux-gnu --bin x0xd`.
+- Changes land on `main` through release trains, not single PRs: locally
+  checked PRs are bundled into one `train/<N>` PR. Read `docs/release-train.md`.
+- Local gate: macOS checks on David's Mac; the full Linux suite on the studio1
+  Lima VM `x0x-ci3` (currently stopped — ask before starting). Never build or
+  test Rust on the shared Grok box.
+- Two exact-head reviews per PR (cross-review rule in the doc), verdicts in
+  `~/x0x-review/verdicts/`; nothing merges, tags or releases without David's go.
 
 ## Comments
 - Write a comment only when code cannot express the reason: an external constraint,
