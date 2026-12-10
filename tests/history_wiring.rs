@@ -72,11 +72,35 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
     .expect("encode exec frame");
     let mut voice_sig = x0x::history::classify::VOICE_SIGNALING_DM_PREFIX.to_vec();
     voice_sig.extend_from_slice(br#"{"type":"connection_ready","session_id":"call-1"}"#);
+    let mut public_group_bootstrap_v2 =
+        x0x::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
+    public_group_bootstrap_v2
+        .extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
 
     vec![
         ("file-chunk", chunk),
         ("file-chunk-ack", chunk_ack),
         ("file-control-ack", control_ack),
+        (
+            "control-blob-ref",
+            br#"{"type":"control_blob_ref","reference":{"kind":"named_group_event","group_id":"g","source":"s","recipient":"r","digest":"d","byte_len":1}}"#
+                .to_vec(),
+        ),
+        (
+            "control-blob-fetch",
+            br#"{"type":"control_blob_fetch","reference":{"kind":"named_group_event","group_id":"g","source":"s","recipient":"r","digest":"d","byte_len":1},"sequence":0}"#
+                .to_vec(),
+        ),
+        (
+            "control-blob-chunk",
+            br#"{"type":"control_blob_chunk","reference":{"kind":"named_group_event","group_id":"g","source":"s","recipient":"r","digest":"d","byte_len":1},"sequence":0,"data_b64":"AA=="}"#
+                .to_vec(),
+        ),
+        (
+            "control-blob-release",
+            br#"{"type":"control_blob_release","reference":{"kind":"named_group_event","group_id":"g","source":"s","recipient":"r","digest":"d","byte_len":1}}"#
+                .to_vec(),
+        ),
         (
             "welcome-blob-chunk",
             br#"{"type":"chunk","group_id":"g","welcome_id":"w","index":0,"data_b64":"AAAA"}"#
@@ -92,6 +116,36 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
             br#"{"type":"fetch_request","group_id":"g","member_agent_id":"m"}"#.to_vec(),
         ),
         (
+            "join-result-refused",
+            br#"{"type":"refused","receipt":{"group_id":"g"}}"#.to_vec(),
+        ),
+        (
+            "join-result-pending",
+            br#"{"type":"pending","notice":{"group_id":"g"}}"#.to_vec(),
+        ),
+        (
+            "join-result-base-roster-fetch",
+            br#"{"type":"base_roster_fetch","group_id":"g","member_agent_id":"m","roster_root":"r","secret_hash":"s"}"#
+                .to_vec(),
+        ),
+        (
+            "join-result-base-roster",
+            br#"{"type":"base_roster","group_id":"g","roster_root":"r","roster":{}}"#.to_vec(),
+        ),
+        (
+            "join-result-base-roster-chunk",
+            br#"{"type":"base_roster_chunk","group_id":"g","roster_root":"r","chunk_index":0,"total_chunks":1,"entries":{}}"#
+                .to_vec(),
+        ),
+        (
+            "join-result-base-roster-unavailable",
+            br#"{"type":"base_roster_unavailable","group_id":"g","roster_root":"r"}"#.to_vec(),
+        ),
+        (
+            "join-result-open-join-request",
+            br#"{"type":"open_join_request","group_id":"g","member_agent_id":"m"}"#.to_vec(),
+        ),
+        (
             "treekem-catchup-request",
             br#"{"message_type":"treekem_catchup_request","group_id":"g","requester_agent_id":"r","from_revision":0,"from_treekem_epoch":0,"current_state_hash":"h","missing_prev_state_hash":null,"limit":8}"#
                 .to_vec(),
@@ -100,6 +154,20 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
             "treekem-catchup-response",
             br#"{"message_type":"treekem_catchup_response","group_id":"g","events":[],"truncated":false}"#
                 .to_vec(),
+        ),
+        (
+            "treekem-catchup-refusal",
+            br#"{"message_type":"treekem_catchup_refusal","group_id":"g","reason":"revoked"}"#
+                .to_vec(),
+        ),
+        (
+            "public-group-bootstrap-legacy",
+            br#"{"message_type":"public_group_bootstrap","group":{}}"#.to_vec(),
+        ),
+        ("public-group-bootstrap-v2", public_group_bootstrap_v2),
+        (
+            "report-bundle",
+            br#"{"schema":"x0x-report-bundle","version":1,"created_unix":1}"#.to_vec(),
         ),
         (
             "named-group-metadata-event",
@@ -197,6 +265,10 @@ fn classify_prefix_literals_are_pinned() {
     assert_eq!(
         x0x::history::classify::LTC_CARD_FRAME_PREFIX,
         b"X0X-LTC-CARD-V1\n"
+    );
+    assert_eq!(
+        x0x::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
+        b"X0X-PUBLIC-GROUP-BOOTSTRAP-V2\n"
     );
     assert_eq!(x0x::exec::protocol::EXEC_DM_PREFIX, b"x0x-exec-v1\0");
 }
