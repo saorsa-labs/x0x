@@ -315,8 +315,10 @@ pub struct ParticipationSnapshot {
     pub auto_promoted: bool,
 }
 
-const AUTO_PROMOTE_POSITIVE_THRESHOLD: u32 = 2;
-const AUTO_PROMOTE_NEGATIVE_THRESHOLD: u32 = 10;
+/// Consecutive 30 s positive reachability checks required to auto-promote (15 min).
+pub const AUTO_PROMOTE_POSITIVE_THRESHOLD: u32 = 30;
+/// Consecutive 30 s negative reachability checks required to auto-demote (5 min).
+pub const AUTO_PROMOTE_NEGATIVE_THRESHOLD: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutoPromoteState {
@@ -651,9 +653,12 @@ mod tests {
         assert_eq!(metering.relay_bytes_semantics, RELAY_BYTES_SEMANTICS);
     }
     #[test]
-    fn auto_promote_promotes_after_two_positive_ticks() {
+    fn auto_promote_promotes_after_thirty_positive_ticks() {
         let mut tracker = PublicAutoPromoteTracker::new(true, false);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+            assert!(!tracker.is_promoted());
+        }
         assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
         assert!(tracker.is_promoted());
     }
@@ -661,33 +666,42 @@ mod tests {
     #[test]
     fn auto_promote_ignores_local_and_loopback_scope() {
         let mut tracker = PublicAutoPromoteTracker::new(true, false);
-        assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
-        assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        for _ in 0..AUTO_PROMOTE_POSITIVE_THRESHOLD {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+        }
         assert!(!tracker.is_promoted());
     }
 
     #[test]
     fn auto_promote_honours_disabled_config() {
         let mut tracker = PublicAutoPromoteTracker::new(false, false);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..AUTO_PROMOTE_POSITIVE_THRESHOLD {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
         assert!(!tracker.is_promoted());
     }
 
     #[test]
     fn auto_promote_never_promotes_static_backbone() {
         let mut tracker = PublicAutoPromoteTracker::new(true, true);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..AUTO_PROMOTE_POSITIVE_THRESHOLD {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
         assert!(!tracker.is_promoted());
     }
 
     #[test]
     fn auto_promote_resets_on_transient_loss() {
         let mut tracker = PublicAutoPromoteTracker::new(true, false);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
         assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        assert!(!tracker.is_promoted());
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+            assert!(!tracker.is_promoted());
+        }
         assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
         assert!(tracker.is_promoted());
     }
@@ -695,10 +709,12 @@ mod tests {
     #[test]
     fn auto_promote_demotes_after_ten_negative_ticks() {
         let mut tracker = PublicAutoPromoteTracker::new(true, false);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
         assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
 
-        for _ in 0..9 {
+        for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
             assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
         }
         assert_eq!(tracker.tick(false), AutoPromoteTransition::Demote);
@@ -708,14 +724,16 @@ mod tests {
     #[test]
     fn auto_promote_demote_resets_on_intermittent_recovery() {
         let mut tracker = PublicAutoPromoteTracker::new(true, false);
-        assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
         assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
 
         for _ in 0..5 {
             assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
         }
         assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
-        for _ in 0..9 {
+        for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
             assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
         }
         assert_eq!(tracker.tick(false), AutoPromoteTransition::Demote);

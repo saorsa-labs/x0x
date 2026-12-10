@@ -343,7 +343,7 @@ def wait_for_mesh_and_promotion(
     warmup_secs: float,
     *,
     require_auto_promote: bool,
-    promote_timeout_secs: float = 30.0,
+    promote_timeout_secs: float = 45.0,
     poll_interval_secs: float = 1.0,
 ) -> None:
     if warmup_secs > 0:
@@ -489,7 +489,7 @@ def validate_harness_report(report: dict[str, Any]) -> list[str]:
 
 def run_harness(args: argparse.Namespace) -> dict[str, Any]:
     binary = resolve_binary(args.binary)
-    auto_promote_interval = 2 if args.warmup_secs < 90 else 30
+    auto_promote_interval = 1 if args.warmup_secs < 960 else 30
 
     temp_ctx = None
     if args.work_dir is not None:

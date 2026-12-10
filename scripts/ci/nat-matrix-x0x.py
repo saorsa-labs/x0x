@@ -186,6 +186,7 @@ class X0xdHandle:
         config_text: str,
         work_dir: Path,
         log_path: Path,
+        extra_env: dict[str, str] | None = None,
     ) -> None:
         self.name = name
         self.ns = ns
@@ -207,6 +208,8 @@ class X0xdHandle:
             "X0X_NAT_MATRIX_LOG",
             "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,ant_quic::relay_punch=debug",
         )
+        if extra_env:
+            env.update(extra_env)
         prefix = ["sudo", "-n", "-E"] if os.geteuid() != 0 else []
         cmd = prefix + [
             "ip",
@@ -558,6 +561,7 @@ class X0xNetnsLab:
         bootstrap_peers: list[str],
         relay_service_enabled: bool | None = None,
         wait_ready: bool = True,
+        extra_env: dict[str, str] | None = None,
     ) -> X0xdHandle:
         work_dir = self.temp_root / name
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -570,7 +574,9 @@ class X0xNetnsLab:
             relay_service_enabled=relay_service_enabled,
         )
         log_path = self.artifacts_dir / f"{self.scenario}_{name}.log"
-        handle = X0xdHandle(name, ns_name, self.binary, cfg, work_dir, log_path)
+        handle = X0xdHandle(
+            name, ns_name, self.binary, cfg, work_dir, log_path, extra_env=extra_env
+        )
         self.daemons.append(handle)
         if wait_ready:
             handle.wait_ready()
@@ -874,16 +880,18 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
             "o2", core["o2"], bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=False
         )
         # Community node R leaves relay_service_enabled UNSET so PublicAutoPromoteTracker
-        # must observe inbound dial-back reachability and self-promote after 2 consecutive 30s ticks.
+        # must observe inbound dial-back reachability and self-promote after 30 consecutive
+        # positive ticks (1 s test tick on the isolated netns plane).
         comm = lab.start_daemon(
             "comm_rel",
             core["rel"],
             bind_address="0.0.0.0:5483",
             bootstrap_peers=["198.52.1.10:5483", "198.52.2.10:5483"],
             relay_service_enabled=None,
+            extra_env={"X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS": "1"},
         )
 
-        # Wait up to 95s for 2 consecutive 30s PublicAutoPromoteTracker ticks to promote comm_rel.
+        # Wait up to 95s for 30 consecutive 1s PublicAutoPromoteTracker ticks to promote comm_rel.
         def check_promoted() -> dict[str, Any] | None:
             gdiag = comm.gossip_diag()
             cdiag = comm.diag()
