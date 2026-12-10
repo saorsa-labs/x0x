@@ -39,6 +39,7 @@ pub async fn send(
     require_durable_app_ack: bool,
     logical_id: Option<&str>,
     deliver_until_ms: Option<u64>,
+    verbose: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
@@ -71,8 +72,50 @@ pub async fn send(
         body["deliver_until_ms"] = serde_json::json!(deliver_until_ms);
     }
     let resp = client.post("/direct/send", &body).await?;
-    print_value(client.format(), &resp);
+    if verbose || matches!(client.format(), crate::cli::OutputFormat::Json) {
+        print_value(client.format(), &resp);
+    } else {
+        println!(
+            "{}",
+            send_outcome(&resp, agent_id, logical_id, require_durable_app_ack)
+        );
+    }
     Ok(())
+}
+
+/// One line on what happened to a successful `POST /direct/send`, plus the
+/// receipt command when the send has a logical id. A failed send is an
+/// error and is rendered by the client.
+fn send_outcome(
+    resp: &serde_json::Value,
+    agent_id: &str,
+    logical_id: Option<&str>,
+    durable: bool,
+) -> String {
+    let str_field = |key: &str| resp.get(key).and_then(|v| v.as_str());
+    let logical_id = str_field("logical_id").or(logical_id);
+    let receipt = logical_id
+        .map(|id| format!("\ncheck with: x0x direct receipt {id} {agent_id}"))
+        .unwrap_or_default();
+    if str_field("outcome") == Some("queued") {
+        let until = resp
+            .get("deliver_until_ms")
+            .and_then(|v| v.as_u64())
+            .map(|ms| format!(" until {ms} (unix ms)"))
+            .unwrap_or_default();
+        return format!("pending: queued; the daemon keeps retrying{until}{receipt}");
+    }
+    let path = str_field("path").unwrap_or("unknown");
+    let retries = resp
+        .get("retries_used")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let how = format!("path {path}, {retries} retries");
+    if durable {
+        format!("delivered: the recipient acknowledged it ({how}){receipt}")
+    } else {
+        format!("sent: no delivery ACK was requested (--no-durable-ack), so delivery is unconfirmed ({how})")
+    }
 }
 
 /// `x0x direct connections` — GET /direct/connections
@@ -160,6 +203,86 @@ mod tests {
     use crate::cli::DaemonClient;
 
     use crate::cli::commands::test_support::start_mock_server;
+
+    const PEER: &str = "c4256ffd00000000000000000000000000000000000000000000000000000000";
+
+    /// S5 (fresh-install test, 10 Dec 2026): a durable 200 printed eight
+    /// diagnostic lines and never said "delivered".
+    #[test]
+    fn durable_send_prints_one_delivered_line() {
+        let resp = serde_json::json!({
+            "ok": true,
+            "path": "gossip_inbox",
+            "retries_used": 0,
+            "request_id": "29db2c6c80dd464524ee8469d35d6278",
+            "require_ack": null,
+            "observed_ack_ingress": "direct_typed",
+            "last_ack_publish_ms": null,
+            "ack_publish_route_failed": 0,
+        });
+        assert_eq!(
+            send_outcome(&resp, PEER, None, true),
+            "delivered: the recipient acknowledged it (path gossip_inbox, 0 retries)"
+        );
+    }
+
+    #[test]
+    fn durable_send_with_logical_id_prints_the_receipt_command() {
+        let resp = serde_json::json!({"ok": true, "path": "raw_quic_acked", "retries_used": 1});
+        assert_eq!(
+            send_outcome(&resp, PEER, Some("order-42"), true),
+            format!(
+                "delivered: the recipient acknowledged it (path raw_quic_acked, 1 retries)\n\
+                 check with: x0x direct receipt order-42 {PEER}"
+            )
+        );
+    }
+
+    #[test]
+    fn queued_send_prints_pending_and_the_receipt_command() {
+        let resp = serde_json::json!({
+            "ok": true,
+            "outcome": "queued",
+            "logical_id": "order-42",
+            "agent_id": PEER,
+            "request_id": "00",
+            "deliver_until_ms": 1_796_940_000_000_u64,
+        });
+        assert_eq!(
+            send_outcome(&resp, PEER, Some("order-42"), true),
+            format!(
+                "pending: queued; the daemon keeps retrying until 1796940000000 (unix ms)\n\
+                 check with: x0x direct receipt order-42 {PEER}"
+            )
+        );
+    }
+
+    #[test]
+    fn non_durable_send_does_not_claim_delivery() {
+        let resp = serde_json::json!({"ok": true, "path": "raw_quic", "retries_used": 0});
+        let line = send_outcome(&resp, PEER, None, false);
+        assert!(
+            line.starts_with("sent: no delivery ACK was requested"),
+            "{line}"
+        );
+        assert!(!line.contains("delivered"), "{line}");
+    }
+
+    /// Text mode prints the summary; the default and `--verbose` paths both
+    /// succeed against a canned daemon.
+    #[tokio::test]
+    async fn send_text_mode_succeeds_with_and_without_verbose() {
+        let mock_resp = serde_json::json!({"ok": true, "path": "gossip_inbox", "retries_used": 0});
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
+        for verbose in [false, true] {
+            send(
+                &client, PEER, "hello", None, None, None, false, false, true, None, None, verbose,
+            )
+            .await
+            .expect("text-mode send");
+        }
+    }
     #[tokio::test]
     async fn connect_returns_mock_response() {
         let mock_resp = serde_json::json!({"outcome": "Connected"});
@@ -186,6 +309,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await;
         assert!(result.is_ok(), "send should succeed: {:?}", result);
@@ -208,6 +332,7 @@ mod tests {
             true,
             None,
             None,
+            false,
         )
         .await;
         assert!(result.is_ok(), "send with ack should succeed: {:?}", result);
@@ -239,6 +364,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -254,6 +380,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -269,6 +396,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
@@ -326,6 +454,7 @@ mod tests {
             true,
             Some("order-7"),
             Some(1_800_000_000_000),
+            false,
         )
         .await
         .unwrap();
@@ -341,6 +470,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .await
         .unwrap();
