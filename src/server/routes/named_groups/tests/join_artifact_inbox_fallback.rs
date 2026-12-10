@@ -583,3 +583,117 @@ async fn an_active_replay_with_a_stale_epoch_welcome_gets_the_notice() {
     assert_eq!(state.welcome_fetch_admission.asked_total(), 0);
 }
 
+fn counting_transport(
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> impl FnMut(WelcomeBlobMessage) -> futures::future::Ready<std::result::Result<(), String>>
+       + Send
+       + 'static {
+    move |_| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        futures::future::ready(Ok(()))
+    }
+}
+
+fn welcome_streaming(state: &AppState, welcome_id: &str) -> bool {
+    state
+        .pending_welcome_streams
+        .try_lock()
+        .map(|streams| {
+            streams
+                .as_ref()
+                .is_some_and(|streams| streams.contains_key(welcome_id))
+        })
+        .unwrap_or(true)
+}
+
+#[tokio::test]
+async fn a_fetch_that_drops_an_expired_unconfirmed_welcome_counts_the_seat() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let member = advertised_recipient(&state, MachineId([7; 32]));
+    let member_hex = hex::encode(member.as_bytes());
+    let (key, _info) = treekem_group(&state, &[&member_hex]).await;
+    let welcome = stage_treekem_welcome(&state, &key, &member_hex, vec![1, 2, 3], 1).await;
+    if let Some(pending) = state
+        .pending_welcomes
+        .write()
+        .await
+        .get_mut(&welcome.welcome_id)
+    {
+        pending.created_at = Instant::now() - PENDING_WELCOME_TTL - Duration::from_secs(1);
+    }
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    handle_welcome_fetch_request_via(
+        &state,
+        &member,
+        key.clone(),
+        welcome.welcome_id.clone(),
+        None,
+        counting_transport(Arc::clone(&calls)),
+    )
+    .await;
+
+    assert!(!state
+        .pending_welcomes
+        .read()
+        .await
+        .contains_key(&welcome.welcome_id));
+    assert_eq!(
+        state
+            .groups_diagnostics
+            .counters_for_testing(&key)
+            .active_seats_welcome_unconfirmed,
+        1
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_stale_epoch_welcome_never_opens_a_stream() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let member = advertised_recipient(&state, MachineId([7; 32]));
+    let member_hex = hex::encode(member.as_bytes());
+    let (key, mut info) = treekem_group(&state, &[&member_hex]).await;
+    info.secret_epoch = 2 + WELCOME_RETAINED_EPOCH_WINDOW;
+    state.named_groups.write().await.insert(key.clone(), info);
+    let welcome = stage_treekem_welcome(&state, &key, &member_hex, vec![1, 2, 3], 1).await;
+    let staged_at = state
+        .pending_welcomes
+        .read()
+        .await
+        .get(&welcome.welcome_id)
+        .map(|pending| pending.created_at)
+        .expect("staged");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    handle_welcome_fetch_request_via(
+        &state,
+        &member,
+        key.clone(),
+        welcome.welcome_id.clone(),
+        None,
+        counting_transport(Arc::clone(&calls)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    assert!(!welcome_streaming(&state, &welcome.welcome_id));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(state
+        .pending_welcome_acks
+        .read()
+        .await
+        .get(&welcome.welcome_id)
+        .is_none());
+    assert_eq!(
+        welcome_frame_servable(&state, &key, &member_hex, &welcome.welcome_id, staged_at).await,
+        Err(WELCOME_STALE_EPOCH.to_string())
+    );
+}
+
+#[test]
+fn an_oversized_welcome_does_not_empty_the_cache() {
+    let mut welcomes = HashMap::new();
+    welcomes.insert("old".to_string(), pending("g", 1024, 30));
+    assert!(pending_welcome_evictions(&welcomes, "huge", PENDING_WELCOME_MAX_BYTES + 1).is_empty());
+}
