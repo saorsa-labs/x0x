@@ -6880,6 +6880,7 @@ const REVOCATION_SNAPSHOT_BUCKET_REFILL: std::time::Duration = std::time::Durati
 const REVOCATION_SNAPSHOT_MAX_BATCHES: usize = 4;
 const REVOCATION_SNAPSHOT_BATCH_PACING: std::time::Duration = std::time::Duration::from_millis(250);
 const REVOCATION_SNAPSHOT_BATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+const REVOCATION_SNAPSHOT_ROUND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 const REVOCATION_SNAPSHOT_PLANE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
 const REVOCATION_SNAPSHOT_FAULT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
 const REVOCATION_SNAPSHOT_CARRIERS: [&str; 3] =
@@ -7274,17 +7275,39 @@ impl RevocationSnapshotGate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotAbortReason {
+    Shutdown,
+    Preempted,
+    RoundDeadline,
+    TargetGone,
+}
+
+impl SnapshotAbortReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Preempted => "preempted",
+            Self::RoundDeadline => "round_deadline",
+            Self::TargetGone => "target_gone",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RevocationSnapshotRoundReport {
     generation: u64,
     total_batches: usize,
     any_open_carrier_sent: bool,
+    aborted_early: bool,
+    abort_reason: Option<SnapshotAbortReason>,
     carrier_outcomes: [(&'static str, &'static str); 3],
 }
 
 async fn execute_revocation_snapshot_round<F, Fut, S, SFut>(
     revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
     target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
     publish_batch: F,
     pace_between_batches: S,
 ) -> RevocationSnapshotRoundReport
@@ -7294,11 +7317,12 @@ where
         Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
     >,
     S: FnMut(std::time::Duration) -> SFut,
-    SFut: std::future::Future<Output = bool>,
+    SFut: std::future::Future<Output = ()>,
 {
     execute_revocation_snapshot_round_with(
         revocation_set,
         target,
+        shutdown_token,
         revocation_heartbeat_batches,
         publish_batch,
         pace_between_batches,
@@ -7309,6 +7333,7 @@ where
 async fn execute_revocation_snapshot_round_with<B, F, Fut, S, SFut>(
     revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
     target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
     mut build_batches: B,
     mut publish_batch: F,
     mut pace_between_batches: S,
@@ -7320,12 +7345,57 @@ where
         Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
     >,
     S: FnMut(std::time::Duration) -> SFut,
-    SFut: std::future::Future<Output = bool>,
+    SFut: std::future::Future<Output = ()>,
 {
     use saorsa_gossip_pubsub::TargetedPublishOutcome;
 
-    let publish_lock = revocation_set.read().await.publish_lock();
-    let _one_round = publish_lock.lock().await;
+    let (publish_lock, snapshot_preempt, initial_generation) = {
+        let set = revocation_set.read().await;
+        (set.publish_lock(), set.snapshot_preempt(), set.generation())
+    };
+
+    let mut carrier_outcomes = [
+        (REVOCATION_V2_TOPIC, "skipped"),
+        (REVOCATION_V3_TOPIC, "skipped"),
+        (REVOCATION_TOPIC, "skipped"),
+    ];
+
+    let one_round = {
+        let lock_fut = publish_lock.lock();
+        tokio::pin!(lock_fut);
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => Err(SnapshotAbortReason::Shutdown),
+            () = snapshot_preempt.wait_preempted() => Err(SnapshotAbortReason::Preempted),
+            () = tokio::time::sleep(REVOCATION_SNAPSHOT_ROUND_DEADLINE) => {
+                Err(SnapshotAbortReason::RoundDeadline)
+            }
+            guard = &mut lock_fut => Ok(guard),
+        }
+    };
+
+    let one_round = match one_round {
+        Ok(guard) => guard,
+        Err(reason) => {
+            tracing::debug!(
+                target = %hex::encode(target),
+                generation = initial_generation,
+                batches = 0usize,
+                abort_reason = reason.as_str(),
+                "revocation snapshot: round aborted before acquiring publish_lock"
+            );
+            return RevocationSnapshotRoundReport {
+                generation: initial_generation,
+                total_batches: 0,
+                any_open_carrier_sent: false,
+                aborted_early: true,
+                abort_reason: Some(reason),
+                carrier_outcomes,
+            };
+        }
+    };
+
+    let round_deadline = tokio::time::Instant::now() + REVOCATION_SNAPSHOT_ROUND_DEADLINE;
     let (generation, carriers) = {
         let set = revocation_set.read().await;
         (
@@ -7337,11 +7407,7 @@ where
     let target_peer = saorsa_gossip_types::PeerId::new(target);
     let mut total_batches = 0usize;
     let mut any_open_carrier_sent = false;
-    let mut carrier_outcomes = [
-        (REVOCATION_V2_TOPIC, "skipped"),
-        (REVOCATION_V3_TOPIC, "skipped"),
-        (REVOCATION_TOPIC, "skipped"),
-    ];
+    let mut abort_reason: Option<SnapshotAbortReason> = None;
 
     for (idx, (topic, encoded)) in carriers.into_iter().enumerate() {
         match encoded {
@@ -7373,25 +7439,88 @@ where
                 let batch_count = batches.len();
                 let mut all_sent = true;
                 let mut last_non_sent: Option<&'static str> = None;
-                let mut cancelled = false;
                 for (batch_idx, bytes) in batches.into_iter().enumerate() {
-                    if batch_idx > 0
-                        && !pace_between_batches(REVOCATION_SNAPSHOT_BATCH_PACING).await
-                    {
+                    if batch_idx > 0 {
+                        let pacing_abort = {
+                            let pacing_fut = pace_between_batches(REVOCATION_SNAPSHOT_BATCH_PACING);
+                            tokio::pin!(pacing_fut);
+                            tokio::select! {
+                                biased;
+                                () = shutdown_token.cancelled() => {
+                                    Some(SnapshotAbortReason::Shutdown)
+                                }
+                                () = snapshot_preempt.wait_preempted() => {
+                                    Some(SnapshotAbortReason::Preempted)
+                                }
+                                () = tokio::time::sleep_until(round_deadline) => {
+                                    Some(SnapshotAbortReason::RoundDeadline)
+                                }
+                                () = &mut pacing_fut => None,
+                            }
+                        };
+                        if let Some(reason) = pacing_abort {
+                            abort_reason = Some(reason);
+                            all_sent = false;
+                            last_non_sent = Some(reason.as_str());
+                            break;
+                        }
+                    }
+
+                    if shutdown_token.is_cancelled() {
+                        let reason = SnapshotAbortReason::Shutdown;
+                        abort_reason = Some(reason);
                         all_sent = false;
-                        last_non_sent = Some("cancelled");
-                        cancelled = true;
+                        last_non_sent = Some(reason.as_str());
                         break;
                     }
+                    if snapshot_preempt.is_active() {
+                        let reason = SnapshotAbortReason::Preempted;
+                        abort_reason = Some(reason);
+                        all_sent = false;
+                        last_non_sent = Some(reason.as_str());
+                        break;
+                    }
+                    let remaining =
+                        round_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        let reason = SnapshotAbortReason::RoundDeadline;
+                        abort_reason = Some(reason);
+                        all_sent = false;
+                        last_non_sent = Some(reason.as_str());
+                        break;
+                    }
+                    let batch_deadline = remaining.min(REVOCATION_SNAPSHOT_BATCH_DEADLINE);
+
                     total_batches += 1;
-                    match publish_batch(
-                        topic,
-                        bytes,
-                        target_peer,
-                        REVOCATION_SNAPSHOT_BATCH_DEADLINE,
-                    )
-                    .await
-                    {
+                    // Dropping an in-flight snapshot publish on shutdown, local-revoke
+                    // pre-emption, or the 8 s round deadline is accepted: sg 0.7.10 Drop
+                    // guards release send permits/streams, and the pre-empting revoke,
+                    // heartbeat, and 30 s anti-entropy heal any skipped IHAVE bookkeeping.
+                    let publish_result = {
+                        let publish_fut = publish_batch(topic, bytes, target_peer, batch_deadline);
+                        tokio::pin!(publish_fut);
+                        tokio::select! {
+                            biased;
+                            () = shutdown_token.cancelled() => Err(SnapshotAbortReason::Shutdown),
+                            () = snapshot_preempt.wait_preempted() => {
+                                Err(SnapshotAbortReason::Preempted)
+                            }
+                            () = tokio::time::sleep_until(round_deadline) => {
+                                Err(SnapshotAbortReason::RoundDeadline)
+                            }
+                            res = &mut publish_fut => Ok(res),
+                        }
+                    };
+                    let res = match publish_result {
+                        Ok(res) => res,
+                        Err(reason) => {
+                            abort_reason = Some(reason);
+                            all_sent = false;
+                            last_non_sent = Some(reason.as_str());
+                            break;
+                        }
+                    };
+                    match res {
                         Ok(TargetedPublishOutcome::Sent) => {}
                         Ok(TargetedPublishOutcome::Deferred) => {
                             all_sent = false;
@@ -7400,10 +7529,14 @@ where
                         Ok(TargetedPublishOutcome::NotConnected) => {
                             all_sent = false;
                             last_non_sent = Some("not_connected");
+                            abort_reason = Some(SnapshotAbortReason::TargetGone);
+                            break;
                         }
                         Ok(TargetedPublishOutcome::TimedOut) => {
                             all_sent = false;
                             last_non_sent = Some("timed_out");
+                            abort_reason = Some(SnapshotAbortReason::TargetGone);
+                            break;
                         }
                         Ok(TargetedPublishOutcome::Failed) => {
                             all_sent = false;
@@ -7429,17 +7562,31 @@ where
                 } else {
                     carrier_outcomes[idx] = (topic, last_non_sent.unwrap_or("failed"));
                 }
-                if cancelled {
+                if abort_reason.is_some() {
                     break;
                 }
             }
         }
     }
 
+    drop(one_round);
+
+    if let Some(reason) = abort_reason {
+        tracing::debug!(
+            target = %hex::encode(target),
+            generation,
+            batches = total_batches,
+            abort_reason = reason.as_str(),
+            "revocation snapshot: round aborted early"
+        );
+    }
+
     RevocationSnapshotRoundReport {
         generation,
         total_batches,
         any_open_carrier_sent,
+        aborted_early: abort_reason.is_some(),
+        abort_reason,
         carrier_outcomes,
     }
 }
@@ -7453,6 +7600,7 @@ async fn run_revocation_snapshot_round(
     execute_revocation_snapshot_round(
         revocation_set,
         target,
+        shutdown_token,
         |topic, bytes, peer, deadline| {
             let pubsub = runtime.pubsub();
             async move {
@@ -7466,13 +7614,7 @@ async fn run_revocation_snapshot_round(
                     .await
             }
         },
-        |pacing| async move {
-            tokio::select! {
-                biased;
-                () = shutdown_token.cancelled() => false,
-                () = tokio::time::sleep(pacing) => true,
-            }
-        },
+        tokio::time::sleep,
     )
     .await
 }
@@ -20837,8 +20979,16 @@ impl Agent {
 
         // 4. Publish on gossip (best-effort — local enforcement happens regardless).
         if let Some(rt) = &self.gossip_runtime {
-            let publish_lock = self.revocation_set.read().await.publish_lock();
-            let _one_round = publish_lock.lock().await;
+            let (publish_lock, snapshot_preempt) = {
+                let set = self.revocation_set.read().await;
+                (set.publish_lock(), set.snapshot_preempt())
+            };
+            // Drop the pre-emption guard as soon as the lock is acquired so
+            // queued snapshots wait on the lock instead of burning bucket tokens.
+            let _one_round = {
+                let _preempt = snapshot_preempt.raise();
+                publish_lock.lock().await
+            };
             let topic = match &record.subject {
                 revocation::RevokedSubject::AgentMachineBinding(_) => REVOCATION_V2_TOPIC,
                 revocation::RevokedSubject::ShareGrant(_) => REVOCATION_V3_TOPIC,
@@ -22856,6 +23006,11 @@ impl Agent {
                             v3_outcome = report.carrier_outcomes[1].1,
                             v1_outcome = report.carrier_outcomes[2].1,
                             any_sent = report.any_open_carrier_sent,
+                            aborted_early = report.aborted_early,
+                            abort_reason = report
+                                .abort_reason
+                                .map(SnapshotAbortReason::as_str)
+                                .unwrap_or("none"),
                             "revocation snapshot round finished"
                         );
                         let done_at = std::time::Instant::now();
@@ -22864,7 +23019,7 @@ impl Agent {
                         };
                         guard.finish_round(
                             &plan,
-                            report.any_open_carrier_sent,
+                            report.any_open_carrier_sent && !report.aborted_early,
                             report.generation,
                             done_at,
                         );
@@ -43997,18 +44152,25 @@ mod tests {
             let SnapshotPollOutcome::Publish(plan) = gate.poll(t1, &live, 0, false).outcome else {
                 panic!("expected Publish");
             };
+            let shutdown = tokio_util::sync::CancellationToken::new();
             let report = execute_revocation_snapshot_round(
                 &set,
                 plan.target,
+                &shutdown,
                 |_topic, _bytes, _peer, _deadline| async move { Ok(non_sent_outcome) },
-                |_pacing| async { true },
+                |_pacing| async {},
             )
             .await;
             assert!(
                 !report.any_open_carrier_sent,
                 "{non_sent_outcome:?} must not count as Sent"
             );
-            gate.finish_round(&plan, report.any_open_carrier_sent, report.generation, t1);
+            gate.finish_round(
+                &plan,
+                report.any_open_carrier_sent && !report.aborted_early,
+                report.generation,
+                t1,
+            );
             // No automatic retry: queue is empty.
             let idle = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 0, false);
             assert!(matches!(
@@ -44212,15 +44374,17 @@ mod tests {
         let statement = revocation::encode_empty_set_statement().expect("statement");
         let sent_empty = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sent_ref = std::sync::Arc::clone(&sent_empty);
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let report = execute_revocation_snapshot_round(
             &empty_open,
             test_machine_id(1),
+            &shutdown,
             move |topic, bytes, _peer, deadline| {
                 assert_eq!(deadline, REVOCATION_SNAPSHOT_BATCH_DEADLINE);
                 sent_ref.lock().unwrap().push((topic, bytes));
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         assert!(report.any_open_carrier_sent);
@@ -44272,11 +44436,12 @@ mod tests {
         let report_pop = execute_revocation_snapshot_round(
             &populated_lock,
             test_machine_id(2),
+            &shutdown,
             move |topic, bytes, _peer, _deadline| {
                 sent_pop_ref.lock().unwrap().push((topic, bytes));
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         assert!(report_pop.any_open_carrier_sent);
@@ -44293,11 +44458,12 @@ mod tests {
         let report_closed = execute_revocation_snapshot_round(
             &all_closed,
             test_machine_id(3),
+            &shutdown,
             move |topic, bytes, _peer, _deadline| {
                 sent_closed_ref.lock().unwrap().push((topic, bytes));
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         assert!(!report_closed.any_open_carrier_sent);
@@ -44391,14 +44557,16 @@ mod tests {
                 let lock = tokio::sync::RwLock::new(set);
                 let sent_topics = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
                 let sent_ref = std::sync::Arc::clone(&sent_topics);
+                let shutdown = tokio_util::sync::CancellationToken::new();
                 let report = execute_revocation_snapshot_round(
                     &lock,
                     test_machine_id(7),
+                    &shutdown,
                     move |topic, _bytes, _peer, _deadline| {
                         sent_ref.lock().unwrap().push(topic);
                         async { Ok(TargetedPublishOutcome::Sent) }
                     },
-                    |_pacing| async { true },
+                    |_pacing| async {},
                 )
                 .await;
                 assert!(report.any_open_carrier_sent);
@@ -44437,9 +44605,11 @@ mod tests {
             let published_events = std::sync::Arc::clone(&published_events);
             let captured_v1 = std::sync::Arc::clone(&captured_v1);
             tokio::spawn(async move {
+                let shutdown = tokio_util::sync::CancellationToken::new();
                 execute_revocation_snapshot_round(
                     &sender_lock,
                     test_machine_id(9),
+                    &shutdown,
                     move |topic, bytes, _peer, _deadline| {
                         let idx = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let entered_first = std::sync::Arc::clone(&entered_first);
@@ -44461,7 +44631,7 @@ mod tests {
                             Ok(TargetedPublishOutcome::Sent)
                         }
                     },
-                    |_pacing| async { true },
+                    |_pacing| async {},
                 )
                 .await
             })
@@ -44562,16 +44732,18 @@ mod tests {
         let empty_source = tokio::sync::RwLock::new(revocation::RevocationSet::new());
         let empty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let empty_ref = std::sync::Arc::clone(&empty_batches);
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let _ = execute_revocation_snapshot_round(
             &empty_source,
             test_machine_id(11),
+            &shutdown,
             move |topic, bytes, _peer, _deadline| {
                 if topic == REVOCATION_TOPIC {
                     empty_ref.lock().unwrap().push(bytes);
                 }
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         let stmt_bytes = empty_batches.lock().unwrap().pop().expect("v1 statement");
@@ -44619,13 +44791,14 @@ mod tests {
         let _ = execute_revocation_snapshot_round(
             &nonempty_lock,
             test_machine_id(12),
+            &shutdown,
             move |topic, bytes, _peer, _deadline| {
                 if topic == REVOCATION_TOPIC {
                     nonempty_ref.lock().unwrap().push(bytes);
                 }
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         let round_bytes = nonempty_batches.lock().unwrap().pop().expect("v1 round");
@@ -44690,16 +44863,18 @@ mod tests {
         let set_lock = tokio::sync::RwLock::new(set);
         let v1_sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let v1_ref = std::sync::Arc::clone(&v1_sent);
+        let shutdown = tokio_util::sync::CancellationToken::new();
         let _ = execute_revocation_snapshot_round(
             &set_lock,
             test_machine_id(20),
+            &shutdown,
             move |topic, bytes, _peer, _deadline| {
                 if topic == REVOCATION_TOPIC {
                     v1_ref.lock().unwrap().push(bytes);
                 }
                 async { Ok(TargetedPublishOutcome::Sent) }
             },
-            |_pacing| async { true },
+            |_pacing| async {},
         )
         .await;
         let mut decoded_hashes = std::collections::HashSet::new();
@@ -44725,6 +44900,7 @@ mod tests {
         let report = execute_revocation_snapshot_round_with(
             &set_lock,
             test_machine_id(21),
+            &shutdown,
             |_set, topic| match topic {
                 // 5 batches -> exceeds cap of 4, must be skipped whole.
                 REVOCATION_V2_TOPIC => Ok(vec![vec![1], vec![2], vec![3], vec![4], vec![5]]),
@@ -44740,7 +44916,7 @@ mod tests {
             },
             move |pacing| {
                 sleeps_ref.lock().unwrap().push(pacing);
-                async { true }
+                async {}
             },
         )
         .await;
@@ -44799,6 +44975,566 @@ mod tests {
 
         let cleared = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 1, false);
         assert!(matches!(cleared.outcome, SnapshotPollOutcome::Publish(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_round_deadline_aborts_stalled_publish_and_releases_lock() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let publish_lock = set_lock.read().await.publish_lock();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(30),
+                    &shutdown,
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        async move {
+                            let _drop_flag = drop_flag;
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        entered.notified().await;
+        assert!(publish_lock.try_lock().is_err());
+
+        let waiter_task = {
+            let publish_lock = std::sync::Arc::clone(&publish_lock);
+            tokio::spawn(async move {
+                let _guard = publish_lock.lock().await;
+                tokio::time::Instant::now().saturating_duration_since(start)
+            })
+        };
+
+        tokio::time::advance(std::time::Duration::from_millis(7_900)).await;
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(publish_lock.try_lock().is_err());
+
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        let report = snap_task.await.expect("snap join");
+        let lock_released_after = waiter_task.await.expect("waiter join");
+        let finished_after = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(report.aborted_early);
+        assert_eq!(
+            report.abort_reason,
+            Some(SnapshotAbortReason::RoundDeadline)
+        );
+        assert_eq!(report.total_batches, 1);
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "round_deadline")
+        );
+        assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "skipped"));
+        assert!(
+            lock_released_after <= REVOCATION_SNAPSHOT_ROUND_DEADLINE,
+            "publish_lock released after {lock_released_after:?}, expected <= {:?}",
+            REVOCATION_SNAPSHOT_ROUND_DEADLINE
+        );
+        assert_eq!(finished_after, REVOCATION_SNAPSHOT_ROUND_DEADLINE);
+        assert!(publish_lock.try_lock().is_ok());
+
+        let deadlines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deadlines_ref = std::sync::Arc::clone(&deadlines);
+        let clamped_report = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(31),
+            &shutdown,
+            move |topic, _bytes, _peer, deadline| {
+                deadlines_ref.lock().unwrap().push((topic, deadline));
+                async move {
+                    let sleep_for = if topic == REVOCATION_V2_TOPIC {
+                        std::time::Duration::from_secs(5)
+                    } else {
+                        std::time::Duration::from_secs(3)
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                    Ok(TargetedPublishOutcome::Sent)
+                }
+            },
+            tokio::time::sleep,
+        )
+        .await;
+
+        assert_eq!(
+            *deadlines.lock().unwrap(),
+            vec![
+                (REVOCATION_V2_TOPIC, std::time::Duration::from_secs(4)),
+                (REVOCATION_V3_TOPIC, std::time::Duration::from_secs(3)),
+            ]
+        );
+        assert_eq!(clamped_report.total_batches, 2);
+        assert!(clamped_report.any_open_carrier_sent);
+        assert!(clamped_report.aborted_early);
+        assert_eq!(
+            clamped_report.abort_reason,
+            Some(SnapshotAbortReason::RoundDeadline)
+        );
+        assert!(publish_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_preemption_drops_stalled_publish_without_interleaving() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            let events = std::sync::Arc::clone(&events);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(32),
+                    &shutdown,
+                    move |topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        let events = std::sync::Arc::clone(&events);
+                        async move {
+                            let _drop_flag = drop_flag;
+                            events.lock().unwrap().push(format!("snap:{topic}"));
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        entered.notified().await;
+
+        let revoke_task = {
+            let publish_lock = std::sync::Arc::clone(&publish_lock);
+            let snapshot_preempt = std::sync::Arc::clone(&snapshot_preempt);
+            let events = std::sync::Arc::clone(&events);
+            tokio::spawn(async move {
+                let _one_round = {
+                    let _preempt = snapshot_preempt.raise();
+                    publish_lock.lock().await
+                };
+                let acquired_after = tokio::time::Instant::now().saturating_duration_since(start);
+                assert!(!snapshot_preempt.is_active());
+                events.lock().unwrap().push("revoke:start".to_string());
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                events.lock().unwrap().push("revoke:done".to_string());
+                acquired_after
+            })
+        };
+
+        let report = snap_task.await.expect("snap join");
+        let revoke_acquired_after = revoke_task.await.expect("revoke join");
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(report.aborted_early);
+        assert_eq!(report.abort_reason, Some(SnapshotAbortReason::Preempted));
+        assert_eq!(report.total_batches, 1);
+        assert_eq!(revoke_acquired_after, std::time::Duration::ZERO);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                format!("snap:{REVOCATION_V2_TOPIC}"),
+                "revoke:start".to_string(),
+                "revoke:done".to_string(),
+            ]
+        );
+
+        let g1 = snapshot_preempt.raise();
+        let g2 = snapshot_preempt.raise();
+        snapshot_preempt.wait_preempted().await;
+        drop(g1);
+        assert!(snapshot_preempt.is_active());
+        drop(g2);
+        assert!(!snapshot_preempt.is_active());
+
+        let waiter = {
+            let snapshot_preempt = std::sync::Arc::clone(&snapshot_preempt);
+            tokio::spawn(async move {
+                snapshot_preempt.wait_preempted().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        let g3 = snapshot_preempt.raise();
+        waiter.await.expect("waiter join");
+        drop(g3);
+        assert!(!snapshot_preempt.is_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_shutdown_cancels_mid_publish_and_in_lock_wait() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+
+        let shutdown_mid = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = tokio::time::Instant::now();
+        let mid_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown_mid.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(33),
+                    &shutdown,
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        async move {
+                            let _drop_flag = drop_flag;
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        entered.notified().await;
+        shutdown_mid.cancel();
+        let mid_report = mid_task.await.expect("mid join");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(mid_report.aborted_early);
+        assert_eq!(mid_report.abort_reason, Some(SnapshotAbortReason::Shutdown));
+        assert_eq!(
+            tokio::time::Instant::now().saturating_duration_since(start),
+            std::time::Duration::ZERO
+        );
+        assert!(publish_lock.try_lock().is_ok());
+
+        let held = publish_lock.lock().await;
+        let shutdown_lock = tokio_util::sync::CancellationToken::new();
+        let lock_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown_lock.clone();
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(34),
+                    &shutdown,
+                    |_topic, _bytes, _peer, _deadline| async { Ok(TargetedPublishOutcome::Sent) },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        shutdown_lock.cancel();
+        let lock_report = lock_task.await.expect("lock join");
+        assert!(lock_report.aborted_early);
+        assert_eq!(
+            lock_report.abort_reason,
+            Some(SnapshotAbortReason::Shutdown)
+        );
+        assert_eq!(lock_report.total_batches, 0);
+
+        let no_shutdown = tokio_util::sync::CancellationToken::new();
+        let preempt_lock_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = no_shutdown.clone();
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(35),
+                    &shutdown,
+                    |_topic, _bytes, _peer, _deadline| async { Ok(TargetedPublishOutcome::Sent) },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let preempt_guard = snapshot_preempt.raise();
+        let preempt_lock_report = preempt_lock_task.await.expect("preempt lock join");
+        drop(preempt_guard);
+        drop(held);
+        assert!(preempt_lock_report.aborted_early);
+        assert_eq!(
+            preempt_lock_report.abort_reason,
+            Some(SnapshotAbortReason::Preempted)
+        );
+        assert_eq!(preempt_lock_report.total_batches, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_fail_fast_on_target_gone_and_continues_on_deferred_or_failed() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set_lock = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        for (outcome, label) in [
+            (TargetedPublishOutcome::NotConnected, "not_connected"),
+            (TargetedPublishOutcome::TimedOut, "timed_out"),
+        ] {
+            let report = execute_revocation_snapshot_round(
+                &set_lock,
+                test_machine_id(36),
+                &shutdown,
+                move |_topic, _bytes, _peer, _deadline| async move { Ok(outcome) },
+                tokio::time::sleep,
+            )
+            .await;
+            assert!(report.aborted_early);
+            assert_eq!(report.abort_reason, Some(SnapshotAbortReason::TargetGone));
+            assert_eq!(report.total_batches, 1);
+            assert!(!report.any_open_carrier_sent);
+            assert_eq!(report.carrier_outcomes[0], (REVOCATION_V2_TOPIC, label));
+            assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "skipped"));
+            assert_eq!(report.carrier_outcomes[2], (REVOCATION_TOPIC, "skipped"));
+        }
+
+        let report = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(37),
+            &shutdown,
+            |topic, _bytes, _peer, _deadline| async move {
+                let outcome = match topic {
+                    REVOCATION_V2_TOPIC => TargetedPublishOutcome::Deferred,
+                    REVOCATION_V3_TOPIC => TargetedPublishOutcome::Failed,
+                    _ => TargetedPublishOutcome::Sent,
+                };
+                Ok(outcome)
+            },
+            tokio::time::sleep,
+        )
+        .await;
+        assert!(!report.aborted_early);
+        assert_eq!(report.abort_reason, None);
+        assert_eq!(report.total_batches, 3);
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            report.carrier_outcomes,
+            [
+                (REVOCATION_V2_TOPIC, "deferred"),
+                (REVOCATION_V3_TOPIC, "failed"),
+                (REVOCATION_TOPIC, "sent"),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_aborted_round_leaves_cooldown_unarmed_after_carrier0_sent() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        for (idx, expected_reason) in [
+            SnapshotAbortReason::RoundDeadline,
+            SnapshotAbortReason::Preempted,
+            SnapshotAbortReason::Shutdown,
+            SnapshotAbortReason::TargetGone,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let set_lock =
+                std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+            let snapshot_preempt = set_lock.read().await.snapshot_preempt();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let t0 = std::time::Instant::now();
+            let mut gate = RevocationSnapshotGate::new(t0);
+            let peer = test_machine_id(40 + idx as u32);
+            let live = std::collections::HashSet::from([peer]);
+            gate.enqueue(peer, t0);
+            let _ = gate.poll(t0, &live, 0, false);
+            let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+            let SnapshotPollOutcome::Publish(plan) = gate.poll(t1, &live, 0, false).outcome else {
+                panic!("expected Publish");
+            };
+
+            let report = {
+                let shutdown_ref = shutdown.clone();
+                let preempt_ref = std::sync::Arc::clone(&snapshot_preempt);
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    plan.target,
+                    &shutdown,
+                    move |topic, _bytes, _peer, _deadline| {
+                        let shutdown_ref = shutdown_ref.clone();
+                        let preempt_ref = std::sync::Arc::clone(&preempt_ref);
+                        async move {
+                            if topic == REVOCATION_V2_TOPIC {
+                                return Ok(TargetedPublishOutcome::Sent);
+                            }
+                            match expected_reason {
+                                SnapshotAbortReason::RoundDeadline => {
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::Preempted => {
+                                    let _guard = preempt_ref.raise();
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::Shutdown => {
+                                    shutdown_ref.cancel();
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::TargetGone => {
+                                    Ok(TargetedPublishOutcome::TimedOut)
+                                }
+                            }
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            };
+
+            assert!(report.any_open_carrier_sent);
+            assert!(report.aborted_early);
+            assert_eq!(report.abort_reason, Some(expected_reason));
+            gate.finish_round(
+                &plan,
+                report.any_open_carrier_sent && !report.aborted_early,
+                report.generation,
+                t1,
+            );
+            assert!(!gate.cooldown.contains_key(&peer));
+
+            let t2 = t1 + std::time::Duration::from_secs(1);
+            gate.enqueue(peer, t2);
+            let _ = gate.poll(t2, &live, 0, false);
+            let retry = gate.poll(t2 + REVOCATION_SNAPSHOT_SETTLE, &live, 0, false);
+            let SnapshotPollOutcome::Publish(retry_plan) = retry.outcome else {
+                panic!("expected unarmed cooldown after {expected_reason:?}");
+            };
+            assert_eq!(retry_plan.trigger, SnapshotTrigger::New);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_pacing_wakes_immediately_on_preemption() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let batch0_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let batch0_done = std::sync::Arc::clone(&batch0_done);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round_with(
+                    &set_lock,
+                    test_machine_id(50),
+                    &shutdown,
+                    |_set, topic| match topic {
+                        REVOCATION_V2_TOPIC => Ok(vec![vec![1], vec![2], vec![3]]),
+                        _ => Ok(Vec::new()),
+                    },
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let batch0_done = std::sync::Arc::clone(&batch0_done);
+                        async move {
+                            batch0_done.notify_one();
+                            Ok(TargetedPublishOutcome::Sent)
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        batch0_done.notified().await;
+        tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        let preempt_guard = snapshot_preempt.raise();
+        let report = snap_task.await.expect("snap join");
+        drop(preempt_guard);
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert!(elapsed < REVOCATION_SNAPSHOT_BATCH_PACING);
+        assert_eq!(elapsed, std::time::Duration::from_millis(10));
+        assert_eq!(report.total_batches, 1);
+        assert!(report.aborted_early);
+        assert_eq!(report.abort_reason, Some(SnapshotAbortReason::Preempted));
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "preempted")
+        );
+        assert!(publish_lock.try_lock().is_ok());
     }
 
     /// #1868 review: machine subjects. A machine on a Known contact is
