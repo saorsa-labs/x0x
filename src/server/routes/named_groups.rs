@@ -54534,9 +54534,14 @@ pub(super) enum JoinArtifactDelivery {
     PinnedThenAdmittedInbox,
 }
 
-/// The bound on the admitted inbox leg, further capped by the artifact's
-/// deadline.
 const JOIN_ARTIFACT_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An inbox leg that admission or the machine pin refused is a policy
+/// answer, not an undelivered artifact.
+fn join_artifact_inbox_leg_refused(inbox_error: &str) -> bool {
+    inbox_error.contains(x0x::dm::PINNED_ADMISSION_REFUSED)
+        || inbox_error.contains(x0x::dm::INBOX_FALLBACK_PIN_MISMATCH)
+}
 
 /// Whether a failed pinned exchange failed on transport, the only failure
 /// that may take the admitted inbox leg. An admission refusal, a pairing
@@ -54657,9 +54662,6 @@ async fn send_join_artifact_exchange(
                     Ok(())
                 }
                 Some(Err(inbox_error)) => {
-                    state
-                        .groups_diagnostics
-                        .record_join_artifact_send_failed(group_id);
                     tracing::debug!(
                         group_id = %LogHexId::group(group_id),
                         recipient = %LogHexId::agent(&hex::encode(recipient.as_bytes())),
@@ -54668,10 +54670,17 @@ async fn send_join_artifact_exchange(
                         inbox_error = %inbox_error,
                         "join artifact undeliverable on the pinned and the admitted inbox legs"
                     );
-                    Err(reason)
+                    if join_artifact_inbox_leg_refused(&inbox_error) {
+                        Err(inbox_error)
+                    } else {
+                        state
+                            .groups_diagnostics
+                            .record_join_artifact_send_failed(group_id);
+                        Err(reason)
+                    }
                 }
                 None => {
-                    if transport {
+                    if transport && delivery == JoinArtifactDelivery::PinnedThenAdmittedInbox {
                         state
                             .groups_diagnostics
                             .record_join_artifact_send_failed(group_id);

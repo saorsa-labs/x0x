@@ -98,7 +98,7 @@ async fn pinned_only_never_takes_the_inbox() {
 
     assert!(outcome.is_err());
     assert!(state.agent.inbox_standin_egress_for_testing().is_empty());
-    assert_eq!(fallbacks(&state, "g2"), (0, 1));
+    assert_eq!(fallbacks(&state, "g2"), (0, 0));
 }
 
 #[tokio::test(start_paused = true)]
@@ -147,9 +147,13 @@ async fn a_machine_pinned_frame_falls_back_only_to_its_own_machine() {
         JoinArtifactDelivery::PinnedThenAdmittedInbox,
     )
     .await;
-    assert!(mismatch.is_err());
+    let error = mismatch.expect_err("pin mismatch");
+    assert!(
+        error.contains(x0x::dm::INBOX_FALLBACK_PIN_MISMATCH),
+        "{error}"
+    );
     assert!(state.agent.inbox_standin_egress_for_testing().is_empty());
-    assert_eq!(fallbacks(&state, "g4"), (0, 1));
+    assert_eq!(fallbacks(&state, "g4"), (0, 0));
 
     let matched = send_join_artifact_to_machine(
         &state,
@@ -168,6 +172,75 @@ async fn a_machine_pinned_frame_falls_back_only_to_its_own_machine() {
         state.agent.inbox_standin_egress_for_testing(),
         vec![(recipient, advertised, b"chunk".to_vec())]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inbox_leg_admission_refusal_is_returned_and_not_counted_as_failed() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    state
+        .agent
+        .set_pinned_standin_strict_resolution_for_testing(true);
+    state.agent.set_inbox_standin_for_testing(true);
+    let recipient = advertised_recipient(&state, MachineId([4; 32]));
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted_refusal: x0x::dm::ArtifactAdmission = {
+        let asked = Arc::clone(&asked);
+        Arc::new(move || {
+            asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { None })
+        })
+    };
+
+    let outcome = send_join_artifact(
+        &state,
+        &recipient,
+        b"join-result-frame",
+        "g6",
+        "join_result",
+        counted_refusal,
+        deadline(),
+        JoinArtifactDelivery::PinnedThenAdmittedInbox,
+    )
+    .await;
+
+    let error = outcome.expect_err("inbox leg refused");
+    assert!(error.contains(x0x::dm::PINNED_ADMISSION_REFUSED), "{error}");
+    assert!(state.agent.inbox_standin_egress_for_testing().is_empty());
+    assert_eq!(fallbacks(&state, "g6"), (0, 0));
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_inbox_seam_refuses_an_advert_whose_kem_key_changed() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    state.agent.set_inbox_standin_for_testing(true);
+    let machine = MachineId([6; 32]);
+    let recipient = advertised_recipient(&state, machine);
+    let rekeying: x0x::dm::ArtifactAdmission = {
+        let state = Arc::clone(&state);
+        Arc::new(move || {
+            let state = Arc::clone(&state);
+            Box::pin(async move {
+                assert!(state.agent.capability_store().insert(
+                    recipient,
+                    machine,
+                    x0x::dm::DmCapabilities::v1_gossip_ready(vec![3u8; 1184]),
+                    x0x::dm::now_unix_ms() + 1_000,
+                ));
+                let seam: x0x::dm::SeamAdmission = Box::new(|| true);
+                Some(seam)
+            })
+        })
+    };
+    let error = state
+        .agent
+        .send_direct_inbox_admitted(&recipient, None, b"x", &rekeying)
+        .await
+        .expect_err("rekeyed advert");
+    assert!(error
+        .to_string()
+        .contains(x0x::dm::PINNED_ADMISSION_REFUSED));
+    assert!(state.agent.inbox_standin_egress_for_testing().is_empty());
 }
 
 #[tokio::test]
