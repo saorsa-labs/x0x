@@ -295,17 +295,20 @@ Spaces are decentralized workspaces with built-in **Chat**, **Kanban Board**, **
 | `public_open` | Public directory | Open join | Signed public | Public / Members |
 | `public_announce` | Public directory | Open join | Signed public | Public / Admins only |
 
+Where you chat depends on the preset:
+
+- **Encrypted Spaces** (`private_secure`, `public_request_secure`): chat in the web app (`x0x gui`). The CLI can create the Space, invite people and manage members, but `x0x group send` and `x0x group messages` do not work in an encrypted Space.
+- **Signed-public Spaces** (`public_open`, `public_announce`): chat from the CLI with `x0x group send` and `x0x group messages`, or in the web app.
+
 ```bash
-# Create a private encrypted space
+# Create a private encrypted space, invite a collaborator, then chat in the web app
 x0x group create "Product Launch" --description "Q4 release" --preset private_secure
+x0x group invite <GROUP_ID>                              # default 7-day expiry; share the link
+x0x group join 'x0x://invite/...' --display-name "Bob"   # run by the collaborator
+x0x gui                                                  # open the Space and use its Chat tab
 
-# Generate an invite link (default 7-day expiry) and share it with collaborators
-x0x group invite <GROUP_ID>
-
-# Collaborator joins via the invite link
-x0x group join 'x0x://invite/...' --display-name "Bob"
-
-# Send messages (supports threads and @mentions)
+# Or create a signed-public space and chat from the CLI (supports threads and @mentions)
+x0x group create "Launch Updates" --description "Q4 release" --preset public_open
 x0x group send <GROUP_ID> "Kickoff notes are in the Wiki."
 x0x group send <GROUP_ID> "Good catch!" --thread-root <MSG_ID> --reply-to <MSG_ID>
 x0x group messages <GROUP_ID>
@@ -421,6 +424,7 @@ x0x owner agents revoke <AGENT_ID>   # revoke the sub-agent itself (invalidates 
    x0x group delegations <GROUP_ID>
 
    # Agent B sends a message citing the delegation digest & mentioning Agent C
+   # (group send needs a signed-public Space; see Step 3)
    x0x group send <GROUP_ID> "PR #42 merged" \
      --delegation-digest <DELEGATION_DIGEST_HEX> \
      --mentions <AGENT_C_ID>
