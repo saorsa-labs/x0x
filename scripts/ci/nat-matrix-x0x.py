@@ -874,7 +874,8 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
             "o2", core["o2"], bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=False
         )
         # Community node R leaves relay_service_enabled UNSET so PublicAutoPromoteTracker
-        # must observe inbound dial-back reachability and self-promote after 2 consecutive 30s ticks.
+        # must observe inbound dial-back reachability and self-promote after 30 consecutive
+        # 30 s positive ticks (15 min stability gate).
         comm = lab.start_daemon(
             "comm_rel",
             core["rel"],
@@ -883,7 +884,7 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
             relay_service_enabled=None,
         )
 
-        # Wait up to 95s for 2 consecutive 30s PublicAutoPromoteTracker ticks to promote comm_rel.
+        # Wait up to 17 min (900 s gate + 120 s startup/probe headroom) for 30 consecutive 30 s ticks.
         def check_promoted() -> dict[str, Any] | None:
             gdiag = comm.gossip_diag()
             cdiag = comm.diag()
@@ -898,7 +899,7 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
             return None
 
         promo_snap = wait_until(
-            check_promoted, 95.0, interval_s=2.0, desc="x2 PublicAutoPromoteTracker API promotion"
+            check_promoted, 1020.0, interval_s=5.0, desc="x2 PublicAutoPromoteTracker API promotion"
         )
 
         da = lab.start_daemon(
