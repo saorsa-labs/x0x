@@ -574,6 +574,14 @@ pub struct DaemonNetworkConfig {
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
 
+    /// Shared per-site upload budget in megabits per second (`[network] site_max_upload_mbps`).
+    ///
+    /// Unset defaults to `8.0` Mbps on Leaf daemons (`min(node_cap, max(site_max / N_site, 1.0))`);
+    /// explicit `0.0` disables per-site sharing. Never lowers an explicit
+    /// `max_upload_mbps` and never affects Full daemons.
+    #[serde(default)]
+    pub site_max_upload_mbps: Option<f64>,
+
     /// MASQUE relay forwarding mode (`[network] relay_forward_mode`: `"hybrid"` or `"stream"`).
     /// Unset defaults to `"hybrid"`.
     #[serde(default)]
@@ -623,6 +631,7 @@ impl DaemonNetworkConfig {
     /// Returns a human-readable message naming the key and the bound.
     pub fn validate(&self) -> Result<(), String> {
         x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)?;
+        x0x::network::upload_cap::validate_site_max_upload_mbps(self.site_max_upload_mbps)?;
         if let Some(ref mode) = self.relay_forward_mode {
             x0x::network::parse_relay_forward_mode(mode)?;
         }
@@ -630,6 +639,11 @@ impl DaemonNetworkConfig {
             x0x::network::parse_keep_alive_policy(policy)?;
         }
         Ok(())
+    }
+
+    /// Resolve `[network] site_max_upload_mbps` (`None` -> `Some(8.0)`, `Some(0.0)` -> `None`).
+    pub fn resolved_site_max_upload_mbps(&self) -> Option<f64> {
+        x0x::network::upload_cap::resolve_site_max_upload_mbps(self.site_max_upload_mbps)
     }
 
     /// Resolve `[network] relay_forward_mode`, defaulting to `Hybrid`.
@@ -653,6 +667,7 @@ impl Default for DaemonNetworkConfig {
     fn default() -> Self {
         Self {
             max_upload_mbps: None,
+            site_max_upload_mbps: None,
             relay_forward_mode: None,
             auto_migrate: true,
             standby_relay_failover: true,
@@ -2683,5 +2698,44 @@ abort_on_stall = true
         let cfg: super::DaemonConfig =
             toml::from_str("[network]\nauto_migrate = true\n").expect("parses");
         assert!(cfg.network.auto_promote_public);
+    }
+
+    #[test]
+    fn network_site_max_upload_mbps_defaults_parses_and_validates() {
+        let default_cfg: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(default_cfg.network.site_max_upload_mbps, None);
+        assert_eq!(
+            default_cfg.network.resolved_site_max_upload_mbps(),
+            Some(x0x::network::upload_cap::DEFAULT_SITE_MAX_UPLOAD_MBPS)
+        );
+        assert!(default_cfg.network.validate().is_ok());
+
+        let (parsed, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nsite_max_upload_mbps = 6.0\n",
+        )
+        .expect("parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert_eq!(parsed.network.site_max_upload_mbps, Some(6.0));
+        assert_eq!(parsed.network.resolved_site_max_upload_mbps(), Some(6.0));
+        assert!(parsed.network.validate().is_ok());
+
+        let disabled: DaemonConfig =
+            toml::from_str("[network]\nsite_max_upload_mbps = 0.0\n").expect("zero parses");
+        assert_eq!(disabled.network.site_max_upload_mbps, Some(0.0));
+        assert_eq!(disabled.network.resolved_site_max_upload_mbps(), None);
+        assert!(disabled.network.validate().is_ok());
+
+        for bad in [
+            "[network]\nsite_max_upload_mbps = -1.0\n",
+            "[network]\nsite_max_upload_mbps = 0.001\n",
+            "[network]\nsite_max_upload_mbps = 200000.0\n",
+        ] {
+            let cfg: DaemonConfig = toml::from_str(bad).expect("invalid value parses as f64");
+            let err = cfg.network.validate().unwrap_err();
+            assert!(
+                err.contains("site_max_upload_mbps"),
+                "error should name site_max_upload_mbps: {err}"
+            );
+        }
     }
 }
