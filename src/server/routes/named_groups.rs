@@ -2099,13 +2099,15 @@ async fn stage_no_eligible_admin_notice_for_withheld_join(
 
 /// A08 (amendment of 10 Dec 2026): the answer to a self-delivered
 /// `MemberJoined` from a member already Active on a TreeKEM group. The
-/// roster does not change. A revoked joiner gets nothing. A Welcome this
-/// admin still stages for the member is served again over the join-artifact
-/// rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`]); a staged join
-/// result is served on the joiner's own poll. With neither, a joiner that
-/// advertises `join_pending_notice_v1` gets a staged notice with cause
-/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`]; any other joiner
-/// gets nothing.
+/// roster does not change. A joiner the serving guard refuses gets nothing
+/// (no oracle), and so does a joiner whose Welcome already completed. A
+/// live Welcome inside the retained epoch window is served again over the
+/// join-artifact rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`])
+/// through the Welcome fetch admission; a staged join result is served on
+/// the joiner's own poll. With neither, a joiner that advertises
+/// `join_pending_notice_v1` gets a notice with cause
+/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`], staged under the
+/// stable group id its fetch names; any other joiner gets nothing.
 async fn answer_active_member_joined_replay(
     state: &Arc<AppState>,
     group_key: &str,
@@ -2117,30 +2119,35 @@ async fn answer_active_member_joined_replay(
     let Ok(member) = parse_agent_id_hex(member_agent_id) else {
         return;
     };
+    if join_artifact_serving_refusal(state, group_key, member_agent_id)
+        .await
+        .is_some()
     {
-        let revocation_set = state.agent.revocation_set();
-        let set = revocation_set.read().await;
-        if set.revocation_resync_required() || set.is_agent_revoked(&member) {
-            return;
-        }
+        return;
     }
     let names = [
         group_key,
         info.stable_group_id(),
         info.mls_group_id.as_str(),
     ];
-    let staged_welcome = state
-        .pending_welcomes
-        .read()
-        .await
-        .iter()
-        .filter(|(_, pending)| {
-            pending.joiner_agent == member_agent_id
-                && names.contains(&pending.group_id.as_str())
-                && pending.created_at.elapsed() < PENDING_WELCOME_TTL
-        })
-        .max_by_key(|(_, pending)| pending.created_at)
-        .map(|(id, pending)| (id.clone(), pending.group_id.clone()));
+    let staged_welcome = {
+        let welcomes = state.pending_welcomes.read().await;
+        let live: Vec<_> = welcomes
+            .iter()
+            .filter(|(_, pending)| {
+                pending.joiner_agent == member_agent_id
+                    && names.contains(&pending.group_id.as_str())
+                    && pending.created_at.elapsed() < PENDING_WELCOME_TTL
+            })
+            .collect();
+        if live.iter().any(|(_, pending)| pending.complete_sent) {
+            return;
+        }
+        live.into_iter()
+            .filter(|(_, pending)| !welcome_epoch_is_stale(pending.epoch, info.secret_epoch))
+            .max_by_key(|(_, pending)| pending.created_at)
+            .map(|(id, pending)| (id.clone(), pending.group_id.clone()))
+    };
     if let Some((welcome_id, welcome_group)) = staged_welcome {
         let streaming = state
             .pending_welcome_streams
@@ -2148,33 +2155,36 @@ async fn answer_active_member_joined_replay(
             .await
             .as_ref()
             .is_some_and(|streams| streams.contains_key(&welcome_id));
-        if !streaming {
-            let task_state = Arc::clone(state);
-            state.spawn_detached(async move {
-                let _ = tokio::time::timeout(
-                    WELCOME_FETCH_HANDLER_TIMEOUT,
-                    handle_welcome_fetch_request(
-                        &task_state,
-                        &member,
-                        welcome_group,
-                        welcome_id,
-                        None,
-                    ),
-                )
-                .await;
-            });
+        if streaming {
+            return;
         }
+        let Ok(ticket) = state
+            .welcome_fetch_admission
+            .try_admit(&welcome_id, &welcome_group)
+        else {
+            return;
+        };
+        let task_state = Arc::clone(state);
+        state.spawn_detached(async move {
+            let _ticket = ticket;
+            let _ = tokio::time::timeout(
+                WELCOME_FETCH_HANDLER_TIMEOUT,
+                handle_welcome_fetch_request(&task_state, &member, welcome_group, welcome_id, None),
+            )
+            .await;
+        });
         return;
     }
-    let result_staged = names.iter().any(|name| {
-        state.pending_join_results.try_read().is_ok_and(|results| {
+    {
+        let results = state.pending_join_results.read().await;
+        let result_staged = names.iter().any(|name| {
             results
                 .get(&join_result_key(name, member_agent_id))
                 .is_some_and(|pending| pending.created_at.elapsed() < PENDING_JOIN_RESULT_TTL)
-        })
-    });
-    if result_staged {
-        return;
+        });
+        if result_staged {
+            return;
+        }
     }
     let Some(attempt_id) = attempt_id else {
         return;
@@ -2189,7 +2199,7 @@ async fn answer_active_member_joined_replay(
     }
     stage_join_pending_notice(
         state,
-        group_key,
+        info.stable_group_id(),
         member_agent_id,
         &attempt_id,
         JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED,
