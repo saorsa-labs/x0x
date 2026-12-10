@@ -207,6 +207,8 @@ pub async fn join_status(client: &DaemonClient, group_id: &str) -> Result<()> {
 
 /// `x0x group join --wait <secs>` — poll join-status until terminal or the
 /// window closes; prints the typed refusal when one is recorded (#477).
+/// `awaiting_keys` keeps waiting: the seat exists but its TreeKEM Welcome
+/// has not been applied yet.
 pub async fn join_wait(client: &DaemonClient, group_id: &str, seconds: u64) -> Result<()> {
     client.ensure_running().await?;
     // #477 (r1 review item 11): checked — `Instant + Duration` panics on
@@ -226,7 +228,7 @@ pub async fn join_wait(client: &DaemonClient, group_id: &str, seconds: u64) -> R
         let pending = resp
             .get("join_state")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s == "pending_authority_commit");
+            .is_some_and(|s| matches!(s, "pending_authority_commit" | "awaiting_keys"));
         if !pending || std::time::Instant::now() >= deadline {
             print_value(client.format(), &resp);
             return Ok(());
