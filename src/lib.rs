@@ -12945,6 +12945,7 @@ impl Agent {
                         .as_ref()
                         .map(|c| c.kem_public_key.clone())
                         .unwrap_or_default();
+                    let peer_max_protocol_version = cap.as_ref().map(|c| c.max_protocol_version);
                     // X0X-0041: build a lifecycle hint when the recipient's
                     // machine_id is known. The retry loop short-circuits on
                     // `Replaced` for that machine_id rather than serving out
@@ -12964,6 +12965,7 @@ impl Agent {
                         *to,
                         cap_machine,
                         &kem_pub,
+                        peer_max_protocol_version,
                         payload,
                         &config,
                         lifecycle_hint,
@@ -18728,7 +18730,7 @@ impl Agent {
         // a strict sender then gets a typed 409 rather than clearing its gate
         // and hanging on a waiter this daemon can never satisfy.
         let mut upgraded = if self.history_handle.is_some() {
-            dm::DmCapabilities::v2_durable_gossip_ready(kem_keypair.public_bytes.clone())
+            dm::DmCapabilities::v3_durable_gossip_ready(kem_keypair.public_bytes.clone())
         } else {
             dm::DmCapabilities::v1_gossip_ready(kem_keypair.public_bytes.clone())
         };
@@ -49037,8 +49039,8 @@ async fn dm_capability_advert_tracks_durable_history_presence() {
 
     assert_eq!(
         advertised_ceiling(true).await,
-        dm::DM_PROTOCOL_DURABLE_ACK,
-        "durable history enabled must advertise the v2 ceiling"
+        dm::DM_PROTOCOL_V3_KDF,
+        "durable history enabled must advertise the v3 ceiling"
     );
     assert_eq!(
         advertised_ceiling(false).await,

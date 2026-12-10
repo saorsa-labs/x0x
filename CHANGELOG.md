@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **DM protocol v3 HKDF-SHA3-256 key schedule (D6, programme B4, A07 amendment of 9 Dec 2026):** Adds `DM_PROTOCOL_V3_KDF = 3` (`DM_PROTOCOL_VERSION = 3`) keeping v2 durable application-ACK semantics while deriving the ChaCha20-Poly1305 AEAD key via `saorsa_pqc::api::kdf::KdfAlgorithm::HkdfSha3_256` (salt `x0x-dm-v3-kdf-salt`, info `x0x-dm-v3-aead-key\0 || protocol_version || sender_agent_id || sender_machine_id || recipient_agent_id || request_id || len(kem_ciphertext) || kem_ciphertext`) held in `Zeroizing<[u8; 32]>`, and extends v3 AEAD associated data to `x0x-dm-payload-v3 || protocol_version || request_id || sender_agent_id || sender_machine_id || recipient_agent_id || created_at || expires_at`. Strict durable sends stamp v3 when the verified peer advertises `max_protocol_version >= 3` and v2 when `== 2`; non-strict sends stay v1; durable-capable nodes advertise v3 via `DmCapabilities::v3_durable_gossip_ready` while history-off nodes stay v1. Adds `DmKeyContext`, `encrypt_payload_v`, `decrypt_envelope_payload` (fail-closed without legacy key fallback), `negotiated_send_protocol_version`, and `ack_semantics` so v2/v3 cross-version retries share durable binding digests, replay re-ACKs, and sender waiters while keeping v1/v2 wire bytes and v1-vs-v2 exactness unchanged.
+
 ### Fixed
 
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.

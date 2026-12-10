@@ -5,9 +5,10 @@
 use crate::contacts::ContactStore;
 use crate::direct::DirectMessaging;
 use crate::dm::{
-    decrypt_payload, dm_inbox_topic, now_unix_ms, validate_timestamp_window, DmAckOutcome, DmBody,
-    DmEnvelope, DmOriginAttestation, DmPayload, EnvelopeBuilder, InFlightAcks, RecentDeliveryCache,
-    DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1, DM_PROTOCOL_VERSION, MAX_ENVELOPE_BYTES,
+    ack_semantics, decrypt_envelope_payload, dm_inbox_topic, now_unix_ms,
+    validate_timestamp_window, DmAckOutcome, DmBody, DmEnvelope, DmOriginAttestation,
+    EnvelopeBuilder, InFlightAcks, RecentDeliveryCache, DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1,
+    DM_PROTOCOL_VERSION, MAX_ENVELOPE_BYTES,
 };
 use crate::error::{NetworkError, NetworkResult};
 use crate::gossip::{PubSubManager, PubSubMessage, SigningContext, Subscription};
@@ -3375,7 +3376,7 @@ fn cached_ack_for_protocol(
     cached: &crate::dm::CachedOutcome,
     requested_protocol: u16,
 ) -> DmAckOutcome {
-    if cached.protocol_version >= requested_protocol {
+    if ack_semantics(cached.protocol_version) >= ack_semantics(requested_protocol) {
         cached.outcome.clone()
     } else {
         DmAckOutcome::AckSemanticsUnavailable {
@@ -3777,9 +3778,8 @@ impl InboxPipeline {
                 // refusals carry the requested version so they reach the
                 // sender's exact-protocol waiter instead of timing out.
                 let ack_protocol = if matches!(outcome, DmAckOutcome::Accepted) {
-                    cached
-                        .protocol_version
-                        .min(envelope.protocol_version)
+                    ack_semantics(cached.protocol_version)
+                        .min(ack_semantics(envelope.protocol_version))
                         .max(DM_PROTOCOL_V1)
                 } else {
                     envelope.protocol_version
@@ -4032,8 +4032,9 @@ impl InboxPipeline {
         }
 
         let admitted_at = envelope.created_at_unix_ms / 1000;
-        match envelope.body.clone() {
+        match &envelope.body {
             DmBody::Ack(ack) => {
+                let ack = ack.clone();
                 // The ACK's own `protocol_version` names the receipt semantics
                 // the recipient is claiming; the waiter accepts it only if
                 // that matches what the send negotiated (ADR 0030 §2).
@@ -4086,7 +4087,7 @@ impl InboxPipeline {
                     "DM ACK received"
                 );
             }
-            DmBody::Payload(payload) => {
+            DmBody::Payload(_) => {
                 let origin = if fresh_attestation {
                     PayloadOrigin::FreshAttestation
                 } else if origin_authenticated {
@@ -4096,7 +4097,6 @@ impl InboxPipeline {
                 };
                 self.handle_payload_with_wire_len(
                     envelope,
-                    payload,
                     sender_machine_id,
                     origin,
                     sender_pubkey,
@@ -4112,7 +4112,7 @@ impl InboxPipeline {
     async fn handle_payload(
         &self,
         envelope: DmEnvelope,
-        payload: DmPayload,
+        _payload: crate::dm::DmPayload,
         sender_machine_id: MachineId,
         origin: PayloadOrigin,
         sender_pubkey: Vec<u8>,
@@ -4120,7 +4120,6 @@ impl InboxPipeline {
     ) {
         self.handle_payload_with_wire_len(
             envelope,
-            payload,
             sender_machine_id,
             origin,
             sender_pubkey,
@@ -4134,7 +4133,6 @@ impl InboxPipeline {
     async fn handle_payload_with_wire_len(
         &self,
         envelope: DmEnvelope,
-        payload: DmPayload,
         sender_machine_id: MachineId,
         origin: PayloadOrigin,
         sender_pubkey: Vec<u8>,
@@ -4220,8 +4218,7 @@ impl InboxPipeline {
             decision = %decision,
         );
 
-        let aad = envelope.aead_aad();
-        let plaintext = match decrypt_payload(&self.kem_keypair, &payload, &aad) {
+        let plaintext = match decrypt_envelope_payload(&self.kem_keypair, &envelope) {
             Ok(p) => p,
             Err(_) => {
                 self.dm.record_incoming_decode_failed();
@@ -4604,9 +4601,8 @@ impl InboxPipeline {
             // version instead, so it reaches the sender's exact-protocol
             // waiter and is answered rather than waited out.
             let ack_protocol = if accepted_replay {
-                cached
-                    .protocol_version
-                    .min(envelope.protocol_version)
+                ack_semantics(cached.protocol_version)
+                    .min(ack_semantics(envelope.protocol_version))
                     .max(DM_PROTOCOL_V1)
             } else {
                 envelope.protocol_version
@@ -5702,12 +5698,16 @@ pub(crate) mod tests {
         application_payload: Vec<u8>,
     ) -> DmEnvelope {
         let created_at = now_unix_ms();
-        let body = EnvelopeBuilder::build_payload_body(
+        let expires_at = created_at + 60_000;
+        let body = EnvelopeBuilder::build_payload_body_versioned_ref(
+            protocol_version,
             &[request_byte; 16],
             sender.agent_id().as_bytes(),
+            claimed_machine.as_bytes(),
             harness.recipient_agent_id.as_bytes(),
             created_at,
-            application_payload,
+            expires_at,
+            &application_payload,
             None,
             &harness.recipient_kem.public_bytes,
         )
@@ -5719,7 +5719,7 @@ pub(crate) mod tests {
             sender_machine_id: *claimed_machine.as_bytes(),
             recipient_agent_id: *harness.recipient_agent_id.as_bytes(),
             created_at_unix_ms: created_at,
-            expires_at_unix_ms: created_at + 60_000,
+            expires_at_unix_ms: expires_at,
             body,
             signature: Vec::new(),
             origin_attestation: None,
@@ -12831,7 +12831,7 @@ pub(crate) mod tests {
         let caps = agent.current_dm_capabilities();
         agent.shutdown().await;
         assert!(caps.gossip_inbox);
-        assert_eq!(caps.max_protocol_version, DM_PROTOCOL_DURABLE_ACK);
+        assert_eq!(caps.max_protocol_version, crate::dm::DM_PROTOCOL_V3_KDF);
     }
 
     #[tokio::test]
@@ -12922,5 +12922,389 @@ pub(crate) mod tests {
             snap.local_received["text"],
             crate::direct::DmBusKindCount { msgs: 0, bytes: 0 }
         );
+    }
+
+    async fn next_ack_envelope(subscription: &mut Subscription) -> (u16, DmAckOutcome) {
+        let message = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+            .await
+            .expect("an ACK must be published within the timeout")
+            .expect("ACK subscription closed before an ACK arrived");
+        let envelope =
+            DmEnvelope::from_wire_bytes(&message.payload).expect("ACK envelope should decode");
+        let version = envelope.protocol_version;
+        match envelope.body {
+            DmBody::Ack(ack) => (version, ack.outcome),
+            other => panic!("expected an ACK envelope, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn d6_inbox_v3_round_trip_and_v2_v1_compat() {
+        let sender = test_keypair();
+        let machine_kp = MachineKeypair::generate().expect("machine keygen");
+        let machine = machine_kp.machine_id();
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let mut acks = watch_acks_to(&harness, &sender).await;
+
+        let now = now_unix_ms();
+        let env_v3 = EnvelopeBuilder::build_payload_envelope_with_version(
+            crate::dm::DM_PROTOCOL_V3_KDF,
+            [0xA1; 16],
+            &sender.agent_id(),
+            &machine,
+            &machine_kp,
+            &harness.recipient_agent_id,
+            &harness.recipient_kem.public_bytes,
+            now,
+            now + 60_000,
+            b"v3 inbox round trip".to_vec(),
+            |bytes| {
+                ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(sender.secret_key(), bytes)
+                    .map(|sig| sig.as_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .expect("build v3 envelope");
+        let msg_v3 = wrap_in_pubsub(&harness, &sender, &env_v3);
+        harness
+            .pipeline
+            .handle_incoming(msg_v3, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+
+        let delivered_v3 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v3 delivery wait")
+            .expect("v3 delivered");
+        assert_eq!(delivered_v3.payload, b"v3 inbox round trip");
+        assert_eq!(committed_rows(&history, &sender, 0xA1).len(), 1);
+        let (ack_v3_proto, ack_v3_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(ack_v3_proto, crate::dm::DM_PROTOCOL_V3_KDF);
+        assert!(matches!(ack_v3_outcome, DmAckOutcome::Accepted));
+
+        let env_v2 = EnvelopeBuilder::build_payload_envelope_with_version(
+            DM_PROTOCOL_DURABLE_ACK,
+            [0xA2; 16],
+            &sender.agent_id(),
+            &machine,
+            &machine_kp,
+            &harness.recipient_agent_id,
+            &harness.recipient_kem.public_bytes,
+            now,
+            now + 60_000,
+            b"v2 compat payload".to_vec(),
+            |bytes| {
+                ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(sender.secret_key(), bytes)
+                    .map(|sig| sig.as_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .expect("build v2 envelope");
+        let msg_v2 = wrap_in_pubsub(&harness, &sender, &env_v2);
+        harness
+            .pipeline
+            .handle_incoming(msg_v2, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let delivered_v2 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v2 delivery wait")
+            .expect("v2 delivered");
+        assert_eq!(delivered_v2.payload, b"v2 compat payload");
+        let (ack_v2_proto, ack_v2_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(ack_v2_proto, DM_PROTOCOL_DURABLE_ACK);
+        assert!(matches!(ack_v2_outcome, DmAckOutcome::Accepted));
+
+        let env_v1 = EnvelopeBuilder::build_payload_envelope_with_version(
+            DM_PROTOCOL_V1,
+            [0xA3; 16],
+            &sender.agent_id(),
+            &machine,
+            &machine_kp,
+            &harness.recipient_agent_id,
+            &harness.recipient_kem.public_bytes,
+            now,
+            now + 60_000,
+            b"v1 compat payload".to_vec(),
+            |bytes| {
+                ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(sender.secret_key(), bytes)
+                    .map(|sig| sig.as_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .expect("build v1 envelope");
+        let msg_v1 = wrap_in_pubsub(&harness, &sender, &env_v1);
+        harness
+            .pipeline
+            .handle_incoming(msg_v1, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        let delivered_v1 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("v1 delivery wait")
+            .expect("v1 delivered");
+        assert_eq!(delivered_v1.payload, b"v1 compat payload");
+    }
+
+    #[tokio::test]
+    async fn d6_inbox_v3_rejects_tampered_and_legacy_key_without_fallback() {
+        let sender = test_keypair();
+        let machine_kp = MachineKeypair::generate().expect("machine keygen");
+        let machine = machine_kp.machine_id();
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+
+        let now = now_unix_ms();
+        let mut tampered = EnvelopeBuilder::build_payload_envelope_with_version(
+            crate::dm::DM_PROTOCOL_V3_KDF,
+            [0xB1; 16],
+            &sender.agent_id(),
+            &machine,
+            &machine_kp,
+            &harness.recipient_agent_id,
+            &harness.recipient_kem.public_bytes,
+            now,
+            now + 60_000,
+            b"tamper target".to_vec(),
+            |bytes| {
+                ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(sender.secret_key(), bytes)
+                    .map(|sig| sig.as_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .expect("build v3");
+        tampered.request_id[0] ^= 0x01;
+        sign_envelope_with_agent(&mut tampered, &sender);
+        let mut att = DmOriginAttestation::for_envelope(
+            &tampered,
+            machine_kp.public_key().as_bytes().to_vec(),
+        );
+        att.sign(&machine_kp).expect("attest");
+        tampered.origin_attestation = Some(att);
+
+        let msg_tampered = wrap_in_pubsub(&harness, &sender, &tampered);
+        harness
+            .pipeline
+            .handle_incoming(msg_tampered, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_no_delivery(&mut harness.receiver).await;
+
+        let legacy_body = EnvelopeBuilder::build_payload_body(
+            &[0xB2; 16],
+            sender.agent_id().as_bytes(),
+            harness.recipient_agent_id.as_bytes(),
+            now,
+            b"raw key spoofed as v3".to_vec(),
+            None,
+            &harness.recipient_kem.public_bytes,
+        )
+        .expect("build legacy body");
+        let mut spoofed_v3 = DmEnvelope {
+            protocol_version: crate::dm::DM_PROTOCOL_V3_KDF,
+            request_id: [0xB2; 16],
+            sender_agent_id: *sender.agent_id().as_bytes(),
+            sender_machine_id: *machine.as_bytes(),
+            recipient_agent_id: *harness.recipient_agent_id.as_bytes(),
+            created_at_unix_ms: now,
+            expires_at_unix_ms: now + 60_000,
+            body: legacy_body,
+            signature: Vec::new(),
+            origin_attestation: None,
+        };
+        sign_envelope_with_agent(&mut spoofed_v3, &sender);
+        let mut att2 = DmOriginAttestation::for_envelope(
+            &spoofed_v3,
+            machine_kp.public_key().as_bytes().to_vec(),
+        );
+        att2.sign(&machine_kp).expect("attest");
+        spoofed_v3.origin_attestation = Some(att2);
+
+        let msg_spoofed = wrap_in_pubsub(&harness, &sender, &spoofed_v3);
+        harness
+            .pipeline
+            .handle_incoming(msg_spoofed, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_no_delivery(&mut harness.receiver).await;
+    }
+
+    #[tokio::test]
+    async fn d6_cross_version_retry_v2_to_v3_and_v3_to_v2() {
+        let sender = test_keypair();
+        let machine_kp = MachineKeypair::generate().expect("machine keygen");
+        let machine = machine_kp.machine_id();
+        let mut harness = make_inbox_harness(&sender, Some(machine), None).await;
+        let _service = attach_history(&mut harness);
+        let history = harness.pipeline.history.clone().expect("history handle");
+        let mut acks = watch_acks_to(&harness, &sender).await;
+
+        let recipient_id = harness.recipient_agent_id;
+        let recipient_kem_pub = harness.recipient_kem.public_bytes.clone();
+        let recipient_machine = harness.pipeline.self_machine_id;
+        let inbox_topic = DmInboxService::inbox_topic_name(&recipient_id);
+        let build = |version: u16, req_byte: u8, payload: &[u8]| {
+            let now = now_unix_ms();
+            let env = EnvelopeBuilder::build_payload_envelope_with_version(
+                version,
+                [req_byte; 16],
+                &sender.agent_id(),
+                &machine,
+                &machine_kp,
+                &recipient_id,
+                &recipient_kem_pub,
+                now,
+                now + 60_000,
+                payload.to_vec(),
+                |bytes| {
+                    ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+                        sender.secret_key(),
+                        bytes,
+                    )
+                    .map(|sig| sig.as_bytes().to_vec())
+                    .map_err(|e| e.to_string())
+                },
+            )
+            .expect("build envelope");
+            PubSubMessage {
+                topic: inbox_topic.clone(),
+                payload: Bytes::from(env.to_wire_bytes().expect("encode")),
+                sender: Some(sender.agent_id()),
+                sender_public_key: Some(sender.public_key().as_bytes().to_vec()),
+                verified: true,
+                trust_level: None,
+                raw_envelope: None,
+            }
+        };
+
+        let sender_inflight = InFlightAcks::new();
+
+        harness
+            .pipeline
+            .handle_incoming(
+                build(DM_PROTOCOL_DURABLE_ACK, 0xD6, b"same-obligation-1"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let first_delivery = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("first v2 delivery")
+            .expect("delivered");
+        assert_eq!(first_delivery.payload, b"same-obligation-1");
+        let (first_proto, first_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(first_proto, DM_PROTOCOL_DURABLE_ACK);
+        assert!(matches!(first_outcome, DmAckOutcome::Accepted));
+
+        let mut v3_waiter = sender_inflight.register_for_protocol(
+            [0xD6; 16],
+            crate::dm::DM_PROTOCOL_V3_KDF,
+            recipient_id,
+            Some(recipient_machine),
+        );
+        harness
+            .pipeline
+            .handle_incoming(
+                build(crate::dm::DM_PROTOCOL_V3_KDF, 0xD6, b"same-obligation-1"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let (retry_proto, retry_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(retry_proto, DM_PROTOCOL_DURABLE_ACK);
+        assert!(matches!(retry_outcome, DmAckOutcome::Accepted));
+        assert!(sender_inflight.resolve_for_protocol(
+            &[0xD6; 16],
+            retry_proto,
+            recipient_id,
+            recipient_machine,
+            retry_outcome,
+        ));
+        assert!(matches!(v3_waiter.try_recv(), Ok(DmAckOutcome::Accepted)));
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(committed_rows(&history, &sender, 0xD6).len(), 1);
+
+        harness
+            .pipeline
+            .handle_incoming(
+                build(crate::dm::DM_PROTOCOL_V3_KDF, 0xD6, b"different-bytes"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let (conflict_proto, conflict_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(conflict_proto, crate::dm::DM_PROTOCOL_V3_KDF);
+        assert!(matches!(
+            conflict_outcome,
+            DmAckOutcome::IdempotencyConflict { .. }
+        ));
+
+        harness
+            .pipeline
+            .handle_incoming(
+                build(crate::dm::DM_PROTOCOL_V3_KDF, 0xD7, b"same-obligation-2"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let second_delivery = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("first v3 delivery")
+            .expect("delivered");
+        assert_eq!(second_delivery.payload, b"same-obligation-2");
+        let (first_v3_proto, first_v3_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(first_v3_proto, crate::dm::DM_PROTOCOL_V3_KDF);
+        assert!(matches!(first_v3_outcome, DmAckOutcome::Accepted));
+
+        let mut v2_waiter = sender_inflight.register_for_protocol(
+            [0xD7; 16],
+            DM_PROTOCOL_DURABLE_ACK,
+            recipient_id,
+            Some(recipient_machine),
+        );
+        harness
+            .pipeline
+            .handle_incoming(
+                build(DM_PROTOCOL_DURABLE_ACK, 0xD7, b"same-obligation-2"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let (retry2_proto, retry2_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(retry2_proto, DM_PROTOCOL_DURABLE_ACK);
+        assert!(matches!(retry2_outcome, DmAckOutcome::Accepted));
+        assert!(sender_inflight.resolve_for_protocol(
+            &[0xD7; 16],
+            retry2_proto,
+            recipient_id,
+            recipient_machine,
+            retry2_outcome,
+        ));
+        assert!(matches!(v2_waiter.try_recv(), Ok(DmAckOutcome::Accepted)));
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(committed_rows(&history, &sender, 0xD7).len(), 1);
+
+        harness
+            .pipeline
+            .handle_incoming(
+                build(DM_PROTOCOL_DURABLE_ACK, 0xD7, b"different-bytes-2"),
+                false,
+                crate::dm::DmAckIngress::Subscription,
+            )
+            .await;
+        let (conflict2_proto, conflict2_outcome) = next_ack_envelope(&mut acks).await;
+        assert_eq!(conflict2_proto, DM_PROTOCOL_DURABLE_ACK);
+        assert!(matches!(
+            conflict2_outcome,
+            DmAckOutcome::IdempotencyConflict { .. }
+        ));
+
+        let cached_v1 = crate::dm::CachedOutcome {
+            outcome: DmAckOutcome::Accepted,
+            protocol_version: DM_PROTOCOL_V1,
+            durable_binding: None,
+            first_seen: Instant::now(),
+        };
+        assert!(matches!(
+            cached_ack_for_protocol(&cached_v1, crate::dm::DM_PROTOCOL_V3_KDF),
+            DmAckOutcome::AckSemanticsUnavailable { .. }
+        ));
     }
 }
