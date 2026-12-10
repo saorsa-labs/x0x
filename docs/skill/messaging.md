@@ -78,11 +78,11 @@ x0x contacts revocations <agent_id>            # GET /contacts/:agent_id/revocat
 
 ```bash
 x0x direct send <agent_id> "hello"       # POST /direct/send {"agent_id","payload":<base64>}
-x0x direct events                        # GET /direct/events — SSE, flat frames
+x0x direct events                        # GET /direct/events — SSE, flat frames with content_type (omits protocol frames; --include-protocol opts in)
 x0x direct connections                   # GET /direct/connections
-# Backfill (?backfill=N, ADR-0023 §7):
-curl -N -H "Authorization: Bearer $TOKEN" "http://$API/direct/events?backfill=50"   # SSE: history, live, then new frames
-# WS: /ws/direct?backfill=50
+# Reading ALREADY-DELIVERED DMs — both streams accept ?backfill=N (ADR-0023 §7) and ?include_protocol=true:
+curl -N -H "Authorization: Bearer $TOKEN" "http://$API/direct/events?backfill=50"   # SSE: requests history rows, then emits `live`, then live frames
+# (or the WS flavor: /ws/direct?backfill=50 — requests stored dm: rows before the live stream)
 ```
 
 Immediate delivery requires `trusted` (or same-owner/`Dm` grant); else **403 `recipient_rejected`** (`queued_pending_approval`/`reject_unverified_sender`). DMs default to **durable application-ACK semantics** (ADR-0030): `ok: true` means the recipient's daemon durably committed the message; a typed refusal is never a black hole. Opt OUT explicitly with `"require_durable_app_ack": false` (v1 "accepted for delivery" semantics — for peers that have not upgraded). Do not confuse it with `"require_ack_ms"` — that only asks for a post-send peer-liveness probe. The response reports the path (`loopback`/`gossip_inbox`/`raw_quic`/`raw_quic_acked`/`relayed`), request_id, and retry counters. Caveat: `path` names the send *strategy*, not the physical transport of the receipt — a durable send reports `gossip_inbox` even when the ACK was hedged home over the direct/raw-QUIC path, and the same label feeds `/diagnostics/dm` (per-peer `preferred_path` and the aggregate `outgoing_path_*` counters). For a verified durable (v2) ACK with known ingress, the response also includes `observed_ack_ingress`: `direct_typed` for the direct typed/raw-QUIC ACK path or `subscription` for the gossip inbox subscription. This identifies the ACK's return transport, not the payload route or a human read receipt. The field is omitted for v1/non-durable ACKs, publish-only responses, and unknown ingress; absence does not identify a transport. Aggregate hedge activity remains available in `ack_direct_hedge_*` counters.

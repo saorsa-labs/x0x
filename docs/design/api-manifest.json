@@ -2298,6 +2298,12 @@
             "in": "query",
             "name": "backfill",
             "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_protocol",
+            "required": false
           }
         ],
         "kind": "fields"
@@ -4019,6 +4025,12 @@
             "cli": "default",
             "in": "query",
             "name": "backfill",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "include_protocol",
             "required": false
           }
         ],
