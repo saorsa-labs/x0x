@@ -2063,6 +2063,116 @@ function jumpToSearchResult(chatKey,isDm,dmTarget,spaceId,channel){
   else{S.set('channel',channel||'general');navigateSpace(spaceId,'chat')}
 }
 
+const MAX_MENTIONS=20;
+const AGENT_ID_HEX_RE=/^[0-9a-f]{64}$/i;
+const MENTION_LABEL_RE=/^\w[\w.-]{0,30}$/;
+
+function normalizeAgentIdHex(id){
+  if(typeof id!=='string')return '';
+  const s=id.trim();
+  return AGENT_ID_HEX_RE.test(s)?s.toLowerCase():'';
+}
+
+function resolveMentions(text,members,selfAgentId){
+  const mentions=[];
+  const ambiguous=[];
+  if(typeof text!=='string'||!text.includes('@'))return {mentions,ambiguous};
+  const selfId=normalizeAgentIdHex(selfAgentId);
+  const byName=new Map();
+  const addMember=(rawId,rawName)=>{
+    const aid=normalizeAgentIdHex(rawId);
+    const label=typeof rawName==='string'?rawName.trim():'';
+    if(!aid||!label)return;
+    const key=label.toLowerCase();
+    let set=byName.get(key);
+    if(!set){set=new Set();byName.set(key,set)}
+    set.add(aid);
+  };
+  if(Array.isArray(members)){
+    for(const m of members){
+      if(!m||(m.state&&m.state!=='active'))continue;
+      addMember(m.agent_id,m.display_name);
+    }
+  }else if(members&&typeof members==='object'){
+    for(const [aid,name] of Object.entries(members)){
+      addMember(aid,name);
+    }
+  }
+  const seen=new Set();
+  const ambigSeen=new Set();
+  const addMention=aid=>{
+    if(!aid||aid===selfId||seen.has(aid)||mentions.length>=MAX_MENTIONS)return;
+    seen.add(aid);
+    mentions.push(aid);
+  };
+  const re=/(?<!\w)@(\w[\w.-]*)/g;
+  let m;
+  while((m=re.exec(text))!==null){
+    const raw=m[1];
+    const trimmed=raw.replace(/\.+$/,'');
+    if(AGENT_ID_HEX_RE.test(raw)){
+      addMention(raw.toLowerCase());
+      continue;
+    }
+    if(trimmed&&AGENT_ID_HEX_RE.test(trimmed)){
+      addMention(trimmed.toLowerCase());
+      continue;
+    }
+    let matchedName='';
+    if(MENTION_LABEL_RE.test(raw)&&byName.has(raw.toLowerCase())){
+      matchedName=raw;
+    }else if(trimmed&&trimmed!==raw&&MENTION_LABEL_RE.test(trimmed)&&byName.has(trimmed.toLowerCase())){
+      matchedName=trimmed;
+    }
+    if(!matchedName)continue;
+    const key=matchedName.toLowerCase();
+    const ids=byName.get(key);
+    if(ids.size===1){
+      addMention(ids.values().next().value);
+    }else if(ids.size>1&&!ambigSeen.has(key)){
+      ambigSeen.add(key);
+      ambiguous.push(matchedName);
+    }
+  }
+  return {mentions,ambiguous};
+}
+
+function mentionInsertToken(name,id,members,selfAgentId){
+  const cleanId=normalizeAgentIdHex(id);
+  const trimmed=typeof name==='string'?name.trim():'';
+  if(trimmed&&MENTION_LABEL_RE.test(trimmed)){
+    const res=resolveMentions('@'+trimmed,members,selfAgentId);
+    if(res.mentions.length===1&&res.ambiguous.length===0&&(!cleanId||res.mentions[0]===cleanId)){
+      return trimmed;
+    }
+  }
+  return cleanId||trimmed;
+}
+
+async function resolveSpaceMentions(sid,text){
+  if(typeof text!=='string'||!text.includes('@'))return [];
+  let members=sid?currentSpaceMembers[sid]:null;
+  if(sid&&!members){
+    const r=await api('/groups/'+encSeg(sid)+'/members').catch(()=>null);
+    if(r&&r.ok&&Array.isArray(r.members)){
+      const map={};
+      r.members.forEach(m=>{
+        if(m&&m.agent_id&&m.display_name&&m.display_name.trim()){
+          map[m.agent_id]=m.display_name.trim();
+        }
+      });
+      currentSpaceMembers[sid]=map;
+      members=r.members;
+    }
+  }
+  const {mentions,ambiguous}=resolveMentions(text,members||{},S.get('agentId')||'');
+  if(ambiguous.length){
+    const labels=ambiguous.map(n=>'@'+n).join(', ');
+    toast('Ambiguous mention '+labels+' — multiple members share that name; use @<agent_id>','warn');
+  }
+  return mentions;
+}
+
 // ── @mention autocomplete ──
 let mentionAcOpen=false;
 let mentionAcIdx=0;
@@ -2074,7 +2184,7 @@ function onChatInput(e){
   const pos=inp.selectionStart||0;
   // Check if we're in a @mention context
   const before=val.slice(0,pos);
-  const atMatch=before.match(/@(\w*)$/);
+  const atMatch=before.match(/(?<!\w)@([\w.-]*)$/);
   if(atMatch){
     mentionQuery=atMatch[1].toLowerCase();
     showMentionAc(mentionQuery);
@@ -2088,16 +2198,34 @@ function onChatInput(e){
 function showMentionAc(query){
   const el=document.getElementById('mention-ac');
   if(!el)return;
-  const contacts=S.get('contacts')||[];
-  const discovered=S.get('discovered')||[];
-  const all=[...contacts.map(c=>({name:c.label||'',id:c.agent_id})),...discovered.filter(d=>!contacts.find(c=>c.agent_id===d.agent_id)).map(d=>({name:d.display_name||'',id:d.agent_id}))].filter(c=>c.name);
-  const filtered=query?all.filter(c=>c.name.toLowerCase().includes(query)):all;
+  const inSpace=S.get('view')==='space'&&!!S.get('spaceId');
+  const sid=inSpace?S.get('spaceId'):'';
+  const myAid=normalizeAgentIdHex(S.get('agentId')||'');
+  let all=[];
+  if(inSpace){
+    const members=currentSpaceMembers[sid]||{};
+    all=Object.entries(members)
+      .map(([id,name])=>({id:normalizeAgentIdHex(id)||id,name:typeof name==='string'?name.trim():''}))
+      .filter(c=>c.id&&c.id.toLowerCase()!==myAid)
+      .map(c=>({
+        id:c.id,
+        name:c.name||short(c.id,8),
+        token:mentionInsertToken(c.name,c.id,members,myAid)
+      }));
+  }else{
+    const contacts=S.get('contacts')||[];
+    const discovered=S.get('discovered')||[];
+    all=[...contacts.map(c=>({name:c.label||'',id:c.agent_id})),...discovered.filter(d=>!contacts.find(c=>c.agent_id===d.agent_id)).map(d=>({name:d.display_name||'',id:d.agent_id}))]
+      .filter(c=>c.name)
+      .map(c=>({id:c.id,name:c.name,token:c.name}));
+  }
+  const filtered=query?all.filter(c=>c.name.toLowerCase().includes(query)||c.id.toLowerCase().includes(query)||c.token.toLowerCase().includes(query)):all;
   if(filtered.length===0){hideMentionAc();return}
   mentionAcOpen=true;
   mentionAcIdx=0;
   el.classList.add('open');
   el.innerHTML=filtered.slice(0,10).map((c,i)=>
-    '<div class="ac-item'+(i===0?' selected':'')+'" onmousedown="pickMention(\''+escJs(c.name)+'\')" data-idx="'+i+'"><span class="ac-name">'+esc(c.name)+'</span><span class="ac-id">'+short(c.id,8)+'</span></div>'
+    '<div class="ac-item'+(i===0?' selected':'')+'" onmousedown="pickMention(\''+escJs(c.token)+'\')" data-token="'+esc(c.token)+'" data-idx="'+i+'"><span class="ac-name">'+esc(c.name)+'</span><span class="ac-id">'+short(c.id,8)+'</span></div>'
   ).join('');
 }
 
@@ -2107,14 +2235,14 @@ function hideMentionAc(){
   if(el)el.classList.remove('open');
 }
 
-function pickMention(name){
+function pickMention(token){
   const inp=document.getElementById('chat-in')||document.getElementById('dm-in');
   if(!inp)return;
   const val=inp.value;
   const pos=inp.selectionStart||0;
   const before=val.slice(0,pos);
   const after=val.slice(pos);
-  const newBefore=before.replace(/@\w*$/,'@'+name+' ');
+  const newBefore=before.replace(/(?<!\w)@[\w.-]*$/,()=>'@'+token+' ');
   inp.value=newBefore+after;
   inp.focus();
   inp.selectionStart=inp.selectionEnd=newBefore.length;
@@ -2128,7 +2256,7 @@ function handleMentionKey(e){
   const items=el.querySelectorAll('.ac-item');
   if(e.key==='ArrowDown'){e.preventDefault();mentionAcIdx=Math.min(mentionAcIdx+1,items.length-1);items.forEach((it,i)=>it.classList.toggle('selected',i===mentionAcIdx));return true}
   if(e.key==='ArrowUp'){e.preventDefault();mentionAcIdx=Math.max(mentionAcIdx-1,0);items.forEach((it,i)=>it.classList.toggle('selected',i===mentionAcIdx));return true}
-  if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();const sel=items[mentionAcIdx];if(sel){const name=sel.querySelector('.ac-name').textContent;pickMention(name)}return true}
+  if(e.key==='Enter'||e.key==='Tab'){e.preventDefault();const sel=items[mentionAcIdx];if(sel){const token=sel.getAttribute('data-token')||(sel.querySelector('.ac-name')&&sel.querySelector('.ac-name').textContent)||'';if(token)pickMention(token)}return true}
   if(e.key==='Escape'){e.preventDefault();hideMentionAc();return true}
   return false;
 }
@@ -2909,7 +3037,7 @@ async function sendSpaceChat(){
   const sid=S.get('spaceId');
   const chan=S.get('channel')||'general';
   if(currentSpaceConfidentiality==='signed_public'){
-    sendSpaceChatSignedPublic(sid,t,inp);
+    await sendSpaceChatSignedPublic(sid,t,inp);
     return;
   }
   if(!currentChannelTopic)return;
@@ -2929,9 +3057,12 @@ async function sendSpaceChat(){
 }
 
 async function sendSpaceChatSignedPublic(sid,text,inp){
+  const mentions=await resolveSpaceMentions(sid,text);
+  const payload={body:text,kind:'chat'};
+  if(mentions.length)payload.mentions=mentions;
   const r=await api('/groups/'+encSeg(sid)+'/send',{
     method:'POST',
-    body:JSON.stringify({body:text,kind:'chat'})
+    body:JSON.stringify(payload)
   });
   if(r&&r.ok){
     inp.value='';inp.focus();
@@ -6152,9 +6283,12 @@ async function sendThreadReply(){
       toast('Message ID is still syncing — retry in a moment','warn');
       return;
     }
+    const mentions=await resolveSpaceMentions(spaceId,t);
+    const payload={body:t,kind:'chat',thread_root:threadId};
+    if(mentions.length)payload.mentions=mentions;
     const r=await api('/groups/'+encSeg(spaceId)+'/send',{
       method:'POST',
-      body:JSON.stringify({body:t,kind:'chat',thread_root:threadId})
+      body:JSON.stringify(payload)
     });
     if(r&&r.ok){
       inp.value='';inp.focus();
