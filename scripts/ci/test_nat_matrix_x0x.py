@@ -242,6 +242,110 @@ class TestNatMatrixX0x(unittest.TestCase):
         self.assertEqual(fallback_calls["n"], 0)
         self.assertGreaterEqual(clock["t"], 5.5)
 
+    def test_x3_stage1_settled_fails_fast_on_superseded_generation_fallback(self) -> None:
+        clock = {"t": 0.0}
+        timeline = [
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+        ]
+        idx = {"i": 0}
+        fallback_calls = {"n": 0}
+
+        def sample() -> tuple[dict, dict, dict]:
+            i = min(idx["i"], len(timeline) - 1)
+            idx["i"] += 1
+            return timeline[i]
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
+            MOD.wait_x3_stage1_settled(
+                sample,
+                "ma",
+                "mb",
+                lambda: fallback_calls.__setitem__("n", fallback_calls["n"] + 1),
+                connect_timeout_s=22.0,
+                settle_timeout_s=20.0,
+                single_session_grace_s=4.0,
+                interval_s=0.5,
+                now_fn=lambda: clock["t"],
+                sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+            )
+        msg = str(ctx.exception)
+        self.assertIn("ant-quic#437", msg)
+        self.assertIn("[(3, 3), (2, 2)]", msg)
+        self.assertIn("probes=1", msg)
+        self.assertEqual(fallback_calls["n"], 0)
+        self.assertAlmostEqual(clock["t"], 2.0, places=6)
+
+    def test_x3_stage1_settled_fails_fast_on_one_sided_generation_fallback(self) -> None:
+        for flipped_pair in ((2, 3), (3, 2)):
+            with self.subTest(flipped_pair=flipped_pair):
+                clock = {"t": 0.0}
+                timeline = [
+                    self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+                    self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+                    self._make_x3_sample(flipped_pair[0], flipped_pair[1], 2, probed_a=1, probed_b=0),
+                ]
+                idx = {"i": 0}
+                fallback_calls = {"n": 0}
+
+                def sample() -> tuple[dict, dict, dict]:
+                    i = min(idx["i"], len(timeline) - 1)
+                    idx["i"] += 1
+                    return timeline[i]
+
+                with self.assertRaises(MOD.AssertionFailure) as ctx:
+                    MOD.wait_x3_stage1_settled(
+                        sample,
+                        "ma",
+                        "mb",
+                        lambda: fallback_calls.__setitem__("n", fallback_calls["n"] + 1),
+                        connect_timeout_s=22.0,
+                        settle_timeout_s=20.0,
+                        single_session_grace_s=4.0,
+                        interval_s=0.5,
+                        now_fn=lambda: clock["t"],
+                        sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+                    )
+                msg = str(ctx.exception)
+                self.assertIn("ant-quic#437", msg)
+                self.assertIn(f"[(3, 3), {flipped_pair}]", msg)
+                self.assertEqual(fallback_calls["n"], 0)
+                self.assertAlmostEqual(clock["t"], 0.5, places=6)
+
+    def test_x3_stage1_settled_timeout_includes_gen_history_and_stays_bounded(self) -> None:
+        clock = {"t": 0.0}
+        timeline = [
+            self._make_x3_sample(1, 1, 1, probed_a=0, probed_b=0),
+            self._make_x3_sample(1, 1, 1, probed_a=0, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=0, probed_b=0),
+        ]
+        idx = {"i": 0}
+
+        def sample() -> tuple[dict, dict, dict]:
+            i = min(idx["i"], len(timeline) - 1)
+            idx["i"] += 1
+            return timeline[i]
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
+            MOD.wait_x3_stage1_settled(
+                sample,
+                "ma",
+                "mb",
+                lambda: None,
+                connect_timeout_s=2.0,
+                settle_timeout_s=3.2,
+                single_session_grace_s=1.0,
+                interval_s=0.5,
+                now_fn=lambda: clock["t"],
+                sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+            )
+        self.assertIn("gen_history=[(1, 1), (2, 2)]", str(ctx.exception))
+        self.assertAlmostEqual(clock["t"], 3.2, places=6)
+
     def test_x3_stale_handshake_hold_waits_until_last_trigger_plus_32s(self) -> None:
         self.assertEqual(MOD.X3_STALE_HANDSHAKE_HOLD_S, 32.0)
         clock = {"t": 22.0}

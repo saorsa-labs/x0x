@@ -782,6 +782,30 @@ def wait_x3_stage1_settled(
         probed_total = migration_paths_probed(diag_a) + migration_paths_probed(diag_b)
         return gen_a, gen_b, rel_sessions, probed_total
 
+    max_gen_a: int | None = None
+    max_gen_b: int | None = None
+    gen_history: list[tuple[int | None, int | None]] = []
+
+    def record_gens(gen_a: int | None, gen_b: int | None, probed_total: int) -> None:
+        nonlocal max_gen_a, max_gen_b
+        fell_back = (
+            (gen_a is not None and max_gen_a is not None and gen_a < max_gen_a)
+            or (gen_b is not None and max_gen_b is not None and gen_b < max_gen_b)
+        )
+        if (gen_a is not None and gen_b is not None) or fell_back:
+            pair = (gen_a, gen_b)
+            if not gen_history or gen_history[-1] != pair:
+                gen_history.append(pair)
+        if fell_back:
+            raise AssertionFailure(
+                f"x3 Stage 1: peer connection fell back to superseded relay connection "
+                f"(gen history {gen_history}, probes={probed_total}); "
+                f"no relay->direct migration task is alive after fallback (ant-quic#437)"
+            )
+        if gen_a is not None and gen_b is not None:
+            max_gen_a = gen_a if max_gen_a is None else max(max_gen_a, gen_a)
+            max_gen_b = gen_b if max_gen_b is None else max(max_gen_b, gen_b)
+
     def wait_connected(timeout_s: float) -> tuple[int, int, int, int] | None:
         deadline = now_fn() + timeout_s
         last_err: Exception | None = None
@@ -789,6 +813,7 @@ def wait_x3_stage1_settled(
             try:
                 gen_a, gen_b, rel_sessions, probed_total = sample_state()
                 last_err = None
+                record_gens(gen_a, gen_b, probed_total)
                 if gen_a is not None and gen_b is not None and rel_sessions >= 1:
                     return gen_a, gen_b, rel_sessions, probed_total
             except InfraError as exc:
@@ -814,16 +839,20 @@ def wait_x3_stage1_settled(
     last_snapshot: tuple[int | None, int | None, int, int] = initial
     last_err: Exception | None = None
 
-    while now_fn() < deadline:
+    while deadline - now_fn() > 1e-9:
         try:
             gen_a, gen_b, rel_sessions, probed_total = sample_state()
             last_snapshot = (gen_a, gen_b, rel_sessions, probed_total)
             last_err = None
         except InfraError as exc:
             last_err = exc
-            sleep_fn(interval_s)
+            remaining = deadline - now_fn()
+            if remaining <= 1e-9:
+                break
+            sleep_fn(min(interval_s, remaining))
             continue
 
+        record_gens(gen_a, gen_b, probed_total)
         if gen_a is not None and gen_b is not None and rel_sessions >= 1:
             current_gens = (gen_a, gen_b)
             if current_gens != tracked_gens:
@@ -835,12 +864,15 @@ def wait_x3_stage1_settled(
                     probe_observed_at = now_fn()
                 if now_fn() - probe_observed_at >= single_session_grace_s:
                     return tracked_gens
-        sleep_fn(interval_s)
+        remaining = deadline - now_fn()
+        if remaining <= 1e-9:
+            break
+        sleep_fn(min(interval_s, remaining))
 
     extra = f", last_err={last_err}" if last_err is not None else ""
     raise AssertionFailure(
         f"timed out after {settle_timeout_s}s waiting for x3 Stage 1 migration task to settle "
-        f"(last={last_snapshot}{extra})"
+        f"(last={last_snapshot}, gen_history={gen_history}{extra})"
     )
 
 
