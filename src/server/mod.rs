@@ -2486,6 +2486,9 @@ async fn serve_with_options_inner(
                     )
                     .await
                 {
+                    if transition == x0x::gossip::AutoPromoteTransition::Promote {
+                        tracker.revert_promote();
+                    }
                     continue;
                 }
                 match transition {
