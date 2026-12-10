@@ -101,6 +101,36 @@ async fn join(
     Ok((status, body))
 }
 
+/// The `POST /groups/join` 200 body keys of a fresh install.
+const JOIN_INSTALL_KEYS: [&str; 6] = [
+    "ok",
+    "group_id",
+    "group_name",
+    "chat_topic",
+    "join_state",
+    "keys_state",
+];
+
+/// The `POST /groups/join` 200 body keys of an ADR 0107 re-arm.
+const JOIN_REARM_KEYS: [&str; 7] = [
+    "ok",
+    "already_joined",
+    "group_id",
+    "group_name",
+    "chat_topic",
+    "join_state",
+    "keys_state",
+];
+
+fn assert_body_keys(body: &serde_json::Value, expected: &[&str]) {
+    let keys: std::collections::BTreeSet<&str> = body
+        .as_object()
+        .map(|object| object.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    let expected: std::collections::BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(keys, expected, "{body}");
+}
+
 fn join_state_of(body: &serde_json::Value) -> &str {
     body.get("join_state")
         .and_then(serde_json::Value::as_str)
@@ -679,6 +709,11 @@ async fn s8a_1150_carry_remnant_rearms_and_installs_the_original_welcome() -> an
         "a base-seated fresh invite re-arms the carry remnant instead of reporting the \
          snapshot seat: {body}"
     );
+    assert_eq!(
+        body["keys_state"], "awaiting_keys",
+        "the re-arm dropped the leftover ratchet: {body}"
+    );
+    assert_body_keys(&body, &JOIN_REARM_KEYS);
     let new_attempt = new_attempt.expect("re-arm registered a NEW bound attempt");
     assert_ne!(new_attempt, s.j2_attempt);
     assert_pre_seat_prefix_kept(&s, &s.j2, "after re-arm").await;
@@ -886,8 +921,9 @@ async fn s8a_1150_rearm_rejects_stale_attempts_and_sends_no_volley() -> anyhow::
 
 /// WHY (ADR 0107 Validation, "disabling re-arm reproduces the keyless
 /// failure"): with the re-arm switched off, the same fixture takes the
-/// pre-S8 (a) path — the remnant is cleared, the base-seat shortcut reports
-/// the snapshot seat, and the authority's ORIGINAL add is stale at the base
+/// pre-S8 (a) path — the remnant is cleared, the base-seated install reports
+/// the snapshot seat as `awaiting_keys` (no local ratchet, so no
+/// shortcut), and the authority's ORIGINAL add is stale at the base
 /// revision, so its Welcome is never consumed and the device stays keyless
 /// (#1150).
 #[tokio::test]
@@ -900,9 +936,11 @@ async fn s8a_1150_disabling_rearm_reproduces_the_keyless_failure() -> anyhow::Re
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         join_state_of(&body),
-        "active",
-        "without re-arm the base-seat shortcut reports the snapshot seat: {body}"
+        "awaiting_keys",
+        "without re-arm the keyless snapshot seat reports awaiting_keys: {body}"
     );
+    assert_eq!(body["keys_state"], "awaiting_keys", "{body}");
+    assert_body_keys(&body, &JOIN_INSTALL_KEYS);
     let new_attempt = new_attempt.expect("the ordinary path registered an attempt");
     let from = remnant_revision(&s.j2, &s.group_key).await;
     assert_eq!(from, Some(s.base + 2), "the row jumped to the invite base");
@@ -913,11 +951,63 @@ async fn s8a_1150_disabling_rearm_reproduces_the_keyless_failure() -> anyhow::Re
     assert!(serve_welcome(&s.authority, &s.j2, &s.stable, &welcome_id).await);
     let served = with_pulled_welcome(&s.authority, &s.j2, &s.stable, served).await;
     deliver(&s.j2, &s.authority_id, served, &new_attempt).await;
-    assert_eq!(local_state(&s.j2, &s.group_key).await, "active");
+    assert_eq!(local_state(&s.j2, &s.group_key).await, "awaiting_keys");
     assert!(
         !keyed(&s.j2, &s.group_key).await,
         "#1150: the original add is stale at the base revision; the device stays keyless"
     );
+    Ok(())
+}
+
+/// Shape B: J2's attempt times out before any carry, so the finalizer
+/// removes its stub and no row is left to re-arm.
+async fn timed_out_without_row(s: &Fixture) -> anyhow::Result<()> {
+    super::super::finalize_join_attempt(
+        &s.j2,
+        &s.group_key,
+        &s.stable,
+        &hex_of(&s.j2),
+        &s.j2_attempt,
+        super::super::JoinAttemptOutcome::TimedOut,
+        super::super::JoinFinalizeGuard::Unlocked,
+    )
+    .await;
+    anyhow::ensure!(
+        local_state(&s.j2, &s.group_key).await == "no_row",
+        "Shape B precondition: the finalizer removed the stub"
+    );
+    Ok(())
+}
+
+/// WHY (mootstone PR2, base-seated self-rejoin): an invite base that seats
+/// this device is a confirmed seat only with a local ratchet. With one, the
+/// body is `active` + `ready`; without one, `awaiting_keys` on both fields.
+#[tokio::test]
+async fn base_seated_self_rejoin_join_body_carries_keys_state() -> anyhow::Result<()> {
+    for with_ratchet in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let s = build(dir.path()).await?;
+        timed_out_without_row(&s).await?;
+        if with_ratchet {
+            seed_leftover_treekem(&s.j2, &s.group_key).await?;
+        }
+        let (status, body, _) = redeem_fresh_invite(&s, &s.j2, &s.authority).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_body_keys(&body, &JOIN_INSTALL_KEYS);
+        let expected = if with_ratchet {
+            ("active", "ready")
+        } else {
+            ("awaiting_keys", "awaiting_keys")
+        };
+        assert_eq!(
+            (
+                join_state_of(&body),
+                body["keys_state"].as_str().unwrap_or("<none>")
+            ),
+            expected,
+            "with_ratchet={with_ratchet}: {body}"
+        );
+    }
     Ok(())
 }
 
