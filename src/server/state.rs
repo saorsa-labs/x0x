@@ -1987,6 +1987,9 @@ pub(super) struct NamedGroupTestRecorders {
     /// #1113 startup catch-up: tests that want a page send to count as
     /// delivered set this. Production builds omit the recorders.
     pub(super) catchup_page_force_ok: std::sync::atomic::AtomicBool,
+    /// Catch-up page requests handed to the send path, as
+    /// `(group_id, recipient_hex, stop_fallback_on_raw_error)`.
+    pub(super) catchup_page_sends: StdMutex<Vec<(String, String, bool)>>,
     /// #1573: install a GSS removal head before its share, as a released
     /// receiver does (`legacy_gss_removal_receiver`).
     pub(super) legacy_gss_removal_receiver: std::sync::atomic::AtomicBool,

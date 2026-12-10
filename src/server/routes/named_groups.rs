@@ -16279,8 +16279,16 @@ async fn request_treekem_catchup_page(
             return false;
         }
     }
+    let send_config = treekem_catchup_send_config();
     #[cfg(test)]
     {
+        if let Ok(mut sends) = state.named_group_test_recorders.catchup_page_sends.lock() {
+            sends.push((
+                group_id.to_string(),
+                hex::encode(peer.as_bytes()),
+                send_config.stop_fallback_on_raw_error,
+            ));
+        }
         if state
             .named_group_test_recorders
             .catchup_page_force_ok
@@ -16317,7 +16325,7 @@ async fn request_treekem_catchup_page(
     };
     if let Err(e) = state
         .agent
-        .send_direct_with_config(peer, payload, treekem_catchup_send_config())
+        .send_direct_with_config(peer, payload, send_config)
         .await
     {
         tracing::debug!(group_id = %group_id, peer = %hex::encode(peer.as_bytes()), "paged TreeKEM catch-up request failed: {e}");
@@ -16365,22 +16373,20 @@ pub(in crate::server) fn spawn_treekem_epoch_ahead_catchup(
     let task_state = Arc::clone(state);
     let group_id = group_id.to_string();
     let _admitted = state.spawn_detached(async move {
-        request_treekem_catchup_for_epoch_ahead(&task_state, &group_id, observed_epoch, true).await;
+        request_treekem_catchup_for_epoch_ahead(&task_state, &group_id, observed_epoch).await;
     });
 }
 
-/// `observed` is `true` for epoch-ahead traffic and `false` for the
-/// #1427 start and reconnect cycles, which only probe for the next epoch
-/// ([`EpochAheadTarget::observed`]).
+/// Run the per-group catch-up task for observed epoch-ahead traffic.
+///
+/// Only observed epoch-ahead traffic spawns this task, so the registered
+/// [`EpochAheadTarget`] always carries `observed: true` and counts as
+/// higher-head evidence while `observed_epoch` exceeds the local epoch.
 async fn request_treekem_catchup_for_epoch_ahead(
     state: &Arc<AppState>,
     group_id: &str,
     observed_epoch: u64,
-    observed: bool,
 ) {
-    if !observed {
-        return;
-    }
     let key = {
         let groups = state.named_groups.read().await;
         let Some(key) = groups
@@ -16401,7 +16407,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
         &mut *state.treekem_epoch_ahead_targets.lock().await,
         &key,
         observed_epoch,
-        observed,
+        true,
     ) {
         // The running task picks up the observation.
         return;
@@ -16427,7 +16433,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
             .unwrap_or(EpochAheadTarget {
                 epoch: target,
                 observations: covered,
-                observed,
+                observed: true,
             });
         let renewed = std::mem::take(&mut renew) || latest.epoch > target;
         if renewed {
@@ -16799,10 +16805,10 @@ where
     TreeKemStartCatchupEnd::KeepPending
 }
 
-/// #1427 / #2368: coordinate a post-start or reconnect catch-up pass for one
-/// TreeKEM group only when epoch-ahead traffic has already been observed for
-/// that group (`is_head_evidence`). When no member is known to be ahead,
-/// skip the blind probe and clear the pending start-catchup state.
+/// Coordinate a post-start or reconnect catch-up pass for one TreeKEM group
+/// only when epoch-ahead traffic has already been observed for that group
+/// (`is_head_evidence`). When no member is known to be ahead, skip the blind
+/// probe and clear the pending start-catchup state.
 async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
     let known_ahead = match current_treekem_epoch(state, key).await {
         Some(local) => state

@@ -45,7 +45,7 @@ pub(in crate::server) fn direct_message_send_config() -> x0x::dm::DmSendConfig {
     }
 }
 
-/// Raw-QUIC-only send config for TreeKEM catch-up requests (#2368).
+/// Raw-QUIC-only send config for TreeKEM catch-up requests.
 ///
 /// Any raw-QUIC error is terminal before the gossip-inbox / DM-bus stage so
 /// catch-up polling never falls back to `x0x/dm/v1/bus`.
