@@ -2930,6 +2930,8 @@ async fn s8a_r4_welcome_fetch_admission_is_fair_across_groups() -> anyhow::Resul
             joiner_agent: hex_of(&s.j1),
             bytes: other_bytes,
             created_at: Instant::now(),
+            epoch: 0,
+            complete_sent: false,
         },
     );
 
@@ -4380,6 +4382,7 @@ async fn s8a_r5_g13_real_deadline_cuts_a_stalled_exchange() -> anyhow::Result<()
         "join_result",
         stalled,
         Instant::now() + Duration::from_secs(2),
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     assert!(outcome.is_err(), "the stalled exchange fails: {outcome:?}");
@@ -4403,6 +4406,7 @@ async fn s8a_r5_g13_real_deadline_cuts_a_stalled_exchange() -> anyhow::Result<()
         "join_result",
         healthy,
         Instant::now() + Duration::from_secs(10),
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     assert!(outcome.is_ok(), "the next exchange writes: {outcome:?}");
@@ -4889,6 +4893,7 @@ async fn s8a_r7_a_machine_learned_during_the_wait_is_refused_at_the_seam_when_re
         "join_result",
         admission,
         Instant::now() + Duration::from_secs(10),
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     arrival.await?;
@@ -4936,6 +4941,7 @@ async fn s8a_r7_an_unresolved_recipient_ends_in_a_typed_error_within_the_bound(
         "join_result",
         admission,
         Instant::now() + Duration::from_secs(3),
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     let elapsed = started.elapsed();
@@ -5130,6 +5136,7 @@ async fn s8a_r7b_a_binding_that_changes_before_the_seam_is_refused_at_the_seam(
             "join_result",
             admission,
             Instant::now() + Duration::from_secs(10),
+            super::super::JoinArtifactDelivery::PinnedOnly,
         )
         .await;
         let refused = outcome
@@ -5190,6 +5197,7 @@ async fn s8a_r7b_a_held_source_lock_ends_in_the_typed_error_within_the_bound() -
                 "join_result",
                 admission,
                 Instant::now() + Duration::from_secs(3),
+                super::super::JoinArtifactDelivery::PinnedOnly,
             )
             .await
         };
@@ -5273,6 +5281,7 @@ async fn s8a_r7c_stale_routing_state_never_becomes_pinned_authority() -> anyhow:
             "join_result",
             admission,
             Instant::now() + Duration::from_secs(10),
+            super::super::JoinArtifactDelivery::PinnedOnly,
         )
         .await;
         if pre.load(std::sync::atomic::Ordering::SeqCst) != 0
@@ -5340,6 +5349,7 @@ async fn s8a_r7c_a_source_lock_held_after_resolution_ends_typed_within_the_bound
         "join_result",
         admission,
         Instant::now() + Duration::from_secs(3),
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     let elapsed = started.elapsed();

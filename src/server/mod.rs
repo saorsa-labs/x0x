@@ -906,6 +906,13 @@ async fn serve_with_options_inner(
         .await
         .map_err(|e| anyhow::anyhow!("failed to load named groups: {e}"))?;
     routes::named_groups::load_displaced_certs_sidecar(&mut named_groups, &config.data_dir).await;
+    let migrated = routes::named_groups::migrate_member_timestamps_to_millis(&mut named_groups);
+    if migrated > 0 {
+        tracing::info!(
+            migrated,
+            "member join timestamps stored in seconds were read as milliseconds"
+        );
+    }
     let treekem_member_key_packages = load_treekem_member_key_packages(
         &treekem_dir.join("member-key-packages.json"),
         &named_groups,

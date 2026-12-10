@@ -1,6 +1,6 @@
 //! `x0x store` subcommands.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::Result;
 
 /// `x0x store list` — GET /stores.
@@ -51,14 +51,16 @@ pub async fn join(
     if let Some(policy) = policy {
         body["policy"] = serde_json::json!(policy);
     }
-    let resp = client.post(&format!("/stores/{topic}/join"), &body).await?;
+    let resp = client
+        .post(&format!("/stores/{}/join", encode_segment(topic)?), &body)
+        .await?;
     print_value(client.format(), &resp);
     Ok(())
 }
 
 /// `x0x store keys` — GET /stores/:id/keys.
 pub async fn keys(client: &DaemonClient, store_id: &str) -> Result<()> {
-    client.run_get(&format!("/stores/{store_id}/keys")).await
+    client.run_get(&keys_path(store_id)?).await
 }
 
 /// `x0x store put` — PUT /stores/:id/:key.
@@ -76,9 +78,7 @@ pub async fn put(
     if let Some(ct) = content_type {
         body["content_type"] = serde_json::Value::String(ct.to_string());
     }
-    let resp = client
-        .put(&format!("/stores/{store_id}/{key}"), &body)
-        .await?;
+    let resp = client.put(&key_path(store_id, key)?, &body).await?;
     print_value(client.format(), &resp);
     // #849: a self_keyed put over quota evicts the writer's lex-highest keys.
     if let Some(evicted) = resp["evicted_keys"].as_array().filter(|e| !e.is_empty()) {
@@ -95,7 +95,7 @@ pub async fn put(
 
 /// `x0x store get` — GET /stores/:id/:key.
 pub async fn get(client: &DaemonClient, store_id: &str, key: &str) -> Result<()> {
-    client.run_get(&format!("/stores/{store_id}/{key}")).await
+    client.run_get(&key_path(store_id, key)?).await
 }
 
 /// `x0x store rm` — DELETE /stores/:id/:key, with `?absent=<mode>` when
@@ -106,14 +106,27 @@ pub async fn rm(
     key: &str,
     absent: Option<&str>,
 ) -> Result<()> {
-    client.run_delete(&rm_path(store_id, key, absent)).await
+    client.run_delete(&rm_path(store_id, key, absent)?).await
 }
 
-fn rm_path(store_id: &str, key: &str, absent: Option<&str>) -> String {
-    match absent {
-        Some(mode) => format!("/stores/{store_id}/{key}?absent={mode}"),
-        None => format!("/stores/{store_id}/{key}"),
-    }
+fn keys_path(store_id: &str) -> Result<String> {
+    Ok(format!("/stores/{}/keys", encode_segment(store_id)?))
+}
+
+fn key_path(store_id: &str, key: &str) -> Result<String> {
+    Ok(format!(
+        "/stores/{}/{}",
+        encode_segment(store_id)?,
+        encode_segment(key)?
+    ))
+}
+
+fn rm_path(store_id: &str, key: &str, absent: Option<&str>) -> Result<String> {
+    let path = key_path(store_id, key)?;
+    Ok(match absent {
+        Some(mode) => format!("{path}?absent={}", encode_segment(mode)?),
+        None => path,
+    })
 }
 
 #[cfg(test)]
@@ -126,11 +139,54 @@ mod tests {
 
     #[test]
     fn rm_sends_absent_as_a_query() {
-        assert_eq!(rm_path("s", "k", None), "/stores/s/k");
+        assert_eq!(rm_path("s", "k", None).unwrap(), "/stores/s/k");
         assert_eq!(
-            rm_path("s", "k", Some("publish")),
+            rm_path("s", "k", Some("publish")).unwrap(),
             "/stores/s/k?absent=publish"
         );
+    }
+
+    /// Mootstone defect 9: a group store id is its topic and holds slashes;
+    /// every store path keeps it as one segment, and the server's decode of
+    /// that segment gives the id back.
+    #[test]
+    fn group_store_ids_stay_one_path_segment() {
+        let id = "x0x/group/abc/kv/wiki";
+        let encoded = "x0x%2Fgroup%2Fabc%2Fkv%2Fwiki";
+        assert_eq!(keys_path(id).unwrap(), format!("/stores/{encoded}/keys"));
+        assert_eq!(
+            key_path(id, "a/b c").unwrap(),
+            format!("/stores/{encoded}/a%2Fb%20c")
+        );
+        assert_eq!(
+            rm_path(id, "k", Some("publish")).unwrap(),
+            format!("/stores/{encoded}/k?absent=publish")
+        );
+        let segment = keys_path(id).unwrap();
+        let segment = segment
+            .strip_prefix("/stores/")
+            .and_then(|rest| rest.strip_suffix("/keys"))
+            .unwrap();
+        let decoded = percent_decode(segment);
+        assert_eq!(decoded, id);
+        assert!(keys_path("..").is_err());
+    }
+
+    fn percent_decode(text: &str) -> String {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap();
+                out.push(u8::from_str_radix(hex, 16).unwrap());
+                i += 3;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
     }
 
     /// WHY (review r2, finding 2): prove the join body omits `expected_owner`
@@ -164,6 +220,23 @@ mod tests {
         assert_eq!(b2["expected_owner"], "aa".repeat(32));
         assert!(b2.get("policy").is_none());
     }
+    #[tokio::test]
+    async fn join_keeps_a_slash_bearing_topic_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        let topic = "x0x/group/abc/kv/wiki";
+        join(&client, topic, None, None).await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, _) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/stores/x0x%2Fgroup%2Fabc%2Fkv%2Fwiki/join");
+        let segment = path
+            .strip_prefix("/stores/")
+            .and_then(|rest| rest.strip_suffix("/join"))
+            .unwrap();
+        assert_eq!(percent_decode(segment), topic);
+    }
+
     #[tokio::test]
     async fn list_returns_mock_response() {
         let mock_resp = serde_json::json!({"stores": [{"name": "test-store"}]});
