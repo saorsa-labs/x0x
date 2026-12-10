@@ -1289,6 +1289,34 @@ async fn v1_messages_tool_choice_maps_valid_values_and_rejects_malformed_with_40
         assert_eq!(err["error"]["code"], "invalid_request", "{err}");
     }
 
+    let long_choice = "x".repeat(120);
+    let odd_choice = "bad\"choice\n<x>/é 1_2-3";
+    for (raw, expected) in [
+        (long_choice.as_str(), "x".repeat(64)),
+        (odd_choice, "bad?choice??x????1_2-3".to_string()),
+    ] {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": raw}
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(
+            err["error"]["message"].as_str(),
+            Some(format!("unsupported tool_choice type \"{expected}\"").as_str())
+        );
+    }
+
     assert_eq!(
         mock.requests.lock().expect("requests").len(),
         valid_count,

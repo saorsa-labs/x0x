@@ -631,7 +631,10 @@ fn translate_tool_choice(choice: &Value) -> Result<Value, String> {
             }
             _ => Err("tool_choice with type \"tool\" requires a non-empty string name".to_string()),
         },
-        Some(other) => Err(format!("unsupported tool_choice type {other:?}")),
+        Some(other) => {
+            let kind = sanitize_block_type(other);
+            Err(format!("unsupported tool_choice type \"{kind}\""))
+        }
         None => Err("tool_choice must have a string type".to_string()),
     }
 }
