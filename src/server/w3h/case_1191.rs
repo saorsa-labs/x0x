@@ -238,12 +238,16 @@ async fn scenario(sim: &Sim, receipt: &mut Receipt, leg: ExitLeg) -> Result<LegO
     .await?;
     let after_timeout = membership(sim, "J", &group).await?;
     let outcome = join_outcome(sim, &group).await?;
+    let first_reason = join_reason(sim, &group).await?;
     let no_treekem = !has_treekem(sim, &group).await?;
     receipt.evidence(
-        "the no-carry timeout left J with no local row and no TreeKEM group",
-        after_timeout.is_none() && outcome.as_deref() == Some("timed_out") && no_treekem,
+        "the no-carry timeout left J with no local row and no TreeKEM group, timed_out (no_admission_result)",
+        after_timeout.is_none()
+            && outcome.as_deref() == Some("timed_out")
+            && first_reason.as_deref() == Some("no_admission_result")
+            && no_treekem,
         format!(
-            "membership={after_timeout:?} outcome={outcome:?} treekem={}",
+            "membership={after_timeout:?} outcome={outcome:?} reason={first_reason:?} treekem={}",
             !no_treekem
         ),
         at(sim),
