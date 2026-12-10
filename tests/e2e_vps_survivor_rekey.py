@@ -142,7 +142,6 @@ GATE_CLASSES = frozenset({"not_member", "group_not_found"})
 RESEAL_REFUSALS = frozenset({"recipient_not_member", "recipient_not_active"})
 JOIN_STATES = frozenset({"active", "awaiting_keys", "pending_authority_commit", "idle", "timed_out"})
 JOIN_STATUS_STATES = frozenset({"pending_authority_commit", "awaiting_keys", "idle"})
-# A roster seat with or without its TreeKEM keys: either one is a seat.
 LOCAL_SEATED_STATES = frozenset({"active", "awaiting_keys"})
 # Typed `POST /groups/join` refusals: a 409 whose `error` (or `reason`) is one of
 # these codes (docs/api-reference.md, join_group_via_invite). Untyped 4xx are not
