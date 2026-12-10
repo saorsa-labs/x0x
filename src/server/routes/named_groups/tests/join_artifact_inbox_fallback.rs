@@ -333,14 +333,29 @@ fn a_welcome_fetch_failure_names_its_cause() {
     );
 }
 
-async fn treekem_group(state: &AppState) -> (String, x0x::groups::GroupInfo) {
-    let info = x0x::groups::GroupInfo::with_policy(
+async fn treekem_group(state: &AppState, members: &[&str]) -> (String, x0x::groups::GroupInfo) {
+    let mut info = x0x::groups::GroupInfo::with_policy(
         "g".to_string(),
         String::new(),
         state.agent.agent_id(),
         "ef".repeat(32),
         x0x::groups::GroupPolicy::default(),
     );
+    for member in members {
+        info.add_member(
+            (*member).to_string(),
+            x0x::groups::GroupRole::Member,
+            None,
+            None,
+        );
+    }
+    info.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+        "51".repeat(32),
+        hex::encode(state.agent.agent_id().as_bytes()),
+        info.created_at,
+        String::new(),
+    ));
+    assert_ne!(info.stable_group_id(), info.mls_group_id);
     let key = info.mls_group_id.clone();
     state
         .named_groups
@@ -359,28 +374,34 @@ fn staged_notice_cause(state: &AppState, group: &str, member: &str) -> Option<&'
         .map(|notice| notice.cause)
 }
 
-#[tokio::test]
-async fn an_active_replay_notifies_a_bit_11_joiner_only() {
-    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
-    let (key, info) = treekem_group(&state).await;
-
-    let capable = advertised_recipient(&state, MachineId([7; 32]));
-    let capable_hex = hex::encode(capable.as_bytes());
+async fn replay(state: &Arc<AppState>, key: &str, info: &x0x::groups::GroupInfo, member: &str) {
     answer_active_member_joined_replay(
-        &state,
-        &key,
-        &info,
-        &capable_hex,
+        state,
+        key,
+        info,
+        member,
         Some("attempt-1".to_string()),
         None,
     )
     .await;
+}
+
+#[tokio::test]
+async fn an_active_replay_notifies_a_bit_11_joiner_only() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let capable = advertised_recipient(&state, MachineId([7; 32]));
+    let capable_hex = hex::encode(capable.as_bytes());
+    let legacy = AgentId(rand::random());
+    let legacy_hex = hex::encode(legacy.as_bytes());
+    let (key, info) = treekem_group(&state, &[&capable_hex, &legacy_hex]).await;
+    let serving_key = info.stable_group_id();
+
+    replay(&state, &key, &info, &capable_hex).await;
     assert_eq!(
-        staged_notice_cause(&state, &key, &capable_hex),
+        staged_notice_cause(&state, serving_key, &capable_hex),
         Some("already_active_keys_expired")
     );
 
-    let legacy = AgentId(rand::random());
     let mut caps = x0x::dm::DmCapabilities::v1_gossip_ready(vec![9u8; 1184]);
     caps.application_registry.bits &= !x0x::dm::CapabilityRegistry::JOIN_PENDING_NOTICE_V1;
     assert!(state.agent.capability_store().insert(
@@ -389,34 +410,103 @@ async fn an_active_replay_notifies_a_bit_11_joiner_only() {
         caps,
         x0x::dm::now_unix_ms(),
     ));
-    let legacy_hex = hex::encode(legacy.as_bytes());
-    answer_active_member_joined_replay(
-        &state,
-        &key,
-        &info,
-        &legacy_hex,
-        Some("attempt-1".to_string()),
-        None,
-    )
-    .await;
-    assert_eq!(staged_notice_cause(&state, &key, &legacy_hex), None);
+    replay(&state, &key, &info, &legacy_hex).await;
+    assert_eq!(staged_notice_cause(&state, serving_key, &legacy_hex), None);
+}
+
+#[tokio::test]
+async fn an_active_replay_from_an_ineligible_member_is_dropped_silently() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let member = advertised_recipient(&state, MachineId([7; 32]));
+    let member_hex = hex::encode(member.as_bytes());
+    let (key, mut info) = treekem_group(&state, &[&member_hex]).await;
+    info.ban_member(&member_hex, None);
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(key.clone(), info.clone());
+
+    replay(&state, &key, &info, &member_hex).await;
+    assert_eq!(
+        staged_notice_cause(&state, info.stable_group_id(), &member_hex),
+        None
+    );
+    assert_eq!(staged_notice_cause(&state, &key, &member_hex), None);
 }
 
 #[tokio::test]
 async fn an_active_replay_with_a_live_staged_welcome_sends_no_notice() {
     let (state, _dir) = secure_endpoint_test_state().await.expect("state");
-    let (key, info) = treekem_group(&state).await;
     let member = advertised_recipient(&state, MachineId([7; 32]));
     let member_hex = hex::encode(member.as_bytes());
+    let (key, info) = treekem_group(&state, &[&member_hex]).await;
     stage_treekem_welcome(&state, &key, &member_hex, vec![1, 2, 3], 1).await;
-    answer_active_member_joined_replay(
-        &state,
-        &key,
-        &info,
-        &member_hex,
-        Some("attempt-1".to_string()),
-        None,
-    )
-    .await;
-    assert_eq!(staged_notice_cause(&state, &key, &member_hex), None);
+    let membership = group_membership_lock_for_known_group(&state, &key)
+        .await
+        .expect("known group");
+    let _apply_section = membership.lock().await;
+
+    replay(&state, &key, &info, &member_hex).await;
+    replay(&state, &key, &info, &member_hex).await;
+    assert_eq!(
+        staged_notice_cause(&state, info.stable_group_id(), &member_hex),
+        None
+    );
+    assert_eq!(state.welcome_fetch_admission.asked_total(), 2);
+    assert_eq!(state.welcome_fetch_admission.in_flight(), 1);
 }
+
+#[tokio::test]
+async fn an_active_replay_after_a_completed_welcome_is_a_no_op() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let member = advertised_recipient(&state, MachineId([7; 32]));
+    let member_hex = hex::encode(member.as_bytes());
+    let (key, info) = treekem_group(&state, &[&member_hex]).await;
+    let welcome = stage_treekem_welcome(&state, &key, &member_hex, vec![1, 2, 3], 1).await;
+    if let Some(pending) = state
+        .pending_welcomes
+        .write()
+        .await
+        .get_mut(&welcome.welcome_id)
+    {
+        pending.complete_sent = true;
+    }
+
+    replay(&state, &key, &info, &member_hex).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        staged_notice_cause(&state, info.stable_group_id(), &member_hex),
+        None
+    );
+    assert_eq!(state.welcome_fetch_admission.asked_total(), 0);
+    assert!(!state
+        .pending_welcome_streams
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|streams| streams.contains_key(&welcome.welcome_id)));
+}
+
+#[tokio::test]
+async fn an_active_replay_with_a_stale_epoch_welcome_gets_the_notice() {
+    let (state, _dir) = secure_endpoint_test_state().await.expect("state");
+    let member = advertised_recipient(&state, MachineId([7; 32]));
+    let member_hex = hex::encode(member.as_bytes());
+    let (key, mut info) = treekem_group(&state, &[&member_hex]).await;
+    info.secret_epoch = 2 + WELCOME_RETAINED_EPOCH_WINDOW;
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(key.clone(), info.clone());
+    stage_treekem_welcome(&state, &key, &member_hex, vec![1, 2, 3], 1).await;
+
+    replay(&state, &key, &info, &member_hex).await;
+    assert_eq!(
+        staged_notice_cause(&state, info.stable_group_id(), &member_hex),
+        Some("already_active_keys_expired")
+    );
+    assert_eq!(state.welcome_fetch_admission.asked_total(), 0);
+}
+
