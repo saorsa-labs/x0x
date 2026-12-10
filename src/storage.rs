@@ -32,7 +32,7 @@ mod w3h_fs {
     use std::io;
     use std::path::Path;
 
-    fn inline() -> bool {
+    pub(super) fn inline() -> bool {
         std::env::var_os("W3H_SHIM_ACTIVE").as_deref() == Some(std::ffi::OsStr::new("1"))
     }
 
@@ -122,7 +122,7 @@ mod w3h_fs {
     pub use tokio::fs::read_dir;
 
     /// File handle that uses `std::fs` inline under the W3-H shim so durable
-    /// create/write/sync/open do not schedule on the blocking pool (#1245).
+    /// create/write/sync do not schedule on the blocking pool (#1245).
     pub struct File {
         inner: FileInner,
     }
@@ -141,18 +141,6 @@ mod w3h_fs {
             } else {
                 Ok(Self {
                     inner: FileInner::Tokio(tokio::fs::File::create(path).await?),
-                })
-            }
-        }
-
-        pub async fn open(path: impl AsRef<Path>) -> io::Result<Self> {
-            if inline() {
-                Ok(Self {
-                    inner: FileInner::Std(std::fs::File::open(path)?),
-                })
-            } else {
-                Ok(Self {
-                    inner: FileInner::Tokio(tokio::fs::File::open(path).await?),
                 })
             }
         }
@@ -1352,6 +1340,22 @@ async fn write_private_bytes_durable_guarded_after_rename(
     sync_published_file(path).await
 }
 
+/// Fsync a file or directory through [`crate::upgrade::journal::open_for_sync`].
+/// A plain read-only open cannot be flushed on Windows, and a directory
+/// cannot be opened at all without `FILE_FLAG_BACKUP_SEMANTICS` (#2352).
+async fn sync_path(path: &Path, directory: bool) -> std::io::Result<()> {
+    #[cfg(test)]
+    if w3h_fs::inline() {
+        return crate::upgrade::journal::open_for_sync(path, directory)?.sync_all();
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        crate::upgrade::journal::open_for_sync(&path, directory)?.sync_all()
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Fsync a file that is already visible, then fsync its parent directory.
 ///
 /// The quarantine retry uses this before it removes the live file. A power
@@ -1363,13 +1367,9 @@ async fn sync_published_file(path: &Path) -> std::result::Result<(), DurableWrit
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let file = fs::File::open(path)
+    sync_path(path, false)
         .await
         .map_err(DurableWriteError::AfterRename)?;
-    file.sync_all()
-        .await
-        .map_err(DurableWriteError::AfterRename)?;
-    drop(file);
 
     // Test seam (issue #1101): fail the parent-directory fsync here for
     // the armed path only, so PostRename callers can be exercised
@@ -1386,13 +1386,9 @@ async fn sync_published_file(path: &Path) -> std::result::Result<(), DurableWrit
     }
 
     // Durable point 2: the rename itself survives power loss.
-    let dir = fs::File::open(parent)
+    sync_path(parent, true)
         .await
-        .map_err(DurableWriteError::AfterRename)?;
-    dir.sync_all()
-        .await
-        .map_err(DurableWriteError::AfterRename)?;
-    Ok(())
+        .map_err(DurableWriteError::AfterRename)
 }
 
 /// Confirm that a file already visible at `path` is durable.
@@ -1928,8 +1924,7 @@ pub(crate) async fn clear_user_disclosure_consent(path: &Path) -> Result<()> {
     // Same directory sync as the durable writer, so the removal survives
     // a power loss.
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let dir = fs::File::open(parent).await.map_err(IdentityError::from)?;
-        dir.sync_all().await.map_err(IdentityError::from)?;
+        sync_path(parent, true).await.map_err(IdentityError::from)?;
     }
     Ok(())
 }
@@ -1948,8 +1943,7 @@ pub(crate) async fn void_user_disclosure_consent(path: &Path) -> Result<()> {
     fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
         .await
         .map_err(IdentityError::from)?;
-    let file = fs::File::open(path).await.map_err(IdentityError::from)?;
-    file.sync_all().await.map_err(IdentityError::from)
+    sync_path(path, false).await.map_err(IdentityError::from)
 }
 
 /// Default path for the revocation set file.
@@ -4054,5 +4048,63 @@ mod tests {
             vec![2],
             "path B's bytes are in place and its directory was synced"
         );
+    }
+
+    /// #2352: on Windows the parent-directory fsync used a read-only
+    /// `File::open` on the directory, which fails with os error 5, so every
+    /// durable write returned an error after its rename. These run in the
+    /// Windows CI job (`cargo test --lib windows_durable_storage`) and on
+    /// every other platform.
+    mod windows_durable_storage {
+        use super::super::*;
+
+        #[tokio::test]
+        async fn windows_durable_storage_write_overwrite_and_confirm() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("treekem").join("group.hsjournal");
+            write_private_bytes_durable(&path, vec![1, 2, 3])
+                .await
+                .expect("first durable write, including the parent-directory fsync");
+            write_private_bytes_durable(&path, vec![4, 5])
+                .await
+                .expect("durable overwrite");
+            assert_eq!(std::fs::read(&path).expect("read back"), vec![4, 5]);
+            confirm_published_durability(&path)
+                .await
+                .expect("file and parent-directory fsync of a visible file");
+        }
+
+        #[tokio::test]
+        async fn windows_durable_storage_consent_save_clear_and_void() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join(USER_CONSENT_FILE);
+            let record = UserDisclosureConsent {
+                user_id: crate::identity::UserId([7; 32]),
+                agent_id: crate::identity::AgentId([9; 32]),
+                consented_at: 1_700_000_000,
+            };
+            save_user_disclosure_consent(&path, &record)
+                .await
+                .expect("durable consent save");
+            assert_eq!(
+                load_user_disclosure_consent(&path).await.expect("load"),
+                Some(record)
+            );
+            clear_user_disclosure_consent(&path)
+                .await
+                .expect("consent clear, including the directory fsync");
+            assert!(!path.exists(), "the consent record is removed");
+            clear_user_disclosure_consent(&path)
+                .await
+                .expect("clearing a missing record is success");
+
+            save_user_disclosure_consent(&path, &record)
+                .await
+                .expect("durable consent save");
+            void_user_disclosure_consent(&path)
+                .await
+                .expect("consent void, including the file fsync");
+            assert_eq!(std::fs::read(&path).expect("read voided record").len(), 0);
+        }
     }
 }
