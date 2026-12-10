@@ -44,7 +44,7 @@ of one per PR.
 ## 4. Member PR flow
 
 1. Open the PR as a draft (`gh pr create --draft`) and keep it draft. A draft
-   member PR starts no hosted jobs (section 8).
+   member PR starts none of the seven gated workflows (section 8).
 2. Run the local checks for both OSes (section 5) on the exact head.
 3. Review is exact-head: each verdict names the PR and the head SHA it
    reviewed, and is recorded as a file on David's Mac under
@@ -86,9 +86,10 @@ scripts/ci/nextest-isolated.sh --all-features --workspace -- --no-fail-fast
 
 `ci-local.sh` adds `-E '!binary(x0x_0041_synthetic_kill_restart) and
 !binary(file_v047_interop)'`: those rows execute x86_64-only binaries, which
-QEMU on the aarch64 VM cannot run. That gap is real; hosted `ci.yml` runs
-only the library unit tests, so these rows are covered by `ci-full.yml`
-(nightly on `main`, or a manual dispatch on the train branch). Any non-zero nextest exit is a FAIL
+QEMU on the aarch64 VM cannot run. That gap is real. `file_v047_interop` is
+covered by `ci-full.yml` (nightly on `main`, or a manual dispatch on the train
+branch). `x0x_0041_synthetic_kill_restart` runs nowhere hosted: `ci-full.yml`
+filters it out as timing-flaky, so that gap is open everywhere. Any non-zero nextest exit is a FAIL
 (rule of 16 Nov 2026): a run with tests "not run" is not a pass, whatever
 the failed count says.
 
@@ -181,7 +182,8 @@ Every job in the seven PR workflows skips a PR only when all four hold:
 - the head repository is this repository;
 - the author is in `["dirvine"]` (every agent acts as dirvine).
 
-So draft member PRs start no hosted jobs, and a `train/<N>` PR runs every
+So draft member PRs start none of the seven gated workflows (`nat-matrix.yml`
+is not gated and still runs on networking paths), and a `train/<N>` PR runs every
 job, draft or not. Non-draft PRs and fork PRs always run. The workflows also
 trigger on `ready_for_review`, and GitHub refuses to merge a draft, so a
 skipped run is never what a merge reads. The merge push to `main` runs every
@@ -228,7 +230,7 @@ gh pr merge <train-pr> --merge --match-head-commit <train-head-sha>
 ```
 
 `--match-head-commit` aborts if the branch moved after review. The merge
-push to `main` runs the full hosted set; watch it. Close each member PR with
+push to `main` runs every hosted push workflow; watch it. Close each member PR with
 a comment "landed via train <N>", and delete the `train/<N>` branch. No tag
 and no release without a separate go from David.
 
