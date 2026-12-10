@@ -605,7 +605,7 @@ pub enum ContentBlock {
     },
     /// A block type the gateway does not translate (images, thinking).
     Unsupported {
-        /// The raw `type` field from the wire, or `"unknown"` when missing or non-string.
+        /// The raw `type` field from the wire.
         kind: String,
     },
 }
@@ -671,9 +671,9 @@ impl<'de> Deserialize<'de> for ContentBlock {
             return Err(serde::de::Error::custom("content block must be an object"));
         };
         let Some(block_type) = obj.get("type").and_then(Value::as_str) else {
-            return Ok(ContentBlock::Unsupported {
-                kind: "unknown".to_string(),
-            });
+            return Err(serde::de::Error::custom(
+                "content block must have a string \"type\" field",
+            ));
         };
         match block_type {
             "text" => {
@@ -1069,22 +1069,22 @@ mod tests {
             }
         );
 
-        let missing: ContentBlock =
-            serde_json::from_value(serde_json::json!({"source": {}})).unwrap();
-        assert_eq!(
-            missing,
-            ContentBlock::Unsupported {
-                kind: "unknown".into(),
-            }
+        assert!(serde_json::from_value::<ContentBlock>(serde_json::json!({"source": {}})).is_err());
+        assert!(serde_json::from_value::<ContentBlock>(serde_json::json!({"type": 123})).is_err());
+        assert!(serde_json::from_value::<ContentBlock>(serde_json::json!({"type": null})).is_err());
+        assert!(serde_json::from_value::<ContentBlock>(serde_json::json!("text")).is_err());
+        assert!(
+            serde_json::from_value::<ContentBlock>(serde_json::json!({"type": "text"})).is_err()
         );
-        let non_string: ContentBlock =
-            serde_json::from_value(serde_json::json!({"type": 123})).unwrap();
-        assert_eq!(
-            non_string,
-            ContentBlock::Unsupported {
-                kind: "unknown".into(),
-            }
+        assert!(serde_json::from_value::<ContentBlock>(
+            serde_json::json!({"type": "tool_use", "id": "t1"})
+        )
+        .is_err());
+        assert!(
+            serde_json::from_value::<ContentBlock>(serde_json::json!({"type": "tool_result"}))
+                .is_err()
         );
+
         let thinking: ContentBlock = serde_json::from_value(serde_json::json!({
             "type": "thinking",
             "thinking": "secret",
@@ -1098,18 +1098,73 @@ mod tests {
             }
         );
 
-        let text_json = serde_json::to_value(&ContentBlock::Text { text: "hi".into() }).unwrap();
-        assert_eq!(text_json, serde_json::json!({"type": "text", "text": "hi"}));
-        let tool_result_json = serde_json::to_value(&ContentBlock::ToolResult {
-            tool_use_id: "t1".into(),
-            content: None,
-            is_error: None,
-        })
-        .unwrap();
-        assert_eq!(
-            tool_result_json,
-            serde_json::json!({"type": "tool_result", "tool_use_id": "t1"})
-        );
+        let round_trip_cases = [
+            (
+                ContentBlock::Text { text: "hi".into() },
+                serde_json::json!({"type": "text", "text": "hi"}),
+            ),
+            (
+                ContentBlock::ToolUse {
+                    id: "t1".into(),
+                    name: "get_weather".into(),
+                    input: serde_json::json!({"city": "Oban"}),
+                },
+                serde_json::json!({
+                    "type": "tool_use",
+                    "id": "t1",
+                    "name": "get_weather",
+                    "input": {"city": "Oban"}
+                }),
+            ),
+            (
+                ContentBlock::ToolResult {
+                    tool_use_id: "t1".into(),
+                    content: None,
+                    is_error: None,
+                },
+                serde_json::json!({"type": "tool_result", "tool_use_id": "t1"}),
+            ),
+            (
+                ContentBlock::ToolResult {
+                    tool_use_id: "t2".into(),
+                    content: Some(ToolResultContent::Text("rain".into())),
+                    is_error: Some(true),
+                },
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": "t2",
+                    "content": "rain",
+                    "is_error": true
+                }),
+            ),
+            (
+                ContentBlock::ToolResult {
+                    tool_use_id: "t3".into(),
+                    content: Some(ToolResultContent::Blocks(vec![ContentBlock::Text {
+                        text: "nested".into(),
+                    }])),
+                    is_error: Some(false),
+                },
+                serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": "t3",
+                    "content": [{"type": "text", "text": "nested"}],
+                    "is_error": false
+                }),
+            ),
+            (
+                ContentBlock::Unsupported {
+                    kind: "thinking".into(),
+                },
+                serde_json::json!({"type": "thinking"}),
+            ),
+        ];
+        for (block, expected_json) in round_trip_cases {
+            let serialized = serde_json::to_value(&block).unwrap();
+            assert_eq!(serialized, expected_json);
+            let deserialized: ContentBlock = serde_json::from_value(serialized).unwrap();
+            assert_eq!(deserialized, block);
+        }
         let event = MessagesStreamEvent::ContentBlockDelta {
             index: 0,
             delta: ContentDelta::TextDelta { text: "a".into() },

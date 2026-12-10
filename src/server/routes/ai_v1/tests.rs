@@ -1325,9 +1325,6 @@ async fn v1_messages_rejects_unsupported_content_blocks_naming_sanitized_type() 
             json!({"type": "redacted_thinking", "data": secret}),
             "redacted_thinking",
         ),
-        ("user", json!({"secret": secret}), "unknown"),
-        ("user", json!({"type": 42, "secret": secret}), "unknown"),
-        ("user", json!({"type": null, "secret": secret}), "unknown"),
         (
             "user",
             json!({"type": long_type, "secret": secret}),
@@ -1376,7 +1373,6 @@ async fn v1_messages_rejects_unsupported_content_blocks_naming_sanitized_type() 
             json!({"type": "redacted_thinking", "data": secret}),
             "redacted_thinking",
         ),
-        (json!({"secret": secret}), "unknown"),
         (
             json!({"type": long_type, "secret": secret}),
             long_expected.as_str(),
@@ -1439,8 +1435,55 @@ async fn v1_messages_rejects_unsupported_content_blocks_naming_sanitized_type() 
         assert!(!msg.contains(secret), "message leaked block content: {msg}");
     }
 
+    let missing_or_non_string_type_blocks = [
+        json!({"secret": secret}),
+        json!({"type": 42, "secret": secret}),
+        json!({"type": null, "secret": secret}),
+        json!({"type": true, "secret": secret}),
+    ];
+    for block in &missing_or_non_string_type_blocks {
+        let requests = [
+            messages_body(false, json!([{"role": "user", "content": [block]}])),
+            json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "system": [block],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            messages_body(
+                false,
+                json!([{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [block]
+                    }]
+                }]),
+            ),
+        ];
+        for body in requests {
+            let (status, response) = send(
+                &app,
+                request("POST", "/v1/messages", Some(&token), Some(body)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "block with missing/non-string type must return 400: {block}"
+            );
+            let err = json_body(response).await;
+            assert_eq!(err["type"], "error", "{err}");
+            assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+            assert_eq!(err["error"]["code"], "invalid_json", "{err}");
+            let msg = err["error"]["message"].as_str().expect("message");
+            assert!(!msg.contains(secret), "message leaked block content: {msg}");
+        }
+    }
+
     assert!(
         mock.requests.lock().expect("requests").is_empty(),
-        "unsupported content blocks must never reach the backend"
+        "unsupported or malformed content blocks must never reach the backend"
     );
 }
