@@ -1927,7 +1927,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
 | GET | `/history/message/:msg_id` | `x0x history message` | Point lookup of one durable history row by exposed `msg_id` (64 hex; canonical group ids need `?scope=`); 404 when absent, 400 on malformed id. Same record shape as `/history` (issue #319) |
-| GET | `/direct/events` | `x0x direct events` | SSE stream of direct messages; `?backfill=N` requests up to N stored `dm:` rows as `history_direct_message` events before a `live` marker and live frames (ADR-0023 §7). The attempt is best-effort; reconcile through [`/history`](#durable-history-adr-0023) |
+| GET | `/direct/events` | `x0x direct events [--backfill <N>] [--include-protocol]` | SSE stream of direct messages; omits daemon-internal protocol frames by default (`?include_protocol=true` opts in) and includes `content_type`. `?backfill=N` requests up to N stored `dm:` rows as `history_direct_message` events before a `live` marker and live frames (ADR-0023 §7). The attempt is best-effort; reconcile through [`/history`](#durable-history-adr-0023) |
 
 ### Direct send request body
 
@@ -2179,11 +2179,21 @@ Direct messages arrive flat — no `data` envelope:
   "sender": "8a3f...",
   "machine_id": "b2c4...",
   "payload": "aGVsbG8=",
+  "content_type": "chat",
   "received_at": 1774860000,
   "verified": true,
   "trust_decision": "Accept"
 }
 ```
+
+`content_type` classifies each payload as `"chat"`, `"file_transfer"`,
+`"binary"`, or `"protocol/<kind>"` (`treekem_catchup`, `control_blob`,
+`group_join`, `group_meta`, `file_chunk`, `group_public`, `kv_delta`, `exec`,
+`ltc_card`, `voice_signaling`, `gui_remote`, `group_eviction`,
+`group_recovery`, `report`). Daemon-internal protocol frames (`"protocol/*"`)
+are omitted by default on both `/direct/events` and `/ws/direct` (live and
+`?backfill=N`); pass `?include_protocol=true` (CLI `--include-protocol`) to
+receive them.
 
 Opt-in (issue #120): when the daemon sets `observed_prefix_enabled = true`
 and the message arrived over the live point-to-point transport connection,
@@ -4570,7 +4580,7 @@ Server → client (complete outbound frame set):
 ```json
 {"type":"connected","session_id":"uuid","agent_id":"hex64..."}
 {"type":"message","topic":"topic-a","payload":"aGVsbG8=","origin":"hex64...","transport_msg_id":"hex64..."}
-{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","received_at":1234567890,"verified":true,"trust_decision":"Accept"}
+{"type":"direct_message","sender":"hex64...","machine_id":"hex64...","payload":"aGVsbG8=","content_type":"chat","received_at":1234567890,"verified":true,"trust_decision":"Accept"}
 {"type":"live","topic":"topic-a"}
 {"type":"subscribed","topics":["topic-a","topic-b"]}
 {"type":"unsubscribed","topics":["topic-a"]}
@@ -4585,7 +4595,7 @@ Server → client (complete outbound frame set):
 |---|---|---|
 | `connected` | `session_id`, `agent_id` | Session registered (`/ws` and `/ws/direct`) |
 | `message` | `topic`, `payload` (base64), `origin?`, `transport_msg_id?` | Gossip arrives on a subscribed topic. Home/delegation group traffic arrives here as opaque base64 — decode `GroupPublicMessage` payloads yourself. `transport_msg_id` is the validated legacy v2 gossip `MessageHeader.msg_id` (64 lowercase hex) when x0x bound that id to this delivery. The key is absent when the metadata is absent. A key-cache v3 frame does not supply it: x0x cannot check that header, so a live frame between 0.47.x or 0.48.0 peers usually omits the key. It is not `HistoryRecord.msg_id` and not the ADR 0029 application `msg_id` |
-| `direct_message` | `sender`, `machine_id`, `payload`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; `?backfill=N` requests best-effort history rows first) |
+| `direct_message` | `sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?` | DM arrives (`/ws/direct` only; protocol frames omitted by default unless `?include_protocol=true`; `?backfill=N` requests best-effort history rows first) |
 | `live` | `topic` (`"direct"` on `/ws/direct?backfill=N`) | A requested best-effort backfill attempt has transitioned to live frames (ADR-0023); this does not confirm that history existed, its query succeeded, or every replay row reached the client |
 | `subscribed` / `unsubscribed` | `topics[]` | After the corresponding client command |
 | `mention` | `topic`, `group_id`, `msg_id`, `author_agent_id`, `reason` (`"mention"` \| `"delegation"`), `mentions[]` (omitted when empty), `timestamp` | An ingested, validated group message names the local agent (ADR-0040). **Emitted only on the group's shared topic channel — the session must be subscribed to the group's topic; an unsubscribed `/ws` session gets nothing (routing still happens daemon-side).** A delegation carrier directed at the local agent produces the same frame with `reason: "delegation"` — there is no separate `delegation` event type |
@@ -4740,7 +4750,7 @@ structured push.
 | `GET /events` | `system.health_verdict` | (#1351) `{"type":"system.health_verdict","data":{"verdict":"ok"\|"degraded"\|"error","previous":"<verdict>","reasons":["..."],"at_unix":<secs>}}` — the M1 `/health` verdict changed. Checked every 5 s by the health refresher; the first check after start is the baseline and emits nothing, so read `GET /health` for the current value. `reasons` use the redacted wording (no measured values) |
 | `GET /events` | `system.upgrade_state` | (#1351) `{"type":"system.upgrade_state","data":{"state":"ok"\|"degraded"\|"error","previous_state":"<state>","update_available":<bool\|null>,"latest_version":"<v>"\|null,"handoff_pending":<bool>,"failed_artifact":<bool>,"at_unix":<secs>}}` — the M1 upgrade input of `/health` changed (its state, `update_available`, `latest_version`, `handoff_pending` or `failed_artifact`; the check age alone is not a change). Same cadence and baseline rule as `system.health_verdict` |
 | `GET /presence/events` | `presence` | `{"event":"online","agent_id","reachable"}` / `{"event":"offline","agent_id"}` |
-| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`); `?backfill=N` attempts to replay `history_direct_message` rows then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
+| `GET /direct/events` | `direct_message` | flat DM row (`sender`, `machine_id`, `payload`, `content_type`, `received_at`, `verified`, `trust_decision?`, `observed_origin?`); omits protocol frames by default (`?include_protocol=true` opts in); `?backfill=N` attempts to replay `history_direct_message` rows then emits `live` `{}` even when history is unavailable or its query fails; 15 s keepalive is a `ping` comment |
 | `GET /peers/events` | `peer-lifecycle` | `{"peer_id","event","at_ms"}` — `event` is the Debug text of the transition (`Established`, `Replaced`, `Closing`, `Closed`, `ReaderExited`); treat as open string |
 
 ## Voice and calls (ADR-0042, ADR-0073)
@@ -4764,9 +4774,10 @@ The media plane (what the accepted call carries):
 - **Signaling** rides direct messages: payloads prefixed `x0x-voice-sig-v1\n`
   followed by the serialized `SignalingMessage`
   (`CapabilityExchange → ConnectionConfirm → ConnectionReady`). They are
-  classified Ephemeral by the ADR-0023 taxonomy — control traffic, not
-  conversation history — and reach an API client only as ordinary
-  `direct_message` frames (opaque base64).
+  classified Ephemeral (`content_type: "protocol/voice_signaling"`) by the
+  ADR-0023 taxonomy — control traffic, not conversation history — and are
+  omitted from `/direct/events` and `/ws/direct` unless the client opts in
+  with `?include_protocol=true`.
 - **Media** ride `WebRtcV1` (0x04) byte-streams (u32-BE records), audio only.
   The unreliable-datagram lane is **opt-in** via a mutual capability advert
   exchanged over the signaling DMs; until (and unless) the peer advertises

@@ -133,18 +133,43 @@ pub(super) async fn presence_events(
     Sse::new(stream)
 }
 
-/// Serialize a received [`crate::direct::DirectMessage`] into the JSON
-/// payload carried by the `/direct/events` SSE `direct_message` event.
+/// Decide whether a live direct message should be emitted on `/direct/events`
+/// or `/ws/direct`, returning its stream `content_type` when accepted.
 ///
-/// Issue #120: `observed_origin` is inserted only when the message carries
-/// the opt-in coarsened origin token — when the token is absent the output
-/// is byte-identical to the pre-#120 shape (the key never appears, not even
-/// as `null`). The token never reaches gossip, announcements, or `/peers`.
-fn direct_message_event_data(msg: &crate::direct::DirectMessage) -> serde_json::Value {
+/// Protocol filtering runs before the backfill dedupe check so a suppressed
+/// protocol frame cannot clear `dedupe` early and duplicate overlapping chat
+/// rows.
+pub(super) fn accept_live_direct_message(
+    msg: &crate::direct::DirectMessage,
+    include_protocol: bool,
+    dedupe: &mut Option<std::collections::HashSet<[u8; 32]>>,
+) -> Option<&'static str> {
+    let class = crate::history::classify::classify_dm_content(&msg.payload);
+    if class.is_protocol && !include_protocol {
+        return None;
+    }
+    if let Some(set) = dedupe.as_mut() {
+        let h = *blake3::hash(&msg.payload).as_bytes();
+        if set.remove(&h) {
+            if set.is_empty() {
+                *dedupe = None;
+            }
+            return None;
+        }
+        *dedupe = None;
+    }
+    Some(class.content_type)
+}
+
+fn direct_message_event_data_with_type(
+    msg: &crate::direct::DirectMessage,
+    content_type: &'static str,
+) -> serde_json::Value {
     let mut data = serde_json::json!({
         "sender": hex::encode(msg.sender.as_bytes()),
         "machine_id": hex::encode(msg.machine_id.as_bytes()),
         "payload": BASE64.encode(&msg.payload),
+        "content_type": content_type,
         "received_at": msg.received_at,
         "verified": msg.verified,
         "trust_decision": msg.trust_decision.as_ref().map(|d| d.to_string())
@@ -157,12 +182,29 @@ fn direct_message_event_data(msg: &crate::direct::DirectMessage) -> serde_json::
     data
 }
 
+/// Serialize a received [`crate::direct::DirectMessage`] into the JSON
+/// payload carried by the `/direct/events` SSE `direct_message` event.
+///
+/// Issue #120: `observed_origin` is inserted only when the message carries
+/// the opt-in coarsened origin token — when the token is absent the key never
+/// appears, not even as `null`. The token never reaches gossip, announcements,
+/// or `/peers`.
+#[cfg(test)]
+fn direct_message_event_data(msg: &crate::direct::DirectMessage) -> serde_json::Value {
+    let class = crate::history::classify::classify_dm_content(&msg.payload);
+    direct_message_event_data_with_type(msg, class.content_type)
+}
+
 /// Query parameters for `GET /direct/events` (ADR-0023 §7 backfill).
 #[derive(Debug, serde::Deserialize)]
 pub(super) struct DirectEventsParams {
     /// Replay up to N stored DM rows as `history_direct_message` events,
     /// then a `live` event, then the live stream.
     backfill: Option<usize>,
+    /// Opt in to daemon-internal protocol frames (`"protocol/*"`).
+    /// Defaults to `false`.
+    #[serde(default)]
+    include_protocol: bool,
 }
 
 /// GET /direct/events — SSE stream of incoming direct messages.
@@ -203,11 +245,13 @@ pub(super) async fn direct_events_sse(
         }
     }
     let emit_marker = params.backfill.is_some();
+    let include_protocol = params.include_protocol;
     let gate_state = Arc::clone(&state);
 
     let stream = async_stream::stream! {
-        // Hashes of rows actually emitted. A refused row is omitted so a
-        // later live frame is not dropped if that sender is allowed again.
+        // Hashes of rows actually emitted. A refused or filtered row is
+        // omitted so a later live frame is not dropped if that sender is
+        // allowed again.
         let mut dedupe = if backfill_records.is_some() {
             Some(std::collections::HashSet::new())
         } else {
@@ -215,6 +259,10 @@ pub(super) async fn direct_events_sse(
         };
         if let Some(records) = backfill_records {
             for record in records {
+                let class = crate::history::classify::classify_dm_content(&record.payload);
+                if class.is_protocol && !include_protocol {
+                    continue;
+                }
                 if super::delivery_gate::stored_dm_delivery_refused(
                     &gate_state,
                     record.author_agent.as_deref(),
@@ -231,6 +279,7 @@ pub(super) async fn direct_events_sse(
                     "sender": record.author_agent,
                     "machine_id": record.author_machine,
                     "payload": BASE64.encode(&record.payload),
+                    "content_type": class.content_type,
                     "received_at": record.seen_at_ms,
                     "verified": matches!(
                         record.provenance,
@@ -255,27 +304,22 @@ pub(super) async fn direct_events_sse(
                     let Some(msg) = maybe_msg else {
                         break;
                     };
-                    // Drop live frames already replayed by backfill (each at
-                    // most once); stop checking on first miss — the stream
-                    // has passed the backfill horizon.
-                    if let Some(set) = dedupe.as_mut() {
-                        let h = *blake3::hash(&msg.payload).as_bytes();
-                        if set.remove(&h) {
-                            if set.is_empty() {
-                                dedupe = None;
-                            }
-                            continue;
-                        }
-                        dedupe = None;
-                    }
+                    let Some(content_type) = accept_live_direct_message(
+                        &msg,
+                        include_protocol,
+                        &mut dedupe,
+                    ) else {
+                        continue;
+                    };
                     tracing::debug!(
                         target: "dm.trace",
                         stage = "inbound_sse_yielded",
                         sender = %hex::encode(msg.sender.as_bytes()),
                         machine_id = %hex::encode(msg.machine_id.as_bytes()),
                         bytes = msg.payload.len(),
+                        content_type,
                     );
-                    let data = direct_message_event_data(&msg);
+                    let data = direct_message_event_data_with_type(&msg, content_type);
                     let event = Event::default()
                         .event("direct_message")
                         .data(data.to_string());
@@ -361,8 +405,8 @@ mod tests {
     #[test]
     fn direct_message_event_data_is_byte_identical_without_origin() {
         // Issue #120 acceptance: with the token absent (the default — the
-        // daemon has not opted in) the serialized event is byte-identical to
-        // the pre-#120 shape. No `observed_origin` key, not even as null.
+        // daemon has not opted in) no `observed_origin` key serializes, not
+        // even as null.
         let data = direct_message_event_data(&dm_with_origin(None));
         let s = data.to_string();
         assert!(
@@ -372,7 +416,7 @@ mod tests {
         assert_eq!(
             s,
             format!(
-                "{{\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"received_at\":1774860000,\"sender\":\"{}\",\"trust_decision\":null,\"verified\":true}}",
+                "{{\"content_type\":\"chat\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"received_at\":1774860000,\"sender\":\"{}\",\"trust_decision\":null,\"verified\":true}}",
                 hex::encode([0xb2; 32]),
                 hex::encode([0x8a; 32]),
             )
@@ -398,9 +442,86 @@ mod tests {
             })
         );
         // The pre-existing fields are untouched by the insertion.
+        assert_eq!(data["content_type"], "chat");
         assert_eq!(data["payload"], "aGVsbG8=");
         assert_eq!(data["verified"], true);
         assert_eq!(data["received_at"], 1_774_860_000);
         assert!(data["trust_decision"].is_null());
+    }
+
+    #[test]
+    fn direct_events_params_defaults_include_protocol_to_false() {
+        let axum::extract::Query(default) =
+            axum::extract::Query::<DirectEventsParams>::try_from_uri(
+                &axum::http::Uri::from_static("/direct/events"),
+            )
+            .expect("deserialize empty query");
+        assert_eq!(default.backfill, None);
+        assert!(!default.include_protocol);
+
+        let axum::extract::Query(opted_in) =
+            axum::extract::Query::<DirectEventsParams>::try_from_uri(
+                &axum::http::Uri::from_static("/direct/events?backfill=25&include_protocol=true"),
+            )
+            .expect("deserialize query with include_protocol");
+        assert_eq!(opted_in.backfill, Some(25));
+        assert!(opted_in.include_protocol);
+    }
+
+    #[test]
+    fn live_direct_filter_drops_protocol_before_backfill_dedupe() {
+        let chat_payload = b"hello backfilled".to_vec();
+        let mut dedupe = Some(std::collections::HashSet::from([*blake3::hash(
+            &chat_payload,
+        )
+        .as_bytes()]));
+
+        let protocol_msg = DirectMessage::new(
+            AgentId([0x11; 32]),
+            MachineId([0x22; 32]),
+            br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#.to_vec(),
+        );
+        assert_eq!(
+            accept_live_direct_message(&protocol_msg, false, &mut dedupe),
+            None
+        );
+        assert!(
+            dedupe.is_some(),
+            "suppressed protocol frame must not clear backfill dedupe state"
+        );
+
+        let overlapping_chat =
+            DirectMessage::new(AgentId([0x11; 32]), MachineId([0x22; 32]), chat_payload);
+        assert_eq!(
+            accept_live_direct_message(&overlapping_chat, false, &mut dedupe),
+            None,
+            "overlapping chat row must still be deduplicated"
+        );
+        assert!(dedupe.is_none());
+
+        assert_eq!(
+            accept_live_direct_message(&protocol_msg, true, &mut dedupe),
+            Some("protocol/treekem_catchup")
+        );
+
+        let file_offer = DirectMessage::new(
+            AgentId([0x11; 32]),
+            MachineId([0x22; 32]),
+            br#"{"type":"file-offer","transfer_id":"t1"}"#.to_vec(),
+        );
+        assert_eq!(
+            accept_live_direct_message(&file_offer, false, &mut dedupe),
+            Some("file_transfer")
+        );
+
+        let binary = DirectMessage::new(
+            AgentId([0x11; 32]),
+            MachineId([0x22; 32]),
+            vec![0xff, 0xfe, 0x00],
+        );
+        assert_eq!(
+            accept_live_direct_message(&binary, false, &mut dedupe),
+            Some("binary")
+        );
     }
 }

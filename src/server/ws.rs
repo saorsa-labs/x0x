@@ -330,6 +330,7 @@ enum WsOutbound {
         sender: String,
         machine_id: String,
         payload: String,
+        content_type: String,
         received_at: u64,
         verified: bool,
         trust_decision: Option<String>,
@@ -688,10 +689,12 @@ const WS_UPGRADE_HANDOFF: Duration = Duration::from_secs(30);
 /// must not own `AppState`: a shutdown that lands in the wait would return
 /// with the owner still alive. The detached task registered here owns the
 /// state and waits, bounded, for the socket.
+#[allow(clippy::too_many_arguments)]
 fn detach_ws_session(
     state: Arc<AppState>,
     direct_mode: bool,
     direct_backfill: Option<usize>,
+    direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
     session_token: Option<String>,
@@ -711,6 +714,7 @@ fn detach_ws_session(
             session_state,
             direct_mode,
             direct_backfill,
+            direct_include_protocol,
             durable_owner,
             visible_gui,
             session_token,
@@ -736,6 +740,7 @@ pub(super) async fn ws_handler(
         state,
         false,
         None,
+        false,
         actor.is_durable_owner(),
         visible_gui,
         session_token,
@@ -752,6 +757,10 @@ pub(super) struct DirectWsParams {
     /// Replay up to N stored DM rows (all `dm:` scopes, oldest→newest)
     /// before the `live` marker and the live stream.
     backfill: Option<usize>,
+    /// Opt in to daemon-internal protocol frames (`"protocol/*"`).
+    /// Defaults to `false`.
+    #[serde(default)]
+    include_protocol: bool,
 }
 
 /// GET /ws/direct — upgrade to WebSocket (auto-subscribes to direct messages).
@@ -770,6 +779,7 @@ pub(super) async fn ws_direct_handler(
         state,
         true,
         params.backfill,
+        params.include_protocol,
         actor.is_durable_owner(),
         visible_gui,
         session_token,
@@ -1167,12 +1177,17 @@ async fn history_backfill_author_refused(state: &AppState, author: Option<&str>)
 async fn feed_direct_backfill_rows(
     state: &AppState,
     rows: &[crate::history::store::StoredRecord],
+    include_protocol: bool,
     outbound_tx: &mpsc::Sender<WsOutbound>,
     stats: &WsOutboundStats,
 ) -> HashSet<[u8; 32]> {
     let mut hashes = HashSet::new();
     for row in rows {
         let record = &row.record;
+        let class = crate::history::classify::classify_dm_content(&record.payload);
+        if class.is_protocol && !include_protocol {
+            continue;
+        }
         if super::delivery_gate::stored_dm_delivery_refused(
             state,
             record.author_agent.as_deref(),
@@ -1187,6 +1202,7 @@ async fn feed_direct_backfill_rows(
             sender: record.author_agent.clone().unwrap_or_default(),
             machine_id: record.author_machine.clone().unwrap_or_default(),
             payload: BASE64.encode(&record.payload),
+            content_type: class.content_type.to_string(),
             received_at: u64::try_from(record.seen_at_ms).unwrap_or_default(),
             verified: matches!(
                 record.provenance,
@@ -1447,6 +1463,7 @@ async fn handle_ws_connection(
     state: Arc<AppState>,
     direct_mode: bool,
     direct_backfill: Option<usize>,
+    direct_include_protocol: bool,
     durable_owner: bool,
     visible_gui: bool,
     session_token: Option<String>,
@@ -1601,7 +1618,14 @@ async fn handle_ws_connection(
                                         // machine, and a revoked agent–machine binding.
                                         // Only fed rows enter the dedupe set.
                         dm_backfill_hashes = Some(
-                            feed_direct_backfill_rows(&state, &rows, &outbound_tx, &stats).await,
+                            feed_direct_backfill_rows(
+                                &state,
+                                &rows,
+                                direct_include_protocol,
+                                &outbound_tx,
+                                &stats,
+                            )
+                            .await,
                         );
                     }
                     Some(Ok(Err(e))) => {
@@ -1638,20 +1662,18 @@ async fn handle_ws_connection(
         let admitted = spawn_ws_task(&state, async move {
             let mut dedupe = dm_backfill_hashes;
             while let Some(msg) = direct_rx.recv().await {
-                if let Some(set) = dedupe.as_mut() {
-                    let h = *blake3::hash(&msg.payload).as_bytes();
-                    if set.remove(&h) {
-                        if set.is_empty() {
-                            dedupe = None;
-                        }
-                        continue;
-                    }
-                    dedupe = None;
-                }
+                let Some(content_type) = super::sse::accept_live_direct_message(
+                    &msg,
+                    direct_include_protocol,
+                    &mut dedupe,
+                ) else {
+                    continue;
+                };
                 let out = WsOutbound::DirectMessage {
                     sender: hex::encode(msg.sender.as_bytes()),
                     machine_id: hex::encode(msg.machine_id.as_bytes()),
                     payload: BASE64.encode(&msg.payload),
+                    content_type: content_type.to_string(),
                     received_at: msg.received_at,
                     verified: msg.verified,
                     trust_decision: msg.trust_decision.map(|d| d.to_string()),
@@ -4799,6 +4821,7 @@ mod tests {
             sender: hex::encode([0x8a; 32]),
             machine_id: hex::encode([0xb2; 32]),
             payload: "aGVsbG8=".to_string(),
+            content_type: "chat".to_string(),
             received_at: 1_774_860_000,
             verified: true,
             trust_decision: None,
@@ -4812,9 +4835,8 @@ mod tests {
 
     #[test]
     fn ws_direct_message_frame_is_byte_identical_without_origin() {
-        // Issue #120 acceptance: default-off (no token) wire bytes are
-        // identical to the pre-#120 frame — no `observed_origin` key, not
-        // even as null.
+        // Issue #120 acceptance: default-off (no token) omits `observed_origin`
+        // completely, not even as null.
         let s = serde_json::to_string(&ws_dm_frame(None)).expect("serialize frame");
         assert!(
             !s.contains("observed_origin"),
@@ -4823,7 +4845,7 @@ mod tests {
         assert_eq!(
             s,
             format!(
-                "{{\"type\":\"direct_message\",\"sender\":\"{}\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"received_at\":1774860000,\"verified\":true,\"trust_decision\":null}}",
+                "{{\"type\":\"direct_message\",\"sender\":\"{}\",\"machine_id\":\"{}\",\"payload\":\"aGVsbG8=\",\"content_type\":\"chat\",\"received_at\":1774860000,\"verified\":true,\"trust_decision\":null}}",
                 hex::encode([0x8a; 32]),
                 hex::encode([0xb2; 32]),
             )
@@ -5670,7 +5692,7 @@ mod tests {
         rows.reverse();
         let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
         let stats = WsOutboundStats::default();
-        feed_direct_backfill_rows(state, &rows, &tx, &stats).await;
+        feed_direct_backfill_rows(state, &rows, false, &tx, &stats).await;
         drop(tx);
         let mut bodies = std::collections::BTreeSet::new();
         while let Some(frame) = rx.recv().await {
@@ -6007,5 +6029,103 @@ mod tests {
         assert_eq!(newer, "people");
         armed.forwarder.abort();
         watcher.abort();
+    }
+
+    #[test]
+    fn direct_ws_params_defaults_include_protocol_to_false() {
+        let axum::extract::Query(default) = axum::extract::Query::<DirectWsParams>::try_from_uri(
+            &axum::http::Uri::from_static("/ws/direct"),
+        )
+        .expect("deserialize empty query");
+        assert_eq!(default.backfill, None);
+        assert!(!default.include_protocol);
+
+        let axum::extract::Query(opted_in) = axum::extract::Query::<DirectWsParams>::try_from_uri(
+            &axum::http::Uri::from_static("/ws/direct?backfill=10&include_protocol=true"),
+        )
+        .expect("deserialize query with include_protocol");
+        assert_eq!(opted_in.backfill, Some(10));
+        assert!(opted_in.include_protocol);
+    }
+
+    #[tokio::test]
+    async fn direct_ws_backfill_filters_protocol_rows_unless_opted_in() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state().await?;
+        let sender = crate::identity::AgentKeypair::generate()?;
+        let machine = crate::identity::MachineKeypair::generate()?;
+        let sender_hex = hex::encode(sender.agent_id().as_bytes());
+        let machine_hex = hex::encode(machine.machine_id().as_bytes());
+        let store = state.agent.history().context("history")?.store();
+
+        let chat_payload = b"hello world".to_vec();
+        let file_payload = br#"{"type":"file-offer","transfer_id":"t1"}"#.to_vec();
+        let binary_payload = vec![0xff, 0xfe, 0x00, 0x01];
+        let protocol_payload =
+            br#"{"type":"control_blob_ref","reference":{"kind":"named_group_event","group_id":"g","source":"s","recipient":"r","digest":"d","byte_len":1}}"#
+                .to_vec();
+
+        for (i, payload) in [
+            chat_payload.clone(),
+            file_payload.clone(),
+            binary_payload.clone(),
+            protocol_payload.clone(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut row = dm_history_row(
+                &sender_hex,
+                sender_hex.clone(),
+                machine_hex.clone(),
+                "",
+                1_000 + i as i64,
+            );
+            row.msg_id = crate::history::HistoryRecord::compute_msg_id(None, &payload);
+            row.payload = payload;
+            store.insert(&row)?;
+        }
+
+        let query = crate::history::HistoryQuery {
+            scope_kind: Some(crate::history::Scope::Dm(String::new()).kind()),
+            limit: 20,
+            ..Default::default()
+        };
+        let mut rows = store.query(&query)?;
+        rows.reverse();
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
+        let stats = WsOutboundStats::default();
+        let default_hashes = feed_direct_backfill_rows(&state, &rows, false, &tx, &stats).await;
+        drop(tx);
+        let mut default_types = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            if let WsOutbound::DirectMessage { content_type, .. } = frame {
+                default_types.push(content_type);
+            }
+        }
+        assert_eq!(default_types, vec!["chat", "file_transfer", "binary"]);
+        assert!(
+            !default_hashes.contains(blake3::hash(&protocol_payload).as_bytes()),
+            "filtered protocol row must not enter dedupe set"
+        );
+
+        let (tx, mut rx) = mpsc::channel::<WsOutbound>(16);
+        let opt_in_hashes = feed_direct_backfill_rows(&state, &rows, true, &tx, &stats).await;
+        drop(tx);
+        let mut opt_in_types = Vec::new();
+        while let Some(frame) = rx.recv().await {
+            if let WsOutbound::DirectMessage { content_type, .. } = frame {
+                opt_in_types.push(content_type);
+            }
+        }
+        assert_eq!(
+            opt_in_types,
+            vec!["chat", "file_transfer", "binary", "protocol/control_blob"]
+        );
+        assert!(opt_in_hashes.contains(blake3::hash(&protocol_payload).as_bytes()));
+        Ok(())
     }
 }

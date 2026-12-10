@@ -109,17 +109,27 @@ pub async fn cancel(client: &DaemonClient, logical_id: &str, agent_id: &str) -> 
 }
 
 /// `x0x direct events` — stream GET /direct/events
-pub async fn events(client: &DaemonClient, backfill: Option<usize>) -> Result<()> {
+pub async fn events(
+    client: &DaemonClient,
+    backfill: Option<usize>,
+    include_protocol: bool,
+) -> Result<()> {
     client.ensure_running().await?;
     eprintln!("Streaming direct messages... (Ctrl+C to stop)");
 
     use futures::StreamExt;
 
-    // ?backfill=N replays the N most recent stored DM rows before the
-    // `live` marker (ADR-0023 §7).
-    let path = match backfill {
-        Some(n) => format!("/direct/events?backfill={n}"),
-        None => "/direct/events".to_string(),
+    let mut query = Vec::new();
+    if let Some(n) = backfill {
+        query.push(format!("backfill={n}"));
+    }
+    if include_protocol {
+        query.push("include_protocol=true".to_string());
+    }
+    let path = if query.is_empty() {
+        "/direct/events".to_string()
+    } else {
+        format!("/direct/events?{}", query.join("&"))
     };
     let resp = client.get_stream(&path).await?;
     let mut stream = resp.bytes_stream();
@@ -401,7 +411,7 @@ mod tests {
     async fn events_streams_json_sse_frame() {
         let (url, _shutdown) = start_sse_server("data: {\"message\":\"hello\"}\n\n").await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = events(&client, None).await;
+        let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
     }
 
@@ -409,7 +419,7 @@ mod tests {
     async fn events_streams_text_sse_frame() {
         let (url, _shutdown) = start_sse_server("data: plain text\n\n").await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
-        let result = events(&client, None).await;
+        let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
     }
 
@@ -426,7 +436,7 @@ mod tests {
         let mock_resp = serde_json::json!({"status": "ok"});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = events(&client, None).await;
+        let result = events(&client, None, false).await;
         assert!(result.is_ok(), "events should succeed: {:?}", result);
     }
 }

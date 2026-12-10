@@ -231,7 +231,7 @@ CLI. It does not send a request to a daemon. Key categories:
 | Identity | `/agent`, `/agent/card`, `/onboard` | Read agent/machine/user IDs, export identity card, emit an install-and-join recipe for another agent (#894) |
 | Owner | `/owner/agents`, `/owner/riders` | Certify harness sub-agents; rider-token lifecycle (ADR-0039) |
 | Messaging | `/publish`, `/subscribe`, `/events` | Gossip pub/sub, SSE event stream |
-| Direct | `/direct/send`, `/direct/events` | Point-to-point encrypted messages |
+| Direct | `/direct/send`, `/direct/events` | Point-to-point encrypted messages (events include `content_type`; protocol frames omitted unless `?include_protocol=true`) |
 | Groups | `/groups`, `/groups/:id/invite` | Named groups with invite links |
 | KvStore | `/stores`, `/stores/:id/:key` | Replicated key-value storage |
 | Contacts | `/contacts`, `/contacts/trust` | Contact management, trust levels |

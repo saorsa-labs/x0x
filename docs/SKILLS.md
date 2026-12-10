@@ -37,7 +37,7 @@ This document describes all capabilities available through the x0x library and `
 | Connect to agent | `agent.connect_to_agent(&agent_id).await` | `POST /agents/connect` |
 | Send direct message | — | `POST /direct/send` |
 | List direct connections | — | `GET /direct/connections` |
-| Direct message events (SSE) | — | `GET /direct/events` |
+| Direct message events (SSE, user frames by default; `?include_protocol=true` for protocol frames) | — | `GET /direct/events` |
 | Join network | `agent.join_network().await` | automatic in x0xd |
 | Local address | `agent.local_addr()` | `GET /agent` |
 

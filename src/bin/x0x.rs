@@ -1896,6 +1896,9 @@ enum DirectSub {
         /// marker (ADR-0023 §7 backfill).
         #[arg(long)]
         backfill: Option<usize>,
+        /// Include daemon-internal protocol frames (`protocol/*`).
+        #[arg(long)]
+        include_protocol: bool,
     },
 }
 
@@ -2606,6 +2609,9 @@ enum WsSub {
         /// marker (ADR-0023 §7 backfill).
         #[arg(long)]
         backfill: Option<usize>,
+        /// Include daemon-internal protocol frames (`protocol/*`).
+        #[arg(long)]
+        include_protocol: bool,
     },
 }
 
@@ -3532,7 +3538,10 @@ async fn run(
                 logical_id,
                 agent_id,
             } => commands::direct::cancel(&client, &logical_id, &agent_id).await,
-            DirectSub::Events { backfill } => commands::direct::events(&client, backfill).await,
+            DirectSub::Events {
+                backfill,
+                include_protocol,
+            } => commands::direct::events(&client, backfill, include_protocol).await,
         },
         Commands::Groups { sub } => match sub {
             None => commands::groups::list(&client).await,
@@ -4045,7 +4054,10 @@ async fn run(
         Commands::Ws { sub } => match sub {
             None => commands::ws::general(&client).await,
             Some(WsSub::Sessions) => commands::ws::sessions(&client).await,
-            Some(WsSub::Direct { backfill }) => commands::ws::direct(&client, backfill).await,
+            Some(WsSub::Direct {
+                backfill,
+                include_protocol,
+            }) => commands::ws::direct(&client, backfill, include_protocol).await,
         },
         Commands::Stop => commands::daemon::stop(&client).await,
         Commands::Report {

@@ -78,9 +78,9 @@ x0x contacts revocations <agent_id>            # GET /contacts/:agent_id/revocat
 
 ```bash
 x0x direct send <agent_id> "hello"       # POST /direct/send {"agent_id","payload":<base64>}
-x0x direct events                        # GET /direct/events — SSE, flat frames
+x0x direct events                        # GET /direct/events — SSE, flat frames with content_type (omits protocol frames; --include-protocol opts in)
 x0x direct connections                   # GET /direct/connections
-# Reading ALREADY-DELIVERED DMs — both streams accept ?backfill=N (ADR-0023 §7):
+# Reading ALREADY-DELIVERED DMs — both streams accept ?backfill=N (ADR-0023 §7) and ?include_protocol=true:
 curl -N -H "Authorization: Bearer $TOKEN" "http://$API/direct/events?backfill=50"   # SSE: requests history rows, then emits `live`, then live frames
 # (or the WS flavor: /ws/direct?backfill=50 — requests stored dm: rows before the live stream)
 ```

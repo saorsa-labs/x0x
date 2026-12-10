@@ -45,7 +45,11 @@ pub async fn sessions(client: &DaemonClient) -> Result<()> {
 /// in the `Authorization: Bearer <token>` header or `?token=<token>`
 /// query parameter. This command prints the concrete URL a client
 /// should open — there is no stdout HTTP response body to render.
-pub async fn direct(client: &DaemonClient, backfill: Option<usize>) -> Result<()> {
+pub async fn direct(
+    client: &DaemonClient,
+    backfill: Option<usize>,
+    include_protocol: bool,
+) -> Result<()> {
     client.ensure_running().await?;
     let base = client.base_url();
     let ws_base = base
@@ -56,11 +60,17 @@ pub async fn direct(client: &DaemonClient, backfill: Option<usize>) -> Result<()
                 .map(|rest| format!("wss://{rest}"))
         })
         .unwrap_or_else(|| base.to_string());
-    // ?backfill=N replays the N most recent stored DM rows before the
-    // `live` marker (ADR-0023 §7).
-    let url = match backfill {
-        Some(n) => format!("{ws_base}/ws/direct?backfill={n}"),
-        None => format!("{ws_base}/ws/direct"),
+    let mut query = Vec::new();
+    if let Some(n) = backfill {
+        query.push(format!("backfill={n}"));
+    }
+    if include_protocol {
+        query.push("include_protocol=true".to_string());
+    }
+    let url = if query.is_empty() {
+        format!("{ws_base}/ws/direct")
+    } else {
+        format!("{ws_base}/ws/direct?{}", query.join("&"))
     };
     match client.format() {
         crate::cli::OutputFormat::Json => {
