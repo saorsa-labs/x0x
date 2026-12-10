@@ -106,88 +106,60 @@ fn head_page(state_hash: &str, group_id: &str) -> TreeKemCatchupResponse {
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue1427_slow_bootstrap_keeps_the_outage_and_asks_after_the_join() -> Result<()> {
+async fn issue1427_unobserved_start_pass_skips_and_clears_outage_record() -> Result<()> {
     let (state, _dir, key) = treekem_member_state().await?;
     write_last_up(&state, Duration::from_secs(600)).await?;
     let record = treekem_catchup_pending_path(&state);
 
-    // The start, with no member reachable (the join is still dialling).
+    // #2368 (R5/S5): with no member observed ahead, the start pass skips the
+    // blind probe and clears the pending mark and outage record.
     let start = tokio::spawn(run_treekem_start_catchup(Arc::clone(&state)));
-    settle("the start catch-up task", async || {
-        task_registered(&state, &key).await
+    settle("the first up-time write", async || {
+        last_up_age(&state).is_some_and(|age| age < Duration::from_secs(60))
+    })
+    .await?;
+    settle("the outage record cleared on skip", async || {
+        !pending(&state, &key) && !record.exists()
     })
     .await?;
     assert!(
-        record.exists(),
-        "#1427: a start past the last resend writes the outage record"
+        !task_registered(&state, &key).await,
+        "#2368: unobserved start must not register a blind catch-up task"
     );
-    assert!(
-        last_up_age(&state).is_some_and(|age| age < Duration::from_secs(60)),
-        "#1427: the running daemon records its up time at once"
-    );
-    settle("the end of the start rounds", async || {
-        !task_registered(&state, &key).await
-    })
-    .await?;
-    // The task finishes its after-rounds check once the rounds end.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(
-        pending(&state, &key) && record.exists(),
-        "#1427: start rounds that reached no member must keep the group \
-         pending and the outage record on disk"
+    assert_eq!(
+        passes(&state),
+        0,
+        "#2368: unobserved start must skip without running a catch-up pass"
     );
 
-    // The join ends: the pending group asks again.
+    // Ending the network join must not start a blind pass either.
     retry_treekem_start_catchup(&state);
-    settle("the catch-up after the join", async || {
-        task_registered(&state, &key).await
-    })
-    .await?;
-
-    // A member answers with the local head: the catch-up is done.
-    let head = state
-        .named_groups
-        .read()
-        .await
-        .get(&key)
-        .map(|info| info.state_hash.clone())
-        .context("group record")?;
-    handle_treekem_catchup_response(
-        &state,
-        &PEER,
-        &clean_sender_machine(),
-        true,
-        head_page(&head, &key),
-    )
-    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(
-        !pending(&state, &key),
-        "#1427: a last page with the local head ends the start catch-up"
+        !pending(&state, &key) && !task_registered(&state, &key).await && !record.exists(),
+        "#2368: retry after join stays skipped once cleared"
     );
-    settle("the removal of the outage record", async || {
-        !record.exists()
-    })
-    .await?;
+    assert_eq!(passes(&state), 0);
     start.abort();
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue1427_outage_record_asks_again_on_the_next_start() -> Result<()> {
+async fn issue1427_stale_outage_record_clears_when_nobody_is_observed_ahead() -> Result<()> {
     let (state, _dir, key) = treekem_member_state().await?;
-    // The last start's catch-up never succeeded; the daemon then ran for
-    // a while, so the up-time record shows no outage.
     write_last_up(&state, Duration::from_secs(5)).await?;
-    crate::profile::write_atomically(&treekem_catchup_pending_path(&state), b"600000").await?;
+    let record = treekem_catchup_pending_path(&state);
+    crate::profile::write_atomically(&record, b"600000").await?;
     let start = tokio::spawn(run_treekem_start_catchup(Arc::clone(&state)));
-    settle("the start catch-up from the record", async || {
-        task_registered(&state, &key).await
+    settle("stale outage record cleared on skip", async || {
+        !pending(&state, &key) && !record.exists()
     })
     .await?;
     assert!(
-        pending(&state, &key),
-        "#1427: the recorded outage is pending"
+        !task_registered(&state, &key).await,
+        "#2368: stale outage record with no observed-ahead peer must not start a probe"
     );
+    assert_eq!(passes(&state), 0);
     start.abort();
     Ok(())
 }
@@ -218,25 +190,89 @@ fn passes(state: &AppState) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Review round 2: the join task can end before the start registers its
-/// pending groups. The retry must still come after the registration.
 #[tokio::test(start_paused = true)]
-async fn issue1427_join_ended_before_registration_still_asks_again() -> Result<()> {
+async fn issue1427_join_ended_before_registration_still_skips_when_unobserved() -> Result<()> {
     let (state, _dir, key) = treekem_member_state().await?;
     write_last_up(&state, Duration::from_secs(600)).await?;
-    // The join ends first, while nothing is pending yet.
     retry_treekem_start_catchup(&state);
     assert_eq!(passes(&state), 0);
     let start = tokio::spawn(run_treekem_start_catchup(Arc::clone(&state)));
-    settle("a second start pass after the join", async || {
-        passes(&state) >= 2
+    settle("unobserved start clears pending state", async || {
+        last_up_age(&state).is_some_and(|age| age < Duration::from_secs(60))
+            && !pending(&state, &key)
+            && !treekem_catchup_pending_path(&state).exists()
     })
     .await?;
-    assert!(
-        pending(&state, &key),
-        "#1427: passes that reached no member keep the group pending"
-    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(passes(&state), 0);
+    assert!(!task_registered(&state, &key).await);
     start.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue2368_unobserved_epoch_ahead_returns_immediately_and_observed_still_runs() -> Result<()>
+{
+    let (state, _dir, key) = treekem_member_state().await?;
+    request_treekem_catchup_for_epoch_ahead(&state, &key, 1, false).await;
+    assert!(
+        !task_registered(&state, &key).await,
+        "#2368: observed=false must not register a catch-up target"
+    );
+
+    let task = tokio::spawn({
+        let state = Arc::clone(&state);
+        let key = key.clone();
+        async move {
+            request_treekem_catchup_for_epoch_ahead(&state, &key, 1, true).await;
+        }
+    });
+    settle("observed=true registers epoch-ahead target", async || {
+        task_registered(&state, &key).await
+    })
+    .await?;
+    let target = state
+        .treekem_epoch_ahead_targets
+        .lock()
+        .await
+        .get(&key)
+        .copied()
+        .context("observed target registered")?;
+    assert!(target.is_head_evidence(0));
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn issue1427_head_page_still_clears_pending_start_catchup() -> Result<()> {
+    let (state, _dir, key) = treekem_member_state().await?;
+    let record = treekem_catchup_pending_path(&state);
+    crate::profile::write_atomically(&record, b"600000").await?;
+    state
+        .treekem_start_catchup_pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(key.clone());
+    let head = state
+        .named_groups
+        .read()
+        .await
+        .get(&key)
+        .map(|info| info.state_hash.clone())
+        .context("group record")?;
+    handle_treekem_catchup_response(
+        &state,
+        &PEER,
+        &clean_sender_machine(),
+        true,
+        head_page(&head, &key),
+    )
+    .await;
+    assert!(!pending(&state, &key));
+    settle("the removal of the outage record", async || {
+        !record.exists()
+    })
+    .await?;
     Ok(())
 }
 

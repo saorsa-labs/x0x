@@ -67,7 +67,7 @@ use super::super::{
     api_error, api_error_with_reason, bad_request, forbidden, not_found, parse_agent_id_hex,
     parse_optional_json,
 };
-use super::direct::direct_message_send_config;
+use super::direct::{direct_message_send_config, treekem_catchup_send_config};
 use super::files::{
     file_transfer_send_config, wait_for_chunk_window, wait_for_final_acks, FileChunkAckSlot,
 };
@@ -13642,7 +13642,7 @@ async fn request_treekem_catchup_for_gap(
         // in flight, and its answer is judged against it).
         match state
             .agent
-            .send_direct_with_config(&peer, payload, direct_message_send_config())
+            .send_direct_with_config(&peer, payload, treekem_catchup_send_config())
             .await
         {
             Ok(_) => treekem_page_ask_cursor_note(
@@ -17551,7 +17551,7 @@ async fn request_treekem_catchup_page(
         () = state.shutdown_started.cancelled() => return false,
         res = state
             .agent
-            .send_direct_with_config(peer, payload, direct_message_send_config()) => res,
+            .send_direct_with_config(peer, payload, treekem_catchup_send_config()) => res,
     };
     if let Err(e) = send_result {
         tracing::debug!(group_id = %group_id, peer = %hex::encode(peer.as_bytes()), "paged TreeKEM catch-up request failed: {e}");
@@ -17612,7 +17612,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
     observed_epoch: u64,
     observed: bool,
 ) {
-    if state.shutdown_started.is_cancelled() {
+    if state.shutdown_started.is_cancelled() || !observed {
         return;
     }
     let key = {
@@ -18050,16 +18050,25 @@ where
     TreeKemStartCatchupEnd::KeepPending
 }
 
-/// #1427: ask the other members of one TreeKEM group for catch-up pages,
-/// with no epoch-ahead traffic needed. Each cycle runs as the group's
-/// epoch-ahead task ([`request_treekem_catchup_for_epoch_ahead`]) with the
-/// next epoch as the target, so it never runs beside another catch-up
-/// task for the group; when an epoch-ahead task already runs, that task
-/// takes the target. [`drive_treekem_start_catchup`] repeats the cycle
-/// while the group moves. The group stays pending until the pass is done,
-/// a member reports the local head, or this member leaves the group.
+/// #1427 / #2368: coordinate a post-start or reconnect catch-up pass for one
+/// TreeKEM group only when epoch-ahead traffic has already been observed for
+/// that group (`is_head_evidence`). When no member is known to be ahead,
+/// skip the blind probe and clear the pending start-catchup state.
 async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
     if state.shutdown_started.is_cancelled() {
+        return;
+    }
+    let known_ahead = match current_treekem_epoch(state, key).await {
+        Some(local) => state
+            .treekem_epoch_ahead_targets
+            .lock()
+            .await
+            .get(key)
+            .is_some_and(|target| target.is_head_evidence(local)),
+        None => false,
+    };
+    if !known_ahead {
+        treekem_start_catchup_done(state, key).await;
         return;
     }
     state
@@ -18071,15 +18080,12 @@ async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
             let key = key.to_string();
             async move { current_treekem_epoch(&state, &key).await }
         },
-        |target| {
+        |_target| {
             let state = Arc::clone(state);
             let key = key.to_string();
             async move {
-                request_treekem_catchup_for_epoch_ahead(&state, &key, target, false).await;
-                // When another epoch-ahead task already holds the group, the
-                // call above only hands it the target and returns at once.
-                // Judge the cycle only after that task ends, or a cycle that
-                // asked nobody would look like "no newer epoch".
+                // Judge the cycle only after the running observed-ahead task
+                // ends without starting a blind unobserved probe.
                 let deadline = tokio::time::Instant::now() + TREEKEM_START_CATCHUP_HANDOFF_WAIT;
                 while !state.shutdown_started.is_cancelled()
                     && tokio::time::Instant::now() < deadline
@@ -18845,7 +18851,7 @@ async fn request_member_key_package_catchup(
             () = state.shutdown_started.cancelled() => return,
             res = state
                 .agent
-                .send_direct_with_config(&peer, payload, direct_message_send_config()) => res,
+                .send_direct_with_config(&peer, payload, treekem_catchup_send_config()) => res,
         };
         if let Err(e) = send_result {
             tracing::debug!(group_id = %group_id, member = %LogHexId::agent(&member_agent_id), peer = %candidate_hex, "member-keyed TreeKEM catch-up request failed: {e}");
