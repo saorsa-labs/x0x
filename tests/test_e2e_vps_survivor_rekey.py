@@ -518,6 +518,10 @@ class RefusalVerdictTests(unittest.TestCase):
         self.assertFalse(h.classify_join_status(None, {})["valid"])
         self.assertFalse(h.classify_join_status(200, {"join_state": "weird"})["valid"])
         self.assertEqual(h.classify_local_membership(200, {"membership_state": "active"}), "seat")
+        self.assertEqual(h.classify_local_membership(200, {"membership_state": "awaiting_keys"}), "seat")
+        self.assertTrue(h.classify_join_status(200, {"join_state": "awaiting_keys"})["valid"])
+        self.assertEqual(h.classify_join_attempt(200, {"join_state": "awaiting_keys"})["join_state"],
+                         "awaiting_keys")
         self.assertEqual(h.classify_local_membership(200, {"membership_state": "not_member"}), "unseated")
         self.assertEqual(h.classify_local_membership(404, {}), "unseated")
         self.assertEqual(h.classify_local_membership(200, {}), "invalid")

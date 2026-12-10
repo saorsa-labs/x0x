@@ -185,7 +185,8 @@ class Scenario(SharedScenario):
         status, body = self.c[member].request("POST", "/groups/join", join_body)
         body = body if isinstance(body, dict) else {}
         join_state = body.get("join_state")
-        if join_state not in ("active", "pending_authority_commit", "idle", "timed_out"):
+        if join_state not in ("active", "awaiting_keys", "pending_authority_commit", "idle",
+                              "timed_out"):
             join_state = "other" if join_state is not None else None
         self.e.check(accepted_label, status in (200, 201)
                      and body.get("ok") is not False and body.get("group_id", gid) == gid,
@@ -213,7 +214,8 @@ class Scenario(SharedScenario):
 
         def state_label(response_body: dict[str, Any]) -> str | None:
             value = response_body.get("membership_state")
-            allowed = {"active", "pending_authority_commit", "pending", "idle", "not_member"}
+            allowed = {"active", "awaiting_keys", "pending_authority_commit", "pending", "idle",
+                       "not_member"}
             return value if isinstance(value, str) and value in allowed else (
                 "other" if value is not None else None)
 

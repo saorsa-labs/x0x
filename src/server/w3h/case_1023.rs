@@ -71,12 +71,13 @@
 //!   `/groups/{gid}/members`. Every read must answer with the expected
 //!   HTTP status and body shape; any other answer is INFRA, never a
 //!   verdict. Each value that a verdict reads is a closed set (ADR 0025):
-//!   `join_state` is `pending_authority_commit`, `idle` or
+//!   `join_state` is `pending_authority_commit`, `awaiting_keys`, `idle` or
 //!   `awaiting_evidence`; `last_join_outcome` is null, or an object whose
 //!   `outcome` is `refused`, `timed_out` or `seated` and whose
 //!   `finished_at_ms` is a non-negative integer; `membership_state` is
-//!   `active`, `pending`, `pending_authority_commit` or `not_member`. Any
-//!   other value is INFRA. A `seated` outcome ends J's attempt and counts
+//!   `active`, `awaiting_keys`, `pending`, `pending_authority_commit` or
+//!   `not_member`. Any other value is INFRA. `awaiting_keys` (a roster seat
+//!   without its TreeKEM keys) is not an admission. A `seated` outcome ends J's attempt and counts
 //!   as an admission. A typed wait is a parsed JSON object, not a
 //!   substring: an object whose tag field (`state`, `status`, `cause`,
 //!   `type`, `join_state` or `wait`) is exactly the state name, or an
@@ -271,6 +272,8 @@ const JOIN_PENDING: &str = "pending_authority_commit";
 const EVIDENCE_PENDING: &str = "evidence_pending";
 /// A capable joiner's typed wait (ADR 0111 §8).
 const AWAITING_EVIDENCE: &str = "awaiting_evidence";
+/// J's roster seat without its TreeKEM keys.
+const AWAITING_KEYS: &str = "awaiting_keys";
 /// The #946 answer domain (`seat_cert_fetch::GROUP_CERT_FETCH_RESPONSE_DOMAIN`).
 /// It leads the pubsub payload in clear.
 const FETCH_RESPONSE_DOMAIN: &[u8] = b"x0x/group-cert-fetch-response-v1\0";
@@ -690,7 +693,9 @@ async fn join(sim: &Sim, joiner: &str, group: &HomeIds, link: &str) -> Result<()
         matches!(
             answer,
             JoinAnswer::Accepted {
-                join_state: Membership::PendingAuthorityCommit | Membership::Active,
+                join_state: Membership::PendingAuthorityCommit
+                    | Membership::AwaitingKeys
+                    | Membership::Active,
                 ..
             }
         ),
@@ -1223,6 +1228,8 @@ enum JoinState {
     PendingAuthorityCommit,
     /// `main`: J has no pending attempt.
     Idle,
+    /// J's roster seat exists but its TreeKEM Welcome is not applied.
+    AwaitingKeys,
     /// S5: J's typed wait reported as the join state (ADR 0111 §8).
     AwaitingEvidence,
 }
@@ -1232,6 +1239,7 @@ impl JoinState {
         match text {
             JOIN_PENDING => Ok(Self::PendingAuthorityCommit),
             "idle" => Ok(Self::Idle),
+            AWAITING_KEYS => Ok(Self::AwaitingKeys),
             AWAITING_EVIDENCE => Ok(Self::AwaitingEvidence),
             other => bail!("unsupported join_state {other:?}"),
         }
@@ -1241,6 +1249,7 @@ impl JoinState {
         match self {
             Self::PendingAuthorityCommit => JOIN_PENDING,
             Self::Idle => "idle",
+            Self::AwaitingKeys => AWAITING_KEYS,
             Self::AwaitingEvidence => AWAITING_EVIDENCE,
         }
     }
@@ -1281,6 +1290,7 @@ impl OutcomeKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Membership {
     Active,
+    AwaitingKeys,
     Pending,
     PendingAuthorityCommit,
     NotMember,
@@ -1290,6 +1300,7 @@ impl Membership {
     fn parse(text: &str) -> Result<Self> {
         match text {
             "active" => Ok(Self::Active),
+            AWAITING_KEYS => Ok(Self::AwaitingKeys),
             "pending" => Ok(Self::Pending),
             JOIN_PENDING => Ok(Self::PendingAuthorityCommit),
             "not_member" => Ok(Self::NotMember),
@@ -1300,6 +1311,7 @@ impl Membership {
     fn name(self) -> &'static str {
         match self {
             Self::Active => "active",
+            Self::AwaitingKeys => AWAITING_KEYS,
             Self::Pending => "pending",
             Self::PendingAuthorityCommit => JOIN_PENDING,
             Self::NotMember => "not_member",
@@ -1997,7 +2009,11 @@ impl WaitWindow {
         let pending = snap.j_typed
             || matches!(
                 snap.join_state,
-                Some(JoinState::PendingAuthorityCommit | JoinState::AwaitingEvidence)
+                Some(
+                    JoinState::PendingAuthorityCommit
+                        | JoinState::AwaitingKeys
+                        | JoinState::AwaitingEvidence
+                )
             );
         self.j_pending_now = pending && snap.outcome.is_none();
         let outcome = snap.outcome.as_ref().map(JoinOutcome::text);
@@ -3640,6 +3656,7 @@ fn w3h_1023_closed_join_status_parses_known_values() {
             JoinState::PendingAuthorityCommit,
         ),
         ("idle", JoinState::Idle),
+        ("awaiting_keys", JoinState::AwaitingKeys),
         ("awaiting_evidence", JoinState::AwaitingEvidence),
     ] {
         let body = object(json!({"join_state": text, "last_join_outcome": null}));
@@ -3668,6 +3685,7 @@ fn w3h_1023_closed_join_status_parses_known_values() {
 fn w3h_1023_closed_membership_state() {
     for (text, state) in [
         ("active", Membership::Active),
+        ("awaiting_keys", Membership::AwaitingKeys),
         ("pending", Membership::Pending),
         (
             "pending_authority_commit",
