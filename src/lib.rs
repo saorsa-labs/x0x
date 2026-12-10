@@ -13717,7 +13717,12 @@ impl Agent {
                     dm::PINNED_ADMISSION_REFUSED.to_string(),
                 ));
             };
-            if !self.inbox_seam(to, machine, seam)() {
+            if !self.inbox_seam(
+                to,
+                machine,
+                binding.capabilities.kem_public_key.clone(),
+                seam,
+            )() {
                 return Err(dm::DmError::NoConnectivity(
                     dm::PINNED_ADMISSION_REFUSED.to_string(),
                 ));
@@ -13737,7 +13742,12 @@ impl Agent {
                 dm::PINNED_ADMISSION_REFUSED.to_string(),
             ));
         };
-        let seam = self.inbox_seam(to, machine, seam);
+        let seam = self.inbox_seam(
+            to,
+            machine,
+            binding.capabilities.kem_public_key.clone(),
+            seam,
+        );
         let signing = gossip::SigningContext::from_keypair(self.identity.agent_keypair());
         self.direct_messaging.record_outgoing_started(*to, None);
         let published = dm_send::publish_inbox_envelope_once(
@@ -13773,22 +13783,25 @@ impl Agent {
     }
 
     /// The seam of [`Self::send_direct_inbox_admitted`]: the recipient's
-    /// advert still names `machine`, this agent's own revocation and
+    /// advert is still gossip-usable and names `machine` and the KEM key
+    /// the envelope is sealed to, then this agent's own revocation and
     /// pairing checks, then the caller's. Synchronous; contention refuses.
     fn inbox_seam(
         &self,
         to: &identity::AgentId,
         machine: identity::MachineId,
+        kem_public_key: Vec<u8>,
         caller: dm::SeamAdmission,
     ) -> impl FnOnce() -> bool + Send + 'static {
         let capability_store = std::sync::Arc::clone(&self.capability_store);
         let to = *to;
         let checks = self.pinned_admission_seam(to, machine, false, caller);
         move || {
-            capability_store
-                .lookup_binding(&to)
-                .is_some_and(|binding| binding.machine_id == machine)
-                && checks()
+            capability_store.lookup_binding(&to).is_some_and(|binding| {
+                binding.machine_id == machine
+                    && dm_capability::binding_is_gossip_usable(&binding)
+                    && binding.capabilities.kem_public_key == kem_public_key
+            }) && checks()
         }
     }
 
