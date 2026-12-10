@@ -2421,22 +2421,15 @@ async fn serve_with_options_inner(
         let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
-        let loopback_auto_promote = bind_address.ip().is_loopback()
-            && std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").as_deref() == Ok("1");
-        let non_prod_plane = config
-            .network_id
-            .as_deref()
-            .is_some_and(|id| !id.is_empty() && id != crate::server::state::PROD_PLANE_ID);
-        let auto_promote_interval = if loopback_auto_promote || non_prod_plane {
-            std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|&s| s >= 1)
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::from_secs(30))
-        } else {
-            Duration::from_secs(30)
-        };
+        let loopback_env = std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").ok();
+        let interval_env = std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS").ok();
+        let loopback_auto_promote =
+            loopback_auto_promote_enabled(bind_address, loopback_env.as_deref());
+        let auto_promote_interval = resolve_auto_promote_interval(
+            bind_address,
+            loopback_env.as_deref(),
+            interval_env.as_deref(),
+        );
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push(spawn_built(move || async move {
@@ -6558,6 +6551,86 @@ async fn supervise_member_certificate_bridge(
                 tokio::time::sleep(backoff).await;
                 backoff = std::cmp::min(backoff * 2, Duration::from_secs(60));
             }
+        }
+    }
+}
+
+const DEFAULT_AUTO_PROMOTE_INTERVAL_SECS: u64 = 30;
+
+fn loopback_auto_promote_enabled(bind_address: SocketAddr, loopback_env: Option<&str>) -> bool {
+    bind_address.ip().is_loopback() && loopback_env == Some("1")
+}
+
+fn resolve_auto_promote_interval(
+    bind_address: SocketAddr,
+    loopback_env: Option<&str>,
+    interval_override_env: Option<&str>,
+) -> Duration {
+    if loopback_auto_promote_enabled(bind_address, loopback_env) {
+        interval_override_env
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&s| s >= 1)
+            .map(Duration::from_secs)
+            .unwrap_or(Duration::from_secs(DEFAULT_AUTO_PROMOTE_INTERVAL_SECS))
+    } else {
+        Duration::from_secs(DEFAULT_AUTO_PROMOTE_INTERVAL_SECS)
+    }
+}
+
+#[cfg(test)]
+mod auto_promote_gating_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn auto_promote_interval_override_requires_loopback_and_opt_in() {
+        let default_interval = Duration::from_secs(DEFAULT_AUTO_PROMOTE_INTERVAL_SECS);
+        let loopback_v4: SocketAddr = "127.0.0.1:5483".parse().expect("v4 loopback");
+        let loopback_v6: SocketAddr = "[::1]:5483".parse().expect("v6 loopback");
+
+        assert!(loopback_auto_promote_enabled(loopback_v4, Some("1")));
+        assert!(loopback_auto_promote_enabled(loopback_v6, Some("1")));
+        assert_eq!(
+            resolve_auto_promote_interval(loopback_v4, Some("1"), Some("1")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            resolve_auto_promote_interval(loopback_v6, Some("1"), Some("5")),
+            Duration::from_secs(5)
+        );
+
+        // Zero, invalid, or absent overrides fall back to 30 s even on loopback.
+        for bad in [None, Some(""), Some("0"), Some("-1"), Some("abc")] {
+            assert_eq!(
+                resolve_auto_promote_interval(loopback_v4, Some("1"), bad),
+                default_interval
+            );
+        }
+
+        // Loopback without X0X_TEST_AUTO_PROMOTE_LOOPBACK=1 stays at 30 s.
+        for flag in [None, Some(""), Some("0"), Some("true")] {
+            assert!(!loopback_auto_promote_enabled(loopback_v4, flag));
+            assert_eq!(
+                resolve_auto_promote_interval(loopback_v4, flag, Some("1")),
+                default_interval
+            );
+        }
+
+        // Non-loopback binds never allow shortening the 15-minute gate.
+        for raw in [
+            "0.0.0.0:5483",
+            "[::]:5483",
+            "198.52.3.10:5483",
+            "10.0.0.5:5483",
+            "192.168.1.10:5483",
+        ] {
+            let addr: SocketAddr = raw.parse().expect("non-loopback addr");
+            assert!(!loopback_auto_promote_enabled(addr, Some("1")));
+            assert_eq!(
+                resolve_auto_promote_interval(addr, Some("1"), Some("1")),
+                default_interval
+            );
         }
     }
 }
