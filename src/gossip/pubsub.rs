@@ -1477,6 +1477,9 @@ pub struct PubSubManager {
     participation_reason: std::sync::RwLock<String>,
     auto_promote_public: AtomicBool,
     auto_promoted: AtomicBool,
+    auto_promote_blocked_reason: std::sync::RwLock<Option<String>>,
+    #[cfg(test)]
+    reject_runtime_leaf_egress: AtomicBool,
     passthrough_refresh_runs: AtomicU64,
     topic_id_by_name: Arc<std::sync::RwLock<HashMap<String, TopicId>>>,
     group_rosters: RwLock<HashMap<String, GroupEagerRoster>>,
@@ -2154,24 +2157,14 @@ impl PubSubManager {
     pub async fn set_participation(&self, mode: ParticipationMode, reason: impl Into<String>) {
         self.participation.store(mode.as_u8(), Ordering::Release);
         self.set_participation_reason(&reason.into());
+        self.set_auto_promote_blocked_reason(None);
         self.install_inbound_topic_filter();
 
         let mut cfg = self.egress_config.clone();
         cfg.participation = mode;
         let requested = leaf_egress_config(&cfg);
-        if self.plumtree.configure_leaf_egress(requested) {
-            *self
-                .active_egress_config
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = requested;
-            self.effective_byte_policy_raw
-                .store(effective_byte_policy(requested) as u8, Ordering::Release);
-            self.auto_promoted_budget.store(false, Ordering::Release);
-        } else {
-            tracing::warn!(
-                ?mode,
-                "saorsa-gossip rejected runtime leaf egress reconfiguration during participation transition"
-            );
+        if let Err(err) = self.install_runtime_leaf_egress(requested, false, "participation") {
+            tracing::warn!(?mode, reason = %err, "participation transition kept prior leaf egress budget");
         }
 
         let degree = if mode.forwards_passthrough() {
@@ -2211,7 +2204,11 @@ impl PubSubManager {
     /// (which is kept as-is, with a warning if below the 256/512 KiB/s floor).
     /// Promotion takes effect only on a `Leaf` node with auto-promotion
     /// enabled, when relay serving is allowed (no explicit
-    /// `relay_service_enabled`, usable quota) and actually starts. Demotion
+    /// `relay_service_enabled`, usable quota), the `shed_normal` Leaf egress
+    /// budget installs cleanly, and relay serving starts. If egress budget
+    /// installation or relay activation fails, promotion fails closed: the node
+    /// stays in its baseline `Leaf` state with relay serving off and records
+    /// the reason in `participation.auto_promote_blocked_reason`. Demotion
     /// undoes a promotion that took effect and restores the baseline Leaf
     /// egress budget. Returns `true` only when the promotion state changed.
     pub async fn apply_auto_promote_transition(
@@ -2240,18 +2237,20 @@ impl PubSubManager {
                 ) {
                     return false;
                 }
-                if !self
-                    .network
-                    .set_relay_service_enabled_with_quota(true, quota)
-                    .await
-                {
+                let plan = auto_promoted_egress_plan(&self.egress_config);
+                if let Err(reason) = self.install_runtime_leaf_egress(
+                    Some(plan.config),
+                    plan.auto_promoted_budget,
+                    "auto-promotion",
+                ) {
+                    self.set_auto_promote_blocked_reason(Some(reason.clone()));
                     tracing::warn!(
                         target: "x0x::auto_promote",
-                        "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
+                        reason = %reason,
+                        "auto-promotion blocked: failed to install shed_normal leaf egress budget"
                     );
                     return false;
                 }
-                let plan = auto_promoted_egress_plan(&self.egress_config);
                 if plan.below_promoted_floor {
                     tracing::warn!(
                         target: "x0x::auto_promote",
@@ -2262,11 +2261,29 @@ impl PubSubManager {
                         "keeping explicit shed_normal egress budget below auto-promoted 256/512 KiB/s floor"
                     );
                 }
-                self.install_runtime_leaf_egress(
-                    Some(plan.config),
-                    plan.auto_promoted_budget,
-                    "auto-promotion",
-                );
+                if !self
+                    .network
+                    .set_relay_service_enabled_with_quota(true, quota)
+                    .await
+                {
+                    let mut cfg = self.egress_config.clone();
+                    cfg.participation = self.participation();
+                    let baseline = leaf_egress_config(&cfg);
+                    let _ = self.install_runtime_leaf_egress(
+                        baseline,
+                        false,
+                        "auto-promotion rollback",
+                    );
+                    self.set_auto_promote_blocked_reason(Some(
+                        "community_relay_unavailable".to_string(),
+                    ));
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
+                    );
+                    return false;
+                }
+                self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason(AUTO_PROMOTED_RELAY_REASON);
                 self.set_auto_promote_state(auto_promote_enabled, true);
                 true
@@ -2278,7 +2295,8 @@ impl PubSubManager {
                 let mut cfg = self.egress_config.clone();
                 cfg.participation = self.participation();
                 let baseline = leaf_egress_config(&cfg);
-                self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
+                let _ = self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
+                self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason("default_leaf");
                 self.set_auto_promote_state(auto_promote_enabled, false);
                 if !self.network.set_relay_service_enabled(false).await {
@@ -2292,37 +2310,67 @@ impl PubSubManager {
         }
     }
 
+    fn apply_plumtree_leaf_egress(&self, desired: Option<LeafEgressConfig>) -> bool {
+        #[cfg(test)]
+        if self.reject_runtime_leaf_egress.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.plumtree.configure_leaf_egress(desired)
+    }
+
     fn install_runtime_leaf_egress(
         &self,
         desired: Option<LeafEgressConfig>,
         auto_promoted_budget: bool,
         context: &str,
-    ) {
-        let current = *self
+    ) -> Result<(), String> {
+        let mut active = self
             .active_egress_config
-            .read()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if same_leaf_egress_config(current, desired) {
+        if same_leaf_egress_config(*active, desired) {
             self.effective_byte_policy_raw
                 .store(effective_byte_policy(desired) as u8, Ordering::Release);
             self.auto_promoted_budget
                 .store(auto_promoted_budget, Ordering::Release);
-        } else if self.plumtree.configure_leaf_egress(desired) {
-            *self
-                .active_egress_config
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = desired;
+            return Ok(());
+        }
+        if self.apply_plumtree_leaf_egress(desired) {
+            *active = desired;
             self.effective_byte_policy_raw
                 .store(effective_byte_policy(desired) as u8, Ordering::Release);
             self.auto_promoted_budget
                 .store(auto_promoted_budget, Ordering::Release);
+            Ok(())
         } else {
+            let reason = match desired {
+                Some(cfg) => format!(
+                    "leaf_egress_rejected: saorsa-gossip rejected {context} leaf egress budget \
+                     (policy={}, soft={} B/s, hard={} B/s, burst={} B)",
+                    effective_byte_policy(desired).as_str(),
+                    cfg.soft_bytes_per_second,
+                    cfg.hard_bytes_per_second,
+                    cfg.burst_bytes,
+                ),
+                None => format!(
+                    "leaf_egress_rejected: saorsa-gossip rejected clearing leaf egress budget during {context}"
+                ),
+            };
             tracing::warn!(
                 target: "x0x::auto_promote",
                 context,
+                reason = %reason,
                 "saorsa-gossip rejected runtime leaf egress reconfiguration"
             );
+            Err(reason)
         }
+    }
+
+    fn set_auto_promote_blocked_reason(&self, reason: Option<String>) {
+        *self
+            .auto_promote_blocked_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
     }
 
     fn live_egress_limits(&self) -> (u64, u64, u64) {
@@ -2480,6 +2528,9 @@ impl PubSubManager {
             participation_reason: std::sync::RwLock::new("default_leaf".to_string()),
             auto_promote_public: AtomicBool::new(false),
             auto_promoted: AtomicBool::new(false),
+            auto_promote_blocked_reason: std::sync::RwLock::new(None),
+            #[cfg(test)]
+            reject_runtime_leaf_egress: AtomicBool::new(false),
             passthrough_refresh_runs: AtomicU64::new(0),
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
@@ -2570,6 +2621,7 @@ impl PubSubManager {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = accepted;
         self.auto_promoted_budget.store(false, Ordering::Release);
+        self.set_auto_promote_blocked_reason(None);
         let eff = effective_byte_policy(accepted);
         self.effective_byte_policy_raw
             .store(eff as u8, Ordering::Release);
@@ -2877,6 +2929,11 @@ impl PubSubManager {
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
+            auto_promote_blocked_reason: self
+                .auto_promote_blocked_reason
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -13918,6 +13975,171 @@ mod auto_promote_tests {
         let demoted = manager.egress_diagnostics()["egress_budget"].clone();
         assert_eq!(demoted["egress_budget_soft_exceeded"], 1);
         assert_eq!(demoted["egress_budget_hard_exceeded"], 1);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_fails_closed_when_egress_budget_rejected_and_retries() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+        manager
+            .reject_runtime_leaf_egress
+            .store(true, Ordering::Relaxed);
+
+        let mut tracker = crate::gossip::PublicAutoPromoteTracker::new(true, false);
+        for _ in 0..(crate::gossip::participation::AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
+        let transition = tracker.tick(true);
+        assert_eq!(transition, AutoPromoteTransition::Promote);
+
+        let applied = manager
+            .apply_auto_promote_transition(transition, true, None, None)
+            .await;
+        assert!(!applied);
+        tracker.revert_promote();
+        assert!(!tracker.is_promoted());
+
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Leaf);
+        assert_eq!(snap.reason, "default_leaf");
+        assert!(!snap.auto_promoted);
+        assert!(snap
+            .auto_promote_blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("leaf_egress_rejected")));
+        assert!(!relay_serving(&manager).await);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(budget["auto_promoted_budget"], false);
+        assert_eq!(budget["byte_policy"], "observe_only");
+        assert_eq!(
+            budget["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            budget["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+
+        // Once the rejection clears, a subsequent positive tick retries and promotes.
+        manager
+            .reject_runtime_leaf_egress
+            .store(false, Ordering::Relaxed);
+        let retry = tracker.tick(true);
+        assert_eq!(retry, AutoPromoteTransition::Promote);
+        assert!(
+            manager
+                .apply_auto_promote_transition(retry, true, None, None)
+                .await
+        );
+        assert!(tracker.is_promoted());
+        let promoted_snap = manager.participation_snapshot();
+        assert_eq!(promoted_snap.mode, ParticipationMode::Leaf);
+        assert_eq!(promoted_snap.reason, "auto_promoted_relay");
+        assert!(promoted_snap.auto_promoted);
+        assert_eq!(promoted_snap.auto_promote_blocked_reason, None);
+        assert!(relay_serving(&manager).await);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted_budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted_budget["auto_promoted_budget"], true);
+        assert_eq!(promoted_budget["byte_policy"], "shed_normal");
+        assert_eq!(
+            promoted_budget["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted_budget["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_fails_closed_when_explicit_shed_normal_budget_rejected() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager.egress_config = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 128 * 1024,
+            leaf_egress_hard_bytes_per_sec: 256 * 1024,
+            ..GossipConfig::default()
+        };
+        manager
+            .reject_runtime_leaf_egress
+            .store(true, Ordering::Relaxed);
+
+        assert!(
+            !manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Leaf);
+        assert_eq!(snap.reason, "default_leaf");
+        assert!(!snap.auto_promoted);
+        assert!(snap
+            .auto_promote_blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("leaf_egress_rejected")));
+        assert!(!relay_serving(&manager).await);
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+
+        manager
+            .reject_runtime_leaf_egress
+            .store(false, Ordering::Relaxed);
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted_snap = manager.participation_snapshot();
+        assert!(promoted_snap.auto_promoted);
+        assert_eq!(promoted_snap.reason, "auto_promoted_relay");
+        assert_eq!(promoted_snap.auto_promote_blocked_reason, None);
+        assert!(relay_serving(&manager).await);
+        let promoted_budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted_budget["auto_promoted_budget"], false);
+        assert_eq!(promoted_budget["byte_policy"], "shed_normal");
+        assert_eq!(
+            promoted_budget["leaf_egress_soft_bytes_per_sec"],
+            128 * 1024
+        );
+        assert_eq!(
+            promoted_budget["leaf_egress_hard_bytes_per_sec"],
+            256 * 1024
+        );
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
     }
 
     #[tokio::test]
