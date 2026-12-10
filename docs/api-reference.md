@@ -1799,7 +1799,8 @@ or an illegal placement; `501` ceremony disabled.
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
 `relay_forward_mode`, `auto_migrate`, `standby_relay_failover`,
-`nat64_synthesis`, and `keep_alive_policy`) is documented in
+`nat64_synthesis`, `keep_alive_policy`, `auto_promote_public`, and
+`force_advertise_public`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
 [docs/skill/operations.md](skill/operations.md).
 
