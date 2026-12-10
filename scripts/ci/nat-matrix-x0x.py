@@ -24,6 +24,7 @@ import sys
 import tempfile
 import textwrap
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -650,6 +651,66 @@ def stage3_failover_order(migrated_side: str) -> tuple[str, str]:
     return ("a", "b") if migrated_side == "a" else ("b", "a")
 
 
+# ant-quic does not cancel abandoned 30s Stage-1 direct handshakes on relay fallback; hold +2s past timeout before unblocking.
+X3_STALE_HANDSHAKE_HOLD_S = 32.0
+_X3_VALIDATED_CANDIDATE_MARKER = "Establishing connection to validated candidate"
+_X3_LOG_TS_RE = re.compile(
+    r"^(?:\x1b\[[0-9;]*m)*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z\b"
+)
+
+
+def parse_last_direct_handshake_wallclock(log_paths: list[Path]) -> float | None:
+    latest: float | None = None
+    for path in log_paths:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if _X3_VALIDATED_CANDIDATE_MARKER not in line:
+                continue
+            match = _X3_LOG_TS_RE.match(line)
+            if not match:
+                continue
+            frac = (match.group(2) or "")[:6].ljust(6, "0")
+            try:
+                ts = datetime.fromisoformat(f"{match.group(1)}.{frac}+00:00").timestamp()
+            except ValueError:
+                continue
+            if latest is None or ts > latest:
+                latest = ts
+    return latest
+
+
+def wait_x3_stale_handshakes_expired(
+    last_trigger_mono: float | Any | None,
+    *,
+    log_paths: list[Path] | None = None,
+    hold_s: float = X3_STALE_HANDSHAKE_HOLD_S,
+    interval_s: float = 0.5,
+    now_fn: Any = time.monotonic,
+    wall_now_fn: Any = time.time,
+    sleep_fn: Any = time.sleep,
+) -> float:
+    waited_s = 0.0
+    while True:
+        remaining = 0.0
+        trigger_mono = last_trigger_mono() if callable(last_trigger_mono) else last_trigger_mono
+        if trigger_mono is not None:
+            remaining = max(remaining, (trigger_mono + hold_s) - now_fn())
+        if log_paths:
+            last_log_wall = parse_last_direct_handshake_wallclock(log_paths)
+            if last_log_wall is not None:
+                wall_now = wall_now_fn()
+                if last_log_wall <= wall_now + 5.0:
+                    remaining = max(remaining, (last_log_wall + hold_s) - wall_now)
+        if remaining <= 1e-9:
+            return waited_s
+        step = min(interval_s, remaining)
+        sleep_fn(step)
+        waited_s += step
+
+
 def wait_x3_stage1_settled(
     sample_fn: Any,
     peer_a_machine_id: str,
@@ -721,11 +782,9 @@ def wait_x3_stage1_settled(
                 probed_baseline = probed_total
                 probe_observed_at = None
             if probed_total > probed_baseline:
-                if rel_sessions >= 2:
-                    return tracked_gens
                 if probe_observed_at is None:
                     probe_observed_at = now_fn()
-                elif now_fn() - probe_observed_at >= single_session_grace_s:
+                if now_fn() - probe_observed_at >= single_session_grace_s:
                     return tracked_gens
         sleep_fn(interval_s)
 
@@ -1017,12 +1076,16 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         _wait_external_addr(db, wan_b)
         _wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
         _wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
+        last_direct_trigger = time.monotonic()
 
         def fallback_connect() -> None:
+            nonlocal last_direct_trigger
+            last_direct_trigger = time.monotonic()
             resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
             assert_connect_ok(resp, "X3")
+            last_direct_trigger = time.monotonic()
 
-        wait_x3_stage1_settled(
+        settled_gen_a, _ = wait_x3_stage1_settled(
             lambda: (da.diag(), db.diag(), rel.diag()),
             da.machine_id,
             db.machine_id,
@@ -1031,6 +1094,8 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
 
         conn_resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
         assert_connect_ok(conn_resp, "X3")
+        if peer_transport_generation(da.diag(), db.machine_id) != settled_gen_a:
+            last_direct_trigger = time.monotonic()
 
         rel_bytes_s1_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
         pre_dm1 = da.send_dm(db.agent_id, "x3-relayed-1-" + ("R" * 512))
@@ -1041,9 +1106,21 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         if rel_bytes_s1_delta <= 0:
             raise AssertionFailure("X3 Stage 1 relay forwarded 0 bytes during relayed DMs")
 
-        gen_a_before = peer_transport_generation(da.diag(), db.machine_id)
-        if gen_a_before is None:
+        gen_a_before_hold = peer_transport_generation(da.diag(), db.machine_id)
+        if gen_a_before_hold is None:
             raise AssertionFailure("X3 Stage 1 peer_a generation for peer_b was None")
+
+        hold_waited_s = wait_x3_stale_handshakes_expired(
+            last_direct_trigger,
+            log_paths=[da.log_path, db.log_path],
+        )
+
+        gen_a_before = peer_transport_generation(da.diag(), db.machine_id)
+        if gen_a_before is None or gen_a_before != gen_a_before_hold:
+            raise AssertionFailure(
+                f"X3 Stage 1 peer_a generation for peer_b changed during stale-handshake hold "
+                f"(before_hold={gen_a_before_hold}, after_hold={gen_a_before})"
+            )
 
         set_direct_block(False)
         try:
@@ -1137,6 +1214,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             "generation_preserved": True,
             "migrated_side": migrated_side,
             "stage1_relay_bytes_delta": rel_bytes_s1_delta,
+            "stage1_stale_handshake_hold_s": round(hold_waited_s, 2),
             "stage2_direct_ab_delta": direct_ab_delta,
             "stage2_direct_ba_delta": direct_ba_delta,
             "stage2_direct_bytes_delta": direct_bytes_delta,

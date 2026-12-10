@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import importlib.util
+import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "nat-matrix-x0x.py"
@@ -170,7 +172,7 @@ class TestNatMatrixX0x(unittest.TestCase):
         rel_diag = {"relay": {"sessions": rel_sessions}}
         return diag_a, diag_b, rel_diag
 
-    def test_x3_stage1_settled_converges_immediately_with_two_sessions_and_probe(self) -> None:
+    def test_x3_stage1_settled_does_not_return_early_with_two_sessions(self) -> None:
         clock = {"t": 0.0}
         timeline = [
             self._make_x3_sample(None, None, 0),
@@ -203,7 +205,7 @@ class TestNatMatrixX0x(unittest.TestCase):
         )
         self.assertEqual(gens, (1, 1))
         self.assertEqual(fallback_calls["n"], 0)
-        self.assertLess(clock["t"], 4.0)
+        self.assertGreaterEqual(clock["t"], 5.0)
 
     def test_x3_stage1_settled_resets_probe_baseline_on_tiebreaker_rollover(self) -> None:
         clock = {"t": 0.0}
@@ -236,7 +238,107 @@ class TestNatMatrixX0x(unittest.TestCase):
         )
         self.assertEqual(gens, (2, 2))
         self.assertEqual(fallback_calls["n"], 0)
-        self.assertEqual(idx["i"], 5)
+        self.assertGreaterEqual(clock["t"], 5.5)
+
+    def test_x3_stale_handshake_hold_waits_until_last_trigger_plus_32s(self) -> None:
+        self.assertEqual(MOD.X3_STALE_HANDSHAKE_HOLD_S, 32.0)
+        clock = {"t": 22.0}
+        waited = MOD.wait_x3_stale_handshakes_expired(
+            10.0,
+            interval_s=0.5,
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+        )
+        self.assertAlmostEqual(clock["t"], 42.0, places=6)
+        self.assertAlmostEqual(waited, 20.0, places=6)
+
+        waited_again = MOD.wait_x3_stale_handshakes_expired(
+            10.0,
+            interval_s=0.5,
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+        )
+        self.assertEqual(waited_again, 0.0)
+        self.assertAlmostEqual(clock["t"], 42.0, places=6)
+
+    def test_x3_stale_handshake_hold_extends_on_late_trigger(self) -> None:
+        clock = {"t": 20.0}
+        trigger = {"t": 10.0}
+
+        def sleep_fn(dt: float) -> None:
+            clock["t"] += dt
+            if clock["t"] >= 25.0 and trigger["t"] < 25.0:
+                trigger["t"] = 25.0
+
+        waited = MOD.wait_x3_stale_handshakes_expired(
+            lambda: trigger["t"],
+            interval_s=0.5,
+            now_fn=lambda: clock["t"],
+            sleep_fn=sleep_fn,
+        )
+        self.assertAlmostEqual(clock["t"], 57.0, places=6)
+        self.assertAlmostEqual(waited, 37.0, places=6)
+
+    def test_x3_stale_handshake_hold_uses_peer_log_wallclock_and_falls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_a = Path(tmp) / "x3_peer_a.log"
+            log_b = Path(tmp) / "x3_peer_b.log"
+            log_a.write_text(
+                "2026-12-10T18:55:22.466760Z  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n",
+                encoding="utf-8",
+            )
+            log_b.write_text(
+                "\x1b[2m2026-12-10T18:55:23.500000Z\x1b[0m  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.4.10:5483 for peer PeerId([2])\n",
+                encoding="utf-8",
+            )
+            ts_b = datetime.fromisoformat("2026-12-10T18:55:23.500000+00:00").timestamp()
+            self.assertAlmostEqual(
+                MOD.parse_last_direct_handshake_wallclock([log_a, log_b]),
+                ts_b,
+                places=6,
+            )
+
+            mono = {"t": 15.0}
+            wall = {"t": ts_b + 14.0}
+            appended = {"done": False}
+
+            def sleep_fn(dt: float) -> None:
+                mono["t"] += dt
+                wall["t"] += dt
+                if not appended["done"] and wall["t"] >= ts_b + 20.0:
+                    appended["done"] = True
+                    with open(log_a, "a", encoding="utf-8") as fp:
+                        fp.write(
+                            "2026-12-10T18:55:28.500000Z  INFO ant_quic::nat_traversal_api: "
+                            "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n"
+                        )
+
+            MOD.wait_x3_stale_handshakes_expired(
+                0.0,
+                log_paths=[log_a, log_b],
+                interval_s=0.5,
+                now_fn=lambda: mono["t"],
+                wall_now_fn=lambda: wall["t"],
+                sleep_fn=sleep_fn,
+            )
+            ts_late = datetime.fromisoformat("2026-12-10T18:55:28.500000+00:00").timestamp()
+            self.assertAlmostEqual(wall["t"], ts_late + 32.0, places=6)
+
+            bad_log = Path(tmp) / "unparseable.log"
+            bad_log.write_text("not-a-timestamp Establishing connection to validated candidate\n", encoding="utf-8")
+            self.assertIsNone(MOD.parse_last_direct_handshake_wallclock([bad_log, Path(tmp) / "missing.log"]))
+            fb_clock = {"t": 15.0}
+            MOD.wait_x3_stale_handshakes_expired(
+                10.0,
+                log_paths=[bad_log, Path(tmp) / "missing.log"],
+                interval_s=0.5,
+                now_fn=lambda: fb_clock["t"],
+                wall_now_fn=lambda: ts_b + 100.0,
+                sleep_fn=lambda dt: fb_clock.__setitem__("t", fb_clock["t"] + dt),
+            )
+            self.assertAlmostEqual(fb_clock["t"], 42.0, places=6)
 
     def test_x3_stage1_settled_waits_single_session_grace_when_one_side_dials(self) -> None:
         clock = {"t": 0.0}
