@@ -86,6 +86,7 @@ mod case_1581k;
 mod case_1623;
 mod case_1765;
 mod case_1776;
+mod case_2366_no_direct_path;
 mod case_811;
 mod case_818;
 mod case_969;

@@ -944,6 +944,7 @@ async fn a_join_result_chunk_exchange_targets_the_requesting_machine() -> Result
         "join_result_chunk",
         admitted,
         deadline,
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     assert!(
@@ -969,6 +970,7 @@ async fn a_join_result_chunk_exchange_targets_the_requesting_machine() -> Result
         "join_result_chunk",
         withheld,
         deadline,
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     assert!(
@@ -1008,6 +1010,7 @@ async fn a_join_result_chunk_exchange_targets_the_requesting_machine() -> Result
         "join_result_chunk",
         admitted,
         deadline,
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     let reason = outcome.expect_err("the quarantined revocation set refuses the exchange");

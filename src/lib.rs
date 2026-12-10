@@ -639,6 +639,30 @@ static PINNED_STANDIN_STRICT: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
+static INBOX_STANDIN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<identity::AgentId>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+type InboxStandinEgress = (
+    identity::AgentId,
+    identity::AgentId,
+    identity::MachineId,
+    Vec<u8>,
+);
+
+#[cfg(test)]
+static INBOX_STANDIN_EGRESS: std::sync::LazyLock<std::sync::Mutex<Vec<InboxStandinEgress>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn inbox_standin_enabled(agent: &identity::AgentId) -> bool {
+    INBOX_STANDIN
+        .lock()
+        .is_ok_and(|agents| agents.contains(agent))
+}
+
+#[cfg(test)]
 fn pinned_standin_is_strict(agent: &identity::AgentId) -> bool {
     PINNED_STANDIN_STRICT
         .lock()
@@ -13636,6 +13660,138 @@ impl Agent {
         Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic))
     }
 
+    /// A08 (amendment of 10 Dec 2026): the single gossip-inbox leg a join
+    /// artifact takes after its pinned exchange failed on transport. The
+    /// recipient's machine and KEM key come from its verified capability
+    /// advert only. With `pinned_machine`, an advert that names another
+    /// machine is refused ([`dm::INBOX_FALLBACK_PIN_MISMATCH`]). The
+    /// admission pre-phase runs after the advert and pairing checks; its
+    /// seam, this agent's own revocation and pairing seam, and a re-read of
+    /// the advert run immediately before the envelope is sealed. One
+    /// publish with a 30 s envelope lifetime: no ACK wait, no retry or
+    /// reissue, no relay and no bus copy.
+    pub(crate) async fn send_direct_inbox_admitted(
+        &self,
+        to: &identity::AgentId,
+        pinned_machine: Option<identity::MachineId>,
+        payload: &[u8],
+        admission: &dm::ArtifactAdmission,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
+        if !self.signing_gate_allows(&self.identity.agent_id()).await {
+            return Err(dm::DmError::EnvelopeConstruction(
+                "signing refused: this machine is not the agent's custodian (ADR-0043 signing gate)"
+                    .to_string(),
+            ));
+        }
+        if *to == self.identity.agent_id() {
+            return Err(dm::DmError::NoConnectivity(
+                "an admitted inbox send is never self-addressed".to_string(),
+            ));
+        }
+        let Some(binding) = self
+            .capability_store
+            .lookup_binding(to)
+            .filter(dm_capability::binding_is_gossip_usable)
+        else {
+            return Err(dm::DmError::RecipientKeyUnavailable(format!(
+                "recipient {} has no gossip-usable capability advert",
+                hex::encode(to.as_bytes())
+            )));
+        };
+        let machine = binding.machine_id;
+        if pinned_machine.is_some_and(|pinned| pinned != machine) {
+            return Err(dm::DmError::NoConnectivity(
+                dm::INBOX_FALLBACK_PIN_MISMATCH.to_string(),
+            ));
+        }
+        if self.recipient_machine_revoked(&machine).await {
+            return Err(dm::DmError::RecipientMachineRevoked { machine });
+        }
+        if let Some(denial) = self.recipient_pairing_denied(to, &machine).await {
+            return Err(dm::DmError::RecipientPairingDenied { denial });
+        }
+        #[cfg(test)]
+        if self.gossip_runtime.is_none() && inbox_standin_enabled(&self.identity.agent_id()) {
+            let Some(seam) = admission().await else {
+                return Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ));
+            };
+            if !self.inbox_seam(to, machine, seam)() {
+                return Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ));
+            }
+            if let Ok(mut egress) = INBOX_STANDIN_EGRESS.lock() {
+                egress.push((self.identity.agent_id(), *to, machine, payload.to_vec()));
+            }
+            return Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::GossipInbox));
+        }
+        let Some(runtime) = self.gossip_runtime.as_ref() else {
+            return Err(dm::DmError::LocalGossipUnavailable(
+                "admitted inbox send: no gossip runtime configured".to_string(),
+            ));
+        };
+        let Some(seam) = admission().await else {
+            return Err(dm::DmError::NoConnectivity(
+                dm::PINNED_ADMISSION_REFUSED.to_string(),
+            ));
+        };
+        let seam = self.inbox_seam(to, machine, seam);
+        let signing = gossip::SigningContext::from_keypair(self.identity.agent_keypair());
+        self.direct_messaging.record_outgoing_started(*to, None);
+        let published = dm_send::publish_inbox_envelope_once(
+            runtime.pubsub(),
+            &signing,
+            self.identity.agent_id(),
+            self.identity.machine_id(),
+            self.identity.machine_keypair(),
+            *to,
+            machine,
+            &binding.capabilities.kem_public_key,
+            payload,
+            seam,
+        )
+        .await;
+        match published {
+            Ok(true) => {
+                self.direct_messaging
+                    .record_outgoing_succeeded(*to, dm::DmPath::GossipInbox);
+                Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::GossipInbox))
+            }
+            Ok(false) => {
+                self.direct_messaging.record_outgoing_failed(*to);
+                Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ))
+            }
+            Err(error) => {
+                self.direct_messaging.record_outgoing_failed(*to);
+                Err(error)
+            }
+        }
+    }
+
+    /// The seam of [`Self::send_direct_inbox_admitted`]: the recipient's
+    /// advert still names `machine`, this agent's own revocation and
+    /// pairing checks, then the caller's. Synchronous; contention refuses.
+    fn inbox_seam(
+        &self,
+        to: &identity::AgentId,
+        machine: identity::MachineId,
+        caller: dm::SeamAdmission,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let capability_store = std::sync::Arc::clone(&self.capability_store);
+        let to = *to;
+        let checks = self.pinned_admission_seam(to, machine, false, caller);
+        move || {
+            capability_store
+                .lookup_binding(&to)
+                .is_some_and(|binding| binding.machine_id == machine)
+                && checks()
+        }
+    }
+
     /// The seam check for a pinned send to `(agent, machine)`: this agent's
     /// own revocation (agent AND resolved machine AND a pending revocation
     /// resync, #1664 review round 3) and ADR-0043 B/P pairing
@@ -13760,6 +13916,39 @@ impl Agent {
                 agents.remove(&self.identity.agent_id());
             }
         }
+    }
+
+    /// Test seam (A08, amendment of 10 Dec 2026): an agent without a gossip
+    /// runtime records each admitted inbox send it would publish, instead
+    /// of failing with no runtime. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn set_inbox_standin_for_testing(&self, enabled: bool) {
+        if let Ok(mut agents) = INBOX_STANDIN.lock() {
+            if enabled {
+                agents.insert(self.identity.agent_id());
+            } else {
+                agents.remove(&self.identity.agent_id());
+            }
+        }
+    }
+
+    /// Test seam: the `(recipient, machine, payload)` of every admitted
+    /// inbox send this agent's stand-in recorded. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn inbox_standin_egress_for_testing(
+        &self,
+    ) -> Vec<(identity::AgentId, identity::MachineId, Vec<u8>)> {
+        let me = self.identity.agent_id();
+        INBOX_STANDIN_EGRESS
+            .lock()
+            .map(|egress| {
+                egress
+                    .iter()
+                    .filter(|(sender, ..)| *sender == me)
+                    .map(|(_, to, machine, payload)| (*to, *machine, payload.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Test seam (x0x #1150, r7h): whether this agent's pinned stand-in is
