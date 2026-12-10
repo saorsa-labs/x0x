@@ -906,6 +906,22 @@ mod tests {
 
     use crate::cli::commands::test_support::{start_capturing_mock_server, start_mock_server};
 
+    #[tokio::test]
+    async fn group_store_create_keeps_a_slash_bearing_group_id_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        group_store_create(&client, "a/b c", "wiki").await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, body) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/groups/a%2Fb%20c/stores");
+        assert_eq!(body["name"], "wiki");
+        assert_eq!(
+            legacy_imports_path("a/b", "app/x").unwrap(),
+            "/groups/a%2Fb/stores/app%2Fx/legacy-imports"
+        );
+    }
+
     /// WHY (review r2, finding 2): help-text probes cannot prove the
     /// dispatch serializes the ADR-0040 fields — capture the wire body.
     #[tokio::test]

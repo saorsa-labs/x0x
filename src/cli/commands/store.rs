@@ -221,6 +221,23 @@ mod tests {
         assert!(b2.get("policy").is_none());
     }
     #[tokio::test]
+    async fn join_keeps_a_slash_bearing_topic_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        let topic = "x0x/group/abc/kv/wiki";
+        join(&client, topic, None, None).await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, _) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/stores/x0x%2Fgroup%2Fabc%2Fkv%2Fwiki/join");
+        let segment = path
+            .strip_prefix("/stores/")
+            .and_then(|rest| rest.strip_suffix("/join"))
+            .unwrap();
+        assert_eq!(percent_decode(segment), topic);
+    }
+
+    #[tokio::test]
     async fn list_returns_mock_response() {
         let mock_resp = serde_json::json!({"stores": [{"name": "test-store"}]});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
