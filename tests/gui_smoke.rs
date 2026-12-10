@@ -804,7 +804,10 @@ fn run_gui_node_behavior(label: &str, script: &str) {
         .arg(script)
         .env(
             "X0X_GUI_HTML_PATH",
-            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/crates/x0x-gui/assets/x0x-gui.html"
+            ),
         )
         .output()
         .expect("Node is required for the offline GUI behavior check");
