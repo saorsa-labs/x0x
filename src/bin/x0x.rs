@@ -1151,6 +1151,10 @@ enum AgentSub {
         /// RFC1918/loopback addresses).
         #[arg(long)]
         include_local_addresses: bool,
+        /// Print the whole card, not just a summary and the link
+        /// (`--json` always prints the whole response).
+        #[arg(long, short)]
+        verbose: bool,
     },
     /// Show this agent's introduction card.
     Introduction {
@@ -2098,6 +2102,10 @@ enum DirectSub {
         /// Check the outcome with `x0x direct receipt`.
         #[arg(long, requires = "logical_id")]
         deliver_until_ms: Option<u64>,
+        /// Print the daemon's whole response, not just the one-line outcome
+        /// (`--json` always prints the whole response).
+        #[arg(long, short)]
+        verbose: bool,
     },
     /// List established direct connections.
     Connections,
@@ -3548,12 +3556,14 @@ async fn run(
                 display_name,
                 include_groups,
                 include_local_addresses,
+                verbose,
             }) => {
                 commands::identity::card(
                     &client,
                     display_name.as_deref(),
                     include_groups,
                     include_local_addresses,
+                    verbose,
                 )
                 .await
             }
@@ -3877,6 +3887,7 @@ async fn run(
                 no_durable_ack,
                 logical_id,
                 deliver_until_ms,
+                verbose,
             } => {
                 commands::direct::send(
                     &client,
@@ -3890,6 +3901,7 @@ async fn run(
                     !no_durable_ack,
                     logical_id.as_deref(),
                     deliver_until_ms,
+                    verbose,
                 )
                 .await
             }
