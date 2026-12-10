@@ -25,6 +25,22 @@ pub struct DaemonClient {
     instance_dir: Option<std::path::PathBuf>,
 }
 
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longer than the daemon's whole default send budget (about 55 s: the 24 s
+/// gossip ACK window plus publish and raw-QUIC stages), so the CLI receives
+/// the daemon's 504 body instead of timing out first.
+const DIRECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn post_timeout(path: &str) -> Duration {
+    let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
+    if endpoint == "/direct/send" {
+        DIRECT_SEND_TIMEOUT
+    } else {
+        DEFAULT_REQUEST_TIMEOUT
+    }
+}
+
 /// Read the daemon's bearer token from its effective data directory.
 pub fn read_api_token_in(data_dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(data_dir.join("api-token"))
@@ -92,7 +108,7 @@ impl DaemonClient {
 
         let client = build_http_client(
             &base_url,
-            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+            reqwest::Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT),
         )
         .context("failed to create HTTP client")?;
 
@@ -313,14 +329,19 @@ impl DaemonClient {
             return self.emit_dump("POST", path, Some(value));
         }
         let resp = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
-            .json(body)
+            .post_request(path, body)
             .send()
             .await
             .context("request failed")?;
         self.handle_response(resp).await
+    }
+
+    fn post_request<T: Serialize + ?Sized>(&self, path: &str, body: &T) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}{}", self.base_url, path))
+            .headers(self.auth_headers())
+            .timeout(post_timeout(path))
+            .json(body)
     }
 
     /// Send a POST request with no body.
@@ -680,15 +701,39 @@ async fn response_body(
 /// an operator scripting against the CLI needs the stable code — showing
 /// only one of the two loses information the response deliberately
 /// separated.
+///
+/// #2376: a `detail` the daemon sent is printed on its own line. A durable
+/// direct send that timed out answers `outcome: "ack_unknown"`; the CLI says
+/// the message may have arrived and, when the body echoes a `logical_id`,
+/// prints the `x0x direct receipt` command that checks it. Bodies without
+/// these fields render unchanged.
 fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> anyhow::Error {
     let msg = body
         .get("error")
         .and_then(|e| e.as_str())
         .unwrap_or("unknown error");
-    match body.get("reason").and_then(|r| r.as_str()) {
-        Some(reason) => anyhow::anyhow!("{} (HTTP {}, reason: {})", msg, status.as_u16(), reason),
-        None => anyhow::anyhow!("{} (HTTP {})", msg, status.as_u16()),
+    let mut rendered = match body.get("reason").and_then(|r| r.as_str()) {
+        Some(reason) => format!("{} (HTTP {}, reason: {})", msg, status.as_u16(), reason),
+        None => format!("{} (HTTP {})", msg, status.as_u16()),
+    };
+    if let Some(detail) = body.get("detail").and_then(|d| d.as_str()) {
+        if !detail.is_empty() && detail != msg {
+            rendered.push_str(&format!("\n  detail: {detail}"));
+        }
     }
+    if body.get("outcome").and_then(|o| o.as_str()) == Some("ack_unknown") {
+        rendered.push_str("\n  outcome: ack_unknown (the message may still have been delivered)");
+        match body.get("logical_id").and_then(|l| l.as_str()) {
+            Some(logical_id) => rendered.push_str(&format!(
+                "\n  check with: x0x direct receipt {logical_id} <agent_id>\
+                 \n  retry:      re-run with --logical-id {logical_id} to avoid a duplicate"
+            )),
+            None => rendered.push_str(
+                "\n  no --logical-id was sent, so x0x direct receipt cannot check this send",
+            ),
+        }
+    }
+    anyhow::anyhow!(rendered)
 }
 
 /// Print a JSON value according to the output format.
@@ -872,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_send_504_timeout_prints_reason() {
+    fn direct_send_504_timeout_prints_reason_and_detail() {
         let body = serde_json::json!({
             "ok": false,
             "error": "timeout",
@@ -881,8 +926,133 @@ mod tests {
         });
         assert_eq!(
             error_from_body(reqwest::StatusCode::GATEWAY_TIMEOUT, &body).to_string(),
-            "timeout (HTTP 504, reason: no_live_path)"
+            "timeout (HTTP 504, reason: no_live_path)\n  detail: timed out after 1 retries over 16s"
         );
+    }
+
+    /// #2376: the durable-send 504 body as `x0xd` builds it
+    /// (`dm_error_body` + `attach_ack_unknown`). The user must learn that the
+    /// message may have arrived and how to check.
+    #[test]
+    fn durable_send_504_ack_unknown_prints_receipt_hint() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "timeout",
+            "reason": "ack_timeout",
+            "detail": "timed out after 1 retries over 24s",
+            "publish_ms": 3014,
+            "ack_wait_ms": 23991,
+            "elapsed_ms": 27005,
+            "last_ack_publish_ms": null,
+            "ack_publish_route_failed": 0,
+            "outcome": "ack_unknown",
+            "logical_id": "order-42",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::GATEWAY_TIMEOUT, &body).to_string(),
+            "timeout (HTTP 504, reason: ack_timeout)\n  \
+             detail: timed out after 1 retries over 24s\n  \
+             outcome: ack_unknown (the message may still have been delivered)\n  \
+             check with: x0x direct receipt order-42 <agent_id>\n  \
+             retry:      re-run with --logical-id order-42 to avoid a duplicate"
+        );
+    }
+
+    /// #2376: without `--logical-id` the daemon echoes `logical_id: null`.
+    /// The outcome is still printed, with no receipt command to run.
+    #[test]
+    fn durable_send_504_ack_unknown_without_logical_id_says_so() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "timeout",
+            "reason": "ack_timeout",
+            "detail": "timed out after 1 retries over 24s",
+            "outcome": "ack_unknown",
+            "logical_id": null,
+        });
+        let rendered = error_from_body(reqwest::StatusCode::GATEWAY_TIMEOUT, &body).to_string();
+        assert!(
+            rendered.contains("outcome: ack_unknown"),
+            "the unknown outcome reaches the terminal: {rendered}"
+        );
+        assert!(
+            !rendered.contains("check with:"),
+            "no receipt command without a logical id: {rendered}"
+        );
+        assert!(
+            rendered.ends_with(
+                "no --logical-id was sent, so x0x direct receipt cannot check this send"
+            ),
+            "{rendered}"
+        );
+    }
+
+    /// #2376: a non-DM error's `detail` is printed too, and a `detail` that
+    /// only repeats `error` is not.
+    #[test]
+    fn error_detail_is_printed_once() {
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "recipient_key_unavailable",
+            "detail": "no capability advert cached for agent abcd",
+        });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::NOT_FOUND, &body).to_string(),
+            "recipient_key_unavailable (HTTP 404)\n  detail: no capability advert cached for agent abcd"
+        );
+        let repeated = serde_json::json!({ "ok": false, "error": "bad", "detail": "bad" });
+        assert_eq!(
+            error_from_body(reqwest::StatusCode::BAD_REQUEST, &repeated).to_string(),
+            "bad (HTTP 400)"
+        );
+    }
+
+    /// #2376: the hint also reaches the user through the response path the
+    /// CLI uses, not only the helper.
+    #[tokio::test]
+    async fn durable_send_504_ack_unknown_through_response_body() {
+        let rendered = rendered_error(
+            504,
+            r#"{"ok":false,"error":"timeout","reason":"ack_timeout","detail":"timed out","outcome":"ack_unknown","logical_id":"order-42"}"#,
+            None,
+        )
+        .await;
+        assert!(
+            rendered.contains("check with: x0x direct receipt order-42 <agent_id>"),
+            "{rendered}"
+        );
+    }
+
+    /// #2376: a durable send outlives the 30 s client default; only
+    /// `POST /direct/send` gets the longer timeout.
+    #[test]
+    fn issue2376_direct_send_post_uses_its_own_timeout() {
+        let client = DaemonClient {
+            client: reqwest::Client::builder()
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .build()
+                .expect("client"),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        for (path, expected) in [
+            ("/direct/send", Duration::from_secs(90)),
+            ("/direct/send?x=1", Duration::from_secs(90)),
+            ("/direct/send/", Duration::from_secs(30)),
+            ("/direct/sendx", Duration::from_secs(30)),
+            ("/agents/connect", Duration::from_secs(30)),
+            ("/groups", Duration::from_secs(30)),
+        ] {
+            let request = client
+                .post_request(path, &serde_json::json!({}))
+                .build()
+                .expect("request");
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(request.timeout().copied(), Some(expected), "{path}");
+        }
     }
 
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.
