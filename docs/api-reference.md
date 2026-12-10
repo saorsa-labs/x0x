@@ -2117,7 +2117,7 @@ GET /direct/receipts/order-42?agent_id=8a3f...
 | `unknown` | No record: no durable send under this id to this agent, or the record expired |
 | `queued` | A [queued send](#queued-durable-send-1109) is held and not yet delivered. Survives a restart |
 | `expired` | A queued send reached `deliver_until_ms` without a delivery |
-| `failed` | A queued send got an error that a retry cannot repair, or its recipient was blocked. `error` has the `/direct/send` error code, for example `recipient_rejected`, or `recipient_blocked` |
+| `failed` | A queued send got an error that a retry cannot repair, its recipient was blocked, or its harness recipient was removed. `error` has the `/direct/send` error code, for example `recipient_rejected`, or an outbox code: `recipient_blocked` or `recipient_removed` |
 | `cancelled` | A queued send was cancelled with `DELETE /direct/receipts/:logical_id` |
 | `delivered_late` (queued) | An ACK from the recipient agent, on a machine an attempt was sent to, for the only bytes ever attempted, arrived after the queued send ended as `expired`, `failed` or `cancelled` |
 
@@ -2141,7 +2141,7 @@ HTTP/1.1 202 Accepted
 A worker sends the stored payload every 2 s pass that it is due, with the durable config and the same request id, so the recipient sees every attempt as one request. Results:
 
 - Durable ACK: `delivered`. A late ACK of an earlier attempt for the same bytes also counts, and the payload is not sent again. Every receipt is bound to the BLAKE3 digest of the bytes it proves delivered; a receipt for other bytes under the same `logical_id` never settles a queued send.
-- Before each attempt the daemon checks the recipient again. A blocked or revoked contact ends the send as `failed` with `recipient_blocked`, and blocking a contact through the contacts API removes its queued sends at once.
+- Before each attempt the daemon checks the recipient again. A blocked or revoked contact ends the send as `failed` with `recipient_blocked`, and blocking a contact through the contacts API removes its queued sends at once. Removing a local harness via `DELETE /owner/harnesses/:label` removes queued sends held for its sub-agent ID at once and settles them as `failed` with `recipient_removed`.
 - A retryable error (`timeout`, `peer_likely_offline`, `peer_disconnected`, `receiver_backpressured`, `local_gossip_unavailable`, `recipient_undiscovered`, `recipient_ack_semantics_unavailable`, `recipient_key_unavailable`, `recipient_key_invalid`, `recipient_capability_pending`): the send stays queued and is tried again after 2, 5, 15, 45, 120, 300, 900, then every 1,800 s (±20% deterministic jitter, capped at `deliver_until_ms`). A cold recipient is held, not refused. While a recipient is judged offline, the first attempt after a daemon start is made at once and later probes run at most once per 1,800 s since the last real attempt to that recipient; for an unresponsive recipient the worker probes one due send per pass on a per-recipient backoff position (rotating by `next_retry_at_ms`) and bursts the rest once a send delivers.
 - Any other error: `failed`, with that error code.
 - The deadline passes: `expired`. No attempt runs past the deadline.
@@ -2152,7 +2152,7 @@ Rules:
 - A second queued send with the same `logical_id`, recipient and payload answers the same 202 and stores nothing new. Its `deliver_until_ms` is the stored one. Other bytes than a held or delivered send under that key answer 409 `idempotency_conflict`.
 - 202 means the send is written and the directory is synced. If the directory sync fails the answer is 503 `outbox_not_durable`; the send is held and may still go out.
 - Retries run on a monotonic clock, so a wall-clock step does not stall them; the deadline uses the wall clock. After a restart held sends are spread deterministically over 0–30 s (capped at `deliver_until_ms`).
-- Cancel a held send with `DELETE /direct/receipts/:logical_id?agent_id=<hex>` (`x0x direct cancel`). While an attempt is in flight, a cancel or a new send under that key answers 409 `send_in_flight`. Blocking the contact during an attempt records that attempt's outcome and the send is not tried again.
+- Cancel a held send with `DELETE /direct/receipts/:logical_id?agent_id=<hex>` (`x0x direct cancel`). While an attempt is in flight, a cancel or a new send under that key answers 409 `send_in_flight`. Blocking the contact or removing its harness during an attempt records that attempt's outcome and the send is not tried again.
 - A receipt answer for a queued or finished send includes `payload_digest` (hex BLAKE3 of the bytes the status is about). Compare it with the bytes you sent: the same `logical_id` can have been used for other bytes.
 - Payloads are stored unsealed in `direct_send_outbox.db` (SQLite WAL, `synchronous=FULL`, `fullfsync=ON`, `checkpoint_fullfsync=ON`), with owner-only permissions (0600).
 - Caps: 64 sends or 4 MiB per recipient, 1,024 sends or 32 MiB per daemon. A full outbox answers 429 `outbox_full`. The daemon also remembers at most 4,096 attempted `logical_id`s for 24 hours (see the attempt record below). When held sends and attempt records together reach that number, a new queued send answers 429 `outbox_full`, so an attempt record is never dropped before its 24 hours.
