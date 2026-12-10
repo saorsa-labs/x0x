@@ -102,8 +102,8 @@ use std::sync::Arc;
 use crate as x0x;
 use crate::server::rider_auth::ActorContext;
 use crate::server::routes::named_groups::{
-    home_mutation_requires_durable, local_join_membership_state,
-    open_envelope_withdrawn_group_conflict, reject_fork_quarantined,
+    home_mutation_requires_durable, local_join_membership_and_keys_state,
+    local_join_membership_state, open_envelope_withdrawn_group_conflict, reject_fork_quarantined,
     reject_fork_quarantined_for_actor, reject_unverified_owner_certified_restore,
     reject_withdrawn_group, require_admin_or_above,
 };
@@ -778,15 +778,17 @@ pub(in crate::server) fn admit_named_group_members(
 /// this module (#1166 S5): the handler (pinned signature) used to call
 /// `local_join_membership_state` by hand and feed the pure core; the
 /// label read is now single-sourced here, under the caller's own lock.
-/// The label is RETURNED because it is response data on this route —
-/// the 200 body embeds `membership_state` for EVERY admitted actor
-/// arm (durable owners included) — so unlike the members sibling it
-/// is computed unconditionally, exactly as the inline code did.
+/// The label and `keys_state` are RETURNED because they are response data
+/// on this route — the 200 body embeds both for EVERY admitted actor arm
+/// (durable owners included) — so unlike the members sibling they are
+/// computed unconditionally, from one keys read under the route's
+/// `group_key`.
 pub(in crate::server) async fn admit_named_group_details_of_state(
     state: &AppState,
+    group_key: &str,
     info: &x0x::groups::GroupInfo,
     actor: &ActorContext,
-) -> (String, Admission) {
+) -> (String, &'static str, Admission) {
     if state
         .agent
         .revocation_set()
@@ -796,13 +798,15 @@ pub(in crate::server) async fn admit_named_group_details_of_state(
     {
         return (
             String::new(),
+            "",
             Err(forbidden(x0x::revocation::REVOCATION_RESYNC_STATUS)),
         );
     }
     let local_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let label = local_join_membership_state(state, info, &local_hex).await;
+    let (label, keys_state) =
+        local_join_membership_and_keys_state(state, group_key, info, &local_hex).await;
     let admission = admit_named_group_details(actor, label);
-    (label.to_string(), admission)
+    (label.to_string(), keys_state, admission)
 }
 
 /// The members sibling of [`admit_named_group_details_of_state`]: the
@@ -1881,6 +1885,7 @@ mod tests {
             .expect("every disallowed-methods entry carries a path");
         let ceiling = [
             "x0x::server::routes::named_groups::local_join_membership_state",
+            "x0x::server::routes::named_groups::local_join_membership_and_keys_state",
             "x0x::server::routes::named_groups::require_admin_or_above",
             "x0x::server::routes::named_groups::reject_fork_quarantined_for_actor",
             "x0x::server::rider_auth::ActorContext::rider_allows_group",
