@@ -169,6 +169,23 @@ pub struct GroupCounters {
     /// foreign binding, non-writer author), or a sealed author that is not
     /// the gossip sender. Fail closed: none of these is merged.
     pub task_deltas_seal_rejected: u64,
+    /// A08 (amendment of 10 Dec 2026): admin-to-joiner join artifacts
+    /// that took the admitted gossip-inbox leg after a pinned transport
+    /// failure.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub join_artifact_inbox_fallbacks: u64,
+    /// Admin-to-joiner join artifacts that no leg delivered.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub join_artifact_sends_failed: u64,
+    /// `MemberJoined` events from an already-active member (a replayed
+    /// join), each counted before the idempotent no-op.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub member_joined_active_replays: u64,
+    /// Staged TreeKEM Welcomes that expired or were evicted before a
+    /// `Complete` frame was written for them: a seat committed Active
+    /// whose keys this admin never finished serving.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_seats_welcome_unconfirmed: u64,
     /// ADR-0064 slice 2: owner USER-key mandates minted by THIS install
     /// at the pre-mutation point of an invite-derived seat (owner-axis
     /// groups where the local agent holds the owner user key).
@@ -392,6 +409,18 @@ fn merge_counters(dst: &mut GroupCounters, src: &GroupCounters) {
     dst.task_deltas_seal_rejected = dst
         .task_deltas_seal_rejected
         .saturating_add(src.task_deltas_seal_rejected);
+    dst.join_artifact_inbox_fallbacks = dst
+        .join_artifact_inbox_fallbacks
+        .saturating_add(src.join_artifact_inbox_fallbacks);
+    dst.join_artifact_sends_failed = dst
+        .join_artifact_sends_failed
+        .saturating_add(src.join_artifact_sends_failed);
+    dst.member_joined_active_replays = dst
+        .member_joined_active_replays
+        .saturating_add(src.member_joined_active_replays);
+    dst.active_seats_welcome_unconfirmed = dst
+        .active_seats_welcome_unconfirmed
+        .saturating_add(src.active_seats_welcome_unconfirmed);
     dst.owner_mandate_minted = dst
         .owner_mandate_minted
         .saturating_add(src.owner_mandate_minted);
@@ -852,6 +881,42 @@ impl GroupsDiagnostics {
                 .member_joined_events_rejected_owner_cert_pending
                 .saturating_add(1);
         });
+    }
+
+    pub(crate) fn record_join_artifact_inbox_fallback(&self, group_id: &str) {
+        self.with_counters(group_id, |c| {
+            c.join_artifact_inbox_fallbacks = c.join_artifact_inbox_fallbacks.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_join_artifact_send_failed(&self, group_id: &str) {
+        self.with_counters(group_id, |c| {
+            c.join_artifact_sends_failed = c.join_artifact_sends_failed.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_member_joined_active_replay(&self, group_id: &str) {
+        self.with_counters(group_id, |c| {
+            c.member_joined_active_replays = c.member_joined_active_replays.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_active_seat_welcome_unconfirmed(&self, group_id: &str) {
+        self.with_counters(group_id, |c| {
+            c.active_seats_welcome_unconfirmed =
+                c.active_seats_welcome_unconfirmed.saturating_add(1);
+        });
+    }
+
+    /// One group's counters. Test builds only.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn counters_for_testing(&self, group_id: &str) -> GroupCounters {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get(group_id).cloned().unwrap_or_default()
     }
 
     pub(crate) fn record_member_joined_rejected_banned(&self, group_id: &str) {
@@ -1386,6 +1451,10 @@ mod tests {
             requester_offer_resolved_drop: base + 51,
             requester_offer_retry_exhausted: base + 52,
             task_deltas_seal_rejected: base + 53,
+            join_artifact_inbox_fallbacks: base + 54,
+            join_artifact_sends_failed: base + 55,
+            member_joined_active_replays: base + 56,
+            active_seats_welcome_unconfirmed: base + 57,
         };
         let src = counters_with(1_000);
         let dst = counters_with(7);
@@ -1546,6 +1615,22 @@ mod tests {
         assert_eq!(
             merged.task_deltas_seal_rejected,
             dst.task_deltas_seal_rejected + src.task_deltas_seal_rejected
+        );
+        assert_eq!(
+            merged.join_artifact_inbox_fallbacks,
+            dst.join_artifact_inbox_fallbacks + src.join_artifact_inbox_fallbacks
+        );
+        assert_eq!(
+            merged.join_artifact_sends_failed,
+            dst.join_artifact_sends_failed + src.join_artifact_sends_failed
+        );
+        assert_eq!(
+            merged.member_joined_active_replays,
+            dst.member_joined_active_replays + src.member_joined_active_replays
+        );
+        assert_eq!(
+            merged.active_seats_welcome_unconfirmed,
+            dst.active_seats_welcome_unconfirmed + src.active_seats_welcome_unconfirmed
         );
         assert_eq!(
             merged.fork_quarantine_refusals,

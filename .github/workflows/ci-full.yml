@@ -1330,6 +1330,8 @@ jobs:
           --expect w3h_1776_delayed_fresh_joiner_fetches_the_welcome_seed2=GREEN
           --require w3h_1776_delayed_fresh_joiner_fetches_the_welcome_seed4
           --expect w3h_1776_delayed_fresh_joiner_fetches_the_welcome_seed4=GREEN
+          --require w3h_2366_no_direct_path_join_completes_over_the_inbox
+          --expect w3h_2366_no_direct_path_join_completes_over_the_inbox=GREEN
           --require w3h_1623_red_pre_welcome_joiner_applies_removal_and_ban_links
           --expect w3h_1623_red_pre_welcome_joiner_applies_removal_and_ban_links=GREEN
 

@@ -2667,6 +2667,7 @@ async fn d39_r2_recovered_remnant_takes_the_same_seated_invite_path() -> Result<
                 &s.stable_group_id,
                 &j2_hex,
                 bytes,
+                0,
             )
             .await;
             let id = reference.welcome_id.clone();

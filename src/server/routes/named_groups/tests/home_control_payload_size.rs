@@ -90,7 +90,7 @@ async fn real_home_seat_control_envelopes_exceed_direct_message_limit() -> Resul
     drop(group);
     let member_group = x0x::mls::TreeKemMlsGroup::join_from_welcome(prepared, &out.welcome)?;
     let welcome_ref =
-        stage_treekem_welcome(&state, &stable_group_id, &member_hex, out.welcome).await;
+        stage_treekem_welcome(&state, &stable_group_id, &member_hex, out.welcome, 0).await;
     let event = NamedGroupMetadataEvent::MemberAdded {
         roster_certificates_b64: Vec::new(),
         group_id: stable_group_id.clone(),
@@ -263,7 +263,7 @@ async fn real_home_seat_control_envelopes_exceed_direct_message_limit() -> Resul
         .await
         .add_member(second, second_prepared.key_package_bytes())?;
     let second_welcome_ref =
-        stage_treekem_welcome(&state, &stable_group_id, &second_hex, second_out.welcome).await;
+        stage_treekem_welcome(&state, &stable_group_id, &second_hex, second_out.welcome, 0).await;
     let second_event = NamedGroupMetadataEvent::MemberAdded {
         roster_certificates_b64: Vec::new(),
         group_id: stable_group_id.clone(),
@@ -533,6 +533,7 @@ async fn build_bound_joiner_scenario(dir: &std::path::Path) -> Result<BoundJoine
                 tasks: Vec::new(),
                 listener_token: None,
                 held_pending_notice: None,
+                artifact_failure: None,
             },
         );
     record_expected_join_result_inviter(&joiner, key.clone(), authority_hex.clone());

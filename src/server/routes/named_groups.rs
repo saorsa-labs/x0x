@@ -1138,6 +1138,10 @@ pub(in crate::server) struct PendingWelcome {
     joiner_agent: String,
     bytes: Vec<u8>,
     created_at: Instant,
+    /// The TreeKEM epoch the Welcome installs.
+    epoch: u64,
+    /// A `Complete` frame was written for this Welcome.
+    complete_sent: bool,
 }
 
 pub(in crate::server) struct PendingWelcomeReceive {
@@ -1745,6 +1749,9 @@ pub(in crate::server) struct PendingJoinRefusal {
 /// the wire half below.
 const JOIN_PENDING_CAUSE_OWNER_CERTIFICATE_PENDING: &str = "owner_certificate_pending";
 const JOIN_PENDING_CAUSE_NO_ELIGIBLE_ADMIN: &str = "no_eligible_admin";
+/// A08 (amendment of 10 Dec 2026): the joiner's seat is Active on the
+/// admin's roster but the admin no longer holds a staged Welcome for it.
+const JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED: &str = "already_active_keys_expired";
 
 /// Engineer ruling, 27 Oct 2026 (PR #1639 review round 3): staging for the
 /// D154 cause `no_eligible_admin` stays OFF until the notice-only rotation
@@ -2090,6 +2097,108 @@ async fn stage_no_eligible_admin_notice_for_withheld_join(
     .await;
 }
 
+/// A08 (amendment of 10 Dec 2026): the answer to a self-delivered
+/// `MemberJoined` from a member already Active on a TreeKEM group. The
+/// roster does not change. A revoked joiner gets nothing. A Welcome this
+/// admin still stages for the member is served again over the join-artifact
+/// rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`]); a staged join
+/// result is served on the joiner's own poll. With neither, a joiner that
+/// advertises `join_pending_notice_v1` gets a staged notice with cause
+/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`]; any other joiner
+/// gets nothing.
+async fn answer_active_member_joined_replay(
+    state: &Arc<AppState>,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+    member_agent_id: &str,
+    attempt_id: Option<String>,
+    inviter_agent_id: Option<String>,
+) {
+    let Ok(member) = parse_agent_id_hex(member_agent_id) else {
+        return;
+    };
+    {
+        let revocation_set = state.agent.revocation_set();
+        let set = revocation_set.read().await;
+        if set.revocation_resync_required() || set.is_agent_revoked(&member) {
+            return;
+        }
+    }
+    let names = [
+        group_key,
+        info.stable_group_id(),
+        info.mls_group_id.as_str(),
+    ];
+    let staged_welcome = state
+        .pending_welcomes
+        .read()
+        .await
+        .iter()
+        .filter(|(_, pending)| {
+            pending.joiner_agent == member_agent_id
+                && names.contains(&pending.group_id.as_str())
+                && pending.created_at.elapsed() < PENDING_WELCOME_TTL
+        })
+        .max_by_key(|(_, pending)| pending.created_at)
+        .map(|(id, pending)| (id.clone(), pending.group_id.clone()));
+    if let Some((welcome_id, welcome_group)) = staged_welcome {
+        let streaming = state
+            .pending_welcome_streams
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|streams| streams.contains_key(&welcome_id));
+        if !streaming {
+            let task_state = Arc::clone(state);
+            state.spawn_detached(async move {
+                let _ = tokio::time::timeout(
+                    WELCOME_FETCH_HANDLER_TIMEOUT,
+                    handle_welcome_fetch_request(
+                        &task_state,
+                        &member,
+                        welcome_group,
+                        welcome_id,
+                        None,
+                    ),
+                )
+                .await;
+            });
+        }
+        return;
+    }
+    let result_staged = names.iter().any(|name| {
+        state.pending_join_results.try_read().is_ok_and(|results| {
+            results
+                .get(&join_result_key(name, member_agent_id))
+                .is_some_and(|pending| pending.created_at.elapsed() < PENDING_JOIN_RESULT_TTL)
+        })
+    });
+    if result_staged {
+        return;
+    }
+    let Some(attempt_id) = attempt_id else {
+        return;
+    };
+    if !state
+        .agent
+        .capability_store()
+        .verified_registry_supports(&member, x0x::dm::CapabilityRegistry::JOIN_PENDING_NOTICE_V1)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    stage_join_pending_notice(
+        state,
+        group_key,
+        member_agent_id,
+        &attempt_id,
+        JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED,
+        JoinPendingNoticeDetail::default(),
+        inviter_agent_id,
+    )
+    .await;
+}
+
 /// ADR 0108 §8: a staged notice is dropped the moment a Result or Refused
 /// is staged for the same `(group, member, attempt)` — either terminal
 /// answer replaces it — or when its cause clears at the next poll-time
@@ -2331,6 +2440,10 @@ pub(in crate::server) struct PendingJoinAttempt {
     /// as `held_notice_hash` on every poll. Cleared by a later Result or
     /// Refused, and removed with the attempt at finalize.
     pub held_pending_notice: Option<HeldJoinPendingNotice>,
+    /// The typed cause of a join artifact this attempt failed to receive
+    /// (`welcome_undeliverable`, `welcome_fetch_failed`); a `TimedOut`
+    /// names it when no notice is held.
+    pub artifact_failure: Option<&'static str>,
 }
 
 /// #477 — the joiner-side terminal outcome for a group.
@@ -3178,6 +3291,7 @@ fn spawn_secure_share_delivery_notifying(
                     "secure_share",
                     admission,
                     deadline,
+                    JoinArtifactDelivery::PinnedOnly,
                 )
                 .await;
                 let written = match &outcome {
@@ -19670,6 +19784,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             Ok(bytes) => bytes,
                             Err(e) => {
                                 tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), welcome_id = %welcome_ref.welcome_id, "failed to fetch TreeKEM Welcome blob after retries: {e}");
+                                note_join_artifact_failure(
+                                    state,
+                                    &[group_id.as_str(), resolved_group_key.as_str()],
+                                    welcome_fetch_failure_reason(&e),
+                                );
                                 // #1661: an own seal whose staged Welcome
                                 // is not served; the S3 record times it.
                                 group_recovery::note_welcome_unfetched(
@@ -21060,6 +21179,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             Ok(bytes) => bytes,
                             Err(e) => {
                                 tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), welcome_id = %welcome_ref.welcome_id, "failed to fetch TreeKEM Welcome blob after retries: {e}");
+                                note_join_artifact_failure(
+                                    state,
+                                    &[group_id.as_str(), resolved_group_key.as_str()],
+                                    welcome_fetch_failure_reason(&e),
+                                );
                                 // #1661: an own seal whose staged Welcome
                                 // is not served; the S3 record times it.
                                 group_recovery::note_welcome_unfetched(
@@ -21963,6 +22087,20 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             //    MemberJoined after the inviter committed the add is a no-op and
             //    must not consume any fresh invite record.
             if info.has_active_member(&member_agent_id) {
+                state
+                    .groups_diagnostics
+                    .record_member_joined_active_replay(&resolved_group_key);
+                if self_delivered && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
+                    answer_active_member_joined_replay(
+                        state,
+                        &resolved_group_key,
+                        &info,
+                        &member_agent_id,
+                        member_joined_event_attempt_id(&event_for_log),
+                        member_joined_event_inviter(&event_for_log),
+                    )
+                    .await;
+                }
                 return ApplyMetadataResult::REJECTED;
             }
 
@@ -22503,7 +22641,16 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 save_mls_groups(state).await;
             }
             let welcome_ref = if let Some(welcome) = treekem_welcome.take() {
-                Some(stage_treekem_welcome(state, &event_group_id, &member_agent_id, welcome).await)
+                Some(
+                    stage_treekem_welcome(
+                        state,
+                        &event_group_id,
+                        &member_agent_id,
+                        welcome,
+                        treekem_epoch.unwrap_or_default(),
+                    )
+                    .await,
+                )
             } else {
                 None
             };
@@ -23547,12 +23694,13 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
 /// ADR 0108 §8: the §8 registry rows this tree knows. A well-formed name
 /// outside the registry displays as `unrecognized_cause` with the raw name
 /// (`raw_cause`) — never a decode failure.
-const KNOWN_JOIN_PENDING_CAUSES: [&str; 5] = [
+const KNOWN_JOIN_PENDING_CAUSES: [&str; 6] = [
     "owner_certificate_pending",
     "evidence_pending",
     "prerequisite_commit_pending",
     "authority_catching_up",
     "no_eligible_admin",
+    JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED,
 ];
 
 /// §8 display rule: a known registry name passes through; anything else
@@ -26916,6 +27064,37 @@ pub(in crate::server) async fn create_group_invite(
         .into_response()
 }
 
+/// Member timestamps at or above this are milliseconds; below it (and
+/// non-zero) a stored row was written in seconds.
+const MEMBER_TIMESTAMP_MILLIS_FLOOR: u64 = 1_000_000_000_000;
+
+/// Read-time migration of member rows an older build wrote in seconds:
+/// `joined_at` and `updated_at` below [`MEMBER_TIMESTAMP_MILLIS_FLOOR`]
+/// are multiplied by 1000. Neither field is hashed.
+pub(in crate::server) fn migrate_member_timestamps_to_millis(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+) -> usize {
+    let to_millis = |value: &mut u64| {
+        if *value != 0 && *value < MEMBER_TIMESTAMP_MILLIS_FLOOR {
+            *value = value.saturating_mul(1000);
+            true
+        } else {
+            false
+        }
+    };
+    let mut migrated = 0;
+    for info in groups.values_mut() {
+        for member in info.members_v2.values_mut() {
+            let joined = to_millis(&mut member.joined_at);
+            let updated = to_millis(&mut member.updated_at);
+            if joined || updated {
+                migrated += 1;
+            }
+        }
+    }
+    migrated
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invite_join_group_info(
     invite: &x0x::groups::invite::SignedInvite,
@@ -26983,7 +27162,8 @@ fn invite_join_group_info(
     }
     // #469 A2/v6 E2: seat the stub from the PROJECTION. Members are
     // materialized with (id, role, state, treekem key-package hash,
-    // certificate digest) — `added_by`/timestamps are None/now (not
+    // certificate digest) — `added_by` is the inviter (None for the
+    // creator) and the timestamps are now in milliseconds (not
     // hashed, display-only) — so `compute_roster_root` over the stub
     // equals the authority's root WITHOUT certificate bytes: D2 makes a
     // digest-only member hash identically to its byte-bearing form, and
@@ -26994,13 +27174,11 @@ fn invite_join_group_info(
         .clone()
         .or_else(|| fetched_base_roster.cloned())
     {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
+        let now_ms = now_millis_u64();
         info.members_v2 = base_roster
             .into_iter()
             .map(|(agent_hex, snap)| {
+                let added_by = (agent_hex != creator_hex).then(|| invite.inviter.clone());
                 (
                     agent_hex.clone(),
                     x0x::groups::GroupMember {
@@ -27009,9 +27187,9 @@ fn invite_join_group_info(
                         role: snap.role,
                         state: snap.state,
                         display_name: None,
-                        joined_at: now_secs,
-                        updated_at: now_secs,
-                        added_by: None,
+                        joined_at: now_ms,
+                        updated_at: now_ms,
+                        added_by,
                         removed_by: None,
                         kem_public_key_b64: None,
                         kem_key_sequence: None,
@@ -27708,6 +27886,7 @@ async fn rearm_sealed_unconfirmed_join(
                     tasks: Vec::new(),
                     listener_token: None,
                     held_pending_notice: None,
+                    artifact_failure: None,
                 },
             );
     }
@@ -29071,10 +29250,10 @@ pub(super) async fn join_group_via_invite_inner(
                 kem_public_key_b64: Some(kem_b64),
                 member_agent_id,
                 ts_ms,
+                inviter_agent_id,
                 ..
             } = &member_joined_resend.event
             {
-                let at_secs = ts_ms / 1000;
                 info.members_v2
                     .entry(member_agent_id.clone())
                     .and_modify(|m| m.kem_public_key_b64 = Some(kem_b64.clone()))
@@ -29084,9 +29263,9 @@ pub(super) async fn join_group_via_invite_inner(
                         role: x0x::groups::GroupRole::Member,
                         state: x0x::groups::GroupMemberState::Pending,
                         display_name: None,
-                        joined_at: at_secs,
-                        updated_at: at_secs,
-                        added_by: None,
+                        joined_at: *ts_ms,
+                        updated_at: *ts_ms,
+                        added_by: Some(inviter_agent_id.clone()),
                         removed_by: None,
                         kem_public_key_b64: Some(kem_b64.clone()),
                         kem_key_sequence: None,
@@ -29346,6 +29525,7 @@ pub(super) async fn join_group_via_invite_inner(
                             tasks: Vec::new(),
                             listener_token: None,
                             held_pending_notice: None,
+                            artifact_failure: None,
                         },
                     );
             }
@@ -30140,7 +30320,14 @@ async fn add_treekem_named_group_member(
     }
     drop(guard);
 
-    let welcome_ref = stage_treekem_welcome(&state, &event_group_id, &agent_hex, out.welcome).await;
+    let welcome_ref = stage_treekem_welcome(
+        &state,
+        &event_group_id,
+        &agent_hex,
+        out.welcome,
+        treekem_epoch,
+    )
+    .await;
     let mut event = NamedGroupMetadataEvent::MemberAdded {
         roster_certificates_b64: Vec::new(),
         group_id: event_group_id,
@@ -40383,8 +40570,14 @@ async fn approve_treekem_join_request(
     let treekem_welcome = out.welcome;
     drop(guard);
 
-    let welcome_ref =
-        stage_treekem_welcome(&state, &event_group_id, &requester_hex, treekem_welcome).await;
+    let welcome_ref = stage_treekem_welcome(
+        &state,
+        &event_group_id,
+        &requester_hex,
+        treekem_welcome,
+        treekem_epoch,
+    )
+    .await;
     let event = NamedGroupMetadataEvent::JoinRequestApproved {
         group_id: event_group_id,
         request_id,
@@ -51823,6 +52016,41 @@ pub(in crate::server) const JOIN_REARM_TIMEOUT_REASON: &str = "rearm_original_re
 /// reason is that notice's cause instead.
 pub(in crate::server) const JOIN_NO_ADMISSION_RESULT_REASON: &str = "no_admission_result";
 
+/// The `timed_out` reason when the joiner was seated but no frame of its
+/// TreeKEM Welcome reached it inside the fetch window.
+pub(in crate::server) const JOIN_WELCOME_UNDELIVERABLE_REASON: &str = "welcome_undeliverable";
+
+/// The `timed_out` reason when the joiner's TreeKEM Welcome fetch failed
+/// for any cause other than no frame arriving.
+pub(in crate::server) const JOIN_WELCOME_FETCH_FAILED_REASON: &str = "welcome_fetch_failed";
+
+/// The error of a Welcome fetch that received no frame inside its window.
+const WELCOME_FETCH_TIMED_OUT: &str = "timed out waiting for TreeKEM Welcome blob";
+
+/// The typed join-status cause of a failed Welcome fetch.
+fn welcome_fetch_failure_reason(error: &str) -> &'static str {
+    if error == WELCOME_FETCH_TIMED_OUT {
+        JOIN_WELCOME_UNDELIVERABLE_REASON
+    } else {
+        JOIN_WELCOME_FETCH_FAILED_REASON
+    }
+}
+
+/// Record `reason` on the local pending join attempt for any of `groups`.
+fn note_join_artifact_failure(state: &AppState, groups: &[&str], reason: &'static str) {
+    let mut attempts = state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for attempt in attempts.values_mut() {
+        if groups.contains(&attempt.local_group_key.as_str())
+            || groups.contains(&attempt.invite_group_id.as_str())
+        {
+            attempt.artifact_failure = Some(reason);
+        }
+    }
+}
+
 /// #477 C5 — the SEAT finalizer at the `MemberAdded` apply site (the
 /// caller holds the group's membership guard): whatever attempt is pending
 /// for `(event_group_id, member)` is finalized as `Seated` — its polls and
@@ -52025,7 +52253,8 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             held_cause = entry
                 .held_pending_notice
                 .as_ref()
-                .map(|held| display_join_pending_cause(&held.cause).0);
+                .map(|held| display_join_pending_cause(&held.cause).0)
+                .or(entry.artifact_failure);
             (
                 std::mem::take(&mut entry.polls),
                 std::mem::take(&mut entry.tasks),
@@ -54149,18 +54378,28 @@ fn welcome_frame_admission(
         let welcome_id = welcome_id.clone();
         let recipient_hex = recipient_hex.clone();
         async move {
-            let (group_id, staged_at) = state
+            let (group_id, staged_at, welcome_epoch) = state
                 .pending_welcomes
                 .read()
                 .await
                 .get(&welcome_id)
-                .map(|pending| (pending.group_id.clone(), pending.created_at))?;
+                .map(|pending| (pending.group_id.clone(), pending.created_at, pending.epoch))?;
             let lock = group_membership_lock_for_known_group(&state, &group_id).await?;
             let evidence = {
                 let _membership_guard = lock.lock().await;
                 let evidence = join_artifact_serving_check(&state, &group_id, &recipient_hex)
                     .await
                     .ok()?;
+                if welcome_stale_for_group(&state, &group_id, welcome_epoch).await {
+                    tracing::info!(
+                        group_id = %LogHexId::group(&group_id),
+                        recipient = %LogHexId::agent(&recipient_hex),
+                        welcome_epoch,
+                        refusal = WELCOME_STALE_EPOCH,
+                        "staged Welcome not served: its epoch left the retained catch-up window"
+                    );
+                    return None;
+                }
                 let staged = state
                     .pending_welcomes
                     .read()
@@ -54185,6 +54424,14 @@ fn welcome_frame_admission(
     })
 }
 
+/// Whether the group's current epoch is past the catch-up window of a
+/// Welcome that installs `welcome_epoch` ([`welcome_epoch_is_stale`]).
+async fn welcome_stale_for_group(state: &AppState, group_id: &str, welcome_epoch: u64) -> bool {
+    let groups = state.named_groups.read().await;
+    crate::server::resolve_group_entry_locked(&groups, group_id)
+        .is_some_and(|(_, info)| welcome_epoch_is_stale(welcome_epoch, info.secret_epoch))
+}
+
 /// ADR 0107 (r5, lifecycle note section 2.7 item 6): the bound on one
 /// class-R exchange (resolution, any redial, the pre-phase, stream
 /// allocation and writing), further capped by the artifact's deadline.
@@ -54194,12 +54441,15 @@ const JOIN_ARTIFACT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// frame (an inline join result, a Welcome chunk or a join-result chunk) to
 /// the transport in ONE admitted physical exchange.
 ///
-/// The only path is x0x's pinned single-exchange raw-QUIC send
-/// ([`Agent::send_direct_pinned_admitted`]): never the gossip inbox (whose
-/// stranded-publish retry runs detached), never an ACK-v2 exchange (whose
-/// internal retry and the X0X-0053 reissue write again without admission),
-/// never a retry. A failure never falls back; the joiner's fetch retries and
-/// every resend is admitted afresh. The exchange runs under
+/// The first path is x0x's pinned single-exchange raw-QUIC send
+/// ([`Agent::send_direct_pinned_admitted`]): never the general gossip inbox
+/// send (whose stranded-publish retry runs detached), never an ACK-v2
+/// exchange (whose internal retry and the X0X-0053 reissue write again
+/// without admission), never a retry. Under
+/// [`JoinArtifactDelivery::PinnedThenAdmittedInbox`], a transport failure
+/// of that exchange takes ONE admitted gossip-inbox publish (A08, amendment
+/// of 10 Dec 2026); an admission refusal never does. The joiner's fetch
+/// retries and every resend is admitted afresh. The exchange runs under
 /// `min(now + JOIN_ARTIFACT_EXCHANGE_TIMEOUT, deadline)`: on timeout the
 /// future is dropped, so an unfinished stream resets. The deadline only
 /// cancels; it never purges.
@@ -54211,6 +54461,7 @@ const JOIN_ARTIFACT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `recipient_undiscovered` inside the deadline, and the rest of the budget
 /// is left for any repair, the pre-phase and the write. No membership lock
 /// is held while it waits: the pre-phase takes it after resolution.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_join_artifact(
     state: &AppState,
     recipient: &AgentId,
@@ -54219,9 +54470,10 @@ pub(super) async fn send_join_artifact(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     send_join_artifact_exchange(
-        state, recipient, None, payload, group_id, kind, admission, deadline,
+        state, recipient, None, payload, group_id, kind, admission, deadline, delivery,
     )
     .await
 }
@@ -54242,6 +54494,7 @@ pub(super) async fn send_join_artifact_to_machine(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     send_join_artifact_exchange(
         state,
@@ -54252,8 +54505,48 @@ pub(super) async fn send_join_artifact_to_machine(
         kind,
         admission,
         deadline,
+        delivery,
     )
     .await
+}
+
+/// How a join artifact reaches its recipient (A08, amendment of
+/// 10 Dec 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JoinArtifactDelivery {
+    /// The pinned single exchange only: S4 removal delivery and the GSS
+    /// `secure_share`.
+    PinnedOnly,
+    /// The pinned single exchange, then, after a transport failure only,
+    /// one admitted gossip-inbox publish
+    /// ([`x0x::Agent::send_direct_inbox_admitted`]): the seven
+    /// admin-to-joiner join-artifact frames.
+    PinnedThenAdmittedInbox,
+}
+
+/// The bound on the admitted inbox leg, further capped by the artifact's
+/// deadline.
+const JOIN_ARTIFACT_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether a failed pinned exchange failed on transport, the only failure
+/// that may take the admitted inbox leg. An admission refusal, a pairing
+/// or revocation refusal and a signing-gate refusal never do.
+fn join_artifact_failure_is_transport(error: &x0x::dm::DmError) -> bool {
+    use x0x::dm::DmError;
+    match error {
+        DmError::NoConnectivity(reason) => {
+            #[cfg(test)]
+            if reason == x0x::dm::PINNED_STANDIN_ADMITTED {
+                return false;
+            }
+            reason != x0x::dm::PINNED_ADMISSION_REFUSED && !reason.contains("self-addressed")
+        }
+        DmError::RecipientUndiscovered(_)
+        | DmError::PeerDisconnected { .. }
+        | DmError::Timeout { .. }
+        | DmError::PublishFailed(_) => true,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54266,6 +54559,7 @@ async fn send_join_artifact_exchange(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     let exchange_deadline =
         std::cmp::min(Instant::now() + JOIN_ARTIFACT_EXCHANGE_TIMEOUT, deadline);
@@ -54300,10 +54594,82 @@ async fn send_join_artifact_exchange(
                 .await
         }
     };
-    let outcome = match tokio::time::timeout_at(tokio_deadline(exchange_deadline), exchange).await {
+    let pinned = match tokio::time::timeout_at(tokio_deadline(exchange_deadline), exchange).await {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("{kind} exchange deadline elapsed")),
+        Ok(Err(e)) => Err((join_artifact_failure_is_transport(&e), e.to_string())),
+        Err(_) => Err((true, format!("{kind} exchange deadline elapsed"))),
+    };
+    let outcome = match pinned {
+        Ok(()) => Ok(()),
+        Err((transport, reason)) => {
+            let fallback = if transport
+                && delivery == JoinArtifactDelivery::PinnedThenAdmittedInbox
+                && Instant::now() < deadline
+            {
+                let inbox_deadline =
+                    std::cmp::min(Instant::now() + JOIN_ARTIFACT_INBOX_TIMEOUT, deadline);
+                let inbox = state.agent.send_direct_inbox_admitted(
+                    recipient,
+                    pinned_machine,
+                    payload,
+                    &admission,
+                );
+                Some(
+                    match tokio::time::timeout_at(tokio_deadline(inbox_deadline), inbox).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err(format!("{kind} inbox leg deadline elapsed")),
+                    },
+                )
+            } else {
+                None
+            };
+            match fallback {
+                Some(Ok(())) => {
+                    state
+                        .groups_diagnostics
+                        .record_join_artifact_inbox_fallback(group_id);
+                    tracing::debug!(
+                        group_id = %LogHexId::group(group_id),
+                        recipient = %LogHexId::agent(&hex::encode(recipient.as_bytes())),
+                        kind,
+                        pinned_error = %reason,
+                        "join artifact took the admitted inbox leg after a pinned transport failure"
+                    );
+                    #[cfg(test)]
+                    if let Ok(mut transports) = state
+                        .named_group_test_recorders
+                        .join_artifact_transports
+                        .lock()
+                    {
+                        transports.push((recipient_hex.clone(), kind, "admitted_inbox"));
+                    }
+                    Ok(())
+                }
+                Some(Err(inbox_error)) => {
+                    state
+                        .groups_diagnostics
+                        .record_join_artifact_send_failed(group_id);
+                    tracing::debug!(
+                        group_id = %LogHexId::group(group_id),
+                        recipient = %LogHexId::agent(&hex::encode(recipient.as_bytes())),
+                        kind,
+                        pinned_error = %reason,
+                        inbox_error = %inbox_error,
+                        "join artifact undeliverable on the pinned and the admitted inbox legs"
+                    );
+                    Err(reason)
+                }
+                None => {
+                    if transport {
+                        state
+                            .groups_diagnostics
+                            .record_join_artifact_send_failed(group_id);
+                    }
+                    Err(reason)
+                }
+            }
+        }
     };
     // Test builds: every exchange's outcome, in order (r7b).
     #[cfg(test)]
@@ -54329,8 +54695,6 @@ async fn send_join_artifact_exchange(
             egress.push((recipient_hex, group_id.to_string(), kind));
         }
     }
-    #[cfg(not(test))]
-    let _ = (group_id, kind);
     outcome
 }
 
@@ -55129,6 +55493,7 @@ async fn answer_join_pending_notice_fetch(
                         "join_pending_notice",
                         admission,
                         deadline,
+                        JoinArtifactDelivery::PinnedThenAdmittedInbox,
                     )
                     .await
                     {
@@ -55653,6 +56018,7 @@ async fn handle_join_result_message_bound(
                                             "join_result_reference",
                                             admission,
                                             artifact_deadline,
+                                            JoinArtifactDelivery::PinnedThenAdmittedInbox,
                                         )
                                         .await
                                     }
@@ -55748,6 +56114,7 @@ async fn handle_join_result_message_bound(
                         "join_result",
                         admission,
                         artifact_deadline,
+                        JoinArtifactDelivery::PinnedThenAdmittedInbox,
                     )
                     .await
                     {
@@ -56569,6 +56936,7 @@ async fn stage_treekem_welcome(
     group_id: &str,
     joiner_agent: &str,
     bytes: Vec<u8>,
+    epoch: u64,
 ) -> WelcomeRef {
     let welcome_id = welcome_id_for_bytes(&bytes);
     let byte_len = bytes.len() as u64;
@@ -56578,16 +56946,35 @@ async fn stage_treekem_welcome(
         joiner_agent: joiner_agent.to_string(),
         bytes,
         created_at: Instant::now(),
+        epoch,
+        complete_sent: false,
     };
     let mut welcomes = state.pending_welcomes.write().await;
     let mut expired_ids = Vec::new();
+    let mut unconfirmed_groups = Vec::new();
     welcomes.retain(|id, pending| {
         let live = pending.created_at.elapsed() < PENDING_WELCOME_TTL;
         if !live {
             expired_ids.push(id.clone());
+            if !pending.complete_sent {
+                unconfirmed_groups.push(pending.group_id.clone());
+            }
         }
         live
     });
+    for id in pending_welcome_evictions(&welcomes, &welcome_id, pending.bytes.len()) {
+        if let Some(evicted) = welcomes.remove(&id) {
+            if !evicted.complete_sent {
+                unconfirmed_groups.push(evicted.group_id);
+            }
+            expired_ids.push(id);
+        }
+    }
+    for group in &unconfirmed_groups {
+        state
+            .groups_diagnostics
+            .record_active_seat_welcome_unconfirmed(group);
+    }
     // Keep the staging lock through stream pruning. A concurrent staging of
     // the same content id must not be mistaken for the expired entry.
     let mut streams = state.pending_welcome_streams.lock().await;
@@ -56606,20 +56993,64 @@ async fn stage_treekem_welcome(
     }
 }
 
-fn welcome_blob_send_config(msg: &WelcomeBlobMessage) -> x0x::dm::DmSendConfig {
-    match msg {
-        WelcomeBlobMessage::Chunk { .. } => file_transfer_send_config(),
-        WelcomeBlobMessage::FetchRequest { .. }
-        | WelcomeBlobMessage::Offer { .. }
-        | WelcomeBlobMessage::ChunkAck { .. }
-        | WelcomeBlobMessage::Complete { .. } => x0x::dm::DmSendConfig {
-            // Welcome-blob control messages must keep the gossip-inbox path
-            // preferred: the raw-preferred default for user DMs does not
-            // apply here, because a welcome fetch races the very connection
-            // establishment that raw delivery depends on.
-            prefer_raw_quic_if_connected: false,
-            ..direct_message_send_config()
-        },
+/// The most staged Welcomes an admin keeps (A08, amendment of 10 Dec 2026).
+const PENDING_WELCOME_MAX_ENTRIES: usize = 256;
+/// The most staged Welcome bytes an admin keeps.
+const PENDING_WELCOME_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The staged Welcomes to evict, oldest staged first, so that one more of
+/// `incoming_len` bytes fits [`PENDING_WELCOME_MAX_ENTRIES`] and
+/// [`PENDING_WELCOME_MAX_BYTES`]. A restaging of `incoming_id` replaces its
+/// own entry and is not counted twice.
+fn pending_welcome_evictions(
+    welcomes: &HashMap<String, PendingWelcome>,
+    incoming_id: &str,
+    incoming_len: usize,
+) -> Vec<String> {
+    let mut kept: Vec<(&String, &PendingWelcome)> = welcomes
+        .iter()
+        .filter(|(id, _)| id.as_str() != incoming_id)
+        .collect();
+    kept.sort_by_key(|(id, pending)| (pending.created_at, (*id).clone()));
+    let mut entries = kept.len();
+    let mut bytes: usize = kept.iter().map(|(_, pending)| pending.bytes.len()).sum();
+    let mut evicted = Vec::new();
+    for (id, pending) in kept {
+        if entries < PENDING_WELCOME_MAX_ENTRIES
+            && bytes.saturating_add(incoming_len) <= PENDING_WELCOME_MAX_BYTES
+        {
+            break;
+        }
+        entries -= 1;
+        bytes = bytes.saturating_sub(pending.bytes.len());
+        evicted.push(id.clone());
+    }
+    evicted
+}
+
+/// The catch-up window a staged Welcome must still be inside: the epochs
+/// the TreeKEM catch-up log can bridge from its install.
+const WELCOME_RETAINED_EPOCH_WINDOW: u64 = TREEKEM_EVENT_LOG_PER_GROUP_CAP as u64;
+
+/// The typed refusal of a staged Welcome whose epoch has left the retained
+/// catch-up window.
+const WELCOME_STALE_EPOCH: &str = "welcome_stale_epoch";
+
+/// A Welcome that installs `welcome_epoch` is stale once the group is more
+/// than [`WELCOME_RETAINED_EPOCH_WINDOW`] epochs past it: the joiner could
+/// not catch up from it.
+fn welcome_epoch_is_stale(welcome_epoch: u64, current_epoch: u64) -> bool {
+    current_epoch.saturating_sub(welcome_epoch) > WELCOME_RETAINED_EPOCH_WINDOW
+}
+
+/// The send config of the joiner-to-admin Welcome legs (`FetchRequest`,
+/// `ChunkAck`). The gossip inbox stays preferred: a Welcome fetch races
+/// the very connection establishment that raw delivery depends on. The
+/// admin-to-joiner frames never use it ([`send_join_artifact`]).
+fn joiner_welcome_leg_send_config() -> x0x::dm::DmSendConfig {
+    x0x::dm::DmSendConfig {
+        prefer_raw_quic_if_connected: false,
+        ..direct_message_send_config()
     }
 }
 
@@ -56643,7 +57074,7 @@ async fn send_welcome_blob_message(
     let payload = welcome_blob_payload(msg)?;
     state
         .agent
-        .send_direct_with_config(agent_id, payload, welcome_blob_send_config(msg))
+        .send_direct_with_config(agent_id, payload, joiner_welcome_leg_send_config())
         .await
         .map_err(|e| e.to_string())
 }
@@ -56692,7 +57123,7 @@ async fn send_welcome_fetch_request(
     }
     let error = match state
         .agent
-        .send_direct_with_config(agent_id, payload, welcome_blob_send_config(request))
+        .send_direct_with_config(agent_id, payload, joiner_welcome_leg_send_config())
         .await
     {
         Ok(_) => return Ok(()),
@@ -56960,7 +57391,7 @@ where
         Some(Err(_)) => return Err("TreeKEM Welcome waiter dropped".to_string()),
         None => {
             cleanup_welcome_fetch_state(state, &welcome_ref.welcome_id).await;
-            return Err("timed out waiting for TreeKEM Welcome blob".to_string());
+            return Err(WELCOME_FETCH_TIMED_OUT.to_string());
         }
     };
     if received.len() as u64 != welcome_ref.byte_len {
@@ -57227,9 +57658,17 @@ async fn handle_welcome_fetch_request(
                     kind,
                     admission,
                     deadline,
+                    JoinArtifactDelivery::PinnedThenAdmittedInbox,
                 )
                 .await;
-                welcome_frame_delivered(&state, outcome)
+                let outcome = welcome_frame_delivered(&state, outcome);
+                if kind == "welcome_complete" && outcome.is_ok() {
+                    if let Some(pending) = state.pending_welcomes.write().await.get_mut(welcome_id)
+                    {
+                        pending.complete_sent = true;
+                    }
+                }
+                outcome
             }
         },
     )
@@ -58265,6 +58704,7 @@ pub(in crate::server) mod tests {
     mod issue646_base_roster_fetch;
     mod issue821_read_auth;
     mod issue877_error_body_session;
+    mod join_artifact_inbox_fallback;
     mod join_pending_no_eligible_admin_2135;
     mod join_pending_notice_1575;
     mod join_pending_notice_limiter_1575;
@@ -59659,6 +60099,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // Execute the PRODUCTION refire (stored-bytes branch) — with
@@ -60162,6 +60603,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             let _poll_window = set_join_poll_window_override(&group, "a7", 120);
@@ -61522,6 +61964,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // AUTHORITY-side caches that must survive.
@@ -61547,6 +61990,8 @@ pub(in crate::server) mod tests {
                     joiner_agent: member.clone(),
                     bytes: vec![1, 2, 3],
                     created_at: std::time::Instant::now(),
+                    epoch: 0,
+                    complete_sent: false,
                 },
             );
             // A listener registered with a NEWER token than the finalize's
@@ -61699,6 +62144,7 @@ pub(in crate::server) mod tests {
                         tasks: vec![task],
                         listener_token: token,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             let finalize_arc = group_membership_lock_for_known_group(&state, &group)
@@ -62123,6 +62569,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // A VALID receipt for the live attempt, signed by the
@@ -62228,6 +62675,7 @@ pub(in crate::server) mod tests {
                             tasks: Vec::new(),
                             listener_token: None,
                             held_pending_notice: None,
+                            artifact_failure: None,
                         },
                     );
             };
@@ -62465,6 +62913,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
         }
@@ -73714,6 +74163,8 @@ pub(in crate::server) mod tests {
             joiner_agent: hex::encode(joiner_id.as_bytes()),
             bytes: bytes.clone(),
             created_at: Instant::now(),
+            epoch: 0,
+            complete_sent: false,
         };
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -73844,6 +74295,8 @@ pub(in crate::server) mod tests {
             joiner_agent: hex::encode(joiner_id.as_bytes()),
             bytes: bytes.clone(),
             created_at: Instant::now(),
+            epoch: 0,
+            complete_sent: false,
         };
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -74009,6 +74462,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: hex::encode(joiner_id.as_bytes()),
                 bytes,
                 created_at: Instant::now(),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         // Hold the real stream just after ACK-slot registration. This gives
@@ -74120,6 +74575,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: hex::encode(joiner_id.as_bytes()),
                 bytes,
                 created_at: Instant::now() - PENDING_WELCOME_TTL - Duration::from_secs(1),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         let active = Arc::new(AtomicBool::new(false));
@@ -74279,7 +74736,7 @@ pub(in crate::server) mod tests {
         .await;
         assert!(matches!(
             result,
-            Err(ref error) if error == "timed out waiting for TreeKEM Welcome blob"
+            Err(ref error) if error == WELCOME_FETCH_TIMED_OUT
         ));
         let sent = sent_at.lock().await;
         assert_eq!(sent.len(), 2);
@@ -74358,6 +74815,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: joiner_id.clone(),
                 bytes: bytes.clone(),
                 created_at: Instant::now() - PENDING_WELCOME_TTL - Duration::from_secs(1),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         let active = Arc::new(AtomicBool::new(false));
@@ -74377,7 +74836,7 @@ pub(in crate::server) mod tests {
         tokio::task::yield_now().await;
         assert!(active.load(Ordering::SeqCst));
 
-        let staged = stage_treekem_welcome(&owner, &group_id, &joiner_id, bytes).await;
+        let staged = stage_treekem_welcome(&owner, &group_id, &joiner_id, bytes, 0).await;
         assert_eq!(staged.welcome_id, welcome_id);
         assert!(!active.load(Ordering::SeqCst));
         assert!(!owner
@@ -74390,31 +74849,10 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
-    fn welcome_blob_control_messages_keep_gossip_fallback() {
-        let fetch = WelcomeBlobMessage::FetchRequest {
-            group_id: "aa".repeat(32),
-            welcome_id: "bb".repeat(32),
-            resume_from_sequence: None,
-        };
-        let fetch_config = welcome_blob_send_config(&fetch);
-        assert!(!fetch_config.prefer_raw_quic_if_connected);
-        assert!(!fetch_config.stop_fallback_on_raw_error);
-
-        let chunk = WelcomeBlobMessage::Chunk {
-            welcome_id: "bb".repeat(32),
-            sequence: 0,
-            data: "Yw==".to_string(),
-        };
-        let chunk_config = welcome_blob_send_config(&chunk);
-        assert!(chunk_config.prefer_raw_quic_if_connected);
-        // Welcome-blob chunks reuse `file_transfer_send_config()`, which keeps
-        // capability-aware gossip fallback enabled (`stop_fallback_on_raw_error
-        // == false`) — matching this test's intent ("keep gossip fallback").
-        // Issue #110 Phase 1: this assertion was inverted and the test never ran
-        // (binary `#[cfg(test)]` mods are skipped by nextest); moving the module
-        // into the library activated it and exposed the contradiction. Corrected
-        // to reflect the unchanged production behavior; the move itself is verbatim.
-        assert!(!chunk_config.stop_fallback_on_raw_error);
+    fn joiner_welcome_legs_keep_gossip_fallback() {
+        let config = joiner_welcome_leg_send_config();
+        assert!(!config.prefer_raw_quic_if_connected);
+        assert!(!config.stop_fallback_on_raw_error);
     }
 
     #[test]

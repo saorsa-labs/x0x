@@ -19767,6 +19767,7 @@ mod tests {
                     tasks: Vec::new(),
                     listener_token: None,
                     held_pending_notice: None,
+                    artifact_failure: None,
                 },
             );
     }
