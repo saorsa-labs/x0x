@@ -25,6 +25,22 @@ pub struct DaemonClient {
     instance_dir: Option<std::path::PathBuf>,
 }
 
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Longer than the daemon's whole default send budget (about 55 s: the 24 s
+/// gossip ACK window plus publish and raw-QUIC stages), so the CLI receives
+/// the daemon's 504 body instead of timing out first.
+const DIRECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn post_timeout(path: &str) -> Duration {
+    let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
+    if endpoint == "/direct/send" {
+        DIRECT_SEND_TIMEOUT
+    } else {
+        DEFAULT_REQUEST_TIMEOUT
+    }
+}
+
 /// Read the daemon's bearer token from its effective data directory.
 pub fn read_api_token_in(data_dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(data_dir.join("api-token"))
@@ -92,7 +108,7 @@ impl DaemonClient {
 
         let client = build_http_client(
             &base_url,
-            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+            reqwest::Client::builder().timeout(DEFAULT_REQUEST_TIMEOUT),
         )
         .context("failed to create HTTP client")?;
 
@@ -313,14 +329,19 @@ impl DaemonClient {
             return self.emit_dump("POST", path, Some(value));
         }
         let resp = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
-            .json(body)
+            .post_request(path, body)
             .send()
             .await
             .context("request failed")?;
         self.handle_response(resp).await
+    }
+
+    fn post_request<T: Serialize + ?Sized>(&self, path: &str, body: &T) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}{}", self.base_url, path))
+            .headers(self.auth_headers())
+            .timeout(post_timeout(path))
+            .json(body)
     }
 
     /// Send a POST request with no body.
@@ -704,7 +725,8 @@ fn error_from_body(status: reqwest::StatusCode, body: &serde_json::Value) -> any
         rendered.push_str("\n  outcome: ack_unknown (the message may still have been delivered)");
         match body.get("logical_id").and_then(|l| l.as_str()) {
             Some(logical_id) => rendered.push_str(&format!(
-                "\n  check with: x0x direct receipt {logical_id} <agent_id>"
+                "\n  check with: x0x direct receipt {logical_id} <agent_id>\
+                 \n  retry:      re-run with --logical-id {logical_id} to avoid a duplicate"
             )),
             None => rendered.push_str(
                 "\n  no --logical-id was sent, so x0x direct receipt cannot check this send",
@@ -931,7 +953,8 @@ mod tests {
             "timeout (HTTP 504, reason: ack_timeout)\n  \
              detail: timed out after 1 retries over 24s\n  \
              outcome: ack_unknown (the message may still have been delivered)\n  \
-             check with: x0x direct receipt order-42 <agent_id>"
+             check with: x0x direct receipt order-42 <agent_id>\n  \
+             retry:      re-run with --logical-id order-42 to avoid a duplicate"
         );
     }
 
@@ -998,6 +1021,38 @@ mod tests {
             rendered.contains("check with: x0x direct receipt order-42 <agent_id>"),
             "{rendered}"
         );
+    }
+
+    /// #2376: a durable send outlives the 30 s client default; only
+    /// `POST /direct/send` gets the longer timeout.
+    #[test]
+    fn issue2376_direct_send_post_uses_its_own_timeout() {
+        let client = DaemonClient {
+            client: reqwest::Client::builder()
+                .timeout(DEFAULT_REQUEST_TIMEOUT)
+                .build()
+                .expect("client"),
+            base_url: "http://127.0.0.1:1".into(),
+            format: OutputFormat::Json,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        for (path, expected) in [
+            ("/direct/send", Duration::from_secs(90)),
+            ("/direct/send?x=1", Duration::from_secs(90)),
+            ("/direct/send/", Duration::from_secs(30)),
+            ("/direct/sendx", Duration::from_secs(30)),
+            ("/agents/connect", Duration::from_secs(30)),
+            ("/groups", Duration::from_secs(30)),
+        ] {
+            let request = client
+                .post_request(path, &serde_json::json!({}))
+                .build()
+                .expect("request");
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(request.timeout().copied(), Some(expected), "{path}");
+        }
     }
 
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.

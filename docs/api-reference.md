@@ -2063,6 +2063,14 @@ to upgrade the peer*; `idempotency_conflict` means *these bytes will never be
 accepted under this id*. Before v0.38.0 the conflict case was reported as
 `recipient_ack_semantics_unavailable`, which sent clients down the wrong branch.
 
+**CLI send timeout (#2376, #2378).** `x0x direct send` waits up to 90 s for
+`POST /direct/send`, which is longer than the daemon's send budget, so it
+prints the daemon's 504 instead of a client timeout. Other CLI requests keep
+the 30 s limit. When a 504 has `outcome: "ack_unknown"` and a `logical_id`
+(the daemon generates one for durable sends since #2378), the CLI also prints
+a hint to re-run with `--logical-id <logical_id>` to prevent a duplicate. The
+`detail` and receipt lines come from #2392.
+
 **Rollout note.** Because the default flipped to durable, clients that
 previously got `200` from a 0.37.x peer will now get
 `409 recipient_ack_semantics_unavailable` until that peer upgrades. This is
