@@ -123,7 +123,7 @@ The harness lives in `~/x0x-ci/` and is mirrored in the repo under
 `scripts/train/` (README there); run the repo copies:
 
 - `ci-local.sh <ref|PR|sha>` runs the five required checks: Format, Clippy,
-  Documentation and the linux-x64-gnu zigbuild natively on studio1, and the
+  Documentation and the linux-x64-gnu zigbuild natively on studio1 (a Mac host), and the
   Test Suite inside the VM.
 - One run at a time: the `~/x0x-ci/.run.lock.d` mkdir lock. Train scripts
   wait while it exists.
