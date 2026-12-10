@@ -42,23 +42,6 @@ const CONTROL_BLOB_TYPE_TAGS: &[&str] = &[
     "control_blob_release",
 ];
 
-/// JSON `"type"` tag values for `WelcomeBlobMessage` and `JoinResultMessage`.
-const GROUP_JOIN_TYPE_TAGS: &[&str] = &[
-    "fetch_request",
-    "offer",
-    "chunk",
-    "chunk_ack",
-    "complete",
-    "result",
-    "refused",
-    "pending",
-    "base_roster_fetch",
-    "base_roster",
-    "base_roster_chunk",
-    "base_roster_unavailable",
-    "open_join_request",
-];
-
 /// JSON `"type"` tag values recorded as the durable record of a transfer.
 const DURABLE_FILE_TAGS: &[&str] = &["file-offer", "file-accept", "file-reject", "file-complete"];
 
@@ -118,8 +101,44 @@ struct Probe {
     type_tag: Option<serde_json::Value>,
     message_type: Option<serde_json::Value>,
     event: Option<serde_json::Value>,
+    group_id: Option<serde_json::Value>,
+    welcome_id: Option<serde_json::Value>,
+    receipt: Option<serde_json::Value>,
+    notice: Option<serde_json::Value>,
     schema: Option<serde_json::Value>,
     version: Option<serde_json::Value>,
+}
+
+fn is_str_field(val: &Option<serde_json::Value>) -> bool {
+    val.as_ref().and_then(serde_json::Value::as_str).is_some()
+}
+
+fn object_has_str_field(val: &Option<serde_json::Value>, key: &str) -> bool {
+    val.as_ref()
+        .and_then(serde_json::Value::as_object)
+        .and_then(|obj| obj.get(key))
+        .and_then(serde_json::Value::as_str)
+        .is_some()
+}
+
+fn is_group_join_frame(probe: &Probe, tag: &str) -> bool {
+    match tag {
+        "offer" => is_str_field(&probe.group_id) && is_str_field(&probe.welcome_id),
+        "chunk" | "chunk_ack" | "complete" => is_str_field(&probe.welcome_id),
+        "result" => {
+            object_has_str_field(&probe.event, "event")
+                && object_has_str_field(&probe.event, "group_id")
+        }
+        "refused" => object_has_str_field(&probe.receipt, "group_id"),
+        "pending" => object_has_str_field(&probe.notice, "group_id"),
+        "fetch_request"
+        | "base_roster_fetch"
+        | "base_roster"
+        | "base_roster_chunk"
+        | "base_roster_unavailable"
+        | "open_join_request" => is_str_field(&probe.group_id),
+        _ => false,
+    }
 }
 
 fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadClass) {
@@ -233,7 +252,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
                         DmPayloadClass::Ephemeral,
                     );
                 }
-                if GROUP_JOIN_TYPE_TAGS.contains(&tag) {
+                if is_group_join_frame(&probe, tag) {
                     return (
                         DmContentClassification::protocol("protocol/group_join"),
                         DmPayloadClass::Ephemeral,
@@ -264,15 +283,11 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
                     );
                 }
             }
-            // Named-group metadata events are tagged `"event": "<kind>"`
-            // (serde tag on `NamedGroupMetadataEvent`); their durable effect
-            // lives in the group state chain.
-            if probe
-                .event
-                .as_ref()
-                .and_then(serde_json::Value::as_str)
-                .is_some()
-            {
+            // Named-group metadata events carry both `"event": "<kind>"` and
+            // `"group_id": "<id>"` on every `NamedGroupMetadataEvent` variant;
+            // requiring `group_id` keeps generic app JSON like
+            // `{"event":"typing"}` as user chat.
+            if is_str_field(&probe.event) && is_str_field(&probe.group_id) {
                 return (
                     DmContentClassification::protocol("protocol/group_meta"),
                     DmPayloadClass::Ephemeral,
@@ -398,16 +413,30 @@ mod tests {
                 DmContentClassification::protocol("protocol/control_blob"),
             );
         }
-        for tag in GROUP_JOIN_TYPE_TAGS {
-            let payload = format!("{{\"type\":\"{tag}\",\"x\":1}}");
+        for payload in [
+            r#"{"type":"fetch_request","group_id":"g","member_agent_id":"m"}"#,
+            r#"{"type":"offer","group_id":"g","welcome_id":"w","byte_len":1,"chunk_size":1,"total_chunks":1,"blake3_hex":"00"}"#,
+            r#"{"type":"chunk","welcome_id":"w","sequence":0,"data":"AAAA"}"#,
+            r#"{"type":"chunk_ack","welcome_id":"w","sequence":0}"#,
+            r#"{"type":"complete","welcome_id":"w"}"#,
+            r#"{"type":"result","event":{"event":"member_added","group_id":"g","revision":1}}"#,
+            r#"{"type":"refused","receipt":{"group_id":"g"}}"#,
+            r#"{"type":"pending","notice":{"group_id":"g"}}"#,
+            r#"{"type":"base_roster_fetch","group_id":"g","member_agent_id":"m","roster_root":"r","secret_hash":"s"}"#,
+            r#"{"type":"base_roster","group_id":"g","roster_root":"r","roster":{}}"#,
+            r#"{"type":"base_roster_chunk","group_id":"g","roster_root":"r","chunk_index":0,"total_chunks":1,"entries":{}}"#,
+            r#"{"type":"base_roster_unavailable","group_id":"g","roster_root":"r"}"#,
+            r#"{"type":"open_join_request","group_id":"g","member_agent_id":"m"}"#,
+        ] {
             assert_eq!(
                 classify_dm_payload(payload.as_bytes()),
                 DmPayloadClass::Ephemeral,
-                "tag {tag} must be ephemeral"
+                "payload {payload} must be ephemeral"
             );
             assert_eq!(
                 classify_dm_content(payload.as_bytes()),
                 DmContentClassification::protocol("protocol/group_join"),
+                "payload {payload} must be protocol/group_join"
             );
         }
         for tag in DURABLE_FILE_TAGS {
@@ -634,6 +663,33 @@ mod tests {
             classify_dm_content(br#"{"note":"plain json chat","version":"1.0"}"#),
             DmContentClassification::user("chat")
         );
+    }
+
+    #[test]
+    fn generic_app_json_tags_stay_chat() {
+        for payload in [
+            r#"{"type":"offer","sdp":"x"}"#,
+            r#"{"type":"chunk","data":"abc"}"#,
+            r#"{"type":"chunk_ack","seq":0}"#,
+            r#"{"type":"complete","ok":true}"#,
+            r#"{"type":"result","ok":true}"#,
+            r#"{"type":"pending","status":"waiting"}"#,
+            r#"{"type":"refused","reason":"busy"}"#,
+            r#"{"type":"fetch_request","item":"doc"}"#,
+            r#"{"event":"typing"}"#,
+            r#"{"event":"typing","user":"alice"}"#,
+        ] {
+            assert_eq!(
+                classify_dm_payload(payload.as_bytes()),
+                DmPayloadClass::Durable("application/json"),
+                "generic app JSON {payload} must remain durable"
+            );
+            assert_eq!(
+                classify_dm_content(payload.as_bytes()),
+                DmContentClassification::user("chat"),
+                "generic app JSON {payload} must stay chat"
+            );
+        }
     }
 
     #[test]
