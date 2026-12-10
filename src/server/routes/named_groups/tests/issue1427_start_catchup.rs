@@ -211,26 +211,58 @@ async fn issue1427_join_ended_before_registration_still_skips_when_unobserved() 
 }
 
 #[tokio::test(start_paused = true)]
-async fn issue2368_unobserved_epoch_ahead_returns_immediately_and_observed_still_runs() -> Result<()>
-{
+async fn issue1427_group_skipped_at_start_sends_page_request_when_observed_ahead() -> Result<()> {
     let (state, _dir, key) = treekem_member_state().await?;
-    request_treekem_catchup_for_epoch_ahead(&state, &key, 1, false).await;
+    write_last_up(&state, Duration::from_secs(600)).await?;
+    let record = treekem_catchup_pending_path(&state);
+
+    let start = tokio::spawn(run_treekem_start_catchup(Arc::clone(&state)));
+    settle(
+        "unobserved start skips and clears outage record",
+        async || {
+            last_up_age(&state).is_some_and(|age| age < Duration::from_secs(60))
+                && !pending(&state, &key)
+                && !record.exists()
+        },
+    )
+    .await?;
     assert!(
         !task_registered(&state, &key).await,
-        "#2368: observed=false must not register a catch-up target"
+        "skipped start must not register a catch-up target"
+    );
+    assert!(
+        state
+            .named_group_test_recorders
+            .catchup_page_sends
+            .lock()
+            .expect("lock sends")
+            .is_empty(),
+        "skipped start must not send any catch-up page request"
     );
 
-    let task = tokio::spawn({
-        let state = Arc::clone(&state);
-        let key = key.clone();
-        async move {
-            request_treekem_catchup_for_epoch_ahead(&state, &key, 1, true).await;
-        }
-    });
-    settle("observed=true registers epoch-ahead target", async || {
-        task_registered(&state, &key).await
-    })
+    // Later group traffic observes epoch 1 (> local 0): spawn the observed
+    // epoch-ahead catch-up path and verify it registers a target and sends a
+    // page request using the raw-QUIC-only catch-up config.
+    state
+        .named_group_test_recorders
+        .catchup_page_force_ok
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    spawn_treekem_epoch_ahead_catchup(&state, &key, 1);
+
+    settle(
+        "observed epoch-ahead registers target and sends page request",
+        async || {
+            task_registered(&state, &key).await
+                && !state
+                    .named_group_test_recorders
+                    .catchup_page_sends
+                    .lock()
+                    .expect("lock sends")
+                    .is_empty()
+        },
+    )
     .await?;
+
     let target = state
         .treekem_epoch_ahead_targets
         .lock()
@@ -238,8 +270,25 @@ async fn issue2368_unobserved_epoch_ahead_returns_immediately_and_observed_still
         .get(&key)
         .copied()
         .context("observed target registered")?;
-    assert!(target.is_head_evidence(0));
-    task.abort();
+    assert!(
+        target.is_head_evidence(0),
+        "observed epoch-ahead target must count as head evidence"
+    );
+
+    let sends = state
+        .named_group_test_recorders
+        .catchup_page_sends
+        .lock()
+        .expect("lock sends")
+        .clone();
+    assert!(
+        sends.iter().any(|(gid, peer_hex, stop_fallback)| {
+            gid == &key && peer_hex == &hex::encode(PEER.as_bytes()) && *stop_fallback
+        }),
+        "page request must target PEER with treekem_catchup_send_config (stop_fallback_on_raw_error=true), got: {sends:?}"
+    );
+
+    start.abort();
     Ok(())
 }
 
