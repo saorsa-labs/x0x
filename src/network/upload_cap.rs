@@ -55,6 +55,12 @@ pub(crate) fn decode_pubsub_message_header(
 /// Default upload cap on Leaf nodes, in megabits per second.
 pub const DEFAULT_LEAF_MAX_UPLOAD_MBPS: f64 = 3.0;
 
+/// Default shared per-site upload cap for Leaf daemons, in megabits per second.
+pub const DEFAULT_SITE_MAX_UPLOAD_MBPS: f64 = 8.0;
+
+/// Per-node floor when dividing [`DEFAULT_SITE_MAX_UPLOAD_MBPS`] across co-located peers.
+pub const SITE_UPLOAD_FLOOR_MBPS: f64 = 1.0;
+
 /// Minimum positive value for `[network] max_upload_mbps` (10 kbps) so a
 /// single frame never wedges `HoldBack` for hours; `0.0` disables the cap.
 pub const MIN_CONFIGURABLE_UPLOAD_MBPS: f64 = 0.01;
@@ -167,6 +173,46 @@ pub fn validate_max_upload_mbps(explicit: Option<f64>) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate an explicit `[network] site_max_upload_mbps` value.
+///
+/// # Errors
+/// Returns a human-readable error if the value is non-finite, negative,
+/// below [`MIN_CONFIGURABLE_UPLOAD_MBPS`], or exceeds
+/// [`MAX_CONFIGURABLE_UPLOAD_MBPS`].
+pub fn validate_site_max_upload_mbps(explicit: Option<f64>) -> Result<(), String> {
+    let Some(mbps) = explicit else {
+        return Ok(());
+    };
+    if !mbps.is_finite() || mbps < 0.0 {
+        return Err(format!(
+            "config key `site_max_upload_mbps` under `[network]` must be a finite number >= 0.0 (got {mbps})"
+        ));
+    }
+    if mbps > 0.0 && mbps < MIN_CONFIGURABLE_UPLOAD_MBPS {
+        return Err(format!(
+            "config key `site_max_upload_mbps` under `[network]` must be 0.0 (off) or >= {MIN_CONFIGURABLE_UPLOAD_MBPS} (got {mbps})"
+        ));
+    }
+    if mbps > MAX_CONFIGURABLE_UPLOAD_MBPS {
+        return Err(format!(
+            "config key `site_max_upload_mbps` under `[network]` must be <= {MAX_CONFIGURABLE_UPLOAD_MBPS} (got {mbps})"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `[network] site_max_upload_mbps`: `None` defaults to
+/// [`DEFAULT_SITE_MAX_UPLOAD_MBPS`] (`8.0`), `Some(0.0)` disables (`None`),
+/// and positive finite values pass through clamped to [`MAX_CONFIGURABLE_UPLOAD_MBPS`].
+#[must_use]
+pub fn resolve_site_max_upload_mbps(explicit: Option<f64>) -> Option<f64> {
+    match explicit {
+        None => Some(DEFAULT_SITE_MAX_UPLOAD_MBPS),
+        Some(v) if v.is_finite() && v > 0.0 => Some(v.min(MAX_CONFIGURABLE_UPLOAD_MBPS)),
+        Some(_) => None,
+    }
+}
+
 /// Resolve the effective upload cap in Mbps for a daemon participation mode.
 ///
 /// - `Some(0.0)` disables the cap (measure only) on any mode.
@@ -274,6 +320,12 @@ pub struct UploadCapStatus {
     pub enabled: bool,
     pub max_upload_mbps: Option<f64>,
     pub cap_bytes_per_sec: u64,
+    #[serde(default)]
+    pub site_max_upload_mbps: Option<f64>,
+    #[serde(default)]
+    pub site_peer_count: usize,
+    #[serde(default)]
+    pub site_cap_active: bool,
     pub forwarded_gossip_degraded: bool,
     pub sent_bytes: UploadClassBytes,
     pub rate_bytes_per_sec_60s: UploadClassRates,
@@ -285,19 +337,68 @@ pub struct UploadCapStatus {
     pub fault: Option<UploadCapFault>,
 }
 
+fn normalize_cap_params(max_upload_mbps: Option<f64>) -> (Option<f64>, Option<u64>, u64) {
+    let effective_mbps = max_upload_mbps
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|v| v.min(MAX_CONFIGURABLE_UPLOAD_MBPS));
+    let cap_bytes_per_sec = effective_mbps.map(mbps_to_bytes_per_sec);
+    let burst_bytes = cap_bytes_per_sec.map_or(MIN_BURST_BYTES, |r| r.max(MIN_BURST_BYTES));
+    (effective_mbps, cap_bytes_per_sec, burst_bytes)
+}
+
 #[derive(Debug)]
 struct BucketState {
+    max_upload_mbps: Option<f64>,
+    cap_bytes_per_sec: Option<u64>,
+    burst_bytes: u64,
     tokens: f64,
     last_refill: Instant,
     degraded: bool,
+    site_max_upload_mbps: Option<f64>,
+    site_peer_count: usize,
+    site_cap_active: bool,
 }
 
 impl BucketState {
-    fn new(burst_bytes: u64, now: Instant) -> Self {
+    fn new(max_upload_mbps: Option<f64>, now: Instant) -> Self {
+        let (effective_mbps, cap_bytes_per_sec, burst_bytes) =
+            normalize_cap_params(max_upload_mbps);
         Self {
+            max_upload_mbps: effective_mbps,
+            cap_bytes_per_sec,
+            burst_bytes,
             tokens: burst_bytes as f64,
             last_refill: now,
             degraded: false,
+            site_max_upload_mbps: None,
+            site_peer_count: 0,
+            site_cap_active: false,
+        }
+    }
+
+    fn update_limits(&mut self, now: Instant, max_upload_mbps: Option<f64>) {
+        if let Some(prev_rate) = self.cap_bytes_per_sec {
+            self.refill(now, prev_rate, self.burst_bytes);
+        } else {
+            self.last_refill = now;
+        }
+        let (effective_mbps, cap_bytes_per_sec, burst_bytes) =
+            normalize_cap_params(max_upload_mbps);
+        let was_disabled = self.cap_bytes_per_sec.is_none();
+        self.max_upload_mbps = effective_mbps;
+        self.cap_bytes_per_sec = cap_bytes_per_sec;
+        self.burst_bytes = burst_bytes;
+        if cap_bytes_per_sec.is_none() {
+            self.tokens = burst_bytes as f64;
+            self.degraded = false;
+        } else {
+            if was_disabled {
+                self.tokens = burst_bytes as f64;
+            } else {
+                let floor = -(burst_bytes as f64 * MAX_DEBT_BURST_MULTIPLIER);
+                self.tokens = self.tokens.clamp(floor, burst_bytes as f64);
+            }
+            self.update_degraded(burst_bytes);
         }
     }
 
@@ -539,9 +640,7 @@ impl LocalPublishClasses {
 /// Shared upload-cap governor owned by [`crate::network::NetworkNode`].
 #[derive(Debug)]
 pub struct UploadCap {
-    max_upload_mbps: Option<f64>,
-    cap_bytes_per_sec: Option<u64>,
-    burst_bytes: u64,
+    cap_bytes_per_sec_fast: AtomicU64,
     bucket: Mutex<BucketState>,
     degraded_flag: AtomicBool,
     sent_bytes: [AtomicU64; CLASS_COUNT],
@@ -560,11 +659,8 @@ impl UploadCap {
     /// Build a governor for `max_upload_mbps` (`None` or `<= 0.0` = measure only).
     #[must_use]
     pub fn new(max_upload_mbps: Option<f64>) -> Arc<Self> {
-        let effective_mbps = max_upload_mbps
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .map(|v| v.min(MAX_CONFIGURABLE_UPLOAD_MBPS));
-        let cap_bytes_per_sec = effective_mbps.map(mbps_to_bytes_per_sec);
-        let burst_bytes = cap_bytes_per_sec.map_or(MIN_BURST_BYTES, |r| r.max(MIN_BURST_BYTES));
+        let bucket = BucketState::new(max_upload_mbps, Instant::now());
+        let cap_fast = bucket.cap_bytes_per_sec.unwrap_or(0);
 
         let mut never_wait_topics = HashSet::new();
         for topic in [
@@ -576,10 +672,8 @@ impl UploadCap {
         }
 
         Arc::new(Self {
-            max_upload_mbps: effective_mbps,
-            cap_bytes_per_sec,
-            burst_bytes,
-            bucket: Mutex::new(BucketState::new(burst_bytes, Instant::now())),
+            cap_bytes_per_sec_fast: AtomicU64::new(cap_fast),
+            bucket: Mutex::new(bucket),
             degraded_flag: AtomicBool::new(false),
             sent_bytes: std::array::from_fn(|_| AtomicU64::new(0)),
             brief_wait_events: AtomicU64::new(0),
@@ -601,7 +695,43 @@ impl UploadCap {
     }
 
     fn active_cap(&self) -> Option<u64> {
-        self.cap_bytes_per_sec
+        match self.cap_bytes_per_sec_fast.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v),
+        }
+    }
+
+    /// Live-update the effective upload cap in Mbps (`None` or `<= 0.0` = measure only).
+    pub fn set_effective_mbps(&self, max_upload_mbps: Option<f64>) {
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bucket.update_limits(Instant::now(), max_upload_mbps);
+        self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
+        self.cap_bytes_per_sec_fast
+            .store(bucket.cap_bytes_per_sec.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Atomically update the live effective cap together with per-site budget status fields.
+    pub fn apply_site_budget(
+        &self,
+        effective_mbps: Option<f64>,
+        site_max_upload_mbps: Option<f64>,
+        site_peer_count: usize,
+        site_cap_active: bool,
+    ) {
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        bucket.update_limits(Instant::now(), effective_mbps);
+        bucket.site_max_upload_mbps = site_max_upload_mbps;
+        bucket.site_peer_count = site_peer_count;
+        bucket.site_cap_active = site_cap_active;
+        self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
+        self.cap_bytes_per_sec_fast
+            .store(bucket.cap_bytes_per_sec.unwrap_or(0), Ordering::Release);
     }
 
     /// Whether enforcement is active.
@@ -726,14 +856,14 @@ impl UploadCap {
     ///
     /// Must be called outside transport locks so awaiting never blocks shutdown.
     pub async fn acquire(self: &Arc<Self>, class: UploadClass, bytes: u64) -> UploadReservation {
-        let Some(rate_bps) = self.active_cap() else {
+        if self.active_cap().is_none() {
             return UploadReservation {
                 cap: Arc::clone(self),
                 class,
                 reserved_bytes: 0,
                 committed: false,
             };
-        };
+        }
 
         match class {
             UploadClass::NeverWait | UploadClass::ForwardedGossip => UploadReservation {
@@ -743,14 +873,14 @@ impl UploadCap {
                 committed: false,
             },
             UploadClass::BriefWait => {
-                let wait = self.reserve_or_brief_wait_duration(bytes, rate_bps);
+                let wait = self.reserve_or_brief_wait_duration(bytes);
                 if let Some(delay) = wait {
                     let wait_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
                     self.brief_wait_events.fetch_add(1, Ordering::Relaxed);
                     self.brief_wait_ms_total
                         .fetch_add(wait_ms, Ordering::Relaxed);
                     tokio::time::sleep(delay).await;
-                    self.debit_tokens(bytes, rate_bps);
+                    self.debit_tokens(bytes);
                 }
                 UploadReservation {
                     cap: Arc::clone(self),
@@ -763,7 +893,7 @@ impl UploadCap {
                 let mut waited_any = false;
                 let mut total_wait_ms = 0u64;
                 loop {
-                    match self.try_reserve_hold_back(bytes, rate_bps) {
+                    match self.try_reserve_hold_back(bytes) {
                         None => break,
                         Some(step) => {
                             waited_any = true;
@@ -792,14 +922,13 @@ impl UploadCap {
     /// Pace an own gossip publish without double-counting sent bytes (actual
     /// wire bytes are metered at the transport edge in `send_to_peer`).
     pub async fn pace_local_publish(&self, class: UploadClass, estimated_bytes: u64) {
-        let Some(rate_bps) = self.active_cap() else {
+        if self.active_cap().is_none() {
             return;
-        };
+        }
         match class {
             UploadClass::NeverWait | UploadClass::ForwardedGossip => {}
             UploadClass::BriefWait => {
-                let delay =
-                    self.peek_wait_duration(estimated_bytes, rate_bps, Some(BRIEF_WAIT_MAX));
+                let delay = self.peek_wait_duration(estimated_bytes, Some(BRIEF_WAIT_MAX));
                 if let Some(delay) = delay {
                     let wait_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
                     self.brief_wait_events.fetch_add(1, Ordering::Relaxed);
@@ -812,7 +941,7 @@ impl UploadCap {
                 let mut waited_any = false;
                 let mut total_wait_ms = 0u64;
                 while let Some(step) =
-                    self.peek_wait_duration(estimated_bytes, rate_bps, Some(HOLD_BACK_STEP_MAX))
+                    self.peek_wait_duration(estimated_bytes, Some(HOLD_BACK_STEP_MAX))
                 {
                     waited_any = true;
                     total_wait_ms = total_wait_ms
@@ -835,8 +964,8 @@ impl UploadCap {
             return;
         }
         self.sent_bytes[class as usize].fetch_add(bytes, Ordering::Relaxed);
-        if let Some(rate_bps) = self.active_cap() {
-            self.debit_tokens(bytes, rate_bps);
+        if self.active_cap().is_some() {
+            self.debit_tokens(bytes);
         }
     }
 
@@ -844,14 +973,19 @@ impl UploadCap {
     /// announce-only (`LazyForward`).
     #[must_use]
     pub fn should_degrade_forwarded_gossip(&self) -> bool {
-        let Some(rate_bps) = self.active_cap() else {
+        if self.active_cap().is_none() {
             return false;
-        };
+        }
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
+        let Some(rate_bps) = bucket.cap_bytes_per_sec else {
+            self.degraded_flag.store(false, Ordering::Relaxed);
+            return false;
+        };
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
         self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
         bucket.degraded
     }
@@ -864,45 +998,86 @@ impl UploadCap {
 
     /// Advance the 1 s rate and 60 s never-wait fault tracker.
     pub fn sample(&self, now: Instant) {
-        if let Some(rate_bps) = self.active_cap() {
+        let cap_bps = {
             let mut bucket = self
                 .bucket
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            bucket.refill(now, rate_bps, self.burst_bytes);
-            self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
-        }
+            if let Some(rate_bps) = bucket.cap_bytes_per_sec {
+                let burst = bucket.burst_bytes;
+                bucket.refill(now, rate_bps, burst);
+                self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
+            }
+            bucket.cap_bytes_per_sec
+        };
         let totals = self.load_totals();
         self.tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .sample(now, totals, self.active_cap());
+            .sample(now, totals, cap_bps);
     }
 
     /// Current sustained never-wait control fault, if active.
     #[must_use]
     pub fn fault(&self) -> Option<UploadCapFault> {
-        let cap_bps = self.active_cap().unwrap_or(0);
+        let (max_upload_mbps, cap_bps) = {
+            let bucket = self
+                .bucket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                bucket.max_upload_mbps,
+                bucket.cap_bytes_per_sec.unwrap_or(0),
+            )
+        };
         self.tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .fault(self.max_upload_mbps, cap_bps)
+            .fault(max_upload_mbps, cap_bps)
     }
 
     /// Read-only status snapshot for `GET /status` and `GET /diagnostics/gossip`.
     #[must_use]
     pub fn status(&self) -> UploadCapStatus {
         let totals = self.load_totals();
-        let cap_bps = self.active_cap().unwrap_or(0);
-        let degraded = self.should_degrade_forwarded_gossip();
+        let (
+            max_upload_mbps,
+            cap_bps,
+            degraded,
+            site_max_upload_mbps,
+            site_peer_count,
+            site_cap_active,
+        ) = {
+            let mut bucket = self
+                .bucket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(rate_bps) = bucket.cap_bytes_per_sec {
+                let burst = bucket.burst_bytes;
+                bucket.refill(Instant::now(), rate_bps, burst);
+                self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
+            }
+            (
+                bucket.max_upload_mbps,
+                bucket.cap_bytes_per_sec,
+                bucket.degraded,
+                bucket.site_max_upload_mbps,
+                bucket.site_peer_count,
+                bucket.site_cap_active,
+            )
+        };
+        let cap_bps_val = cap_bps.unwrap_or(0);
         let tracker = self
             .tracker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         UploadCapStatus {
-            enabled: self.active_cap().is_some(),
-            max_upload_mbps: self.max_upload_mbps,
-            cap_bytes_per_sec: cap_bps,
+            enabled: cap_bps.is_some(),
+            max_upload_mbps,
+            cap_bytes_per_sec: cap_bps_val,
+            site_max_upload_mbps,
+            site_peer_count,
+            site_cap_active,
             forwarded_gossip_degraded: degraded,
             sent_bytes: UploadClassBytes::from_counts(totals),
             rate_bytes_per_sec_60s: tracker.rates_60s,
@@ -913,7 +1088,7 @@ impl UploadCap {
                 .load(Ordering::Relaxed),
             hold_back_events: self.hold_back_events.load(Ordering::Relaxed),
             hold_back_ms_total: self.hold_back_ms_total.load(Ordering::Relaxed),
-            fault: tracker.fault(self.max_upload_mbps, cap_bps),
+            fault: tracker.fault(max_upload_mbps, cap_bps_val),
         }
     }
 
@@ -921,15 +1096,17 @@ impl UploadCap {
         std::array::from_fn(|i| self.sent_bytes[i].load(Ordering::Relaxed))
     }
 
-    fn reserve_or_brief_wait_duration(&self, bytes: u64, rate_bps: u64) -> Option<Duration> {
+    fn reserve_or_brief_wait_duration(&self, bytes: u64) -> Option<Duration> {
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
-        let needed = (bytes as f64).min(self.burst_bytes as f64);
+        let rate_bps = bucket.cap_bytes_per_sec?;
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
+        let needed = (bytes as f64).min(burst as f64);
         if bucket.tokens >= needed {
-            bucket.debit(bytes, self.burst_bytes);
+            bucket.debit(bytes, burst);
             self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
             return None;
         }
@@ -939,15 +1116,17 @@ impl UploadCap {
         Some(Duration::from_secs_f64(secs).max(Duration::from_millis(1)))
     }
 
-    fn try_reserve_hold_back(&self, bytes: u64, rate_bps: u64) -> Option<Duration> {
+    fn try_reserve_hold_back(&self, bytes: u64) -> Option<Duration> {
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
-        let needed = (bytes as f64).min(self.burst_bytes as f64);
+        let rate_bps = bucket.cap_bytes_per_sec?;
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
+        let needed = (bytes as f64).min(burst as f64);
         if bucket.tokens >= needed {
-            bucket.debit(bytes, self.burst_bytes);
+            bucket.debit(bytes, burst);
             self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
             return None;
         }
@@ -957,18 +1136,15 @@ impl UploadCap {
         Some(Duration::from_secs_f64(secs).max(Duration::from_millis(1)))
     }
 
-    fn peek_wait_duration(
-        &self,
-        bytes: u64,
-        rate_bps: u64,
-        max_wait: Option<Duration>,
-    ) -> Option<Duration> {
+    fn peek_wait_duration(&self, bytes: u64, max_wait: Option<Duration>) -> Option<Duration> {
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
-        let needed = (bytes as f64).min(self.burst_bytes as f64);
+        let rate_bps = bucket.cap_bytes_per_sec?;
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
+        let needed = (bytes as f64).min(burst as f64);
         if bucket.tokens >= needed {
             self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
             return None;
@@ -983,26 +1159,34 @@ impl UploadCap {
         Some(Duration::from_secs_f64(secs).max(Duration::from_millis(1)))
     }
 
-    fn debit_tokens(&self, bytes: u64, rate_bps: u64) {
+    fn debit_tokens(&self, bytes: u64) {
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
-        bucket.debit(bytes, self.burst_bytes);
+        let Some(rate_bps) = bucket.cap_bytes_per_sec else {
+            return;
+        };
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
+        bucket.debit(bytes, burst);
         self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
     }
 
     fn refund_tokens(&self, bytes: u64) {
-        let Some(rate_bps) = self.active_cap() else {
+        if self.active_cap().is_none() {
             return;
-        };
+        }
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
-        bucket.refund(bytes, self.burst_bytes);
+        let Some(rate_bps) = bucket.cap_bytes_per_sec else {
+            return;
+        };
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
+        bucket.refund(bytes, burst);
         self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
     }
 
@@ -1010,18 +1194,22 @@ impl UploadCap {
         if actual_bytes > 0 {
             self.sent_bytes[class as usize].fetch_add(actual_bytes, Ordering::Relaxed);
         }
-        let Some(rate_bps) = self.active_cap() else {
+        if self.active_cap().is_none() {
             return;
-        };
+        }
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.refill(Instant::now(), rate_bps, self.burst_bytes);
+        let Some(rate_bps) = bucket.cap_bytes_per_sec else {
+            return;
+        };
+        let burst = bucket.burst_bytes;
+        bucket.refill(Instant::now(), rate_bps, burst);
         if actual_bytes > reserved_bytes {
-            bucket.debit(actual_bytes - reserved_bytes, self.burst_bytes);
+            bucket.debit(actual_bytes - reserved_bytes, burst);
         } else if reserved_bytes > actual_bytes {
-            bucket.refund(reserved_bytes - actual_bytes, self.burst_bytes);
+            bucket.refund(reserved_bytes - actual_bytes, burst);
         }
         self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
     }
@@ -1310,5 +1498,47 @@ mod tests {
         let mut raw_batch = SG_CONTROL_BATCH_MARKER.to_vec();
         raw_batch.extend_from_slice(&legacy);
         assert!(decode_pubsub_message_header(&raw_batch).is_none());
+    }
+
+    #[test]
+    fn site_max_upload_validation_and_resolution() {
+        assert!(validate_site_max_upload_mbps(None).is_ok());
+        assert!(validate_site_max_upload_mbps(Some(0.0)).is_ok());
+        assert!(validate_site_max_upload_mbps(Some(MIN_CONFIGURABLE_UPLOAD_MBPS)).is_ok());
+        assert!(validate_site_max_upload_mbps(Some(DEFAULT_SITE_MAX_UPLOAD_MBPS)).is_ok());
+        assert!(validate_site_max_upload_mbps(Some(MAX_CONFIGURABLE_UPLOAD_MBPS)).is_ok());
+        assert!(validate_site_max_upload_mbps(Some(0.0001)).is_err());
+        assert!(validate_site_max_upload_mbps(Some(-1.0)).is_err());
+        assert!(validate_site_max_upload_mbps(Some(f64::NAN)).is_err());
+        assert!(validate_site_max_upload_mbps(Some(f64::INFINITY)).is_err());
+        assert!(validate_site_max_upload_mbps(Some(MAX_CONFIGURABLE_UPLOAD_MBPS + 1.0)).is_err());
+
+        assert_eq!(resolve_site_max_upload_mbps(None), Some(8.0));
+        assert_eq!(resolve_site_max_upload_mbps(Some(0.0)), None);
+        assert_eq!(resolve_site_max_upload_mbps(Some(6.0)), Some(6.0));
+    }
+
+    #[test]
+    fn live_effective_mbps_and_site_budget_update_bucket_and_status() {
+        let cap = UploadCap::new(Some(3.0));
+        assert_eq!(cap.cap_bytes_per_sec(), Some(375_000));
+        assert!(!cap.status().site_cap_active);
+        assert_eq!(cap.status().site_peer_count, 0);
+
+        cap.apply_site_budget(Some(8.0 / 3.0), Some(8.0), 3, true);
+        let st = cap.status();
+        assert!(st.enabled);
+        assert_eq!(st.cap_bytes_per_sec, mbps_to_bytes_per_sec(8.0 / 3.0));
+        assert_eq!(st.site_max_upload_mbps, Some(8.0));
+        assert_eq!(st.site_peer_count, 3);
+        assert!(st.site_cap_active);
+
+        cap.set_effective_mbps(Some(1.0));
+        assert_eq!(cap.cap_bytes_per_sec(), Some(125_000));
+
+        cap.set_effective_mbps(None);
+        assert!(!cap.is_enabled());
+        assert_eq!(cap.cap_bytes_per_sec(), None);
+        assert!(!cap.should_degrade_forwarded_gossip());
     }
 }
