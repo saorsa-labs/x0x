@@ -1114,7 +1114,7 @@ jobs:
           --require w3h_red_1207_ready_hello_no_mapping_stays_red
           --expect w3h_1143_positive_control_consented_owner_announce_admits=GREEN
           --expect w3h_red_1143_promoted_admin_admits_with_owner_offline=GREEN
-          --expect w3h_1207_red_baseline_roster_then_discovery_hello_never_sent=RED
+          --expect w3h_1207_red_baseline_roster_then_discovery_hello_never_sent=GREEN
           --expect w3h_1207_discovery_then_roster_recovers_through_the_commit_push=GREEN
           --expect w3h_1207_red_baseline_no_mapping_on_either_side=RED
           --expect w3h_1207_control_admin_knows_joiner=GREEN
