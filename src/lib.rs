@@ -44578,7 +44578,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revocation_snapshot_holds_publish_lock_preserves_last_gen_and_no_1857_round_reset() {
+    async fn revocation_snapshot_holds_publish_lock_preserves_set_generation_and_no_1857_round_reset(
+    ) {
         use saorsa_gossip_pubsub::TargetedPublishOutcome;
 
         let mut sender_set = revocation::RevocationSet::new();
@@ -44589,8 +44590,9 @@ mod tests {
             .expect("insert"));
         assert!(sender_set.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
 
+        let generation_before = sender_set.generation();
+        assert!(generation_before > 0);
         let sender_lock = std::sync::Arc::new(tokio::sync::RwLock::new(sender_set));
-        let last_revocation_generation = std::sync::atomic::AtomicU64::new(0);
         let entered_first = std::sync::Arc::new(tokio::sync::Notify::new());
         let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
         let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -44673,10 +44675,11 @@ mod tests {
             "concurrent publisher must not interleave inside a snapshot round"
         );
         assert_eq!(
-            last_revocation_generation.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "snapshot must never mutate last_revocation_generation"
+            sender_lock.read().await.generation(),
+            generation_before,
+            "snapshot must not mutate RevocationSet generation"
         );
+        assert_eq!(report.generation, generation_before);
 
         // No #1857 round reset on the receiver when the same snapshot round arrives twice:
         // receiver holds a quarantined carrier with an extra record so the candidate stays held
