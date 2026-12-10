@@ -703,6 +703,14 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
         self.assertIn('on:\n  release:\n    types: [published]\n', promoted)
         self.assertNotIn('workflow_run', promoted)
 
+    def test_publish_crates_is_guarded_by_publish_variable(self):
+        promoted = (ROOT / PROMOTED_WORKFLOW).read_text()
+        _, sep, after = promoted.partition('\n  publish-crates:\n')
+        self.assertTrue(sep)
+        header, steps_sep, _ = after.partition('\n    steps:')
+        self.assertTrue(steps_sep)
+        self.assertIn("    if: vars.PUBLISH_CRATES_IO == 'true'", header.splitlines())
+
     def test_release_never_regenerates_the_lock(self):
         # WHY (charter D04/D05): the release must ship the Cargo.lock CI
         # tested on the tagged commit. A `cargo generate-lockfile` in the

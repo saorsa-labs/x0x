@@ -165,7 +165,15 @@ is built; delete the tag/release afterward. (A prerelease-shaped tag such as
   accept it only on that signature. The job runs a downloaded binary, so it
   is kept away from the environment's secrets, and its checkout does not
   persist the token.
-- `.github/scripts/test_release_metadata.py` asserts all three statically,
+- **crates.io guard**: `publish-crates` runs only when the repository
+  variable `PUBLISH_CRATES_IO` is `true`. Leave it unset for every 0.63.x
+  tag: the split crates are exact-pinned to the release version and not
+  published to crates.io yet, so `cargo publish -p x0x` fails until PR8 and
+  PR9 land. Turning it on belongs on the 0.64 post-split publish checklist.
+  Set it as a repository variable, not an environment variable, because a
+  job-level `if` is evaluated before the environment is applied. A skipped
+  job does not ask for `release` approval and shows as skipped, not failed.
+- `.github/scripts/test_release_metadata.py` asserts these rules statically,
   and runs the lock guard against a fixture repository.
 
 ## Convergence Release Gate (manual, pre-tag)
