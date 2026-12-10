@@ -892,6 +892,9 @@ pub struct Agent {
     /// and never await while holding it — write lock is taken only when
     /// applying a new revocation (rare) and when persisting to disk.
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+    revocation_snapshot_gate: std::sync::Arc<std::sync::Mutex<RevocationSnapshotGate>>,
+    revocation_snapshot_wake: std::sync::Arc<tokio::sync::Notify>,
+    revocation_snapshot_worker_started: std::sync::atomic::AtomicBool,
     /// ADR 0110 §1: the S4 intake queue. Every route that inserts a
     /// verified revocation feeds it after `verify_and_insert` returns
     /// `Ok(true)`, and the startup load feeds it every loaded record.
@@ -6866,6 +6869,614 @@ impl MoveActivationGate {
     }
 }
 
+const REVOCATION_SNAPSHOT_QUEUE_CAP: usize = 256;
+const REVOCATION_SNAPSHOT_ADMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const REVOCATION_SNAPSHOT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+const REVOCATION_SNAPSHOT_BOOT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const REVOCATION_SNAPSHOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+const REVOCATION_SNAPSHOT_LRU_CAP: usize = 4_096;
+const REVOCATION_SNAPSHOT_BUCKET_BURST: u32 = 2;
+const REVOCATION_SNAPSHOT_BUCKET_REFILL: std::time::Duration = std::time::Duration::from_secs(60);
+const REVOCATION_SNAPSHOT_MAX_BATCHES: usize = 4;
+const REVOCATION_SNAPSHOT_BATCH_PACING: std::time::Duration = std::time::Duration::from_millis(250);
+const REVOCATION_SNAPSHOT_BATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+const REVOCATION_SNAPSHOT_PLANE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const REVOCATION_SNAPSHOT_FAULT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+const REVOCATION_SNAPSHOT_CARRIERS: [&str; 3] =
+    [REVOCATION_V2_TOPIC, REVOCATION_V3_TOPIC, REVOCATION_TOPIC];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotTrigger {
+    New,
+    Reconnect,
+    GenerationBypass,
+}
+
+impl SnapshotTrigger {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Reconnect => "reconnect",
+            Self::GenerationBypass => "generation_bypass",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotEnqueueOutcome {
+    Enqueued { dropped_oldest: Option<[u8; 32]> },
+    AlreadyQueued,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedSnapshotPeer {
+    machine_id: [u8; 32],
+    enqueued_at: std::time::Instant,
+    admitted_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SnapshotCooldownEntry {
+    last_sent_at: std::time::Instant,
+    last_sent_generation: u64,
+    lru_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotRoundPlan {
+    target: [u8; 32],
+    trigger: SnapshotTrigger,
+    cohort: Vec<[u8; 32]>,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotPollOutcome {
+    Publish(SnapshotRoundPlan),
+    BootGrace {
+        next_wake: std::time::Instant,
+    },
+    SkippedUploadFault {
+        target: [u8; 32],
+        next_wake: std::time::Instant,
+    },
+    BucketEmpty {
+        target: [u8; 32],
+        next_wake: std::time::Instant,
+    },
+    Idle {
+        next_wake: Option<std::time::Instant>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotPollResult {
+    outcome: SnapshotPollOutcome,
+    dropped_never_admitted: Vec<[u8; 32]>,
+    dropped_disconnected: Vec<[u8; 32]>,
+    skipped_cooldown: Vec<[u8; 32]>,
+}
+
+/// Deterministic scheduler and rate-limiter for on-connect revocation snapshots (#2369).
+#[derive(Debug)]
+struct RevocationSnapshotGate {
+    queue: std::collections::VecDeque<QueuedSnapshotPeer>,
+    boot_grace_until: Option<std::time::Instant>,
+    cooldown: std::collections::HashMap<[u8; 32], SnapshotCooldownEntry>,
+    cooldown_order: std::collections::BTreeMap<u64, [u8; 32]>,
+    next_lru_seq: u64,
+    tokens: u32,
+    last_refill: std::time::Instant,
+}
+
+impl RevocationSnapshotGate {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            boot_grace_until: None,
+            cooldown: std::collections::HashMap::new(),
+            cooldown_order: std::collections::BTreeMap::new(),
+            next_lru_seq: 0,
+            tokens: REVOCATION_SNAPSHOT_BUCKET_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn anchor_boot_grace(&mut self, now: std::time::Instant) {
+        if self.boot_grace_until.is_none() {
+            self.boot_grace_until = Some(now + REVOCATION_SNAPSHOT_BOOT_GRACE);
+        }
+    }
+
+    fn enqueue(&mut self, machine_id: [u8; 32], now: std::time::Instant) -> SnapshotEnqueueOutcome {
+        if self
+            .queue
+            .iter()
+            .any(|entry| entry.machine_id == machine_id)
+        {
+            return SnapshotEnqueueOutcome::AlreadyQueued;
+        }
+        let dropped_oldest = if self.queue.len() >= REVOCATION_SNAPSHOT_QUEUE_CAP {
+            self.queue.pop_front().map(|entry| entry.machine_id)
+        } else {
+            None
+        };
+        self.queue.push_back(QueuedSnapshotPeer {
+            machine_id,
+            enqueued_at: now,
+            admitted_at: None,
+        });
+        SnapshotEnqueueOutcome::Enqueued { dropped_oldest }
+    }
+
+    fn refill_bucket(&mut self, now: std::time::Instant) {
+        if self.tokens >= REVOCATION_SNAPSHOT_BUCKET_BURST {
+            self.last_refill = now;
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        let refill_nanos = REVOCATION_SNAPSHOT_BUCKET_REFILL.as_nanos();
+        let added_u128 = elapsed.as_nanos() / refill_nanos;
+        if added_u128 > 0 {
+            let added = u32::try_from(added_u128).unwrap_or(u32::MAX);
+            self.tokens = self
+                .tokens
+                .saturating_add(added)
+                .min(REVOCATION_SNAPSHOT_BUCKET_BURST);
+            if self.tokens >= REVOCATION_SNAPSHOT_BUCKET_BURST {
+                self.last_refill = now;
+            } else {
+                let consumed_secs = u64::try_from(added_u128)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(REVOCATION_SNAPSHOT_BUCKET_REFILL.as_secs());
+                self.last_refill += std::time::Duration::from_secs(consumed_secs);
+            }
+        }
+    }
+
+    fn classify_cooldown(
+        &mut self,
+        machine_id: [u8; 32],
+        now: std::time::Instant,
+        current_generation: u64,
+    ) -> Option<SnapshotTrigger> {
+        let Some(entry) = self.cooldown.get_mut(&machine_id) else {
+            return Some(SnapshotTrigger::New);
+        };
+        if current_generation > entry.last_sent_generation {
+            return Some(SnapshotTrigger::GenerationBypass);
+        }
+        if now.saturating_duration_since(entry.last_sent_at) >= REVOCATION_SNAPSHOT_COOLDOWN {
+            return Some(SnapshotTrigger::Reconnect);
+        }
+        let old_seq = entry.lru_seq;
+        let new_seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
+        entry.lru_seq = new_seq;
+        self.cooldown_order.remove(&old_seq);
+        self.cooldown_order.insert(new_seq, machine_id);
+        None
+    }
+
+    fn arm_cooldown(&mut self, machine_id: [u8; 32], now: std::time::Instant, generation: u64) {
+        let seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
+        if let Some(entry) = self.cooldown.get_mut(&machine_id) {
+            let old_seq = entry.lru_seq;
+            entry.last_sent_at = now;
+            entry.last_sent_generation = generation;
+            entry.lru_seq = seq;
+            self.cooldown_order.remove(&old_seq);
+            self.cooldown_order.insert(seq, machine_id);
+            return;
+        }
+        while self.cooldown.len() >= REVOCATION_SNAPSHOT_LRU_CAP {
+            let Some((_, oldest_id)) = self.cooldown_order.pop_first() else {
+                break;
+            };
+            self.cooldown.remove(&oldest_id);
+        }
+        self.cooldown.insert(
+            machine_id,
+            SnapshotCooldownEntry {
+                last_sent_at: now,
+                last_sent_generation: generation,
+                lru_seq: seq,
+            },
+        );
+        self.cooldown_order.insert(seq, machine_id);
+    }
+
+    fn next_queue_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut earliest: Option<std::time::Instant> = None;
+        for entry in &self.queue {
+            let candidate = match entry.admitted_at {
+                Some(admitted_at) => {
+                    let settle_at = admitted_at + REVOCATION_SNAPSHOT_SETTLE;
+                    if settle_at > now {
+                        settle_at
+                    } else {
+                        now
+                    }
+                }
+                None => now + REVOCATION_SNAPSHOT_PLANE_POLL,
+            };
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        }
+        earliest
+    }
+
+    fn poll(
+        &mut self,
+        now: std::time::Instant,
+        live_plane_peers: &std::collections::HashSet<[u8; 32]>,
+        current_generation: u64,
+        upload_cap_fault: bool,
+    ) -> SnapshotPollResult {
+        self.refill_bucket(now);
+
+        let mut dropped_never_admitted = Vec::new();
+        let mut dropped_disconnected = Vec::new();
+        let mut retained = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(mut entry) = self.queue.pop_front() {
+            if live_plane_peers.contains(&entry.machine_id) {
+                if entry.admitted_at.is_none() {
+                    entry.admitted_at = Some(now);
+                }
+                retained.push_back(entry);
+            } else if entry.admitted_at.is_some() {
+                dropped_disconnected.push(entry.machine_id);
+            } else if now.saturating_duration_since(entry.enqueued_at)
+                >= REVOCATION_SNAPSHOT_ADMIT_TIMEOUT
+            {
+                dropped_never_admitted.push(entry.machine_id);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        self.queue = retained;
+
+        if let Some(until) = self.boot_grace_until {
+            if now < until {
+                let has_unadmitted = self.queue.iter().any(|entry| entry.admitted_at.is_none());
+                let next_wake = if has_unadmitted {
+                    until.min(now + REVOCATION_SNAPSHOT_PLANE_POLL)
+                } else {
+                    until
+                };
+                return SnapshotPollResult {
+                    outcome: SnapshotPollOutcome::BootGrace { next_wake },
+                    dropped_never_admitted,
+                    dropped_disconnected,
+                    skipped_cooldown: Vec::new(),
+                };
+            }
+            self.boot_grace_until = None;
+        }
+
+        let mut skipped_cooldown = Vec::new();
+        let mut eligible = Vec::new();
+        let mut after_cooldown = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(entry) = self.queue.pop_front() {
+            let settled = entry.admitted_at.is_some_and(|admitted_at| {
+                now.saturating_duration_since(admitted_at) >= REVOCATION_SNAPSHOT_SETTLE
+            }) && live_plane_peers.contains(&entry.machine_id);
+            if !settled {
+                after_cooldown.push_back(entry);
+                continue;
+            }
+            match self.classify_cooldown(entry.machine_id, now, current_generation) {
+                Some(trigger) => {
+                    eligible.push((entry.machine_id, trigger));
+                    after_cooldown.push_back(entry);
+                }
+                None => {
+                    skipped_cooldown.push(entry.machine_id);
+                }
+            }
+        }
+        self.queue = after_cooldown;
+
+        let Some(&(target, trigger)) = eligible.first() else {
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::Idle {
+                    next_wake: self.next_queue_wake(now),
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        };
+
+        if upload_cap_fault {
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::SkippedUploadFault {
+                    target,
+                    next_wake: now + REVOCATION_SNAPSHOT_FAULT_RECHECK,
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        }
+
+        if self.tokens == 0 {
+            let next_refill = self.last_refill + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::BucketEmpty {
+                    target,
+                    next_wake: next_refill,
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        }
+
+        if self.tokens == REVOCATION_SNAPSHOT_BUCKET_BURST {
+            self.last_refill = now;
+        }
+        self.tokens -= 1;
+
+        let cohort: Vec<[u8; 32]> = eligible.iter().map(|(id, _)| *id).collect();
+        self.queue.retain(|entry| entry.machine_id != target);
+
+        SnapshotPollResult {
+            outcome: SnapshotPollOutcome::Publish(SnapshotRoundPlan {
+                target,
+                trigger,
+                cohort,
+                generation: current_generation,
+            }),
+            dropped_never_admitted,
+            dropped_disconnected,
+            skipped_cooldown,
+        }
+    }
+
+    fn finish_round(
+        &mut self,
+        plan: &SnapshotRoundPlan,
+        any_open_carrier_sent: bool,
+        published_generation: u64,
+        now: std::time::Instant,
+    ) {
+        if !any_open_carrier_sent {
+            return;
+        }
+        let cohort_set: std::collections::HashSet<[u8; 32]> = plan.cohort.iter().copied().collect();
+        self.queue
+            .retain(|entry| !cohort_set.contains(&entry.machine_id));
+        for &peer in &plan.cohort {
+            self.arm_cooldown(peer, now, published_generation);
+        }
+    }
+
+    fn next_wake_after_round(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let has_settled = self.queue.iter().any(|entry| {
+            entry.admitted_at.is_some_and(|admitted_at| {
+                now.saturating_duration_since(admitted_at) >= REVOCATION_SNAPSHOT_SETTLE
+            })
+        });
+        if has_settled {
+            if self.tokens > 0 {
+                return Some(now);
+            }
+            return Some(self.last_refill + REVOCATION_SNAPSHOT_BUCKET_REFILL);
+        }
+        self.next_queue_wake(now)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevocationSnapshotRoundReport {
+    generation: u64,
+    total_batches: usize,
+    any_open_carrier_sent: bool,
+    carrier_outcomes: [(&'static str, &'static str); 3],
+}
+
+async fn execute_revocation_snapshot_round<F, Fut, S, SFut>(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    target: [u8; 32],
+    publish_batch: F,
+    pace_between_batches: S,
+) -> RevocationSnapshotRoundReport
+where
+    F: FnMut(&'static str, Vec<u8>, saorsa_gossip_types::PeerId, std::time::Duration) -> Fut,
+    Fut: std::future::Future<
+        Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
+    >,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = bool>,
+{
+    execute_revocation_snapshot_round_with(
+        revocation_set,
+        target,
+        revocation_heartbeat_batches,
+        publish_batch,
+        pace_between_batches,
+    )
+    .await
+}
+
+async fn execute_revocation_snapshot_round_with<B, F, Fut, S, SFut>(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    target: [u8; 32],
+    mut build_batches: B,
+    mut publish_batch: F,
+    mut pace_between_batches: S,
+) -> RevocationSnapshotRoundReport
+where
+    B: FnMut(&revocation::RevocationSet, &'static str) -> Result<Vec<Vec<u8>>, bincode::Error>,
+    F: FnMut(&'static str, Vec<u8>, saorsa_gossip_types::PeerId, std::time::Duration) -> Fut,
+    Fut: std::future::Future<
+        Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
+    >,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = bool>,
+{
+    use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+    let publish_lock = revocation_set.read().await.publish_lock();
+    let _one_round = publish_lock.lock().await;
+    let (generation, carriers) = {
+        let set = revocation_set.read().await;
+        (
+            set.generation(),
+            REVOCATION_SNAPSHOT_CARRIERS.map(|topic| (topic, build_batches(&set, topic))),
+        )
+    };
+
+    let target_peer = saorsa_gossip_types::PeerId::new(target);
+    let mut total_batches = 0usize;
+    let mut any_open_carrier_sent = false;
+    let mut carrier_outcomes = [
+        (REVOCATION_V2_TOPIC, "skipped"),
+        (REVOCATION_V3_TOPIC, "skipped"),
+        (REVOCATION_TOPIC, "skipped"),
+    ];
+
+    for (idx, (topic, encoded)) in carriers.into_iter().enumerate() {
+        match encoded {
+            Err(e) => {
+                tracing::debug!(
+                    target = %hex::encode(target),
+                    topic,
+                    generation,
+                    "revocation snapshot: failed to serialize carrier: {e}"
+                );
+                carrier_outcomes[idx] = (topic, "serialize_error");
+            }
+            Ok(batches) if batches.is_empty() => {
+                carrier_outcomes[idx] = (topic, "closed");
+            }
+            Ok(batches) if batches.len() > REVOCATION_SNAPSHOT_MAX_BATCHES => {
+                tracing::debug!(
+                    target = %hex::encode(target),
+                    topic,
+                    generation,
+                    batches = batches.len(),
+                    max_batches = REVOCATION_SNAPSHOT_MAX_BATCHES,
+                    skipped_reason = "batch_cap",
+                    "revocation snapshot: carrier exceeds batch cap, skipping whole carrier"
+                );
+                carrier_outcomes[idx] = (topic, "batch_cap");
+            }
+            Ok(batches) => {
+                let batch_count = batches.len();
+                let mut all_sent = true;
+                let mut last_non_sent: Option<&'static str> = None;
+                let mut cancelled = false;
+                for (batch_idx, bytes) in batches.into_iter().enumerate() {
+                    if batch_idx > 0
+                        && !pace_between_batches(REVOCATION_SNAPSHOT_BATCH_PACING).await
+                    {
+                        all_sent = false;
+                        last_non_sent = Some("cancelled");
+                        cancelled = true;
+                        break;
+                    }
+                    total_batches += 1;
+                    match publish_batch(
+                        topic,
+                        bytes,
+                        target_peer,
+                        REVOCATION_SNAPSHOT_BATCH_DEADLINE,
+                    )
+                    .await
+                    {
+                        Ok(TargetedPublishOutcome::Sent) => {}
+                        Ok(TargetedPublishOutcome::Deferred) => {
+                            all_sent = false;
+                            last_non_sent = Some("deferred");
+                        }
+                        Ok(TargetedPublishOutcome::NotConnected) => {
+                            all_sent = false;
+                            last_non_sent = Some("not_connected");
+                        }
+                        Ok(TargetedPublishOutcome::TimedOut) => {
+                            all_sent = false;
+                            last_non_sent = Some("timed_out");
+                        }
+                        Ok(TargetedPublishOutcome::Failed) => {
+                            all_sent = false;
+                            last_non_sent = Some("failed");
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                target = %hex::encode(target),
+                                topic,
+                                generation,
+                                batch = batch_idx,
+                                batches = batch_count,
+                                "revocation snapshot: targeted publish error: {e}"
+                            );
+                            all_sent = false;
+                            last_non_sent = Some("error");
+                        }
+                    }
+                }
+                if all_sent {
+                    any_open_carrier_sent = true;
+                    carrier_outcomes[idx] = (topic, "sent");
+                } else {
+                    carrier_outcomes[idx] = (topic, last_non_sent.unwrap_or("failed"));
+                }
+                if cancelled {
+                    break;
+                }
+            }
+        }
+    }
+
+    RevocationSnapshotRoundReport {
+        generation,
+        total_batches,
+        any_open_carrier_sent,
+        carrier_outcomes,
+    }
+}
+
+async fn run_revocation_snapshot_round(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    runtime: &gossip::GossipRuntime,
+    target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
+) -> RevocationSnapshotRoundReport {
+    execute_revocation_snapshot_round(
+        revocation_set,
+        target,
+        |topic, bytes, peer, deadline| {
+            let pubsub = runtime.pubsub();
+            async move {
+                pubsub
+                    .publish_with_target(
+                        topic.to_string(),
+                        bytes::Bytes::from(bytes),
+                        peer,
+                        deadline,
+                    )
+                    .await
+            }
+        },
+        |pacing| async move {
+            tokio::select! {
+                biased;
+                () = shutdown_token.cancelled() => false,
+                () = tokio::time::sleep(pacing) => true,
+            }
+        },
+    )
+    .await
+}
+
 struct HeartbeatContext {
     /// ADR-0043: this machine's enrolled ML-KEM public bytes (publishes
     /// on the V3 machine announce); `None` disables V3 publication.
@@ -7591,18 +8202,18 @@ fn revocation_heartbeat_batches(
     set: &revocation::RevocationSet,
     topic: &str,
 ) -> Result<Vec<Vec<u8>>, bincode::Error> {
-    let records = revocation_publish_records(set, topic);
     let carrier = match topic {
         REVOCATION_TOPIC => revocation::REVOCATION_CARRIER_V1,
         REVOCATION_V2_TOPIC => revocation::REVOCATION_CARRIER_V2,
         REVOCATION_V3_TOPIC => revocation::REVOCATION_CARRIER_V3,
         _ => return Ok(Vec::new()),
     };
-    if !records.is_empty() {
-        return revocation::encode_revocation_batches(&records);
-    }
     if set.carrier_closed(carrier) {
         return Ok(Vec::new());
+    }
+    let records = revocation_publish_records(set, topic);
+    if !records.is_empty() {
+        return revocation::encode_revocation_batches(&records);
     }
     Ok(vec![revocation::encode_empty_set_statement()?])
 }
@@ -18333,6 +18944,10 @@ impl Agent {
                     );
                 }
             });
+            self.start_revocation_snapshot_worker(
+                std::sync::Arc::clone(runtime),
+                std::sync::Arc::clone(network),
+            );
         }
 
         if let Err(e) = self.start_capability_advert_service().await {
@@ -22165,6 +22780,147 @@ impl Agent {
         )
     }
 
+    fn start_revocation_snapshot_worker(
+        &self,
+        runtime: std::sync::Arc<gossip::GossipRuntime>,
+        network: std::sync::Arc<network::NetworkNode>,
+    ) {
+        if self
+            .revocation_snapshot_worker_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Ok(mut gate) = self.revocation_snapshot_gate.lock() {
+            gate.anchor_boot_grace(std::time::Instant::now());
+        }
+        let gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
+        let wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
+        let revocation_set = std::sync::Arc::clone(&self.revocation_set);
+        let shutdown_token = self.shutdown_token.clone();
+
+        self.spawn_tracked(async move {
+            loop {
+                if shutdown_token.is_cancelled() {
+                    break;
+                }
+                let live_peers: std::collections::HashSet<[u8; 32]> = network
+                    .gossip_plane_peers()
+                    .await
+                    .into_iter()
+                    .map(|peer| peer.0)
+                    .collect();
+                let current_gen = revocation_set.read().await.generation();
+                let upload_fault = network.upload_cap().fault().is_some();
+                let now = std::time::Instant::now();
+
+                let poll = {
+                    let Ok(mut guard) = gate.lock() else {
+                        break;
+                    };
+                    guard.poll(now, &live_peers, current_gen, upload_fault)
+                };
+
+                for peer in &poll.dropped_never_admitted {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        skipped_reason = "never_admitted",
+                        "revocation snapshot: dropped peer never admitted to gossip plane"
+                    );
+                }
+                for peer in &poll.skipped_cooldown {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        generation = current_gen,
+                        skipped_reason = "cooldown",
+                        "revocation snapshot: skipped peer inside cooldown"
+                    );
+                }
+
+                let next_wake = match poll.outcome {
+                    SnapshotPollOutcome::Publish(plan) => {
+                        let report = run_revocation_snapshot_round(
+                            &revocation_set,
+                            &runtime,
+                            plan.target,
+                            &shutdown_token,
+                        )
+                        .await;
+                        tracing::info!(
+                            target = %hex::encode(plan.target),
+                            trigger = plan.trigger.as_str(),
+                            generation = report.generation,
+                            cohort_size = plan.cohort.len(),
+                            batches = report.total_batches,
+                            v2_outcome = report.carrier_outcomes[0].1,
+                            v3_outcome = report.carrier_outcomes[1].1,
+                            v1_outcome = report.carrier_outcomes[2].1,
+                            any_sent = report.any_open_carrier_sent,
+                            "revocation snapshot round finished"
+                        );
+                        let done_at = std::time::Instant::now();
+                        let Ok(mut guard) = gate.lock() else {
+                            break;
+                        };
+                        guard.finish_round(
+                            &plan,
+                            report.any_open_carrier_sent,
+                            report.generation,
+                            done_at,
+                        );
+                        guard.next_wake_after_round(done_at)
+                    }
+                    SnapshotPollOutcome::SkippedUploadFault { target, next_wake } => {
+                        tracing::debug!(
+                            target = %hex::encode(target),
+                            generation = current_gen,
+                            skipped_reason = "fault",
+                            "revocation snapshot: skipped round due to upload_cap fault"
+                        );
+                        Some(next_wake)
+                    }
+                    SnapshotPollOutcome::BucketEmpty { target, next_wake } => {
+                        tracing::debug!(
+                            target = %hex::encode(target),
+                            generation = current_gen,
+                            skipped_reason = "bucket",
+                            "revocation snapshot: token bucket empty, peer waiting in queue"
+                        );
+                        Some(next_wake)
+                    }
+                    SnapshotPollOutcome::BootGrace { next_wake } => Some(next_wake),
+                    SnapshotPollOutcome::Idle { next_wake } => next_wake,
+                };
+
+                match next_wake {
+                    Some(when) => {
+                        let sleep_for = when.saturating_duration_since(std::time::Instant::now());
+                        if sleep_for.is_zero() {
+                            if shutdown_token.is_cancelled() {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::select! {
+                                biased;
+                                () = shutdown_token.cancelled() => break,
+                                () = wake.notified() => {}
+                                () = tokio::time::sleep(sleep_for) => {}
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = shutdown_token.cancelled() => break,
+                            () = wake.notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Start the background identity heartbeat task.
     ///
     /// Idempotent — if the heartbeat is already running, returns `Ok(())` immediately.
@@ -22203,6 +22959,8 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
+        let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
             let mut rx = network.subscribe();
             tracing::info!("Network event reconciliation listener started");
@@ -22270,6 +23028,22 @@ impl Agent {
                         }
                         network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
+                        if let Ok(mut gate) = revocation_snapshot_gate.lock() {
+                            match gate.enqueue(peer_id, std::time::Instant::now()) {
+                                SnapshotEnqueueOutcome::Enqueued { dropped_oldest } => {
+                                    if let Some(dropped) = dropped_oldest {
+                                        tracing::debug!(
+                                            target = %hex::encode(peer_id),
+                                            dropped = %hex::encode(dropped),
+                                            skipped_reason = "queue_drop",
+                                            "revocation snapshot: queue full, dropped oldest peer"
+                                        );
+                                    }
+                                    revocation_snapshot_wake.notify_one();
+                                }
+                                SnapshotEnqueueOutcome::AlreadyQueued => {}
+                            }
+                        }
                         // Record the peer's observed remote address into the
                         // machine discovery cache so the proactive-reconnect
                         // path (lib.rs candidate_addrs loop) finds a non-empty
@@ -27913,6 +28687,11 @@ impl AgentBuilder {
             contact_store,
             direct_messaging,
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
+                RevocationSnapshotGate::new(std::time::Instant::now()),
+            )),
+            revocation_snapshot_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+            revocation_snapshot_worker_started: std::sync::atomic::AtomicBool::new(false),
             active_reconnects: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -43102,6 +43881,924 @@ mod tests {
             revocation_heartbeat_batches(&held, REVOCATION_TOPIC).expect("encode"),
             revocation::encode_revocation_batches(&records).expect("encode")
         );
+    }
+
+    fn test_machine_id(n: u32) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        id
+    }
+
+    #[test]
+    fn revocation_snapshot_gate_cooldown_generation_bypass_and_lru_eviction() {
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationSnapshotGate::new(t0);
+        let peer_a = test_machine_id(1);
+        let live = std::collections::HashSet::from([peer_a]);
+
+        assert_eq!(
+            gate.enqueue(peer_a, t0),
+            SnapshotEnqueueOutcome::Enqueued {
+                dropped_oldest: None
+            }
+        );
+        // First poll stamps admitted_at; not settled yet.
+        let r0 = gate.poll(t0, &live, 10, false);
+        assert!(matches!(r0.outcome, SnapshotPollOutcome::Idle { .. }));
+
+        // After 2 s settle, new machine snapshots.
+        let t_send = t0 + REVOCATION_SNAPSHOT_SETTLE;
+        let r1 = gate.poll(t_send, &live, 10, false);
+        let SnapshotPollOutcome::Publish(plan) = r1.outcome else {
+            panic!("expected Publish for new peer, got {:?}", r1.outcome);
+        };
+        assert_eq!(plan.target, peer_a);
+        assert_eq!(plan.trigger, SnapshotTrigger::New);
+        assert_eq!(plan.cohort, vec![peer_a]);
+        gate.finish_round(&plan, true, 10, t_send);
+
+        // Repeat inside 600 s with unchanged generation is skipped by cooldown.
+        let t_repeat = t_send + std::time::Duration::from_secs(120);
+        gate.enqueue(peer_a, t_repeat);
+        let _ = gate.poll(t_repeat, &live, 10, false);
+        let r2 = gate.poll(t_repeat + REVOCATION_SNAPSHOT_SETTLE, &live, 10, false);
+        assert!(matches!(r2.outcome, SnapshotPollOutcome::Idle { .. }));
+        assert_eq!(r2.skipped_cooldown, vec![peer_a]);
+
+        // Generation bump inside 600 s bypasses the cooldown.
+        let t_bump = t_repeat + std::time::Duration::from_secs(10);
+        gate.enqueue(peer_a, t_bump);
+        let _ = gate.poll(t_bump, &live, 11, false);
+        let r3 = gate.poll(t_bump + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_bypass) = r3.outcome else {
+            panic!("expected GenerationBypass Publish, got {:?}", r3.outcome);
+        };
+        assert_eq!(plan_bypass.trigger, SnapshotTrigger::GenerationBypass);
+        gate.finish_round(&plan_bypass, true, 11, t_bump + REVOCATION_SNAPSHOT_SETTLE);
+
+        // Repeat after 600 s reconnects with SnapshotTrigger::Reconnect.
+        let t_after_cd = t_bump + REVOCATION_SNAPSHOT_SETTLE + REVOCATION_SNAPSHOT_COOLDOWN;
+        gate.enqueue(peer_a, t_after_cd);
+        let _ = gate.poll(t_after_cd, &live, 11, false);
+        let r4 = gate.poll(t_after_cd + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_reconnect) = r4.outcome else {
+            panic!("expected Reconnect Publish, got {:?}", r4.outcome);
+        };
+        assert_eq!(plan_reconnect.trigger, SnapshotTrigger::Reconnect);
+        gate.finish_round(
+            &plan_reconnect,
+            true,
+            11,
+            t_after_cd + REVOCATION_SNAPSHOT_SETTLE,
+        );
+
+        // LRU eviction at 4,096 re-arms peer_a inside its 600 s cooldown.
+        let t_lru = t_after_cd + REVOCATION_SNAPSHOT_SETTLE + std::time::Duration::from_secs(1);
+        for i in 10..=(10 + REVOCATION_SNAPSHOT_LRU_CAP as u32) {
+            gate.arm_cooldown(test_machine_id(i), t_lru, 11);
+        }
+        assert_eq!(gate.cooldown.len(), REVOCATION_SNAPSHOT_LRU_CAP);
+        assert!(
+            !gate.cooldown.contains_key(&peer_a),
+            "peer_a must be evicted once 4,096 newer entries fill the LRU"
+        );
+        // Wait for bucket refill so peer_a can be polled.
+        let t_rearm = t_lru + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+        gate.enqueue(peer_a, t_rearm);
+        let _ = gate.poll(t_rearm, &live, 11, false);
+        let r5 = gate.poll(t_rearm + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_rearm) = r5.outcome else {
+            panic!("expected Publish after LRU eviction, got {:?}", r5.outcome);
+        };
+        assert_eq!(plan_rearm.trigger, SnapshotTrigger::New);
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_gate_cooldown_only_armed_on_sent() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let t0 = std::time::Instant::now();
+        for (idx, non_sent_outcome) in [
+            TargetedPublishOutcome::Deferred,
+            TargetedPublishOutcome::NotConnected,
+            TargetedPublishOutcome::TimedOut,
+            TargetedPublishOutcome::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut gate = RevocationSnapshotGate::new(t0);
+            let peer = test_machine_id(100 + idx as u32);
+            let live = std::collections::HashSet::from([peer]);
+            gate.enqueue(peer, t0);
+            let _ = gate.poll(t0, &live, 0, false);
+            let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+            let SnapshotPollOutcome::Publish(plan) = gate.poll(t1, &live, 0, false).outcome else {
+                panic!("expected Publish");
+            };
+            let report = execute_revocation_snapshot_round(
+                &set,
+                plan.target,
+                |_topic, _bytes, _peer, _deadline| async move { Ok(non_sent_outcome) },
+                |_pacing| async { true },
+            )
+            .await;
+            assert!(
+                !report.any_open_carrier_sent,
+                "{non_sent_outcome:?} must not count as Sent"
+            );
+            gate.finish_round(&plan, report.any_open_carrier_sent, report.generation, t1);
+            // No automatic retry: queue is empty.
+            let idle = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 0, false);
+            assert!(matches!(
+                idle.outcome,
+                SnapshotPollOutcome::Idle { next_wake: None }
+            ));
+            // Cooldown was NOT armed: reconnecting immediately snapshots again as New.
+            let t2 = t1 + std::time::Duration::from_secs(2);
+            gate.enqueue(peer, t2);
+            let _ = gate.poll(t2, &live, 0, false);
+            let retry = gate.poll(t2 + REVOCATION_SNAPSHOT_SETTLE, &live, 0, false);
+            let SnapshotPollOutcome::Publish(retry_plan) = retry.outcome else {
+                panic!(
+                    "cooldown must not be armed after {non_sent_outcome:?}, got {:?}",
+                    retry.outcome
+                );
+            };
+            assert_eq!(retry_plan.trigger, SnapshotTrigger::New);
+        }
+    }
+
+    #[test]
+    fn revocation_snapshot_gate_bucket_queue_grace_settle_cohort_and_admit_timeout() {
+        let t0 = std::time::Instant::now();
+
+        // 1. Queue cap 256 with drop-oldest and per-machine dedup.
+        let mut qgate = RevocationSnapshotGate::new(t0);
+        for i in 0..REVOCATION_SNAPSHOT_QUEUE_CAP as u32 {
+            assert_eq!(
+                qgate.enqueue(test_machine_id(i), t0),
+                SnapshotEnqueueOutcome::Enqueued {
+                    dropped_oldest: None
+                }
+            );
+        }
+        assert_eq!(
+            qgate.enqueue(test_machine_id(42), t0),
+            SnapshotEnqueueOutcome::AlreadyQueued
+        );
+        assert_eq!(qgate.queue.len(), REVOCATION_SNAPSHOT_QUEUE_CAP);
+        assert_eq!(
+            qgate.enqueue(test_machine_id(999), t0),
+            SnapshotEnqueueOutcome::Enqueued {
+                dropped_oldest: Some(test_machine_id(0))
+            }
+        );
+        assert_eq!(qgate.queue.len(), REVOCATION_SNAPSHOT_QUEUE_CAP);
+
+        // 2. 5 s boot grace enqueues (does not drop) and serves settled cohort after grace;
+        //    50-peer burst yields ONE round for the 40 settled peers and leaves 10 unsettled queued;
+        //    a never-admitted peer is dropped after 15 s.
+        let mut gate = RevocationSnapshotGate::new(t0);
+        gate.anchor_boot_grace(t0);
+        let settled_peers: Vec<[u8; 32]> = (1..=40).map(test_machine_id).collect();
+        let late_peers: Vec<[u8; 32]> = (41..=50).map(test_machine_id).collect();
+        let never_admitted = test_machine_id(51);
+
+        for &p in &settled_peers {
+            gate.enqueue(p, t0 + std::time::Duration::from_secs(1));
+        }
+        gate.enqueue(never_admitted, t0 + std::time::Duration::from_secs(1));
+        let mut live: std::collections::HashSet<[u8; 32]> = settled_peers.iter().copied().collect();
+
+        // At t+2s: still in 5 s boot grace, but admitted_at is stamped for settled_peers.
+        let during_grace = gate.poll(t0 + std::time::Duration::from_secs(2), &live, 1, false);
+        assert!(matches!(
+            during_grace.outcome,
+            SnapshotPollOutcome::BootGrace { .. }
+        ));
+
+        // At t+4s: late_peers connect and get admitted, so they will not be settled at t+5s.
+        for &p in &late_peers {
+            gate.enqueue(p, t0 + std::time::Duration::from_secs(4));
+            live.insert(p);
+        }
+        let during_grace2 = gate.poll(t0 + std::time::Duration::from_secs(4), &live, 1, false);
+        assert!(matches!(
+            during_grace2.outcome,
+            SnapshotPollOutcome::BootGrace { .. }
+        ));
+
+        // At t+5s: boot grace ends; 40 peers are settled (admitted at t+2s -> 3 s >= 2 s),
+        // 10 late peers are unsettled (admitted at t+4s -> 1 s < 2 s).
+        let t_grace_end = t0 + REVOCATION_SNAPSHOT_BOOT_GRACE;
+        let round1 = gate.poll(t_grace_end, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan1) = round1.outcome else {
+            panic!(
+                "expected Publish after boot grace, got {:?}",
+                round1.outcome
+            );
+        };
+        assert_eq!(
+            plan1.target, settled_peers[0],
+            "oldest settled peer targeted"
+        );
+        assert_eq!(
+            plan1.cohort, settled_peers,
+            "settled cohort served in one round"
+        );
+        gate.finish_round(&plan1, true, 1, t_grace_end);
+
+        // Immediately after round1: 10 unsettled peers + never_admitted remain queued.
+        let after_r1 = gate.poll(t_grace_end, &live, 1, false);
+        assert!(matches!(after_r1.outcome, SnapshotPollOutcome::Idle { .. }));
+        assert_eq!(gate.queue.len(), late_peers.len() + 1);
+
+        // At t+6s (4s + 2s): late_peers are now settled and served using burst token 2.
+        let t_late_settled = t0 + std::time::Duration::from_secs(6);
+        let round2 = gate.poll(t_late_settled, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan2) = round2.outcome else {
+            panic!(
+                "expected burst-2 Publish for late cohort, got {:?}",
+                round2.outcome
+            );
+        };
+        assert_eq!(plan2.target, late_peers[0]);
+        assert_eq!(plan2.cohort, late_peers);
+        gate.finish_round(&plan2, true, 1, t_late_settled);
+
+        // Bucket is now empty (burst 2 exhausted). A new peer settles at t+8s and waits in queue.
+        let peer_wait = test_machine_id(60);
+        gate.enqueue(peer_wait, t_late_settled);
+        live.insert(peer_wait);
+        let _ = gate.poll(t_late_settled, &live, 1, false);
+        let t_wait = t_late_settled + REVOCATION_SNAPSHOT_SETTLE;
+        let empty = gate.poll(t_wait, &live, 1, false);
+        assert!(
+            matches!(
+                empty.outcome,
+                SnapshotPollOutcome::BucketEmpty { target, .. } if target == peer_wait
+            ),
+            "expected BucketEmpty, got {:?}",
+            empty.outcome
+        );
+
+        // At t+16s (1s + 15s): never_admitted is dropped (15 s timeout without plane admission),
+        // while peer_wait is still waiting for the 60 s refill (t_grace_end + 60 s = t+65s).
+        let t_timeout = t0 + std::time::Duration::from_secs(1) + REVOCATION_SNAPSHOT_ADMIT_TIMEOUT;
+        let dropped_res = gate.poll(t_timeout, &live, 1, false);
+        assert_eq!(dropped_res.dropped_never_admitted, vec![never_admitted]);
+        assert!(matches!(
+            dropped_res.outcome,
+            SnapshotPollOutcome::BucketEmpty { .. }
+        ));
+
+        // 2 s settle is anchored at plane admission, NOT enqueue:
+        // peer_delayed is enqueued at t_timeout, admitted only at t_timeout + 5 s.
+        let peer_delayed = test_machine_id(61);
+        gate.enqueue(peer_delayed, t_timeout);
+        let _ = gate.poll(
+            t_timeout + std::time::Duration::from_secs(4),
+            &live,
+            1,
+            false,
+        );
+        live.insert(peer_delayed);
+        let t_admit = t_timeout + std::time::Duration::from_secs(5);
+        let _ = gate.poll(t_admit, &live, 1, false);
+        // After bucket refills at t_grace_end + 60s, peer_wait publishes; then at t_admit + 1s
+        // peer_delayed is NOT settled yet even though 6 s passed since enqueue.
+        let t_refill = t_grace_end + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+        let refilled = gate.poll(t_refill, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan3) = refilled.outcome else {
+            panic!(
+                "expected Publish after 60 s refill, got {:?}",
+                refilled.outcome
+            );
+        };
+        assert_eq!(plan3.target, peer_wait);
+        gate.finish_round(&plan3, true, 1, t_refill);
+
+        // Separate fresh gate to verify plane-anchored settle directly without bucket interference.
+        let mut sgate = RevocationSnapshotGate::new(t0);
+        let p = test_machine_id(77);
+        sgate.enqueue(p, t0);
+        let empty_live = std::collections::HashSet::new();
+        let _ = sgate.poll(
+            t0 + std::time::Duration::from_secs(5),
+            &empty_live,
+            0,
+            false,
+        );
+        let live_p = std::collections::HashSet::from([p]);
+        // First seen in live plane at t+6s.
+        let r_admit = sgate.poll(t0 + std::time::Duration::from_secs(6), &live_p, 0, false);
+        assert!(matches!(r_admit.outcome, SnapshotPollOutcome::Idle { .. }));
+        // At t+7s (1 s after admission, 7 s after enqueue): still unsettled.
+        let r_early = sgate.poll(t0 + std::time::Duration::from_secs(7), &live_p, 0, false);
+        assert!(matches!(r_early.outcome, SnapshotPollOutcome::Idle { .. }));
+        // At t+8s (2 s after admission): settled!
+        let r_settled = sgate.poll(t0 + std::time::Duration::from_secs(8), &live_p, 0, false);
+        assert!(matches!(r_settled.outcome, SnapshotPollOutcome::Publish(_)));
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_bytes_match_heartbeat_and_handle_empty_and_all_closed() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        // 1. Empty open set yields exactly one empty-set statement per open carrier.
+        let empty_open = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let statement = revocation::encode_empty_set_statement().expect("statement");
+        let sent_empty = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ref = std::sync::Arc::clone(&sent_empty);
+        let report = execute_revocation_snapshot_round(
+            &empty_open,
+            test_machine_id(1),
+            move |topic, bytes, _peer, deadline| {
+                assert_eq!(deadline, REVOCATION_SNAPSHOT_BATCH_DEADLINE);
+                sent_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(report.total_batches, 3);
+        assert_eq!(
+            *sent_empty.lock().unwrap(),
+            vec![
+                (REVOCATION_V2_TOPIC, statement.clone()),
+                (REVOCATION_V3_TOPIC, statement.clone()),
+                (REVOCATION_TOPIC, statement.clone()),
+            ]
+        );
+
+        // 2. Non-empty set: snapshot bytes equal heartbeat bytes per carrier.
+        let mut populated = revocation::RevocationSet::new();
+        let owner = identity::AgentKeypair::generate().expect("agent");
+        let v1_rec = self_revocation_at(&owner, 1_000);
+        assert!(populated.verify_and_insert(v1_rec, None).expect("v1"));
+        assert!(populated.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+
+        let user = identity::UserKeypair::generate().expect("user");
+        let v3_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
+                grant_id: [9u8; 32],
+                owner: user.user_id(),
+                grant_expiry: 9_999_999_999,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v3 sign");
+        assert!(populated.verify_and_insert(v3_rec, None).expect("v3"));
+
+        let expected: Vec<(&'static str, Vec<u8>)> = REVOCATION_SNAPSHOT_CARRIERS
+            .into_iter()
+            .flat_map(|topic| {
+                revocation_heartbeat_batches(&populated, topic)
+                    .expect("hb")
+                    .into_iter()
+                    .map(move |bytes| (topic, bytes))
+            })
+            .collect();
+
+        let populated_lock = tokio::sync::RwLock::new(populated);
+        let sent_pop = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_pop_ref = std::sync::Arc::clone(&sent_pop);
+        let report_pop = execute_revocation_snapshot_round(
+            &populated_lock,
+            test_machine_id(2),
+            move |topic, bytes, _peer, _deadline| {
+                sent_pop_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        assert!(report_pop.any_open_carrier_sent);
+        assert_eq!(*sent_pop.lock().unwrap(), expected);
+
+        // 3. All carriers closed yields zero publishes.
+        let all_closed = tokio::sync::RwLock::new(revocation::RevocationSet::quarantined_carrier(
+            revocation::REVOCATION_CARRIER_V1
+                | revocation::REVOCATION_CARRIER_V2
+                | revocation::REVOCATION_CARRIER_V3,
+        ));
+        let sent_closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_closed_ref = std::sync::Arc::clone(&sent_closed);
+        let report_closed = execute_revocation_snapshot_round(
+            &all_closed,
+            test_machine_id(3),
+            move |topic, bytes, _peer, _deadline| {
+                sent_closed_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        assert!(!report_closed.any_open_carrier_sent);
+        assert_eq!(report_closed.total_batches, 0);
+        assert!(sent_closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_carrier_with_non_empty_records_emits_nothing_on_heartbeat_or_snapshot() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let agent = identity::AgentKeypair::generate().expect("agent");
+        let machine = identity::MachineKeypair::generate().expect("machine");
+        let user = identity::UserKeypair::generate().expect("user");
+        let cert = identity::AgentCertificate::issue(&user, &agent).expect("cert");
+
+        let v1_rec = self_revocation_at(&agent, 1_000);
+        let v2_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: agent.agent_id(),
+                machine: machine.machine_id(),
+                move_epoch: 1,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v2 sign");
+        let v3_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
+                grant_id: [3u8; 32],
+                owner: user.user_id(),
+                grant_expiry: 9_999_999_999,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v3 sign");
+
+        let carriers = [
+            (REVOCATION_TOPIC, revocation::REVOCATION_CARRIER_V1),
+            (REVOCATION_V2_TOPIC, revocation::REVOCATION_CARRIER_V2),
+            (REVOCATION_V3_TOPIC, revocation::REVOCATION_CARRIER_V3),
+        ];
+
+        for (closed_topic, closed_carrier) in carriers {
+            for is_quarantined in [true, false] {
+                let mut set = if is_quarantined {
+                    revocation::RevocationSet::quarantined_carrier(closed_carrier)
+                } else {
+                    let mut s = revocation::RevocationSet::new();
+                    s.hold_carrier_until_reconciled(closed_carrier);
+                    s
+                };
+                assert!(set.verify_and_insert(v1_rec.clone(), None).expect("v1"));
+                assert!(set.mark_seen([revocation::SeenSubject::Agent(agent.agent_id())]));
+                assert!(set
+                    .verify_and_insert(v2_rec.clone(), Some(&cert))
+                    .expect("v2"));
+                assert!(set.verify_and_insert(v3_rec.clone(), None).expect("v3"));
+                assert!(
+                    !revocation_publish_records(&set, closed_topic).is_empty(),
+                    "{closed_topic}: preconditions require non-empty in-memory records"
+                );
+                assert!(set.carrier_closed(closed_carrier));
+
+                // Heartbeat helper must emit nothing for the closed carrier and keep open carriers intact.
+                for (topic, _) in carriers {
+                    let batches = revocation_heartbeat_batches(&set, topic).expect("batches");
+                    if topic == closed_topic {
+                        assert!(
+                            batches.is_empty(),
+                            "{closed_topic} (quarantined={is_quarantined}): closed carrier with records must emit nothing"
+                        );
+                    } else {
+                        assert_eq!(
+                            batches,
+                            revocation::encode_revocation_batches(&revocation_publish_records(
+                                &set, topic
+                            ))
+                            .expect("expected"),
+                            "{topic}: open carrier must be unchanged"
+                        );
+                    }
+                }
+
+                // Snapshot round must also emit nothing for the closed carrier while sending open carriers.
+                let lock = tokio::sync::RwLock::new(set);
+                let sent_topics = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sent_ref = std::sync::Arc::clone(&sent_topics);
+                let report = execute_revocation_snapshot_round(
+                    &lock,
+                    test_machine_id(7),
+                    move |topic, _bytes, _peer, _deadline| {
+                        sent_ref.lock().unwrap().push(topic);
+                        async { Ok(TargetedPublishOutcome::Sent) }
+                    },
+                    |_pacing| async { true },
+                )
+                .await;
+                assert!(report.any_open_carrier_sent);
+                let topics = sent_topics.lock().unwrap();
+                assert!(!topics.contains(&closed_topic));
+                assert_eq!(topics.len(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_holds_publish_lock_preserves_last_gen_and_no_1857_round_reset() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let mut sender_set = revocation::RevocationSet::new();
+        let owner = identity::AgentKeypair::generate().expect("agent");
+        let rec = self_revocation_at(&owner, 1_000);
+        assert!(sender_set
+            .verify_and_insert(rec.clone(), None)
+            .expect("insert"));
+        assert!(sender_set.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+
+        let sender_lock = std::sync::Arc::new(tokio::sync::RwLock::new(sender_set));
+        let last_revocation_generation = std::sync::atomic::AtomicU64::new(0);
+        let entered_first = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let published_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_v1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let snap_task = {
+            let sender_lock = std::sync::Arc::clone(&sender_lock);
+            let entered_first = std::sync::Arc::clone(&entered_first);
+            let release_first = std::sync::Arc::clone(&release_first);
+            let call_count = std::sync::Arc::clone(&call_count);
+            let published_events = std::sync::Arc::clone(&published_events);
+            let captured_v1 = std::sync::Arc::clone(&captured_v1);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &sender_lock,
+                    test_machine_id(9),
+                    move |topic, bytes, _peer, _deadline| {
+                        let idx = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let entered_first = std::sync::Arc::clone(&entered_first);
+                        let release_first = std::sync::Arc::clone(&release_first);
+                        let published_events = std::sync::Arc::clone(&published_events);
+                        let captured_v1 = std::sync::Arc::clone(&captured_v1);
+                        async move {
+                            published_events
+                                .lock()
+                                .unwrap()
+                                .push(format!("snap:{topic}"));
+                            if topic == REVOCATION_TOPIC {
+                                captured_v1.lock().unwrap().push(bytes);
+                            }
+                            if idx == 0 {
+                                entered_first.notify_one();
+                                release_first.notified().await;
+                            }
+                            Ok(TargetedPublishOutcome::Sent)
+                        }
+                    },
+                    |_pacing| async { true },
+                )
+                .await
+            })
+        };
+
+        entered_first.notified().await;
+
+        // Concurrent heartbeat / local revoke attempting to acquire publish_lock MUST block
+        // until the snapshot finishes all three carriers (no interleaving).
+        let publish_lock = sender_lock.read().await.publish_lock();
+        assert!(
+            publish_lock.try_lock().is_err(),
+            "publish_lock must be held across all three carriers"
+        );
+        let concurrent_task = {
+            let published_events = std::sync::Arc::clone(&published_events);
+            tokio::spawn(async move {
+                let _guard = publish_lock.lock().await;
+                published_events
+                    .lock()
+                    .unwrap()
+                    .push("concurrent".to_string());
+            })
+        };
+        tokio::task::yield_now().await;
+        release_first.notify_one();
+
+        let report = snap_task.await.expect("snap join");
+        concurrent_task.await.expect("concurrent join");
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            *published_events.lock().unwrap(),
+            vec![
+                format!("snap:{REVOCATION_V2_TOPIC}"),
+                format!("snap:{REVOCATION_V3_TOPIC}"),
+                format!("snap:{REVOCATION_TOPIC}"),
+                "concurrent".to_string(),
+            ],
+            "concurrent publisher must not interleave inside a snapshot round"
+        );
+        assert_eq!(
+            last_revocation_generation.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "snapshot must never mutate last_revocation_generation"
+        );
+
+        // No #1857 round reset on the receiver when the same snapshot round arrives twice:
+        // receiver holds a quarantined carrier with an extra record so the candidate stays held
+        // without opening yet, and repeating the identical marked empty-set / round bytes must
+        // preserve the held candidate rather than resetting it.
+        let authority = identity::AgentKeypair::generate()
+            .expect("authority")
+            .agent_id();
+        let mut waiter =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        let v1_batches = captured_v1.lock().unwrap().clone();
+        assert_eq!(v1_batches.len(), 1);
+        let (records, round) =
+            revocation::decode_revocation_batch_with_round(&v1_batches[0]).expect("decode");
+        waiter.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &authority,
+            &records,
+            round,
+            true,
+        );
+        // Repeat the exact same snapshot batch BEFORE inserting the record: candidate stays intact.
+        waiter.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &authority,
+            &records,
+            round,
+            true,
+        );
+        assert!(
+            waiter.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "still waiting until the offered record verifies"
+        );
+        assert!(waiter.verify_and_insert(rec, None).expect("verify"));
+        assert!(
+            !waiter.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "repeating the held snapshot round must not reset the candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_1116_waiter_opens_from_trusted_only_and_repeat_does_not_thrash() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let trusted_sender = identity::AgentKeypair::generate()
+            .expect("trusted")
+            .agent_id();
+        let untrusted_sender = identity::AgentKeypair::generate()
+            .expect("untrusted")
+            .agent_id();
+
+        // 1. Empty-set statement snapshot: untrusted cannot open; trusted opens; repeat does not thrash.
+        let empty_source = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let empty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let empty_ref = std::sync::Arc::clone(&empty_batches);
+        let _ = execute_revocation_snapshot_round(
+            &empty_source,
+            test_machine_id(11),
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    empty_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        let stmt_bytes = empty_batches.lock().unwrap().pop().expect("v1 statement");
+        let (stmt_records, stmt_round) =
+            revocation::decode_revocation_batch_with_round(&stmt_bytes).expect("decode stmt");
+        assert!(stmt_records.is_empty());
+
+        let mut waiter_empty =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        waiter_empty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &untrusted_sender,
+            &stmt_records,
+            stmt_round,
+            false,
+        );
+        assert!(
+            waiter_empty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "untrusted empty-set snapshot must not open #1116 waiter"
+        );
+        waiter_empty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &stmt_records,
+            stmt_round,
+            true,
+        );
+        assert!(
+            !waiter_empty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "trusted empty-set snapshot must open #1116 waiter"
+        );
+
+        // 2. Non-empty snapshot round: untrusted cannot open; trusted opens; repeating a held
+        //    marked empty-set or non-empty round does not thrash candidates.
+        let mut nonempty_source = revocation::RevocationSet::new();
+        let subject = identity::AgentKeypair::generate().expect("subject");
+        let rec = self_revocation_at(&subject, 1_000);
+        assert!(nonempty_source
+            .verify_and_insert(rec.clone(), None)
+            .expect("insert"));
+        assert!(nonempty_source.mark_seen([revocation::SeenSubject::Agent(subject.agent_id())]));
+        let nonempty_lock = tokio::sync::RwLock::new(nonempty_source);
+        let nonempty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let nonempty_ref = std::sync::Arc::clone(&nonempty_batches);
+        let _ = execute_revocation_snapshot_round(
+            &nonempty_lock,
+            test_machine_id(12),
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    nonempty_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        let round_bytes = nonempty_batches.lock().unwrap().pop().expect("v1 round");
+        let (round_records, round_marker) =
+            revocation::decode_revocation_batch_with_round(&round_bytes).expect("decode round");
+
+        let mut waiter_nonempty =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &untrusted_sender,
+            &round_records,
+            round_marker,
+            false,
+        );
+        assert!(waiter_nonempty
+            .verify_and_insert(rec.clone(), None)
+            .expect("verify"));
+        assert!(
+            waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "untrusted non-empty snapshot must not open #1116 waiter"
+        );
+
+        // Trusted non-empty snapshot opens the waiter; repeating after open stays open and clean.
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &round_records,
+            round_marker,
+            true,
+        );
+        assert!(
+            !waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "trusted non-empty snapshot must open #1116 waiter"
+        );
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &round_records,
+            round_marker,
+            true,
+        );
+        assert!(!waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1));
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_1863_batch_cap_upload_fault_and_flat_pacing() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        // 1. #1863: strangers' self-revocations excluded from v1 snapshot batches.
+        let mut set = revocation::RevocationSet::new();
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let seen = identity::AgentKeypair::generate().expect("seen");
+        let stranger_rec = self_revocation_at(&stranger, 1_000);
+        let seen_rec = self_revocation_at(&seen, 1_000);
+        assert!(set
+            .verify_and_insert(stranger_rec.clone(), None)
+            .expect("s"));
+        assert!(set.verify_and_insert(seen_rec.clone(), None).expect("k"));
+        assert!(set.mark_seen([revocation::SeenSubject::Agent(seen.agent_id())]));
+
+        let set_lock = tokio::sync::RwLock::new(set);
+        let v1_sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let v1_ref = std::sync::Arc::clone(&v1_sent);
+        let _ = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(20),
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    v1_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async { true },
+        )
+        .await;
+        let mut decoded_hashes = std::collections::HashSet::new();
+        for batch in v1_sent.lock().unwrap().iter() {
+            for rec in revocation::decode_revocation_batch(batch).expect("decode") {
+                decoded_hashes.insert(rec.record_hash());
+            }
+        }
+        assert_eq!(
+            decoded_hashes,
+            std::collections::HashSet::from([seen_rec.record_hash()]),
+            "#1863: stranger self-revocation must be excluded from snapshot"
+        );
+        assert!(!decoded_hashes.contains(&stranger_rec.record_hash()));
+
+        // 2. Carrier needing >4 batches is skipped whole (never truncated);
+        //    multi-batch carrier (<=4 batches) sleeps flat 250 ms between batches only;
+        //    single-batch carrier sleeps zero times.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ref = std::sync::Arc::clone(&sent);
+        let sleeps_ref = std::sync::Arc::clone(&sleeps);
+        let report = execute_revocation_snapshot_round_with(
+            &set_lock,
+            test_machine_id(21),
+            |_set, topic| match topic {
+                // 5 batches -> exceeds cap of 4, must be skipped whole.
+                REVOCATION_V2_TOPIC => Ok(vec![vec![1], vec![2], vec![3], vec![4], vec![5]]),
+                // 3 batches -> publishes all 3 with 2 flat 250 ms sleeps between them.
+                REVOCATION_V3_TOPIC => Ok(vec![vec![10], vec![11], vec![12]]),
+                // 1 batch -> publishes 1 with 0 sleeps.
+                REVOCATION_TOPIC => Ok(vec![vec![20]]),
+                _ => Ok(Vec::new()),
+            },
+            move |topic, bytes, _peer, _deadline| {
+                sent_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            move |pacing| {
+                sleeps_ref.lock().unwrap().push(pacing);
+                async { true }
+            },
+        )
+        .await;
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "batch_cap")
+        );
+        assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "sent"));
+        assert_eq!(report.carrier_outcomes[2], (REVOCATION_TOPIC, "sent"));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                (REVOCATION_V3_TOPIC, vec![10]),
+                (REVOCATION_V3_TOPIC, vec![11]),
+                (REVOCATION_V3_TOPIC, vec![12]),
+                (REVOCATION_TOPIC, vec![20]),
+            ],
+            ">4-batch carrier must be skipped whole with zero batches published"
+        );
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![
+                REVOCATION_SNAPSHOT_BATCH_PACING,
+                REVOCATION_SNAPSHOT_BATCH_PACING,
+            ],
+            "flat 250 ms pacing between multi-batch sends only"
+        );
+
+        // 3. upload_cap.fault() skips the whole round without spending a bucket token
+        //    or arming cooldown; once fault clears, the peer is served.
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationSnapshotGate::new(t0);
+        let peer = test_machine_id(22);
+        let live = std::collections::HashSet::from([peer]);
+        gate.enqueue(peer, t0);
+        let _ = gate.poll(t0, &live, 1, false);
+        let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+
+        let skipped = gate.poll(t1, &live, 1, true);
+        assert!(
+            matches!(
+                skipped.outcome,
+                SnapshotPollOutcome::SkippedUploadFault { target, .. } if target == peer
+            ),
+            "upload_cap fault must skip the round"
+        );
+        assert_eq!(
+            gate.tokens, REVOCATION_SNAPSHOT_BUCKET_BURST,
+            "fault skip must not spend a token"
+        );
+        assert!(
+            !gate.cooldown.contains_key(&peer),
+            "fault skip must not arm cooldown"
+        );
+
+        let cleared = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 1, false);
+        assert!(matches!(cleared.outcome, SnapshotPollOutcome::Publish(_)));
     }
 
     /// #1868 review: machine subjects. A machine on a Known contact is
