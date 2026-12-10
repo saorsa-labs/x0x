@@ -807,59 +807,40 @@ def wait_x3_stage1_settled(
                 f"timed out after {fallback_wait_s}s waiting for x3 Stage 1 relayed connection"
             )
 
-    start_now = now_fn()
     tracked_gens = (initial[0], initial[1])
     probed_baseline = 0
-    probe_observed_at: float | None = start_now if initial[3] > 0 else None
-    gen_records: dict[tuple[int, int], tuple[int, float | None]] = {
-        tracked_gens: (probed_baseline, probe_observed_at)
-    }
-    gen_history: list[tuple[int, int]] = [tracked_gens]
-    deadline = start_now + settle_timeout_s
+    probe_observed_at: float | None = None
+    deadline = now_fn() + settle_timeout_s
     last_snapshot: tuple[int | None, int | None, int, int] = initial
     last_err: Exception | None = None
 
-    while deadline - now_fn() > 1e-9:
+    while now_fn() < deadline:
         try:
             gen_a, gen_b, rel_sessions, probed_total = sample_state()
             last_snapshot = (gen_a, gen_b, rel_sessions, probed_total)
             last_err = None
         except InfraError as exc:
             last_err = exc
-            remaining = deadline - now_fn()
-            if remaining <= 1e-9:
-                break
-            sleep_fn(min(interval_s, remaining))
+            sleep_fn(interval_s)
             continue
 
         if gen_a is not None and gen_b is not None and rel_sessions >= 1:
             current_gens = (gen_a, gen_b)
             if current_gens != tracked_gens:
-                gen_records[tracked_gens] = (probed_baseline, probe_observed_at)
                 tracked_gens = current_gens
-                gen_history.append(current_gens)
-                if current_gens in gen_records:
-                    probed_baseline, probe_observed_at = gen_records[current_gens]
-                else:
-                    probed_baseline = probed_total
-                    probe_observed_at = None
-                    gen_records[current_gens] = (probed_baseline, probe_observed_at)
+                probed_baseline = probed_total
+                probe_observed_at = None
             if probed_total > probed_baseline:
-                now = now_fn()
                 if probe_observed_at is None:
-                    probe_observed_at = now
-                    gen_records[tracked_gens] = (probed_baseline, probe_observed_at)
-                if now - probe_observed_at >= single_session_grace_s:
+                    probe_observed_at = now_fn()
+                if now_fn() - probe_observed_at >= single_session_grace_s:
                     return tracked_gens
-        remaining = deadline - now_fn()
-        if remaining <= 1e-9:
-            break
-        sleep_fn(min(interval_s, remaining))
+        sleep_fn(interval_s)
 
     extra = f", last_err={last_err}" if last_err is not None else ""
     raise AssertionFailure(
         f"timed out after {settle_timeout_s}s waiting for x3 Stage 1 migration task to settle "
-        f"(last={last_snapshot}, seen_gens={gen_history}{extra})"
+        f"(last={last_snapshot}{extra})"
     )
 
 
