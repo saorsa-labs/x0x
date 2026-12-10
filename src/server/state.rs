@@ -604,12 +604,14 @@ pub struct DaemonNetworkConfig {
 
     /// Default-on public-node auto-promotion (`[network] auto_promote_public`, default `true`).
     ///
-    /// When enabled and the daemon starts as `Leaf`, sustained global direct
-    /// inbound reachability (verified by `ant-quic`) auto-promotes the node to
-    /// bounded MASQUE relay serving while gossip stays `Leaf`. Loss of
-    /// reachability demotes it.
-    /// Static backbone `Full` nodes (`dual_listen`, `seed_addr`,
-    /// `managed_binary`, `operator_relay`) are never affected.
+    /// When enabled and the daemon starts as `Leaf`, 15 minutes (30 consecutive
+    /// 30 s checks) of global direct inbound reachability (verified by
+    /// `ant-quic`) auto-promotes the node to bounded MASQUE relay serving with
+    /// a `256/512 KiB/s` `shed_normal` egress budget (keeping any explicit
+    /// `shed_normal` budget) while gossip stays `Leaf` and the upload cap stays
+    /// enforced. 10 consecutive negative checks (5 min) demote it and restore
+    /// the baseline egress budget. Static backbone `Full` nodes (`dual_listen`,
+    /// `seed_addr`, `managed_binary`, `operator_relay`) are never affected.
     #[serde(default = "default_auto_promote_public")]
     pub auto_promote_public: bool,
 }
