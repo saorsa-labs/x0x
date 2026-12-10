@@ -2337,8 +2337,16 @@ impl crate::Agent {
         // here and the owner's other installs should learn it. The caller
         // still gets the error (a 5xx), and a retry rewrites both files.
         if let Some(rt) = &self.gossip_runtime {
-            let publish_lock = self.revocation_set.read().await.publish_lock();
-            let _one_round = publish_lock.lock().await;
+            let (publish_lock, snapshot_preempt) = {
+                let set = self.revocation_set.read().await;
+                (set.publish_lock(), set.snapshot_preempt())
+            };
+            // Drop the pre-emption guard as soon as the lock is acquired so
+            // queued snapshots wait on the lock instead of burning bucket tokens.
+            let _one_round = {
+                let _preempt = snapshot_preempt.raise();
+                publish_lock.lock().await
+            };
             let records = self.revocation_set.read().await.share_grant_records();
             if let Ok(batches) = crate::revocation::encode_revocation_batches(&records) {
                 for bytes in batches {
