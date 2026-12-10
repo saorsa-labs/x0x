@@ -12,7 +12,9 @@ process is in [`docs/release-train.md`](../../docs/release-train.md).
   index, then runs `ci-local.sh` on the train head.
 - `repin.py`: recomputes the sha256 pins in `docs/adr/consolidated/index.json`.
 - `patch-aarch64-prepare.py`: aarch64 patches applied inside the VM after sync.
-- `x0x-ci.yaml`: the Lima config for `x0x-ci3` (vz, aarch64 Ubuntu 24.04).
+- `x0x-ci.yaml`: the Lima config for `x0x-ci3` (vz, aarch64 Ubuntu 24.04). The
+  amd64 apt source lines were added when mirroring; recreating the VM from this
+  file has not been tested yet.
 
 `X0X_CI_HOME` (default `~/x0x-ci`) and `X0X_CI_VM` (default `x0x-ci3`) set the
 paths. Never run these on the shared Grok box.

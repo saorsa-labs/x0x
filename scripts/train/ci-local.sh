@@ -15,16 +15,20 @@
 #   2. Clippy Lint         (cargo clippy --all-targets --all-features)    native macOS
 #   3. Documentation       (RUSTDOCFLAGS="-D warnings" cargo doc)         native macOS
 #   4. Build linux-x64-gnu (cargo zigbuild --release --locked ...)        native macOS
-#   5. Test Suite          (nextest-isolated.sh inside Lima VM x0x-ci)    Lima aarch64 Linux
+#   5. Test Suite          (nextest-isolated.sh inside the Lima VM)       Lima aarch64 Linux
 #
 # Logs: ~/x0x-ci/runs/<ref>-<sha>-<timestamp>/
 set -euo pipefail
 
 START_VM=false
 if [[ "${1:-}" == "--start-vm" ]]; then START_VM=true; shift; fi
+: "${1:?Usage: ci-local.sh [--start-vm] <git-ref-or-PR-number>}"
 X0X_CI_HOME="${X0X_CI_HOME:-$HOME/x0x-ci}"
+mkdir -p "$X0X_CI_HOME"
 # One CI run at a time on this host.
-LOCKDIR="$X0X_CI_HOME/.run.lock.d"; until mkdir "$LOCKDIR" 2>/dev/null; do sleep 20; done; trap 'rmdir "$LOCKDIR"' EXIT
+LOCKDIR="$X0X_CI_HOME/.run.lock.d"; until mkdir "$LOCKDIR" 2>/dev/null; do sleep 20; done
+trap 'rmdir "$LOCKDIR" 2>/dev/null || true' EXIT
+trap 'exit 130' INT TERM
 
 # Raise fd limit for linking many .rlib files (macOS soft default is 256)
 ulimit -n 65536 2>/dev/null || true
@@ -168,7 +172,8 @@ COPYFILE_DISABLE=1 tar -C "$REPO_DIR" --exclude='./target' -czf - . | \
 limactl shell "$VM_NAME" bash -c 'python3 ~/x0x-build/scripts/train/patch-aarch64-prepare.py' || true
 
 echo "[Test Suite] running nextest-isolated.sh in VM..."
-# Run exactly as CI does (ci.yml "Run tests" step), minus the x0x_0041 filter
+# Full workspace suite; two binaries that exec x86_64-only code are excluded
+# (QEMU on the aarch64 VM cannot run them).
 if limactl shell "$VM_NAME" bash -c '
     set -euo pipefail
     export PATH="$HOME/.cargo/bin:$PATH"

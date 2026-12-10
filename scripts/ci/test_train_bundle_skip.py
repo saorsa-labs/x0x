@@ -71,7 +71,7 @@ def violations(name, text):
         if line.lstrip().startswith('#') or 'train/' not in line:
             continue
         if line not in (ANCHOR, PLAIN):
-            found.append(f'{name}: train/ skip differs from the pinned condition: {line.strip()}')
+            found.append(f'{name}: member-draft skip differs from the pinned condition: {line.strip()}')
     if not re.search(r'^  pull_request:\n' + re.escape(PR_TYPES) + r'\n', text, flags=re.MULTILINE):
         found.append(f'{name}: pull_request must list ready_for_review: {PR_TYPES.strip()}')
     lines = text.splitlines()

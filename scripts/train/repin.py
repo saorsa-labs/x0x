@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Recompute sha256 pins in docs/adr/consolidated/index.json from the slot files."""
-import hashlib, json, pathlib, re, sys
+import hashlib, json, pathlib
 d = pathlib.Path("docs/adr/consolidated")
 p = d / "index.json"
 text = p.read_text()
