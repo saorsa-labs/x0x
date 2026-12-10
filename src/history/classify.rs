@@ -693,6 +693,19 @@ mod tests {
     }
 
     #[test]
+    fn app_json_with_event_and_group_id_is_protocol_group_meta() {
+        // Deliberate boundary: every NamedGroupMetadataEvent carries string
+        // `"event"` and `"group_id"`, so app JSON with both strings is classed
+        // as protocol/group_meta (filtered off default streams and history).
+        let payload = br#"{"event":"typing","group_id":"g1"}"#;
+        assert_eq!(classify_dm_payload(payload), DmPayloadClass::Ephemeral);
+        assert_eq!(
+            classify_dm_content(payload),
+            DmContentClassification::protocol("protocol/group_meta")
+        );
+    }
+
+    #[test]
     fn classify_dm_content_covers_all_protocol_kinds() {
         let mut voice = VOICE_SIGNALING_DM_PREFIX.to_vec();
         voice.extend_from_slice(br#"{"type":"offer"}"#);
