@@ -420,5 +420,233 @@ printf '%s\\n' "127.0.0.1:65535" > "$DIR/api.port"
             self.assertNotIn("x0x is running", output)
 
 
+
+HEALTH_JSON = (
+    '{"ok":true,"status":"healthy","version":"0.48.0","peers":0,"send_ready_peers":0,'
+    '"uptime_secs":0,"verdict":{"verdict":"healthy","reasons":[],"inputs":{"peers":{"state":"ok"}}},'
+    '"identity":{"state":"ok","agent":true,"machine":true,"user_present":false}}'
+)
+INTRO_JSON = (
+    '{"ok":true,"agent_id":"a0cea267dbf5520e35c7f3d6941f55fc881f0f3653c8a047ef2b5e930436d4a1",'
+    '"display_name":null,"identity_words":"old tradition ground retain",'
+    '"services":[{"name":"presence","description":"Online, offline","min_trust":"unknown"}]}'
+)
+AGENT_JSON = '{"ok":true,"agent_public_key":"' + "5f25f0f3" * 400 + '"}'
+
+
+class InstallShellSummaryTests(unittest.TestCase):
+    """S3 and S6 (fresh-install test, 10 Dec 2026): the end of a successful
+    install printed the raw /health and /agent JSON (about 6 KB of keys),
+    PATH advice in the middle, and `Try: x0x gui`, which fails until PATH is
+    fixed. Every run here is a dry run: fake curl, fake daemon, temp HOME."""
+
+    def run_install(
+        self,
+        tmp: Path,
+        args: list[str],
+        extra_env: dict[str, str] | None = None,
+        answer: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{PLATFORM}"
+        home = tmp / "home"
+        archive = tmp / f"x0x-{PLATFORM}.tar.gz"
+        fake_bin.mkdir()
+        archive_dir.mkdir(parents=True)
+        home.mkdir()
+        fake_uname(fake_bin)
+        write_executable(
+            archive_dir / "x0xd",
+            """#!/usr/bin/env sh
+NAME=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --name) shift; NAME="$1" ;;
+    esac
+    shift
+done
+DIR="${XDG_DATA_HOME:-$HOME/.local/share}/x0x${NAME:+-$NAME}"
+mkdir -p "$DIR"
+printf '%s\\n' "127.0.0.1:65535" > "$DIR/api.port"
+printf '%s' "test-token" > "$DIR/api-token"
+""",
+        )
+        fake_x0x(archive_dir / "x0x")
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{PLATFORM}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{PLATFORM}/x0x")
+        files_dir = tmp / "files"
+        files_dir.mkdir()
+        for name, data in signed_release_files(archive).items():
+            (files_dir / name).write_bytes(data)
+        for name, body in (
+            ("health.json", HEALTH_JSON),
+            ("intro.json", INTRO_JSON),
+            ("agent.json", AGENT_JSON),
+        ):
+            (files_dir / name).write_text(body + "\n", encoding="utf-8")
+        write_executable(
+            fake_bin / "curl",
+            fake_curl_script(
+                files_dir,
+                archive,
+                f"""case "$URL" in
+    */health) cat "{files_dir / 'health.json'}" ;;
+    */introduction) cat "{files_dir / 'intro.json'}" ;;
+    */agent) cat "{files_dir / 'agent.json'}" ;;
+    *) exit 1 ;;
+esac
+""",
+            ),
+        )
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(tmp / "data"),
+                "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+                "XOX_CALLS": str(tmp / "x0x-calls.log"),
+                "SHELL": "/bin/zsh",
+            }
+        )
+        env.pop("ZDOTDIR", None)
+        env.update(extra_env or {})
+        if answer is not None:
+            return self.run_on_tty(args, env, answer), home
+        result = subprocess.run(
+            ["sh", str(INSTALL_SH), *args],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return result, home
+
+    def run_on_tty(
+        self, args: list[str], env: dict[str, str], answer: str
+    ) -> subprocess.CompletedProcess[str]:
+        """Run the installer with a pseudo-terminal as its controlling
+        terminal, stdout and /dev/tty, and type `answer` at the PATH prompt."""
+        import fcntl
+        import pty
+        import select
+        import termios
+
+        master, slave = pty.openpty()
+
+        def take_tty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            ["sh", str(INSTALL_SH), *args],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=slave,
+            stderr=slave,
+            preexec_fn=take_tty,
+        )
+        os.close(slave)
+        output = b""
+        answered = False
+        while True:
+            ready, _, _ = select.select([master], [], [], 20)
+            if not ready:
+                proc.kill()
+                self.fail(f"installer stalled: {output.decode(errors='replace')}")
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output += chunk
+            if not answered and b"[y/N] " in output:
+                os.write(master, answer.encode() + b"\n")
+                answered = True
+        os.close(master)
+        code = proc.wait(timeout=20)
+        text = output.decode(errors="replace").replace("\r\n", "\n")
+        self.assertTrue(answered, f"no PATH prompt on a terminal: {text}")
+        return subprocess.CompletedProcess(args, code, text, "")
+
+    def test_yes_at_the_prompt_appends_the_path_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home = self.run_install(Path(tmpdir), [], answer="y")
+            rc = home / ".zshrc"
+            self.assertIn(f"Added to {rc}.", result.stdout)
+            self.assertEqual(
+                rc.read_text(encoding="utf-8"),
+                '\n# Added by the x0x installer\nexport PATH="$HOME/.local/bin:$PATH"\n',
+            )
+
+    def test_the_default_answer_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home = self.run_install(Path(tmpdir), [], answer="")
+            self.assertFalse((home / ".zshrc").exists())
+            self.assertIn(f"To keep it, add that line to {home}/.zshrc.", result.stdout)
+
+    def test_summary_replaces_the_json_dump(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home = self.run_install(Path(tmpdir), ["--name", "fresh"])
+            out = result.stdout
+            self.assertIn(
+                "  Agent:    a0cea267dbf5520e35c7f3d6941f55fc881f0f3653c8a047ef2b5e930436d4a1\n",
+                out,
+            )
+            self.assertIn("  Identity: old tradition ground retain\n", out)
+            self.assertIn("  Version:  0.48.0\n", out)
+            self.assertIn("  Peers:    0 (still connecting", out)
+            self.assertNotIn("5f25f0f3", out, "no key material")
+            self.assertNotIn('{"ok"', out, "no raw JSON")
+            self.assertNotIn("Health:", out)
+            cli = f"{home}/.local/bin/x0x --name fresh"
+            self.assertIn(f"  {cli} gui ", out, "Try hints use the full path and the name")
+            self.assertIn(f"  Details:  {cli} health", out)
+
+    def test_path_advice_comes_last_and_nothing_is_written_without_a_tty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home = self.run_install(Path(tmpdir), [])
+            lines = result.stdout.rstrip("\n").splitlines()
+            advice = lines.index(
+                "x0x is not on your PATH yet. To use plain 'x0x' in this shell, run:"
+            )
+            self.assertGreater(advice, lines.index("Try:"), "PATH advice follows the hints")
+            self.assertIn('    export PATH="$HOME/.local/bin:$PATH"', lines[advice:])
+            self.assertEqual(lines[-1], f"To keep it, add that line to {home}/.zshrc.")
+            self.assertFalse((home / ".zshrc").exists(), "no prompt, so no rc write")
+
+    def test_no_path_advice_when_bin_is_on_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            home_bin = tmp / "home" / ".local" / "bin"
+            path = f"{tmp / 'fake-bin'}{os.pathsep}{home_bin}{os.pathsep}{tmp / 'installer-tools'}"
+            result, _ = self.run_install(tmp, [], {"PATH": path})
+            self.assertNotIn("not on your PATH", result.stdout)
+            self.assertTrue(result.stdout.rstrip().endswith("Docs: https://github.com/saorsa-labs/x0x"))
+
+    def test_existing_rc_entry_is_recognised(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zdot = tmp / "zdot"
+            zdot.mkdir()
+            rc = zdot / ".zshrc"
+            rc.write_text('export PATH="$HOME/.local/bin:$PATH"\n', encoding="utf-8")
+            result, _ = self.run_install(tmp, [], {"ZDOTDIR": str(zdot)})
+            self.assertIn(f"{rc} already mentions ~/.local/bin", result.stdout)
+            self.assertEqual(rc.read_text(encoding="utf-8").count(".local/bin"), 1)
+
+    def test_no_start_hint_uses_the_full_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, home = self.run_install(Path(tmpdir), ["--no-start"])
+            self.assertIn(f"Start it later with: {home}/.local/bin/x0x start", result.stdout)
+            self.assertIn("not on your PATH", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

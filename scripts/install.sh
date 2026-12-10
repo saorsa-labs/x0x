@@ -548,15 +548,82 @@ if [ -f "$BIN/x0x-bootstrap" ]; then
     echo "Removed stale x0x-bootstrap (no longer needed since v0.8.0)"
 fi
 
-# Check PATH
-case ":$PATH:" in
-    *":$BIN:"*) ;;
-    *)
-        echo ""
-        echo "  Add to PATH: export PATH=\"\$HOME/.local/bin:\$PATH\""
-        echo "  Add to ~/.bashrc or ~/.zshrc to make permanent."
-        ;;
-esac
+# The CLI as a user should type it in the hints below: a full path, since
+# $BIN is often not on PATH yet, plus the instance name.
+CLI_HINT="$BIN/x0x"
+if [ -n "$NAME" ]; then
+    CLI_HINT="$CLI_HINT --name $NAME"
+fi
+
+# Print one top-level field of a compact JSON object (string quotes
+# stripped). The daemon's /health and /introduction replies are flat enough
+# for this; it avoids needing jq or python on a fresh machine.
+json_field() {
+    # shellcheck disable=SC2020 # two characters, each mapped to a newline
+    printf '%s' "$1" | tr ',{' '\n\n' | awk -v k="\"$2\":" '
+        { sub(/^[ \t]*/, "") }
+        index($0, k) == 1 {
+            v = substr($0, length(k) + 1)
+            sub(/^[ \t]*"/, "", v)
+            sub(/"?[]} \t]*$/, "", v)
+            print v
+            exit
+        }'
+}
+
+# The shell startup file a PATH line belongs in, or nothing for a shell
+# whose syntax differs (fish) or that we do not recognise.
+shell_rc_file() {
+    case "${SHELL##*/}" in
+        zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
+        bash)
+            if [ "$OS" = "Darwin" ]; then
+                echo "$HOME/.bash_profile"
+            else
+                echo "$HOME/.bashrc"
+            fi
+            ;;
+        sh | dash | ksh) echo "$HOME/.profile" ;;
+        *) echo "" ;;
+    esac
+}
+
+# PATH advice goes last so it is not scrolled away. When stdout is a
+# terminal and /dev/tty can be read (curl | sh leaves stdin on the pipe),
+# offer to append the line to the shell's startup file; the default is no.
+path_advice() {
+    case ":$PATH:" in
+        *":$BIN:"*) return 0 ;;
+    esac
+    PATH_LINE="export PATH=\"\$HOME/.local/bin:\$PATH\""
+    RC_FILE=$(shell_rc_file)
+    echo ""
+    echo "x0x is not on your PATH yet. To use plain 'x0x' in this shell, run:"
+    echo ""
+    echo "    $PATH_LINE"
+    echo ""
+    if [ -z "$RC_FILE" ]; then
+        echo "Add that line to your shell's startup file to keep it."
+        return 0
+    fi
+    if [ -f "$RC_FILE" ] && grep -F '.local/bin' "$RC_FILE" >/dev/null 2>&1; then
+        echo "$RC_FILE already mentions ~/.local/bin; open a new terminal to pick it up."
+        return 0
+    fi
+    if [ -t 1 ] && (exec </dev/tty) 2>/dev/null; then
+        printf 'Add it to %s now? [y/N] ' "$RC_FILE"
+        ANSWER=""
+        read -r ANSWER </dev/tty || ANSWER=""
+        case "$ANSWER" in
+            y | Y | yes | YES)
+                printf '\n# Added by the x0x installer\n%s\n' "$PATH_LINE" >> "$RC_FILE"
+                echo "Added to $RC_FILE. Open a new terminal, or run the line above."
+                return 0
+                ;;
+        esac
+    fi
+    echo "To keep it, add that line to $RC_FILE."
+}
 
 # ── Seed the shared peer cache ──────────────────────────────────────────────
 
@@ -573,7 +640,8 @@ if [ "$NO_START" = true ]; then
     echo ""
     echo "x0x installed (daemon not started: --no-start)"
     echo "  Binaries: $BIN/x0xd, $BIN/x0x"
-    echo "  Start it later with: x0x start"
+    echo "  Start it later with: $CLI_HINT start"
+    path_advice
     exit 0
 fi
 
@@ -623,15 +691,28 @@ if [ "$HEALTH_OK" != true ]; then
 fi
 
 TOKEN=$(cat "$INSTANCE_DIR/api-token" 2>/dev/null || true)
-AGENT=$(http_get_auth "http://$API/agent" "$TOKEN" 2>/dev/null || echo '{}')
+INTRO=$(http_get_auth "http://$API/introduction" "$TOKEN" 2>/dev/null || echo '{}')
+AGENT_ID=$(json_field "$INTRO" agent_id)
+IDENTITY_WORDS=$(json_field "$INTRO" identity_words)
+VERSION=$(json_field "$HEALTH" version)
+PEERS=$(json_field "$HEALTH" peers)
+case "$PEERS" in
+    '' | null) PEERS="unknown" ;;
+    0) PEERS="0 (still connecting; this usually takes a few seconds)" ;;
+esac
 
 echo ""
 echo "x0x is running"
-echo "  API:    http://$API"
-echo "  Health: $HEALTH"
-echo "  Agent:  $AGENT"
-echo "  Log:    $INSTANCE_DIR/x0xd.log"
-echo "  PID:    $PID"
+echo "  Agent:    ${AGENT_ID:-unknown}"
+if [ -n "$IDENTITY_WORDS" ] && [ "$IDENTITY_WORDS" != "null" ]; then
+    echo "  Identity: $IDENTITY_WORDS"
+fi
+echo "  Version:  ${VERSION:-unknown}"
+echo "  Peers:    $PEERS"
+echo "  API:      http://$API"
+echo "  Log:      $INSTANCE_DIR/x0xd.log"
+echo "  PID:      $PID"
+echo "  Details:  $CLI_HINT health   and   $CLI_HINT agent"
 
 # ── Autostart on boot (optional) ────────────────────────────────────────────
 
@@ -647,8 +728,11 @@ fi
 # ── Summary ─────────────────────────────────────────────────────────────────
 
 echo ""
-echo "Try:  x0x gui                   Open the web GUI"
-echo "      x0x autostart             Start on boot"
-echo "      x0x autostart --remove    Remove autostart"
+echo "Try:"
+echo "  $CLI_HINT gui                  Open the web GUI"
+echo "  $CLI_HINT agent card           Your shareable identity card"
+echo "  $CLI_HINT autostart            Start on boot"
+echo "  $CLI_HINT autostart --remove   Remove autostart"
 echo ""
 echo "Docs: https://github.com/$REPO"
+path_advice
