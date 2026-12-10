@@ -83,10 +83,27 @@ pub async fn send(
     Ok(())
 }
 
-/// One line on what happened to a successful `POST /direct/send`, plus the
-/// receipt command when the send has a logical id. A failed send is an
-/// error and is rendered by the client.
+/// What happened to a successful `POST /direct/send`: the `ok:` line that
+/// SKILL.md documents as the durable-commit signal (agents match it), one
+/// outcome line, and the receipt command when the send has a logical id.
+/// A failed send is an error and is rendered by the client.
 fn send_outcome(
+    resp: &serde_json::Value,
+    agent_id: &str,
+    logical_id: Option<&str>,
+    durable: bool,
+) -> String {
+    let ok = match resp.get("ok") {
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        _ => "unknown".to_string(),
+    };
+    format!(
+        "ok: {ok}\n{}",
+        send_outcome_line(resp, agent_id, logical_id, durable)
+    )
+}
+
+fn send_outcome_line(
     resp: &serde_json::Value,
     agent_id: &str,
     logical_id: Option<&str>,
@@ -222,7 +239,7 @@ mod tests {
         });
         assert_eq!(
             send_outcome(&resp, PEER, None, true),
-            "delivered: the recipient acknowledged it (path gossip_inbox, 0 retries)"
+            "ok: true\ndelivered: the recipient acknowledged it (path gossip_inbox, 0 retries)"
         );
     }
 
@@ -232,7 +249,8 @@ mod tests {
         assert_eq!(
             send_outcome(&resp, PEER, Some("order-42"), true),
             format!(
-                "delivered: the recipient acknowledged it (path raw_quic_acked, 1 retries)\n\
+                "ok: true\n\
+                 delivered: the recipient acknowledged it (path raw_quic_acked, 1 retries)\n\
                  check with: x0x direct receipt order-42 {PEER}"
             )
         );
@@ -251,7 +269,8 @@ mod tests {
         assert_eq!(
             send_outcome(&resp, PEER, Some("order-42"), true),
             format!(
-                "pending: queued; the daemon keeps retrying until 1796940000000 (unix ms)\n\
+                "ok: true\n\
+                 pending: queued; the daemon keeps retrying until 1796940000000 (unix ms)\n\
                  check with: x0x direct receipt order-42 {PEER}"
             )
         );
@@ -260,12 +279,22 @@ mod tests {
     #[test]
     fn non_durable_send_does_not_claim_delivery() {
         let resp = serde_json::json!({"ok": true, "path": "raw_quic", "retries_used": 0});
-        let line = send_outcome(&resp, PEER, None, false);
+        let out = send_outcome(&resp, PEER, None, false);
         assert!(
-            line.starts_with("sent: no delivery ACK was requested"),
-            "{line}"
+            out.starts_with("ok: true\nsent: no delivery ACK was requested"),
+            "{out}"
         );
-        assert!(!line.contains("delivered"), "{line}");
+        assert!(!out.contains("delivered"), "{out}");
+    }
+
+    /// SKILL.md: "`ok: true` means the recipient daemon durably committed the
+    /// message". The agent usability eval and agents in the field match that
+    /// text in the CLI output, so the short default must keep it.
+    #[test]
+    fn default_output_keeps_the_documented_ok_signal() {
+        let resp = serde_json::json!({"ok": true, "path": "gossip_inbox", "retries_used": 0});
+        let out = send_outcome(&resp, PEER, None, true);
+        assert_eq!(out.lines().next(), Some("ok: true"), "{out}");
     }
 
     /// Text mode prints the summary; the default and `--verbose` paths both
