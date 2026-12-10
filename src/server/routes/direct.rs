@@ -2374,22 +2374,23 @@ mod tests {
         assert!(budget > config.ack_window(), "budget {budget:?}");
     }
 
-    /// WHY: #2378 the CLI restates the daemon's clamp and window; its HTTP
-    /// timeout must still outlast every window this route can run.
+    /// WHY: #2378 the CLI waits 90 s for `/direct/send` (`DIRECT_SEND_TIMEOUT`
+    /// in `x0x-client`, #2399); the largest ACK window this route can run
+    /// plus the 30 s publish and response margin must still fit, or the CLI
+    /// loses the 504 body. Raise that constant if this test fails.
     #[test]
-    fn issue2378_cli_http_timeout_covers_every_route_ack_window() {
+    fn issue2378_cli_send_timeout_covers_every_route_ack_window() {
+        const CLI_SEND_TIMEOUT: Duration = Duration::from_secs(90);
         for asked in [0, 1_999, 2_000, 8_000, 12_345, 20_000, 25_000, u64::MAX] {
             let config = config_ok(serde_json::json!({
                 "agent_id": "00".repeat(32),
                 "payload": "",
                 "ack_timeout_ms": asked,
             }));
-            let http = crate::cli::commands::direct::direct_send_http_timeout(Some(asked));
-            assert_eq!(
-                http,
-                Duration::from_secs(90)
-                    .max(config.ack_window().saturating_add(Duration::from_secs(30))),
-                "ack_timeout_ms {asked}"
+            assert!(
+                config.ack_window().saturating_add(Duration::from_secs(30)) <= CLI_SEND_TIMEOUT,
+                "ack_timeout_ms {asked}: window {:?}",
+                config.ack_window()
             );
         }
     }

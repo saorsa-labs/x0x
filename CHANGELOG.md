@@ -16,7 +16,6 @@ All notable changes to this project will be documented in this file.
 ### Changed
 
 - **Durable send timeout `reason` (#2378).** A send that published its envelope and waited for the ACK (`ack_wait_ms > 0`) now reports `reason: "ack_timeout"`, also when no live direct connection exists. Before, such a gossip-only timeout reported `no_live_path`. `advert_expired` still wins, and `no_live_path` now means nothing was published and no live direct path existed. Applies to the 504 body and to `/diagnostics/dm` `timeout:<reason>` outcomes.
-- **`x0x direct send` waits up to 90 s for `/direct/send` (#2378),** or the ACK window plus 30 s if longer, instead of the client's 30 s default, so it receives the 504 body.
 - **Queued durable send attempt budget is 15 s (#2378),** up from 10 s, so one worker attempt covers a publish plus the 8 s ACK attempt. The deadline still shortens it.
 - **Auto-promotion is relay-only (D5, A06 amendment of 9 Dec 2026).** A reachable home node that `PublicAutoPromoteTracker` promotes now keeps `Leaf` gossip participation, its `Leaf` egress budget and byte policy, and its upload cap (`3.0` Mbps default when `max_upload_mbps` is unset). It only enables bounded community MASQUE relay serving (`8` sessions, `250_000 B/s` aggregate, `62_500 B/s` per session). `GET /diagnostics/gossip` reports `participation.reason = "auto_promoted_relay"` only while that relay serving runs. Configured `Full` nodes are unchanged. `UploadCap::set_enforcement_bypass` is removed; `PubSubManager::apply_auto_promote_transition` is added.
 

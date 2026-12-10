@@ -3,7 +3,6 @@
 use crate::cli::{print_value, DaemonClient, OutputFormat};
 use anyhow::Result;
 use base64::Engine;
-use std::time::Duration;
 
 /// `x0x direct connect` — POST /agents/connect
 pub async fn connect(client: &DaemonClient, agent_id: &str) -> Result<()> {
@@ -12,29 +11,6 @@ pub async fn connect(client: &DaemonClient, agent_id: &str) -> Result<()> {
     let resp = client.post("/agents/connect", &body).await?;
     print_value(client.format(), &resp);
     Ok(())
-}
-
-/// The HTTP timeout of `POST /direct/send`. The client's 30 s default is
-/// shorter than a durable send's 24 s ACK window plus its publish stage, so
-/// the CLI would drop the 504 body.
-pub const DIRECT_SEND_HTTP_TIMEOUT: Duration = Duration::from_secs(90);
-
-/// Margin over the ACK window for the strict gate, publish and response.
-const DIRECT_SEND_HTTP_MARGIN: Duration = Duration::from_secs(30);
-
-/// #2378: the HTTP timeout for a send with this `--ack-timeout-ms`: the
-/// daemon's ACK window for the clamped value plus a margin, and never below
-/// [`DIRECT_SEND_HTTP_TIMEOUT`]. The CLI may not use the core `dm` module
-/// (crate split plan), so the daemon's clamp (2000..=20000 ms) and window
-/// (two attempts plus one equal backoff) are restated here;
-/// `issue2378_cli_http_timeout_covers_every_route_ack_window` in the route
-/// tests pins them to the daemon.
-pub(crate) fn direct_send_http_timeout(ack_timeout_ms: Option<u64>) -> Duration {
-    let Some(ms) = ack_timeout_ms else {
-        return DIRECT_SEND_HTTP_TIMEOUT;
-    };
-    let window = Duration::from_millis(ms.clamp(2_000, 20_000)).saturating_mul(3);
-    DIRECT_SEND_HTTP_TIMEOUT.max(window.saturating_add(DIRECT_SEND_HTTP_MARGIN))
 }
 
 /// `x0x direct send` — POST /direct/send
@@ -98,13 +74,7 @@ pub async fn send(
     if let Some(ms) = ack_timeout_ms {
         body["ack_timeout_ms"] = serde_json::json!(ms);
     }
-    let resp = client
-        .post_with_timeout(
-            "/direct/send",
-            &body,
-            direct_send_http_timeout(ack_timeout_ms),
-        )
-        .await?;
+    let resp = client.post("/direct/send", &body).await?;
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -413,26 +383,6 @@ mod tests {
             "an omitted logical_id must not be sent as null"
         );
         assert!(requests[1].get("deliver_until_ms").is_none());
-    }
-
-    /// WHY: #2378 the send must outlive the daemon's ACK window or the CLI
-    /// loses the 504 body; the window comes from the clamped value.
-    #[test]
-    fn direct_send_http_timeout_covers_the_ack_window() {
-        assert_eq!(direct_send_http_timeout(None), DIRECT_SEND_HTTP_TIMEOUT);
-        assert_eq!(DIRECT_SEND_HTTP_TIMEOUT, Duration::from_secs(90));
-        assert_eq!(
-            direct_send_http_timeout(Some(2_000)),
-            Duration::from_secs(90)
-        );
-        assert_eq!(
-            direct_send_http_timeout(Some(20_000)),
-            Duration::from_secs(90)
-        );
-        assert_eq!(
-            direct_send_http_timeout(Some(u64::MAX)),
-            Duration::from_secs(90)
-        );
     }
 
     #[tokio::test]

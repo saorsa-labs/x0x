@@ -2043,9 +2043,6 @@ Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
 send waits for the message ACK.
 
-`x0x direct send` waits up to 90 s for the `/direct/send` response, or the
-ACK window plus 30 s if that is longer, so it receives the 504 body.
-
 ### Direct send ACK transport diagnostics
 
 On a successful `POST /direct/send`, `path` names the payload send strategy.

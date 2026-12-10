@@ -323,30 +323,6 @@ impl DaemonClient {
         self.handle_response(resp).await
     }
 
-    /// Send a POST with a JSON body and a per-request timeout (overrides the
-    /// client default).
-    pub async fn post_with_timeout<T: Serialize + ?Sized>(
-        &self,
-        path: &str,
-        body: &T,
-        timeout: Duration,
-    ) -> Result<serde_json::Value> {
-        if self.dump {
-            let value = serde_json::to_value(body).context("dump: serialize body")?;
-            return self.emit_dump("POST", path, Some(value));
-        }
-        let resp = self
-            .client
-            .post(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
-            .json(body)
-            .timeout(timeout)
-            .send()
-            .await
-            .context("request failed")?;
-        self.handle_response(resp).await
-    }
-
     /// Send a POST request with no body.
     pub async fn post_empty(&self, path: &str) -> Result<serde_json::Value> {
         if self.dump {
