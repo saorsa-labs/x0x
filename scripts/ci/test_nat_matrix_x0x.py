@@ -575,7 +575,7 @@ class TestNatMatrixX0x(unittest.TestCase):
     def test_x3_stage1_settled_fails_when_no_migration_probe_starts(self) -> None:
         clock = {"t": 0.0}
 
-        with self.assertRaises(MOD.AssertionFailure):
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
             MOD.wait_x3_stage1_settled(
                 lambda: self._make_x3_sample(1, 1, 2, probed_a=0, probed_b=0),
                 "ma",
@@ -588,6 +588,179 @@ class TestNatMatrixX0x(unittest.TestCase):
                 now_fn=lambda: clock["t"],
                 sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
             )
+        self.assertIn("seen_gens=[(1, 1)]", str(ctx.exception))
+
+    def test_x3_stage1_settled_restores_state_on_generation_flip_back(self) -> None:
+        clock = {"t": 0.0}
+        timeline = [
+            self._make_x3_sample(2, 2, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+        ]
+        idx = {"i": 0}
+        fallback_calls = {"n": 0}
+
+        def sample() -> tuple[dict, dict, dict]:
+            i = min(idx["i"], len(timeline) - 1)
+            idx["i"] += 1
+            return timeline[i]
+
+        gens = MOD.wait_x3_stage1_settled(
+            sample,
+            "ma",
+            "mb",
+            lambda: fallback_calls.__setitem__("n", fallback_calls["n"] + 1),
+            connect_timeout_s=22.0,
+            settle_timeout_s=20.0,
+            single_session_grace_s=4.0,
+            interval_s=0.5,
+            now_fn=lambda: clock["t"],
+            sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+        )
+        self.assertEqual(gens, (2, 2))
+        self.assertEqual(fallback_calls["n"], 0)
+        self.assertAlmostEqual(clock["t"], 4.0, places=6)
+
+        clock2 = {"t": 0.0}
+        timeline2 = [
+            self._make_x3_sample(2, 2, 1, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+        ]
+        idx2 = {"i": 0}
+
+        def sample2() -> tuple[dict, dict, dict]:
+            i = min(idx2["i"], len(timeline2) - 1)
+            idx2["i"] += 1
+            return timeline2[i]
+
+        gens2 = MOD.wait_x3_stage1_settled(
+            sample2,
+            "ma",
+            "mb",
+            lambda: None,
+            connect_timeout_s=22.0,
+            settle_timeout_s=20.0,
+            single_session_grace_s=4.0,
+            interval_s=0.5,
+            now_fn=lambda: clock2["t"],
+            sleep_fn=lambda dt: clock2.__setitem__("t", clock2["t"] + dt),
+        )
+        self.assertEqual(gens2, (2, 2))
+        self.assertAlmostEqual(clock2["t"], 5.0, places=6)
+
+    def test_x3_stage1_settled_resets_baseline_for_genuinely_new_pair(self) -> None:
+        clock = {"t": 0.0}
+        timeline = [
+            self._make_x3_sample(2, 2, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+        ]
+        idx = {"i": 0}
+
+        def sample() -> tuple[dict, dict, dict]:
+            i = min(idx["i"], len(timeline) - 1)
+            idx["i"] += 1
+            return timeline[i]
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
+            MOD.wait_x3_stage1_settled(
+                sample,
+                "ma",
+                "mb",
+                lambda: None,
+                connect_timeout_s=22.0,
+                settle_timeout_s=6.0,
+                single_session_grace_s=2.0,
+                interval_s=0.5,
+                now_fn=lambda: clock["t"],
+                sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+            )
+        self.assertAlmostEqual(clock["t"], 6.0, places=6)
+        self.assertIn("seen_gens=[(2, 2), (3, 3)]", str(ctx.exception))
+
+        clock2 = {"t": 0.0}
+        timeline2 = [
+            self._make_x3_sample(2, 2, 2, probed_a=0, probed_b=0),
+            self._make_x3_sample(2, 2, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=1, probed_b=0),
+            self._make_x3_sample(3, 3, 2, probed_a=2, probed_b=0),
+            self._make_x3_sample(4, 4, 2, probed_a=2, probed_b=0),
+            self._make_x3_sample(4, 4, 2, probed_a=3, probed_b=0),
+        ]
+        idx2 = {"i": 0}
+
+        def sample2() -> tuple[dict, dict, dict]:
+            i = min(idx2["i"], len(timeline2) - 1)
+            idx2["i"] += 1
+            return timeline2[i]
+
+        gens2 = MOD.wait_x3_stage1_settled(
+            sample2,
+            "ma",
+            "mb",
+            lambda: None,
+            connect_timeout_s=22.0,
+            settle_timeout_s=20.0,
+            single_session_grace_s=4.0,
+            interval_s=0.5,
+            now_fn=lambda: clock2["t"],
+            sleep_fn=lambda dt: clock2.__setitem__("t", clock2["t"] + dt),
+        )
+        self.assertEqual(gens2, (4, 4))
+        self.assertAlmostEqual(clock2["t"], 6.0, places=6)
+
+    def test_x3_stage1_settled_flapping_bounded_by_settle_timeout(self) -> None:
+        clock = {"t": 0.0}
+        step = {"n": 0}
+
+        def flap_two_gens() -> tuple[dict, dict, dict]:
+            step["n"] += 1
+            gen = 2 if step["n"] % 2 == 1 else 3
+            return self._make_x3_sample(gen, gen, 2, probed_a=0, probed_b=0)
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
+            MOD.wait_x3_stage1_settled(
+                flap_two_gens,
+                "ma",
+                "mb",
+                lambda: None,
+                connect_timeout_s=5.0,
+                settle_timeout_s=3.2,
+                single_session_grace_s=2.0,
+                interval_s=0.5,
+                now_fn=lambda: clock["t"],
+                sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+            )
+        self.assertAlmostEqual(clock["t"], 3.2, places=6)
+        self.assertIn("seen_gens=[(2, 2), (3, 3), (2, 2)", str(ctx.exception))
+
+        clock2 = {"t": 0.0}
+        gen_counter = {"g": 0}
+
+        def flap_new_gens() -> tuple[dict, dict, dict]:
+            gen_counter["g"] += 1
+            g = gen_counter["g"]
+            return self._make_x3_sample(g, g, 2, probed_a=g, probed_b=0)
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx2:
+            MOD.wait_x3_stage1_settled(
+                flap_new_gens,
+                "ma",
+                "mb",
+                lambda: None,
+                connect_timeout_s=5.0,
+                settle_timeout_s=3.2,
+                single_session_grace_s=2.0,
+                interval_s=0.5,
+                now_fn=lambda: clock2["t"],
+                sleep_fn=lambda dt: clock2.__setitem__("t", clock2["t"] + dt),
+            )
+        self.assertAlmostEqual(clock2["t"], 3.2, places=6)
+        self.assertIn("seen_gens=[(1, 1), (2, 2), (3, 3), (4, 4)", str(ctx2.exception))
 
     def test_wait_external_addr_and_gossip_discover_require_wan_addr(self) -> None:
         class FakeNode:
