@@ -54,7 +54,7 @@
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "fdad097f9e6a2029d58c5896c5e74272cdfeae720aa1d5e56ad80fade3e46e3d"
+      "sha256": "e07d39ef78f00241a951eebdfdb1b6be2b851de90a7432b836c595892e2ae43e"
     },
     {
       "id": "A08",
@@ -68,7 +68,7 @@
       "revision": 1,
       "path": "A09-r01-group-encryption-and-key-changes.md",
       "title": "Group Encryption and Key Changes",
-      "sha256": "903658b47cc232705f18ff2a1d116bb9e6f1f1595843125f9f40fe2aa5893e3a"
+      "sha256": "fec38ac112afb989e6cc307e3df6c5611550e2e3b9beded450b334b3edeaa10f"
     },
     {
       "id": "A10",
