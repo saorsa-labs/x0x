@@ -797,3 +797,447 @@ function makeElem(tag){
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+fn run_gui_node_behavior(label: &str, script: &str) {
+    let output = std::process::Command::new("node")
+        .arg("-e")
+        .arg(script)
+        .env(
+            "X0X_GUI_HTML_PATH",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/crates/x0x-gui/assets/x0x-gui.html"),
+        )
+        .output()
+        .expect("Node is required for the offline GUI behavior check");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("PASS "),
+        "{label} failed:\n{stdout}\n{stderr}",
+    );
+}
+
+#[test]
+fn gui_navigate_closes_detail_and_thread_panels() {
+    run_gui_node_behavior(
+        "navigate detail/thread cleanup check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {
+    add(...a){a.forEach(x=>s.add(x))},
+    remove(...a){a.forEach(x=>s.delete(x))},
+    toggle(x,f){if(f===undefined){if(s.has(x)){s.delete(x);return false}s.add(x);return true}if(f)s.add(x);else s.delete(x);return !!f},
+    contains(x){return s.has(x)},
+  };
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    scrollTop:0,scrollHeight:0,
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const subs=[],unsubs=[];
+  let deferred=null;
+  ctx.wsSub=t=>subs.push(t);
+  ctx.wsUnsub=t=>unsubs.push(t);
+  ctx.renderView=()=>{};
+  ctx.updateSidebarActive=()=>{};
+  ctx.nagRenderAdmin=()=>{};
+  ctx.api=async path=>{
+    if(path==='/groups/g1'){
+      if(deferred)return await deferred;
+      return {ok:true,group_id:'g1',name:'Alpha Space',member_count:2,creator:'aa'.repeat(32),policy:{confidentiality:'mls_encrypted'}};
+    }
+    if(path==='/groups/g2'){
+      return {ok:true,group_id:'g2',name:'Beta Space',member_count:3,creator:'aa'.repeat(32),policy:{confidentiality:'mls_encrypted'}};
+    }
+    return {ok:true};
+  };
+
+  const flush=()=>new Promise(r=>setImmediate(r));
+  S.set('groups',[{group_id:'g1',name:'Alpha Space'},{group_id:'g2',name:'Beta Space'}]);
+  S.set('view','space');
+  S.set('spaceId','g1');
+
+  ctx.showSpaceInfo('g1');
+  await flush();
+  assert.equal(S.get('detailOpen'),true,'space info opens detail');
+  assert.equal(S.get('detailType'),'space');
+  assert.equal(getEl('app').classList.contains('detail-open'),true);
+  assert(getEl('detail-content').innerHTML.includes('Alpha Space'),'space info rendered');
+
+  ctx.navigateSpace('g2','chat');
+  assert.equal(S.get('detailOpen'),false,'navigate closes space info detail');
+  assert.equal(S.get('detailType'),'','detailType cleared on navigate');
+  assert.equal(S.get('detailData'),null,'detailData cleared on navigate');
+  assert.equal(getEl('app').classList.contains('detail-open'),false,'detail-open class removed');
+  assert.equal(getEl('detail-content').innerHTML,'','detail-content emptied');
+
+  const rootMsg={id:'msg-1',text:'hello thread',sender_id:'bb'.repeat(32),sender_name:'Bob',timestamp:1000};
+  ctx.openThread('g2',rootMsg);
+  assert.equal(S.get('detailOpen'),true,'thread panel opens');
+  assert.equal(S.get('detailType'),'thread');
+  assert.equal(S.get('threadId'),'msg-1');
+  assert.equal(getEl('app').classList.contains('detail-open'),true);
+  assert(getEl('detail-content').innerHTML.includes('hello thread'),'thread rendered');
+  const threadTopic=ctx.getThreadTopic('g2','msg-1');
+  assert(subs.includes(threadTopic),'subscribed to thread topic');
+
+  ctx.navigate('home');
+  assert.equal(S.get('detailOpen'),false,'navigate closes thread detail');
+  assert.equal(S.get('detailType'),'','thread detailType cleared');
+  assert.equal(S.get('detailData'),null,'thread detailData cleared');
+  assert.equal(S.get('threadId'),'','threadId cleared on navigate');
+  assert.equal(getEl('app').classList.contains('detail-open'),false);
+  assert.equal(getEl('detail-content').innerHTML,'');
+  assert(unsubs.includes(threadTopic),'unsubscribed from thread topic on navigate');
+
+  ctx.navigateSpace('g2','chat');
+  ctx.showSpaceInfo('g2');
+  await flush();
+  assert.equal(S.get('detailOpen'),true,'opening panel after navigate stays open');
+  assert.equal(S.get('detailType'),'space');
+  assert.equal(getEl('app').classList.contains('detail-open'),true);
+  assert(getEl('detail-content').innerHTML.includes('Beta Space'),'new space info rendered');
+
+  let resolveDeferred;
+  deferred=new Promise(r=>{resolveDeferred=r});
+  ctx.showSpaceInfo('g1');
+  ctx.navigate('home');
+  resolveDeferred({ok:true,group_id:'g1',name:'Alpha Space',member_count:2,creator:'aa'.repeat(32)});
+  await flush();
+  assert.equal(S.get('detailOpen'),false,'stale async space fetch stays closed');
+  assert.equal(getEl('detail-content').innerHTML,'','stale async space fetch does not repopulate detail');
+  console.log('PASS gui_navigate_closes_detail_and_thread_panels');
+})();
+"#,
+    );
+}
+
+#[test]
+fn gui_destructive_confirms_and_mint_invite_name_target_space() {
+    run_gui_node_behavior(
+        "destructive confirms and mint invite check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},toggle(){},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    scrollTop:0,scrollHeight:0,
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const confirms=[];
+  let confirmResult=false;
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm(msg){confirms.push(String(msg));return confirmResult},
+    prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const apiCalls=[];
+  ctx.nagRenderAdmin=()=>{};
+  ctx.pollGroups=async()=>{};
+  ctx.renderView=()=>{};
+  ctx.updateSidebarActive=()=>{};
+  ctx.toast=()=>{};
+  ctx.copyText=()=>{};
+  ctx.api=async(path,opt)=>{
+    apiCalls.push({path,method:(opt&&opt.method)||'GET'});
+    if(path==='/groups/g1')return {ok:true,group_id:'g1',name:'Alpha "Ops" <Lab>',member_count:2,creator:'aa'.repeat(32)};
+    if(path==='/groups/g2')return {ok:true,group_id:'g2',name:'Pending Quorum',membership_state:'pending_authority_commit'};
+    if(path==='/groups/g2/join-status')return {ok:true};
+    if(path==='/groups/g1/invite')return {ok:true,invite_link:'x0x://invite/fresh'};
+    return {ok:true};
+  };
+
+  const spaceName='Alpha "Ops" <Lab>';
+  S.set('groups',[{group_id:'g1',name:spaceName}]);
+  const memberId='bb'.repeat(32);
+
+  confirmResult=false;
+  await ctx.nagWithdrawState('g1');
+  await ctx.nagRemoveMember('g1',memberId);
+  await ctx.nagBan('g1',memberId);
+  await ctx.genSpaceInvite('g1');
+  assert.equal(apiCalls.length,0,'declined confirms must not call API');
+  assert.equal(confirms.length,4,'withdraw/remove/ban/mint-invite must all prompt confirm');
+  for(const msg of confirms){
+    assert(msg.includes(spaceName),'confirm message must name target space: '+msg);
+  }
+  ctx.confirmLeaveSpace('g1');
+  assert.equal(apiCalls.length,0,'declined leave confirm must not call API');
+  assert.equal(confirms.length,5,'leave space prompted confirm');
+  assert(confirms[4].includes(spaceName),'leave confirm message must name target space: '+confirms[4]);
+
+  confirmResult=true;
+  await ctx.genSpaceInvite('g1');
+  assert.equal(apiCalls.length,1,'confirmed Mint Invite calls API once');
+  assert.equal(apiCalls[0].path,'/groups/g1/invite');
+  assert.equal(apiCalls[0].method,'POST');
+
+  const flush=()=>new Promise(r=>setImmediate(r));
+  ctx.showSpaceInfo('g1');
+  await flush();
+  assert(getEl('detail-content').innerHTML.includes("confirmLeaveSpace('g1')"),'Leave Space button wires confirmLeaveSpace');
+
+  ctx.showSpaceInfo('g2');
+  await flush();
+  assert(getEl('detail-content').innerHTML.includes("confirmCancelJoin('g2')"),'Cancel join button wires confirmCancelJoin');
+  confirms.length=0;
+  confirmResult=false;
+  ctx.confirmCancelJoin('g2');
+  assert.equal(confirms.length,1,'Cancel join prompts confirm');
+  assert(confirms[0].includes('Pending Quorum'),'Cancel join confirm names loaded pending space: '+confirms[0]);
+
+  assert.equal(ctx.spaceDisplayName('0123456789abcdef0123'),'0123456789…','unknown group falls back to short id');
+  console.log('PASS gui_destructive_confirms_and_mint_invite_name_target_space');
+})();
+"#,
+    );
+}
+
+#[test]
+fn gui_trust_level_filtering_and_display_are_case_insensitive() {
+    run_gui_node_behavior(
+        "trust_level case-insensitivity check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},toggle(){},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    scrollTop:0,scrollHeight:0,
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const contacts=[
+    {agent_id:'a1'.repeat(32),label:'BlockedLower',trust_level:'blocked',machines:[]},
+    {agent_id:'a2'.repeat(32),label:'BlockedUpper',trust_level:'Blocked',machines:[]},
+    {agent_id:'a3'.repeat(32),label:'BlockedMixed',trust_level:'bLoCkEd',machines:[]},
+    {agent_id:'b1'.repeat(32),label:'KnownLower',trust_level:'known',machines:[]},
+    {agent_id:'b2'.repeat(32),label:'TrustedLower',trust_level:'trusted',machines:[]},
+    {agent_id:'b3'.repeat(32),label:'UnknownLower',trust_level:'unknown',machines:[]},
+  ];
+  S.set('contacts',contacts);
+  S.set('discovered',[]);
+  S.set('groups',[]);
+  S.set('agentId','ff'.repeat(32));
+
+  ctx.renderSidebar();
+  const dmsHtml=getEl('sb-dms').innerHTML;
+  assert(dmsHtml.includes('KnownLower')&&dmsHtml.includes('TrustedLower')&&dmsHtml.includes('UnknownLower'),'active contacts appear in sidebar');
+  assert(!dmsHtml.includes('BlockedLower')&&!dmsHtml.includes('BlockedUpper')&&!dmsHtml.includes('BlockedMixed'),'blocked contacts filtered from sidebar');
+
+  const recipients=ctx.fileRecipients();
+  assert.deepEqual(recipients.map(c=>c.label),['KnownLower','TrustedLower','UnknownLower'],'fileRecipients filters all blocked variants');
+  assert(ctx.fileRecipientLabel(contacts[3]).endsWith(' · Known'),'fileRecipientLabel capitalises trust');
+
+  ctx.renderPeopleList();
+  const peopleHtml=getEl('people-list').innerHTML;
+  const blockedSplitIdx=peopleHtml.indexOf('id="blocked-list"');
+  assert(blockedSplitIdx>0,'people view renders blocked section');
+  const activePart=peopleHtml.slice(0,blockedSplitIdx);
+  const blockedPart=peopleHtml.slice(blockedSplitIdx);
+  assert(peopleHtml.includes('Blocked (3)'),'blocked count includes lowercase and mixed-case blocked contacts');
+  assert(!activePart.includes('BlockedLower')&&!activePart.includes('BlockedUpper')&&!activePart.includes('BlockedMixed'),'no blocked contacts in active people section');
+  assert(blockedPart.includes('BlockedLower')&&blockedPart.includes('BlockedUpper')&&blockedPart.includes('BlockedMixed'),'all blocked contacts in blocked section');
+  assert(blockedPart.includes('&#10007; Blocked'),'blocked badge keeps symbol and Capitalised text');
+  assert(activePart.includes('&#10003;&#10003; Trusted'),'trusted badge keeps symbol and Capitalised text');
+  assert(activePart.includes('&#10003; Known'),'known badge keeps symbol and Capitalised text');
+
+  const machineCalls=[];
+  ctx.api=async path=>{machineCalls.push(path);return {machines:[]}};
+  await ctx.checkNewMachines();
+  assert.deepEqual(
+    machineCalls,
+    ['/contacts/'+contacts[3].agent_id+'/machines','/contacts/'+contacts[4].agent_id+'/machines','/contacts/'+contacts[5].agent_id+'/machines'],
+    'checkNewMachines skips blocked contacts of any case'
+  );
+
+  const detailEl=makeEl('detail-content');
+  ctx.renderAgentDetail(detailEl,{agentId:contacts[4].agent_id,contact:contacts[4],disc:null});
+  assert(detailEl.innerHTML.includes(`class="pri" style="flex:1;padding:4px;font-size:10px;" onclick="setTrust('${contacts[4].agent_id}','Trusted')">Trusted</button>`),'lowercase trusted highlights Trusted button');
+  assert(!detailEl.innerHTML.includes(`class="pri" style="flex:1;padding:4px;font-size:10px;" onclick="setTrust('${contacts[4].agent_id}','Known')"`),'non-matching trust buttons stay unhighlighted');
+
+  const chatBox=makeEl('chat-msgs');
+  ctx.appendChatMsg(chatBox,{id:'m1',text:'hi',sender_id:contacts[4].agent_id,sender_name:'TrustedLower',timestamp:1000},'g1');
+  assert(chatBox.children[0].innerHTML.includes('class="who trusted"'),'chat sender uses trusted class for lowercase trust_level');
+  assert(chatBox.children[0].innerHTML.includes('>Trusted</span>'),'chat badge stays Capitalised');
+
+  const threadEl=makeEl('detail-content');
+  ctx.renderThreadPanel(threadEl,{spaceId:'g1',parentMsg:{id:'m1',text:'hi',sender_id:contacts[3].agent_id,sender_name:'KnownLower',timestamp:1000}});
+  assert(threadEl.innerHTML.includes('class="who known"'),'thread parent uses known class for lowercase trust_level');
+  assert(threadEl.innerHTML.includes('>Known</span>'),'thread badge stays Capitalised');
+  console.log('PASS gui_trust_level_filtering_and_display_are_case_insensitive');
+})();
+"#,
+    );
+}
+
+#[test]
+fn gui_check_new_machines_guards_overlapping_passes() {
+    run_gui_node_behavior(
+        "checkNewMachines overlap guard check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],
+    classList:{add(){},remove(){},toggle(){},contains(){return false}},
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+  };
+}
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+
+  const c1={agent_id:'c1'.repeat(32),label:'Alice',trust_level:'known'};
+  const c2={agent_id:'c2'.repeat(32),label:'Bob',trust_level:'trusted'};
+  const c3={agent_id:'c3'.repeat(32),label:'Mallory',trust_level:'blocked'};
+  S.set('contacts',[c1,c2,c3]);
+
+  const calls=[];
+  let releaseFirst=null;
+  let gateFirst=true;
+  let shouldReject=false;
+  ctx.api=path=>{
+    calls.push(path);
+    if(shouldReject)return Promise.reject(new Error('transient'));
+    if(gateFirst){
+      gateFirst=false;
+      return new Promise(resolve=>{releaseFirst=()=>resolve({machines:[{machine_id:'m1'}]})});
+    }
+    return Promise.resolve({machines:[{machine_id:'m2'}]});
+  };
+
+  const pass1=ctx.checkNewMachines();
+  assert.equal(calls.length,1,'first pass starts and awaits first contact');
+  const pass2=ctx.checkNewMachines();
+  await pass2;
+  assert.equal(calls.length,1,'overlapping call must not start a second pass');
+
+  releaseFirst();
+  await pass1;
+  assert.deepEqual(
+    calls,
+    ['/contacts/'+c1.agent_id+'/machines','/contacts/'+c2.agent_id+'/machines'],
+    'first pass completes once across non-blocked contacts only'
+  );
+
+  shouldReject=true;
+  await assert.rejects(()=>ctx.checkNewMachines(),/transient/);
+  shouldReject=false;
+
+  calls.length=0;
+  await ctx.checkNewMachines();
+  assert.deepEqual(
+    calls,
+    ['/contacts/'+c1.agent_id+'/machines','/contacts/'+c2.agent_id+'/machines'],
+    'subsequent pass runs again after completion and after rejected pass'
+  );
+  console.log('PASS gui_check_new_machines_guards_overlapping_passes');
+})();
+"#,
+    );
+}
