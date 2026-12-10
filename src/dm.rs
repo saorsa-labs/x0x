@@ -1073,6 +1073,28 @@ impl TimeoutReason {
             Self::Deadline => "deadline",
         }
     }
+
+    /// #2378: the reason for an inner attempt timeout. An expired or
+    /// retained-only advert wins. Otherwise, once the envelope was published
+    /// and the ACK wait ran (`ack_wait_ms > 0`), the send reached the inbox
+    /// path and the missing ACK is the reason, live direct path or not.
+    /// `has_live_direct` is asked only when nothing was published.
+    pub(crate) async fn for_inner_timeout<F>(
+        advert_expired: bool,
+        ack_wait_ms: u64,
+        has_live_direct: F,
+    ) -> Self
+    where
+        F: std::future::Future<Output = bool>,
+    {
+        if advert_expired {
+            Self::AdvertExpired
+        } else if ack_wait_ms > 0 || has_live_direct.await {
+            Self::AckTimeout
+        } else {
+            Self::NoLivePath
+        }
+    }
 }
 
 /// Errors surfaced by the gossip DM path. See design doc §"Error model".
@@ -1409,6 +1431,24 @@ pub fn dm_attempt_timeout(peer_rtt_ms: Option<u32>) -> Duration {
     Duration::from_millis(timeout_ms)
 }
 
+/// #2378: lower bound of the per-request `ack_timeout_ms` on
+/// `POST /direct/send`. A shorter attempt cannot cover the ~3 s publish stage.
+pub const DIRECT_SEND_ACK_TIMEOUT_MIN_MS: u64 = 2_000;
+
+/// #2378: upper bound of the per-request `ack_timeout_ms` on
+/// `POST /direct/send`.
+pub const DIRECT_SEND_ACK_TIMEOUT_MAX_MS: u64 = 20_000;
+
+/// #2378: the per-attempt ACK timeout that a `POST /direct/send`
+/// `ack_timeout_ms` selects. A value out of range is clamped, not refused.
+#[must_use]
+pub fn direct_send_ack_timeout(ack_timeout_ms: u64) -> Duration {
+    Duration::from_millis(ack_timeout_ms.clamp(
+        DIRECT_SEND_ACK_TIMEOUT_MIN_MS,
+        DIRECT_SEND_ACK_TIMEOUT_MAX_MS,
+    ))
+}
+
 /// Per-call configuration for `send_direct_with_config`.
 #[derive(Debug, Clone)]
 pub struct DmSendConfig {
@@ -1529,6 +1569,21 @@ impl Default for DmSendConfig {
             prefer_newest_grace_ms: DEFAULT_PREFER_NEWEST_GRACE_MS,
             upload_class: crate::network::upload_cap::UploadClass::BriefWait,
         }
+    }
+}
+
+impl DmSendConfig {
+    /// #2378: the ACK window this config gives the gossip-inbox path: every
+    /// attempt's timeout plus the backoff between attempts.
+    #[must_use]
+    pub fn ack_window(&self) -> Duration {
+        let attempts = u32::from(self.max_retries) + 1;
+        let backoff = (0..self.max_retries)
+            .map(|attempt| self.backoff.delay(self.timeout_per_attempt, attempt))
+            .fold(Duration::ZERO, Duration::saturating_add);
+        self.timeout_per_attempt
+            .saturating_mul(attempts)
+            .saturating_add(backoff)
     }
 }
 
@@ -4069,6 +4124,50 @@ mod tests {
             elapsed_ms: 17_000,
         };
         assert_eq!(ack_bound.budget_stage(), "ack_wait_ms");
+    }
+
+    #[tokio::test]
+    async fn inner_timeout_reason_published_and_waited_is_ack_timeout() {
+        use super::TimeoutReason;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let probed = AtomicBool::new(false);
+        let probe = async {
+            probed.store(true, Ordering::SeqCst);
+            false
+        };
+        assert_eq!(
+            TimeoutReason::for_inner_timeout(false, 24_000, probe).await,
+            TimeoutReason::AckTimeout
+        );
+        assert!(!probed.load(Ordering::SeqCst));
+        assert_eq!(
+            TimeoutReason::for_inner_timeout(false, 1, async { true }).await,
+            TimeoutReason::AckTimeout
+        );
+    }
+
+    #[tokio::test]
+    async fn inner_timeout_reason_without_ack_wait_keeps_live_path_rule() {
+        use super::TimeoutReason;
+        assert_eq!(
+            TimeoutReason::for_inner_timeout(false, 0, async { false }).await,
+            TimeoutReason::NoLivePath
+        );
+        assert_eq!(
+            TimeoutReason::for_inner_timeout(false, 0, async { true }).await,
+            TimeoutReason::AckTimeout
+        );
+    }
+
+    #[tokio::test]
+    async fn inner_timeout_reason_advert_expired_wins() {
+        use super::TimeoutReason;
+        for (ack_wait_ms, live) in [(0, false), (0, true), (24_000, false), (24_000, true)] {
+            assert_eq!(
+                TimeoutReason::for_inner_timeout(true, ack_wait_ms, async move { live }).await,
+                TimeoutReason::AdvertExpired
+            );
+        }
     }
 
     /// #336 phase 1: attaching stage timers must not change the Timeout

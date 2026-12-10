@@ -47,7 +47,7 @@ fn short_timeout_config(timeout_ms: u64, durable: bool) -> crate::dm::DmSendConf
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn timeout_reason_no_live_path_when_no_direct_connection_exists() {
+async fn timeout_reason_ack_timeout_when_published_without_direct_connection() {
     let dir = tempfile::tempdir().expect("tmpdir");
     let sender = build(dir.path(), "sender-nlp").await;
     sender.join_network().await.expect("join");
@@ -77,7 +77,7 @@ async fn timeout_reason_no_live_path_when_no_direct_connection_exists() {
             stages: Some(stages),
             ..
         } => {
-            assert_eq!(reason, crate::dm::TimeoutReason::NoLivePath);
+            assert_eq!(reason, crate::dm::TimeoutReason::AckTimeout);
             assert!(stages.elapsed_ms > 0);
             assert!(stages.ack_wait_ms > 0);
             let snap = sender.direct_messaging().diagnostics_snapshot();
@@ -85,10 +85,10 @@ async fn timeout_reason_no_live_path_when_no_direct_connection_exists() {
                 .last_durable_send
                 .expect("durable timeout must be recorded");
             assert_eq!(last.recipient, hex::encode(recipient_id.as_bytes()));
-            assert_eq!(last.outcome, "timeout:no_live_path");
+            assert_eq!(last.outcome, "timeout:ack_timeout");
             assert_eq!(last.stages, stages);
         }
-        other => panic!("expected NoLivePath timeout with stages, got {other:?}"),
+        other => panic!("expected AckTimeout with stages, got {other:?}"),
     }
 
     sender.shutdown().await;
@@ -379,12 +379,13 @@ async fn timeout_reason_clears_advert_expired_after_capability_refresh_returns_f
     match err {
         crate::dm::DmError::Timeout {
             reason,
-            stages: Some(_),
+            stages: Some(stages),
             ..
         } => {
-            assert_eq!(reason, crate::dm::TimeoutReason::NoLivePath);
+            assert!(stages.ack_wait_ms > 0);
+            assert_eq!(reason, crate::dm::TimeoutReason::AckTimeout);
         }
-        other => panic!("expected NoLivePath after fresh advert refresh, got {other:?}"),
+        other => panic!("expected AckTimeout after fresh advert refresh, got {other:?}"),
     }
 
     sender.shutdown().await;
@@ -439,11 +440,11 @@ async fn concurrent_sends_to_different_recipients_keep_separate_stages() {
 
     let fast_stages = match fast_res {
         Err(crate::dm::DmError::Timeout {
-            reason: crate::dm::TimeoutReason::NoLivePath,
+            reason: crate::dm::TimeoutReason::AckTimeout,
             stages: Some(stages),
             ..
         }) => stages,
-        other => panic!("expected fast NoLivePath timeout, got {other:?}"),
+        other => panic!("expected fast AckTimeout timeout, got {other:?}"),
     };
     let slow_stages = match slow_res {
         Err(crate::dm::DmError::Timeout {
@@ -474,7 +475,7 @@ async fn concurrent_sends_to_different_recipients_keep_separate_stages() {
         .expect("slow recipient recorded");
     assert_eq!(fast_rec.stages, fast_stages);
     assert_eq!(slow_rec.stages, slow_stages);
-    assert_eq!(fast_rec.outcome, "timeout:no_live_path");
+    assert_eq!(fast_rec.outcome, "timeout:ack_timeout");
     assert_eq!(slow_rec.outcome, "timeout:ack_timeout");
 
     sender.shutdown().await;
@@ -535,11 +536,11 @@ async fn gate_refusal_409_and_subsequent_timeout_keep_separate_records_and_stage
         .expect_err("strict send to unreachable peer must time out");
     let timeout_stages = match timeout_err {
         crate::dm::DmError::Timeout {
-            reason: crate::dm::TimeoutReason::NoLivePath,
+            reason: crate::dm::TimeoutReason::AckTimeout,
             stages: Some(stages),
             ..
         } => stages,
-        other => panic!("expected NoLivePath timeout with stages, got {other:?}"),
+        other => panic!("expected AckTimeout timeout with stages, got {other:?}"),
     };
     assert!(timeout_stages.ack_wait_ms > 0);
     assert!(timeout_stages.strict_gate_ms < timeout_stages.ack_wait_ms);
@@ -563,7 +564,7 @@ async fn gate_refusal_409_and_subsequent_timeout_keep_separate_records_and_stage
     );
     assert_eq!(refused_rec.stages.publish_ms, 0);
     assert_eq!(refused_rec.stages.ack_wait_ms, 0);
-    assert_eq!(timeout_rec.outcome, "timeout:no_live_path");
+    assert_eq!(timeout_rec.outcome, "timeout:ack_timeout");
     assert_eq!(timeout_rec.stages, timeout_stages);
     assert_eq!(snap.last_durable_send.as_ref(), Some(timeout_rec));
 

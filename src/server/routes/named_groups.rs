@@ -77706,6 +77706,7 @@ pub(in crate::server) mod tests {
             require_durable_app_ack: Some(false),
             logical_id: None,
             deliver_until_ms: None,
+            ack_timeout_ms: None,
         }
     }
 
