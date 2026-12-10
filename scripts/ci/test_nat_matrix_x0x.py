@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "nat-matrix-x0x.py"
@@ -243,7 +245,7 @@ class TestNatMatrixX0x(unittest.TestCase):
     def test_x3_stale_handshake_hold_waits_until_last_trigger_plus_32s(self) -> None:
         self.assertEqual(MOD.X3_STALE_HANDSHAKE_HOLD_S, 32.0)
         clock = {"t": 22.0}
-        waited = MOD.wait_x3_stale_handshakes_expired(
+        waited, source = MOD.wait_x3_stale_handshakes_expired(
             10.0,
             interval_s=0.5,
             now_fn=lambda: clock["t"],
@@ -251,14 +253,16 @@ class TestNatMatrixX0x(unittest.TestCase):
         )
         self.assertAlmostEqual(clock["t"], 42.0, places=6)
         self.assertAlmostEqual(waited, 20.0, places=6)
+        self.assertEqual(source, "trigger")
 
-        waited_again = MOD.wait_x3_stale_handshakes_expired(
+        waited_again, source_again = MOD.wait_x3_stale_handshakes_expired(
             10.0,
             interval_s=0.5,
             now_fn=lambda: clock["t"],
             sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
         )
         self.assertEqual(waited_again, 0.0)
+        self.assertEqual(source_again, "trigger")
         self.assertAlmostEqual(clock["t"], 42.0, places=6)
 
     def test_x3_stale_handshake_hold_extends_on_late_trigger(self) -> None:
@@ -270,7 +274,7 @@ class TestNatMatrixX0x(unittest.TestCase):
             if clock["t"] >= 25.0 and trigger["t"] < 25.0:
                 trigger["t"] = 25.0
 
-        waited = MOD.wait_x3_stale_handshakes_expired(
+        waited, source = MOD.wait_x3_stale_handshakes_expired(
             lambda: trigger["t"],
             interval_s=0.5,
             now_fn=lambda: clock["t"],
@@ -278,6 +282,7 @@ class TestNatMatrixX0x(unittest.TestCase):
         )
         self.assertAlmostEqual(clock["t"], 57.0, places=6)
         self.assertAlmostEqual(waited, 37.0, places=6)
+        self.assertEqual(source, "trigger")
 
     def test_x3_stale_handshake_hold_uses_peer_log_wallclock_and_falls_back(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,30 +320,202 @@ class TestNatMatrixX0x(unittest.TestCase):
                             "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n"
                         )
 
-            MOD.wait_x3_stale_handshakes_expired(
-                0.0,
-                log_paths=[log_a, log_b],
-                interval_s=0.5,
-                now_fn=lambda: mono["t"],
-                wall_now_fn=lambda: wall["t"],
-                sleep_fn=sleep_fn,
-            )
+            stderr_log = io.StringIO()
+            with contextlib.redirect_stderr(stderr_log):
+                _, source_log = MOD.wait_x3_stale_handshakes_expired(
+                    0.0,
+                    log_paths=[log_a, log_b],
+                    interval_s=0.5,
+                    now_fn=lambda: mono["t"],
+                    wall_now_fn=lambda: wall["t"],
+                    sleep_fn=sleep_fn,
+                )
             ts_late = datetime.fromisoformat("2026-12-10T18:55:28.500000+00:00").timestamp()
             self.assertAlmostEqual(wall["t"], ts_late + 32.0, places=6)
+            self.assertEqual(source_log, "log")
+            self.assertEqual(stderr_log.getvalue(), "")
 
             bad_log = Path(tmp) / "unparseable.log"
             bad_log.write_text("not-a-timestamp Establishing connection to validated candidate\n", encoding="utf-8")
             self.assertIsNone(MOD.parse_last_direct_handshake_wallclock([bad_log, Path(tmp) / "missing.log"]))
             fb_clock = {"t": 15.0}
-            MOD.wait_x3_stale_handshakes_expired(
-                10.0,
-                log_paths=[bad_log, Path(tmp) / "missing.log"],
-                interval_s=0.5,
-                now_fn=lambda: fb_clock["t"],
-                wall_now_fn=lambda: ts_b + 100.0,
-                sleep_fn=lambda dt: fb_clock.__setitem__("t", fb_clock["t"] + dt),
-            )
+            stderr_fb = io.StringIO()
+            with contextlib.redirect_stderr(stderr_fb):
+                _, source_fb = MOD.wait_x3_stale_handshakes_expired(
+                    10.0,
+                    log_paths=[bad_log, Path(tmp) / "missing.log"],
+                    interval_s=0.5,
+                    now_fn=lambda: fb_clock["t"],
+                    wall_now_fn=lambda: ts_b + 100.0,
+                    sleep_fn=lambda dt: fb_clock.__setitem__("t", fb_clock["t"] + dt),
+                )
             self.assertAlmostEqual(fb_clock["t"], 42.0, places=6)
+            self.assertEqual(source_fb, "trigger")
+            warn_lines = [line for line in stderr_fb.getvalue().splitlines() if line]
+            self.assertEqual(len(warn_lines), 1)
+            self.assertIn("WARN:", warn_lines[0])
+            self.assertIn("no_log_timestamp", warn_lines[0])
+
+    def test_x3_stale_handshake_hold_raises_on_max_wait_cap(self) -> None:
+        self.assertEqual(MOD.X3_STALE_HANDSHAKE_MAX_WAIT_S, 60.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            log_a = Path(tmp) / "x3_peer_a.log"
+            base_wall = datetime.fromisoformat("2026-12-10T19:00:00.000000+00:00").timestamp()
+            mono = {"t": 100.0}
+            wall = {"t": base_wall}
+            last_written = {"ts": base_wall}
+
+            def append_handshake(ts: float) -> None:
+                stamp = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                with open(log_a, "a", encoding="utf-8") as fp:
+                    fp.write(
+                        f"{stamp}  INFO ant_quic::nat_traversal_api: "
+                        "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n"
+                    )
+                last_written["ts"] = ts
+
+            append_handshake(base_wall)
+
+            def sleep_fn(dt: float) -> None:
+                mono["t"] += dt
+                wall["t"] += dt
+                if wall["t"] - last_written["ts"] >= 10.0:
+                    append_handshake(wall["t"])
+
+            with self.assertRaises(MOD.AssertionFailure) as ctx:
+                MOD.wait_x3_stale_handshakes_expired(
+                    95.0,
+                    log_paths=[log_a],
+                    max_wait_s=60.0,
+                    interval_s=0.5,
+                    now_fn=lambda: mono["t"],
+                    wall_now_fn=lambda: wall["t"],
+                    sleep_fn=sleep_fn,
+                )
+            self.assertAlmostEqual(mono["t"], 160.0, places=6)
+            expected_ts = datetime.fromtimestamp(last_written["ts"], tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            self.assertIn(expected_ts, str(ctx.exception))
+            self.assertIn("last_trigger_mono=95.0", str(ctx.exception))
+            self.assertIn("source=log", str(ctx.exception))
+
+        trig_clock = {"t": 50.0}
+        with self.assertRaises(MOD.AssertionFailure) as ctx_trig:
+            MOD.wait_x3_stale_handshakes_expired(
+                lambda: trig_clock["t"],
+                max_wait_s=10.2,
+                interval_s=0.5,
+                now_fn=lambda: trig_clock["t"],
+                sleep_fn=lambda dt: trig_clock.__setitem__("t", trig_clock["t"] + dt),
+            )
+        self.assertAlmostEqual(trig_clock["t"], 60.2, places=6)
+        self.assertIn("last_log_ts=none", str(ctx_trig.exception))
+        self.assertIn("last_trigger_mono=60.2", str(ctx_trig.exception))
+        self.assertIn("source=trigger", str(ctx_trig.exception))
+
+    def test_x3_stale_handshake_hold_ignores_future_skewed_log_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            skewed_log = Path(tmp) / "skewed.log"
+            wall_base = datetime.fromisoformat("2026-12-10T19:00:00.000000+00:00").timestamp()
+            future_stamp = datetime.fromtimestamp(wall_base + 120.0, tz=timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%fZ"
+            )
+            skewed_log.write_text(
+                f"{future_stamp}  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n",
+                encoding="utf-8",
+            )
+            mono = {"t": 20.0}
+            wall = {"t": wall_base}
+
+            def advance(dt: float) -> None:
+                mono["t"] += dt
+                wall["t"] += dt
+
+            stderr_skew = io.StringIO()
+            with contextlib.redirect_stderr(stderr_skew):
+                waited, source = MOD.wait_x3_stale_handshakes_expired(
+                    10.0,
+                    log_paths=[skewed_log],
+                    interval_s=0.5,
+                    now_fn=lambda: mono["t"],
+                    wall_now_fn=lambda: wall["t"],
+                    sleep_fn=advance,
+                )
+            self.assertAlmostEqual(mono["t"], 42.0, places=6)
+            self.assertAlmostEqual(waited, 22.0, places=6)
+            self.assertEqual(source, "trigger")
+            warn_lines = [line for line in stderr_skew.getvalue().splitlines() if line]
+            self.assertEqual(len(warn_lines), 1)
+            self.assertIn("WARN:", warn_lines[0])
+            self.assertIn("future_clock_skew", warn_lines[0])
+
+            slight_future_log = Path(tmp) / "within_skew.log"
+            slight_ts = wall_base + 3.0
+            slight_stamp = datetime.fromtimestamp(slight_ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            slight_future_log.write_text(
+                f"{slight_stamp}  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([1])\n",
+                encoding="utf-8",
+            )
+            mono2 = {"t": 50.0}
+            wall2 = {"t": wall_base}
+
+            def advance2(dt: float) -> None:
+                mono2["t"] += dt
+                wall2["t"] += dt
+
+            stderr_ok = io.StringIO()
+            with contextlib.redirect_stderr(stderr_ok):
+                _, source2 = MOD.wait_x3_stale_handshakes_expired(
+                    0.0,
+                    log_paths=[slight_future_log],
+                    interval_s=0.5,
+                    now_fn=lambda: mono2["t"],
+                    wall_now_fn=lambda: wall2["t"],
+                    sleep_fn=advance2,
+                )
+            self.assertAlmostEqual(wall2["t"], slight_ts + 32.0, places=6)
+            self.assertEqual(source2, "log")
+            self.assertEqual(stderr_ok.getvalue(), "")
+
+    def test_x3_standby_arm_wait_helper(self) -> None:
+        self.assertEqual(MOD.X3_STANDBY_ARM_WAIT_S, 4.0)
+        clock = {"t": 100.6}
+        sleeps: list[float] = []
+
+        def sleep_fn(dt: float) -> None:
+            sleeps.append(dt)
+            clock["t"] += dt
+
+        waited = MOD.wait_x3_standby_armed(
+            100.0,
+            now_fn=lambda: clock["t"],
+            sleep_fn=sleep_fn,
+        )
+        self.assertAlmostEqual(waited, 3.4, places=6)
+        self.assertAlmostEqual(clock["t"], 104.0, places=6)
+        self.assertEqual(len(sleeps), 1)
+        self.assertAlmostEqual(sleeps[0], 3.4, places=6)
+
+        sleeps.clear()
+        waited_at_boundary = MOD.wait_x3_standby_armed(
+            100.0,
+            now_fn=lambda: clock["t"],
+            sleep_fn=sleep_fn,
+        )
+        self.assertEqual(waited_at_boundary, 0.0)
+        self.assertEqual(sleeps, [])
+
+        clock["t"] = 106.5
+        waited_past = MOD.wait_x3_standby_armed(
+            100.0,
+            now_fn=lambda: clock["t"],
+            sleep_fn=sleep_fn,
+        )
+        self.assertEqual(waited_past, 0.0)
+        self.assertEqual(sleeps, [])
 
     def test_x3_stage1_settled_waits_single_session_grace_when_one_side_dials(self) -> None:
         clock = {"t": 0.0}

@@ -24,7 +24,7 @@ import sys
 import tempfile
 import textwrap
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -653,10 +653,19 @@ def stage3_failover_order(migrated_side: str) -> tuple[str, str]:
 
 # ant-quic does not cancel abandoned 30s Stage-1 direct handshakes on relay fallback; hold +2s past timeout before unblocking.
 X3_STALE_HANDSHAKE_HOLD_S = 32.0
+X3_STALE_HANDSHAKE_MAX_WAIT_S = 60.0
+# ant-quic arms the 0x50C7 standby relay path at Timer::PathValidation (~3*PTO ~= 3.07s after promotion; relay_punch_migration.rs:476-482).
+X3_STANDBY_ARM_WAIT_S = 4.0
 _X3_VALIDATED_CANDIDATE_MARKER = "Establishing connection to validated candidate"
 _X3_LOG_TS_RE = re.compile(
     r"^(?:\x1b\[[0-9;]*m)*(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z\b"
 )
+
+
+def _format_utc_ts(ts: float | None) -> str:
+    if ts is None:
+        return "none"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def parse_last_direct_handshake_wallclock(log_paths: list[Path]) -> float | None:
@@ -687,28 +696,68 @@ def wait_x3_stale_handshakes_expired(
     *,
     log_paths: list[Path] | None = None,
     hold_s: float = X3_STALE_HANDSHAKE_HOLD_S,
+    max_wait_s: float = X3_STALE_HANDSHAKE_MAX_WAIT_S,
     interval_s: float = 0.5,
     now_fn: Any = time.monotonic,
     wall_now_fn: Any = time.time,
     sleep_fn: Any = time.sleep,
-) -> float:
+) -> tuple[float, str]:
+    start_mono = now_fn()
     waited_s = 0.0
+    used_log = False
+    saw_skewed_log = False
     while True:
         remaining = 0.0
         trigger_mono = last_trigger_mono() if callable(last_trigger_mono) else last_trigger_mono
         if trigger_mono is not None:
             remaining = max(remaining, (trigger_mono + hold_s) - now_fn())
+        last_log_wall: float | None = None
         if log_paths:
             last_log_wall = parse_last_direct_handshake_wallclock(log_paths)
             if last_log_wall is not None:
                 wall_now = wall_now_fn()
                 if last_log_wall <= wall_now + 5.0:
+                    used_log = True
                     remaining = max(remaining, (last_log_wall + hold_s) - wall_now)
+                else:
+                    saw_skewed_log = True
+        source = "log" if used_log else "trigger"
         if remaining <= 1e-9:
-            return waited_s
-        step = min(interval_s, remaining)
+            if log_paths is not None and not used_log:
+                reason = "future_clock_skew" if saw_skewed_log else "no_log_timestamp"
+                print(
+                    f"WARN: x3 stale-handshake hold fell back to monotonic trigger "
+                    f"(reason={reason}, last_log_ts={_format_utc_ts(last_log_wall)}, "
+                    f"last_trigger_mono={trigger_mono})",
+                    file=sys.stderr,
+                )
+            return waited_s, source
+        elapsed = max(waited_s, now_fn() - start_mono)
+        budget_left = max_wait_s - elapsed
+        if budget_left <= 1e-9:
+            raise AssertionFailure(
+                f"x3 stale-handshake hold exceeded {max_wait_s:.1f}s cap "
+                f"(waited={elapsed:.2f}s, remaining={remaining:.2f}s, hold_s={hold_s:.1f}s, "
+                f"source={source}, last_log_ts={_format_utc_ts(last_log_wall)}, "
+                f"last_trigger_mono={trigger_mono})"
+            )
+        step = min(interval_s, remaining, budget_left)
         sleep_fn(step)
         waited_s += step
+
+
+def wait_x3_standby_armed(
+    migrated_at_mono: float,
+    *,
+    arm_wait_s: float = X3_STANDBY_ARM_WAIT_S,
+    now_fn: Any = time.monotonic,
+    sleep_fn: Any = time.sleep,
+) -> float:
+    remaining = (migrated_at_mono + arm_wait_s) - now_fn()
+    if remaining <= 1e-9:
+        return 0.0
+    sleep_fn(remaining)
+    return remaining
 
 
 def wait_x3_stage1_settled(
@@ -1082,7 +1131,6 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             last_direct_trigger = time.monotonic()
             resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
             assert_connect_ok(resp, "X3")
-            last_direct_trigger = time.monotonic()
 
         settled_gen_a, _ = wait_x3_stage1_settled(
             lambda: (da.diag(), db.diag(), rel.diag()),
@@ -1109,7 +1157,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         if gen_a_before_hold is None:
             raise AssertionFailure("X3 Stage 1 peer_a generation for peer_b was None")
 
-        hold_waited_s = wait_x3_stale_handshakes_expired(
+        hold_waited_s, hold_source = wait_x3_stale_handshakes_expired(
             last_direct_trigger,
             log_paths=[da.log_path, db.log_path],
         )
@@ -1138,6 +1186,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
                 f"connections_a={diag_a.get('connections')}, connections_b={diag_b.get('connections')}, "
                 f"relay={diag_r.get('relay')}"
             ) from exc
+        migrated_at_mono = time.monotonic()
 
         wait_until(
             lambda: parse_nft_counter(lab.dump_nft(core["wan"]), "direct_allow_ab")[0] >= 2
@@ -1178,6 +1227,7 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
         gen_a_mid = peer_transport_generation(da.diag(), db.machine_id)
         assert_generation_preserved(gen_a_before, gen_a_mid, "X3 Stage 2 migration")
 
+        standby_arm_waited_s = wait_x3_standby_armed(migrated_at_mono)
         set_direct_block(True)
         rel_bytes_s3_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
         block_before = parse_nft_counter(lab.dump_nft(core["wan"]), "direct_block")[0]
@@ -1214,10 +1264,12 @@ def run_x3_relay_to_direct_and_failover(binary: Path, artifacts: Path) -> dict[s
             "migrated_side": migrated_side,
             "stage1_relay_bytes_delta": rel_bytes_s1_delta,
             "stage1_stale_handshake_hold_s": round(hold_waited_s, 2),
+            "stage1_hold_source": hold_source,
             "stage2_direct_ab_delta": direct_ab_delta,
             "stage2_direct_ba_delta": direct_ba_delta,
             "stage2_direct_bytes_delta": direct_bytes_delta,
             "stage2_relay_bytes_delta": rel_bytes_s2_delta,
+            "stage3_standby_arm_wait_s": round(standby_arm_waited_s, 2),
             "stage3_direct_block_delta": block_delta,
             "stage3_standby_relay_bytes_delta": rel_bytes_s3_delta,
             "migration_a": da.diag().get("migration"),
