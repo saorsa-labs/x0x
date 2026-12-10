@@ -3577,16 +3577,25 @@ pub(super) async fn owner_harnesses_remove(
             "owner-admin endpoints require the durable API token",
         );
     }
-    let removed = state
-        .harness_registry
-        .lock()
-        .await
-        .remove_entry(&label)
-        .await;
+    let (sub_agent_id, removed) = {
+        let mut reg = state.harness_registry.lock().await;
+        let sub_agent_id = reg.entries.get(&label).map(|e| e.sub_agent_id.clone());
+        let removed = reg.remove_entry(&label).await;
+        (sub_agent_id, removed)
+    };
     match removed {
         Ok((true, in_flight_changed)) => {
             if in_flight_changed {
                 let _ = persist_wake_state_unlocked(&state.harness_registry, unix_now_secs()).await;
+            }
+            if let Some(agent_id) = sub_agent_id
+                .as_deref()
+                .and_then(|s| super::parse_agent_id_hex(s).ok())
+            {
+                state
+                    .direct_send_outbox
+                    .drop_recipient(&agent_id, super::routes::direct_outbox::RECIPIENT_REMOVED)
+                    .await;
             }
             publish_harness_directory_to_sync(&state).await;
             (
@@ -9101,5 +9110,126 @@ mod tests {
         assert_eq!(meta["HAS_PATH"], "1");
         assert_eq!(meta["HAS_CARGO_MANIFEST"], "0");
         assert_eq!(meta["HAS_CLAUDECODE"], "0");
+    }
+
+    #[tokio::test]
+    async fn removing_harness_drops_queued_sends_to_sub_agent() {
+        use crate::server::routes::direct_outbox::{
+            now_unix_ms, DirectSendObligation, DirectSendOptions, EnqueueOutcome, LedgerReceipt,
+            RECIPIENT_REMOVED,
+        };
+
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let sub_agent = x0x::identity::AgentId([0x42; 32]);
+        let other_agent = x0x::identity::AgentId([0x43; 32]);
+        let sub_hex = hex::encode(sub_agent.as_bytes());
+        let other_hex = hex::encode(other_agent.as_bytes());
+
+        let make_entry = |label: &str, sub_agent_id: String| LocalHarnessEntry {
+            label: label.to_string(),
+            sub_agent_id,
+            group_id: "g1".to_string(),
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+            auto_wake: true,
+            allow_foreign_wake: false,
+            foreign_wake_profile: ForeignWakeProfile::Off,
+            wake_delay_secs: 30,
+            max_wakes_per_hour: 2,
+            max_wakes_per_day: 5,
+        };
+        {
+            let mut reg = state.harness_registry.lock().await;
+            reg.upsert(make_entry("claude", sub_hex.clone()))
+                .await
+                .unwrap();
+            reg.upsert(make_entry("badhex", "not-64-hex".to_string()))
+                .await
+                .unwrap();
+        }
+
+        let now = now_unix_ms();
+        let no_record = LedgerReceipt {
+            status: x0x::dm::DmReceiptStatus::Unknown,
+            digest: None,
+            machine: None,
+        };
+        let sub_rid = x0x::dm::DmLogicalId::parse("harness-msg-1")
+            .unwrap()
+            .request_id(state.agent.agent_id(), sub_agent);
+        let other_rid = x0x::dm::DmLogicalId::parse("other-msg-1")
+            .unwrap()
+            .request_id(state.agent.agent_id(), other_agent);
+
+        let sub_obligation = DirectSendObligation {
+            recipient: sub_hex.clone(),
+            logical_id: "harness-msg-1".to_string(),
+            request_id: hex::encode(sub_rid),
+            payload: b"hello harness".to_vec(),
+            deliver_until_ms: now + 60_000,
+            first_seen_ms: now,
+            retry_count: 0,
+            next_retry_at_ms: 0,
+            last_error: None,
+            options: DirectSendOptions::default(),
+        };
+        let other_obligation = DirectSendObligation {
+            recipient: other_hex.clone(),
+            logical_id: "other-msg-1".to_string(),
+            request_id: hex::encode(other_rid),
+            payload: b"hello other".to_vec(),
+            deliver_until_ms: now + 60_000,
+            first_seen_ms: now,
+            retry_count: 0,
+            next_retry_at_ms: 0,
+            last_error: None,
+            options: DirectSendOptions::default(),
+        };
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(sub_obligation, no_record)
+                .await,
+            EnqueueOutcome::Queued
+        );
+        assert_eq!(
+            state
+                .direct_send_outbox
+                .enqueue(other_obligation, no_record)
+                .await,
+            EnqueueOutcome::Queued
+        );
+
+        let (status, _) = owner_harnesses_remove(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath("claude".to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let remaining = state.direct_send_outbox.snapshot().await;
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].recipient, other_hex);
+
+        let receipt = state
+            .direct_send_outbox
+            .receipt(&sub_agent, &sub_rid, no_record)
+            .await;
+        assert_eq!(receipt.status, "failed");
+        assert_eq!(receipt.error.as_deref(), Some(RECIPIENT_REMOVED));
+
+        let (bad_status, _) = owner_harnesses_remove(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            AxumPath("badhex".to_string()),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::OK);
+        assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
     }
 }
