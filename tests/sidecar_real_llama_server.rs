@@ -17,7 +17,8 @@
 //! ```
 //!
 //! To reuse an already-extracted local `llama-server` binary (and its sibling shared
-//! libraries in the same directory) without downloading:
+//! libraries in the same directory) without downloading — note that this mode hashes the
+//! caller-supplied binary directly and skips the pinned-hash check:
 //!
 //! ```sh
 //! X0X_REAL_LLAMA_SERVER=1 X0X_REAL_LLAMA_SERVER_PATH=/path/to/llama-server \
@@ -381,7 +382,6 @@ async fn real_llama_server_accepts_models_dir_and_enforces_bearer_auth() {
         .await
         .expect("unauthenticated /health probe must succeed");
 
-    // Confirm the process remains healthy and did not exit with an unknown-argument/usage error.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         supervisor.mode(),

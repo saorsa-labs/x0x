@@ -51,7 +51,7 @@ pub const FORBIDDEN_SIDECAR_FLAGS: &[&str] = &[
 
 const BEARER_KEY_BYTES: usize = 32;
 const SHUTDOWN_REAP_POLL: Duration = Duration::from_millis(20);
-const DEFAULT_HEALTHY_RESET_PERIOD: Duration = Duration::from_secs(600);
+const DEFAULT_STABLE_UPTIME_RESET_PERIOD: Duration = Duration::from_secs(600);
 
 #[cfg(target_os = "macos")]
 const SIDECAR_ENV_ALLOWLIST: &[&str] = &[
@@ -231,7 +231,7 @@ pub enum SidecarMode {
         base_url: String,
         /// Current child OS PID.
         pid: u32,
-        /// Number of crash restarts since start or the last [`SidecarConfig::healthy_reset_period`] reset.
+        /// Number of crash restarts since start or the last [`SidecarConfig::stable_uptime_reset_period`] reset.
         restart_count: u32,
     },
     /// Healthy pre-existing shared router discovered via `FAE_LLAMA_SHARED_SERVER_URL`.
@@ -279,13 +279,14 @@ pub struct SidecarConfig {
     pub max_restart_backoff: Duration,
     /// Maximum crash restarts before stopping (daemon remains unaffected).
     pub max_restarts: u32,
-    /// Continuous healthy uptime after which `restart_count` and restart backoff reset to zero.
+    /// Continuous child uptime since spawn after which `restart_count` and restart backoff reset to zero.
     ///
-    /// If a managed child stays up for at least this duration before exiting unexpectedly,
-    /// `restart_count` (and therefore the exponential backoff) resets to `0` before the next
-    /// restart is scheduled. Spaced-out crashes therefore never exhaust `max_restarts`,
-    /// while rapid crash loops still hit the cap. Defaults to 10 minutes.
-    pub healthy_reset_period: Duration,
+    /// Measured as elapsed time since the child process was spawned (without periodic `/health`
+    /// probing). If a managed child stays up for at least this duration before exiting
+    /// unexpectedly, `restart_count` (and therefore the exponential backoff) resets to `0`
+    /// before the next restart is scheduled. Spaced-out crashes therefore never exhaust
+    /// `max_restarts`, while rapid crash loops still hit the cap. Defaults to 10 minutes.
+    pub stable_uptime_reset_period: Duration,
     /// Grace period between `SIGTERM` and `SIGKILL` on shutdown or orphan reclaim.
     pub shutdown_grace_period: Duration,
     /// Optional idle duration after which the idle-unload hook fires.
@@ -297,6 +298,8 @@ pub struct SidecarConfig {
     pub shared_router_override: Option<Option<String>>,
     #[cfg(test)]
     pub(crate) fixed_port: Option<u16>,
+    #[cfg(test)]
+    pub(crate) allow_script_path_exec: bool,
 }
 
 impl SidecarConfig {
@@ -338,12 +341,14 @@ impl SidecarConfig {
             initial_restart_backoff: Duration::from_millis(250),
             max_restart_backoff: Duration::from_secs(30),
             max_restarts: 5,
-            healthy_reset_period: DEFAULT_HEALTHY_RESET_PERIOD,
+            stable_uptime_reset_period: DEFAULT_STABLE_UPTIME_RESET_PERIOD,
             shutdown_grace_period: Duration::from_secs(3),
             idle_unload_timeout: Some(Duration::from_secs(300)),
             shared_router_override: None,
             #[cfg(test)]
             fixed_port: None,
+            #[cfg(test)]
+            allow_script_path_exec: false,
         }
     }
 
@@ -379,12 +384,14 @@ impl SidecarConfig {
             initial_restart_backoff: Duration::from_millis(250),
             max_restart_backoff: Duration::from_secs(30),
             max_restarts: 5,
-            healthy_reset_period: DEFAULT_HEALTHY_RESET_PERIOD,
+            stable_uptime_reset_period: DEFAULT_STABLE_UPTIME_RESET_PERIOD,
             shutdown_grace_period: Duration::from_secs(3),
             idle_unload_timeout: Some(Duration::from_secs(300)),
             shared_router_override: None,
             #[cfg(test)]
             fixed_port: None,
+            #[cfg(test)]
+            allow_script_path_exec: false,
         }
     }
 }
@@ -561,7 +568,7 @@ impl SidecarSupervisor {
             child: spawned.child,
             current_pid: spawned.pid,
             current_pgid: spawned.pgid,
-            healthy_since: Instant::now(),
+            spawned_at: spawned.spawned_at,
         }));
         self.task = Some(task);
 
@@ -616,6 +623,7 @@ struct SpawnedChild {
     pid: u32,
     pgid: Option<u32>,
     base_url: String,
+    spawned_at: Instant,
 }
 
 struct SupervisorLoopCtx {
@@ -630,7 +638,7 @@ struct SupervisorLoopCtx {
     child: Child,
     current_pid: u32,
     current_pgid: Option<u32>,
-    healthy_since: Instant,
+    spawned_at: Instant,
 }
 
 async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
@@ -687,11 +695,13 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
                 ctx.active_pgid.store(0, Ordering::Release);
                 let _ = remove_pidfile(&ctx.config.pidfile);
 
-                if ctx.healthy_since.elapsed() >= ctx.config.healthy_reset_period && restart_count > 0 {
+                if ctx.spawned_at.elapsed() >= ctx.config.stable_uptime_reset_period
+                    && restart_count > 0
+                {
                     debug!(
                         previous_restarts = restart_count,
-                        healthy_secs = ctx.healthy_since.elapsed().as_secs(),
-                        "sidecar stayed healthy past reset period; resetting restart count and backoff"
+                        uptime_secs = ctx.spawned_at.elapsed().as_secs(),
+                        "sidecar stayed up past stable uptime reset period; resetting restart count and backoff"
                     );
                     restart_count = 0;
                 }
@@ -701,7 +711,7 @@ async fn supervise_loop(mut ctx: SupervisorLoopCtx) {
                         ctx.child = spawned.child;
                         ctx.current_pid = spawned.pid;
                         ctx.current_pgid = spawned.pgid;
-                        ctx.healthy_since = Instant::now();
+                        ctx.spawned_at = spawned.spawned_at;
                         ctx.active_pgid.store(spawned.pgid.unwrap_or(0), Ordering::Release);
                         if let Ok(mut guard) = ctx.last_activity.lock() {
                             *guard = Instant::now();
@@ -862,6 +872,44 @@ fn verify_files_before_spawn(
     verified_exe_file.ok_or(SidecarError::MissingExpectedBinaryHash)
 }
 
+#[cfg(target_os = "linux")]
+fn build_linux_fd_command(config: &SidecarConfig, verified_exe_file: &File) -> Command {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    // Execute the verified open file handle via `/proc/self/fd/<fd>` so the
+    // executable cannot be swapped by path between verification and `execve`.
+    let fd_path = format!("/proc/self/fd/{}", verified_exe_file.as_raw_fd());
+    let mut cmd = Command::new(fd_path);
+    cmd.as_std_mut().arg0(&config.executable);
+    cmd
+}
+
+fn build_sidecar_command(
+    config: &SidecarConfig,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] verified_exe_file: &File,
+) -> Command {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        build_linux_fd_command(config, verified_exe_file)
+    }
+    #[cfg(all(target_os = "linux", test))]
+    {
+        if config.allow_script_path_exec {
+            Command::new(&config.executable)
+        } else {
+            build_linux_fd_command(config, verified_exe_file)
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // Residual TOCTOU on macOS (and other non-Linux targets): macOS has no `fexecve(2)`
+        // or `/proc/self/fd` exec path, so we verify open `O_NOFOLLOW` handles right before
+        // `execve(path)` and rely on the daemon-owned `0o700` per-release install directory.
+        Command::new(&config.executable)
+    }
+}
+
 async fn spawn_and_wait_healthy(
     config: &SidecarConfig,
     http_client: &reqwest::Client,
@@ -871,7 +919,7 @@ async fn spawn_and_wait_healthy(
     let exe_for_hash = config.executable.clone();
     let files_for_hash = config.verified_files.clone();
     let install_dir_for_hash = config.install_dir.clone();
-    let _verified_exe_file = tokio::task::spawn_blocking(move || {
+    let verified_exe_file = tokio::task::spawn_blocking(move || {
         verify_files_before_spawn(
             &exe_for_hash,
             &files_for_hash,
@@ -891,10 +939,7 @@ async fn spawn_and_wait_healthy(
     let args = build_sidecar_args(port, &config.models_dir)?;
     let base_url = format!("http://127.0.0.1:{port}");
 
-    // Residual TOCTOU: macOS has no `fexecve(2)` and `#!` test scripts cannot be executed
-    // via a closed-on-exec `/proc/self/fd` path on Linux, so we verify the open file handle
-    // directly before `execve(path)` and rely on the `0o700` daemon-owned install directory.
-    let mut cmd = Command::new(&config.executable);
+    let mut cmd = build_sidecar_command(config, &verified_exe_file);
     // Clear inherited env so daemon secrets and LLAMA_ARG_* overrides cannot reach the sidecar.
     cmd.args(&args)
         .env_clear()
@@ -911,10 +956,12 @@ async fn spawn_and_wait_healthy(
         cmd.process_group(0);
     }
 
+    let spawned_at = Instant::now();
     let mut child = cmd.spawn().map_err(|source| SidecarError::SpawnFailed {
         path: config.executable.clone(),
         source,
     })?;
+    drop(verified_exe_file);
     let pid = child
         .id()
         .ok_or_else(|| SidecarError::Internal("spawned sidecar child had no OS pid".to_string()))?;
@@ -999,6 +1046,7 @@ async fn spawn_and_wait_healthy(
                     pid,
                     pgid,
                     base_url,
+                    spawned_at,
                 });
             }
         }
@@ -1048,6 +1096,8 @@ async fn probe_health_once(
 #[cfg(target_os = "macos")]
 fn process_owns_listening_port(pid: u32, port: u16) -> Option<bool> {
     let output = std::process::Command::new("/usr/sbin/lsof")
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/bin")
         .args([
             "-nP",
             "-a",
@@ -1093,11 +1143,18 @@ fn parse_linux_proc_net_tcp_listening_inodes(content: &str, port: u16) -> Vec<u6
         if parsed_port != port {
             continue;
         }
-        // Remaining fields after state: tx_queue:rx_queue, tr:tm->when, retrnsmt, uid, timeout, inode.
-        if let Some(inode_str) = fields.nth(5) {
-            if let Ok(inode) = inode_str.parse::<u64>() {
-                inodes.push(inode);
-            }
+        let (_queues, _timer, _retrnsmt, _uid, _timeout, Some(inode_str)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if let Ok(inode) = inode_str.parse::<u64>() {
+            inodes.push(inode);
         }
     }
     inodes
@@ -1514,6 +1571,7 @@ server.serve_forever()
         cfg.shutdown_grace_period = Duration::from_millis(500);
         cfg.idle_unload_timeout = None;
         cfg.shared_router_override = Some(None);
+        cfg.allow_script_path_exec = true;
         cfg
     }
 
@@ -2161,6 +2219,7 @@ server.serve_forever()
             cfg.shutdown_grace_period = Duration::from_millis(500);
             cfg.idle_unload_timeout = None;
             cfg.shared_router_override = Some(None);
+            cfg.allow_script_path_exec = true;
             cfg
         };
 
@@ -2280,7 +2339,6 @@ server.serve_forever()
         std::fs::create_dir_all(&models_dir).unwrap();
         let pidfile = dir.path().join("sidecar.pid");
 
-        // Case 1: real-like fake child tries to bind the already-occupied port and exits.
         let fake_exe = write_fake_sidecar(dir.path(), false, true, false);
         let mut cfg = fast_test_config(fake_exe, models_dir.clone(), pidfile.clone());
         cfg.fixed_port = Some(rogue_port);
@@ -2299,8 +2357,6 @@ server.serve_forever()
             SidecarMode::Stopped { reason: Some(_) }
         ));
 
-        // Case 2: a child that stays alive without binding the port must still not be reported
-        // Managed when a rogue listener answers `/health` on that port.
         let sleepy_exe = dir.path().join("sleepy-sidecar");
         std::fs::write(&sleepy_exe, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&sleepy_exe, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2333,7 +2389,7 @@ server.serve_forever()
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn supervisor_resets_restart_cap_and_backoff_after_healthy_period() {
+    async fn supervisor_resets_restart_cap_and_backoff_after_stable_uptime_period() {
         let dir = TempDir::new().unwrap();
         let models_dir = dir.path().join("models");
         std::fs::create_dir_all(&models_dir).unwrap();
@@ -2342,7 +2398,7 @@ server.serve_forever()
 
         let mut cfg = fast_test_config(fake_exe, models_dir, pidfile);
         cfg.max_restarts = 1;
-        cfg.healthy_reset_period = Duration::from_millis(180);
+        cfg.stable_uptime_reset_period = Duration::from_millis(450);
         cfg.initial_restart_backoff = Duration::from_millis(30);
         cfg.max_restart_backoff = Duration::from_millis(500);
 
@@ -2354,10 +2410,8 @@ server.serve_forever()
             other => panic!("expected Managed, got {other:?}"),
         };
 
-        // Three crashes spaced further apart than `healthy_reset_period` must all recover
-        // even though `max_restarts` is 1.
         for cycle in 0..3 {
-            tokio::time::sleep(Duration::from_millis(230)).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
             unsafe {
                 libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
             }
@@ -2381,11 +2435,10 @@ server.serve_forever()
                 }
             })
             .await
-            .expect("spaced crash should recover after healthy reset period");
+            .expect("spaced crash should recover after stable uptime reset period");
             current_pid = next_pid;
         }
 
-        // An immediate crash within `healthy_reset_period` must still hit `max_restarts = 1`.
         unsafe {
             libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
         }
