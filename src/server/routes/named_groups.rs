@@ -23632,21 +23632,20 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         // #1166 S5 ceiling: the join-status BODY field (`join_state`),
         // not route admission — the PublicRead row never refuses.
         #[allow(clippy::disallowed_methods)]
-        let join_state = match resolved.as_ref() {
+        let (join_state, keys_state) = match resolved.as_ref() {
             Some((_, info)) => {
                 let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-                match local_join_membership_state(state, info, &agent_hex).await {
-                    label @ ("pending_authority_commit" | "awaiting_keys") => label,
+                let (label, keys_state) =
+                    local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
+                let join_state = match label {
+                    "pending_authority_commit" | "awaiting_keys" => label,
                     _ => "idle",
-                }
+                };
+                (join_state, Some(keys_state))
             }
-            None => "idle",
+            None => ("idle", None),
         };
         let pending = join_state != "idle";
-        let keys_state = match resolved.as_ref() {
-            Some((_, info)) => Some(group_keys_state(state, id, info).await),
-            None => None,
-        };
         let outcome = state
             .last_join_outcomes
             .lock()
@@ -23763,7 +23762,7 @@ pub(in crate::server) async fn get_named_group(
     // stub persisted, authority never committed its MemberAdded) can see
     // "pending_authority_commit" instead of a bare 200 that reads as full
     // membership.
-    let (info, membership_state, level) = {
+    let (info, membership_state, keys_state, level) = {
         let Some(info) = state.named_groups.read().await.get(&id).cloned() else {
             return not_found("group not found");
         };
@@ -23774,15 +23773,15 @@ pub(in crate::server) async fn get_named_group(
         // core with the seat label resolved on the same roster snapshot
         // (S5: inside `admit_named_group_details_of_state`, which also
         // returns the label — the 200 body below embeds it).
-        let (membership_state, level) =
-            group_access::admit_named_group_details_of_state(state.as_ref(), &info, &actor).await;
-        (info, membership_state, level)
+        let (membership_state, keys_state, level) =
+            group_access::admit_named_group_details_of_state(state.as_ref(), &id, &info, &actor)
+                .await;
+        (info, membership_state, keys_state, level)
     };
     let level = match level {
         Ok(level) => level,
         Err(resp) => return resp,
     };
-    let keys_state = group_keys_state(&state, &id, &info).await;
     if level == AccessLevel::Member(MemberState::PendingAuthorityCommit) {
         return (
             StatusCode::OK,
@@ -24122,7 +24121,14 @@ pub(in crate::server) async fn holds_treekem_keys(
     group_key: &str,
     info: &x0x::groups::GroupInfo,
 ) -> bool {
-    let treekem = state.treekem_groups.read().await;
+    treekem_map_holds_keys(&*state.treekem_groups.read().await, group_key, info)
+}
+
+fn treekem_map_holds_keys<T>(
+    treekem: &HashMap<String, T>,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+) -> bool {
     treekem.contains_key(group_key)
         || treekem.contains_key(&info.mls_group_id)
         || treekem.contains_key(info.stable_group_id())
@@ -24140,14 +24146,21 @@ fn keys_state_label(info: &x0x::groups::GroupInfo, keys_held: bool) -> &'static 
     }
 }
 
-/// [`keys_state_label`] read from the live TreeKEM map. The caller holds
-/// no `named_groups` lock (TreeKEM orders before it).
-pub(in crate::server) async fn group_keys_state(
+/// The seat label and `keys_state` of one status response, both derived
+/// from ONE read of the TreeKEM map so a Welcome that lands mid-response
+/// cannot tear them. The caller holds no `named_groups` lock (TreeKEM
+/// orders before it).
+pub(in crate::server) async fn local_join_membership_and_keys_state(
     state: &AppState,
     group_key: &str,
     info: &x0x::groups::GroupInfo,
-) -> &'static str {
-    keys_state_label(info, holds_treekem_keys(state, group_key, info).await)
+    local_agent_hex: &str,
+) -> (&'static str, &'static str) {
+    let keys_held = holds_treekem_keys(state, group_key, info).await;
+    (
+        local_join_membership_state_with_keys(state, info, local_agent_hex, keys_held),
+        keys_state_label(info, keys_held),
+    )
 }
 
 /// The caller holds no `named_groups` lock: the label reads the TreeKEM
@@ -27954,7 +27967,11 @@ async fn rearm_sealed_unconfirmed_join(
     };
     // A leftover TreeKEM group must not confirm the poll: confirmation
     // requires installing the recovered Welcome in THIS attempt.
-    state.treekem_groups.write().await.remove(&remnant_key);
+    let keys_held = {
+        let mut treekem = state.treekem_groups.write().await;
+        treekem.remove(&remnant_key);
+        treekem_map_holds_keys(&treekem, &remnant_key, &remnant)
+    };
     let attempt_id = hex::encode(rand::random::<[u8; 32]>());
     {
         // The same membership → persistence critical section as a fresh
@@ -28034,6 +28051,7 @@ async fn rearm_sealed_unconfirmed_join(
             "ok": true,
             "already_joined": false,
             "join_state": "pending_authority_commit",
+            "keys_state": keys_state_label(&remnant, keys_held),
             "group_id": group_id_hex,
             "group_name": invite.group_name,
             "chat_topic": remnant.general_chat_topic(),
@@ -29414,9 +29432,12 @@ pub(super) async fn join_group_via_invite_inner(
             // reads under the same locks, so no intermediate install
             // state is ever observable.
             let base_lists_joiner = info.has_active_member(&joiner_hex);
+            // One keys read decides both the install shape and the
+            // response's `join_state`/`keys_state`: a Welcome that lands
+            // during the publish below must not tear the response.
+            let local_keys_held = holds_treekem_keys(&state, &group_id_hex, &info).await;
             let base_seats_joiner = base_lists_joiner
-                && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
-                    || holds_treekem_keys(&state, &group_id_hex, &info).await);
+                && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem || local_keys_held);
             let installed_attempt_id = join_attempt_id_from_resend(&member_joined_resend);
             {
                 let _persistence_guard = state.named_groups_persistence_lock.lock().await;
@@ -29908,7 +29929,7 @@ pub(super) async fn join_group_via_invite_inner(
                 // member is a no-op), so double-publish is safe.
                 publish_named_group_metadata_event(&state, &info.metadata_topic, &event).await;
             }
-            let join_keys_state = group_keys_state(&state, &group_id_hex, &info).await;
+            let join_keys_state = keys_state_label(&info, local_keys_held);
 
             (
                 StatusCode::OK,

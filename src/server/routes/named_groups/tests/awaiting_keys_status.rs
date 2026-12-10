@@ -177,6 +177,46 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
     Ok(())
 }
 
+/// A ratchet held only under the route's map key (not the MLS or stable
+/// id): the seat label and `keys_state` come from one keys read under that
+/// key, so the body never pairs `awaiting_keys` with `ready`.
+#[tokio::test]
+async fn route_keyed_ratchet_is_one_view_on_every_status_surface() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let route_key = "pr2-route-key";
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut info = x0x::groups::GroupInfo::new(
+        "keys".to_string(),
+        String::new(),
+        x0x::identity::AgentId([0x53; 32]),
+        "pr2-mls-id".to_string(),
+    );
+    info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+    info.add_member(local_hex, x0x::groups::GroupRole::Member, None, None);
+    assert_ne!(info.stable_group_id(), route_key);
+    state
+        .named_groups
+        .write()
+        .await
+        .insert(route_key.to_string(), info);
+    install_ratchet(&state, route_key).await?;
+    let app = status_app(&state);
+    let session = state.sessions.issue();
+    let detail = format!("/groups/{route_key}");
+
+    for token in [session.as_str(), state.api_token.as_str()] {
+        let (status, body) = read(&app, &detail, token).await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["membership_state"], "active", "{body}");
+        assert_eq!(body["keys_state"], "ready", "{body}");
+    }
+    let (status, body) = read(&app, &format!("{detail}/join-status"), &session).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["join_state"], "idle", "{body}");
+    assert_eq!(body["keys_state"], "ready", "{body}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn gss_seat_is_active_with_keys_not_applicable() -> Result<()> {
     let (state, _dir) = secure_endpoint_test_state().await?;

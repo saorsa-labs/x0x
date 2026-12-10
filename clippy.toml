@@ -24,6 +24,7 @@ disallowed-methods = [
     # the join-flow classification and test state probes, each allowed
     # at its site.
     { path = "x0x::server::routes::named_groups::local_join_membership_state", reason = "#1166: seat labels feed the GroupAccess cores in server/group_access.rs; new route admission must go through them" },
+    { path = "x0x::server::routes::named_groups::local_join_membership_and_keys_state", reason = "#1166: seat labels feed the GroupAccess cores in server/group_access.rs; new route admission must go through them" },
     # The Admin authority pair (`require_admin_or_above` + withdrawn
     # 409) is `group_access::admin_route_gate` /
     # `admit_admin_group_route`; the remaining direct callers are the
