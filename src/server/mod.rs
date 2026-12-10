@@ -2423,7 +2423,11 @@ async fn serve_with_options_inner(
         let explicit_relay_service = config.relay_service_enabled;
         let loopback_auto_promote = bind_address.ip().is_loopback()
             && std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").as_deref() == Ok("1");
-        let auto_promote_interval = if loopback_auto_promote {
+        let non_prod_plane = config
+            .network_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty() && id != crate::server::state::PROD_PLANE_ID);
+        let auto_promote_interval = if loopback_auto_promote || non_prod_plane {
             std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
