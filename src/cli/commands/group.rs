@@ -5,7 +5,7 @@
 //! `cli_name` in the registry matches the clap subcommand in
 //! `src/bin/x0x.rs`. The `parity_cli` integration test guards this.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -682,7 +682,10 @@ pub async fn group_store_create(client: &DaemonClient, group_id: &str, name: &st
     client.ensure_running().await?;
     let body = serde_json::json!({ "name": name });
     let resp = client
-        .post(&format!("/groups/{group_id}/stores"), &body)
+        .post(
+            &format!("/groups/{}/stores", encode_segment(group_id)?),
+            &body,
+        )
         .await?;
     print_value(client.format(), &resp);
     Ok(())
@@ -690,9 +693,7 @@ pub async fn group_store_create(client: &DaemonClient, group_id: &str, name: &st
 
 /// `x0x group store legacy imports` — enumerate exact local migration sources.
 pub async fn legacy_store_imports(client: &DaemonClient, group_id: &str, app: &str) -> Result<()> {
-    client
-        .run_get(&format!("/groups/{group_id}/stores/{app}/legacy-imports"))
-        .await
+    client.run_get(&legacy_imports_path(group_id, app)?).await
 }
 
 /// `x0x group store legacy download` — retrieve an unchanged source snapshot.
@@ -713,13 +714,29 @@ pub async fn legacy_store_download(
         .await
 }
 
+fn legacy_imports_path(group_id: &str, app: &str) -> Result<String> {
+    Ok(format!(
+        "/groups/{}/stores/{}/legacy-imports",
+        encode_segment(group_id)?,
+        encode_segment(app)?
+    ))
+}
+
+fn legacy_source_path(group_id: &str, app: &str, source_id: &str) -> Result<String> {
+    Ok(format!(
+        "{}/{}",
+        legacy_imports_path(group_id, app)?,
+        encode_segment(source_id)?
+    ))
+}
+
 fn legacy_download_path(
     group_id: &str,
     app: &str,
     source_id: &str,
     idempotency_key: Option<&str>,
 ) -> Result<String> {
-    let mut path = format!("/groups/{group_id}/stores/{app}/legacy-imports/{source_id}");
+    let mut path = legacy_source_path(group_id, app, source_id)?;
     if let Some(key) = idempotency_key {
         let mut url = reqwest::Url::parse("http://localhost")?;
         url.query_pairs_mut().append_pair("idempotency_key", key);
@@ -746,10 +763,7 @@ pub async fn legacy_store_import(
         "idempotency_key": idempotency_key,
     });
     let response = client
-        .post(
-            &format!("/groups/{group_id}/stores/{app}/legacy-imports/{source_id}"),
-            &body,
-        )
+        .post(&legacy_source_path(group_id, app, source_id)?, &body)
         .await?;
     print_value(client.format(), &response);
     Ok(())
@@ -891,6 +905,22 @@ mod tests {
     use crate::cli::DaemonClient;
 
     use crate::cli::commands::test_support::{start_capturing_mock_server, start_mock_server};
+
+    #[tokio::test]
+    async fn group_store_create_keeps_a_slash_bearing_group_id_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        group_store_create(&client, "a/b c", "wiki").await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, body) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/groups/a%2Fb%20c/stores");
+        assert_eq!(body["name"], "wiki");
+        assert_eq!(
+            legacy_imports_path("a/b", "app/x").unwrap(),
+            "/groups/a%2Fb/stores/app%2Fx/legacy-imports"
+        );
+    }
 
     /// WHY (review r2, finding 2): help-text probes cannot prove the
     /// dispatch serializes the ADR-0040 fields — capture the wire body.
@@ -1257,6 +1287,21 @@ mod tests {
             legacy_download_path("group", "wiki", "source", Some("retry key&digest"))?,
             format!("{base}?idempotency_key=retry+key%26digest")
         );
+        Ok(())
+    }
+
+    /// Mootstone defect 9: every store path part stays one segment.
+    #[test]
+    fn group_store_paths_encode_every_segment() -> anyhow::Result<()> {
+        assert_eq!(
+            legacy_source_path("g", "my app", "a/b")?,
+            "/groups/g/stores/my%20app/legacy-imports/a%2Fb"
+        );
+        assert_eq!(
+            legacy_imports_path("g", "w/x")?,
+            "/groups/g/stores/w%2Fx/legacy-imports"
+        );
+        assert!(legacy_imports_path("g", "..").is_err());
         Ok(())
     }
 }

@@ -963,6 +963,7 @@ async fn send_removal(
             REMOVAL_EVENT_EGRESS,
             admission,
             deadline,
+            super::super::JoinArtifactDelivery::PinnedOnly,
         )
         .await;
         return plain_refusal(sent);
@@ -994,6 +995,7 @@ async fn send_removal(
         REMOVAL_REFERENCE_EGRESS,
         admission,
         deadline,
+        super::super::JoinArtifactDelivery::PinnedOnly,
     )
     .await;
     plain_refusal(sent)

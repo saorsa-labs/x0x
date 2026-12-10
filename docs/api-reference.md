@@ -2214,7 +2214,7 @@ token. A session token is refused before the body is read.
 | DELETE | `/mls/groups/:id/members/:agent_id` | `x0x groups remove-member ...` | Remove a member |
 | POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt <group_id> <payload>` | Encrypt plaintext for the group |
 | POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt ... --epoch <n>` | Decrypt ciphertext |
-| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | Create a welcome message |
+| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | Create a legacy MLS welcome message. A TreeKEM-plane named group answers `409` `treekem_legacy_welcome_unsupported`: its joiners get their Welcome from the admitting admin during the join |
 
 ### Encrypt request body
 
@@ -2317,7 +2317,15 @@ non-empty. Store identity and topic are deterministic from the group's stable
 id plus that name, and ownership is anchored to the group creator. An active
 `SignedPublic` group gets plaintext records signed by current writers under its
 current roster and policy. An active `MlsEncrypted` group gets encrypted GSS
-records. TreeKEM-plane encrypted groups are not supported by this endpoint.
+records. A TreeKEM-plane group gets records sealed under the group's TreeKEM
+key; the daemon must hold the group's ratchet, else the route answers `409`
+("TreeKEM ratchet unavailable").
+
+A member that joins a group does not get the group's stores registered
+automatically: a store appears in `GET /stores` only after this route (or
+`POST /stores`) opens it on that daemon. After a join completes, the joiner
+runs `x0x group store create <GROUP_ID> <NAME>` with the same name to bind
+the store locally. The call is idempotent.
 
 A new local store returns `201`; an already-open store returns `200` with the
 same identity. Both responses contain:
@@ -3728,7 +3736,7 @@ claim, or conclude the task is gone if it stays absent.
 | GET | `/stores` | `x0x store list` | List stores. A group store carries `image` (#1970): `state` (`ok`, `full` above the 12 MiB soft limit, `full_diverged` after a remote merge was refused at the 16 MiB hard limit, `over_limit` above 16 MiB), `image_bytes`, `soft_limit_bytes`, `hard_limit_bytes`, `refused_merges`, `diverged_sources` and `last_refusal` (`source`, `refusals`, `image_bytes`, `at_ms`, `retry_after_ms`); `null` for other stores. `x0x doctor` warns on `full_diverged` and `over_limit` |
 | POST | `/stores` | `x0x store create <name> <topic>` | Create a store |
 | POST | `/stores/:id/join` | `x0x store join <topic> --owner <hex>` or `x0x store join <topic> --policy self_keyed` | Join an existing store. An owner-anchored join REQUIRES `expected_owner` (a bare join is a 422 `owner_required`); `--policy self_keyed` is the one owner-free join and must be sent WITHOUT `--owner` (422 `owner_not_allowed` otherwise) |
-| GET | `/stores/:id/keys` | `x0x store keys <store_id>` | List keys |
+| GET | `/stores/:id/keys` | `x0x store keys <store_id>` | List keys. A group store id is its topic, `x0x/group/<gid>/kv/<id>`, so a raw HTTP client must percent-encode it as one path segment (`/` as `%2F`) in this and every other `/stores/:id` route; the CLI encodes every path segment |
 | PUT | `/stores/:id/:key` | `x0x store put <store_id> <key> <value>` | Put a base64 value. On a group store (`x0x/group/...`) the entry is signed by this agent, and by the rider's sub-agent id when a rider token makes the write (#1094 P1/P2). 507 `store full` when the put would take a group store's canonical retained image past the 12 MiB soft limit (#1970). Remote merges are kept only when the merged image is at most 16 MiB. A refused merge is not seen by a REST caller: it shows in `GET /stores` (`image`) and `GET /diagnostics/state-sync`; legacy import is the exception and answers 413 (it has its own row). Removing entries is the repair |
 | GET | `/stores/:id/:key` | `x0x store get <store_id> <key>` | Get a value. `writer` is `{"verified": true, "agent": <hex>, "rider": <sub-agent hex or null>}` when the entry's writer mark verifies for this value, store and key, and `{"verified": false}` (writer unknown: an older writer, a writer key this daemon has not seen, or a replaced mark; not evidence of tampering) otherwise. The mark's reserved metadata keys (`x0x.writer.agent.v1`, `x0x.writer.sig.v1`, `x0x.writer.for.v1`, `x0x.writer.rider.v1`) are not returned in `metadata` (#1094 P2) |
 | DELETE | `/stores/:id/:key` | `x0x store rm <store_id> <key> [--absent publish]` | Remove a value. 404 `key not found` when this replica does not hold the key. `?absent=publish` (#2110): when this replica does not hold the key, publish the removal for the replicas that do; the local store is unchanged and the reply has `"held": false` (a held key gives `"held": true`). Each receiver drops every tag it holds for the key, so the remover needs none. It reaches the replicas that hold the key and receive it live; on a group store, a holder that was offline loses the key at its next image merge, but on a plain store it keeps the key until you remove it again. 503 with `"ok": false` when the removal of an absent key was neither published nor sent: nothing happened. Another value of `absent` is 400. AppendOnly stores answer 409 and an agent that may not write the key gets 403, as for a held key. CLI: `--absent publish` |
