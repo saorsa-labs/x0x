@@ -86,8 +86,9 @@ scripts/ci/nextest-isolated.sh --all-features --workspace -- --no-fail-fast
 
 `ci-local.sh` adds `-E '!binary(x0x_0041_synthetic_kill_restart) and
 !binary(file_v047_interop)'`: those rows execute x86_64-only binaries, which
-QEMU on the aarch64 VM cannot run. That gap is real; the hosted run on the
-merge push to `main` is what covers it. Any non-zero nextest exit is a FAIL
+QEMU on the aarch64 VM cannot run. That gap is real; hosted `ci.yml` runs
+only the library unit tests, so these rows are covered by `ci-full.yml`
+(nightly on `main`, or a manual dispatch on the train branch). Any non-zero nextest exit is a FAIL
 (rule of 16 Nov 2026): a run with tests "not run" is not a pass, whatever
 the failed count says.
 
@@ -98,13 +99,18 @@ vz, aarch64 Ubuntu 24.04, 24 CPUs, 96 GiB RAM, 200 GiB disk, Rust 1.95.0,
 cargo-nextest 0.9.144. Mounts: `~` read-only, `~/x0x-ci` read-write at
 `/x0x-ci`.
 
-Standing rule (Fable + Neon, 10 Dec 2026): the local models outrank the VM.
+Proposed standing rule (Fable + Neon, 10 Dec 2026), awaiting David's
+ratification; until he rules, follow the conservative reading below. The
+local models outrank the VM.
 
 - `x0x-ci3` stays Stopped by default.
 - During the 0.63 soak (roadmap D9) every start needs David's go.
 - After the soak an agent may start it for a gated train run only when the
   local models are unloaded and at least 200 GiB is free (its VZ RSS has
   reached about 190 GiB). Unloading resident models is David's call.
+  (Open split for David: Fable would let an agent stop `llama-server` or
+  unload oMLX inside a train window David has already approved; Neon wants
+  David's go for each such eviction. Until he rules, ask each time.)
 - `scripts/train/ci-local.sh` never starts the VM on its own: it needs
   `--start-vm`, and then refuses with less than 200 GiB free.
 - After each run: `limactl stop x0x-ci3`, check the memory came back, restart
@@ -136,15 +142,13 @@ The harness lives in `~/x0x-ci/` and is mirrored in the repo under
 `scripts/train/train.sh <N> <approved-file>` does this in `~/x0x-ci/train`:
 
 ```
-A="$(git rev-parse --git-common-dir)/info/attributes"
-printf 'CHANGELOG.md merge=union\ndocs/adr/consolidated/*.md merge=union\n' >> "$A"  # once
 git fetch origin main
 git checkout -B train<N>-<date> origin/main
 # per member, in approved.txt order:
 git fetch origin pull/<pr>/head
 [ "$(git rev-parse FETCH_HEAD)" = "<approved-sha>" ] || # HEADMOVED: skip, needs re-review
 git merge --no-ff -m "train<N>: #<pr>" <approved-sha>
-python3 ~/x0x-ci/repin.py  # then commit "train<N>: repin after #<pr>" if index.json changed
+python3 scripts/train/repin.py  # then commit "train<N>: repin after #<pr>" if index.json changed
 ```
 
 - HEADMOVED: the pull head no longer matches the approved SHA. Skip the PR;
@@ -162,8 +166,9 @@ python3 ~/x0x-ci/repin.py  # then commit "train<N>: repin after #<pr>" if index.
   the same thing.
 - Stacked PRs (PR2 built on PR1) go into the train in stack order.
 
-Then run the five checks on the result:
-`./ci-local.sh $(git -C train rev-parse HEAD)`.
+Then it hands the train commits to the `~/x0x-ci/x0x` clone and runs the
+five checks on the result: `scripts/train/ci-local.sh <train-head-sha>`.
+It exits with the `ci-local.sh` status.
 
 ## 8. Hosted CI on the train PR
 
@@ -179,8 +184,9 @@ Every job in the seven PR workflows skips a PR only when all four hold:
 So draft member PRs start no hosted jobs, and a `train/<N>` PR runs every
 job, draft or not. Non-draft PRs and fork PRs always run. The workflows also
 trigger on `ready_for_review`, and GitHub refuses to merge a draft, so a
-skipped run is never what a merge reads. The merge push to `main` runs the
-full hosted set, and the release gate reads that run.
+skipped run is never what a merge reads. The merge push to `main` runs every
+hosted push workflow (the slim `ci.yml` set and the others), and the release
+gate reads that run.
 
 Rules that follow:
 
@@ -191,10 +197,13 @@ Rules that follow:
 
 ## 9. Opening the train PR, the gate, and the merge
 
-Open it from the pushed train branch:
+Open it from the pushed train branch, ready for review rather than draft:
+hosted CI runs on a `train/` PR either way, and opening it ready means the
+merge never needs `gh pr ready`, which would start a second full run. David's
+go is the merge gate, not the draft flag.
 
 ```
-gh pr create --draft --base main --head train/<N> \
+gh pr create --base main --head train/<N> \
   --title "train <N>: #a + #b + ..."
 ```
 
@@ -235,7 +244,7 @@ and no release without a separate go from David.
 6. Stack on studio1: `train<N>-<date>` off origin/main, `merge --no-ff`
    each approved SHA in order; HEADMOVED skips, real conflicts drop; repin.
 7. `ci-local.sh <train-head>`: all five must PASS.
-8. Push `train/<N>`; open the draft train PR with the standard body.
+8. Push `train/<N>`; open the train PR (not draft) with the standard body.
 9. Verdicts at merged SHAs + verdict on merge/repin commits + green hosted
    CI on the train head.
 10. Report to x0x/Feynman; wait for David's go; `gh pr merge --merge
