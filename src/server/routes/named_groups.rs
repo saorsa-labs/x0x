@@ -1138,9 +1138,7 @@ pub(in crate::server) struct PendingWelcome {
     joiner_agent: String,
     bytes: Vec<u8>,
     created_at: Instant,
-    /// The TreeKEM epoch the Welcome installs.
     epoch: u64,
-    /// A `Complete` frame was written for this Welcome.
     complete_sent: bool,
 }
 
@@ -52026,15 +52024,10 @@ pub(in crate::server) const JOIN_REARM_TIMEOUT_REASON: &str = "rearm_original_re
 /// reason is that notice's cause instead.
 pub(in crate::server) const JOIN_NO_ADMISSION_RESULT_REASON: &str = "no_admission_result";
 
-/// The `timed_out` reason when the joiner was seated but no frame of its
-/// TreeKEM Welcome reached it inside the fetch window.
 pub(in crate::server) const JOIN_WELCOME_UNDELIVERABLE_REASON: &str = "welcome_undeliverable";
 
-/// The `timed_out` reason when the joiner's TreeKEM Welcome fetch failed
-/// for any cause other than no frame arriving.
 pub(in crate::server) const JOIN_WELCOME_FETCH_FAILED_REASON: &str = "welcome_fetch_failed";
 
-/// The error of a Welcome fetch that received no frame inside its window.
 const WELCOME_FETCH_TIMED_OUT: &str = "timed out waiting for TreeKEM Welcome blob";
 
 /// The typed join-status cause of a failed Welcome fetch.
@@ -54737,21 +54730,24 @@ async fn welcome_frame_servable(
             refusal.reason()
         ));
     }
-    let staged = state
+    let staged_epoch = state
         .pending_welcomes
         .read()
         .await
         .get(welcome_id)
-        .is_some_and(|pending| {
+        .filter(|pending| {
             pending.created_at == staged_at
                 && pending.created_at.elapsed() < PENDING_WELCOME_TTL
                 && pending.joiner_agent == recipient_hex
-        });
-    if staged {
-        Ok(())
-    } else {
-        Err("the staged Welcome was withdrawn".to_string())
+        })
+        .map(|pending| pending.epoch);
+    let Some(epoch) = staged_epoch else {
+        return Err("the staged Welcome was withdrawn".to_string());
+    };
+    if welcome_stale_for_group(state, group_id, epoch).await {
+        return Err(WELCOME_STALE_EPOCH.to_string());
     }
+    Ok(())
 }
 
 /// ADR 0107 (review r2): test-only, per-(recipient, point) barriers at the
@@ -57012,15 +57008,15 @@ async fn stage_treekem_welcome(
     }
 }
 
-/// The most staged Welcomes an admin keeps (A08, amendment of 10 Dec 2026).
 const PENDING_WELCOME_MAX_ENTRIES: usize = 256;
-/// The most staged Welcome bytes an admin keeps.
 const PENDING_WELCOME_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 /// The staged Welcomes to evict, oldest staged first, so that one more of
 /// `incoming_len` bytes fits [`PENDING_WELCOME_MAX_ENTRIES`] and
 /// [`PENDING_WELCOME_MAX_BYTES`]. A restaging of `incoming_id` replaces its
-/// own entry and is not counted twice.
+/// own entry and is not counted twice. A single Welcome larger than the
+/// byte bound evicts only for the entry bound: emptying the cache could not
+/// make it fit.
 fn pending_welcome_evictions(
     welcomes: &HashMap<String, PendingWelcome>,
     incoming_id: &str,
@@ -57036,7 +57032,8 @@ fn pending_welcome_evictions(
     let mut evicted = Vec::new();
     for (id, pending) in kept {
         if entries < PENDING_WELCOME_MAX_ENTRIES
-            && bytes.saturating_add(incoming_len) <= PENDING_WELCOME_MAX_BYTES
+            && (incoming_len > PENDING_WELCOME_MAX_BYTES
+                || bytes.saturating_add(incoming_len) <= PENDING_WELCOME_MAX_BYTES)
         {
             break;
         }
@@ -57760,7 +57757,13 @@ async fn handle_welcome_fetch_request_via<S, F>(
             .get(&welcome_id)
             .is_some_and(|current| current.created_at.elapsed() >= PENDING_WELCOME_TTL)
         {
-            welcomes.remove(&welcome_id);
+            if let Some(expired) = welcomes.remove(&welcome_id) {
+                if !expired.complete_sent {
+                    state
+                        .groups_diagnostics
+                        .record_active_seat_welcome_unconfirmed(&expired.group_id);
+                }
+            }
             let mut streams = state.pending_welcome_streams.lock().await;
             if let Some(stream) = streams
                 .as_mut()
@@ -57791,6 +57794,16 @@ async fn handle_welcome_fetch_request_via<S, F>(
             sender = %LogHexId::agent(&sender_hex),
             reason = refusal.reason(),
             "ADR 0107: staged Welcome withheld; the recipient is not eligible on the current committed roster"
+        );
+        return;
+    }
+    if welcome_stale_for_group(state, &pending.group_id, pending.epoch).await {
+        tracing::info!(
+            welcome_id = %LogHexId::new("welcome", &welcome_id),
+            sender = %LogHexId::agent(&sender_hex),
+            welcome_epoch = pending.epoch,
+            refusal = WELCOME_STALE_EPOCH,
+            "staged Welcome not streamed: its epoch left the retained catch-up window"
         );
         return;
     }
