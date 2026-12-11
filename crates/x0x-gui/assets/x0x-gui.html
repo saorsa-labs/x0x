@@ -1129,6 +1129,7 @@ function handleWsMsg(m){
   if(m.type==='direct_message'){
     const d=decodeDirectMessagePayload(m.payload);
     if(d){
+      d._b64=m.payload;
       if(typeof d.ts!=='number'||!Number.isFinite(d.ts)){
         d.ts=(typeof m.received_at==='number'&&Number.isFinite(m.received_at))?m.received_at:Date.now();
       }
@@ -2863,6 +2864,7 @@ function renderSpaceChat(el,sid){
   msgs.scrollTop=msgs.scrollHeight;
   updateLoadOlderBar(sid);
   clearQuote();
+  if(!isSignedPub)hydrateChannel(sid,chan).catch(()=>{});
 }
 
 async function openJoinFromSpace(sid){
@@ -3125,6 +3127,8 @@ function msgHash(msg){return (msg.sender_id||'')+'|'+(msg.text||'')+'|'+Math.flo
 function addChatMsg(chatKey,msg){
   const h=msgHash(msg);
   if(seenMsgHashes.has(h))return;
+  // #2412: a live frame for a message already hydrated from /history.
+  if(msg.id&&(chatHistory[chatKey]||[]).some(x=>x&&x.id===msg.id))return;
   seenMsgHashes.add(h);
   if(seenMsgHashes.size>4000){const it=seenMsgHashes.values();for(let i=0;i<1000;i++)seenMsgHashes.delete(it.next().value)}
   cacheMsg(msg);
@@ -4552,6 +4556,7 @@ function mountDm(){
     (dmHistory[target]||[]).forEach(m=>appendChatMsg(msgs,m));
     msgs.scrollTop=msgs.scrollHeight;
   }
+  hydrateDm(target).catch(()=>{});
 }
 
 async function sendDm(){
@@ -4574,7 +4579,7 @@ async function sendDm(){
     inp.focus();
     return;
   }
-  const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),own:true};
+  const msg={text:t,sender_name:name,sender_id:S.get('agentId'),timestamp:Date.now(),own:true,pk:dmPk(S.get('agentId')||'',payload)};
   addDmMsg(target,msg);
   inp.value='';inp.focus();
   if(body.require_ack_ms&&resp&&resp.require_ack){
@@ -4590,6 +4595,8 @@ async function sendDm(){
 
 function addDmMsg(agentId,msg){
   if(!dmHistory[agentId])dmHistory[agentId]=[];
+  // #2412: a live frame (no msg_id) for a row already hydrated from /history.
+  if(msg.pk){const ex=dmHistory[agentId].find(x=>x&&x.msg_id&&x.pk===msg.pk&&!x.lv);if(ex){ex.lv=1;LS.set('dm_'+agentId,dmHistory[agentId]);return false}}
   dmHistory[agentId].push(msg);
   if(dmHistory[agentId].length>200)dmHistory[agentId].splice(0,dmHistory[agentId].length-200);
   LS.set('dm_'+agentId,dmHistory[agentId]);
@@ -4597,17 +4604,75 @@ function addDmMsg(agentId,msg){
     const msgs=document.getElementById('dm-msgs');
     if(msgs){appendChatMsg(msgs,msg);msgs.scrollTop=msgs.scrollHeight}
   }
+  return true;
 }
 
 function onDirectMessage(sender,data){
   const msg={text:data.text,sender_name:data.sender_name||short(sender),sender_id:sender,timestamp:data.ts||Date.now(),own:false};
-  addDmMsg(sender,msg);
+  if(data._b64)msg.pk=dmPk(sender,data._b64);
+  if(addDmMsg(sender,msg)===false)return;
   if(S.get('view')!=='dm'||S.get('dmTarget')!==sender){
     const count=LS.get('unread_'+sender,0);
     LS.set('unread_'+sender,count+1);
     renderSidebar();
     toast('Message from '+(data.sender_name||short(sender)),'info');
   }
+}
+
+// #2412: hydrate DM and channel views from durable /history on open.
+// Dedupe on msg_id. Live direct_message frames carry no msg_id, so those
+// entries keep pk = sender|hash(payload) and adopt the row's msg_id later.
+// Rows saved before #2412 (no msg_id, no pk) adopt on text, own and time.
+function dmPk(sender,b64){let h1=0xdeadbeef,h2=0x41c6ce57;for(let i=0;i<b64.length;i++){const c=b64.charCodeAt(i);h1=Math.imul(h1^c,2654435761);h2=Math.imul(h2^c,1597334677)}h1=Math.imul(h1^(h1>>>16),2246822507)^Math.imul(h2^(h2>>>13),3266489909);h2=Math.imul(h2^(h2>>>16),2246822507)^Math.imul(h1^(h1>>>13),3266489909);return sender+'|'+b64.length+':'+(4294967296*(2097151&h2)+(h1>>>0)).toString(36)}
+async function historyRecords(scope){const r=await api('/history?scope='+encodeURIComponent(scope)+'&limit=100');return r&&Array.isArray(r.records)?r.records.slice().reverse():[]}
+async function hydrateDm(target){
+  const me=S.get('agentId')||'';if(!target||!me)return;
+  const rows=await historyRecords('dm:'+target);
+  if(!dmHistory[target])dmHistory[target]=LS.get('dm_'+target,[]);
+  const arr=dmHistory[target];let ch=false;
+  for(const row of rows){
+    if(!row||!row.msg_id||arr.some(x=>x&&x.msg_id===row.msg_id))continue;
+    const d=decodeDirectMessagePayload(row.payload);if(!d)continue;
+    const out=String(row.direction).toLowerCase()==='outbound',sender=out?me:(row.author_agent||target),pk=dmPk(sender,row.payload);
+    const ts=typeof d.ts==='number'?d.ts:row.sent_at_ms,tol=out||typeof d.ts!=='number'?5000:0;
+    const ex=arr.find(x=>x&&!x.msg_id&&(x.pk?x.pk===pk:x.text===d.text&&!!x.own===out&&Math.abs((x.timestamp||0)-ts)<=tol));
+    if(ex){ex.msg_id=row.msg_id;ex.pk=pk;ch=true;continue}
+    arr.push({text:d.text,sender_name:d.sender_name||(out?(LS.get('display_name','')||short(me)):short(sender)),sender_id:sender,timestamp:ts,own:out,msg_id:row.msg_id,pk});ch=true;
+  }
+  if(!ch)return;
+  arr.sort((a,b)=>(a.timestamp||0)-(b.timestamp||0));
+  if(arr.length>200)arr.splice(0,arr.length-200);
+  LS.set('dm_'+target,arr);
+  const el=S.get('view')==='dm'&&S.get('dmTarget')===target&&document.getElementById('dm-msgs');
+  if(el){el.innerHTML='';arr.forEach(m=>appendChatMsg(el,m));el.scrollTop=el.scrollHeight}
+}
+// History scopes use the stable group id; the GUI's space id is the MLS group id.
+const stableGroupIds={};
+async function hydrateChannel(sid,chan){
+  const me=S.get('agentId')||'';if(!me)return;
+  if(!stableGroupIds[sid]){const st=await api('/groups/'+encSeg(sid)+'/state');if(!st||!st.ok||!st.group_id)return;stableGroupIds[sid]=st.group_id}
+  const rows=await historyRecords('group:'+stableGroupIds[sid]);
+  const chatKey=sid+'_'+chan;
+  if(!chatHistory[chatKey])chatHistory[chatKey]=LS.get('chat_'+chatKey,[]);
+  const arr=chatHistory[chatKey];let ch=false;
+  for(const row of rows){
+    if(!row||!row.msg_id||arr.some(x=>x&&x.hmid===row.msg_id))continue;
+    let o;try{o=JSON.parse(u8decode(row.payload))}catch(e){continue}
+    if(!o||typeof o!=='object'||Array.isArray(o)||typeof o.text!=='string'||!o.text||o.type||o.thread_root||(o.channel||'general')!==chan)continue;
+    const ex=isSafeRemoteId(o.id)&&arr.find(x=>x&&x.id===o.id);
+    if(ex){ex.hmid=row.msg_id;ch=true;continue}
+    // Inbound rows without author_agent carry only a self-asserted sender_id: never resolve a member name.
+    const out=String(row.direction).toLowerCase()==='outbound',from=out?me:(row.author_agent||'');
+    const m={...o,id:isSafeRemoteId(o.id)?o.id:row.msg_id,hmid:row.msg_id,quote_id:isSafeRemoteId(o.quote_id)?o.quote_id:'',sender_id:from,sender_name:from?(resolveKnownSenderName(sid,from)||o.sender_name||short(from)):'Member (unverified)',unverified:!from,own:out,channel:chan,timestamp:o.timestamp||row.sent_at_ms};
+    cacheMsg(m);seenMsgHashes.add(msgHash(m));arr.push(m);ch=true;
+  }
+  if(!ch)return;
+  if(seenMsgHashes.size>4000){const it=seenMsgHashes.values();for(let i=0;i<1000;i++)seenMsgHashes.delete(it.next().value)}
+  arr.sort((a,b)=>(a.timestamp||0)-(b.timestamp||0));
+  const maxHist=arr._pagedOlder?10000:1000;if(arr.length>maxHist)arr.splice(0,arr.length-maxHist);
+  LS.set('chat_'+chatKey,arr.slice(-200));
+  const v=S.get('view'),el=(v==='homespace'||(v==='space'&&S.get('spaceApp')==='chat'))&&S.get('spaceId')===sid&&(S.get('channel')||'general')===chan&&document.getElementById('chat-msgs');
+  if(el){el.innerHTML='';arr.forEach(m=>appendChatMsg(el,m,sid));el.scrollTop=el.scrollHeight}
 }
 
 /* ═══════════════════════════════════════════════════════════════════
