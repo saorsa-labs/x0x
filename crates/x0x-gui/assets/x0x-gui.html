@@ -1245,9 +1245,17 @@ function hashForView(view,data){
   return HASH_VIEWS.includes(view)?'#/'+view:null;
 }
 let hashWriteEcho='';
+let routingFromHash=false;
 function syncHash(view,data){
   const h=hashForView(view,data);
   if(!h||location.hash===h)return;
+  if(routingFromHash){
+    // Reached from applyHashRoute: the current hash is an accepted but
+    // non-canonical form. replaceState rewrites it in place — no history
+    // entry for Back to get trapped on, and no hashchange to re-enter.
+    history.replaceState(null,'',location.pathname+location.search+h);
+    return;
+  }
   hashWriteEcho=h;
   location.hash=h;
 }
@@ -1259,6 +1267,10 @@ function syncHash(view,data){
 const HASH_VIEWS=['home','homespace','discover','people','network','presence','mls','admin','settings','constitution','about'];
 const HASH_SPACE_APPS=['chat','board','files','swarm','feed','wiki','web','scratch'];
 function applyHashRoute(){
+  routingFromHash=true;
+  try{return applyHashRouteInner()}finally{routingFromHash=false}
+}
+function applyHashRouteInner(){
   const p=String(location.hash||'').replace(/^#\/?/,'').split('/').filter(Boolean);
   const hex=s=>/^[0-9a-f]{16,128}$/i.test(s||'');
   if(p[0]==='dm'&&p.length===2&&hex(p[1])){navigateDm(p[1].toLowerCase());return true}
@@ -7632,10 +7644,9 @@ async function startGui(){
 startGui();
 window.onhashchange=function(){
   // Our own hash write echoes back here; re-entering applyHashRoute would
-  // re-render (and re-subscribe) the view we just navigated to.
-  const echo=hashWriteEcho;
-  hashWriteEcho='';
-  if(echo&&echo===location.hash)return;
+  // re-render (and re-subscribe) the view we just navigated to. The echo is
+  // cleared only once the event matches, so two quick writes can't leak it.
+  if(hashWriteEcho&&hashWriteEcho===location.hash){hashWriteEcho='';return}
   applyHashRoute();
 };
 setInterval(maybeRefreshSession,30000);
