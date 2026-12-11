@@ -13,6 +13,45 @@ pub async fn connect(client: &DaemonClient, agent_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// #2378: parse `--queue-on-timeout`: plain seconds (`900`) or a number with
+/// an `s`, `m` or `h` suffix (`90s`, `15m`, `2h`). Returns milliseconds;
+/// 0 is refused because the flag exists only to turn queueing on.
+pub fn parse_queue_on_timeout(raw: &str) -> std::result::Result<u64, String> {
+    let raw = raw.trim();
+    let (digits, unit_ms) = match raw.char_indices().last() {
+        Some((i, 's')) => (&raw[..i], 1_000),
+        Some((i, 'm')) => (&raw[..i], 60_000),
+        Some((i, 'h')) => (&raw[..i], 3_600_000),
+        _ => (raw, 1_000),
+    };
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("'{raw}' is not a duration: use seconds or 90s, 15m, 2h"))?;
+    if value == 0 {
+        return Err("the duration must be more than 0".to_string());
+    }
+    value
+        .checked_mul(unit_ms)
+        .ok_or_else(|| format!("'{raw}' is too large"))
+}
+
+/// #2378: the stderr notice for a 202 that queued a send after its ACK
+/// timed out. Text output only; `--format json` prints the body alone.
+fn queued_after_timeout_notice(resp: &serde_json::Value) -> Option<String> {
+    if resp["outcome"] != "queued" || resp["queued_after"] != "ack_timeout" {
+        return None;
+    }
+    let logical_id = resp["logical_id"].as_str()?;
+    let agent_id = resp["agent_id"].as_str()?;
+    let until = resp["deliver_until_ms"]
+        .as_u64()
+        .map_or_else(String::new, |ms| format!(" until {ms} (unix ms)"));
+    Some(format!(
+        "QUEUED, not delivered: no ACK in the send window; the daemon keeps retrying{until}.\n  \
+         receipt: x0x direct receipt {logical_id} {agent_id}"
+    ))
+}
+
 /// `x0x direct send` — POST /direct/send
 ///
 /// `require_ack_ms` opts into a post-send peer-liveness probe: after the
@@ -26,6 +65,11 @@ pub async fn connect(client: &DaemonClient, agent_id: &str) -> Result<()> {
 /// daemon default (ADR 0030 §4). The CLI is a product surface, so its own
 /// default is durable; sending the field means an older CLI paired with a
 /// newer daemon — or the reverse — never silently swaps receipt semantics.
+///
+/// `queue_on_ack_timeout_ms` (#2378, opt-in) turns an ACK timeout into a
+/// 202 `outcome: "queued"`. That still exits 0, so a script must read
+/// `outcome` (`queued` is not delivered); text output also says so on
+/// stderr.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     client: &DaemonClient,
@@ -40,6 +84,7 @@ pub async fn send(
     logical_id: Option<&str>,
     deliver_until_ms: Option<u64>,
     ack_timeout_ms: Option<u64>,
+    queue_on_ack_timeout_ms: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
@@ -74,8 +119,16 @@ pub async fn send(
     if let Some(ms) = ack_timeout_ms {
         body["ack_timeout_ms"] = serde_json::json!(ms);
     }
+    if let Some(ms) = queue_on_ack_timeout_ms {
+        body["queue_on_ack_timeout_ms"] = serde_json::json!(ms);
+    }
     let resp = client.post("/direct/send", &body).await?;
     print_value(client.format(), &resp);
+    if matches!(client.format(), OutputFormat::Text) {
+        if let Some(notice) = queued_after_timeout_notice(&resp) {
+            eprintln!("{notice}");
+        }
+    }
     Ok(())
 }
 
@@ -191,6 +244,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await;
         assert!(result.is_ok(), "send should succeed: {:?}", result);
@@ -211,6 +265,7 @@ mod tests {
             false,
             false,
             true,
+            None,
             None,
             None,
             None,
@@ -246,6 +301,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -262,6 +318,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -275,6 +332,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -336,6 +394,7 @@ mod tests {
             Some("order-7"),
             Some(1_800_000_000_000),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -349,6 +408,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
             None,
@@ -415,6 +475,7 @@ mod tests {
                     None,
                     None,
                     ack_timeout_ms,
+                    None,
                 )
                 .await
                 .unwrap();
@@ -430,6 +491,107 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0]["ack_timeout_ms"], serde_json::json!(12_000));
         assert!(requests[1].get("ack_timeout_ms").is_none());
+    }
+
+    #[test]
+    fn parse_queue_on_timeout_accepts_seconds_and_suffixes() {
+        assert_eq!(parse_queue_on_timeout("900"), Ok(900_000));
+        assert_eq!(parse_queue_on_timeout("90s"), Ok(90_000));
+        assert_eq!(parse_queue_on_timeout("15m"), Ok(900_000));
+        assert_eq!(parse_queue_on_timeout("2h"), Ok(7_200_000));
+        for bad in [
+            "",
+            "0",
+            "0m",
+            "m",
+            "15x",
+            "-5",
+            "1.5h",
+            "99999999999999999999h",
+        ] {
+            assert!(parse_queue_on_timeout(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// WHY: #2378 a queued-after-timeout 202 exits 0, so the text must say
+    /// the message is queued, not delivered, and name the receipt command.
+    #[test]
+    fn queued_after_timeout_notice_says_queued_and_names_the_receipt() {
+        let agent = "aa".repeat(32);
+        let notice = queued_after_timeout_notice(&serde_json::json!({
+            "ok": true,
+            "outcome": "queued",
+            "queued_after": "ack_timeout",
+            "logical_id": "auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10",
+            "agent_id": agent,
+            "deliver_until_ms": 1_800_000_900_000u64,
+        }))
+        .unwrap();
+        assert!(notice.starts_with("QUEUED, not delivered"), "{notice}");
+        assert!(
+            notice.contains(&format!(
+                "x0x direct receipt auto:0b6c3e1e-8d43-4f43-9a51-0d2c9f6a7b10 {agent}"
+            )),
+            "{notice}"
+        );
+        for other in [
+            serde_json::json!({"ok": true, "outcome": "queued", "logical_id": "a", "agent_id": agent}),
+            serde_json::json!({"ok": true, "path": "gossip_inbox", "logical_id": "a"}),
+            serde_json::json!({"ok": false, "error": "timeout", "outcome": "ack_unknown"}),
+        ] {
+            assert_eq!(queued_after_timeout_notice(&other), None, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_carries_queue_on_ack_timeout_ms_only_when_set() {
+        let client = DaemonClient::new(
+            None,
+            Some("http://127.0.0.1:9"),
+            crate::cli::OutputFormat::Json,
+        )
+        .unwrap()
+        .dump_requests(true);
+        let (url, _shutdown, captured) =
+            crate::cli::commands::test_support::start_capturing_mock_server(
+                serde_json::json!({"ok": true}),
+            )
+            .await;
+        let live = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        for c in [&client, &live] {
+            for queue in [Some(900_000), None] {
+                send(
+                    c,
+                    &"aa".repeat(32),
+                    "hello",
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    true,
+                    None,
+                    None,
+                    None,
+                    queue,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let requests: Vec<serde_json::Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/direct/send")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0]["queue_on_ack_timeout_ms"],
+            serde_json::json!(900_000)
+        );
+        assert!(requests[1].get("queue_on_ack_timeout_ms").is_none());
     }
 
     async fn start_sse_server(body: &'static str) -> (String, tokio::sync::oneshot::Sender<()>) {
