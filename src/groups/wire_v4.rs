@@ -109,6 +109,11 @@ pub enum GroupWireV4Error {
     /// Encountered an unrecognized `GroupPublicMessageKind` discriminant byte.
     #[error("unsupported group public message kind tag {0}")]
     UnsupportedMessageKind(u8),
+
+    /// Card carries delegation or delegation_floor, which X0XGC4 cannot encode
+    /// without stripping; use JSON (`GroupCard::encode_wire`).
+    #[error("group card with delegation or delegation_floor must be encoded as JSON")]
+    RequiresJsonEncoding,
 }
 
 /// Lossless compact representation of a hex string: stores raw binary bytes
@@ -294,6 +299,9 @@ struct WireGroupCardV4 {
 
 impl WireGroupCardV4 {
     fn from_card(card: &GroupCard) -> Result<Self, GroupWireV4Error> {
+        if card.delegation.is_some() || card.delegation_floor.is_some() {
+            return Err(GroupWireV4Error::RequiresJsonEncoding);
+        }
         Ok(Self {
             group_id: CompactHex::from_string(&card.group_id),
             name: card.name.clone(),
@@ -346,6 +354,8 @@ impl WireGroupCardV4 {
             authority_public_key: self.authority_public_key.into_string(),
             withdrawn: self.withdrawn,
             signature: self.signature.into_string(),
+            delegation: None,
+            delegation_floor: None,
         })
     }
 }
@@ -563,6 +573,29 @@ pub(crate) fn decode_framed<T: for<'de> Deserialize<'de>>(
 }
 
 impl GroupCard {
+    /// Encode this [`GroupCard`] for the wire: binary V4 (`X0XGC4`) when
+    /// neither `delegation` nor `delegation_floor` is set (byte-identical to
+    /// [`Self::encode_v4`]), or a single JSON frame when either is present.
+    pub fn encode_wire(&self) -> Result<Vec<u8>, GroupWireV4Error> {
+        if self.delegation.is_some() || self.delegation_floor.is_some() {
+            crate::wire_compat::reject_unknown("GroupCard", self).map_err(|e| match e {
+                crate::wire_compat::WireDecodeError::UnknownVariant { .. } => {
+                    GroupWireV4Error::UnknownPolicyVariant
+                }
+                crate::wire_compat::WireDecodeError::Malformed { detail, .. } => {
+                    GroupWireV4Error::Json(detail)
+                }
+            })?;
+            let bytes =
+                serde_json::to_vec(self).map_err(|e| GroupWireV4Error::Json(e.to_string()))?;
+            if bytes.len() > MAX_GROUP_CARD_V4_WIRE_BYTES {
+                return Err(GroupWireV4Error::WireTooLarge(bytes.len()));
+            }
+            return Ok(bytes);
+        }
+        self.encode_v4()
+    }
+
     /// Encode this [`GroupCard`] into a Pure-PQC binary V4 (`X0XGC4`) frame.
     pub fn encode_v4(&self) -> Result<Vec<u8>, GroupWireV4Error> {
         let wire = WireGroupCardV4::from_card(self)?;
@@ -727,6 +760,8 @@ mod tests {
             authority_public_key: String::new(),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         };
         card.sign(&kp).expect("sign card");
         card

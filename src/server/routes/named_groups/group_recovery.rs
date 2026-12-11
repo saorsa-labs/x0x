@@ -14709,6 +14709,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -14785,6 +14786,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -14884,6 +14886,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -15881,6 +15884,7 @@ mod tests {
                         x0x::groups::GroupRole::Admin
                     },
                     commit: Some(link.commit.clone()),
+                    card_delegation: None,
                 },
             )
             .collect();
@@ -15981,6 +15985,7 @@ mod tests {
                     agent_id: agent.clone(),
                     role: x0x::groups::GroupRole::Admin,
                     commit: Some(link.commit.clone()),
+                    card_delegation: None,
                 },
             )
             .collect();

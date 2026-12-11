@@ -119,6 +119,8 @@ fn signed_test_card(
         authority_public_key: String::new(),
         withdrawn,
         signature: String::new(),
+        delegation: None,
+        delegation_floor: None,
     };
     card.sign(signer).expect("sign test card");
     serde_json::to_value(card).expect("test card json")

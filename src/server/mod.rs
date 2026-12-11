@@ -1269,6 +1269,9 @@ async fn serve_with_options_inner(
         None
     };
 
+    let delegation_floors_path = config.data_dir.join("delegation-floors.json");
+    let delegation_floors =
+        x0x::groups::DelegationFloorRegister::load_from(&delegation_floors_path).await;
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
         inference: std::sync::RwLock::new(None),
@@ -1305,6 +1308,9 @@ async fn serve_with_options_inner(
         join_sequencer: Mutex::new(Default::default()),
         group_metadata_tasks: RwLock::new(HashMap::new()),
         group_card_cache: RwLock::new(HashMap::new()),
+        group_card_trust: RwLock::new(HashMap::new()),
+        delegation_floors: RwLock::new(delegation_floors),
+        delegation_floors_path,
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),
@@ -2076,16 +2082,29 @@ async fn serve_with_options_inner(
                 if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
                     break;
                 }
-                let current_ids: Vec<String> = {
+                let (current_ids, remint_ids): (Vec<String>, Vec<String>) = {
                     let groups = state_for_republish.named_groups.read().await;
-                    groups
+                    let pub_ids = groups
                         .iter()
                         .filter(|(_, info)| {
                             info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
                         })
                         .map(|(id, _)| id.clone())
-                        .collect()
+                        .collect();
+                    let remint = groups
+                        .iter()
+                        .filter(|(_, info)| !info.withdrawn && !info.minted_delegations.is_empty())
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    (pub_ids, remint)
                 };
+                for id in remint_ids {
+                    routes::named_groups::remint_expiring_card_delegations(
+                        &state_for_republish,
+                        &id,
+                    )
+                    .await;
+                }
                 for id in current_ids {
                     publish_group_card_to_discovery(&state_for_republish, &id).await;
                 }

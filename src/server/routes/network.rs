@@ -1986,6 +1986,8 @@ mod group_topic_label_tests {
             authority_public_key: String::new(),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         }
     }
 

@@ -256,6 +256,21 @@ fn prune_expired_group_cards(cache: &mut HashMap<String, x0x::groups::GroupCard>
     cache.retain(|_, card| !group_card_is_expired(card, now_ms));
 }
 
+fn prune_expired_group_cards_with_trust(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+    now_ms: u64,
+) {
+    cache.retain(|key, card| {
+        let keep = !group_card_is_expired(card, now_ms);
+        if !keep {
+            trust.remove(key);
+        }
+        keep
+    });
+    trust.retain(|key, _| cache.contains_key(key));
+}
+
 fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCard>) {
     if cache.len() <= GROUP_CARD_CACHE_CAP {
         return;
@@ -282,6 +297,480 @@ fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCa
     });
     for (key, _, _, _) in victims.into_iter().take(remove_count) {
         cache.remove(&key);
+    }
+}
+
+fn enforce_group_card_cache_cap_with_trust(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+) {
+    enforce_group_card_cache_cap(cache);
+    trust.retain(|key, _| cache.contains_key(key));
+}
+
+fn stub_genesis_owner(stub: &x0x::groups::GroupInfo) -> String {
+    stub.genesis
+        .as_ref()
+        .map(|g| g.creator_agent_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hex::encode(stub.creator.as_bytes()))
+}
+
+fn stub_matches_genesis_owner(
+    stub: &x0x::groups::GroupInfo,
+    card: &x0x::groups::GroupCard,
+) -> bool {
+    let genesis_owner = stub_genesis_owner(stub);
+    !genesis_owner.is_empty() && card.owner_agent_id.eq_ignore_ascii_case(&genesis_owner)
+}
+
+fn rebuild_stub_members_from_card(
+    stub: &mut x0x::groups::GroupInfo,
+    card: &x0x::groups::GroupCard,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) {
+    stub.members_v2.clear();
+    stub.members_v2.insert(
+        card.owner_agent_id.clone(),
+        x0x::groups::GroupMember::new_admin(card.owner_agent_id.clone(), None, card.created_at),
+    );
+    match admitted_trust {
+        Some(x0x::groups::CachedCardTrust::Delegated {
+            delegate,
+            granted_at_revision,
+            expires_at,
+        }) => {
+            stub.members_v2.insert(
+                delegate.clone(),
+                x0x::groups::GroupMember::new_admin(delegate.clone(), None, card.created_at),
+            );
+            stub.stub_delegated_authority = Some(x0x::groups::StubDelegatedAuthority {
+                delegate_agent_id: delegate.clone(),
+                granted_at_revision: *granted_at_revision,
+                expires_at: *expires_at,
+            });
+        }
+        _ => {
+            stub.stub_delegated_authority = None;
+        }
+    }
+}
+
+fn is_delegation_eligible_owner(info: &x0x::groups::GroupInfo, caller_hex: &str) -> bool {
+    !info.withdrawn
+        && info.policy.admission.owner_certified_user_id().is_none()
+        && !matches!(info.policy.admission, x0x::groups::GroupAdmission::Unknown)
+        && info.card_owner_agent_id().eq_ignore_ascii_case(caller_hex)
+}
+
+async fn stub_delegate_provenance_is_live(
+    state: &AppState,
+    info: &x0x::groups::GroupInfo,
+    prov: &x0x::groups::StubDelegatedAuthority,
+    now_ms: u64,
+) -> bool {
+    if now_ms >= prov.expires_at {
+        return false;
+    }
+    let group_id = info.stable_group_id();
+    let owner_hex = stub_genesis_owner(info);
+    if owner_hex.is_empty() {
+        return false;
+    }
+    let reg_floor = state
+        .delegation_floors
+        .read()
+        .await
+        .get_at(group_id, &owner_hex, now_ms)
+        .unwrap_or(0);
+    let cached_owner_floor = {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        cache
+            .get(group_id)
+            .filter(|cached| {
+                let effective = trust.get(group_id).cloned().unwrap_or_else(|| {
+                    x0x::groups::CachedCardTrust::inferred_without_delegation(cached)
+                });
+                matches!(effective, x0x::groups::CachedCardTrust::OwnerSigned)
+                    && cached.group_id.eq_ignore_ascii_case(group_id)
+                    && cached.owner_agent_id.eq_ignore_ascii_case(&owner_hex)
+            })
+            .and_then(|cached| cached.delegation_floor)
+            .unwrap_or(0)
+    };
+    let effective_floor = reg_floor.max(cached_owner_floor);
+    if prov.granted_at_revision < effective_floor {
+        return false;
+    }
+    let revocation_set = state.agent.revocation_set();
+    let revocations = revocation_set.read().await;
+    if let Ok(delegate_id) = parse_agent_id_hex(&prov.delegate_agent_id) {
+        if revocations.is_agent_revoked(&delegate_id) {
+            return false;
+        }
+    }
+    if let Ok(owner_id) = parse_agent_id_hex(&owner_hex) {
+        if revocations.is_agent_revoked(&owner_id) {
+            return false;
+        }
+    }
+    true
+}
+
+async fn collect_pinned_floor_groups(
+    state: &AppState,
+    extra_cache_keys: impl IntoIterator<Item = String>,
+) -> HashSet<String> {
+    let mut pinned = HashSet::new();
+    {
+        let groups = state.named_groups.read().await;
+        for (key, info) in groups.iter() {
+            pinned.insert(key.to_ascii_lowercase());
+            pinned.insert(info.stable_group_id().to_ascii_lowercase());
+        }
+    }
+    for key in extra_cache_keys {
+        pinned.insert(key.to_ascii_lowercase());
+    }
+    pinned
+}
+
+async fn maybe_record_floor_from_card(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    was_admitted_replace: bool,
+    cached_owner_matches: bool,
+    stub_genesis_owner_matches: bool,
+    now_ms: u64,
+    cache_keys: Vec<String>,
+) {
+    if card.delegation_floor.is_none() {
+        return;
+    }
+    let pinned = collect_pinned_floor_groups(state, cache_keys).await;
+    let snapshot = {
+        let mut floors = state.delegation_floors.write().await;
+        let changed = floors.record_from_verified_card(
+            card,
+            was_admitted_replace,
+            cached_owner_matches,
+            stub_genesis_owner_matches,
+            now_ms,
+            |g| pinned.contains(g),
+        );
+        changed.then(|| floors.clone())
+    };
+    if let Some(floors_snapshot) = snapshot {
+        if let Err(e) = floors_snapshot.save_to(&state.delegation_floors_path).await {
+            tracing::warn!(
+                path = %state.delegation_floors_path.display(),
+                "failed to persist delegation floor register: {e}"
+            );
+        }
+    }
+}
+
+async fn stub_genesis_matches_in_state(state: &AppState, card: &x0x::groups::GroupCard) -> bool {
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let groups = state.named_groups.read().await;
+    groups
+        .get(&card.group_id)
+        .into_iter()
+        .chain(
+            groups
+                .values()
+                .filter(|info| info.stable_group_id().eq_ignore_ascii_case(&card.group_id)),
+        )
+        .any(|info| {
+            !info.has_active_member(&local_agent_hex) && stub_matches_genesis_owner(info, card)
+        })
+}
+
+async fn admit_remote_group_card_for_state(
+    state: &AppState,
+    key: String,
+    card: x0x::groups::GroupCard,
+    roster_admins: Option<&BTreeSet<String>>,
+    surface: &'static str,
+    now_ms: u64,
+) -> x0x::groups::CardVerdict {
+    let stub_genesis_owner_matches = if card.delegation_floor.is_some() {
+        stub_genesis_matches_in_state(state, &card).await
+    } else {
+        false
+    };
+    let (verdict, cached_owner_matches, cache_keys) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+        let cached_owner_matches = cache.get(&key).is_some_and(|cached| {
+            !cached.owner_agent_id.is_empty()
+                && card
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&cached.owner_agent_id)
+        });
+        let verdict = card.replacement_verdict_with_delegation(
+            cache.get(&key),
+            trust.get(&key),
+            roster_admins,
+            now_ms,
+            &revocations,
+            &floors,
+        );
+        match verdict.replacement {
+            x0x::groups::CardReplacement::Replace => {
+                let admitted_trust = verdict.admitted_trust.clone().unwrap_or_else(|| {
+                    x0x::groups::CachedCardTrust::inferred_without_delegation(&card)
+                });
+                cache.insert(key.clone(), card.clone());
+                trust.insert(key, admitted_trust);
+                enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+            }
+            x0x::groups::CardReplacement::Stale => {}
+            x0x::groups::CardReplacement::Refused(refusal) => {
+                note_group_card_refusal(surface, &card, refusal);
+            }
+        }
+        let keys = if card.delegation_floor.is_some() {
+            cache.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        (verdict, cached_owner_matches, keys)
+    };
+    maybe_record_floor_from_card(
+        state,
+        &card,
+        verdict.replacement == x0x::groups::CardReplacement::Replace,
+        cached_owner_matches,
+        stub_genesis_owner_matches,
+        now_ms,
+        cache_keys,
+    )
+    .await;
+    verdict
+}
+
+async fn withdraw_remote_group_card_for_state(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    roster_admins: Option<&BTreeSet<String>>,
+    surface: &'static str,
+    now_ms: u64,
+) -> (x0x::groups::CardVerdict, bool) {
+    let stub_genesis_owner_matches = if card.delegation_floor.is_some() {
+        stub_genesis_matches_in_state(state, card).await
+    } else {
+        false
+    };
+    let (verdict, existed, cached_owner_matches, cache_keys) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+        let existed = cache.contains_key(&card.group_id);
+        let cached_owner_matches = cache.get(&card.group_id).is_some_and(|cached| {
+            !cached.owner_agent_id.is_empty()
+                && card
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&cached.owner_agent_id)
+        });
+        let verdict = card.withdrawal_verdict_with_delegation(
+            cache.get(&card.group_id),
+            trust.get(&card.group_id),
+            roster_admins,
+            now_ms,
+            &revocations,
+            &floors,
+        );
+        match verdict.replacement {
+            x0x::groups::CardReplacement::Replace => {
+                cache.remove(&card.group_id);
+                trust.remove(&card.group_id);
+            }
+            x0x::groups::CardReplacement::Stale => {}
+            x0x::groups::CardReplacement::Refused(refusal) => {
+                note_group_card_refusal(surface, card, refusal);
+            }
+        }
+        let keys = if card.delegation_floor.is_some() {
+            cache.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        (verdict, existed, cached_owner_matches, keys)
+    };
+    maybe_record_floor_from_card(
+        state,
+        card,
+        verdict.replacement == x0x::groups::CardReplacement::Replace,
+        cached_owner_matches,
+        stub_genesis_owner_matches,
+        now_ms,
+        cache_keys,
+    )
+    .await;
+    (verdict, existed)
+}
+
+async fn refresh_existing_stub_from_gossip_card(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) {
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let has_matching_stub = {
+        let groups = state.named_groups.read().await;
+        groups.get(&card.group_id).is_some_and(|info| {
+            !info.withdrawn
+                && !info.has_active_member(&local_agent_hex)
+                && stub_matches_genesis_owner(info, card)
+        })
+    };
+    if !has_matching_stub {
+        return;
+    }
+    let policy = x0x::groups::GroupPolicy::from(&card.policy_summary);
+    let _ = persist_named_groups_mutation(state, |groups| {
+        let Some(existing) = groups.get_mut(&card.group_id) else {
+            return false;
+        };
+        if existing.withdrawn
+            || existing.has_active_member(&local_agent_hex)
+            || !stub_matches_genesis_owner(existing, card)
+        {
+            return false;
+        }
+        existing.name = card.name.clone();
+        existing.description = card.description.clone();
+        existing.policy = policy.clone();
+        existing.updated_at = card.updated_at;
+        if let Some(metadata_topic) = card.metadata_topic.clone() {
+            existing.metadata_topic = metadata_topic;
+        }
+        existing.state_revision = card.revision;
+        if !card.state_hash.is_empty() {
+            existing.state_hash = card.state_hash.clone();
+        }
+        existing.prev_state_hash = card.prev_state_hash.clone();
+        rebuild_stub_members_from_card(existing, card, admitted_trust);
+        true
+    })
+    .await;
+}
+
+/// Automatically re-mint card delegations for active non-owner admins whose
+/// remaining delegation lifetime has dropped below 50%.
+pub(in crate::server) async fn remint_expiring_card_delegations(state: &AppState, group_id: &str) {
+    remint_expiring_card_delegations_at(state, group_id, now_millis_u64()).await;
+}
+
+pub(in crate::server) async fn remint_expiring_card_delegations_at(
+    state: &AppState,
+    group_id: &str,
+    now_ms: u64,
+) {
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let signing_kp = state.agent.identity().agent_keypair();
+    let membership_lock = group_membership_lock(state, group_id).await;
+    let membership_guard = membership_lock.lock().await;
+
+    let (next_info, remint_events, delivery_roster, metadata_topic) = {
+        let groups = state.named_groups.read().await;
+        let Some(info) = groups.get(group_id) else {
+            return;
+        };
+        if !is_delegation_eligible_owner(info, &caller_hex)
+            || group_recovery::is_card_held_back(state, info.stable_group_id())
+        {
+            return;
+        }
+        let due_admins: Vec<String> = info
+            .members_v2
+            .iter()
+            .filter(|(agent_id, m)| {
+                m.is_active()
+                    && m.role.at_least(x0x::groups::GroupRole::Admin)
+                    && !agent_id.eq_ignore_ascii_case(&caller_hex)
+            })
+            .filter_map(|(agent_id, _)| {
+                let del = info
+                    .minted_delegations
+                    .get(&agent_id.to_ascii_lowercase())?;
+                let total_life = del.expires_at.saturating_sub(del.issued_at);
+                let remaining = del.expires_at.saturating_sub(now_ms);
+                (remaining < total_life / 2).then(|| agent_id.clone())
+            })
+            .collect();
+        if due_admins.is_empty() {
+            return;
+        }
+
+        let mut next = info.clone();
+        let mut events = Vec::with_capacity(due_admins.len());
+        let event_group_id = next.stable_group_id().to_string();
+        for admin_id in due_admins {
+            next.set_member_role(&admin_id, x0x::groups::GroupRole::Admin);
+            next.roster_revision = next.roster_revision.saturating_add(1);
+            let rev = next.roster_revision;
+            let Ok(commit) =
+                seal_commit_owner_certified(state, &mut next, signing_kp, now_ms).await
+            else {
+                return;
+            };
+            let Ok(del) = x0x::groups::CardDelegation::mint(
+                signing_kp,
+                &event_group_id,
+                &admin_id,
+                next.state_revision,
+                now_ms,
+                x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+            ) else {
+                continue;
+            };
+            next.minted_delegations
+                .insert(admin_id.to_ascii_lowercase(), del.clone());
+            next.max_minted_delegation_expires_at = Some(
+                next.max_minted_delegation_expires_at
+                    .unwrap_or(0)
+                    .max(del.expires_at),
+            );
+            events.push(NamedGroupMetadataEvent::MemberRoleUpdated {
+                group_id: event_group_id.clone(),
+                revision: rev,
+                actor: caller_hex.clone(),
+                agent_id: admin_id,
+                role: x0x::groups::GroupRole::Admin,
+                commit: Some(commit),
+                card_delegation: Some(del),
+            });
+        }
+        if events.is_empty() {
+            return;
+        }
+        let metadata_topic = next.metadata_topic.clone();
+        let delivery_roster = next.clone();
+        (next, events, delivery_roster, metadata_topic)
+    };
+
+    if !matches!(
+        persist_named_group_info(state, group_id, next_info).await,
+        Ok(AtomicWriteOutcome::Durable)
+    ) {
+        return;
+    }
+    drop(membership_guard);
+
+    for event in remint_events {
+        publish_named_group_metadata_event(state, &metadata_topic, &event).await;
+        remember_treekem_membership_event(state, &event).await;
+        spawn_named_group_event_delivery_to_active_members(state, &delivery_roster, &event, &[]);
     }
 }
 
@@ -403,6 +892,7 @@ fn imported_card_authority(
 /// Cache a card received from another node. A cached card is replaced only
 /// by its own authority (`GroupCard::replacement_verdict`). The caller
 /// prunes expired cards first and verifies the signature of a signed card.
+#[cfg(test)]
 fn admit_remote_group_card(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     key: String,
@@ -426,6 +916,7 @@ fn admit_remote_group_card(
 /// Apply a withdrawal card received from another node. A cached card is
 /// withdrawn only by its own authority. On `Replace` the cached card, if
 /// there is one, is removed.
+#[cfg(test)]
 fn withdraw_remote_group_card(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     card: &x0x::groups::GroupCard,
@@ -2753,6 +3244,8 @@ pub(in crate::server) enum NamedGroupMetadataEvent {
         role: x0x::groups::GroupRole,
         #[serde(default)]
         commit: Option<x0x::groups::GroupStateCommit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_delegation: Option<x0x::groups::CardDelegation>,
     },
     MemberBanned {
         group_id: String,
@@ -3562,11 +4055,14 @@ async fn publish_group_card_to_discovery_inner(
         } else {
             None
         };
-        let mut card = candidate.to_group_card()?;
-        if let Err(e) = card.sign(signing_kp) {
-            tracing::warn!(group_id, "card sign failed: {e}");
-            return None;
-        }
+        let card = match candidate.to_signed_group_card_at(signing_kp, now_ms) {
+            Ok(Some(card)) => card,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(group_id, "card sign failed: {e}");
+                return None;
+            }
+        };
         (card, commit, reseal.then_some(candidate))
     };
 
@@ -3662,13 +4158,16 @@ async fn publish_group_card_to_discovery_inner(
     commit
 }
 
-/// Roster trust for a card from another node: the active admins in this
-/// node's own roster for the card's group, or an empty set when this node is
-/// not a member.
-async fn remote_group_card_roster_admins(state: &AppState, group_id: &str) -> BTreeSet<String> {
+/// Roster trust for a card from another node: `Some(admins)` when this node is
+/// an active member of a live local record for the group, or `None` for a
+/// non-member (including an import stub).
+async fn remote_group_card_roster_admins(
+    state: &AppState,
+    group_id: &str,
+) -> Option<BTreeSet<String>> {
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     let groups = state.named_groups.read().await;
-    group_card_roster_admins(&groups, group_id, &local_agent_hex).unwrap_or_default()
+    group_card_roster_admins(&groups, group_id, &local_agent_hex)
 }
 
 /// #1224: unsigned and unverifiable GroupCards refused on discovery, shard,
@@ -3745,15 +4244,18 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
     // Phase D.3: withdrawal supersession. A withdrawal card evicts the
     // cached entry when it is not stale and comes from that entry's own
     // authority.
+    let now_ms = now_millis_u64();
     if card.withdrawn {
         let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        let existed = cache.contains_key(&card.group_id);
-        if existed
-            && withdraw_remote_group_card(&mut cache, &card, &roster_admins, "discovery")
-                == x0x::groups::directory::CardReplacement::Replace
-        {
+        let (verdict, existed) = withdraw_remote_group_card_for_state(
+            state,
+            &card,
+            roster_admins.as_ref(),
+            "discovery",
+            now_ms,
+        )
+        .await;
+        if existed && verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
             tracing::info!(
                 group_id = %card.group_id,
                 revision = card.revision,
@@ -3786,15 +4288,16 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
     // of TTL). On ties, higher issued_at wins. A cached card is replaced
     // only by its own authority.
     let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-    let mut cache = state.group_card_cache.write().await;
-    prune_expired_group_cards(&mut cache, now_millis_u64());
-    match admit_remote_group_card(
-        &mut cache,
+    let verdict = admit_remote_group_card_for_state(
+        state,
         card.group_id.clone(),
         card.clone(),
-        &roster_admins,
+        roster_admins.as_ref(),
         "discovery",
-    ) {
+        now_ms,
+    )
+    .await;
+    match verdict.replacement {
         x0x::groups::directory::CardReplacement::Replace => {
             tracing::info!(
                 group_id = %card.group_id,
@@ -3803,7 +4306,14 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
                 "D.3: caching discovered group card (signed={})",
                 !card.signature.is_empty()
             );
-            enforce_group_card_cache_cap(&mut cache);
+            if roster_admins.is_none() {
+                refresh_existing_stub_from_gossip_card(
+                    state,
+                    &card,
+                    verdict.admitted_trust.as_ref(),
+                )
+                .await;
+            }
         }
         x0x::groups::directory::CardReplacement::Stale => {
             tracing::debug!(
@@ -4333,14 +4843,29 @@ pub(in crate::server) async fn handle_directory_message(
             // A cached card, in any shard, is replaced or withdrawn only by
             // its own authority.
             let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-            let accepted = match state.directory_cache.write().await.insert_checked(
-                kind,
-                shard,
-                (*card).clone(),
-                &roster_admins,
-                now_millis_u64(),
-            ) {
-                Ok(accepted) => accepted,
+            let now_ms = now_millis_u64();
+            let shard_verdict = {
+                let revocation_set = state.agent.revocation_set();
+                let revocations = revocation_set.read().await;
+                let floors = state.delegation_floors.read().await;
+                state
+                    .directory_cache
+                    .write()
+                    .await
+                    .insert_checked_with_delegation(
+                        kind,
+                        shard,
+                        (*card).clone(),
+                        roster_admins.as_ref(),
+                        now_ms,
+                        &revocations,
+                        &floors,
+                    )
+            };
+            let accepted = match shard_verdict {
+                Ok(verdict) => {
+                    verdict.replacement == x0x::groups::directory::CardReplacement::Replace
+                }
                 Err(refusal) => {
                     note_group_card_refusal("shard", &card, refusal);
                     false
@@ -4351,23 +4876,36 @@ pub(in crate::server) async fn handle_directory_message(
                 // /groups/discover responses continue to reflect shard
                 // discoveries until D.4 deprecates that path.
                 if card.withdrawn {
-                    let mut cache = state.group_card_cache.write().await;
-                    prune_expired_group_cards(&mut cache, now_millis_u64());
-                    withdraw_remote_group_card(&mut cache, &card, &roster_admins, "shard");
+                    let _ = withdraw_remote_group_card_for_state(
+                        state,
+                        &card,
+                        roster_admins.as_ref(),
+                        "shard",
+                        now_ms,
+                    )
+                    .await;
                 } else if card.policy_summary.discoverability
                     != x0x::groups::GroupDiscoverability::Hidden
                 {
-                    let mut cache = state.group_card_cache.write().await;
-                    prune_expired_group_cards(&mut cache, now_millis_u64());
-                    if admit_remote_group_card(
-                        &mut cache,
+                    let bridge_verdict = admit_remote_group_card_for_state(
+                        state,
                         card.group_id.clone(),
                         (*card).clone(),
-                        &roster_admins,
+                        roster_admins.as_ref(),
                         "shard",
-                    ) == x0x::groups::directory::CardReplacement::Replace
+                        now_ms,
+                    )
+                    .await;
+                    if bridge_verdict.replacement
+                        == x0x::groups::directory::CardReplacement::Replace
+                        && roster_admins.is_none()
                     {
-                        enforce_group_card_cache_cap(&mut cache);
+                        refresh_existing_stub_from_gossip_card(
+                            state,
+                            &card,
+                            bridge_verdict.admitted_trust.as_ref(),
+                        )
+                        .await;
                     }
                 }
                 tracing::info!(
@@ -4377,6 +4915,28 @@ pub(in crate::server) async fn handle_directory_message(
                     revision = card.revision,
                     "C.2: cached shard-delivered signed card"
                 );
+            } else if card.delegation_floor.is_some() {
+                let stub_genesis_owner_matches = stub_genesis_matches_in_state(state, &card).await;
+                let (cached_owner_matches, cache_keys) = {
+                    let cache = state.group_card_cache.read().await;
+                    let matches = cache.get(&card.group_id).is_some_and(|cached| {
+                        !cached.owner_agent_id.is_empty()
+                            && card
+                                .owner_agent_id
+                                .eq_ignore_ascii_case(&cached.owner_agent_id)
+                    });
+                    (matches, cache.keys().cloned().collect())
+                };
+                maybe_record_floor_from_card(
+                    state,
+                    &card,
+                    false,
+                    cached_owner_matches,
+                    stub_genesis_owner_matches,
+                    now_ms,
+                    cache_keys,
+                )
+                .await;
             }
         }
         x0x::groups::DirectoryMessage::Digest {
@@ -4548,14 +5108,17 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
         return;
     }
     let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
+    let now_ms = now_millis_u64();
     if card.withdrawn {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        let existed = cache.contains_key(&card.group_id);
-        if existed
-            && withdraw_remote_group_card(&mut cache, &card, &roster_admins, "contacts")
-                == x0x::groups::directory::CardReplacement::Replace
-        {
+        let (verdict, existed) = withdraw_remote_group_card_for_state(
+            state,
+            &card,
+            roster_admins.as_ref(),
+            "contacts",
+            now_ms,
+        )
+        .await;
+        if existed && verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
             tracing::info!(
                 group_id = %card.group_id,
                 "C.2/LTC: evicted withdrawn card from contact cache"
@@ -4574,23 +5137,26 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
         );
         return;
     }
-    let mut cache = state.group_card_cache.write().await;
-    prune_expired_group_cards(&mut cache, now_millis_u64());
-    let insert = admit_remote_group_card(
-        &mut cache,
+    let verdict = admit_remote_group_card_for_state(
+        state,
         card.group_id.clone(),
         card.clone(),
-        &roster_admins,
+        roster_admins.as_ref(),
         "contacts",
-    ) == x0x::groups::directory::CardReplacement::Replace;
-    if insert {
+        now_ms,
+    )
+    .await;
+    if verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
         tracing::info!(
             group_id = %card.group_id,
             sender = %sender_hex,
             revision = card.revision,
             "C.2/LTC: cached ListedToContacts card from contact"
         );
-        enforce_group_card_cache_cap(&mut cache);
+        if roster_admins.is_none() {
+            refresh_existing_stub_from_gossip_card(state, &card, verdict.admitted_trust.as_ref())
+                .await;
+        }
     }
 }
 
@@ -5337,6 +5903,12 @@ pub(in crate::server) fn signed_public_bootstrap_snapshot(
     // #1650: displaced rebind certificates are local evidence retention —
     // they never ride an outbound snapshot.
     group.displaced_certificates.clear();
+    group.card_delegation = None;
+    group.delegation_floor = None;
+    group.delegation_floor_until = None;
+    group.max_minted_delegation_expires_at = None;
+    group.minted_delegations.clear();
+    group.stub_delegated_authority = None;
     group.join_requests.clear();
     group.shared_secret = None;
     group.secret_epoch = 0;
@@ -5389,6 +5961,12 @@ pub(in crate::server) fn validate_public_group_bootstrap(
         // evidence retention, never legitimately minted into an outbound
         // snapshot.
         || !group.displaced_certificates.is_empty()
+        || group.card_delegation.is_some()
+        || group.delegation_floor.is_some()
+        || group.delegation_floor_until.is_some()
+        || group.max_minted_delegation_expires_at.is_some()
+        || !group.minted_delegations.is_empty()
+        || group.stub_delegated_authority.is_some()
         || !group.has_active_member(local_agent_hex)
         || !group
             .caller_role(sender_hex)
@@ -5699,6 +6277,12 @@ pub(in crate::server) fn apply_signed_public_revision_catchup(
         // #1650: displaced rebind certificates are local evidence
         // retention — an inbound snapshot never legitimately carries them.
         || !snapshot.displaced_certificates.is_empty()
+        || snapshot.card_delegation.is_some()
+        || snapshot.delegation_floor.is_some()
+        || snapshot.delegation_floor_until.is_some()
+        || snapshot.max_minted_delegation_expires_at.is_some()
+        || !snapshot.minted_delegations.is_empty()
+        || snapshot.stub_delegated_authority.is_some()
         || snapshot.stable_group_id() != local.stable_group_id()
         || snapshot.state_revision != local.state_revision.saturating_add(1)
         || snapshot.prev_state_hash.as_deref() != Some(local.state_hash.as_str())
@@ -7524,8 +8108,9 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     info: &x0x::groups::GroupInfo,
 ) {
     let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
     let now_ms = now_millis_u64();
-    prune_expired_group_cards(&mut cache, now_ms);
+    prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
     let stable_key = info.stable_group_id().to_string();
     // #506: the cache feeds `GET /groups/discover` and card republishing, so it
     // must never hold a Hidden card — including the withdrawn tombstone
@@ -7534,6 +8119,8 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     if !group_card_is_listable(info) {
         cache.remove(key);
         cache.remove(&stable_key);
+        trust.remove(key);
+        trust.remove(&stable_key);
         return;
     }
     // #1570: a held-back group's live record is ahead of its durable form,
@@ -7546,18 +8133,27 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     }
     match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
         Ok(Some(card)) => {
-            cache_local_group_card(&mut cache, key.to_string(), card.clone());
-            cache_local_group_card(&mut cache, stable_key, card);
-            enforce_group_card_cache_cap(&mut cache);
+            let inferred = x0x::groups::CachedCardTrust::inferred_without_delegation(&card);
+            if cache_local_group_card(&mut cache, key.to_string(), card.clone()) {
+                trust.insert(key.to_string(), inferred.clone());
+            }
+            if cache_local_group_card(&mut cache, stable_key.clone(), card) {
+                trust.insert(stable_key, inferred);
+            }
+            enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
         }
         Ok(None) => {
             cache.remove(key);
             cache.remove(&stable_key);
+            trust.remove(key);
+            trust.remove(&stable_key);
         }
         Err(e) => {
             tracing::warn!(group_key = %key, "failed to sign group card for cache refresh: {e}");
             cache.remove(key);
             cache.remove(&stable_key);
+            trust.remove(key);
+            trust.remove(&stable_key);
         }
     }
 }
@@ -19032,6 +19628,28 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
         return declined;
     }
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    // Re-check seeded stub delegate provenance at event time (§4.6): a
+    // gossip-learned floor, expiry, or revocation immediately revokes trust.
+    if !info.has_active_member(&local_agent_hex) {
+        if let Some(prov) = info.stub_delegated_authority.as_ref() {
+            let commit_signer =
+                named_group_metadata_event_commit(&event).map(|c| c.committed_by.as_str());
+            let from_seeded_delegate = sender_hex.eq_ignore_ascii_case(&prov.delegate_agent_id)
+                || commit_signer
+                    .is_some_and(|signer| signer.eq_ignore_ascii_case(&prov.delegate_agent_id));
+            if from_seeded_delegate
+                && !stub_delegate_provenance_is_live(state, &info, prov, now_millis_u64()).await
+            {
+                tracing::info!(
+                    group_id = %LogHexId::group(&resolved_group_key),
+                    delegate = %LogHexId::agent(&prov.delegate_agent_id),
+                    event = event_kind,
+                    "group metadata event dropped: seeded stub delegate provenance is no longer live"
+                );
+                return declined;
+            }
+        }
+    }
     if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
         && treekem_metadata_event_requires_phase3(&event)
     {
@@ -20506,6 +21124,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             agent_id,
             role,
             commit,
+            card_delegation,
             ..
         } => {
             let Some(commit) = commit else {
@@ -20560,7 +21179,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 Err(_) => return ApplyMetadataResult::REJECTED,
             };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let Ok(mut next) = apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -20575,6 +21194,37 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             else {
                 return ApplyMetadataResult::REJECTED;
             };
+            if agent_id.eq_ignore_ascii_case(&local_agent_hex) {
+                if !role.at_least(x0x::groups::GroupRole::Admin) {
+                    next.card_delegation = None;
+                } else if let Some(del) = card_delegation {
+                    let owner_hex = next.card_owner_agent_id();
+                    let revocation_set = state.agent.revocation_set();
+                    let revocations = revocation_set.read().await;
+                    let floors = state.delegation_floors.read().await;
+                    if del
+                        .verify_for_admin_delivery(
+                            next.stable_group_id(),
+                            &owner_hex,
+                            &local_agent_hex,
+                            next.state_revision,
+                            next.policy.admission,
+                            now_millis_u64(),
+                            &revocations,
+                            &floors,
+                        )
+                        .is_ok()
+                    {
+                        let should_install = next.card_delegation.as_ref().is_none_or(|cur| {
+                            (del.granted_at_revision, del.expires_at, del.issued_at)
+                                >= (cur.granted_at_revision, cur.expires_at, cur.issued_at)
+                        });
+                        if should_install {
+                            next.card_delegation = Some(del);
+                        }
+                    }
+                }
+            }
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
@@ -21188,6 +21838,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             else {
                 return ApplyMetadataResult::REJECTED;
             };
+            if next.has_active_member(&local_agent_hex) {
+                next.stub_delegated_authority = None;
+            }
             if let Some((commit_b64, welcome_b64, welcome_ref, _epoch, _package_hash)) =
                 treekem_payload
             {
@@ -21510,21 +22163,37 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 return ApplyMetadataResult::REJECTED;
             }
             let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-            let roster_admins =
-                group_record_roster_admins(&info, &local_agent_hex).unwrap_or_default();
-            let mut cache = state.group_card_cache.write().await;
-            prune_expired_group_cards(&mut cache, now_millis_u64());
+            let roster_admins = group_record_roster_admins(&info, &local_agent_hex);
+            let now_ms = now_millis_u64();
             if card.withdrawn {
-                withdraw_remote_group_card(&mut cache, &card, &roster_admins, "metadata");
-            } else if admit_remote_group_card(
-                &mut cache,
-                card.group_id.clone(),
-                card,
-                &roster_admins,
-                "metadata",
-            ) == x0x::groups::directory::CardReplacement::Replace
-            {
-                enforce_group_card_cache_cap(&mut cache);
+                let _ = withdraw_remote_group_card_for_state(
+                    state,
+                    &card,
+                    roster_admins.as_ref(),
+                    "metadata",
+                    now_ms,
+                )
+                .await;
+            } else {
+                let verdict = admit_remote_group_card_for_state(
+                    state,
+                    card.group_id.clone(),
+                    card.clone(),
+                    roster_admins.as_ref(),
+                    "metadata",
+                    now_ms,
+                )
+                .await;
+                if verdict.replacement == x0x::groups::directory::CardReplacement::Replace
+                    && roster_admins.is_none()
+                {
+                    refresh_existing_stub_from_gossip_card(
+                        state,
+                        &card,
+                        verdict.admitted_trust.as_ref(),
+                    )
+                    .await;
+                }
             }
             ApplyMetadataResult::ACCEPTED_CONTINUE
         }
@@ -38358,6 +39027,8 @@ pub(in crate::server) async fn update_member_role(
     // Role changes are metadata-only: they do not add/remove TreeKEM leaves or
     // require Commit/Welcome transport, so TreeKEM groups may apply them before
     // Phase 3 membership transport lands.
+    let was_admin = target_entry.role.at_least(x0x::groups::GroupRole::Admin);
+    let is_now_admin = new_role.at_least(x0x::groups::GroupRole::Admin);
     let mut next = info.clone();
     next.set_member_role(&agent_id_hex, new_role);
     next.roster_revision = next.roster_revision.saturating_add(1);
@@ -38371,8 +39042,92 @@ pub(in crate::server) async fn update_member_role(
             );
         }
     };
-    let metadata_topic = next.metadata_topic.clone();
     let event_group_id = next.stable_group_id().to_string();
+    let owner_eligible = is_delegation_eligible_owner(&next, &caller_hex);
+    let mut minted_for_target = None;
+    let mut survivor_events: Vec<NamedGroupMetadataEvent> = Vec::new();
+    if owner_eligible {
+        if is_now_admin && !agent_id_hex.eq_ignore_ascii_case(&caller_hex) {
+            if let Ok(del) = x0x::groups::CardDelegation::mint(
+                signing_kp,
+                &event_group_id,
+                &agent_id_hex,
+                next.state_revision,
+                now_ms,
+                x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+            ) {
+                next.minted_delegations
+                    .insert(agent_id_hex.to_ascii_lowercase(), del.clone());
+                next.max_minted_delegation_expires_at = Some(
+                    next.max_minted_delegation_expires_at
+                        .unwrap_or(0)
+                        .max(del.expires_at),
+                );
+                minted_for_target = Some(del);
+            }
+        } else if was_admin && !is_now_admin {
+            let r_demote = next.state_revision;
+            next.minted_delegations
+                .remove(&agent_id_hex.to_ascii_lowercase());
+            // Set delegation_floor_until from the pre-remint watermark before
+            // re-minting survivors so old-node staleness is not extended.
+            let pre_demote_watermark = next.max_minted_delegation_expires_at;
+            if let Some(prev_max_exp) = pre_demote_watermark {
+                if r_demote > 0 && prev_max_exp > now_ms {
+                    next.delegation_floor = Some(next.delegation_floor.unwrap_or(0).max(r_demote));
+                    next.delegation_floor_until =
+                        Some(next.delegation_floor_until.unwrap_or(0).max(prev_max_exp));
+                }
+                let survivors: Vec<String> = next
+                    .members_v2
+                    .iter()
+                    .filter(|(aid, m)| {
+                        m.is_active()
+                            && m.role.at_least(x0x::groups::GroupRole::Admin)
+                            && !aid.eq_ignore_ascii_case(&caller_hex)
+                    })
+                    .map(|(aid, _)| aid.clone())
+                    .collect();
+                for survivor_id in survivors {
+                    let Ok(del) = x0x::groups::CardDelegation::mint(
+                        signing_kp,
+                        &event_group_id,
+                        &survivor_id,
+                        r_demote,
+                        now_ms,
+                        x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+                    ) else {
+                        continue;
+                    };
+                    next.set_member_role(&survivor_id, x0x::groups::GroupRole::Admin);
+                    next.roster_revision = next.roster_revision.saturating_add(1);
+                    let survivor_rev = next.roster_revision;
+                    let Ok(survivor_commit) =
+                        seal_commit_owner_certified(&state, &mut next, signing_kp, now_ms).await
+                    else {
+                        break;
+                    };
+                    next.minted_delegations
+                        .insert(survivor_id.to_ascii_lowercase(), del.clone());
+                    next.max_minted_delegation_expires_at = Some(
+                        next.max_minted_delegation_expires_at
+                            .unwrap_or(0)
+                            .max(del.expires_at),
+                    );
+                    survivor_events.push(NamedGroupMetadataEvent::MemberRoleUpdated {
+                        group_id: event_group_id.clone(),
+                        revision: survivor_rev,
+                        actor: caller_hex.clone(),
+                        agent_id: survivor_id,
+                        role: x0x::groups::GroupRole::Admin,
+                        commit: Some(survivor_commit),
+                        card_delegation: Some(del),
+                    });
+                }
+            }
+        }
+    }
+    let metadata_topic = next.metadata_topic.clone();
     let delivery_roster = next.clone();
     drop(groups);
     if !matches!(
@@ -38393,11 +39148,22 @@ pub(in crate::server) async fn update_member_role(
         agent_id: agent_id_hex,
         role: new_role,
         commit: Some(commit),
+        card_delegation: minted_for_target,
     };
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
     // #1623: the catch-up log serves this signed link to a joiner whose gap holds it.
     remember_treekem_membership_event(&state, &event).await;
     spawn_named_group_event_delivery_to_active_members(&state, &delivery_roster, &event, &[]);
+    for survivor_event in survivor_events {
+        publish_named_group_metadata_event(&state, &metadata_topic, &survivor_event).await;
+        remember_treekem_membership_event(&state, &survivor_event).await;
+        spawn_named_group_event_delivery_to_active_members(
+            &state,
+            &delivery_roster,
+            &survivor_event,
+            &[],
+        );
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
     // The membership guard is already dropped. A demotion can make this
     // daemon the responsive-rekey committer. The author's own event is not
@@ -41258,19 +42024,37 @@ pub(in crate::server) async fn get_group_card(
 const GROUP_CARD_AUTHORITY_CONFLICT: &str =
     "card is not signed by an authority of the group already known to this node";
 
+const GROUP_CARD_AUTHORITY_CONFLICT_HINT: &str =
+    "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin";
+
+fn card_authority_conflict_response(detail: &'static str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": GROUP_CARD_AUTHORITY_CONFLICT,
+            "detail": detail,
+            "hint": GROUP_CARD_AUTHORITY_CONFLICT_HINT,
+        })),
+    )
+}
+
 /// Create or refresh the local record for an imported card.
 ///
 /// A record that this node holds as a member changes only when the card's
 /// signer is an active admin in that record's roster (or is this node).
 /// Otherwise a missing record becomes a stub, and an existing stub is
-/// refreshed from the card.
+/// refreshed only on `Replace` and only when `card.owner_agent_id` matches the
+/// stub's genesis owner (§4.6). Returns `Ok(true)` if `groups` was mutated.
 fn import_card_into_groups(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
     card: &x0x::groups::GroupCard,
     creator: AgentId,
     policy: &x0x::groups::GroupPolicy,
     local_agent_hex: &str,
-) -> Result<(), x0x::groups::directory::CardRefusal> {
+    cache_replaced: bool,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) -> Result<bool, x0x::groups::directory::CardRefusal> {
     let group_id = card.group_id.clone();
     imported_card_authority(
         group_card_roster_admins(groups, &group_id, local_agent_hex).as_ref(),
@@ -41288,10 +42072,6 @@ fn import_card_into_groups(
         if let Some(metadata_topic) = card.metadata_topic.clone() {
             stub.metadata_topic = metadata_topic;
         }
-        // Imported stubs must preserve the authority's stable `group_id`
-        // from the card. Recomputing a fresh genesis here would mint a new
-        // local-only stable id, breaking public-topic alignment and any
-        // state-hash / revision metadata copied from the discovered card.
         stub.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
             group_id.clone(),
             card.owner_agent_id.clone(),
@@ -41306,20 +42086,24 @@ fn import_card_into_groups(
         }
         stub.prev_state_hash = card.prev_state_hash.clone();
         stub.withdrawn = card.withdrawn;
-        // The stub should not treat the caller as an admin — reset members_v2
-        // and store the authority (from card) as the active Admin.
-        stub.members_v2.clear();
-        stub.members_v2.insert(
-            card.owner_agent_id.clone(),
-            x0x::groups::GroupMember::new_admin(card.owner_agent_id.clone(), None, card.created_at),
-        );
-        // Phase D.2: the importer is NOT a member yet. They must not have a
-        // shared secret until a SecureShareDelivered envelope arrives after
-        // approval.
+        rebuild_stub_members_from_card(&mut stub, card, admitted_trust);
         stub.shared_secret = None;
         stub.secret_epoch = 0;
-        groups.insert(group_id.clone(), stub);
-    } else if let Some(existing) = groups.get_mut(&group_id) {
+        groups.insert(group_id, stub);
+        return Ok(true);
+    }
+    if let Some(existing) = groups.get_mut(&group_id) {
+        let is_non_member_stub = !existing.has_active_member(local_agent_hex);
+        if is_non_member_stub {
+            // Unconditional genesis-owner gate (§4.6): a card naming a
+            // different owner never touches an existing stub.
+            if !stub_matches_genesis_owner(existing, card) {
+                return Ok(false);
+            }
+            if !cache_replaced {
+                return Ok(false);
+            }
+        }
         existing.name = card.name.clone();
         existing.description = card.description.clone();
         existing.policy = policy.clone();
@@ -41334,30 +42118,35 @@ fn import_card_into_groups(
         }
         existing.prev_state_hash = card.prev_state_hash.clone();
         existing.withdrawn = card.withdrawn;
-        if existing
-            .genesis
-            .as_ref()
-            .is_none_or(|genesis| genesis.group_id != group_id)
-        {
-            existing.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
-                group_id.clone(),
-                card.owner_agent_id.clone(),
-                card.created_at,
-                String::new(),
-            ));
-        }
-        existing
-            .members_v2
-            .entry(card.owner_agent_id.clone())
-            .or_insert_with(|| {
-                x0x::groups::GroupMember::new_admin(
+        if is_non_member_stub {
+            rebuild_stub_members_from_card(existing, card, admitted_trust);
+        } else {
+            if existing
+                .genesis
+                .as_ref()
+                .is_none_or(|genesis| genesis.group_id != group_id)
+            {
+                existing.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+                    group_id,
                     card.owner_agent_id.clone(),
-                    None,
                     card.created_at,
-                )
-            });
+                    String::new(),
+                ));
+            }
+            existing
+                .members_v2
+                .entry(card.owner_agent_id.clone())
+                .or_insert_with(|| {
+                    x0x::groups::GroupMember::new_admin(
+                        card.owner_agent_id.clone(),
+                        None,
+                        card.created_at,
+                    )
+                });
+        }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 /// POST /groups/cards/import — accept a discoverable card into the local cache.
@@ -41390,19 +42179,25 @@ pub(in crate::server) async fn import_group_card(
     };
     if let Err(refusal) = imported_card_authority(roster_admins.as_ref(), &card, &local_agent_hex) {
         note_group_card_refusal("import", &card, refusal);
-        return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        return card_authority_conflict_response("authority_unknown");
     }
-    let roster_admins = roster_admins.unwrap_or_default();
+    let now_ms = now_millis_u64();
 
     if card.withdrawn {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        if let x0x::groups::directory::CardReplacement::Refused(_) =
-            withdraw_remote_group_card(&mut cache, &card, &roster_admins, "import")
-        {
-            return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        let (verdict, _) = withdraw_remote_group_card_for_state(
+            &state,
+            &card,
+            roster_admins.as_ref(),
+            "import",
+            now_ms,
+        )
+        .await;
+        if matches!(
+            verdict.replacement,
+            x0x::groups::directory::CardReplacement::Refused(_)
+        ) {
+            return card_authority_conflict_response(verdict.conflict_detail());
         }
-        drop(cache);
 
         let local = {
             let groups = state.named_groups.read().await;
@@ -41420,13 +42215,17 @@ pub(in crate::server) async fn import_group_card(
             })
         };
         if let Some((key, info, aliases)) = local {
+            let is_non_member_stub = !info.has_active_member(&local_agent_hex);
+            let allowed_on_stub = !is_non_member_stub || stub_matches_genesis_owner(&info, &card);
             let protects_keyed_local_group =
                 local_group_has_protected_crypto_material(state.as_ref(), &info, &aliases).await;
-            if withdrawn_card_can_terminally_mark_local_group(
-                &info,
-                &card,
-                protects_keyed_local_group,
-            ) {
+            if allowed_on_stub
+                && withdrawn_card_can_terminally_mark_local_group(
+                    &info,
+                    &card,
+                    protects_keyed_local_group,
+                )
+            {
                 let mut next = info;
                 if apply_withdrawn_group_card_to_group_info(&mut next, &card)
                     && !retain_withdrawn_group_tombstone(
@@ -41487,25 +42286,37 @@ pub(in crate::server) async fn import_group_card(
         }
     }
 
-    {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        match admit_remote_group_card(
-            &mut cache,
-            group_id.clone(),
-            card.clone(),
-            &roster_admins,
-            "import",
-        ) {
-            x0x::groups::directory::CardReplacement::Replace => {
-                enforce_group_card_cache_cap(&mut cache);
-            }
-            x0x::groups::directory::CardReplacement::Stale => {}
-            x0x::groups::directory::CardReplacement::Refused(_) => {
-                return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
-            }
+    let verdict = admit_remote_group_card_for_state(
+        &state,
+        group_id.clone(),
+        card.clone(),
+        roster_admins.as_ref(),
+        "import",
+        now_ms,
+    )
+    .await;
+    let cache_replaced = match verdict.replacement {
+        x0x::groups::directory::CardReplacement::Replace => true,
+        x0x::groups::directory::CardReplacement::Stale => false,
+        x0x::groups::directory::CardReplacement::Refused(_) => {
+            return card_authority_conflict_response(verdict.conflict_detail());
         }
-    }
+    };
+    let stub_trust = if cache_replaced {
+        verdict.admitted_trust.clone()
+    } else {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        cache
+            .get(&group_id)
+            .filter(|cached| {
+                cached.revision == card.revision
+                    && cached
+                        .authority_agent_id
+                        .eq_ignore_ascii_case(&card.authority_agent_id)
+            })
+            .and_then(|_| trust.get(&group_id).cloned())
+    };
 
     // ADR-0023 §4: group cards are Replaceable — latest per group id.
     if let Some(history) = state.agent.history() {
@@ -41539,9 +42350,21 @@ pub(in crate::server) async fn import_group_card(
     // stable group id from the card under the same global roster transaction
     // as every other production writer.
     let mut import_refusal = None;
+    let mut stub_mutated = false;
     let persist_outcome = persist_named_groups_mutation(&state, |groups| {
-        match import_card_into_groups(groups, &card, creator, &policy, &local_agent_hex) {
-            Ok(()) => true,
+        match import_card_into_groups(
+            groups,
+            &card,
+            creator,
+            &policy,
+            &local_agent_hex,
+            cache_replaced,
+            stub_trust.as_ref(),
+        ) {
+            Ok(mutated) => {
+                stub_mutated = mutated;
+                mutated
+            }
             Err(refusal) => {
                 import_refusal = Some(refusal);
                 false
@@ -41551,9 +42374,9 @@ pub(in crate::server) async fn import_group_card(
     .await;
     if let Some(refusal) = import_refusal {
         note_group_card_refusal("import", &card, refusal);
-        return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        return card_authority_conflict_response("authority_unknown");
     }
-    if !matches!(persist_outcome, Ok(AtomicWriteOutcome::Durable)) {
+    if stub_mutated && !matches!(persist_outcome, Ok(AtomicWriteOutcome::Durable)) {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "named-group state is not directory-durable",
@@ -58891,6 +59714,7 @@ pub(in crate::server) mod tests {
     mod join_pending_notice_limiter_1575;
     mod join_pending_notice_wire_1575;
     mod owner_mandate;
+    mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;
@@ -58965,6 +59789,8 @@ pub(in crate::server) mod tests {
             authority_public_key: String::new(),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         }
     }
 
@@ -59662,6 +60488,14 @@ pub(in crate::server) mod tests {
             join_sequencer: Mutex::new(Default::default()),
             group_metadata_tasks: RwLock::new(HashMap::new()),
             group_card_cache: RwLock::new(HashMap::new()),
+            group_card_trust: RwLock::new(HashMap::new()),
+            delegation_floors: RwLock::new(
+                x0x::groups::DelegationFloorRegister::load_from(
+                    &data_dir.join("delegation-floors.json"),
+                )
+                .await,
+            ),
+            delegation_floors_path: data_dir.join("delegation-floors.json"),
             directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
             directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
             directory_subscriptions_path: data_dir.join("directory-subscriptions.json"),
@@ -65652,6 +66486,7 @@ pub(in crate::server) mod tests {
             agent_id: member_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
 
         let applied = apply_named_group_metadata_event_inner(
@@ -65764,6 +66599,7 @@ pub(in crate::server) mod tests {
             agent_id: foreign.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit_role),
+            card_delegation: None,
         };
 
         // 1) The role update arrives FIRST: the member is not in the local
@@ -65932,6 +66768,7 @@ pub(in crate::server) mod tests {
             agent_id: foreign.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit_role),
+            card_delegation: None,
         };
 
         // 1) The role update arrives FIRST: the target's only row is
@@ -66049,6 +66886,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66226,6 +67064,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66370,6 +67209,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66455,6 +67295,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66579,6 +67420,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66759,6 +67601,7 @@ pub(in crate::server) mod tests {
             agent_id: requester_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(role_commit),
+            card_delegation: None,
         };
         let applied =
             apply_named_group_metadata_event(&state, role_event, admin_id, true, None).await;
@@ -68209,6 +69052,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         let mut b_share = f.envelope_event.clone();
         if let NamedGroupMetadataEvent::SecureShareDelivered { actor, .. } = &mut b_share {
@@ -68401,6 +69245,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
         Ok((rename, promotion, promoted.state_hash))
     }
@@ -68442,6 +69287,7 @@ pub(in crate::server) mod tests {
             agent_id: hex::encode(f.promotee.as_bytes()),
             role: x0x::groups::GroupRole::Admin,
             commit,
+            card_delegation: None,
         };
         let held =
             apply_named_group_metadata_event(&f.state, f.remove_event.clone(), admin, true, None)
@@ -68562,6 +69408,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68651,6 +69498,7 @@ pub(in crate::server) mod tests {
             agent_id: joiner_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
         let mut share = f.envelope_event.clone();
         if let NamedGroupMetadataEvent::SecureShareDelivered { actor, .. } = &mut share {
@@ -68869,6 +69717,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68944,6 +69793,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -69014,6 +69864,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -69091,6 +69942,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -69149,6 +70001,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         // B removes the bystander and rotates to the next epoch.
         let mut rotated = promoted.clone();
@@ -73557,6 +74410,7 @@ pub(in crate::server) mod tests {
             agent_id: "22".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: None,
+            card_delegation: None,
         };
         assert!(!treekem_metadata_event_requires_phase3(&event));
 

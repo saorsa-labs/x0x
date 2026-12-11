@@ -1122,6 +1122,13 @@ pub(super) struct AppState {
     pub(super) group_metadata_tasks: RwLock<HashMap<String, ListenerRegistration>>,
     /// Cached group cards discovered via gossip or imported from peers.
     pub(super) group_card_cache: RwLock<HashMap<String, x0x::groups::GroupCard>>,
+    /// Local trust provenance paired with each entry in `group_card_cache`.
+    pub(super) group_card_trust: RwLock<HashMap<String, x0x::groups::CachedCardTrust>>,
+    /// Persistent monotonic register of owner-signed delegation floors,
+    /// decoupled from the 24 h card cache.
+    pub(super) delegation_floors: RwLock<x0x::groups::DelegationFloorRegister>,
+    /// Disk location for `delegation_floors` persistence.
+    pub(super) delegation_floors_path: PathBuf,
     /// Phase C.2: per-shard cache of signed cards received via
     /// `x0x.directory.{tag|name|id}.{N}` gossip topics.
     pub(super) directory_cache: RwLock<x0x::groups::DirectoryShardCache>,

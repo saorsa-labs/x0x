@@ -41,7 +41,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub use self::diagnostics::{
     CausalGauges, GroupCounters, GroupDiagnostic, GroupsDiagnostics, GroupsDiagnosticsSnapshot,
 };
-pub use self::directory::GroupCard;
+pub use self::directory::{
+    CachedCardTrust, CardDelegation, CardRefusal, CardReplacement, CardVerdict, DelegationContext,
+    DelegationFailure, DelegationFloorEntry, DelegationFloorRegister, GroupCard,
+    CARD_DELEGATION_DOMAIN, CARD_DELEGATION_VERSION, DEFAULT_DELEGATION_VALIDITY_MS,
+    DEFAULT_FLOOR_REGISTER_PER_OWNER_CAP, DEFAULT_FLOOR_REGISTER_UNPINNED_CAP,
+    FLOOR_REGISTER_TTL_MS, MAX_CLOCK_SKEW_MS, MAX_DELEGATION_VALIDITY_MS,
+};
 pub use self::discovery::{
     may_publish_to_public_shards, name_words, normalize_tag, shard_of, shards_for_public,
     topic_for, DigestEntry, DirectoryMessage, DirectoryShardCache, ListedToContactsCard,
@@ -93,6 +99,16 @@ fn now_millis() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Local provenance of a delegated authority seeded into a non-member stub
+/// from a verified delegated [`GroupCard`]. Re-checked at event time against
+/// `(now, RevocationSet, effective floor)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StubDelegatedAuthority {
+    pub delegate_agent_id: String,
+    pub granted_at_revision: u64,
+    pub expires_at: u64,
 }
 
 /// #468 A5: provenance of an invite-derived group seat — which base the
@@ -752,6 +768,30 @@ pub struct GroupInfo {
     /// they wait for the inviter's authority-signed `MemberAdded` commit.
     #[serde(default)]
     pub issued_invites: HashMap<String, IssuedInviteRecord>,
+
+    /// Local-only owner-signed card delegation held by a non-owner admin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_delegation: Option<CardDelegation>,
+    /// Local-only owner-side minimum `granted_at_revision` carried on signed
+    /// owner cards while `now_ms < delegation_floor_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_floor: Option<u64>,
+    /// Local-only expiry (unix ms) until which owner cards carry
+    /// `delegation_floor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_floor_until: Option<u64>,
+    /// Local-only watermark of the latest `expires_at` minted by this owner,
+    /// persisted at every mint so restarts cannot lose `delegation_floor_until`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_minted_delegation_expires_at: Option<u64>,
+    /// Local-only map of the owner's latest minted [`CardDelegation`] per
+    /// normalised lowercase admin `agent_id`, driving <50% auto re-minting.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub minted_delegations: BTreeMap<String, CardDelegation>,
+    /// Local-only provenance of the delegated authority seeded into a
+    /// non-member stub, re-checked at event time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stub_delegated_authority: Option<StubDelegatedAuthority>,
 }
 
 /// Serde default for [`GroupInfo::secure_plane`]: groups persisted before the
@@ -1110,6 +1150,12 @@ impl GroupInfo {
             mandate_capability: BTreeMap::new(),
             issued_invite_secrets: HashSet::new(),
             issued_invites: HashMap::new(),
+            card_delegation: None,
+            delegation_floor: None,
+            delegation_floor_until: None,
+            max_minted_delegation_expires_at: None,
+            minted_delegations: BTreeMap::new(),
+            stub_delegated_authority: None,
         };
         info.recompute_state_hash();
         info
@@ -2905,6 +2951,14 @@ impl GroupInfo {
             .map(|m| m.agent_id.clone())
     }
 
+    /// The owner agent id advertised on [`GroupCard::owner_agent_id`]: the
+    /// active legacy Owner if present, otherwise the group creator.
+    #[must_use]
+    pub fn card_owner_agent_id(&self) -> String {
+        self.owner_agent_id()
+            .unwrap_or_else(|| hex::encode(self.creator.as_bytes()))
+    }
+
     /// Default chat topic for the group ("general" room).
     #[must_use]
     pub fn general_chat_topic(&self) -> String {
@@ -2921,13 +2975,16 @@ impl GroupInfo {
     /// publishing to turn it into a verifiable public artifact.
     #[must_use]
     pub fn to_group_card(&self) -> Option<GroupCard> {
+        self.to_group_card_at(now_millis())
+    }
+
+    /// Like [`Self::to_group_card`] with an explicit timestamp.
+    #[must_use]
+    pub fn to_group_card_at(&self, issued_at: u64) -> Option<GroupCard> {
         if self.policy.discoverability == GroupDiscoverability::Hidden && !self.withdrawn {
             return None;
         }
-        let owner = self
-            .owner_agent_id()
-            .unwrap_or_else(|| hex::encode(self.creator.as_bytes()));
-        let issued_at = now_millis();
+        let owner = self.card_owner_agent_id();
         let expires_at =
             issued_at.saturating_add(state_commit::DEFAULT_CARD_TTL_SECS.saturating_mul(1_000));
         Some(GroupCard {
@@ -2954,22 +3011,58 @@ impl GroupInfo {
             authority_public_key: String::new(),
             withdrawn: self.withdrawn,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         })
     }
 
     /// Build and sign a `GroupCard` in one step.
     ///
-    /// Returns None if the group is `Hidden` AND not withdrawn. Callers
-    /// publishing a withdrawal card must call `seal_withdrawal()` first to
-    /// advance the state chain, then this helper to emit the terminal
-    /// signed card.
+    /// Attaches the owner's active `delegation_floor` (when signed by the
+    /// owner within `delegation_floor_until`) or the admin's persisted
+    /// `card_delegation` (when signed by a non-owner admin on a non-owner-axis
+    /// group).
     pub fn to_signed_group_card(
         &self,
         keypair: &AgentKeypair,
     ) -> Result<Option<GroupCard>, state_commit::ApplyError> {
-        let Some(mut card) = self.to_group_card() else {
+        self.to_signed_group_card_at(keypair, now_millis())
+    }
+
+    /// Like [`Self::to_signed_group_card`] with an explicit timestamp.
+    pub fn to_signed_group_card_at(
+        &self,
+        keypair: &AgentKeypair,
+        now_ms: u64,
+    ) -> Result<Option<GroupCard>, state_commit::ApplyError> {
+        let Some(mut card) = self.to_group_card_at(now_ms) else {
             return Ok(None);
         };
+        let signer_hex = hex::encode(keypair.agent_id().as_bytes());
+        if signer_hex.eq_ignore_ascii_case(&card.owner_agent_id) {
+            if let (Some(floor), Some(until)) = (self.delegation_floor, self.delegation_floor_until)
+            {
+                if floor > 0 && floor <= card.revision && now_ms < until {
+                    card.delegation_floor = Some(floor);
+                }
+            }
+        } else if !card.withdrawn
+            && self.policy.admission.owner_certified_user_id().is_none()
+            && !matches!(self.policy.admission, policy::GroupAdmission::Unknown)
+        {
+            if let Some(del) = self.card_delegation.as_ref() {
+                if del.delegate_agent_id.eq_ignore_ascii_case(&signer_hex)
+                    && del.group_id.eq_ignore_ascii_case(&card.group_id)
+                    && del
+                        .owner_agent_id
+                        .eq_ignore_ascii_case(&card.owner_agent_id)
+                    && del.granted_at_revision <= card.revision
+                    && now_ms < del.expires_at
+                {
+                    card.delegation = Some(del.clone());
+                }
+            }
+        }
         card.sign(keypair)?;
         Ok(Some(card))
     }

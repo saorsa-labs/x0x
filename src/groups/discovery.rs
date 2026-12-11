@@ -26,8 +26,11 @@
 //! validity mechanism — D.3 signed `GroupCard::supersedes` drives
 //! immediate replacement.
 
-use crate::groups::directory::{CardRefusal, CardReplacement, GroupCard};
+use crate::groups::directory::{
+    CachedCardTrust, CardRefusal, CardReplacement, CardVerdict, DelegationFloorRegister, GroupCard,
+};
 use crate::groups::policy::GroupDiscoverability;
+use crate::revocation::RevocationSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -289,6 +292,7 @@ impl DirectoryMessage {
 pub struct DirectoryShardCache {
     capacity: usize,
     shards: BTreeMap<(ShardKind, u32), BTreeMap<String, GroupCard>>,
+    trust: BTreeMap<(ShardKind, u32), BTreeMap<String, CachedCardTrust>>,
     recency: BTreeMap<(ShardKind, u32), Vec<String>>,
 }
 
@@ -305,6 +309,7 @@ impl DirectoryShardCache {
         Self {
             capacity: capacity.max(1),
             shards: BTreeMap::new(),
+            trust: BTreeMap::new(),
             recency: BTreeMap::new(),
         }
     }
@@ -321,12 +326,25 @@ impl DirectoryShardCache {
     /// The caller is responsible for verifying the authority signature
     /// **before** calling this — `insert` does not re-verify.
     pub fn insert(&mut self, kind: ShardKind, shard: u32, card: GroupCard) -> bool {
+        let inferred = CachedCardTrust::inferred_without_delegation(&card);
+        self.insert_with_trust(kind, shard, card, Some(inferred))
+    }
+
+    fn insert_with_trust(
+        &mut self,
+        kind: ShardKind,
+        shard: u32,
+        card: GroupCard,
+        card_trust: Option<CachedCardTrust>,
+    ) -> bool {
         let key = (kind, shard);
         let slot = self.shards.entry(key).or_default();
+        let trust_slot = self.trust.entry(key).or_default();
         let recency = self.recency.entry(key).or_default();
 
         if card.withdrawn {
             slot.remove(&card.group_id);
+            trust_slot.remove(&card.group_id);
             recency.retain(|g| g != &card.group_id);
             return true;
         }
@@ -337,26 +355,24 @@ impl DirectoryShardCache {
             }
         }
 
+        let trust =
+            card_trust.unwrap_or_else(|| CachedCardTrust::inferred_without_delegation(&card));
         slot.insert(card.group_id.clone(), card.clone());
+        trust_slot.insert(card.group_id.clone(), trust);
         recency.retain(|g| g != &card.group_id);
         recency.push(card.group_id.clone());
 
         while recency.len() > self.capacity {
             if let Some(oldest) = recency.drain(..1).next() {
                 slot.remove(&oldest);
+                trust_slot.remove(&oldest);
             }
         }
         true
     }
 
-    /// Insert a card received from another node.
-    ///
-    /// Like [`Self::insert`], but a live cached card for the same group, in
-    /// any shard, is replaced or withdrawn only by its own authority (see
-    /// [`GroupCard::replacement_verdict`]). Cards that expired before
-    /// `now_ms` do not count. Returns `Ok(true)` when the card was stored or
-    /// the withdrawal applied, `Ok(false)` when it was stale, and `Err` when
-    /// it was refused. The caller verifies the signature first.
+    /// Insert a card received from another node (legacy wrapper without
+    /// delegation/floor state).
     pub fn insert_checked(
         &mut self,
         kind: ShardKind,
@@ -365,28 +381,82 @@ impl DirectoryShardCache {
         roster_admins: &BTreeSet<String>,
         now_ms: u64,
     ) -> Result<bool, CardRefusal> {
-        let verdict_for = |cached: Option<&GroupCard>| {
+        let roster_opt = (!roster_admins.is_empty()).then_some(roster_admins);
+        let empty_revocations = RevocationSet::default();
+        let empty_floors = DelegationFloorRegister::default();
+        self.insert_checked_with_delegation(
+            kind,
+            shard,
+            card,
+            roster_opt,
+            now_ms,
+            &empty_revocations,
+            &empty_floors,
+        )
+        .map(|verdict| verdict.replacement == CardReplacement::Replace)
+    }
+
+    /// Delegation- and floor-aware shard insertion. Returns `Ok(CardVerdict)`
+    /// (`Replace` or `Stale`) or `Err(CardRefusal)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_checked_with_delegation(
+        &mut self,
+        kind: ShardKind,
+        shard: u32,
+        card: GroupCard,
+        roster_admins: Option<&BTreeSet<String>>,
+        now_ms: u64,
+        revocations: &RevocationSet,
+        floors: &DelegationFloorRegister,
+    ) -> Result<CardVerdict, CardRefusal> {
+        let verdict_for = |cached: Option<&GroupCard>, cached_trust: Option<&CachedCardTrust>| {
             if card.withdrawn {
-                card.withdrawal_verdict(cached, roster_admins)
+                card.withdrawal_verdict_with_delegation(
+                    cached,
+                    cached_trust,
+                    roster_admins,
+                    now_ms,
+                    revocations,
+                    floors,
+                )
             } else {
-                card.replacement_verdict(cached, roster_admins)
+                card.replacement_verdict_with_delegation(
+                    cached,
+                    cached_trust,
+                    roster_admins,
+                    now_ms,
+                    revocations,
+                    floors,
+                )
             }
         };
-        let mut live = self
-            .shards
-            .values()
-            .filter_map(|slot| slot.get(&card.group_id))
-            .filter(|cached| cached.expiry_millis() >= now_ms)
-            .peekable();
-        if live.peek().is_none() {
-            if let CardReplacement::Refused(refusal) = verdict_for(None) {
-                return Err(refusal);
+
+        let mut any_live = false;
+        let mut admitted_trust: Option<CachedCardTrust> = None;
+        for (shard_key, slot) in &self.shards {
+            if let Some(cached) = slot.get(&card.group_id) {
+                if cached.expiry_millis() >= now_ms {
+                    any_live = true;
+                    let trust = self
+                        .trust
+                        .get(shard_key)
+                        .and_then(|t| t.get(&card.group_id));
+                    let verdict = verdict_for(Some(cached), trust);
+                    if let CardReplacement::Refused(refusal) = verdict.replacement {
+                        return Err(refusal);
+                    }
+                    if verdict.admitted_trust.is_some() {
+                        admitted_trust = verdict.admitted_trust;
+                    }
+                }
             }
         }
-        for cached in live {
-            if let CardReplacement::Refused(refusal) = verdict_for(Some(cached)) {
+        if !any_live {
+            let verdict = verdict_for(None, None);
+            if let CardReplacement::Refused(refusal) = verdict.replacement {
                 return Err(refusal);
             }
+            admitted_trust = verdict.admitted_trust;
         }
 
         let key = (kind, shard);
@@ -396,20 +466,30 @@ impl DirectoryShardCache {
             .and_then(|slot| slot.get(&card.group_id));
         if let Some(cached) = same_shard {
             let expired = cached.expiry_millis() < now_ms;
-            match verdict_for(Some(cached)) {
+            let same_trust = self.trust.get(&key).and_then(|t| t.get(&card.group_id));
+            let verdict = verdict_for(Some(cached), same_trust);
+            match verdict.replacement {
                 _ if expired => self.remove(kind, shard, &card.group_id),
                 CardReplacement::Replace => {
+                    admitted_trust = verdict.admitted_trust.or(admitted_trust);
                     if !card.withdrawn {
-                        // `insert` keeps only revision order: clear the slot so an authority
-                        // can replace a card that is not older than its own.
                         self.remove(kind, shard, &card.group_id);
                     }
                 }
-                CardReplacement::Stale => return Ok(false),
+                CardReplacement::Stale => return Ok(verdict),
                 CardReplacement::Refused(refusal) => return Err(refusal),
             }
         }
-        Ok(self.insert(kind, shard, card))
+        let inserted = self.insert_with_trust(kind, shard, card, admitted_trust.clone());
+        Ok(CardVerdict {
+            replacement: if inserted {
+                CardReplacement::Replace
+            } else {
+                CardReplacement::Stale
+            },
+            admitted_trust: inserted.then_some(admitted_trust).flatten(),
+            delegation_failure: None,
+        })
     }
 
     /// Look up a card by `group_id` across all subscribed shards.
@@ -428,6 +508,9 @@ impl DirectoryShardCache {
         let key = (kind, shard);
         if let Some(slot) = self.shards.get_mut(&key) {
             slot.remove(group_id);
+        }
+        if let Some(trust_slot) = self.trust.get_mut(&key) {
+            trust_slot.remove(group_id);
         }
         if let Some(recency) = self.recency.get_mut(&key) {
             recency.retain(|g| g != group_id);
@@ -652,6 +735,8 @@ mod tests {
             authority_public_key: String::new(),
             withdrawn,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         }
     }
 
