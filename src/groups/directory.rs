@@ -925,6 +925,14 @@ impl DelegationFloorRegister {
 
     /// Restore a register from JSON bytes (normalising keys and dropping any
     /// invalid floor-0 entries).
+    ///
+    /// Caps and pinning are intentionally not enforced during deserialization:
+    /// whether a group is pinned depends on external runtime state (local
+    /// memberships, stubs, and live cached cards) unavailable here, and
+    /// evicting without the pin predicate could drop a pinned group's floor
+    /// across a restart and resurrect a demoted admin. The local daemon
+    /// enforces both per-owner and global unpinned caps on every
+    /// [`Self::record`] call against the live pin predicate before persisting.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let file: PersistedFloorRegisterFile = serde_json::from_slice(bytes)?;
         let mut reg = Self {
@@ -1047,7 +1055,7 @@ impl DelegationFloorRegister {
         let bytes = self
             .to_json_bytes()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
         crate::profile::write_atomically(path, &bytes).await
@@ -1339,7 +1347,7 @@ impl GroupCard {
 
     /// Decide whether this card can take the place of `cached`, the live
     /// cached card for the same group (legacy wrapper without delegation/floor
-    /// state).
+    /// state: treats any attached `delegation` as absent per design §4.2).
     #[must_use]
     pub fn replacement_verdict(
         &self,
@@ -1349,11 +1357,21 @@ impl GroupCard {
         let roster_opt = (!roster_admins.is_empty()).then_some(roster_admins);
         let empty_revocations = RevocationSet::default();
         let empty_floors = DelegationFloorRegister::default();
-        self.replacement_verdict_with_delegation(
+        let stripped;
+        let card = if self.delegation.is_some() {
+            stripped = GroupCard {
+                delegation: None,
+                ..self.clone()
+            };
+            &stripped
+        } else {
+            self
+        };
+        card.replacement_verdict_with_delegation(
             cached,
             None,
             roster_opt,
-            self.issued_at,
+            0,
             &empty_revocations,
             &empty_floors,
         )
@@ -1361,7 +1379,8 @@ impl GroupCard {
     }
 
     /// Like [`Self::replacement_verdict`], for a withdrawal card that would
-    /// remove `cached` (legacy wrapper without delegation/floor state).
+    /// remove `cached` (legacy wrapper without delegation/floor state: treats
+    /// any attached `delegation` as absent per design §4.2).
     #[must_use]
     pub fn withdrawal_verdict(
         &self,
@@ -1371,11 +1390,21 @@ impl GroupCard {
         let roster_opt = (!roster_admins.is_empty()).then_some(roster_admins);
         let empty_revocations = RevocationSet::default();
         let empty_floors = DelegationFloorRegister::default();
-        self.withdrawal_verdict_with_delegation(
+        let stripped;
+        let card = if self.delegation.is_some() {
+            stripped = GroupCard {
+                delegation: None,
+                ..self.clone()
+            };
+            &stripped
+        } else {
+            self
+        };
+        card.withdrawal_verdict_with_delegation(
             cached,
             None,
             roster_opt,
-            self.issued_at,
+            0,
             &empty_revocations,
             &empty_floors,
         )
@@ -1496,7 +1525,19 @@ impl GroupCard {
                             .unwrap_or(0)
                             > 0
                     }
-                    Some(c) if !c.is_signed() => false,
+                    Some(c) if !c.is_signed() => {
+                        floors
+                            .get_at(&self.group_id, &self.owner_agent_id, now_ms)
+                            .unwrap_or(0)
+                            .max(if c.owner_agent_id.is_empty() {
+                                0
+                            } else {
+                                floors
+                                    .get_at(&c.group_id, &c.owner_agent_id, now_ms)
+                                    .unwrap_or(0)
+                            })
+                            > 0
+                    }
                     Some(c) => {
                         let eff = cached_trust
                             .cloned()
@@ -1555,15 +1596,18 @@ impl GroupCard {
         };
 
         let Some(cached) = cached else {
+            let floor_f = floors
+                .get_at(&self.group_id, &self.owner_agent_id, now_ms)
+                .unwrap_or(0);
             if !self.is_signed() {
+                if floor_f > 0 {
+                    return CardVerdict::refused(CardRefusal::Authority, None);
+                }
                 return CardVerdict::replace(CachedCardTrust::Unsigned);
             }
             if is_owner_self {
                 return CardVerdict::replace(CachedCardTrust::OwnerSigned);
             }
-            let floor_f = floors
-                .get_at(&self.group_id, &self.owner_agent_id, now_ms)
-                .unwrap_or(0);
             match eval_delegation(None, None) {
                 Some(Ok(del)) => return CardVerdict::replace(delegated_trust(del)),
                 Some(Err(fail)) if floor_f > 0 => {
@@ -1590,21 +1634,49 @@ impl GroupCard {
             }
         };
 
+        let cached_owner_floor = if cached.owner_agent_id.is_empty() {
+            0
+        } else {
+            floors
+                .get_at(&cached.group_id, &cached.owner_agent_id, now_ms)
+                .unwrap_or(0)
+        };
+
         match (self.is_signed(), cached.is_signed()) {
             (false, true) => return CardVerdict::refused(CardRefusal::Authority, None),
             (true, false) => {
-                let trust = if is_owner_self {
-                    CachedCardTrust::OwnerSigned
-                } else if let Some(Ok(del)) =
-                    eval_delegation(Some(cached), Some(&CachedCardTrust::Unsigned))
-                {
-                    delegated_trust(del)
-                } else {
-                    CachedCardTrust::Unproven
-                };
-                return CardVerdict::replace(trust);
+                let is_cached_owner = !cached.owner_agent_id.is_empty()
+                    && self
+                        .authority_agent_id
+                        .eq_ignore_ascii_case(&cached.owner_agent_id);
+                if is_owner_self && (cached_owner_floor == 0 || is_cached_owner) {
+                    return CardVerdict::replace(CachedCardTrust::OwnerSigned);
+                }
+                let floor_f = floors
+                    .get_at(&self.group_id, &self.owner_agent_id, now_ms)
+                    .unwrap_or(0)
+                    .max(cached_owner_floor);
+                match eval_delegation(Some(cached), Some(&CachedCardTrust::Unsigned)) {
+                    Some(Ok(del)) => return CardVerdict::replace(delegated_trust(del)),
+                    Some(Err(fail)) if floor_f > 0 => {
+                        return CardVerdict::refused(CardRefusal::Delegation, Some(fail));
+                    }
+                    None if floor_f > 0 => {
+                        return CardVerdict::refused(CardRefusal::Authority, None);
+                    }
+                    _ => return CardVerdict::replace(CachedCardTrust::Unproven),
+                }
             }
-            (false, false) => return in_order(CachedCardTrust::Unsigned),
+            (false, false) => {
+                let floor_f = floors
+                    .get_at(&self.group_id, &self.owner_agent_id, now_ms)
+                    .unwrap_or(0)
+                    .max(cached_owner_floor);
+                if floor_f > 0 {
+                    return CardVerdict::refused(CardRefusal::Authority, None);
+                }
+                return in_order(CachedCardTrust::Unsigned);
+            }
             (true, true) => {}
         }
 
@@ -3977,5 +4049,683 @@ mod tests {
             CardReplacement::Refused(CardRefusal::RevisionCeiling)
         );
         assert_eq!(v_ceil.conflict_detail(), "revision_ceiling");
+    }
+
+    #[test]
+    fn owner_offline_delegation_unsigned_laundering_blocked_when_floored() {
+        let owner = AgentKeypair::generate().unwrap();
+        let admin = AgentKeypair::generate().unwrap();
+        let attacker = AgentKeypair::generate().unwrap();
+        let gid = "c1".repeat(32);
+        let owner_hex = agent_hex(&owner);
+        let admin_hex = agent_hex(&admin);
+        let attacker_hex = agent_hex(&attacker);
+        let revocations = RevocationSet::new();
+
+        let mut unsigned_card = sample_card();
+        unsigned_card.group_id = gid.clone();
+        unsigned_card.owner_agent_id = owner_hex.clone();
+        unsigned_card.revision = 1;
+        unsigned_card.issued_at = TEST_NOW_MS;
+        unsigned_card.expires_at = TEST_NOW_MS + 86_400_000;
+        assert!(!unsigned_card.is_signed());
+
+        let empty_floors = DelegationFloorRegister::default();
+        let v_unfloored_unsigned = unsigned_card.replacement_verdict_with_delegation(
+            None,
+            None,
+            None,
+            TEST_NOW_MS,
+            &revocations,
+            &empty_floors,
+        );
+        assert_eq!(v_unfloored_unsigned.replacement, CardReplacement::Replace);
+        assert_eq!(
+            v_unfloored_unsigned.admitted_trust,
+            Some(CachedCardTrust::Unsigned)
+        );
+
+        let mut floors = DelegationFloorRegister::default();
+        assert!(floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true));
+
+        let v_floored_unsigned = unsigned_card.replacement_verdict_with_delegation(
+            None,
+            None,
+            None,
+            TEST_NOW_MS,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_floored_unsigned.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+        assert_eq!(v_floored_unsigned.conflict_detail(), "authority_unknown");
+
+        let mut unsigned_higher = unsigned_card.clone();
+        unsigned_higher.revision = 2;
+        unsigned_higher.issued_at = TEST_NOW_MS + 1;
+        let v_unsigned_over_unsigned = unsigned_higher.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 1,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_unsigned_over_unsigned.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let admin_no_del = card_for(&gid, &owner_hex, 6, TEST_NOW_MS + 2, &admin, None, None);
+        let v_signed_over_unsigned_no_del = admin_no_del.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_signed_over_unsigned_no_del.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+        assert_eq!(
+            v_signed_over_unsigned_no_del.conflict_detail(),
+            "authority_unknown"
+        );
+
+        let v_unfloored_signed_over_unsigned = admin_no_del.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &empty_floors,
+        );
+        assert_eq!(
+            v_unfloored_signed_over_unsigned.replacement,
+            CardReplacement::Replace
+        );
+        assert_eq!(
+            v_unfloored_signed_over_unsigned.admitted_trust,
+            Some(CachedCardTrust::Unproven)
+        );
+
+        let stale_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            4,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let admin_stale_del = card_for(
+            &gid,
+            &owner_hex,
+            6,
+            TEST_NOW_MS + 2,
+            &admin,
+            Some(stale_del),
+            None,
+        );
+        let v_stale_del = admin_stale_del.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_stale_del.replacement,
+            CardReplacement::Refused(CardRefusal::Delegation)
+        );
+        assert_eq!(v_stale_del.conflict_detail(), "delegation_floored");
+
+        let live_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            5,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let admin_live_del = card_for(
+            &gid,
+            &owner_hex,
+            6,
+            TEST_NOW_MS + 2,
+            &admin,
+            Some(live_del.clone()),
+            None,
+        );
+        let v_live_del = admin_live_del.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(v_live_del.replacement, CardReplacement::Replace);
+        assert_eq!(v_live_del.admitted_trust, Some(delegated_trust(&live_del)));
+
+        let revoked_admin_set = revoke_agent_set(&admin);
+        let v_revoked_del = admin_live_del.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revoked_admin_set,
+            &floors,
+        );
+        assert_eq!(
+            v_revoked_del.replacement,
+            CardReplacement::Refused(CardRefusal::Delegation)
+        );
+        assert_eq!(v_revoked_del.conflict_detail(), "delegation_invalid");
+
+        let owner_signed = card_for(&gid, &owner_hex, 6, TEST_NOW_MS + 2, &owner, None, None);
+        let v_owner = owner_signed.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(v_owner.replacement, CardReplacement::Replace);
+        assert_eq!(v_owner.admitted_trust, Some(CachedCardTrust::OwnerSigned));
+
+        let attacker_self_owner = card_for(
+            &gid,
+            &attacker_hex,
+            6,
+            TEST_NOW_MS + 2,
+            &attacker,
+            None,
+            None,
+        );
+        let v_hijack = attacker_self_owner.replacement_verdict_with_delegation(
+            Some(&unsigned_card),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_hijack.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let mut unsigned_other_owner = unsigned_card.clone();
+        unsigned_other_owner.owner_agent_id = attacker_hex.clone();
+        let v_cross_owner = admin_no_del.replacement_verdict_with_delegation(
+            Some(&unsigned_other_owner),
+            Some(&CachedCardTrust::Unsigned),
+            None,
+            TEST_NOW_MS + 2,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_cross_owner.replacement,
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+    }
+
+    #[test]
+    fn owner_offline_delegation_legacy_verdict_wrappers_strip_delegation_and_ignore_issued_at() {
+        let owner = AgentKeypair::generate().unwrap();
+        let admin = AgentKeypair::generate().unwrap();
+        let admin2 = AgentKeypair::generate().unwrap();
+        let gid = "c2".repeat(32);
+        let owner_hex = agent_hex(&owner);
+        let admin_hex = agent_hex(&admin);
+        let admin2_hex = agent_hex(&admin2);
+        let empty_roster = BTreeSet::new();
+
+        let owner_card = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &owner, None, None);
+
+        let live_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            2,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let delegated_live = card_for(
+            &gid,
+            &owner_hex,
+            3,
+            TEST_NOW_MS + 1_000,
+            &admin,
+            Some(live_del),
+            None,
+        );
+        assert_eq!(
+            delegated_live.replacement_verdict(Some(&owner_card), &empty_roster),
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let expired_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            2,
+            1_000,
+            60_000,
+        )
+        .unwrap();
+        let backdated_expired = card_for(
+            &gid,
+            &owner_hex,
+            3,
+            2_000,
+            &admin,
+            Some(expired_del.clone()),
+            None,
+        );
+        assert_eq!(
+            backdated_expired.replacement_verdict(Some(&owner_card), &empty_roster),
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let cached_admin = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &admin, None, None);
+        let del_admin2 = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin2_hex,
+            2,
+            1_000,
+            60_000,
+        )
+        .unwrap();
+        let admin2_card = card_for(
+            &gid,
+            &owner_hex,
+            3,
+            2_000,
+            &admin2,
+            Some(del_admin2),
+            None,
+        );
+        assert_eq!(
+            admin2_card.replacement_verdict(Some(&cached_admin), &empty_roster),
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let mut delegated_withdrawal = backdated_expired.clone();
+        delegated_withdrawal.withdrawn = true;
+        delegated_withdrawal.sign(&admin).unwrap();
+        assert_eq!(
+            delegated_withdrawal.withdrawal_verdict(Some(&owner_card), &empty_roster),
+            CardReplacement::Refused(CardRefusal::Authority)
+        );
+
+        let mut plain_withdrawal = delegated_withdrawal.clone();
+        plain_withdrawal.delegation = None;
+        assert_eq!(
+            delegated_withdrawal.withdrawal_verdict(None, &empty_roster),
+            plain_withdrawal.withdrawal_verdict(None, &empty_roster)
+        );
+
+        let member_roster = BTreeSet::from([owner_hex, admin_hex]);
+        assert_eq!(
+            delegated_live.replacement_verdict(Some(&owner_card), &member_roster),
+            CardReplacement::Replace
+        );
+        assert_eq!(
+            delegated_withdrawal.withdrawal_verdict(Some(&owner_card), &member_roster),
+            CardReplacement::Replace
+        );
+    }
+
+    #[test]
+    fn owner_offline_delegation_floor_register_ttl_expiry_and_prune() {
+        assert!(FLOOR_REGISTER_TTL_MS >= MAX_DELEGATION_VALIDITY_MS);
+
+        let mut floors = DelegationFloorRegister::default();
+        let gid1 = "d1".repeat(32);
+        let gid2 = "d2".repeat(32);
+        let owner_hex = "e1".repeat(32);
+        let t0 = TEST_NOW_MS;
+        let t1 = t0 + 10_000;
+
+        assert!(floors.record(&gid1, &owner_hex, 5, t0, |_| false));
+        assert!(floors.record(&gid2, &owner_hex, 8, t1, |_| false));
+
+        assert_eq!(floors.get_at(&gid1, &owner_hex, t0), Some(5));
+        assert_eq!(
+            floors.get_at(&gid1, &owner_hex, t0 + FLOOR_REGISTER_TTL_MS - 1),
+            Some(5)
+        );
+        assert_eq!(floors.prune_expired(t0 + FLOOR_REGISTER_TTL_MS - 1), 0);
+        assert_eq!(floors.len(), 2);
+
+        let expiry_1 = t0 + FLOOR_REGISTER_TTL_MS;
+        assert_eq!(floors.get_at(&gid1, &owner_hex, expiry_1), None);
+        assert_eq!(floors.get_at(&gid1, &owner_hex, expiry_1 + 1), None);
+        assert_eq!(floors.get_at(&gid2, &owner_hex, expiry_1), Some(8));
+
+        assert_eq!(floors.prune_expired(expiry_1), 1);
+        assert_eq!(floors.len(), 1);
+        assert_eq!(floors.get(&gid1, &owner_hex), None);
+        assert_eq!(floors.get(&gid2, &owner_hex), Some(8));
+
+        assert_eq!(floors.prune_expired(t1 + FLOOR_REGISTER_TTL_MS), 1);
+        assert!(floors.is_empty());
+        assert_eq!(
+            floors.get_at(&gid2, &owner_hex, t1 + FLOOR_REGISTER_TTL_MS),
+            None
+        );
+    }
+
+    #[test]
+    fn owner_offline_delegation_verify_for_admin_delivery_paths() {
+        let owner = AgentKeypair::generate().unwrap();
+        let admin = AgentKeypair::generate().unwrap();
+        let other = AgentKeypair::generate().unwrap();
+        let gid = "d3".repeat(32);
+        let other_gid = "d4".repeat(32);
+        let owner_hex = agent_hex(&owner);
+        let admin_hex = agent_hex(&admin);
+        let other_hex = agent_hex(&other);
+        let revocations = RevocationSet::new();
+        let mut floors = DelegationFloorRegister::default();
+
+        let del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            5,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &floors,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                7,
+                GroupAdmission::InviteOnly,
+                TEST_NOW_MS + 1_000,
+                &revocations,
+                &floors,
+            ),
+            Ok(())
+        );
+
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::OwnerCertified(crate::identity::UserId([0x42; 32])),
+                TEST_NOW_MS,
+                &revocations,
+                &floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::Unknown,
+                TEST_NOW_MS,
+                &revocations,
+                &floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+
+        floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true);
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &floors,
+            ),
+            Ok(())
+        );
+
+        floors.record(&gid, &owner_hex, 6, TEST_NOW_MS, |_| true);
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                6,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &floors,
+            ),
+            Err(DelegationFailure::Floored)
+        );
+
+        let empty_floors = DelegationFloorRegister::default();
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                del.expires_at,
+                &revocations,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Expired)
+        );
+
+        let revoked_admin = revoke_agent_set(&admin);
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revoked_admin,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+        let revoked_owner = revoke_agent_set(&owner);
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revoked_owner,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &other_gid,
+                &owner_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &other_hex,
+                &admin_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &other_hex,
+                5,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+        assert_eq!(
+            del.verify_for_admin_delivery(
+                &gid,
+                &owner_hex,
+                &admin_hex,
+                4,
+                GroupAdmission::RequestAccess,
+                TEST_NOW_MS,
+                &revocations,
+                &empty_floors,
+            ),
+            Err(DelegationFailure::Invalid)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_offline_delegation_floor_register_save_to_and_load_from_real_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_path = dir.path().join("nested/state/delegation-floors.json");
+
+        let absent = DelegationFloorRegister::load_from(&nested_path).await;
+        assert!(absent.is_empty());
+        assert!(!absent.is_fail_closed());
+
+        let owner = AgentKeypair::generate().unwrap();
+        let owner_hex = agent_hex(&owner);
+        let gid1 = "e2".repeat(32);
+        let gid2 = "e3".repeat(32);
+
+        let mut reg = DelegationFloorRegister::default();
+        assert!(reg.record(&gid1, &owner_hex, 7, TEST_NOW_MS, |_| true));
+        assert!(reg.record(&gid2, &owner_hex, 11, TEST_NOW_MS + 50, |_| false));
+        reg.save_to(&nested_path).await.unwrap();
+
+        let mut entries = tokio::fs::read_dir(nested_path.parent().unwrap())
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        while let Some(ent) = entries.next_entry().await.unwrap() {
+            names.push(ent.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(names, vec!["delegation-floors.json".to_string()]);
+
+        let loaded = DelegationFloorRegister::load_from(&nested_path).await;
+        assert!(!loaded.is_fail_closed());
+        assert_eq!(loaded.get_at(&gid1, &owner_hex, TEST_NOW_MS), Some(7));
+        assert_eq!(loaded.get_at(&gid2, &owner_hex, TEST_NOW_MS + 50), Some(11));
+        assert_eq!(
+            loaded.get_at(&gid1, &owner_hex, TEST_NOW_MS + FLOOR_REGISTER_TTL_MS),
+            None
+        );
+
+        let corrupt_dir = tempfile::tempdir().unwrap();
+        let corrupt_path = corrupt_dir.path().join("delegation-floors.json");
+        tokio::fs::write(&corrupt_path, b"{truncated-json").await.unwrap();
+
+        let mut failed_closed = DelegationFloorRegister::load_from(&corrupt_path).await;
+        assert!(failed_closed.is_fail_closed());
+        assert_eq!(
+            failed_closed.get_at(&gid1, &owner_hex, TEST_NOW_MS),
+            Some(u64::MAX)
+        );
+
+        let mut has_corrupt_backup = false;
+        let mut rd = tokio::fs::read_dir(corrupt_dir.path()).await.unwrap();
+        while let Some(ent) = rd.next_entry().await.unwrap() {
+            if ent
+                .file_name()
+                .to_string_lossy()
+                .starts_with("delegation-floors.json.corrupt.")
+            {
+                has_corrupt_backup = true;
+                break;
+            }
+        }
+        assert!(has_corrupt_backup);
+
+        let reloaded_fail_closed = DelegationFloorRegister::load_from(&corrupt_path).await;
+        assert!(reloaded_fail_closed.is_fail_closed());
+        assert_eq!(
+            reloaded_fail_closed.get_at(&gid1, &owner_hex, TEST_NOW_MS),
+            Some(u64::MAX)
+        );
+
+        let owner_reseed_card =
+            card_for(&gid1, &owner_hex, 9, TEST_NOW_MS, &owner, None, Some(9));
+        assert!(failed_closed.record_from_verified_card(
+            &owner_reseed_card,
+            true,
+            false,
+            false,
+            TEST_NOW_MS,
+            |_| true,
+        ));
+        failed_closed.save_to(&corrupt_path).await.unwrap();
+
+        let after_reseed = DelegationFloorRegister::load_from(&corrupt_path).await;
+        assert!(after_reseed.is_fail_closed());
+        assert_eq!(after_reseed.get_at(&gid1, &owner_hex, TEST_NOW_MS), Some(9));
+        assert_eq!(
+            after_reseed.get_at(&gid2, &owner_hex, TEST_NOW_MS),
+            Some(u64::MAX)
+        );
+
+        let unreadable_as_dir = dir.path().join("is-a-directory");
+        tokio::fs::create_dir_all(&unreadable_as_dir).await.unwrap();
+        let blocked = DelegationFloorRegister::load_from(&unreadable_as_dir).await;
+        assert!(blocked.is_fail_closed());
+        assert!(blocked.save_to(&unreadable_as_dir).await.is_err());
     }
 }

@@ -3514,6 +3514,38 @@ Each named group maintains a signed commit chain:
   metadata/direct delete. Withdrawn cards can still supersede discovery
   stubs/listings that have no local key material to protect.
 
+#### Owner-offline card delegation and import conflicts
+
+A `GroupCard` served by `GET /groups/cards/:id` or accepted by
+`POST /groups/cards/import` carries two optional fields (omitted from JSON when
+`null`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `delegation` | `CardDelegation?` | Owner-signed proof that a non-owner admin may publish cards for this group while the owner is offline. Omitted on owner-signed, withdrawn, and `OwnerCertified` cards. Carries `version` (`1`), `group_id`, `owner_agent_id`, `owner_public_key`, `delegate_agent_id`, `granted_at_revision`, `issued_at`, `expires_at` (at most 30 days after `issued_at`), and `signature` (ML-DSA-65 over canonical v1 bytes). |
+| `delegation_floor` | `u64?` | Owner-signed minimum `granted_at_revision` that a non-member accepts for delegations of this `(group_id, owner_agent_id)`. Must be `> 0` and `<= revision`, and is valid only on owner-signed cards verified under the v3 card signature domain. Receivers persist floors monotonically in `delegation-floors.json`. |
+
+When `POST /groups/cards/import` refuses a card on authority, delegation, or
+revision grounds, it answers `409 Conflict`:
+
+```json
+{
+  "ok": false,
+  "error": "card is not signed by an authority of the group already known to this node",
+  "detail": "delegation_floored",
+  "hint": "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin"
+}
+```
+
+| `detail` | Meaning |
+|---|---|
+| `authority_unknown` | The signer is not a known authority for the cached card or active floor, and no delegation was supplied. |
+| `delegation_invalid` | The attached `delegation` failed structural, owner/group/delegate binding, policy-axis (`OwnerCertified`), time-sanity, revocation, or signature verification. |
+| `delegation_expired` | The attached `delegation` is past `expires_at`. |
+| `delegation_floored` | `delegation.granted_at_revision` is below the receiver's effective `delegation_floor` (or the floor register is in fail-closed recovery mode after a corrupt file). |
+| `revision_step` | The card's `revision` jumps by more than `MAX_CARD_REVISION_STEP` over the cached card. |
+| `revision_ceiling` | The card uses the reserved revision `u64::MAX`. |
+
 #### Retained commit history (issue #111)
 
 `GET /groups/:id/state` exposes only the chain **head**. To answer
