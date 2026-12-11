@@ -72,7 +72,7 @@ pub async fn send(
         body["deliver_until_ms"] = serde_json::json!(deliver_until_ms);
     }
     let resp = client.post("/direct/send", &body).await?;
-    if verbose || matches!(client.format(), crate::cli::OutputFormat::Json) {
+    if full_output(client, verbose) {
         print_value(client.format(), &resp);
     } else {
         println!(
@@ -81,6 +81,13 @@ pub async fn send(
         );
     }
     Ok(())
+}
+
+/// Whether a command prints the daemon's whole response instead of its short
+/// text summary: `--verbose`, `--json`, or `--dump-request` (which answers a
+/// synthetic `{"ok": true}` without a daemon, so there is nothing to sum up).
+pub(super) fn full_output(client: &DaemonClient, verbose: bool) -> bool {
+    verbose || client.dumping_requests() || matches!(client.format(), OutputFormat::Json)
 }
 
 /// What happened to a successful `POST /direct/send`: the `ok:` line that
@@ -128,10 +135,20 @@ fn send_outcome_line(
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let how = format!("path {path}, {retries} retries");
-    if durable {
-        format!("delivered: the recipient acknowledged it ({how}){receipt}")
-    } else {
-        format!("sent: no delivery ACK was requested (--no-durable-ack), so delivery is unconfirmed ({how})")
+    // The daemon's `path` decides. Only the gossip inbox carries the
+    // application ACK of a durable send; raw QUIC returns a transport
+    // receipt, never an application ACK (`send_direct_with_config` in
+    // src/lib.rs). The CLI's own durable flag can only withhold the claim.
+    match path {
+        "gossip_inbox" if durable => {
+            format!("delivered: the recipient acknowledged it ({how}){receipt}")
+        }
+        "loopback" => format!("delivered locally: the recipient is this daemon ({how}){receipt}"),
+        _ if !durable => format!(
+            "sent: no delivery ACK was requested (--no-durable-ack), so delivery is unconfirmed \
+             ({how}){receipt}"
+        ),
+        _ => format!("sent: delivery is not confirmed ({how}){receipt}"),
     }
 }
 
@@ -245,12 +262,12 @@ mod tests {
 
     #[test]
     fn durable_send_with_logical_id_prints_the_receipt_command() {
-        let resp = serde_json::json!({"ok": true, "path": "raw_quic_acked", "retries_used": 1});
+        let resp = serde_json::json!({"ok": true, "path": "gossip_inbox", "retries_used": 1});
         assert_eq!(
             send_outcome(&resp, PEER, Some("order-42"), true),
             format!(
                 "ok: true\n\
-                 delivered: the recipient acknowledged it (path raw_quic_acked, 1 retries)\n\
+                 delivered: the recipient acknowledged it (path gossip_inbox, 1 retries)\n\
                  check with: x0x direct receipt order-42 {PEER}"
             )
         );
@@ -285,6 +302,70 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("delivered"), "{out}");
+    }
+
+    /// Review on #2398: raw QUIC returns a transport receipt, never an
+    /// application ACK, so these paths must not claim delivery even when the
+    /// CLI asked for a durable send.
+    #[test]
+    fn raw_quic_paths_do_not_claim_delivery() {
+        for path in [
+            "raw_quic_acked",
+            "raw_quic",
+            "relayed",
+            "unknown_future_path",
+        ] {
+            let resp = serde_json::json!({"ok": true, "path": path, "retries_used": 0});
+            let out = send_outcome(&resp, PEER, None, true);
+            assert!(!out.contains("delivered"), "{path}: {out}");
+            assert!(
+                out.ends_with(&format!(
+                    "sent: delivery is not confirmed (path {path}, 0 retries)"
+                )),
+                "{path}: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_is_local_delivery_not_a_recipient_ack() {
+        let resp = serde_json::json!({"ok": true, "path": "loopback", "retries_used": 0});
+        let out = send_outcome(&resp, PEER, None, true);
+        assert!(!out.contains("delivered:"), "{out}");
+        assert!(!out.contains("recipient acknowledged"), "{out}");
+        assert_eq!(
+            out,
+            "ok: true\ndelivered locally: the recipient is this daemon (path loopback, 0 retries)"
+        );
+    }
+
+    #[test]
+    fn gossip_inbox_without_a_durable_ack_is_unconfirmed() {
+        let resp = serde_json::json!({"ok": true, "path": "gossip_inbox", "retries_used": 0});
+        let out = send_outcome(&resp, PEER, None, false);
+        assert!(!out.contains("delivered"), "{out}");
+        assert!(out.contains("--no-durable-ack"), "{out}");
+    }
+
+    /// `--dump-request` prints the request and a synthetic `{"ok": true}`;
+    /// the short summary must not invent an outcome for it.
+    #[tokio::test]
+    async fn dump_request_skips_the_summary() {
+        let text = || DaemonClient::new(None, Some("http://127.0.0.1:9"), OutputFormat::Text);
+        assert!(
+            !full_output(&text().unwrap(), false),
+            "plain text mode is short"
+        );
+        assert!(full_output(&text().unwrap(), true), "--verbose");
+        let dumping = text().unwrap().dump_requests(true);
+        assert!(full_output(&dumping, false), "--dump-request");
+        let json = DaemonClient::new(None, Some("http://127.0.0.1:9"), OutputFormat::Json).unwrap();
+        assert!(full_output(&json, false), "--json");
+        send(
+            &dumping, PEER, "hello", None, None, None, false, false, true, None, None, false,
+        )
+        .await
+        .expect("dump-request send needs no daemon");
     }
 
     /// SKILL.md: "`ok: true` means the recipient daemon durably committed the

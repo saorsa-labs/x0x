@@ -145,7 +145,7 @@ pub async fn card(
     }
     let resp = client.get_query("/agent/card", &query).await?;
 
-    if verbose || matches!(client.format(), crate::cli::OutputFormat::Json) {
+    if super::direct::full_output(client, verbose) {
         if let Some(link) = resp.get("link").and_then(|v| v.as_str()) {
             eprintln!("\nYour shareable identity card:\n");
             eprintln!("  {link}\n");
