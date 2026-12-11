@@ -16,7 +16,7 @@ import { dirname, join } from 'node:path';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const GUI_HTML = readFileSync(
-  process.env.X0X_GUI_HTML_PATH || join(HERE, '..', 'src', 'gui', 'x0x-gui.html'),
+  process.env.X0X_GUI_HTML_PATH || join(HERE, '..', 'crates', 'x0x-gui', 'assets', 'x0x-gui.html'),
   'utf8',
 );
 
