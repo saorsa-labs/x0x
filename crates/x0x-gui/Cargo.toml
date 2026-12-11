@@ -11,7 +11,7 @@ documentation = "https://docs.rs/x0x-gui"
 authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 
 [dependencies]
-x0x-api = { path = "../x0x-api", version = "=0.62.1" }
+x0x-api = { path = "../x0x-api", version = "=0.63.0" }
 
 [dev-dependencies]
 serde_json = "1.0.157"
