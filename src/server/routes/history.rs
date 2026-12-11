@@ -396,6 +396,50 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
     json
 }
 
+/// #2454: delivery states of the rows in a page, by `msg_id`.
+type DeliveryStates = std::collections::HashMap<[u8; 32], x0x::history::DmDeliveryState>;
+
+/// #2454: is `record` a locally-sent DM, the only row with a delivery state?
+fn is_local_dm_send(record: &x0x::history::HistoryRecord) -> bool {
+    matches!(record.scope, Scope::Dm(_))
+        && record.direction == x0x::history::Direction::Outbound
+        && record.provenance == x0x::history::Provenance::LocalSend
+}
+
+/// #2454: the delivery states of the locally-sent DM rows in `rows`.
+/// Blocking.
+fn delivery_states(
+    store: &Store,
+    rows: &[StoredRecord],
+) -> x0x::error::HistoryResult<DeliveryStates> {
+    let msg_ids: Vec<[u8; 32]> = rows
+        .iter()
+        .filter(|row| is_local_dm_send(&row.record))
+        .map(|row| row.record.msg_id)
+        .collect();
+    if msg_ids.is_empty() {
+        return Ok(DeliveryStates::new());
+    }
+    store.dm_delivery_states(&msg_ids)
+}
+
+/// [`row_json`] plus `delivery_state` on a locally-sent DM row: the state
+/// name, or `null` when none is recorded. Every other row is unchanged.
+fn row_json_with_delivery(
+    row: &StoredRecord,
+    marker: Option<&x0x::groups::ForkQuarantine>,
+    states: &DeliveryStates,
+) -> serde_json::Value {
+    let mut json = row_json(row, marker);
+    if is_local_dm_send(&row.record) {
+        if let Some(obj) = json.as_object_mut() {
+            let state = states.get(&row.record.msg_id).map(|state| state.as_str());
+            obj.insert("delivery_state".to_string(), serde_json::json!(state));
+        }
+    }
+    json
+}
+
 /// ADR-0066 R3 (tag-and-retain): was this row ingested while the node held
 /// the fork-quarantine marker for its group?
 ///
@@ -749,8 +793,14 @@ pub(in crate::server) async fn history_list(
     }
     let store = Arc::clone(history.store());
     let q = query_from(&params, Some(scope.clone()));
-    match tokio::task::spawn_blocking(move || store.query(&q)).await {
-        Ok(Ok(rows)) => {
+    match tokio::task::spawn_blocking(move || {
+        let rows = store.query(&q)?;
+        let states = delivery_states(&store, &rows)?;
+        Ok::<_, x0x::error::HistoryError>((rows, states))
+    })
+    .await
+    {
+        Ok(Ok((rows, states))) => {
             let next_before_id = rows.last().map(|r| r.id);
             // ADR-0066 §3a (row 13): serve, annotate, never refuse. The
             // annotation comes from the REQUESTED scope, not from the rows,
@@ -767,7 +817,9 @@ pub(in crate::server) async fn history_list(
             let rows = visible_history_rows(&state, rows).await;
             let items: Vec<_> = rows
                 .iter()
-                .map(|row| row_json(row, marker_for(&markers, &row.record.scope)))
+                .map(|row| {
+                    row_json_with_delivery(row, marker_for(&markers, &row.record.scope), &states)
+                })
                 .collect();
             (
                 StatusCode::OK,
@@ -839,12 +891,14 @@ pub(in crate::server) async fn history_message(
 
     let store = Arc::clone(history.store());
     let lookup = tokio::task::spawn_blocking(move || {
-        resolve_history_message(&store, msg_id, &requested_hex, scope)
+        let row = resolve_history_message(&store, msg_id, &requested_hex, scope)?;
+        let states = delivery_states(&store, row.as_slice()).map_err(|e| e.to_string())?;
+        Ok::<_, String>(row.map(|row| (row, states)))
     })
     .await;
 
     match lookup {
-        Ok(Ok(Some(row))) => {
+        Ok(Ok(Some((row, states)))) => {
             // #1229: a refused author is hidden. The response matches a
             // missing row so the lookup does not reveal the stored body.
             if crate::server::delivery_gate::history_record_delivery_refused(&state, &row.record)
@@ -864,7 +918,8 @@ pub(in crate::server) async fn history_message(
                 markers_for_scopes(&state, std::iter::once(&row.record.scope)).await,
             )
             .await;
-            let record = row_json(&row, marker_for(&markers, &row.record.scope));
+            let record =
+                row_json_with_delivery(&row, marker_for(&markers, &row.record.scope), &states);
             (
                 StatusCode::OK,
                 Json(annotate(
@@ -974,8 +1029,14 @@ pub(in crate::server) async fn history_search(
     };
     let store = Arc::clone(history.store());
     let q = query_from(&params, scope.clone());
-    match tokio::task::spawn_blocking(move || store.search(&needle, &q)).await {
-        Ok(Ok(rows)) => {
+    match tokio::task::spawn_blocking(move || {
+        let rows = store.search(&needle, &q)?;
+        let states = delivery_states(&store, &rows)?;
+        Ok::<_, x0x::error::HistoryError>((rows, states))
+    })
+    .await
+    {
+        Ok(Ok((rows, states))) => {
             let next_before_id = rows.last().map(|r| r.id);
             // ADR-0066 §3a (row 13). A cross-scope search (no `scope=`)
             // can span several quarantined groups at once, which is why
@@ -995,7 +1056,9 @@ pub(in crate::server) async fn history_search(
             let rows = visible_history_rows(&state, rows).await;
             let items: Vec<_> = rows
                 .iter()
-                .map(|row| row_json(row, marker_for(&markers, &row.record.scope)))
+                .map(|row| {
+                    row_json_with_delivery(row, marker_for(&markers, &row.record.scope), &states)
+                })
                 .collect();
             (
                 StatusCode::OK,
@@ -1619,6 +1682,81 @@ mod tests {
         assert!(dm_json["rider_provenance"].is_null());
     }
 
+    /// #2454: a locally-sent DM row carries `delivery_state` (its state, or
+    /// `null` when none is recorded); an inbound row is byte-identical.
+    #[test]
+    fn delivery_state_is_on_sent_dm_rows_only() {
+        let dir = tempfile::tempdir().expect("temporary history directory");
+        let store = Store::open(&dir.path().join("history.db")).expect("open history store");
+        let request_id = [0x24; 16];
+        let sent = StoredRecord {
+            id: 1,
+            record: HistoryRecord {
+                msg_id: HistoryRecord::compute_local_send_msg_id(&request_id, b"sent"),
+                scope: Scope::Dm("dd".repeat(32)),
+                author_agent: Some("cc".repeat(32)),
+                author_machine: None,
+                author_pubkey: None,
+                sent_at_ms: 101,
+                seen_at_ms: 101,
+                direction: Direction::Outbound,
+                content_type: "text/plain".to_string(),
+                payload: b"sent".to_vec(),
+                signed_artifact: None,
+                signature: None,
+                sig_context: None,
+                provenance: Provenance::LocalSend,
+                replace_key: None,
+                thread_root: None,
+                thread_parent: None,
+                ingress_sender_agent: None,
+                logical_request_id: None,
+            },
+        };
+        let received = StoredRecord {
+            id: 2,
+            record: HistoryRecord {
+                msg_id: HistoryRecord::compute_msg_id(None, b"received"),
+                direction: Direction::Inbound,
+                provenance: Provenance::VerifiedEnvelope,
+                payload: b"received".to_vec(),
+                ..sent.record.clone()
+            },
+        };
+        let rows = [sent.clone(), received.clone()];
+
+        let none = delivery_states(&store, &rows).expect("states");
+        let json = row_json_with_delivery(&sent, None, &none);
+        assert!(json["delivery_state"].is_null());
+        assert!(json
+            .as_object()
+            .expect("object")
+            .contains_key("delivery_state"));
+
+        store
+            .insert_outbound_dm(
+                &sent.record,
+                request_id,
+                x0x::history::OutboundDmWrite::Attempt,
+            )
+            .expect("insert");
+        store
+            .advance_dm_delivery(request_id, None, x0x::history::DmDeliveryState::AckUnknown)
+            .expect("advance");
+        let states = delivery_states(&store, &rows).expect("states");
+        assert_eq!(
+            row_json_with_delivery(&sent, None, &states)["delivery_state"],
+            "ack_unknown"
+        );
+        let inbound = row_json_with_delivery(&received, None, &states);
+        assert_eq!(
+            serde_json::to_vec(&inbound).expect("json"),
+            serde_json::to_vec(&row_json(&received, None)).expect("json"),
+            "an inbound row is unchanged"
+        );
+        assert!(inbound.get("delivery_state").is_none());
+    }
+
     #[test]
     fn canonical_resolver_uses_index_past_legacy_scan_budget() {
         let dir = tempfile::tempdir().expect("temporary history directory");
@@ -2039,6 +2177,7 @@ mod discovery_auth_tests {
     fn history_router(state: Arc<AppState>) -> axum::Router {
         axum::Router::new()
             .route("/history", get(history_list))
+            .route("/history/message/:msg_id", get(history_message))
             .route("/history/scopes", get(history_scopes))
             .route("/history/search", get(history_search))
             .layer(axum::middleware::from_fn_with_state(
@@ -2211,6 +2350,67 @@ mod discovery_auth_tests {
         assert_eq!(status, StatusCode::OK, "{json}");
         assert_eq!(json["count"], 1, "scoped search still filters: {json}");
         assert_eq!(json["records"][0]["scope"], "dm:peer-a");
+        Ok(())
+    }
+
+    /// WHY (#2454 review F): `delivery_state` reaches the JSON of every
+    /// route that returns DM rows: a sent row carries its state, a received
+    /// row carries none.
+    #[tokio::test]
+    async fn delivery_state_reaches_list_message_and_search_json() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = history_state(dir.path()).await?;
+        let store = state.agent.history().expect("history enabled").store();
+        let scope = Scope::Dm("peer-d".into());
+        let request_id = [0x2d; 16];
+        let sent = HistoryRecord {
+            msg_id: HistoryRecord::compute_local_send_msg_id(&request_id, b"needle sent"),
+            direction: Direction::Outbound,
+            provenance: Provenance::LocalSend,
+            ..text_row(scope.clone(), "needle sent", 1_000)
+        };
+        let received = text_row(scope, "needle received", 2_000);
+        store.insert_outbound_dm(&sent, request_id, x0x::history::OutboundDmWrite::Attempt)?;
+        store.advance_dm_delivery(request_id, None, x0x::history::DmDeliveryState::AckUnknown)?;
+        store.insert(&received)?;
+        let app = history_router(Arc::clone(&state));
+        let state_of = |records: &serde_json::Value, msg_id: &[u8; 32]| {
+            records
+                .as_array()
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| row["msg_id"] == hex::encode(msg_id))
+                        .cloned()
+                })
+                .map(|row| row.get("delivery_state").cloned())
+        };
+
+        for path in [
+            "/history?scope=dm:peer-d",
+            "/history/search?scope=dm:peer-d&q=needle",
+        ] {
+            let (status, json) = get_as(&app, path, DURABLE).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {json}");
+            assert_eq!(
+                state_of(&json["records"], &sent.msg_id),
+                Some(Some(serde_json::json!("ack_unknown"))),
+                "{path}: {json}"
+            );
+            let inbound = state_of(&json["records"], &received.msg_id);
+            assert!(
+                matches!(inbound, Some(None) | Some(Some(serde_json::Value::Null))),
+                "{path}: a received row has no state: {json}"
+            );
+        }
+
+        let path = format!("/history/message/{}", hex::encode(sent.msg_id));
+        let (status, json) = get_as(&app, &path, DURABLE).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert_eq!(json["record"]["delivery_state"], "ack_unknown", "{json}");
+        let path = format!("/history/message/{}", hex::encode(received.msg_id));
+        let (status, json) = get_as(&app, &path, DURABLE).await;
+        assert_eq!(status, StatusCode::OK, "{json}");
+        assert!(json["record"].get("delivery_state").is_none(), "{json}");
         Ok(())
     }
 

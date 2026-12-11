@@ -17,7 +17,9 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::error::{HistoryError, HistoryResult};
 
 use super::policy::{CompiledTopicRule, HistoryPolicy, RetainedClass};
-use super::record::{Direction, HistoryRecord, Provenance, Scope};
+use super::record::{
+    Direction, DmDeliveryState, HistoryRecord, OutboundDmInsert, OutboundDmWrite, Provenance, Scope,
+};
 use super::trim::{RetainDeleted, RetainError, RetainReport, RetainState, RetainStop, TrimBudget};
 
 /// Current schema version (forward-only migrations).
@@ -396,6 +398,9 @@ pub struct Store {
     /// Claimed inside a pass (passes are serialised); the warning itself is
     /// emitted after the pass has released its locks.
     skipped_scope_limits_logged: AtomicBool,
+    /// #2454: [`DM_DELIVERY_SCHEMA`] is known to exist, so a send skips
+    /// the DDL.
+    dm_delivery_ready: AtomicBool,
     /// The database's text encoding (`PRAGMA encoding`: `UTF-8`, `UTF-16le`
     /// or `UTF-16be`), read once at open. It is fixed when the file is
     /// created; x0x creates UTF-8 files, but `open` also accepts an
@@ -775,6 +780,7 @@ impl Store {
             unsettled_passes: AtomicU32::new(0),
             skipped_scope_limits: AtomicU64::new(0),
             skipped_scope_limits_logged: AtomicBool::new(false),
+            dm_delivery_ready: AtomicBool::new(false),
             text_encoding,
             skipped_topic_rules: AtomicU64::new(0),
             skipped_topic_rules_logged: AtomicBool::new(false),
@@ -826,60 +832,7 @@ impl Store {
         let tx = guard
             .transaction()
             .map_err(|e| HistoryError::Database(format!("begin failed: {e}")))?;
-
-        let msg_id: &[u8] = &record.msg_id;
-        let dup: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM history WHERE msg_id = ?1",
-                rusqlite::params![msg_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if dup.is_some() {
-            tx.commit()?;
-            return Ok(InsertOutcome::Duplicate);
-        }
-
-        let outcome = if let Some(key) = &record.replace_key {
-            let prev: Option<(i64, i64, Vec<u8>)> = tx
-                .query_row(
-                    "SELECT id, sent_at_ms, msg_id FROM history WHERE replace_key = ?1",
-                    rusqlite::params![key],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            match prev {
-                // Stored wins if strictly newer, or equal-timestamp with a
-                // lower msg_id (lowest-id tie-break, donor semantics).
-                Some((_, prev_sent, prev_msg))
-                    if prev_sent > record.sent_at_ms
-                        || (prev_sent == record.sent_at_ms
-                            && prev_msg.as_slice() < record.msg_id.as_slice()) =>
-                {
-                    InsertOutcome::StaleRejected
-                }
-                Some((prev_id, _, prev_msg)) => {
-                    tx.execute(
-                        "DELETE FROM history_canonical_ids WHERE history_msg_id = ?1",
-                        rusqlite::params![prev_msg],
-                    )?;
-                    tx.execute(
-                        "DELETE FROM history WHERE id = ?1",
-                        rusqlite::params![prev_id],
-                    )?;
-                    insert_row(&tx, record)?;
-                    InsertOutcome::Replaced
-                }
-                None => {
-                    insert_row(&tx, record)?;
-                    InsertOutcome::Inserted
-                }
-            }
-        } else {
-            insert_row(&tx, record)?;
-            InsertOutcome::Inserted
-        };
-
+        let outcome = insert_in_tx(&tx, record)?;
         tx.commit()
             .map_err(|e| HistoryError::Database(format!("commit failed: {e}")))?;
         Ok(outcome)
@@ -959,6 +912,171 @@ impl Store {
         let params = vec![rusqlite::types::Value::from(msg_id.to_vec())];
         let guard = lock_conn(&self.conn)?;
         Ok(collect_rows(&guard, sql, params)?.into_iter().next())
+    }
+
+    /// Insert a locally-sent DM row and its state under `request_id` in one
+    /// transaction (#2454). A retry of the same logical send keeps its one
+    /// row, and `write` decides its state ([`DmDeliveryState::on_write`]).
+    /// When another row (other bytes) already holds `request_id`, the send
+    /// is a conflicting reuse of a logical id: nothing is written and the
+    /// other row is not touched.
+    ///
+    /// A crash after the commit but before the outcome is mirrored leaves
+    /// the state `pending`. Readers treat every state as a mirror, and a
+    /// row without one as unknown.
+    pub(crate) fn insert_outbound_dm(
+        &self,
+        record: &HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) -> HistoryResult<OutboundDmInsert> {
+        record.validate()?;
+        let mut guard = lock_conn(&self.conn)?;
+        let tx = guard.transaction()?;
+        let created_schema = !self.dm_delivery_ready.load(Ordering::Acquire);
+        if created_schema {
+            tx.execute_batch(DM_DELIVERY_SCHEMA)?;
+        }
+        let msg_id: &[u8] = &record.msg_id;
+        let other_owner: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT history_msg_id FROM history_dm_delivery \
+                 WHERE request_id = ?1 AND history_msg_id != ?2 LIMIT 1",
+                rusqlite::params![&request_id[..], msg_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let result = if other_owner.is_some() {
+            OutboundDmInsert::Conflict
+        } else {
+            let created = match insert_in_tx(&tx, record)? {
+                InsertOutcome::Inserted | InsertOutcome::Replaced => true,
+                InsertOutcome::Duplicate | InsertOutcome::StaleRejected => false,
+            };
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT state FROM history_dm_delivery WHERE history_msg_id = ?1",
+                    rusqlite::params![msg_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let current = current.as_deref().map(DmDeliveryState::parse);
+            // A state a newer build wrote is left as it is.
+            if current != Some(None) {
+                let current = current.flatten();
+                let state = DmDeliveryState::on_write(current, write);
+                if current != Some(state) {
+                    tx.execute(
+                        "INSERT INTO history_dm_delivery \
+                         (history_msg_id, request_id, state, updated_at_ms) \
+                         VALUES (?1, ?2, ?3, ?4) \
+                         ON CONFLICT(history_msg_id) DO UPDATE SET \
+                         request_id = excluded.request_id, state = excluded.state, \
+                         updated_at_ms = excluded.updated_at_ms",
+                        rusqlite::params![msg_id, &request_id[..], state.as_str(), now_ms()],
+                    )?;
+                }
+            }
+            if created {
+                OutboundDmInsert::Created
+            } else {
+                OutboundDmInsert::Existing
+            }
+        };
+        tx.commit()?;
+        if created_schema {
+            self.dm_delivery_ready.store(true, Ordering::Release);
+        }
+        Ok(result)
+    }
+
+    /// Remove the locally-sent DM row `msg_id` and its state (#2454): the
+    /// queue refused the send the row was written for.
+    pub(crate) fn remove_outbound_dm(&self, msg_id: [u8; 32]) -> HistoryResult<usize> {
+        let guard = lock_conn(&self.conn)?;
+        Ok(guard.execute(
+            "DELETE FROM history WHERE msg_id = ?1 AND direction = ?2 AND provenance = ?3",
+            rusqlite::params![
+                &msg_id[..],
+                Direction::Outbound.as_i64(),
+                Provenance::LocalSend.as_i64()
+            ],
+        )?)
+    }
+
+    fn dm_delivery_table_exists(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        if self.dm_delivery_ready.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        dm_delivery_table_exists(conn)
+    }
+
+    /// Apply `next` to the locally-sent DM rows sent under `request_id`, as
+    /// [`DmDeliveryState::advance`] allows (#2454). With `only`, just that
+    /// row. Returns the rows changed. A request with no row (a non-durable
+    /// payload, an `ephemeral` DM policy, an older row) changes nothing.
+    pub(crate) fn advance_dm_delivery(
+        &self,
+        request_id: [u8; 16],
+        only: Option<[u8; 32]>,
+        next: DmDeliveryState,
+    ) -> HistoryResult<usize> {
+        let mut guard = lock_conn(&self.conn)?;
+        if !self.dm_delivery_table_exists(&guard)? {
+            return Ok(0);
+        }
+        let tx = guard.transaction()?;
+        let rows: Vec<(Vec<u8>, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT history_msg_id, state FROM history_dm_delivery WHERE request_id = ?1",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![&request_id[..]], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
+        let mut changed = 0;
+        for (msg_id, current) in rows {
+            if only.is_some_and(|only| only[..] != msg_id[..]) {
+                continue;
+            }
+            let Some(state) = DmDeliveryState::parse(&current)
+                .and_then(|current| DmDeliveryState::advance(current, next))
+            else {
+                continue;
+            };
+            changed += tx.execute(
+                "UPDATE history_dm_delivery SET state = ?1, updated_at_ms = ?2 \
+                 WHERE history_msg_id = ?3",
+                rusqlite::params![state.as_str(), now_ms(), msg_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// The recorded delivery state of each of `msg_ids` that has one
+    /// (#2454). A state this build does not know is left out.
+    pub(crate) fn dm_delivery_states(
+        &self,
+        msg_ids: &[[u8; 32]],
+    ) -> HistoryResult<std::collections::HashMap<[u8; 32], DmDeliveryState>> {
+        let guard = lock_conn(&self.conn)?;
+        let mut states = std::collections::HashMap::new();
+        if !self.dm_delivery_table_exists(&guard)? {
+            return Ok(states);
+        }
+        let mut stmt = guard
+            .prepare_cached("SELECT state FROM history_dm_delivery WHERE history_msg_id = ?1")?;
+        for msg_id in msg_ids {
+            let state: Option<String> = stmt
+                .query_row(rusqlite::params![&msg_id[..]], |r| r.get(0))
+                .optional()?;
+            if let Some(state) = state.as_deref().and_then(DmDeliveryState::parse) {
+                states.insert(*msg_id, state);
+            }
+        }
+        Ok(states)
     }
 
     /// Point lookup of a canonical ADR-0029 group-message id.
@@ -3771,6 +3889,62 @@ fn row_to_record(r: &rusqlite::Row<'_>) -> RowResult {
     Ok((id, record))
 }
 
+fn insert_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    record: &HistoryRecord,
+) -> HistoryResult<InsertOutcome> {
+    let msg_id: &[u8] = &record.msg_id;
+    let dup: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM history WHERE msg_id = ?1",
+            rusqlite::params![msg_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if dup.is_some() {
+        return Ok(InsertOutcome::Duplicate);
+    }
+
+    let Some(key) = &record.replace_key else {
+        insert_row(tx, record)?;
+        return Ok(InsertOutcome::Inserted);
+    };
+    let prev: Option<(i64, i64, Vec<u8>)> = tx
+        .query_row(
+            "SELECT id, sent_at_ms, msg_id FROM history WHERE replace_key = ?1",
+            rusqlite::params![key],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match prev {
+        // Stored wins if strictly newer, or equal-timestamp with a
+        // lower msg_id (lowest-id tie-break, donor semantics).
+        Some((_, prev_sent, prev_msg))
+            if prev_sent > record.sent_at_ms
+                || (prev_sent == record.sent_at_ms
+                    && prev_msg.as_slice() < record.msg_id.as_slice()) =>
+        {
+            InsertOutcome::StaleRejected
+        }
+        Some((prev_id, _, prev_msg)) => {
+            tx.execute(
+                "DELETE FROM history_canonical_ids WHERE history_msg_id = ?1",
+                rusqlite::params![prev_msg],
+            )?;
+            tx.execute(
+                "DELETE FROM history WHERE id = ?1",
+                rusqlite::params![prev_id],
+            )?;
+            insert_row(tx, record)?;
+            InsertOutcome::Replaced
+        }
+        None => {
+            insert_row(tx, record)?;
+            InsertOutcome::Inserted
+        }
+    })
+}
+
 fn insert_row(tx: &rusqlite::Transaction<'_>, record: &HistoryRecord) -> HistoryResult<()> {
     let payload_text = searchable_payload_text(&record.content_type, &record.payload);
     let msg_id: &[u8] = &record.msg_id;
@@ -3826,6 +4000,40 @@ fn insert_row(tx: &rusqlite::Transaction<'_>, record: &HistoryRecord) -> History
         .map_err(|e| HistoryError::Database(format!("canonical index insert failed: {e}")))?;
     }
     Ok(())
+}
+
+/// The #2454 delivery-state side table: the state of each locally-sent DM
+/// row, keyed by the row's `msg_id`, with the wire request id so an ACK or
+/// an outbox outcome finds its row.
+///
+/// The first outbound DM write creates it, not the open, so a store that
+/// never sends a DM keeps the released schema and byte budget. It stays
+/// outside the versioned chain for the reason [`ensure_indexes`] gives:
+/// `SCHEMA_VERSION` stays 4, an older binary opens the database and ignores
+/// the table, and `history_dm_delivery_ad` removes a state with its row for
+/// every writer. A row without a state (older rows, inbound rows, rows an
+/// older binary wrote) reads as unknown. Unlike the projections it is not
+/// rebuildable: the receipt ledger and outbox it mirrors keep outcomes for
+/// a bounded time.
+const DM_DELIVERY_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS history_dm_delivery ( \
+       history_msg_id BLOB NOT NULL PRIMARY KEY, \
+       request_id BLOB NOT NULL, \
+       state TEXT NOT NULL, \
+       updated_at_ms INTEGER NOT NULL \
+     ); \
+     CREATE INDEX IF NOT EXISTS idx_history_dm_delivery_request \
+     ON history_dm_delivery(request_id); \
+     CREATE TRIGGER IF NOT EXISTS history_dm_delivery_ad AFTER DELETE ON history BEGIN \
+       DELETE FROM history_dm_delivery WHERE history_msg_id = old.msg_id; \
+     END;";
+
+fn dm_delivery_table_exists(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'history_dm_delivery')",
+        [],
+        |r| r.get(0),
+    )
 }
 
 /// Indexes and derived projections created idempotently at every open rather
