@@ -480,10 +480,7 @@ async fn maybe_record_floor_from_card(
         let floors = state.delegation_floors.read().await;
         (floors.clone(), floors.mutation_gen())
     };
-    match floors_snapshot
-        .save_to(&state.delegation_floors_path)
-        .await
-    {
+    match floors_snapshot.save_to(&state.delegation_floors_path).await {
         Ok(()) => {
             *persisted_gen = (*persisted_gen).max(snap_gen);
         }
@@ -24436,7 +24433,10 @@ pub(in crate::server) async fn create_named_group(
                         let stable_group_id = info.stable_group_id().to_string();
                         cache_local_group_cards_with_trust(
                             state.as_ref(),
-                            vec![(group_id_hex.clone(), card.clone()), (stable_group_id, card)],
+                            vec![
+                                (group_id_hex.clone(), card.clone()),
+                                (stable_group_id, card),
+                            ],
                             now_millis_u64(),
                         )
                         .await;
@@ -39372,12 +39372,8 @@ pub(in crate::server) async fn update_member_role(
                 minted_for_target = Some(del);
             }
         } else if was_admin && !is_now_admin {
-            remint_floor = record_admin_loss_delegation_floor(
-                &mut next,
-                &agent_id_hex,
-                &caller_hex,
-                now_ms,
-            );
+            remint_floor =
+                record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &caller_hex, now_ms);
         }
     }
     let metadata_topic = next.metadata_topic.clone();

@@ -1682,7 +1682,9 @@ impl GroupCard {
             }
             CachedCardTrust::Unproven | CachedCardTrust::Unsigned => {
                 if is_cached_owner {
-                    return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(self));
+                    return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(
+                        self,
+                    ));
                 }
                 if is_same_key {
                     if let Some(Ok(del)) =
@@ -3953,7 +3955,15 @@ mod tests {
         );
         assert_eq!(v_step.conflict_detail(), "revision_step");
 
-        let owner_max = card_for(&gid, &owner_hex, u64::MAX, TEST_NOW_MS + 1, &owner, None, None);
+        let owner_max = card_for(
+            &gid,
+            &owner_hex,
+            u64::MAX,
+            TEST_NOW_MS + 1,
+            &owner,
+            None,
+            None,
+        );
         let v_ceil = owner_max.replacement_verdict_with_delegation(
             Some(&owner_r2),
             Some(&CachedCardTrust::OwnerSigned),

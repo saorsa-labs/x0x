@@ -867,8 +867,10 @@ async fn owner_offline_delegation_auto_remint_and_owner_certified_excluded() -> 
 
     // OwnerCertified / Home group must never mint a card delegation.
     let owner_user = x0x::identity::UserKeypair::generate()?;
-    let owner_cert =
-        x0x::identity::AgentCertificate::issue(&owner_user, owner.agent.identity().agent_keypair())?;
+    let owner_cert = x0x::identity::AgentCertificate::issue(
+        &owner_user,
+        owner.agent.identity().agent_keypair(),
+    )?;
     let admin_a_cert = x0x::identity::AgentCertificate::issue(
         &owner_user,
         admin_a.agent.identity().agent_keypair(),
@@ -897,8 +899,9 @@ async fn owner_offline_delegation_auto_remint_and_owner_certified_excluded() -> 
         .set_member_certificate(&a_hex, admin_a_cert)
         .expect("bind admin_a cert");
     let now_ms = now_millis_u64();
-    let verdict =
-        home_info.owner_cert_verdict(&x0x::groups::owner_cert::OwnerCertEvidence::new(now_ms / 1000));
+    let verdict = home_info.owner_cert_verdict(&x0x::groups::owner_cert::OwnerCertEvidence::new(
+        now_ms / 1000,
+    ));
     home_info.seal_commit_with_owner_certs(
         owner.agent.identity().agent_keypair(),
         now_ms,
@@ -977,12 +980,9 @@ async fn owner_offline_delegation_ban_remove_and_self_leave_raise_floor_and_remi
     let c_hex = agent_hex(&survivor_c);
 
     // 1. Ban of an admin raises floor, preserves pre-remint watermark, drops admin, re-mints survivor.
-    let ban_gid = install_request_access_group(
-        &owner,
-        b"admin-ban-floor",
-        &[a_hex.clone(), c_hex.clone()],
-    )
-    .await;
+    let ban_gid =
+        install_request_access_group(&owner, b"admin-ban-floor", &[a_hex.clone(), c_hex.clone()])
+            .await;
     promote_admin_for_test(&owner, &ban_gid, &a_hex).await?;
     promote_admin_for_test(&owner, &ban_gid, &c_hex).await?;
     let (a_old_del, pre_ban_watermark) = {
@@ -1009,7 +1009,9 @@ async fn owner_offline_delegation_ban_remove_and_self_leave_raise_floor_and_remi
     let ban_floor = {
         let groups = owner.named_groups.read().await;
         let info = groups.get(&ban_gid).unwrap();
-        let floor = info.delegation_floor.expect("ban must set delegation_floor");
+        let floor = info
+            .delegation_floor
+            .expect("ban must set delegation_floor");
         assert_eq!(
             info.delegation_floor_until,
             Some(pre_ban_watermark),
@@ -1048,10 +1050,7 @@ async fn owner_offline_delegation_ban_remove_and_self_leave_raise_floor_and_remi
         let mut groups = owner.named_groups.write().await;
         let info = groups.get_mut(&remove_gid).unwrap();
         let c_kem_b64 = BASE64.encode(&survivor_c.agent_kem_keypair.public_bytes);
-        info.members_v2
-            .get_mut(&c_hex)
-            .unwrap()
-            .kem_public_key_b64 = Some(c_kem_b64);
+        info.members_v2.get_mut(&c_hex).unwrap().kem_public_key_b64 = Some(c_kem_b64);
     }
     assert_eq!(
         save_named_groups_checked(&owner).await?,
@@ -1107,10 +1106,7 @@ async fn owner_offline_delegation_ban_remove_and_self_leave_raise_floor_and_remi
     let (leave_info_snapshot, pre_leave_watermark) = {
         let groups = owner.named_groups.read().await;
         let info = groups.get(&leave_gid).unwrap();
-        (
-            info.clone(),
-            info.max_minted_delegation_expires_at.unwrap(),
-        )
+        (info.clone(), info.max_minted_delegation_expires_at.unwrap())
     };
     let mut leaver_next = leave_info_snapshot;
     leaver_next.roster_revision = leaver_next.roster_revision.saturating_add(1);
@@ -1259,7 +1255,11 @@ async fn owner_offline_delegation_floor_persists_across_restart_and_corrupt_file
     let corrupt_visitor =
         secure_endpoint_test_state_at(corrupt_dir.path(), Arc::clone(&visitor_agent)).await?;
     assert!(
-        corrupt_visitor.delegation_floors.read().await.is_fail_closed(),
+        corrupt_visitor
+            .delegation_floors
+            .read()
+            .await
+            .is_fail_closed(),
         "corrupt floor file must enter fail-closed mode"
     );
     let mut found_corrupt_backup = false;
@@ -1304,7 +1304,11 @@ async fn owner_offline_delegation_floor_persists_across_restart_and_corrupt_file
     drop(corrupt_visitor);
     let corrupt_visitor_2 =
         secure_endpoint_test_state_at(corrupt_dir.path(), Arc::clone(&visitor_agent)).await?;
-    assert!(corrupt_visitor_2.delegation_floors.read().await.is_fail_closed());
+    assert!(corrupt_visitor_2
+        .delegation_floors
+        .read()
+        .await
+        .is_fail_closed());
     let (status, body) = import_card_response(&corrupt_visitor_2, del_card.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"], "delegation_floored");
