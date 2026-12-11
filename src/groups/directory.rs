@@ -4315,15 +4315,7 @@ mod tests {
             CardReplacement::Refused(CardRefusal::Authority)
         );
 
-        let expired_del = CardDelegation::mint(
-            &owner,
-            &gid,
-            &admin_hex,
-            2,
-            1_000,
-            60_000,
-        )
-        .unwrap();
+        let expired_del = CardDelegation::mint(&owner, &gid, &admin_hex, 2, 1_000, 60_000).unwrap();
         let backdated_expired = card_for(
             &gid,
             &owner_hex,
@@ -4339,24 +4331,8 @@ mod tests {
         );
 
         let cached_admin = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &admin, None, None);
-        let del_admin2 = CardDelegation::mint(
-            &owner,
-            &gid,
-            &admin2_hex,
-            2,
-            1_000,
-            60_000,
-        )
-        .unwrap();
-        let admin2_card = card_for(
-            &gid,
-            &owner_hex,
-            3,
-            2_000,
-            &admin2,
-            Some(del_admin2),
-            None,
-        );
+        let del_admin2 = CardDelegation::mint(&owner, &gid, &admin2_hex, 2, 1_000, 60_000).unwrap();
+        let admin2_card = card_for(&gid, &owner_hex, 3, 2_000, &admin2, Some(del_admin2), None);
         assert_eq!(
             admin2_card.replacement_verdict(Some(&cached_admin), &empty_roster),
             CardReplacement::Refused(CardRefusal::Authority)
@@ -4672,7 +4648,9 @@ mod tests {
 
         let corrupt_dir = tempfile::tempdir().unwrap();
         let corrupt_path = corrupt_dir.path().join("delegation-floors.json");
-        tokio::fs::write(&corrupt_path, b"{truncated-json").await.unwrap();
+        tokio::fs::write(&corrupt_path, b"{truncated-json")
+            .await
+            .unwrap();
 
         let mut failed_closed = DelegationFloorRegister::load_from(&corrupt_path).await;
         assert!(failed_closed.is_fail_closed());
@@ -4702,8 +4680,7 @@ mod tests {
             Some(u64::MAX)
         );
 
-        let owner_reseed_card =
-            card_for(&gid1, &owner_hex, 9, TEST_NOW_MS, &owner, None, Some(9));
+        let owner_reseed_card = card_for(&gid1, &owner_hex, 9, TEST_NOW_MS, &owner, None, Some(9));
         assert!(failed_closed.record_from_verified_card(
             &owner_reseed_card,
             true,
