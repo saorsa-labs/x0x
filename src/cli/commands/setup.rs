@@ -1,0 +1,2552 @@
+//! `x0x setup` — take a fresh install to local agents that message each other.
+//!
+//! One run creates or confirms the owner key, starts or restarts the daemon
+//! so that it holds the key, enrols each installed agent CLI, adds its hook,
+//! and sends one test message between two agents. Each step first checks
+//! what is already in place, so a second run changes nothing.
+
+use std::ffi::OsString;
+use std::io::{IsTerminal, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
+use serde::Serialize;
+
+use crate::cli::commands::harness::{self, HookTarget};
+use crate::cli::commands::{daemon, user_id};
+use crate::cli::{DaemonClient, OutputFormat};
+use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
+use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
+use x0x_identity::profile::OwnerProfile;
+
+const RIDER_TTL_DAYS: u64 = 30;
+const INBOX_PAGE: usize = 100;
+const POLL: Duration = Duration::from_millis(200);
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(45);
+const DAEMON_STOP_TIMEOUT: Duration = Duration::from_secs(45);
+// systemd units from `x0x autostart` restart after 5 seconds and launchd
+// throttles a respawn to 10; the rest is start-up time.
+const RESPAWN_WAIT: Duration = Duration::from_secs(30);
+const UPTIME_SLACK_SECS: u64 = 3;
+
+/// What `x0x setup` was asked to do.
+#[derive(Debug, Clone, Default)]
+pub struct Options {
+    /// Answer yes to every question.
+    pub yes: bool,
+    /// Agents to connect. Empty means every agent CLI that is found.
+    pub agents: Vec<String>,
+    /// Leave the agents' config files alone.
+    pub no_hooks: bool,
+    /// Do not let the daemon start an agent in the background.
+    pub no_auto_wake: bool,
+    /// Do not send the test message.
+    pub no_test: bool,
+    /// Show the plan and change nothing.
+    pub dry_run: bool,
+}
+
+/// `x0x setup`.
+pub async fn run(
+    instance: Option<&str>,
+    api: Option<&str>,
+    format: OutputFormat,
+    options: &Options,
+) -> Result<()> {
+    let host = Host::detect(instance, api)?;
+    let mut daemon = LocalDaemon {
+        x0x: host.x0x_command(),
+        instance: instance.map(str::to_string),
+        api: api.map(str::to_string),
+        format,
+    };
+    let mut prompter = TerminalPrompter {
+        interactive: std::io::stdin().is_terminal(),
+    };
+    match format {
+        OutputFormat::Text => {
+            run_with(
+                &host,
+                options,
+                &mut daemon,
+                &mut prompter,
+                &mut std::io::stdout(),
+            )
+            .await?;
+        }
+        OutputFormat::Json => {
+            let report = run_with(
+                &host,
+                options,
+                &mut daemon,
+                &mut prompter,
+                &mut std::io::stderr(),
+            )
+            .await?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+    }
+    Ok(())
+}
+
+/// The computer setup runs on: where it reads and writes, and how long it
+/// waits.
+pub(crate) struct Host {
+    instance: Option<String>,
+    api: Option<String>,
+    user_key: PathBuf,
+    /// Holds the rider state of each enrolled agent.
+    data_dir: PathBuf,
+    /// Holds the agents' config files.
+    home: PathBuf,
+    path_var: Option<OsString>,
+    cwd: PathBuf,
+    exe: Option<PathBuf>,
+    owner_load_wait: Duration,
+    test_timeout: Duration,
+}
+
+impl Host {
+    fn detect(instance: Option<&str>, api: Option<&str>) -> Result<Self> {
+        let user_key = match instance {
+            Some(name) => user_id::instance_user_key_path(name)?,
+            None => user_id::default_user_key_path()?,
+        };
+        let home = dirs::home_dir().context("cannot determine home directory")?;
+        Ok(Self {
+            instance: instance.map(str::to_string),
+            api: api.map(str::to_string),
+            user_key,
+            data_dir: resolve_data_dir(instance)?,
+            home,
+            path_var: std::env::var_os("PATH"),
+            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            exe: std::env::current_exe().ok(),
+            owner_load_wait: Duration::from_secs(10),
+            test_timeout: Duration::from_secs(15),
+        })
+    }
+
+    fn on_path(&self, program: &str) -> Option<PathBuf> {
+        let path_var = self.path_var.as_ref()?;
+        which::which_in(program, Some(path_var), &self.cwd).ok()
+    }
+
+    /// Whether a hook reaches the daemon that setup talks to. A hook
+    /// command names no daemon, so it reaches the default one only.
+    fn hookable(&self) -> bool {
+        self.instance.is_none() && self.api.is_none()
+    }
+
+    /// How to write an `x0x` command that works in this person's shell and
+    /// acts on the files of this instance.
+    fn x0x_local_command(&self) -> String {
+        let mut command = match (&self.exe, self.on_path("x0x")) {
+            (Some(exe), None) => shell_word(&exe.to_string_lossy()),
+            _ => "x0x".to_string(),
+        };
+        if let Some(name) = &self.instance {
+            command.push_str(&format!(" --name {name}"));
+        }
+        command
+    }
+
+    /// As [`Self::x0x_local_command`], for a command that talks to the
+    /// daemon: it also reaches the daemon that setup talks to.
+    fn x0x_command(&self) -> String {
+        let mut command = self.x0x_local_command();
+        if let Some(api) = &self.api {
+            command.push_str(&format!(" --api {api}"));
+        }
+        command
+    }
+}
+
+fn shell_word(word: &str) -> String {
+    if word.chars().any(char::is_whitespace) {
+        format!("\"{word}\"")
+    } else {
+        word.to_string()
+    }
+}
+
+/// How setup reaches, starts and restarts the daemon.
+pub(crate) trait DaemonControl {
+    /// A client for the daemon as it runs now. A restart can move its port.
+    fn client(&self) -> Result<DaemonClient>;
+    /// Whether setup may start and stop this daemon.
+    fn managed(&self) -> bool;
+    async fn running(&self) -> bool;
+    /// Start the daemon and wait until it answers.
+    async fn start(&mut self) -> Result<()>;
+    /// Stop the daemon and wait until a new one answers.
+    async fn restart(&mut self) -> Result<()>;
+}
+
+struct LocalDaemon {
+    /// How hints spell an `x0x` command for this daemon.
+    x0x: String,
+    instance: Option<String>,
+    api: Option<String>,
+    format: OutputFormat,
+}
+
+impl LocalDaemon {
+    async fn answers_within(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if self.running().await {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Start `x0xd` and wait until the daemon answers. `Ok(false)` means
+    /// that this `x0xd` exited first.
+    async fn spawn_and_wait(&self, deadline: Instant) -> Result<bool> {
+        let mut child = daemon::spawn_background(self.instance.as_deref(), None)?;
+        loop {
+            if self.running().await {
+                return Ok(true);
+            }
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Ok(false);
+            }
+            if Instant::now() >= deadline {
+                return Err(self.not_back("the daemon was started but does not answer."));
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    fn not_back(&self, what: &str) -> anyhow::Error {
+        let x0x = &self.x0x;
+        anyhow::anyhow!(
+            "{what} Read x0xd.log in the daemon's data directory, start the daemon with \
+             `{x0x} start`, then run `{x0x} setup` again."
+        )
+    }
+}
+
+impl DaemonControl for LocalDaemon {
+    fn client(&self) -> Result<DaemonClient> {
+        DaemonClient::new(self.instance.as_deref(), self.api.as_deref(), self.format)
+    }
+
+    fn managed(&self) -> bool {
+        self.api.is_none()
+    }
+
+    // With no port file the client falls back to the default address. While
+    // a daemon on another port restarts, that address is not this daemon,
+    // so a daemon that setup manages counts as running only with its file.
+    async fn running(&self) -> bool {
+        if self.managed() {
+            return matches!(
+                daemon::reachable_base_url(self.instance.as_deref()).await,
+                Ok(Some(_))
+            );
+        }
+        match self.client() {
+            Ok(client) => client.ensure_running().await.is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    async fn start(&mut self) -> Result<()> {
+        if !self.managed() {
+            bail!("setup does not start a daemon that is named with --api");
+        }
+        if self
+            .spawn_and_wait(Instant::now() + DAEMON_START_TIMEOUT)
+            .await?
+        {
+            return Ok(());
+        }
+        Err(self.not_back("the daemon stopped right after it started."))
+    }
+
+    async fn restart(&mut self) -> Result<()> {
+        let old = self.client()?;
+        let respawns = old.instance_dir().and_then(daemon::respawns_after_exit);
+        let uptime_before = uptime_secs(&old).await;
+        let asked = Instant::now();
+        daemon::request_shutdown(&old)
+            .await
+            .context("the daemon refused the shutdown request")?;
+        wait_until_gone(&old, uptime_before, asked, &self.x0x).await?;
+
+        // A daemon under a service manager comes back by itself. Starting a
+        // second one here would take the data directory from it.
+        if respawns != Some(false) && self.answers_within(RESPAWN_WAIT).await {
+            return Ok(());
+        }
+        // The stopped daemon holds the data directory until it has drained,
+        // and an `x0xd` that starts before that exits at once. Try again.
+        let deadline = Instant::now() + DAEMON_START_TIMEOUT;
+        while !self.spawn_and_wait(deadline).await? {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        Ok(())
+    }
+}
+
+async fn uptime_secs(client: &DaemonClient) -> Option<u64> {
+    client.get("/health").await.ok()?["uptime_secs"].as_u64()
+}
+
+/// Wait until the daemon that got the shutdown request no longer answers:
+/// either nothing answers, or a newer process already does.
+async fn wait_until_gone(
+    old: &DaemonClient,
+    uptime_before: Option<u64>,
+    asked: Instant,
+    x0x: &str,
+) -> Result<()> {
+    let mut misses = 0;
+    loop {
+        if old.ensure_running().await.is_err() {
+            misses += 1;
+            if misses >= 2 {
+                return Ok(());
+            }
+        } else {
+            misses = 0;
+            if let (Some(before), Some(now)) = (uptime_before, uptime_secs(old).await) {
+                if now + UPTIME_SLACK_SECS < before + asked.elapsed().as_secs() {
+                    return Ok(());
+                }
+            }
+        }
+        if asked.elapsed() >= DAEMON_STOP_TIMEOUT {
+            bail!(
+                "the daemon did not stop within {} seconds. Stop it with `{x0x} stop`, start \
+                 it with `{x0x} start`, then run `{x0x} setup` again.",
+                DAEMON_STOP_TIMEOUT.as_secs()
+            );
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Questions for the person at the terminal.
+pub(crate) trait Prompter {
+    /// Ask a yes/no question. `None` when nobody can answer.
+    fn confirm(&mut self, question: &str, out: &mut dyn Write) -> Result<Option<bool>>;
+    /// Wait for Enter. Returns at once when nobody can press it.
+    fn pause(&mut self, text: &str, out: &mut dyn Write) -> Result<()>;
+}
+
+struct TerminalPrompter {
+    interactive: bool,
+}
+
+impl TerminalPrompter {
+    fn read_line(&self, prompt: &str, out: &mut dyn Write) -> Result<String> {
+        write!(out, "{prompt}")?;
+        out.flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        Ok(line)
+    }
+}
+
+impl Prompter for TerminalPrompter {
+    fn confirm(&mut self, question: &str, out: &mut dyn Write) -> Result<Option<bool>> {
+        if !self.interactive {
+            return Ok(None);
+        }
+        let answer = self.read_line(&format!("{question} [y/N] "), out)?;
+        Ok(Some(matches!(
+            answer.trim().to_lowercase().as_str(),
+            "y" | "yes"
+        )))
+    }
+
+    fn pause(&mut self, text: &str, out: &mut dyn Write) -> Result<()> {
+        if self.interactive {
+            self.read_line(&format!("{text} "), out)?;
+        }
+        Ok(())
+    }
+}
+
+/// What setup did, as `x0x --json setup` prints it.
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct Report {
+    /// Two or more agents are connected and the test message, when it was
+    /// sent, arrived.
+    ready: bool,
+    dry_run: bool,
+    /// The person answered no, so nothing was changed.
+    declined: bool,
+    owner: Option<OwnerReport>,
+    daemon: Option<DaemonReport>,
+    agents: Vec<AgentReport>,
+    /// Supported agent CLIs that were not found.
+    not_found: Vec<&'static str>,
+    test_message: Option<TestReport>,
+    warnings: Vec<String>,
+    next_steps: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct OwnerReport {
+    user_id: String,
+    key_path: Option<String>,
+    created: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DaemonReport {
+    base_url: String,
+    started: bool,
+    restarted: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct AgentReport {
+    label: &'static str,
+    tool: &'static str,
+    cli: Option<String>,
+    enrolled: Enrolled,
+    auto_wake: bool,
+    hook: HookReport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Enrolled {
+    New,
+    Existing,
+    /// A dry run: the agent would be enrolled.
+    Planned,
+}
+
+#[derive(Debug, Serialize)]
+struct HookReport {
+    path: String,
+    state: HookState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HookState {
+    Added,
+    Present,
+    /// A dry run: the hook would be added.
+    Planned,
+    Skipped,
+    /// The config file is not valid JSON, so setup left it alone.
+    Unreadable,
+}
+
+#[derive(Debug, Serialize)]
+struct TestReport {
+    from: &'static str,
+    to: &'static str,
+    delivered: bool,
+}
+
+enum OwnerKey {
+    Missing,
+    Present {
+        user_id: String,
+        words: Option<String>,
+    },
+    /// `owner.json` names an owner, but the key file is gone.
+    Lost {
+        user_id: String,
+    },
+    Unreadable(String),
+}
+
+impl OwnerKey {
+    async fn read(path: &Path) -> Self {
+        if !path.exists() {
+            return match OwnerProfile::load_from(&OwnerProfile::path_for_key(path)).await {
+                Ok(Some(owner)) => Self::Lost {
+                    user_id: owner.user_id,
+                },
+                _ => Self::Missing,
+            };
+        }
+        match user_id::inspect(Some(path.to_path_buf())).await {
+            Ok(report) => Self::Present {
+                user_id: report.user_id,
+                words: report.user_words,
+            },
+            Err(e) => Self::Unreadable(format!("{e:#}")),
+        }
+    }
+
+    fn user_id(&self) -> Option<&str> {
+        match self {
+            Self::Present { user_id, .. } => Some(user_id),
+            _ => None,
+        }
+    }
+}
+
+/// An agent CLI that setup connects.
+struct Agent {
+    target: &'static HookTarget,
+    bin: String,
+    cli: Option<PathBuf>,
+}
+
+impl Agent {
+    fn label(&self) -> &'static str {
+        self.target.label
+    }
+}
+
+struct Selection {
+    agents: Vec<Agent>,
+    not_found: Vec<&'static str>,
+}
+
+fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
+    if let Some(unknown) = requested
+        .iter()
+        .find(|name| HookTarget::find(name).is_none())
+    {
+        bail!(
+            "unknown agent {unknown:?}: use {}",
+            known_agents().join(", ")
+        );
+    }
+    let mut selection = Selection {
+        agents: Vec::new(),
+        not_found: Vec::new(),
+    };
+    for target in &harness::HOOK_TARGETS {
+        let named = requested.iter().any(|name| name == target.label);
+        if !requested.is_empty() && !named {
+            continue;
+        }
+        let bin = harness::default_bin_for_label(target.label);
+        let cli = host.on_path(&bin);
+        if cli.is_none() && !named {
+            selection.not_found.push(target.label);
+            continue;
+        }
+        selection.agents.push(Agent { target, bin, cli });
+    }
+    Ok(selection)
+}
+
+fn known_agents() -> Vec<&'static str> {
+    harness::HOOK_TARGETS.iter().map(|t| t.label).collect()
+}
+
+/// The path to register for background starts, when the daemon accepts its
+/// form. Without it the daemon looks the CLI up each time it starts one.
+fn wake_path(cli: &Path, bin: &str) -> Option<String> {
+    let plain = cli.is_absolute()
+        && !cli
+            .components()
+            .any(|part| matches!(part, Component::ParentDir));
+    (plain && harness_bin_name_matches(cli, bin) && is_executable_file(cli))
+        .then(|| cli.to_string_lossy().into_owned())
+}
+
+struct DaemonSeen {
+    base_url: String,
+    version: Option<String>,
+    owner: Option<String>,
+}
+
+async fn see_daemon<D: DaemonControl>(daemon: &D) -> Result<Option<(DaemonClient, DaemonSeen)>> {
+    if !daemon.running().await {
+        return Ok(None);
+    }
+    let client = daemon.client()?;
+    let version = client
+        .get("/health")
+        .await
+        .ok()
+        .and_then(|health| health["version"].as_str().map(str::to_string));
+    let owner = daemon_owner(&client).await?;
+    let seen = DaemonSeen {
+        base_url: client.base_url().to_string(),
+        version,
+        owner,
+    };
+    Ok(Some((client, seen)))
+}
+
+async fn daemon_owner(client: &DaemonClient) -> Result<Option<String>> {
+    let reply = client
+        .get("/agent/user-id")
+        .await
+        .context("the daemon did not say who owns it")?;
+    Ok(reply["user_id"].as_str().map(str::to_string))
+}
+
+enum Enrolment {
+    /// No rider state on this computer.
+    None,
+    /// The daemon cannot be asked yet; rider state is on this computer.
+    Unchecked,
+    Active {
+        auto_wake: bool,
+        entry: serde_json::Value,
+    },
+    /// Rider state is on this computer, but the daemon no longer accepts it.
+    Stale(String),
+}
+
+async fn registered_agents(client: &DaemonClient) -> Result<Vec<serde_json::Value>> {
+    let reply = client
+        .get("/owner/harnesses")
+        .await
+        .context("the daemon did not list its enrolled agents")?;
+    Ok(reply["harnesses"].as_array().cloned().unwrap_or_default())
+}
+
+async fn enrolment(
+    host: &Host,
+    client: &DaemonClient,
+    registry: &[serde_json::Value],
+    label: &str,
+) -> Enrolment {
+    let Ok(state) = load_local_state(&host.data_dir, label) else {
+        return Enrolment::None;
+    };
+    let Some(entry) = registry
+        .iter()
+        .find(|entry| entry["label"].as_str() == Some(label))
+    else {
+        return Enrolment::Stale("the daemon has no record of it".to_string());
+    };
+    if entry["sub_agent_id"].as_str() != Some(state.sub_agent_id.as_str()) {
+        return Enrolment::Stale("the daemon holds a different key for it".to_string());
+    }
+    match rider_token_works(host, client.base_url(), label).await {
+        Ok(()) => Enrolment::Active {
+            auto_wake: entry["auto_wake"].as_bool().unwrap_or(true),
+            entry: entry.clone(),
+        },
+        Err(e) => Enrolment::Stale(format!("its token no longer works ({e})")),
+    }
+}
+
+/// Ask the daemon whether it accepts the agent's rider token.
+///
+/// A [`RiderClient`] renews a token that is close to its expiry. This check
+/// also runs for a dry run and before the person agrees to the plan, so it
+/// sends the token as it is and writes nothing.
+async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<()> {
+    let token = load_rider_token(&host.data_dir, label)?;
+    let http = crate::cli::build_http_client(
+        base_url,
+        reqwest::Client::builder().timeout(Duration::from_secs(10)),
+    )?;
+    let status = http
+        .get(format!("{base_url}/rider/inbox?limit=1"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .status();
+    if !status.is_success() {
+        bail!("the daemon answered {status}");
+    }
+    Ok(())
+}
+
+enum HookPlan {
+    Add(PathBuf),
+    Present(PathBuf),
+    Unreadable(PathBuf, String),
+    Off(PathBuf),
+}
+
+impl HookPlan {
+    fn of(host: &Host, options: &Options, target: &HookTarget) -> Self {
+        let path = target.path(&host.home);
+        if options.no_hooks || !host.hookable() {
+            return Self::Off(path);
+        }
+        match target.pending(&host.home) {
+            Ok(true) => Self::Add(path),
+            Ok(false) => Self::Present(path),
+            Err(e) => Self::Unreadable(path, format!("{e:#}")),
+        }
+    }
+}
+
+/// What setup intends to change, worked out before it asks.
+struct Plan {
+    create_key: bool,
+    start_daemon: bool,
+    restart_daemon: bool,
+    enrol: Vec<&'static str>,
+    wake_off: Vec<&'static str>,
+    hooks: Vec<PathBuf>,
+    test: Option<(&'static str, &'static str)>,
+}
+
+impl Plan {
+    fn changes(&self) -> bool {
+        self.create_key
+            || self.start_daemon
+            || self.restart_daemon
+            || !self.enrol.is_empty()
+            || !self.wake_off.is_empty()
+            || !self.hooks.is_empty()
+    }
+}
+
+struct Looked {
+    key: OwnerKey,
+    daemon: Option<DaemonSeen>,
+    /// One entry for each selected agent, in the same order.
+    enrolments: Vec<Enrolment>,
+    hooks: Vec<HookPlan>,
+}
+
+fn make_plan(looked: &Looked, selection: &Selection, options: &Options) -> Plan {
+    let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
+    let create_key = matches!(looked.key, OwnerKey::Missing) && daemon_owner.is_none();
+    let restart_daemon = looked.daemon.is_some() && daemon_owner.is_none();
+    let mut enrol = Vec::new();
+    let mut wake_off = Vec::new();
+    for (agent, state) in selection.agents.iter().zip(&looked.enrolments) {
+        match state {
+            Enrolment::None | Enrolment::Stale(_) => enrol.push(agent.label()),
+            Enrolment::Active {
+                auto_wake: true, ..
+            } if options.no_auto_wake => wake_off.push(agent.label()),
+            Enrolment::Active { .. } | Enrolment::Unchecked => {}
+        }
+    }
+    let hooks = looked
+        .hooks
+        .iter()
+        .filter_map(|hook| match hook {
+            HookPlan::Add(path) => Some(path.clone()),
+            _ => None,
+        })
+        .collect();
+    let test = match selection.agents.as_slice() {
+        [from, to, ..] if !options.no_test => Some((from.label(), to.label())),
+        _ => None,
+    };
+    Plan {
+        create_key,
+        start_daemon: looked.daemon.is_none(),
+        restart_daemon,
+        enrol,
+        wake_off,
+        hooks,
+        test,
+    }
+}
+
+/// A state setup must not change by itself. The message says what the
+/// person does instead.
+fn blocker<D: DaemonControl>(looked: &Looked, host: &Host, daemon: &D) -> Option<String> {
+    let key_path = host.user_key.display();
+    let x0x = host.x0x_command();
+    let rotate = format!(
+        "`{} user-id create --rotate-owner`",
+        host.x0x_local_command()
+    );
+    match &looked.key {
+        OwnerKey::Unreadable(why) => {
+            return Some(format!(
+                "the owner key file {key_path} exists, but x0x cannot read it ({why}). \
+                 Restore the file from your backup. To replace the owner on purpose, run \
+                 {rotate}."
+            ));
+        }
+        OwnerKey::Lost { user_id } => {
+            return Some(format!(
+                "this install has an owner ({}), but its key file {key_path} is missing. \
+                 Restore the file from your backup. To replace the owner on purpose, run \
+                 {rotate}.",
+                short_id(user_id)
+            ));
+        }
+        OwnerKey::Missing | OwnerKey::Present { .. } => {}
+    }
+    match &looked.daemon {
+        None if !daemon.managed() => Some(format!(
+            "no daemon answers at the address given with --api. Start that daemon, then \
+             run `{x0x} setup` again."
+        )),
+        Some(seen) => match (seen.owner.as_deref(), looked.key.user_id()) {
+            (Some(loaded), Some(on_disk)) if loaded != on_disk => Some(format!(
+                "the daemon runs with owner {}, but {key_path} holds owner {}. Setup does \
+                 not change the owner. To load the key file, restart the daemon: \
+                 `{x0x} stop`, then `{x0x} start`.",
+                short_id(loaded),
+                short_id(on_disk)
+            )),
+            (None, _) if !daemon.managed() => Some(format!(
+                "the daemon at {} has not loaded an owner key, and setup does not restart a \
+                 daemon that is named with --api. {}",
+                seen.base_url,
+                if matches!(looked.key, OwnerKey::Missing) {
+                    format!(
+                        "Run `{} user-id create`, restart that daemon, then run `{x0x} setup` \
+                         again.",
+                        host.x0x_local_command()
+                    )
+                } else {
+                    format!("Restart that daemon, then run `{x0x} setup` again.")
+                }
+            )),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+fn short_id(user_id: &str) -> String {
+    match user_id.get(..12) {
+        Some(head) => format!("{head}…"),
+        None => user_id.to_string(),
+    }
+}
+
+fn join_names(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+fn print_looked(
+    out: &mut dyn Write,
+    host: &Host,
+    looked: &Looked,
+    selection: &Selection,
+) -> Result<()> {
+    writeln!(
+        out,
+        "x0x setup connects the AI agents on this computer, so that they can message each other."
+    )?;
+    writeln!(out)?;
+    match &looked.daemon {
+        Some(seen) => writeln!(
+            out,
+            "  Daemon     running at {}{}",
+            seen.base_url,
+            seen.version
+                .as_deref()
+                .map(|v| format!(" (x0x {v})"))
+                .unwrap_or_default()
+        )?,
+        None => writeln!(out, "  Daemon     not running")?,
+    }
+    let key_path = host.user_key.display();
+    let daemon_owner = looked.daemon.as_ref().and_then(|d| d.owner.as_deref());
+    match (&looked.key, daemon_owner) {
+        (OwnerKey::Present { user_id, words }, _) => writeln!(
+            out,
+            "  Owner key  {key_path} ({})",
+            words.clone().unwrap_or_else(|| short_id(user_id))
+        )?,
+        (OwnerKey::Missing, Some(loaded)) => writeln!(
+            out,
+            "  Owner key  loaded by the daemon ({}); no key file at {key_path}",
+            short_id(loaded)
+        )?,
+        (OwnerKey::Missing, None) => writeln!(out, "  Owner key  none yet")?,
+        (OwnerKey::Lost { .. }, _) => writeln!(out, "  Owner key  missing: {key_path}")?,
+        (OwnerKey::Unreadable(_), _) => writeln!(out, "  Owner key  unreadable: {key_path}")?,
+    }
+    let mut heading = "Agents    ";
+    for agent in &selection.agents {
+        let place = match &agent.cli {
+            Some(cli) => cli.display().to_string(),
+            None => format!(
+                "`{}` is not on PATH; connected because you named it",
+                agent.bin
+            ),
+        };
+        writeln!(out, "  {heading} {:<12} {place}", agent.label())?;
+        heading = "          ";
+    }
+    if selection.agents.is_empty() {
+        writeln!(out, "  {heading} none found")?;
+        heading = "          ";
+    }
+    if !selection.not_found.is_empty() {
+        writeln!(
+            out,
+            "  {heading} not on PATH: {}",
+            selection.not_found.join(", ")
+        )?;
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+fn print_plan(
+    out: &mut dyn Write,
+    host: &Host,
+    plan: &Plan,
+    looked: &Looked,
+    options: &Options,
+) -> Result<()> {
+    let mut steps: Vec<String> = Vec::new();
+    if plan.create_key {
+        steps.push(format!(
+            "Create your owner key at {}.\n     The key proves that these agents are yours. \
+             It stays on this computer.",
+            host.user_key.display()
+        ));
+    }
+    if plan.start_daemon {
+        steps.push("Start the x0x daemon.".to_string());
+    }
+    if plan.restart_daemon {
+        steps.push("Restart the x0x daemon, so that it loads the owner key.".to_string());
+    }
+    if !plan.enrol.is_empty() {
+        let wake = if options.no_auto_wake {
+            "The daemon will not start an enrolled agent in the background.".to_string()
+        } else {
+            "The daemon can start an enrolled agent in the background to answer a\n     \
+             message. Pass --no-auto-wake to turn that off."
+                .to_string()
+        };
+        steps.push(format!(
+            "Enrol {} as your {}.\n     {wake}",
+            join_names(&plan.enrol),
+            if plan.enrol.len() == 1 {
+                "agent"
+            } else {
+                "agents"
+            }
+        ));
+    }
+    if !plan.wake_off.is_empty() {
+        steps.push(format!(
+            "Stop the daemon from starting {} in the background.",
+            join_names(&plan.wake_off)
+        ));
+    }
+    if !plan.hooks.is_empty() {
+        let mut step =
+            "Add an x0x hook, so that each agent sees its messages. Files to change:".to_string();
+        for path in &plan.hooks {
+            step.push_str(&format!("\n       {}", path.display()));
+        }
+        steps.push(step);
+    }
+    match (steps.is_empty(), plan.test) {
+        (true, None) => writeln!(out, "Everything is in place. Nothing to change.")?,
+        (true, Some((from, to))) => writeln!(
+            out,
+            "Everything is in place. Setup will send one test message from {from} to {to}."
+        )?,
+        (false, test) => {
+            if let Some((from, to)) = test {
+                steps.push(format!("Send one test message from {from} to {to}."));
+            }
+            writeln!(out, "Setup will:")?;
+            for (number, step) in steps.iter().enumerate() {
+                writeln!(out, "  {}. {step}", number + 1)?;
+            }
+        }
+    }
+    for hook in &looked.hooks {
+        if let HookPlan::Unreadable(path, why) = hook {
+            writeln!(
+                out,
+                "Setup will not touch {}: it is not valid JSON ({why}).",
+                path.display()
+            )?;
+        }
+    }
+    writeln!(out)?;
+    Ok(())
+}
+
+/// Run setup against a daemon, a prompter and an output stream of the
+/// caller's choice.
+pub(crate) async fn run_with<D: DaemonControl>(
+    host: &Host,
+    options: &Options,
+    daemon: &mut D,
+    prompter: &mut dyn Prompter,
+    out: &mut dyn Write,
+) -> Result<Report> {
+    let selection = select_agents(host, &options.agents)?;
+    let key = OwnerKey::read(&host.user_key).await;
+    let seen = see_daemon(daemon).await?;
+    let owned = match &seen {
+        Some((client, DaemonSeen { owner: Some(_), .. })) => {
+            Some((client, registered_agents(client).await?))
+        }
+        _ => None,
+    };
+    let mut enrolments = Vec::new();
+    for agent in &selection.agents {
+        enrolments.push(match &owned {
+            Some((client, registry)) => enrolment(host, client, registry, agent.label()).await,
+            None if load_local_state(&host.data_dir, agent.label()).is_ok() => Enrolment::Unchecked,
+            None => Enrolment::None,
+        });
+    }
+    let hooks = selection
+        .agents
+        .iter()
+        .map(|agent| HookPlan::of(host, options, agent.target))
+        .collect();
+    let looked = Looked {
+        key,
+        daemon: seen.map(|(_, seen)| seen),
+        enrolments,
+        hooks,
+    };
+    print_looked(out, host, &looked, &selection)?;
+    if let Some(reason) = blocker(&looked, host, daemon) {
+        bail!("{reason}");
+    }
+    let plan = make_plan(&looked, &selection, options);
+    print_plan(out, host, &plan, &looked, options)?;
+
+    let mut report = Report {
+        not_found: selection.not_found.clone(),
+        ..Report::default()
+    };
+    if options.dry_run {
+        report.dry_run = true;
+        report.agents = planned_agents(&selection, &looked, options);
+        writeln!(out, "Dry run: nothing was changed.")?;
+        return Ok(report);
+    }
+    if plan.changes() && !options.yes {
+        match prompter.confirm("Continue?", out)? {
+            Some(true) => writeln!(out)?,
+            Some(false) => {
+                report.declined = true;
+                writeln!(out, "Stopped. Nothing was changed.")?;
+                return Ok(report);
+            }
+            None => bail!(
+                "setup asks before it changes anything, and there is no terminal to ask on. \
+                 Run `{} setup` in a terminal. Pass --yes only when the owner of this \
+                 computer agrees to the plan above.",
+                host.x0x_command()
+            ),
+        }
+    }
+
+    let key_id = ensure_owner_key(host, options, &plan, &looked, prompter, out).await?;
+    let created = plan.create_key;
+    let started = !daemon.running().await;
+    if started {
+        writeln!(out, "Starting the x0x daemon...")?;
+        daemon.start().await?;
+    }
+    let (client, owner, restarted) =
+        ensure_owner_loaded(host, daemon, key_id.as_deref(), out).await?;
+    report.owner = Some(OwnerReport {
+        user_id: owner.clone(),
+        key_path: host
+            .user_key
+            .exists()
+            .then(|| host.user_key.display().to_string()),
+        created,
+    });
+    report.daemon = Some(DaemonReport {
+        base_url: client.base_url().to_string(),
+        started,
+        restarted,
+    });
+
+    let registry = registered_agents(&client).await?;
+    for (agent, hook) in selection.agents.iter().zip(looked.hooks) {
+        let agent_report =
+            connect_agent(host, options, &client, &registry, agent, hook, out).await?;
+        report.agents.push(agent_report);
+    }
+
+    if let Some((from, to)) = plan.test {
+        send_test_message(host, client.base_url(), from, to).await?;
+        writeln!(out, "Test message delivered: {from} → {to}.")?;
+        report.test_message = Some(TestReport {
+            from,
+            to,
+            delivered: true,
+        });
+    }
+    report.ready = report.agents.len() >= 2;
+    finish(out, host, options, &mut report)?;
+    Ok(report)
+}
+
+fn planned_agents(selection: &Selection, looked: &Looked, options: &Options) -> Vec<AgentReport> {
+    selection
+        .agents
+        .iter()
+        .zip(&looked.enrolments)
+        .zip(&looked.hooks)
+        .map(|((agent, state), hook)| {
+            let (enrolled, auto_wake) = match state {
+                Enrolment::Active { auto_wake, .. } => {
+                    (Enrolled::Existing, *auto_wake && !options.no_auto_wake)
+                }
+                Enrolment::Unchecked => (Enrolled::Existing, !options.no_auto_wake),
+                Enrolment::None | Enrolment::Stale(_) => (Enrolled::Planned, !options.no_auto_wake),
+            };
+            let (path, state) = match hook {
+                HookPlan::Add(path) => (path, HookState::Planned),
+                HookPlan::Present(path) => (path, HookState::Present),
+                HookPlan::Unreadable(path, _) => (path, HookState::Unreadable),
+                HookPlan::Off(path) => (path, HookState::Skipped),
+            };
+            AgentReport {
+                label: agent.label(),
+                tool: agent.target.tool,
+                cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
+                enrolled,
+                auto_wake,
+                hook: HookReport {
+                    path: path.display().to_string(),
+                    state,
+                },
+            }
+        })
+        .collect()
+}
+
+/// Create the owner key when the plan says so. Returns the id of the key on
+/// disk, if there is one.
+async fn ensure_owner_key(
+    host: &Host,
+    options: &Options,
+    plan: &Plan,
+    looked: &Looked,
+    prompter: &mut dyn Prompter,
+    out: &mut dyn Write,
+) -> Result<Option<String>> {
+    if !plan.create_key {
+        return Ok(looked.key.user_id().map(str::to_string));
+    }
+    user_id::create(Some(host.user_key.clone()), None, false)
+        .await
+        .context("could not create the owner key")?;
+    let created = user_id::inspect(Some(host.user_key.clone())).await?;
+    writeln!(out, "Owner key created: {}", host.user_key.display())?;
+    writeln!(
+        out,
+        "  Back up this file now. It is your owner key, and x0x cannot recover it if it is lost."
+    )?;
+    if !options.yes {
+        prompter.pause("  Press Enter when you have a backup.", out)?;
+    }
+    Ok(Some(created.user_id))
+}
+
+/// Make the running daemon hold the owner key. Returns a client for the
+/// daemon as it runs afterwards, the owner's id, and whether a restart was
+/// needed.
+async fn ensure_owner_loaded<D: DaemonControl>(
+    host: &Host,
+    daemon: &mut D,
+    key_id: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(DaemonClient, String, bool)> {
+    let x0x = host.x0x_command();
+    let client = daemon.client()?;
+    let loaded = daemon_owner(&client).await?;
+    match (loaded, key_id) {
+        (Some(loaded), Some(on_disk)) if loaded != on_disk => bail!(
+            "the daemon runs with owner {}, but {} holds owner {}. Setup does not change the \
+             owner. To load the key file, restart the daemon: `{x0x} stop`, then `{x0x} start`.",
+            short_id(&loaded),
+            host.user_key.display(),
+            short_id(on_disk)
+        ),
+        (Some(loaded), _) => Ok((client, loaded, false)),
+        (None, None) => bail!(
+            "the daemon has no owner, and there is no owner key at {}",
+            host.user_key.display()
+        ),
+        (None, Some(on_disk)) => {
+            if !daemon.managed() {
+                bail!(
+                    "the daemon at {} has not loaded the owner key. Restart that daemon, then \
+                     run `{x0x} setup` again.",
+                    client.base_url()
+                );
+            }
+            writeln!(
+                out,
+                "Restarting the x0x daemon, so that it loads the owner key..."
+            )?;
+            daemon.restart().await?;
+            let client = daemon.client()?;
+            let deadline = Instant::now() + host.owner_load_wait;
+            loop {
+                if daemon_owner(&client).await.ok().flatten().as_deref() == Some(on_disk) {
+                    writeln!(out, "Daemon restarted. It holds your owner key.")?;
+                    return Ok((client, on_disk.to_string(), true));
+                }
+                if Instant::now() >= deadline {
+                    bail!(
+                        "the daemon restarted, but it did not load the owner key at {}. A \
+                         daemon with its own `identity_dir` reads the key from there. Check \
+                         `{x0x} agent user-id` and the daemon's config.",
+                        host.user_key.display()
+                    );
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+    }
+}
+
+async fn connect_agent(
+    host: &Host,
+    options: &Options,
+    client: &DaemonClient,
+    registry: &[serde_json::Value],
+    agent: &Agent,
+    hook: HookPlan,
+    out: &mut dyn Write,
+) -> Result<AgentReport> {
+    let label = agent.label();
+    let (enrolled, auto_wake) = match enrolment(host, client, registry, label).await {
+        Enrolment::Active { auto_wake, entry } => {
+            if auto_wake && options.no_auto_wake {
+                let mut entry = entry;
+                if let Some(fields) = entry.as_object_mut() {
+                    fields.insert("auto_wake".to_string(), false.into());
+                    fields.remove("last_wake_error");
+                }
+                client
+                    .post("/owner/harnesses", &entry)
+                    .await
+                    .with_context(|| format!("could not turn off background starts for {label}"))?;
+                writeln!(
+                    out,
+                    "{label} is already enrolled. The daemon no longer starts it in the background."
+                )?;
+                (Enrolled::Existing, false)
+            } else {
+                writeln!(out, "{label} is already enrolled.")?;
+                (Enrolled::Existing, auto_wake)
+            }
+        }
+        other => {
+            let wake_path = agent
+                .cli
+                .as_deref()
+                .and_then(|cli| wake_path(cli, &agent.bin));
+            let mut notes = Vec::new();
+            harness::enrol_rider(
+                client,
+                &host.data_dir,
+                label,
+                None,
+                None,
+                wake_path.as_deref(),
+                None,
+                RIDER_TTL_DAYS,
+                !options.no_auto_wake,
+                false,
+                ForeignWakeProfile::Off,
+                &[],
+                true,
+                &mut |note| notes.push(note),
+            )
+            .await
+            .with_context(|| format!("could not enrol {label}"))?;
+            match other {
+                Enrolment::Stale(why) => writeln!(out, "{label} enrolled again: {why}.")?,
+                _ => writeln!(out, "{label} enrolled.")?,
+            }
+            if agent.cli.is_none() {
+                writeln!(
+                    out,
+                    "  The daemon looks for `{}` each time it starts {label}. To give it a \
+                     path, run `{} harness enrol {label} --bin-path <ABS_PATH>`.",
+                    agent.bin,
+                    host.x0x_command()
+                )?;
+            }
+            // Enrolment reports the same missing CLI in the words of
+            // `x0x harness enrol`, whose flag setup does not have.
+            for note in notes
+                .iter()
+                .filter(|note| agent.cli.is_some() || !note.contains("--bin-path"))
+            {
+                writeln!(out, "  {note}")?;
+            }
+            (Enrolled::New, !options.no_auto_wake)
+        }
+    };
+
+    let hook = match hook {
+        HookPlan::Add(path) => {
+            agent
+                .target
+                .install(&host.home)
+                .with_context(|| format!("could not add the hook to {}", path.display()))?;
+            writeln!(out, "Hook added: {}", path.display())?;
+            HookReport {
+                path: path.display().to_string(),
+                state: HookState::Added,
+            }
+        }
+        HookPlan::Present(path) => HookReport {
+            path: path.display().to_string(),
+            state: HookState::Present,
+        },
+        HookPlan::Unreadable(path, _) => HookReport {
+            path: path.display().to_string(),
+            state: HookState::Unreadable,
+        },
+        HookPlan::Off(path) => HookReport {
+            path: path.display().to_string(),
+            state: HookState::Skipped,
+        },
+    };
+    Ok(AgentReport {
+        label,
+        tool: agent.target.tool,
+        cli: agent.cli.as_ref().map(|cli| cli.display().to_string()),
+        enrolled,
+        auto_wake,
+        hook,
+    })
+}
+
+/// Send one message from `from` to `to` through the daemon and wait until
+/// it is in `to`'s inbox.
+///
+/// The message is marked `[auto]` and acknowledged for `to` as soon as it
+/// arrives. Otherwise the daemon would start `to` in the background to
+/// answer a message that no person wrote.
+async fn send_test_message(host: &Host, base_url: &str, from: &str, to: &str) -> Result<()> {
+    let mut receiver = RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), to)?;
+    let mark = inbox_high_water(&mut receiver)
+        .await
+        .with_context(|| format!("could not read the inbox of {to}"))?;
+    let mut sender = RiderClient::open_in(host.data_dir.clone(), base_url.to_string(), from)?;
+    let nonce = format!("{:016x}", rand::random::<u64>());
+    harness::send_as(
+        &mut sender,
+        None,
+        true,
+        to,
+        &format!("x0x setup test {nonce}"),
+    )
+    .await
+    .with_context(|| format!("could not send the test message from {from} to {to}"))?;
+
+    let sender_id = sender.state.sub_agent_id.clone();
+    let deadline = Instant::now() + host.test_timeout;
+    loop {
+        let page = receiver
+            .get_json(&inbox_page(mark))
+            .await
+            .with_context(|| format!("could not read the inbox of {to}"))?;
+        if let Some(item) = find_test_item(&page, &nonce, &sender_id) {
+            if item["addressed_to_me"].as_bool() != Some(true) {
+                bail!("the test message reached {to}, but it was not addressed to {to}");
+            }
+            if let Some(msg_id) = item["msg_id"].as_str() {
+                let _ = receiver
+                    .post_json(
+                        "/rider/inbox/ack",
+                        &serde_json::json!({ "msg_ids": [msg_id] }),
+                    )
+                    .await;
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the test message from {from} did not reach {to} within {} seconds. Both \
+                 agents are enrolled. Run `{} doctor` to check the daemon.",
+                host.test_timeout.as_secs(),
+                host.x0x_command()
+            );
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+fn inbox_page(after_id: u64) -> String {
+    format!("/rider/inbox?after_id={after_id}&limit={INBOX_PAGE}&include_acked=true")
+}
+
+/// The id of the newest row in the rider's inbox.
+async fn inbox_high_water(rider: &mut RiderClient) -> Result<u64> {
+    let first = rider.get_json("/rider/inbox?limit=1").await?;
+    let mut mark = first["cursor"].as_u64().unwrap_or(0);
+    loop {
+        let page = rider.get_json(&inbox_page(mark)).await?;
+        let newest = page["items"]
+            .as_array()
+            .and_then(|items| items.iter().filter_map(|item| item["id"].as_u64()).max());
+        match newest {
+            Some(id) if id > mark => mark = id,
+            _ => return Ok(mark),
+        }
+    }
+}
+
+fn find_test_item<'a>(
+    page: &'a serde_json::Value,
+    nonce: &str,
+    sender_id: &str,
+) -> Option<&'a serde_json::Value> {
+    page["items"].as_array()?.iter().find(|item| {
+        item["rider_provenance"]["sub_agent_id"].as_str() == Some(sender_id)
+            && item["body_b64"]
+                .as_str()
+                .and_then(|body| BASE64.decode(body).ok())
+                .is_some_and(|body| String::from_utf8_lossy(&body).contains(nonce))
+    })
+}
+
+/// The program a hook command runs: its first word, or its first quoted
+/// string.
+fn hook_program(command: &str) -> &str {
+    let command = command.trim_start();
+    for quote in ['\'', '"'] {
+        if let Some(rest) = command.strip_prefix(quote) {
+            return rest.split(quote).next().unwrap_or(rest);
+        }
+    }
+    command.split_whitespace().next().unwrap_or(command)
+}
+
+/// Whether an agent can run this hook command. A bare program name must be
+/// on `PATH`.
+fn hook_program_found(host: &Host, command: &str) -> bool {
+    let program = hook_program(command);
+    if Path::new(program).components().count() > 1 {
+        Path::new(program).exists()
+    } else {
+        host.on_path(program).is_some()
+    }
+}
+
+fn path_advice(host: &Host, program: &str) -> String {
+    let dir = host
+        .exe
+        .as_deref()
+        .and_then(Path::parent)
+        .map(|dir| dir.display().to_string());
+    match dir {
+        Some(dir) if cfg!(windows) => format!(
+            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
+             have it. Add {dir} to your PATH, open a new terminal, then restart the agents."
+        ),
+        Some(dir) => format!(
+            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
+             have it. Add this line to your shell profile (for example ~/.zshrc or \
+             ~/.bashrc), open a new terminal, then restart the agents:\n       \
+             export PATH=\"{dir}:$PATH\""
+        ),
+        None => format!(
+            "Your agents cannot run the hook yet: it runs `{program}`, and your PATH does not \
+             have it. Add the directory that holds x0x to your PATH, then restart the agents."
+        ),
+    }
+}
+
+/// Print the result and the next steps, and record both in the report.
+fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Report) -> Result<()> {
+    let x0x = host.x0x_command();
+    let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
+    let hooked: Vec<&AgentReport> = report
+        .agents
+        .iter()
+        .filter(|agent| matches!(agent.hook.state, HookState::Added | HookState::Present))
+        .collect();
+
+    for agent in &report.agents {
+        if agent.hook.state == HookState::Unreadable {
+            report.warnings.push(format!(
+                "{} has no x0x hook: {} is not valid JSON, so setup left it alone. Repair the \
+                 file, then run `{x0x} setup` again.",
+                agent.label, agent.hook.path
+            ));
+        }
+    }
+    if !host.hookable() && !options.no_hooks && !report.agents.is_empty() {
+        report.warnings.push(
+            "No hooks were added: a hook always talks to the default daemon, and this run \
+             used --name or --api. The agents get their messages when the daemon starts \
+             them in the background, or with `harness inbox`."
+                .to_string(),
+        );
+    }
+    let unreachable_hook = hooked
+        .iter()
+        .filter_map(|agent| HookTarget::find(agent.label))
+        .find(|target| !hook_program_found(host, target.command));
+    let path_step = unreachable_hook.map(|target| path_advice(host, hook_program(target.command)));
+
+    let mut steps: Vec<String> = Vec::new();
+    if report.owner.as_ref().is_some_and(|owner| owner.created) {
+        steps.push(format!(
+            "Keep a backup of {} somewhere safe.",
+            host.user_key.display()
+        ));
+    }
+    if let Some(step) = path_step {
+        steps.push(step);
+    }
+    let restart: Vec<&str> = report
+        .agents
+        .iter()
+        .filter(|agent| agent.hook.state == HookState::Added)
+        .map(|agent| agent.tool)
+        .collect();
+    if !restart.is_empty() {
+        steps.push(format!(
+            "Restart {}. {} the hook at start.",
+            join_names(&restart),
+            if restart.len() == 1 {
+                "It loads"
+            } else {
+                "They load"
+            }
+        ));
+    }
+    match labels.as_slice() {
+        [] => steps.push(format!(
+            "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
+             for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
+            harness::HOOK_TARGETS
+                .iter()
+                .map(|target| format!(
+                    "{} ({})",
+                    harness::default_bin_for_label(target.label),
+                    target.tool
+                ))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+        [only] => steps.push(format!(
+            "Connect a second agent, because {only} has nobody to message yet. Install \
+             another agent CLI and run `{x0x} setup` again. If one is installed but is not \
+             on your PATH, name it: `{x0x} setup --agent <name>`. To reach an agent on \
+             another computer, run `{x0x} onboard`."
+        )),
+        [from, to, ..] => {
+            let wakes = report
+                .agents
+                .iter()
+                .any(|agent| agent.label == *to && agent.auto_wake);
+            steps.push(format!(
+                "Send a first message:\n       {x0x} harness send --as {from} {to} \"Hello \
+                 from {from}\"\n     {to} sees it at the start of its next session or \
+                 prompt.{}",
+                if wakes {
+                    format!(
+                        " If no session of {to} reads it within about 30 seconds, the \
+                         daemon starts {to} in the background to answer."
+                    )
+                } else {
+                    String::new()
+                }
+            ));
+            steps.push(format!(
+                "Read an inbox without marking it read:\n       {x0x} harness inbox --as {to} \
+                 --peek"
+            ));
+        }
+    }
+    writeln!(out)?;
+    match labels.as_slice() {
+        [] => writeln!(
+            out,
+            "Your owner key and daemon are ready. No agent is connected yet."
+        )?,
+        [only] => writeln!(
+            out,
+            "{only} is connected. x0x needs a second agent before two can talk."
+        )?,
+        many if report.test_message.is_some() => {
+            writeln!(out, "Done. {} can message each other.", join_names(many))?;
+        }
+        many => writeln!(
+            out,
+            "Done. {} are connected. No test message was sent.",
+            join_names(many)
+        )?,
+    }
+    for warning in &report.warnings {
+        writeln!(out, "Warning: {warning}")?;
+    }
+    writeln!(out)?;
+    writeln!(out, "Next steps:")?;
+    for (number, step) in steps.iter().enumerate() {
+        writeln!(out, "  {}. {step}", number + 1)?;
+    }
+    if !labels.is_empty() {
+        writeln!(out)?;
+        write!(
+            out,
+            "To disconnect an agent later, run `{x0x} harness remove <agent>`"
+        )?;
+        if hooked.is_empty() {
+            writeln!(out, ".")?;
+        } else {
+            writeln!(
+                out,
+                " and delete the entry that runs `x0x harness inbox` from its hook file."
+            )?;
+        }
+    }
+    report.next_steps = steps;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    const DAEMON_AGENT_ID: &str =
+        "1111111111111111111111111111111111111111111111111111111111111111";
+    const NO_OWNER: &str = "no owner: this daemon has no user identity (run `x0x user-id create`)";
+
+    /// The state of the stand-in daemon.
+    #[derive(Default)]
+    struct World {
+        owner: Option<String>,
+        harnesses: Vec<serde_json::Value>,
+        /// Rider token to sub-agent id.
+        riders: HashMap<String, String>,
+        tokens_issued: u64,
+        messages: Vec<serde_json::Value>,
+        acked: Vec<String>,
+        requests: Vec<String>,
+        lose_messages: bool,
+    }
+
+    impl World {
+        fn writes(&self) -> Vec<&String> {
+            self.requests
+                .iter()
+                .filter(|request| !request.starts_with("GET "))
+                .collect()
+        }
+
+        fn respond(
+            &mut self,
+            method: &str,
+            path: &str,
+            query: &str,
+            bearer: &str,
+            body: serde_json::Value,
+        ) -> (u16, serde_json::Value) {
+            let ok = |value: serde_json::Value| (200, value);
+            let me = self.riders.get(bearer).cloned().unwrap_or_default();
+            match (method, path) {
+                ("GET", "/health") => ok(serde_json::json!({
+                    "ok": true, "status": "healthy", "version": "0.0.0-test", "uptime_secs": 1,
+                })),
+                ("GET", "/agent/user-id") => {
+                    ok(serde_json::json!({ "ok": true, "user_id": self.owner }))
+                }
+                ("GET", "/owner/harnesses") | ("GET", "/rider/directory") => {
+                    ok(serde_json::json!({ "ok": true, "harnesses": self.harnesses }))
+                }
+                ("GET", "/owner/riders") if self.owner.is_none() => {
+                    (409, serde_json::json!({ "ok": false, "error": NO_OWNER }))
+                }
+                ("GET", "/owner/riders") => ok(serde_json::json!({ "ok": true, "riders": [] })),
+                ("GET", "/agent") => {
+                    ok(serde_json::json!({ "ok": true, "agent_id": DAEMON_AGENT_ID }))
+                }
+                ("GET", "/groups") => ok(serde_json::json!({
+                    "ok": true, "groups": [{ "name": "harnesses", "group_id": "g1" }],
+                })),
+                ("POST", "/owner/agents/issue") | ("POST", "/groups/g1/members") => {
+                    ok(serde_json::json!({ "ok": true }))
+                }
+                ("POST", "/owner/riders") => {
+                    self.tokens_issued += 1;
+                    let token = format!("tok-{}", self.tokens_issued);
+                    let sub_agent_id = body["sub_agent_id"].as_str().unwrap_or_default();
+                    self.riders.insert(token.clone(), sub_agent_id.to_string());
+                    ok(serde_json::json!({
+                        "ok": true,
+                        "token": token,
+                        "token_id": self.tokens_issued,
+                        "family_id": self.tokens_issued,
+                        "expires_at_unix": 4_102_444_800_u64,
+                    }))
+                }
+                ("POST", "/owner/harnesses") => {
+                    self.harnesses
+                        .retain(|entry| entry["label"] != body["label"]);
+                    self.harnesses.push(body.clone());
+                    ok(serde_json::json!({ "ok": true, "harness": body }))
+                }
+                ("POST", "/groups/g1/send") => {
+                    let id = self.messages.len() as u64 + 1;
+                    let msg_id = format!("m{id}");
+                    if !self.lose_messages {
+                        self.messages.push(serde_json::json!({
+                            "id": id,
+                            "msg_id": msg_id,
+                            "body": body["body"],
+                            "mentions": body["mentions"],
+                            "sender": me,
+                        }));
+                    }
+                    ok(serde_json::json!({ "ok": true, "msg_id": msg_id }))
+                }
+                ("GET", "/rider/inbox") => {
+                    let after_id = query
+                        .split('&')
+                        .find_map(|pair| pair.strip_prefix("after_id="))
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let items: Vec<serde_json::Value> = self
+                        .messages
+                        .iter()
+                        .filter(|message| message["id"].as_u64().unwrap_or(0) > after_id)
+                        .map(|message| {
+                            let mentions = message["mentions"].as_array().cloned().unwrap_or_default();
+                            serde_json::json!({
+                                "id": message["id"],
+                                "msg_id": message["msg_id"],
+                                "body_b64": BASE64.encode(message["body"].as_str().unwrap_or_default()),
+                                "mentions": mentions,
+                                "rider_provenance": { "sub_agent_id": message["sender"] },
+                                "addressed_to_me": mentions.iter().any(|m| m.as_str() == Some(me.as_str())),
+                                "is_self": message["sender"].as_str() == Some(me.as_str()),
+                                "acked": false,
+                            })
+                        })
+                        .collect();
+                    ok(serde_json::json!({ "ok": true, "cursor": 0, "items": items }))
+                }
+                ("POST", "/rider/inbox/ack") => {
+                    for msg_id in body["msg_ids"].as_array().into_iter().flatten() {
+                        self.acked
+                            .push(msg_id.as_str().unwrap_or_default().to_string());
+                    }
+                    ok(serde_json::json!({ "ok": true }))
+                }
+                _ => (
+                    500,
+                    serde_json::json!({
+                        "ok": false,
+                        "error": format!("unexpected request: {method} {path}"),
+                    }),
+                ),
+            }
+        }
+    }
+
+    async fn serve(world: Arc<Mutex<World>>) -> (String, tokio::sync::oneshot::Sender<()>) {
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let world = Arc::clone(&world);
+            async move {
+                let method = req.method().to_string();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or_default().to_string();
+                let bearer = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .unwrap_or_default()
+                    .to_string();
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+                let (status, reply) = {
+                    let mut world = world.lock().unwrap();
+                    world.requests.push(format!("{method} {path}"));
+                    world.respond(&method, &path, &query, &bearer, body)
+                };
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(reply.to_string()))
+                    .unwrap()
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        (format!("http://{addr}"), tx)
+    }
+
+    /// A stand-in for the daemon process. A start or restart loads the key
+    /// file, as `x0xd` does.
+    struct FakeDaemon {
+        url: String,
+        world: Arc<Mutex<World>>,
+        key_path: PathBuf,
+        up: bool,
+        managed: bool,
+        loads_key: bool,
+        starts: usize,
+        restarts: usize,
+    }
+
+    impl FakeDaemon {
+        async fn load_key(&self) {
+            if !self.loads_key {
+                return;
+            }
+            if let Ok(key) = user_id::inspect(Some(self.key_path.clone())).await {
+                self.world.lock().unwrap().owner = Some(key.user_id);
+            }
+        }
+    }
+
+    impl DaemonControl for FakeDaemon {
+        fn client(&self) -> Result<DaemonClient> {
+            DaemonClient::new(None, Some(&self.url), OutputFormat::Text)
+        }
+
+        fn managed(&self) -> bool {
+            self.managed
+        }
+
+        async fn running(&self) -> bool {
+            self.up
+        }
+
+        async fn start(&mut self) -> Result<()> {
+            self.starts += 1;
+            self.up = true;
+            self.load_key().await;
+            Ok(())
+        }
+
+        async fn restart(&mut self) -> Result<()> {
+            self.restarts += 1;
+            self.load_key().await;
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Script {
+        answers: Vec<bool>,
+        asked: Vec<String>,
+        pauses: usize,
+    }
+
+    impl Prompter for Script {
+        fn confirm(&mut self, question: &str, _out: &mut dyn Write) -> Result<Option<bool>> {
+            self.asked.push(question.to_string());
+            Ok((!self.answers.is_empty()).then(|| self.answers.remove(0)))
+        }
+
+        fn pause(&mut self, _text: &str, _out: &mut dyn Write) -> Result<()> {
+            self.pauses += 1;
+            Ok(())
+        }
+    }
+
+    struct Rig {
+        dir: tempfile::TempDir,
+        host: Host,
+        daemon: FakeDaemon,
+        world: Arc<Mutex<World>>,
+        _shutdown: tokio::sync::oneshot::Sender<()>,
+    }
+
+    fn executable(path: &Path) {
+        std::fs::write(path, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// A computer with the named programs on `PATH`, and a daemon that runs
+    /// without an owner.
+    async fn rig(programs: &[&str]) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        for program in programs {
+            executable(&bin.join(program));
+        }
+        let world = Arc::new(Mutex::new(World::default()));
+        let (url, shutdown) = serve(Arc::clone(&world)).await;
+        let host = Host {
+            instance: None,
+            api: None,
+            user_key: dir.path().join("identity").join("user.key"),
+            data_dir: dir.path().join("data"),
+            home,
+            path_var: Some(bin.clone().into_os_string()),
+            cwd: dir.path().to_path_buf(),
+            exe: Some(bin.join("x0x")),
+            owner_load_wait: Duration::from_millis(300),
+            test_timeout: Duration::from_millis(600),
+        };
+        let daemon = FakeDaemon {
+            url,
+            world: Arc::clone(&world),
+            key_path: host.user_key.clone(),
+            up: true,
+            managed: true,
+            loads_key: true,
+            starts: 0,
+            restarts: 0,
+        };
+        Rig {
+            dir,
+            host,
+            daemon,
+            world,
+            _shutdown: shutdown,
+        }
+    }
+
+    impl Rig {
+        async fn run(
+            &mut self,
+            options: &Options,
+            script: &mut Script,
+        ) -> (Result<Report>, String) {
+            let mut out = Vec::new();
+            let result = run_with(&self.host, options, &mut self.daemon, script, &mut out).await;
+            (result, String::from_utf8(out).unwrap())
+        }
+
+        async fn run_yes(&mut self) -> (Report, String) {
+            let options = Options {
+                yes: true,
+                ..Options::default()
+            };
+            let (result, out) = self.run(&options, &mut Script::default()).await;
+            (result.unwrap(), out)
+        }
+
+        fn hook_file(&self, label: &str) -> PathBuf {
+            HookTarget::find(label).unwrap().path(&self.host.home)
+        }
+    }
+
+    fn x0x_md() -> String {
+        ["x0x", "md"].join(".")
+    }
+
+    #[tokio::test]
+    async fn fresh_install_ends_with_two_agents_that_exchanged_a_message() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let (report, out) = rig.run_yes().await;
+
+        assert!(rig.host.user_key.is_file());
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (0, 1));
+        assert!(report.ready);
+        assert!(report.owner.as_ref().unwrap().created);
+        assert!(report.daemon.as_ref().unwrap().restarted);
+        let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
+        assert_eq!(labels, ["claude", "gemini"]);
+        for agent in &report.agents {
+            assert_eq!(agent.enrolled, Enrolled::New);
+            assert_eq!(agent.hook.state, HookState::Added);
+            assert!(agent.auto_wake);
+            let hook = std::fs::read_to_string(rig.hook_file(agent.label)).unwrap();
+            assert!(hook.contains(HookTarget::find(agent.label).unwrap().command));
+        }
+        assert_eq!(report.not_found, ["antigravity", "grok"]);
+        assert!(report.test_message.as_ref().unwrap().delivered);
+
+        {
+            let world = rig.world.lock().unwrap();
+            let body = world.messages[0]["body"].as_str().unwrap();
+            assert!(body.starts_with("claude → @gemini [auto]: x0x setup test "));
+            assert_eq!(world.acked, ["m1"]);
+        }
+        for line in [
+            "Owner key created:",
+            "Back up this file now. It is your owner key",
+            "Restarting the x0x daemon",
+            "claude enrolled.",
+            "gemini enrolled.",
+            "Hook added:",
+            "Test message delivered: claude → gemini.",
+            "Done. claude and gemini can message each other.",
+            "Restart Claude Code and Gemini CLI. They load the hook at start.",
+            "x0x harness send --as claude gemini",
+            "the daemon starts gemini in the background to answer.",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in:\n{out}");
+        }
+        assert!(!out.contains(&x0x_md()));
+        assert!(!report.next_steps.join("\n").contains("export PATH"));
+    }
+
+    #[tokio::test]
+    async fn second_run_asks_nothing_and_changes_nothing() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.run_yes().await;
+        let files = [
+            rig.hook_file("claude"),
+            rig.hook_file("gemini"),
+            rig.host.data_dir.join("harnesses/claude/state.json"),
+            rig.host.data_dir.join("harnesses/gemini/rider.token"),
+            rig.host.user_key.clone(),
+        ];
+        let before: Vec<Vec<u8>> = files
+            .iter()
+            .map(|file| std::fs::read(file).unwrap())
+            .collect();
+        let tokens_before = rig.world.lock().unwrap().tokens_issued;
+        rig.world.lock().unwrap().requests.clear();
+
+        let mut script = Script::default();
+        let (result, out) = rig.run(&Options::default(), &mut script).await;
+        let report = result.unwrap();
+
+        assert!(
+            script.asked.is_empty(),
+            "nothing to change, so nothing to ask"
+        );
+        let after: Vec<Vec<u8>> = files
+            .iter()
+            .map(|file| std::fs::read(file).unwrap())
+            .collect();
+        assert_eq!(before, after);
+        assert_eq!(rig.world.lock().unwrap().tokens_issued, tokens_before);
+        assert_eq!(rig.daemon.restarts, 1, "only the first run restarts");
+        assert!(report.ready);
+        assert!(!report.owner.as_ref().unwrap().created);
+        for agent in &report.agents {
+            assert_eq!(agent.enrolled, Enrolled::Existing);
+            assert_eq!(agent.hook.state, HookState::Present);
+        }
+        assert!(out.contains(
+            "Everything is in place. Setup will send one test message from claude to gemini."
+        ));
+        assert!(!out.contains("Setup will:"));
+        assert!(out.contains("claude is already enrolled."));
+        assert_eq!(
+            rig.world.lock().unwrap().writes(),
+            ["POST /groups/g1/send", "POST /rider/inbox/ack"],
+            "a second run only sends and acknowledges the test message"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_no_changes_nothing() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script = Script {
+            answers: vec![false],
+            ..Script::default()
+        };
+        let (result, out) = rig.run(&Options::default(), &mut script).await;
+
+        assert!(result.unwrap().declined);
+        assert_eq!(script.asked, ["Continue?"]);
+        assert!(out.contains("Stopped. Nothing was changed."));
+        assert!(!rig.host.user_key.exists());
+        assert!(!rig.hook_file("claude").exists());
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_yes_at_the_terminal_runs_the_plan_and_waits_for_the_backup() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let mut script = Script {
+            answers: vec![true],
+            ..Script::default()
+        };
+        let (result, out) = rig.run(&Options::default(), &mut script).await;
+
+        assert!(result.unwrap().ready);
+        assert_eq!(script.pauses, 1, "the backup notice waits for Enter");
+        let plan_at = out.find("Setup will:").unwrap();
+        let created_at = out.find("Owner key created:").unwrap();
+        assert!(plan_at < created_at, "the plan comes before any change");
+        for step in [
+            "1. Create your owner key at",
+            "2. Restart the x0x daemon, so that it loads the owner key.",
+            "3. Enrol claude and gemini as your agents.",
+            "Pass --no-auto-wake to turn that off.",
+            "4. Add an x0x hook, so that each agent sees its messages. Files to change:",
+            "5. Send one test message from claude to gemini.",
+        ] {
+            assert!(out.contains(step), "missing {step:?} in:\n{out}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_terminal_it_refuses_unless_yes_is_passed() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let (result, _) = rig.run(&Options::default(), &mut Script::default()).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("--yes"), "{error}");
+        assert!(!rig.host.user_key.exists());
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dry_run_prints_the_plan_and_changes_nothing() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let options = Options {
+            dry_run: true,
+            ..Options::default()
+        };
+        let mut script = Script::default();
+        let (result, out) = rig.run(&options, &mut script).await;
+        let report = result.unwrap();
+
+        assert!(report.dry_run && !report.ready);
+        assert!(script.asked.is_empty());
+        assert!(out.contains("Setup will:"));
+        assert!(out.contains("Dry run: nothing was changed."));
+        assert_eq!(report.agents[0].enrolled, Enrolled::Planned);
+        assert_eq!(report.agents[0].hook.state, HookState::Planned);
+        assert!(!rig.host.user_key.exists());
+        assert!(!rig.hook_file("claude").exists());
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stopped_daemon_is_started_once_with_the_key_in_place() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.daemon.up = false;
+        let (report, out) = rig.run_yes().await;
+
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (1, 0));
+        let daemon = report.daemon.unwrap();
+        assert!(daemon.started && !daemon.restarted);
+        assert!(out.contains("Start the x0x daemon."));
+        assert!(!out.contains("Restart the x0x daemon"));
+        assert!(report.ready);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_named_with_api_is_never_restarted() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.daemon.managed = false;
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("--api"), "{error}");
+        assert!(error.contains("x0x user-id create"), "{error}");
+        assert!(!rig.host.user_key.exists());
+        assert_eq!((rig.daemon.starts, rig.daemon.restarts), (0, 0));
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_does_not_load_the_key_is_an_error() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.daemon.loads_key = false;
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("did not load the owner key"), "{error}");
+        assert_eq!(rig.daemon.restarts, 1);
+        assert!(rig.world.lock().unwrap().harnesses.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_owner_key_that_is_lost_or_unreadable_is_never_replaced() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        user_id::create(Some(rig.host.user_key.clone()), None, false)
+            .await
+            .unwrap();
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+
+        std::fs::write(&rig.host.user_key, b"not a key").unwrap();
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("cannot read it"), "{error}");
+        assert_eq!(std::fs::read(&rig.host.user_key).unwrap(), b"not a key");
+
+        std::fs::remove_file(&rig.host.user_key).unwrap();
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("its key file"), "{error}");
+        assert!(error.contains("--rotate-owner"), "{error}");
+        assert!(!rig.host.user_key.exists());
+        assert_eq!(rig.daemon.restarts, 0);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_with_another_owner_is_left_alone() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        user_id::create(Some(rig.host.user_key.clone()), None, false)
+            .await
+            .unwrap();
+        rig.world.lock().unwrap().owner = Some("ab".repeat(32));
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("Setup does not change the owner"), "{error}");
+        assert_eq!(rig.daemon.restarts, 0);
+        assert!(rig.world.lock().unwrap().writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn one_agent_is_connected_and_told_what_is_missing() {
+        let mut rig = rig(&["claude", "x0x"]).await;
+        let (report, out) = rig.run_yes().await;
+
+        assert!(!report.ready);
+        assert!(report.test_message.is_none());
+        assert_eq!(report.agents.len(), 1);
+        assert!(rig.hook_file("claude").is_file());
+        assert!(out.contains("claude is connected. x0x needs a second agent"));
+        assert!(report
+            .next_steps
+            .join("\n")
+            .contains("Connect a second agent"));
+        assert!(rig.world.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_agent_still_leaves_owner_key_and_daemon_ready() {
+        let mut rig = rig(&["x0x"]).await;
+        let (report, out) = rig.run_yes().await;
+
+        assert!(rig.host.user_key.is_file());
+        assert!(report.agents.is_empty() && !report.ready);
+        assert_eq!(
+            report.not_found,
+            ["claude", "antigravity", "gemini", "grok"]
+        );
+        assert!(out.contains("No agent is connected yet."));
+        let steps = report.next_steps.join("\n");
+        for name in [
+            "claude (Claude Code)",
+            "agy (Antigravity)",
+            "gemini (Gemini CLI)",
+        ] {
+            assert!(steps.contains(name), "{steps}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_agent_cli_outside_path_is_not_found_and_setup_says_how_to_name_it() {
+        let mut rig = rig(&["gemini", "x0x"]).await;
+        let local = rig.dir.path().join("home/.claude/local");
+        std::fs::create_dir_all(&local).unwrap();
+        executable(&local.join("claude"));
+        let (report, out) = rig.run_yes().await;
+
+        let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
+        assert_eq!(labels, ["gemini"]);
+        assert_eq!(report.not_found, ["claude", "antigravity", "grok"]);
+        assert!(
+            out.contains("not on PATH: claude, antigravity, grok"),
+            "{out}"
+        );
+        assert!(
+            report
+                .next_steps
+                .join("\n")
+                .contains("x0x setup --agent <name>"),
+            "{:?}",
+            report.next_steps
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_flag_limits_the_agents_and_rejects_an_unknown_name() {
+        let mut rig = rig(&["claude", "gemini", "grok", "x0x"]).await;
+        let options = Options {
+            yes: true,
+            agents: vec!["grok".to_string(), "claude".to_string()],
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+        let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
+        assert_eq!(labels, ["claude", "grok"]);
+        assert!(report.not_found.is_empty());
+        assert!(!rig.hook_file("gemini").exists());
+
+        let options = Options {
+            yes: true,
+            agents: vec!["gemini".to_string()],
+            ..Options::default()
+        };
+        let mut lone = self::rig(&["x0x"]).await;
+        let (result, out) = lone.run(&options, &mut Script::default()).await;
+        assert_eq!(result.unwrap().agents[0].cli, None);
+        assert!(out.contains("`gemini` is not on PATH; connected because you named it"));
+        assert!(out.contains("x0x harness enrol gemini --bin-path <ABS_PATH>"));
+        assert!(!out.contains("re-run with --bin-path"));
+
+        let options = Options {
+            yes: true,
+            agents: vec!["codex".to_string()],
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("unknown agent \"codex\""), "{error}");
+    }
+
+    #[tokio::test]
+    async fn no_hooks_leaves_every_config_file_alone() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let options = Options {
+            yes: true,
+            no_hooks: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+
+        assert!(report.ready);
+        assert!(!rig.hook_file("claude").exists());
+        assert!(!rig.hook_file("gemini").exists());
+        assert_eq!(report.agents[0].hook.state, HookState::Skipped);
+        assert!(!out.contains("Add an x0x hook"));
+        assert!(!out.contains("Restart Claude Code"));
+    }
+
+    #[tokio::test]
+    async fn a_named_instance_gets_no_hooks_and_commands_that_name_it() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.host.instance = Some("alice".to_string());
+        let (report, out) = rig.run_yes().await;
+
+        assert!(report.ready);
+        assert!(!rig.hook_file("claude").exists());
+        assert_eq!(report.agents[0].hook.state, HookState::Skipped);
+        assert!(report.warnings[0].contains("No hooks were added"));
+        assert!(out.contains("x0x --name alice harness send --as claude gemini"));
+        assert!(!out.contains("Restart Claude Code"));
+    }
+
+    #[tokio::test]
+    async fn a_config_file_that_is_not_json_is_left_alone_and_reported() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let settings = rig.hook_file("claude");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{ // a comment\n}").unwrap();
+        let (report, out) = rig.run_yes().await;
+
+        assert_eq!(
+            std::fs::read_to_string(&settings).unwrap(),
+            "{ // a comment\n}"
+        );
+        assert_eq!(report.agents[0].hook.state, HookState::Unreadable);
+        assert_eq!(report.agents[1].hook.state, HookState::Added);
+        assert!(
+            report.ready,
+            "the agents are enrolled and the message arrived"
+        );
+        assert!(out.contains("Setup will not touch"));
+        assert!(report.warnings[0].contains("claude has no x0x hook"));
+    }
+
+    #[tokio::test]
+    async fn no_auto_wake_applies_to_new_and_to_enrolled_agents() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.run_yes().await;
+        let wakes = |world: &World| -> Vec<bool> {
+            world
+                .harnesses
+                .iter()
+                .map(|entry| entry["auto_wake"].as_bool().unwrap())
+                .collect()
+        };
+        assert_eq!(wakes(&rig.world.lock().unwrap()), [true, true]);
+
+        let options = Options {
+            yes: true,
+            no_auto_wake: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+
+        assert_eq!(wakes(&rig.world.lock().unwrap()), [false, false]);
+        assert!(report.agents.iter().all(|agent| !agent.auto_wake));
+        assert!(out.contains("Stop the daemon from starting claude and gemini in the background."));
+        assert!(out.contains("The daemon no longer starts it in the background."));
+        assert!(!report
+            .next_steps
+            .join("\n")
+            .contains("in the background to answer"));
+        assert_eq!(rig.world.lock().unwrap().tokens_issued, 2, "no new token");
+    }
+
+    #[tokio::test]
+    async fn an_agent_the_daemon_forgot_is_enrolled_again() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.run_yes().await;
+        rig.world
+            .lock()
+            .unwrap()
+            .harnesses
+            .retain(|entry| entry["label"] != "claude");
+        let (report, out) = rig.run_yes().await;
+
+        assert!(out.contains("Enrol claude as your agent."));
+        assert!(out.contains("claude enrolled again: the daemon has no record of it."));
+        assert!(out.contains("gemini is already enrolled."));
+        assert_eq!(report.agents[0].enrolled, Enrolled::New);
+        assert_eq!(report.agents[1].enrolled, Enrolled::Existing);
+        assert!(report.ready);
+    }
+
+    #[tokio::test]
+    async fn a_test_message_that_does_not_arrive_fails_setup() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.world.lock().unwrap().lose_messages = true;
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("did not reach gemini"), "{error}");
+        assert!(rig.hook_file("claude").is_file(), "earlier steps stay");
+    }
+
+    #[tokio::test]
+    async fn no_test_skips_the_message_and_says_so() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        let options = Options {
+            yes: true,
+            no_test: true,
+            ..Options::default()
+        };
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+
+        assert!(report.ready && report.test_message.is_none());
+        assert!(out.contains("claude and gemini are connected. No test message was sent."));
+
+        let (result, out) = rig.run(&options, &mut Script::default()).await;
+        assert!(result.unwrap().ready);
+        assert!(out.contains("Everything is in place. Nothing to change."));
+        assert!(rig.world.lock().unwrap().messages.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hook_command_that_is_not_on_path_gets_a_first_next_step() {
+        let mut rig = rig(&["claude", "gemini"]).await;
+        let (report, out) = rig.run_yes().await;
+
+        let bin = rig.dir.path().join("bin");
+        assert!(report.next_steps[1].contains("your PATH does not have it"));
+        assert!(report.next_steps[1].contains(&format!("export PATH=\"{}:$PATH\"", bin.display())));
+        let full_path = bin.join("x0x").display().to_string();
+        assert!(
+            out.contains(&format!("{full_path} harness send --as claude gemini")),
+            "commands use the full path while x0x is off PATH:\n{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_writes_the_hooks_that_harness_setup_writes() {
+        let mut rig = rig(&["claude", "agy", "gemini", "grok", "x0x"]).await;
+        let (report, _) = rig.run_yes().await;
+        assert_eq!(report.agents.len(), harness::HOOK_TARGETS.len());
+
+        let reference = tempfile::tempdir().unwrap();
+        for target in &harness::HOOK_TARGETS {
+            target.install(reference.path()).unwrap();
+            assert_eq!(
+                std::fs::read(target.path(&rig.host.home)).unwrap(),
+                std::fs::read(target.path(reference.path())).unwrap(),
+                "{} hook differs from `x0x harness setup {}`",
+                target.tool,
+                target.label
+            );
+            assert!(!target.pending(&rig.host.home).unwrap());
+        }
+    }
+
+    #[test]
+    fn hook_program_is_the_first_word_or_the_first_quoted_string() {
+        assert_eq!(hook_program("x0x harness inbox --as claude"), "x0x");
+        assert_eq!(
+            hook_program("'/Users/a b/.local/bin/x0x' harness inbox"),
+            "/Users/a b/.local/bin/x0x"
+        );
+        assert_eq!(hook_program("  \"/opt/x0x\" harness inbox"), "/opt/x0x");
+    }
+
+    #[test]
+    fn wake_path_takes_only_a_plain_absolute_path_to_the_named_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let claude = dir.path().join("claude");
+        executable(&claude);
+        assert_eq!(wake_path(&claude, "claude").as_deref(), claude.to_str());
+        assert_eq!(wake_path(&claude, "gemini"), None);
+        assert_eq!(wake_path(Path::new("claude"), "claude"), None);
+        let dotted = dir.path().join("sub").join("..").join("claude");
+        assert_eq!(wake_path(&dotted, "claude"), None);
+    }
+
+    #[test]
+    fn test_item_needs_the_sender_and_the_nonce() {
+        let page = serde_json::json!({ "items": [
+            { "msg_id": "other-sender", "body_b64": BASE64.encode("x0x setup test abc"),
+              "rider_provenance": { "sub_agent_id": "bb" } },
+            { "msg_id": "other-text", "body_b64": BASE64.encode("x0x setup test zzz"),
+              "rider_provenance": { "sub_agent_id": "aa" } },
+            { "msg_id": "match", "body_b64": BASE64.encode("claude → @gemini [auto]: x0x setup test abc"),
+              "rider_provenance": { "sub_agent_id": "aa" } },
+        ]});
+        assert_eq!(
+            find_test_item(&page, "abc", "aa").unwrap()["msg_id"],
+            "match"
+        );
+        assert!(find_test_item(&page, "abc", "cc").is_none());
+    }
+
+    #[test]
+    fn nothing_in_this_file_points_at_the_old_install_domain() {
+        assert!(!include_str!("setup.rs").contains(&x0x_md()));
+    }
+}

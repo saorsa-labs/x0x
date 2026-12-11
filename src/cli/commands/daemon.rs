@@ -30,30 +30,68 @@ fn foreground_exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-/// `x0x start` — spawn x0xd as a background process.
-pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) -> Result<()> {
-    // Find x0xd binary: same directory as x0x, then PATH.
-    let x0xd_path = find_x0xd()?;
-
-    // Check if the target instance is already running.
-    let format = crate::cli::OutputFormat::Text;
-    if let Some(base_url) = discovered_base_url(name)? {
-        let client = DaemonClient::new(name, Some(&base_url), format)?;
-        if client.ensure_running().await.is_ok() {
-            println!("Daemon already running at {}", client.base_url());
-            return Ok(());
-        }
-    }
-
-    let mut cmd = std::process::Command::new(&x0xd_path);
+fn x0xd_command(
+    x0xd_path: &Path,
+    name: Option<&str>,
+    config: Option<&Path>,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(x0xd_path);
     if let Some(n) = name {
         cmd.arg("--name").arg(n);
     }
     if let Some(c) = config {
         cmd.arg("--config").arg(c);
     }
+    cmd
+}
+
+/// The base URL of this instance's daemon, when one answers `/health` there.
+pub(crate) async fn reachable_base_url(name: Option<&str>) -> Result<Option<String>> {
+    let Some(base_url) = discovered_base_url(name)? else {
+        return Ok(None);
+    };
+    let client = DaemonClient::new(name, Some(&base_url), OutputFormat::Text)?;
+    Ok(client
+        .ensure_running()
+        .await
+        .is_ok()
+        .then(|| client.base_url().to_string()))
+}
+
+/// Start `x0xd` for this instance in the background. Does not wait for it.
+pub(crate) fn spawn_background(
+    name: Option<&str>,
+    config: Option<&Path>,
+) -> Result<std::process::Child> {
+    let mut cmd = x0xd_command(&find_x0xd()?, name, config);
+    cmd.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // Clear any stale `INVOCATION_ID` inherited from a desktop launcher only
+    // when `/proc/self/cgroup` positively proves we are outside any `.service`
+    // unit, so a real systemd unit that invokes `x0x start` stays fail-closed.
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .is_some_and(|cg| crate::upgrade::restart::cgroup_is_provably_non_service(&cg))
+    {
+        cmd.env_remove("INVOCATION_ID");
+    }
+
+    cmd.spawn().context("failed to spawn x0xd")
+}
+
+/// `x0x start` — spawn x0xd as a background process.
+pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) -> Result<()> {
+    // Find x0xd binary: same directory as x0x, then PATH.
+    let x0xd_path = find_x0xd()?;
+
+    if let Some(base_url) = reachable_base_url(name).await? {
+        println!("Daemon already running at {base_url}");
+        return Ok(());
+    }
 
     if foreground {
+        let mut cmd = x0xd_command(&x0xd_path, name, config);
         // Replace current process with x0xd.
         #[cfg(unix)]
         {
@@ -71,31 +109,13 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
         }
     }
 
-    // Background: spawn and wait for health.
-    cmd.stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    // Clear any stale `INVOCATION_ID` inherited from a desktop launcher only
-    // when `/proc/self/cgroup` positively proves we are outside any `.service`
-    // unit, so a real systemd unit that invokes `x0x start` stays fail-closed.
-    #[cfg(target_os = "linux")]
-    if std::fs::read_to_string("/proc/self/cgroup")
-        .ok()
-        .is_some_and(|cg| crate::upgrade::restart::cgroup_is_provably_non_service(&cg))
-    {
-        cmd.env_remove("INVOCATION_ID");
-    }
-
-    let _child = cmd.spawn().context("failed to spawn x0xd")?;
+    let _child = spawn_background(name, config)?;
 
     // Poll health for up to 5 seconds.
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let Some(base_url) = discovered_base_url(name)? else {
-            continue;
-        };
-        let client = DaemonClient::new(name, Some(&base_url), format)?;
-        if client.ensure_running().await.is_ok() {
-            println!("Daemon started at {}", client.base_url());
+        if let Some(base_url) = reachable_base_url(name).await? {
+            println!("Daemon started at {base_url}");
             return Ok(());
         }
     }
@@ -106,22 +126,107 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     Ok(())
 }
 
+/// Whether a service manager starts this instance's daemon again after it
+/// exits. `None` means that this cannot be told: the daemon recorded no
+/// process id, or the platform has no check.
+pub(crate) fn respawns_after_exit(instance_dir: &Path) -> Option<bool> {
+    let pid = std::fs::read_to_string(instance_dir.join("instance.lock"))
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()?;
+    process_respawns_after_exit(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_respawns_after_exit(pid: u32) -> Option<bool> {
+    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok();
+    Some(supervisor_restarts(&environ, cgroup.as_deref()))
+}
+
+/// Whether a process has a signal that the daemon itself reads as
+/// supervision: `X0X_SUPERVISED=1`, or systemd's `INVOCATION_ID`.
+///
+/// `environ` is `NAME=value` entries separated by NUL, and `cgroup` is the
+/// text of `/proc/<pid>/cgroup`. A terminal or login session can pass
+/// `INVOCATION_ID` on to a daemon that `x0x start` launched. So the variable
+/// does not count when the cgroup proves that the process runs outside
+/// every `.service` unit.
+#[cfg(any(test, target_os = "linux"))]
+fn supervisor_restarts(environ: &[u8], cgroup: Option<&str>) -> bool {
+    use crate::upgrade::restart::{cgroup_is_provably_non_service, SUPERVISED_ENV_VAR};
+
+    if environ_value(environ, SUPERVISED_ENV_VAR).is_some_and(|value| value == b"1") {
+        return true;
+    }
+    environ_value(environ, "INVOCATION_ID").is_some_and(|id| !id.is_empty())
+        && !cgroup.is_some_and(cgroup_is_provably_non_service)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn environ_value<'a>(environ: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    environ.split(|byte| *byte == 0).find_map(|entry| {
+        entry
+            .strip_prefix(name.as_bytes())
+            .and_then(|rest| rest.strip_prefix(b"="))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn process_respawns_after_exit(pid: u32) -> Option<bool> {
+    let out = std::process::Command::new("launchctl")
+        .arg("list")
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| launchctl_list_has_pid(&String::from_utf8_lossy(&out.stdout), pid))
+}
+
+// The Windows wrapper restarts x0xd only on exit status 100 or 75. A
+// shutdown request ends with neither.
+#[cfg(target_os = "windows")]
+fn process_respawns_after_exit(_pid: u32) -> Option<bool> {
+    Some(false)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn process_respawns_after_exit(_pid: u32) -> Option<bool> {
+    None
+}
+
+/// Whether `launchctl list` output has a job that runs as process `pid`.
+/// Each row is `PID  Status  Label`; a job that is not running has `-`.
+#[cfg(any(test, target_os = "macos"))]
+fn launchctl_list_has_pid(list: &str, pid: u32) -> bool {
+    let pid = pid.to_string();
+    list.lines()
+        .any(|line| line.split_whitespace().next() == Some(pid.as_str()))
+}
+
 /// `x0x stop` — POST /shutdown
 pub async fn stop(client: &DaemonClient) -> Result<()> {
     client.ensure_running().await?;
+    request_shutdown(client).await?;
+    println!("Daemon shutting down.");
+    Ok(())
+}
+
+/// Ask the daemon to shut down. Prints nothing.
+pub(crate) async fn request_shutdown(client: &DaemonClient) -> Result<()> {
     match client.post_empty("/shutdown").await {
-        Ok(_) => println!("Daemon shutting down."),
+        Ok(_) => Ok(()),
         Err(e) => {
             // Connection reset is expected when the server shuts down.
             let msg = format!("{e:#}");
             if msg.contains("connection") || msg.contains("reset") || msg.contains("closed") {
-                println!("Daemon shutting down.");
+                Ok(())
             } else {
-                return Err(e);
+                Err(e)
             }
         }
     }
-    Ok(())
 }
 
 /// Per-check status in a doctor report (`x0x doctor --json`, #1382).
@@ -3604,6 +3709,82 @@ mod tests {
         }));
         // Should not panic — just return an error
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn launchctl_list_matches_only_the_pid_column() {
+        let list = "PID\tStatus\tLabel\n\
+                    -\t0\tcom.apple.example\n\
+                    4242\t0\tcom.saorsalabs.x0xd\n\
+                    17\t4242\tcom.example.status-is-not-a-pid\n";
+        assert!(launchctl_list_has_pid(list, 4242));
+        assert!(launchctl_list_has_pid(list, 17));
+        assert!(!launchctl_list_has_pid(list, 42));
+        assert!(!launchctl_list_has_pid(list, 0));
+    }
+
+    const SERVICE_CGROUP: &str =
+        "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x0xd.service\n";
+    const TERMINAL_CGROUP: &str = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/\
+                                   app-org.gnome.Terminal.slice/vte-spawn-abc123.scope\n";
+
+    #[test]
+    fn supervisor_is_read_from_the_two_environment_signals() {
+        assert!(supervisor_restarts(
+            b"HOME=/home/a\0INVOCATION_ID=4a11961196119611\0",
+            Some(SERVICE_CGROUP)
+        ));
+        assert!(supervisor_restarts(
+            b"X0X_SUPERVISED=1\0PATH=/bin\0",
+            Some(SERVICE_CGROUP)
+        ));
+        for no_signal in [
+            b"INVOCATION_ID=\0X0X_SUPERVISED=0\0".as_slice(),
+            b"NOT_INVOCATION_ID=1\0MY_X0X_SUPERVISED=1\0PATH=/bin\0",
+            b"INVOCATION_ID_2=1\0X0X_SUPERVISED=10\0",
+            b"",
+        ] {
+            assert!(
+                !supervisor_restarts(no_signal, Some(SERVICE_CGROUP)),
+                "{:?}",
+                String::from_utf8_lossy(no_signal)
+            );
+        }
+    }
+
+    #[test]
+    fn an_invocation_id_outside_every_service_unit_is_not_a_supervisor() {
+        let inherited = b"INVOCATION_ID=4a11961196119611\0TERM=xterm\0";
+        for outside in [
+            TERMINAL_CGROUP,
+            "0::/user.slice/user-1000.slice/session-2.scope\n",
+        ] {
+            assert!(!supervisor_restarts(inherited, Some(outside)), "{outside}");
+            assert!(
+                supervisor_restarts(b"X0X_SUPERVISED=1\0", Some(outside)),
+                "{outside}"
+            );
+        }
+        for service_or_unknown in [
+            Some(SERVICE_CGROUP),
+            Some("0::/system.slice/x0xd.service\n"),
+            Some("0::/\n"),
+            Some("not a cgroup file"),
+            None,
+        ] {
+            assert!(
+                supervisor_restarts(inherited, service_or_unknown),
+                "{service_or_unknown:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn respawns_after_exit_is_unknown_without_a_recorded_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(respawns_after_exit(dir.path()), None);
+        std::fs::write(dir.path().join("instance.lock"), "not a pid").unwrap();
+        assert_eq!(respawns_after_exit(dir.path()), None);
     }
 
     use crate::cli::commands::test_support::start_mock_server;

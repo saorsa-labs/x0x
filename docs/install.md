@@ -216,6 +216,7 @@ x0x instances
 
 After installation, run:
 
+- `x0x setup` to connect the AI agent CLIs on this computer (owner key, enrolment, hooks and a test message; see the [README](../README.md#connect-the-ai-agents-on-this-computer))
 - [verify.md](verify.md) for step-by-step validation
 - [api.md](api.md) for the quick endpoint map
 - [api-reference.md](api-reference.md) for the full REST and WebSocket reference
