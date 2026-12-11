@@ -590,6 +590,14 @@ where
     Box::pin(build())
 }
 
+pub(in crate::server) async fn load_delegation_floors_for_data_dir(
+    data_dir: &std::path::Path,
+) -> (PathBuf, x0x::groups::DelegationFloorRegister) {
+    let path = data_dir.join("delegation-floors.json");
+    let floors = x0x::groups::DelegationFloorRegister::load_from(&path).await;
+    (path, floors)
+}
+
 /// Start the x0x server in-process with explicit runtime options.
 ///
 /// All synchronous, fallible startup (data-dir create, identity load/gen,
@@ -1269,9 +1277,8 @@ async fn serve_with_options_inner(
         None
     };
 
-    let delegation_floors_path = config.data_dir.join("delegation-floors.json");
-    let delegation_floors =
-        x0x::groups::DelegationFloorRegister::load_from(&delegation_floors_path).await;
+    let (delegation_floors_path, delegation_floors) =
+        load_delegation_floors_for_data_dir(&config.data_dir).await;
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
         inference: std::sync::RwLock::new(None),
@@ -1311,6 +1318,7 @@ async fn serve_with_options_inner(
         group_card_trust: RwLock::new(HashMap::new()),
         delegation_floors: RwLock::new(delegation_floors),
         delegation_floors_path,
+        delegation_floors_persistence_lock: Mutex::new(0),
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),

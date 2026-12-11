@@ -576,7 +576,8 @@ impl GroupCard {
     /// Encode this [`GroupCard`] for the wire: binary V4 (`X0XGC4`) when
     /// neither `delegation` nor `delegation_floor` is set (byte-identical to
     /// [`Self::encode_v4`]), or a single JSON frame when either is present.
-    pub fn encode_wire(&self) -> Result<Vec<u8>, GroupWireV4Error> {
+    #[cfg(test)]
+    pub(crate) fn encode_wire(&self) -> Result<Vec<u8>, GroupWireV4Error> {
         if self.delegation.is_some() || self.delegation_floor.is_some() {
             crate::wire_compat::reject_unknown("GroupCard", self).map_err(|e| match e {
                 crate::wire_compat::WireDecodeError::UnknownVariant { .. } => {

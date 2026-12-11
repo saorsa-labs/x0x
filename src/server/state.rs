@@ -1129,6 +1129,9 @@ pub(super) struct AppState {
     pub(super) delegation_floors: RwLock<x0x::groups::DelegationFloorRegister>,
     /// Disk location for `delegation_floors` persistence.
     pub(super) delegation_floors_path: PathBuf,
+    /// Serialises durable saves of `delegation_floors` and stores the highest
+    /// persisted `mutation_gen` so concurrent saves coalesce without rollback.
+    pub(super) delegation_floors_persistence_lock: Mutex<u64>,
     /// Phase C.2: per-shard cache of signed cards received via
     /// `x0x.directory.{tag|name|id}.{N}` gossip topics.
     pub(super) directory_cache: RwLock<x0x::groups::DirectoryShardCache>,

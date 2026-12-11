@@ -7619,7 +7619,7 @@ async fn open_staging(state: &Arc<AppState>, group_key: &str, info: &GroupInfo) 
     discard_staging(state, group_key, &stable).await;
     let aliases = super::join_artifact_group_aliases(state, group_key).await;
     super::retire_local_group_join_artifacts(state, &aliases).await;
-    state.group_card_cache.write().await.remove(group_key);
+    super::remove_cached_group_cards(state, [group_key]).await;
     let mut cache_aliases = aliases;
     cache_aliases.insert(group_key.to_string());
     cache_aliases.insert(stable.clone());

@@ -206,6 +206,8 @@ impl CardVerdict {
                 .delegation_failure
                 .map(DelegationFailure::as_detail)
                 .unwrap_or("delegation_invalid"),
+            CardReplacement::Refused(CardRefusal::RevisionStep) => "revision_step",
+            CardReplacement::Refused(CardRefusal::RevisionCeiling) => "revision_ceiling",
             _ => "authority_unknown",
         }
     }
@@ -244,36 +246,38 @@ pub struct CardDelegation {
     pub signature: String,
 }
 
+struct CanonicalDelegationFields<'a> {
+    version: u8,
+    group_raw: &'a [u8],
+    owner_raw: &'a [u8],
+    owner_pk_raw: &'a [u8],
+    delegate_raw: &'a [u8],
+    granted_at_revision: u64,
+    issued_at: u64,
+    expires_at: u64,
+}
+
 impl CardDelegation {
-    fn encode_canonical_raw(
-        version: u8,
-        group_raw: &[u8],
-        owner_raw: &[u8],
-        owner_pk_raw: &[u8],
-        delegate_raw: &[u8],
-        granted_at_revision: u64,
-        issued_at: u64,
-        expires_at: u64,
-    ) -> Vec<u8> {
+    fn encode_canonical_raw(fields: &CanonicalDelegationFields<'_>) -> Vec<u8> {
         let mut buf = Vec::with_capacity(
             CARD_DELEGATION_DOMAIN.len()
                 + 1
                 + 4 * 4
-                + group_raw.len()
-                + owner_raw.len()
-                + owner_pk_raw.len()
-                + delegate_raw.len()
+                + fields.group_raw.len()
+                + fields.owner_raw.len()
+                + fields.owner_pk_raw.len()
+                + fields.delegate_raw.len()
                 + 24,
         );
         buf.extend_from_slice(CARD_DELEGATION_DOMAIN);
-        buf.push(version);
-        push_len_prefixed(&mut buf, group_raw);
-        push_len_prefixed(&mut buf, owner_raw);
-        push_len_prefixed(&mut buf, owner_pk_raw);
-        push_len_prefixed(&mut buf, delegate_raw);
-        buf.extend_from_slice(&granted_at_revision.to_le_bytes());
-        buf.extend_from_slice(&issued_at.to_le_bytes());
-        buf.extend_from_slice(&expires_at.to_le_bytes());
+        buf.push(fields.version);
+        push_len_prefixed(&mut buf, fields.group_raw);
+        push_len_prefixed(&mut buf, fields.owner_raw);
+        push_len_prefixed(&mut buf, fields.owner_pk_raw);
+        push_len_prefixed(&mut buf, fields.delegate_raw);
+        buf.extend_from_slice(&fields.granted_at_revision.to_le_bytes());
+        buf.extend_from_slice(&fields.issued_at.to_le_bytes());
+        buf.extend_from_slice(&fields.expires_at.to_le_bytes());
         buf
     }
 
@@ -292,16 +296,16 @@ impl CardDelegation {
                 .ok_or(DelegationFailure::Invalid)?;
         let delegate_raw = decode_lowercase_hex_exact(&self.delegate_agent_id, RAW_ID_BYTES)
             .ok_or(DelegationFailure::Invalid)?;
-        Ok(Self::encode_canonical_raw(
-            self.version,
-            &group_raw,
-            &owner_raw,
-            &owner_pk_raw,
-            &delegate_raw,
-            self.granted_at_revision,
-            self.issued_at,
-            self.expires_at,
-        ))
+        Ok(Self::encode_canonical_raw(&CanonicalDelegationFields {
+            version: self.version,
+            group_raw: &group_raw,
+            owner_raw: &owner_raw,
+            owner_pk_raw: &owner_pk_raw,
+            delegate_raw: &delegate_raw,
+            granted_at_revision: self.granted_at_revision,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+        }))
     }
 
     /// Mint a new owner-signed [`CardDelegation`] for `delegate_agent_id`.
@@ -353,16 +357,16 @@ impl CardDelegation {
             ));
         }
 
-        let canonical = Self::encode_canonical_raw(
-            CARD_DELEGATION_VERSION,
-            &group_raw,
-            &owner_raw,
-            &owner_pk_raw,
-            &delegate_raw,
+        let canonical = Self::encode_canonical_raw(&CanonicalDelegationFields {
+            version: CARD_DELEGATION_VERSION,
+            group_raw: &group_raw,
+            owner_raw: &owner_raw,
+            owner_pk_raw: &owner_pk_raw,
+            delegate_raw: &delegate_raw,
             granted_at_revision,
             issued_at,
             expires_at,
-        );
+        });
         let sig = sign_with_ml_dsa(owner_kp.secret_key(), &canonical)
             .map_err(|e| ApplyError::InvalidSignature(format!("delegation sign: {e:?}")))?;
 
@@ -518,16 +522,16 @@ impl CardDelegation {
             return Err(DelegationFailure::Invalid);
         }
         let sig = MlDsaSignature::from_bytes(&sig_raw).map_err(|_| DelegationFailure::Invalid)?;
-        let canonical = Self::encode_canonical_raw(
-            self.version,
-            &group_raw,
-            &owner_raw,
-            &owner_pk_raw,
-            &delegate_raw,
-            self.granted_at_revision,
-            self.issued_at,
-            self.expires_at,
-        );
+        let canonical = Self::encode_canonical_raw(&CanonicalDelegationFields {
+            version: self.version,
+            group_raw: &group_raw,
+            owner_raw: &owner_raw,
+            owner_pk_raw: &owner_pk_raw,
+            delegate_raw: &delegate_raw,
+            granted_at_revision: self.granted_at_revision,
+            issued_at: self.issued_at,
+            expires_at: self.expires_at,
+        });
         verify_with_ml_dsa(&pubkey, &canonical, &sig).map_err(|_| DelegationFailure::Invalid)?;
         Ok(())
     }
@@ -614,6 +618,10 @@ struct PersistedFloorRecord {
 struct PersistedFloorRegisterFile {
     #[serde(default)]
     entries: Vec<PersistedFloorRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fail_closed_unknown_floors: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reseeded_owners: Vec<(String, String)>,
 }
 
 /// Persistent monotonic register of owner-signed delegation floors, keyed by
@@ -626,6 +634,10 @@ struct PersistedFloorRegisterFile {
 #[derive(Debug, Clone)]
 pub struct DelegationFloorRegister {
     entries: BTreeMap<(String, String), DelegationFloorEntry>,
+    fail_closed_unknown_floors: bool,
+    reseeded_owners: BTreeSet<(String, String)>,
+    persist_blocked: bool,
+    mutation_gen: u64,
     global_unpinned_cap: usize,
     per_owner_unpinned_cap: usize,
     next_seq: u64,
@@ -645,6 +657,10 @@ impl DelegationFloorRegister {
     pub fn new(global_unpinned_cap: usize, per_owner_unpinned_cap: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
+            fail_closed_unknown_floors: false,
+            reseeded_owners: BTreeSet::new(),
+            persist_blocked: false,
+            mutation_gen: 0,
             global_unpinned_cap: global_unpinned_cap.max(1),
             per_owner_unpinned_cap: per_owner_unpinned_cap.max(1),
             next_seq: 1,
@@ -656,6 +672,20 @@ impl DelegationFloorRegister {
             group_id.to_ascii_lowercase(),
             owner_agent_id.to_ascii_lowercase(),
         )
+    }
+
+    /// True when the register started in fail-closed mode after a corrupt or
+    /// unreadable persisted file, refusing delegated cards for any `(group, owner)`
+    /// until a verified owner-signed card re-seeds it.
+    #[must_use]
+    pub fn is_fail_closed(&self) -> bool {
+        self.fail_closed_unknown_floors
+    }
+
+    /// Monotonic local mutation counter used to coalesce concurrent saves.
+    #[must_use]
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
     }
 
     /// Number of stored `(group_id, owner_agent_id)` entries.
@@ -688,13 +718,25 @@ impl DelegationFloorRegister {
     }
 
     /// Look up the live (unexpired at `now_ms`) floor for `(group_id, owner_agent_id)`.
+    ///
+    /// When the register is in fail-closed mode after a corrupt persisted file,
+    /// any `(group_id, owner_agent_id)` not yet re-seeded by a verified owner
+    /// card returns `Some(u64::MAX)` so delegated cards are refused.
     #[must_use]
     pub fn get_at(&self, group_id: &str, owner_agent_id: &str, now_ms: u64) -> Option<u64> {
         let key = Self::norm_key(group_id, owner_agent_id);
-        self.entries
+        if let Some(floor) = self
+            .entries
             .get(&key)
             .filter(|e| now_ms < e.expires_at_ms)
             .map(|e| e.floor)
+        {
+            return Some(floor);
+        }
+        if self.fail_closed_unknown_floors && !self.reseeded_owners.contains(&key) {
+            return Some(u64::MAX);
+        }
+        None
     }
 
     /// Drop entries whose TTL expired at or before `now_ms`.
@@ -723,20 +765,32 @@ impl DelegationFloorRegister {
         self.prune_expired(now_ms);
         let key = Self::norm_key(group_id, owner_agent_id);
         let expires_at_ms = now_ms.saturating_add(FLOOR_REGISTER_TTL_MS);
+        let reseeded = if self.fail_closed_unknown_floors {
+            self.reseeded_owners.insert(key.clone())
+        } else {
+            false
+        };
 
         if let Some(existing) = self.entries.get_mut(&key) {
             if floor < existing.floor {
-                return false;
+                if reseeded {
+                    self.mutation_gen = self.mutation_gen.saturating_add(1);
+                }
+                return reseeded;
             }
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
-            let changed = floor > existing.floor
+            let changed = reseeded
+                || floor > existing.floor
                 || expires_at_ms > existing.expires_at_ms
                 || now_ms > existing.updated_at_ms;
             existing.floor = existing.floor.max(floor);
             existing.updated_at_ms = existing.updated_at_ms.max(now_ms);
             existing.expires_at_ms = existing.expires_at_ms.max(expires_at_ms);
             existing.seq = seq;
+            if changed {
+                self.mutation_gen = self.mutation_gen.saturating_add(1);
+            }
             return changed;
         }
 
@@ -758,6 +812,7 @@ impl DelegationFloorRegister {
             self.enforce_per_owner_cap(&owner_norm, &is_pinned);
             self.enforce_global_cap(&is_pinned);
         }
+        self.mutation_gen = self.mutation_gen.saturating_add(1);
         true
     }
 
@@ -772,12 +827,7 @@ impl DelegationFloorRegister {
         now_ms: u64,
         is_pinned: impl Fn(&str) -> bool,
     ) -> bool {
-        let Some(floor) = card.delegation_floor else {
-            return false;
-        };
-        if floor == 0
-            || floor > card.revision
-            || card.revision == u64::MAX
+        if card.revision == u64::MAX
             || card.owner_agent_id.is_empty()
             || !card
                 .authority_agent_id
@@ -788,13 +838,26 @@ impl DelegationFloorRegister {
         if !(was_admitted_replace || cached_owner_matches || stub_genesis_owner_matches) {
             return false;
         }
-        self.record(
-            &card.group_id,
-            &card.owner_agent_id,
-            floor,
-            now_ms,
-            is_pinned,
-        )
+        if let Some(floor) = card.delegation_floor {
+            if floor == 0 || floor > card.revision {
+                return false;
+            }
+            return self.record(
+                &card.group_id,
+                &card.owner_agent_id,
+                floor,
+                now_ms,
+                is_pinned,
+            );
+        }
+        if self.fail_closed_unknown_floors {
+            let key = Self::norm_key(&card.group_id, &card.owner_agent_id);
+            if self.reseeded_owners.insert(key) {
+                self.mutation_gen = self.mutation_gen.saturating_add(1);
+                return true;
+            }
+        }
+        false
     }
 
     fn enforce_per_owner_cap(&mut self, owner_norm: &str, is_pinned: &impl Fn(&str) -> bool) {
@@ -854,6 +917,8 @@ impl DelegationFloorRegister {
                     seq: e.seq,
                 })
                 .collect(),
+            fail_closed_unknown_floors: self.fail_closed_unknown_floors,
+            reseeded_owners: self.reseeded_owners.iter().cloned().collect(),
         };
         serde_json::to_vec(&file)
     }
@@ -862,7 +927,15 @@ impl DelegationFloorRegister {
     /// invalid floor-0 entries).
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let file: PersistedFloorRegisterFile = serde_json::from_slice(bytes)?;
-        let mut reg = Self::default();
+        let mut reg = Self {
+            fail_closed_unknown_floors: file.fail_closed_unknown_floors,
+            ..Self::default()
+        };
+        for (g, o) in file.reseeded_owners {
+            if !g.is_empty() && !o.is_empty() {
+                reg.reseeded_owners.insert(Self::norm_key(&g, &o));
+            }
+        }
         let mut max_seq = 0u64;
         for rec in file.entries {
             if rec.floor == 0 || rec.group_id.is_empty() || rec.owner_agent_id.is_empty() {
@@ -892,41 +965,92 @@ impl DelegationFloorRegister {
     }
 
     /// Load a persisted floor register from `path` (returns default if absent).
+    ///
+    /// On a corrupt or unreadable file, preserves the corrupt file (moving it
+    /// aside when possible), logs loudly, and returns a fail-closed register
+    /// that refuses delegated cards until a verified owner card re-seeds each
+    /// `(group_id, owner_agent_id)`.
     pub async fn load_from(path: &Path) -> Self {
         match tokio::fs::read(path).await {
             Ok(bytes) => match Self::from_json_bytes(&bytes) {
                 Ok(reg) => reg,
                 Err(e) => {
-                    tracing::warn!(
+                    tracing::error!(
                         path = %path.display(),
-                        "failed to parse persisted delegation floor register: {e}"
+                        "corrupt persisted delegation floor register ({e}); failing closed until owner cards re-seed floors"
                     );
-                    Self::default()
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis();
+                    let file_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "delegation-floors.json".to_string());
+                    let aside = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
+                    match tokio::fs::rename(path, &aside).await {
+                        Ok(()) => {
+                            tracing::error!(
+                                from = %path.display(),
+                                to = %aside.display(),
+                                "moved corrupt delegation floor register aside"
+                            );
+                            let reg = Self {
+                                fail_closed_unknown_floors: true,
+                                ..Self::default()
+                            };
+                            if let Err(save_err) = reg.save_to(path).await {
+                                tracing::error!(
+                                    path = %path.display(),
+                                    "failed to persist fail-closed delegation floor marker: {save_err}"
+                                );
+                            }
+                            reg
+                        }
+                        Err(rename_err) => {
+                            tracing::error!(
+                                path = %path.display(),
+                                "failed to move corrupt delegation floor register aside ({rename_err}); keeping corrupt file and refusing writes"
+                            );
+                            Self {
+                                fail_closed_unknown_floors: true,
+                                persist_blocked: true,
+                                ..Self::default()
+                            }
+                        }
+                    }
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(e) => {
-                tracing::warn!(
+                tracing::error!(
                     path = %path.display(),
-                    "failed to read persisted delegation floor register: {e}"
+                    "failed to read persisted delegation floor register ({e}); failing closed and refusing writes"
                 );
-                Self::default()
+                Self {
+                    fail_closed_unknown_floors: true,
+                    persist_blocked: true,
+                    ..Self::default()
+                }
             }
         }
     }
 
-    /// Persist this floor register atomically (temp file + rename) to `path`.
+    /// Persist this floor register durably and atomically (unique temp file +
+    /// fsync + atomic rename + parent dir fsync) to `path`.
     pub async fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        if self.persist_blocked {
+            return Err(std::io::Error::other(
+                "refusing to overwrite un-archived corrupt delegation floor register",
+            ));
+        }
         let bytes = self
             .to_json_bytes()
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
-        let tmp = path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, &bytes).await?;
-        tokio::fs::rename(&tmp, path).await?;
-        Ok(())
+        crate::profile::write_atomically(path, &bytes).await
     }
 }
 
@@ -1148,7 +1272,7 @@ impl GroupCard {
         let pubkey = MlDsaPublicKey::from_bytes(&pubkey_bytes)
             .map_err(|e| ApplyError::InvalidSignature(format!("bad pubkey: {e:?}")))?;
         let derived = hex::encode(ant_quic::derive_peer_id_from_public_key(&pubkey).0);
-        if !derived.eq_ignore_ascii_case(&self.authority_agent_id) {
+        if derived != self.authority_agent_id {
             return Err(ApplyError::InvalidSignature(format!(
                 "authority_agent_id {} != derived {}",
                 self.authority_agent_id, derived
@@ -1272,9 +1396,29 @@ impl GroupCard {
         revocations: &RevocationSet,
         floors: &DelegationFloorRegister,
     ) -> CardVerdict {
-        self.authority_verdict_with_delegation(
-            cached,
+        let ctx = DelegationContext {
+            cached_card: cached,
             cached_trust,
+            stub_genesis_owner: None,
+        };
+        self.replacement_verdict_with_context(&ctx, roster_admins, now_ms, revocations, floors)
+    }
+
+    /// Full delegation- and floor-aware replacement verdict using an explicit
+    /// [`DelegationContext`] (including `stub_genesis_owner` for §4.6 defence in depth).
+    #[must_use]
+    pub fn replacement_verdict_with_context(
+        &self,
+        ctx: &DelegationContext<'_>,
+        roster_admins: Option<&BTreeSet<String>>,
+        now_ms: u64,
+        revocations: &RevocationSet,
+        floors: &DelegationFloorRegister,
+    ) -> CardVerdict {
+        self.authority_verdict_with_delegation(
+            ctx.cached_card,
+            ctx.cached_trust,
+            ctx.stub_genesis_owner,
             roster_admins,
             now_ms,
             revocations,
@@ -1300,6 +1444,7 @@ impl GroupCard {
         self.authority_verdict_with_delegation(
             cached,
             cached_trust,
+            None,
             roster_admins,
             now_ms,
             revocations,
@@ -1317,6 +1462,7 @@ impl GroupCard {
         &self,
         cached: Option<&GroupCard>,
         cached_trust: Option<&CachedCardTrust>,
+        stub_genesis_owner: Option<&str>,
         roster_admins: Option<&BTreeSet<String>>,
         now_ms: u64,
         revocations: &RevocationSet,
@@ -1400,7 +1546,7 @@ impl GroupCard {
             let ctx = DelegationContext {
                 cached_card: cached_opt,
                 cached_trust: trust_opt,
-                stub_genesis_owner: None,
+                stub_genesis_owner,
             };
             Some(
                 del.verify(self, &ctx, now_ms, revocations, floors)
@@ -1509,11 +1655,12 @@ impl GroupCard {
                         revocations,
                         floors,
                     );
+                    let owner_trust = CachedCardTrust::inferred_without_delegation(self);
                     if d1_live {
-                        return in_order(CachedCardTrust::OwnerSigned);
+                        return in_order(owner_trust);
                     }
                     // Owner-reclaim lever (§6.1): unconditional Replace when cached D1 is invalid.
-                    return CardVerdict::replace(CachedCardTrust::OwnerSigned);
+                    return CardVerdict::replace(owner_trust);
                 }
                 if is_same_key {
                     return match eval_delegation(Some(cached), Some(&effective_cached_trust)) {
@@ -1535,7 +1682,7 @@ impl GroupCard {
             }
             CachedCardTrust::Unproven | CachedCardTrust::Unsigned => {
                 if is_cached_owner {
-                    return CardVerdict::replace(CachedCardTrust::OwnerSigned);
+                    return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(self));
                 }
                 if is_same_key {
                     if let Some(Ok(del)) =
@@ -1623,7 +1770,7 @@ impl GroupCard {
                 .authority_agent_id
                 .eq_ignore_ascii_case(&cached.owner_agent_id)
         {
-            return CardVerdict::replace(CachedCardTrust::OwnerSigned);
+            return CardVerdict::replace(CachedCardTrust::inferred_without_delegation(self));
         }
         CardVerdict::refused(CardRefusal::Authority, None)
     }
@@ -2019,10 +2166,10 @@ mod tests {
     #[test]
     fn owner_offline_delegation_canonical_bytes_golden_vector_and_domain() {
         assert_eq!(CARD_DELEGATION_DOMAIN, b"x0x.group.card-delegation.v1\0");
-        let group_raw = [0x11u8; 32];
-        let owner_raw = [0x22u8; 32];
-        let owner_pk_raw = [0x33u8; ML_DSA_65_PUBLIC_KEY_BYTES];
-        let delegate_raw = [0x44u8; 32];
+        let group_raw = [0x1au8; 32];
+        let owner_raw = [0x2bu8; 32];
+        let owner_pk_raw = [0x3cu8; ML_DSA_65_PUBLIC_KEY_BYTES];
+        let delegate_raw = [0x4du8; 32];
         let granted_at_revision: u64 = 0x0102_0304_0506_0708;
         let issued_at: u64 = 0x1112_1314_1516_1718;
         let expires_at: u64 = 0x2122_2324_2526_2728;

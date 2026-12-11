@@ -409,6 +409,32 @@ impl DirectoryShardCache {
         revocations: &RevocationSet,
         floors: &DelegationFloorRegister,
     ) -> Result<CardVerdict, CardRefusal> {
+        self.insert_checked_with_stub_owner(
+            kind,
+            shard,
+            card,
+            None,
+            roster_admins,
+            now_ms,
+            revocations,
+            floors,
+        )
+    }
+
+    /// Delegation- and floor-aware shard insertion with optional
+    /// `stub_genesis_owner` binding for defence in depth (§4.6).
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_checked_with_stub_owner(
+        &mut self,
+        kind: ShardKind,
+        shard: u32,
+        card: GroupCard,
+        stub_genesis_owner: Option<&str>,
+        roster_admins: Option<&BTreeSet<String>>,
+        now_ms: u64,
+        revocations: &RevocationSet,
+        floors: &DelegationFloorRegister,
+    ) -> Result<CardVerdict, CardRefusal> {
         let verdict_for = |cached: Option<&GroupCard>, cached_trust: Option<&CachedCardTrust>| {
             if card.withdrawn {
                 card.withdrawal_verdict_with_delegation(
@@ -420,9 +446,13 @@ impl DirectoryShardCache {
                     floors,
                 )
             } else {
-                card.replacement_verdict_with_delegation(
-                    cached,
+                let ctx = crate::groups::directory::DelegationContext {
+                    cached_card: cached,
                     cached_trust,
+                    stub_genesis_owner,
+                };
+                card.replacement_verdict_with_context(
+                    &ctx,
                     roster_admins,
                     now_ms,
                     revocations,
