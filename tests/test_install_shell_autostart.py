@@ -263,6 +263,94 @@ esac
             self.assertIn("instance name must start with alphanumeric", output)
             self.assertNotIn("Downloading", output)
 
+    def _run_flags_only(self, args: list[str]) -> tuple[subprocess.CompletedProcess, Path, Path]:
+        """Run install.sh with fake curl/wget that record any call, so a
+        test can prove nothing was downloaded or installed."""
+        tmp = Path(tempfile.mkdtemp(dir=self._tmp.name))
+        fake_bin = tmp / "fake-bin"
+        home = tmp / "home"
+        fetched = tmp / "fetched.log"
+        fake_bin.mkdir(exist_ok=True)
+        home.mkdir(exist_ok=True)
+        fake_uname(fake_bin)
+        for tool in ("curl", "wget"):
+            write_executable(
+                fake_bin / tool,
+                f"""#!/usr/bin/env sh
+printf '%s %s\\n' "{tool}" "$*" >> "{fetched}"
+exit 1
+""",
+            )
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_DATA_HOME": str(tmp / "data"),
+                "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+            }
+        )
+        result = subprocess.run(
+            ["sh", str(INSTALL_SH), *args],
+            cwd=ROOT,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        return result, fetched, home
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_help_prints_usage_and_installs_nothing(self) -> None:
+        """#2426: --help and -h print usage on stdout, exit 0, fetch nothing."""
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                result, fetched, home = self._run_flags_only([flag])
+                self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertIn("Usage: install.sh [OPTIONS]", result.stdout)
+                for option in ("--name NAME", "--no-start", "--verify-only", "--autostart"):
+                    self.assertIn(option, result.stdout)
+                self.assertNotIn("x0x.md", result.stdout)
+                self.assertFalse(fetched.exists(), fetched.read_text() if fetched.exists() else "")
+                self.assertFalse((home / ".local" / "bin").exists())
+
+    def test_unknown_option_exits_2_before_download(self) -> None:
+        """#2426: a typo or unsupported flag exits 2 with usage on stderr,
+        before any download, install or daemon start, even after a valid flag."""
+        cases = (
+            ["--dry-run"],
+            ["--unknown-flag"],
+            ["--typo=1"],
+            ["--autostrat"],
+            ["--no-start", "--bogus"],
+            ["--name", "alice", "-x"],
+            ["stray-positional"],
+        )
+        for args in cases:
+            with self.subTest(args=args):
+                result, fetched, home = self._run_flags_only(args)
+                self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
+                self.assertIn(f"Error: unknown option: {args[-1]}", result.stderr)
+                self.assertIn("Usage: install.sh [OPTIONS]", result.stderr)
+                self.assertNotIn("Downloading", result.stdout + result.stderr)
+                self.assertFalse(fetched.exists(), fetched.read_text() if fetched.exists() else "")
+                self.assertFalse((home / ".local" / "bin").exists())
+
+    def test_valid_options_still_reach_the_download(self) -> None:
+        """#2426: known flags keep parsing; the run gets past argument
+        handling to the release download (which the fake curl refuses)."""
+        for args in (["--verify-only"], ["--no-start"], ["--name=alice", "--no-start"], ["--autostart", "--no-start"]):
+            with self.subTest(args=args):
+                result, fetched, _home = self._run_flags_only(args)
+                self.assertNotEqual(result.returncode, 2, result.stderr + result.stdout)
+                self.assertNotIn("unknown option", result.stderr)
+                self.assertTrue(fetched.exists(), result.stderr + result.stdout)
+
     def test_missing_daemon_binary_fails_before_starting_stale_daemon(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)

@@ -44,8 +44,34 @@ TRUSTED_FPR="CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29"
 
 # ── Parse args ────────────────────────────────────────────────────────────────
 
+usage() {
+    cat <<'USAGE'
+Usage: install.sh [OPTIONS]
+
+Downloads the latest x0x release, verifies it, installs x0xd and x0x to
+~/.local/bin, and starts the daemon.
+
+Options:
+  --name NAME     Install and start a named instance (1-64 letters, digits
+                  or hyphens, starting with a letter or digit)
+  --no-start      Install, but do not start the daemon
+  --verify-only   Download and verify the release; install nothing
+  --autostart     Also start the daemon on boot
+  -h, --help      Show this help and exit
+
+Any other option is an error: nothing is downloaded or installed.
+USAGE
+}
+
+# Issue #2426: an unknown option must stop the installer before it downloads,
+# installs or starts anything. A typo or an unsupported flag such as
+# --dry-run used to be skipped, and the full install ran.
 while [ $# -gt 0 ]; do
     case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
         --autostart)
             AUTOSTART=true
             shift
@@ -72,7 +98,10 @@ while [ $# -gt 0 ]; do
             shift
             ;;
         *)
-            shift
+            echo "Error: unknown option: $1" >&2
+            echo >&2
+            usage >&2
+            exit 2
             ;;
     esac
 done
