@@ -1807,6 +1807,7 @@ fn response_fields(method: Method, path: &str) -> &'static [&'static str] {
             ],
         ),
         (Method::Get, "/groups/:id/state", &["group_id"]),
+        (Method::Get, "/history", &["records"]),
         (Method::Get, "/groups/:id/members", &["members"]),
         (Method::Get, "/groups/:id/requests", &["requests"]),
         (Method::Get, "/groups", &["groups"]),
