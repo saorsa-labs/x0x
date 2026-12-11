@@ -4477,6 +4477,9 @@ async fn publish_listed_to_contacts_card(state: &AppState, card: x0x::groups::Gr
 
     // Enumerate Trusted + Known contacts. Blocked and Unknown are skipped.
     for contact in contacts.list() {
+        if state.shutdown_started.is_cancelled() {
+            return;
+        }
         if contact.trust_level == TrustLevel::Blocked || contact.trust_level == TrustLevel::Unknown
         {
             continue;
@@ -4485,15 +4488,16 @@ async fn publish_listed_to_contacts_card(state: &AppState, card: x0x::groups::Gr
         if hex_id == my_hex {
             continue;
         }
-        match state
-            .agent
-            .send_direct_with_config(
+        let result = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            res = state.agent.send_direct_with_config(
                 &contact.agent_id,
                 payload.clone(),
                 direct_message_send_config(),
-            )
-            .await
-        {
+            ) => res,
+        };
+        match result {
             Ok(receipt) => tracing::info!(
                 group_id = %card.group_id,
                 recipient = %hex_id,
@@ -5092,7 +5096,14 @@ pub(in crate::server) fn spawn_named_group_event_delivery(
 ) {
     if let Some(delivery) = named_group_event_delivery_future(state, recipient_hex, event, "direct")
     {
-        state.spawn_detached(delivery);
+        let shutdown = state.shutdown_started.clone();
+        state.spawn_detached(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = delivery => {}
+            }
+        });
     }
 }
 
@@ -5107,9 +5118,18 @@ fn spawn_named_group_event_delivery_after(
     if let Some(delivery) =
         named_group_event_delivery_future(state, recipient_hex, event, "delayed")
     {
+        let shutdown = state.shutdown_started.clone();
         state.spawn_detached(async move {
-            tokio::time::sleep(delay).await;
-            delivery.await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = delivery => {}
+            }
         });
     }
 }
@@ -5261,8 +5281,16 @@ fn spawn_group_control_event_redelivery(
         let state = task_state;
         let start = tokio::time::Instant::now();
         for (index, offset) in schedule.iter().enumerate() {
-            tokio::time::sleep_until(start + *offset).await;
-            publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = tokio::time::sleep_until(start + *offset) => {}
+            }
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = publish_named_group_metadata_event(&state, &metadata_topic, &event) => {}
+            }
             for recipient in &recipients {
                 spawn_named_group_event_delivery(&state, recipient, &event);
             }
@@ -16459,11 +16487,17 @@ async fn request_treekem_catchup_page(
             return false;
         }
     };
-    if let Err(e) = state
-        .agent
-        .send_direct_with_config(peer, payload, direct_message_send_config())
-        .await
-    {
+    if state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let send_result = tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => return false,
+        res = state
+            .agent
+            .send_direct_with_config(peer, payload, direct_message_send_config()) => res,
+    };
+    if let Err(e) = send_result {
         tracing::debug!(group_id = %group_id, peer = %hex::encode(peer.as_bytes()), "paged TreeKEM catch-up request failed: {e}");
         return false;
     }
@@ -16522,6 +16556,9 @@ async fn request_treekem_catchup_for_epoch_ahead(
     observed_epoch: u64,
     observed: bool,
 ) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     let key = {
         let groups = state.named_groups.read().await;
         let Some(key) = groups
@@ -16556,8 +16593,19 @@ async fn request_treekem_catchup_for_epoch_ahead(
     let mut since = tokio::time::Instant::now();
     let mut round = 0;
     loop {
+        if state.shutdown_started.is_cancelled() {
+            state.treekem_epoch_ahead_targets.lock().await.remove(&key);
+            return;
+        }
         if round > 0 {
-            tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE).await;
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => {
+                    state.treekem_epoch_ahead_targets.lock().await.remove(&key);
+                    return;
+                }
+                () = tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE) => {}
+            }
         }
         let latest = state
             .treekem_epoch_ahead_targets
@@ -16582,6 +16630,10 @@ async fn request_treekem_catchup_for_epoch_ahead(
         covered = latest.observations;
         let outcome =
             request_treekem_catchup_round(state, &key, target, round, since, &mut asked).await;
+        if state.shutdown_started.is_cancelled() {
+            state.treekem_epoch_ahead_targets.lock().await.remove(&key);
+            return;
+        }
         round += 1;
         let more = outcome
             .is_some_and(|all_asked| round < TREEKEM_EPOCH_AHEAD_CATCHUP_ROUNDS || !all_asked);
@@ -16741,15 +16793,21 @@ async fn request_treekem_catchup_round(
         }));
         chosen
     };
+    if state.shutdown_started.is_cancelled() {
+        return None;
+    }
     // Send to the chosen peers together. A send to an offline peer runs
     // until its DM timeouts end, and in series it would hold back the
     // next round, which asks the peers that can answer.
-    let _sent = futures::future::join_all(
-        chosen
-            .iter()
-            .map(|peer| request_treekem_catchup_page(state, &key, peer)),
-    )
-    .await;
+    tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => return None,
+        _sent = futures::future::join_all(
+            chosen
+                .iter()
+                .map(|peer| request_treekem_catchup_page(state, &key, peer)),
+        ) => {}
+    }
     Some(peers.iter().all(|peer| asked.contains(peer)))
 }
 
@@ -16949,6 +17007,9 @@ where
 /// while the group moves. The group stays pending until the pass is done,
 /// a member reports the local head, or this member leaves the group.
 async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     state
         .treekem_start_catchup_passes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16968,14 +17029,19 @@ async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
                 // Judge the cycle only after that task ends, or a cycle that
                 // asked nobody would look like "no newer epoch".
                 let deadline = tokio::time::Instant::now() + TREEKEM_START_CATCHUP_HANDOFF_WAIT;
-                while tokio::time::Instant::now() < deadline
+                while !state.shutdown_started.is_cancelled()
+                    && tokio::time::Instant::now() < deadline
                     && state
                         .treekem_epoch_ahead_targets
                         .lock()
                         .await
                         .contains_key(&key)
                 {
-                    tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE).await;
+                    tokio::select! {
+                        biased;
+                        () = state.shutdown_started.cancelled() => break,
+                        () = tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE) => {}
+                    }
                 }
             }
         },
@@ -16988,6 +17054,10 @@ async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
         },
     )
     .await;
+    // Do not clear the outage record if shutdown cut the pass short.
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     if end == TreeKemStartCatchupEnd::Done
         || !treekem_start_catchup_groups(state)
             .await
@@ -17010,7 +17080,19 @@ fn spawn_treekem_start_catchup(state: &Arc<AppState>, keys: Vec<String>) {
         let mut join_ended = state.treekem_network_join_ended.subscribe();
         let _admitted = state.spawn_detached(async move {
             request_treekem_catchup_after_start(&task_state, &key).await;
-            if join_ended.wait_for(|ended| *ended).await.is_err() {
+            if task_state.shutdown_started.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = task_state.shutdown_started.cancelled() => return,
+                res = join_ended.wait_for(|ended| *ended) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            if task_state.shutdown_started.is_cancelled() {
                 return;
             }
             let still_pending = task_state
@@ -17481,7 +17563,9 @@ pub(in crate::server) async fn run_treekem_reconnect_catchup(state: Arc<AppState
         let admitted = state.spawn_detached(async move {
             loop {
                 run_treekem_reconnect_pass(&pass_state).await;
-                if !pass_state.treekem_reconnect_gate.finish() {
+                if pass_state.shutdown_started.is_cancelled()
+                    || !pass_state.treekem_reconnect_gate.finish()
+                {
                     return;
                 }
             }
@@ -17517,11 +17601,17 @@ async fn mark_treekem_reconnect_pass(state: &AppState, keys: &[String]) {
 /// [`TREEKEM_RECONNECT_TURN`], and the groups that stay pending again
 /// after each wait of [`TREEKEM_RECONNECT_RETRY`].
 async fn run_treekem_reconnect_pass(state: &Arc<AppState>) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     let keys = treekem_start_catchup_groups(state).await;
     if keys.is_empty() {
         return;
     }
     mark_treekem_reconnect_pass(state, &keys).await;
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     state
         .treekem_reconnect_catchup_passes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -17536,33 +17626,36 @@ async fn run_treekem_reconnect_pass(state: &Arc<AppState>) {
     let spawn = move |task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>| {
         spawn_state.spawn_detached(task)
     };
-    drive_treekem_reconnect_pass(
-        keys,
-        (TREEKEM_RECONNECT_CONCURRENCY, TREEKEM_RECONNECT_TURN),
-        || {
-            use rand::Rng;
-            let max_ms = u64::try_from(TREEKEM_RECONNECT_JITTER.as_millis()).unwrap_or(u64::MAX);
-            Duration::from_millis(rand::thread_rng().gen_range(0..=max_ms))
-        },
-        {
-            let run_state = Arc::clone(state);
-            move |key: String| {
-                let state = Arc::clone(&run_state);
-                async move { request_treekem_catchup_after_start(&state, &key).await }
-            }
-        },
-        &spawn,
-        |key| {
-            state
-                .treekem_start_catchup_pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(key)
-        },
-        &TREEKEM_RECONNECT_RETRY,
-        &state.treekem_reconnect_gate,
-    )
-    .await;
+    tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => {}
+        () = drive_treekem_reconnect_pass(
+            keys,
+            (TREEKEM_RECONNECT_CONCURRENCY, TREEKEM_RECONNECT_TURN),
+            || {
+                use rand::Rng;
+                let max_ms = u64::try_from(TREEKEM_RECONNECT_JITTER.as_millis()).unwrap_or(u64::MAX);
+                Duration::from_millis(rand::thread_rng().gen_range(0..=max_ms))
+            },
+            {
+                let run_state = Arc::clone(state);
+                move |key: String| {
+                    let state = Arc::clone(&run_state);
+                    async move { request_treekem_catchup_after_start(&state, &key).await }
+                }
+            },
+            &spawn,
+            |key| {
+                state
+                    .treekem_start_catchup_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(key)
+            },
+            &TREEKEM_RECONNECT_RETRY,
+            &state.treekem_reconnect_gate,
+        ) => {}
+    }
 }
 
 /// ADR 0110 §3: the one route for missing leaf evidence. Every S4 path
@@ -17650,6 +17743,9 @@ async fn request_member_key_package_catchup(
     };
     let from_epoch = treekem_catchup_cursor_epoch(state, &fence_ids, head_epoch).await;
     for candidate_hex in candidates {
+        if state.shutdown_started.is_cancelled() {
+            return;
+        }
         if candidate_hex.eq_ignore_ascii_case(&local_agent_hex) {
             continue;
         }
@@ -17692,11 +17788,14 @@ async fn request_member_key_package_catchup(
             member_agent_id,
         ))
         .await;
-        if let Err(e) = state
-            .agent
-            .send_direct_with_config(&peer, payload, direct_message_send_config())
-            .await
-        {
+        let send_result = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            res = state
+                .agent
+                .send_direct_with_config(&peer, payload, direct_message_send_config()) => res,
+        };
+        if let Err(e) = send_result {
             tracing::debug!(group_id = %group_id, member = %LogHexId::agent(&member_agent_id), peer = %candidate_hex, "member-keyed TreeKEM catch-up request failed: {e}");
         }
     }
@@ -23488,12 +23587,19 @@ pub(in crate::server) async fn create_named_group(
                         let group_id_for_card = group_id_hex.clone();
                         // #1269: shutdown-owned; it holds the AppState.
                         state.spawn_detached(async move {
-                            tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
-                            publish_group_card_to_discovery(
-                                state_for_card.as_ref(),
-                                &group_id_for_card,
-                            )
-                            .await;
+                            tokio::select! {
+                                biased;
+                                () = state_for_card.shutdown_started.cancelled() => return,
+                                () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
+                            }
+                            tokio::select! {
+                                biased;
+                                () = state_for_card.shutdown_started.cancelled() => {}
+                                () = publish_group_card_to_discovery(
+                                    state_for_card.as_ref(),
+                                    &group_id_for_card,
+                                ) => {}
+                            }
                         });
                     }
                     Ok(None) => {}
@@ -23530,12 +23636,19 @@ pub(in crate::server) async fn create_named_group(
             let announcement_bytes = announcement.to_string().into_bytes();
             // #1269: shutdown-owned; it holds the AppState across the delay.
             state.spawn_detached(async move {
-                tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
-                if let Err(e) = state_for_chat
-                    .agent
-                    .publish(&chat_topic_for_chat, announcement_bytes)
-                    .await
-                {
+                tokio::select! {
+                    biased;
+                    () = state_for_chat.shutdown_started.cancelled() => return,
+                    () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
+                }
+                let result = tokio::select! {
+                    biased;
+                    () = state_for_chat.shutdown_started.cancelled() => return,
+                    res = state_for_chat
+                        .agent
+                        .publish(&chat_topic_for_chat, announcement_bytes) => res,
+                };
+                if let Err(e) = result {
                     tracing::debug!(topic = %chat_topic_for_chat, "chat-create publish failed: {e}");
                 }
             });
@@ -25628,8 +25741,17 @@ fn spawn_delegation_carrier_redelivery(
         let state = task_state;
         let start = tokio::time::Instant::now();
         for (index, offset) in schedule.iter().enumerate() {
-            tokio::time::sleep_until(start + *offset).await;
-            if let Err(e) = state.agent.publish_with_fanout(&topic, bytes.clone()).await {
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = tokio::time::sleep_until(start + *offset) => {}
+            }
+            let fanout_res = tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                res = state.agent.publish_with_fanout(&topic, bytes.clone()) => res,
+            };
+            if let Err(e) = fanout_res {
                 tracing::debug!(
                     topic = %LogHexId::topic(&topic),
                     "delegation carrier resend publish failed: {e}"
@@ -25640,11 +25762,14 @@ fn spawn_delegation_carrier_redelivery(
             // PER-GROUP public listener only lazily, so a resend confined to
             // the group topic reaches nobody who was rebuilt since the grant
             // — exactly the delegate this repair exists for.
-            if let Err(e) = state
-                .agent
-                .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, bytes.clone())
-                .await
-            {
+            let global_res = tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                res = state
+                    .agent
+                    .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, bytes.clone()) => res,
+            };
+            if let Err(e) = global_res {
                 tracing::debug!(
                     topic = GLOBAL_PUBLIC_MESSAGE_TOPIC,
                     "delegation carrier resend global fallback failed: {e}"
@@ -26167,11 +26292,14 @@ fn spawn_group_public_message_fanout_race(
         // when `global_copy` (a fresh per-group topic, or a delegation
         // carrier's first send).
         if global_copy {
-            if let Err(e) = gossip_state
-                .agent
-                .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, gossip_bytes)
-                .await
-            {
+            let publish_res = tokio::select! {
+                biased;
+                () = gossip_state.shutdown_started.cancelled() => return,
+                res = gossip_state
+                    .agent
+                    .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, gossip_bytes) => res,
+            };
+            if let Err(e) = publish_res {
                 tracing::warn!(
                     topic = GLOBAL_PUBLIC_MESSAGE_TOPIC,
                     group_id = %gossip_group,
@@ -26215,8 +26343,13 @@ fn spawn_group_public_message_delivery(
             );
             // #1274: drained like the real unicast it stands in for.
             let hung = Arc::clone(&outstanding);
+            let shutdown = state.shutdown_started.clone();
             if !state.spawn_detached(async move {
-                tokio::time::sleep(Duration::from_secs(24)).await;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(24)) => {}
+                }
                 hung.fetch_sub(1, Ordering::Relaxed);
             }) {
                 outstanding.fetch_sub(1, Ordering::Relaxed);
@@ -26257,6 +26390,7 @@ fn spawn_group_public_message_delivery(
     let recipient_label = recipient_hex.to_string();
     let group_id = msg.group_id.clone();
     let task_outstanding = Arc::clone(&outstanding);
+    let shutdown = state.shutdown_started.clone();
     // #1274: a send only (see `spawn_group_public_message_fanout_race`), so
     // it is detached and the shutdown drain may abort it. A send that
     // shutdown refuses is never started and no longer counts as outstanding.
@@ -26268,14 +26402,19 @@ fn spawn_group_public_message_delivery(
             &recipient_label,
         ))
         .await;
-        match agent
-            .send_direct_with_config(
+        let send_res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                outstanding.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            res = agent.send_direct_with_config(
                 &recipient,
                 payload,
                 group_public_message_direct_delivery_config(),
-            )
-            .await
-        {
+            ) => res,
+        };
+        match send_res {
             Ok(_) => {}
             Err(e) if !group_public_unicast_is_retryable(&e) => {
                 tracing::info!(
@@ -39764,6 +39903,7 @@ fn spawn_predecessor_relay_fallback_offer(
     dm_payload.extend_from_slice(GROUP_PREDECESSOR_RELAY_DM_PREFIX);
     dm_payload.extend_from_slice(envelope);
     let agent = Arc::clone(&state.agent);
+    let shutdown = state.shutdown_started.clone();
     let creator = creator_hex.to_string();
     let fallback_digest: [u8; 32] = blake3::hash(envelope).into();
     let group = group_id.to_string();
@@ -39772,14 +39912,16 @@ fn spawn_predecessor_relay_fallback_offer(
     let admitted = state.spawn_detached(async move {
         #[cfg(test)]
         detached_send_test_seam::park(&pause_key).await;
-        if let Err(e) = agent
-            .send_direct_with_config(
+        let send_res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            res = agent.send_direct_with_config(
                 &creator_id,
                 dm_payload,
                 predecessor_relay_delivery_config(&fallback_digest, &creator_id),
-            )
-            .await
-        {
+            ) => res,
+        };
+        if let Err(e) = send_res {
             tracing::warn!(
                 group_id = %LogHexId::group(&group),
                 creator = %LogHexId::agent(&creator),
@@ -59708,6 +59850,7 @@ pub(in crate::server) mod tests {
             pending_welcome_acks: RwLock::new(HashMap::new()),
             pending_welcome_streams: Mutex::new(Some(HashMap::new())),
             detached_tasks: StdMutex::new(Some(Vec::new())),
+            detached_task_labels: StdMutex::new(HashMap::new()),
             shielded_tasks: StdMutex::new(Some(Vec::new())),
             shutdown_started: tokio_util::sync::CancellationToken::new(),
             join_artifact_egress: StdMutex::new(HashMap::new()),
