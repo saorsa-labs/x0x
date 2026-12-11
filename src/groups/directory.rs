@@ -201,6 +201,7 @@ impl CardVerdict {
     /// Map a refusal verdict to the HTTP 409 `detail` string.
     #[must_use]
     pub fn conflict_detail(&self) -> &'static str {
+        debug_assert!(matches!(self.replacement, CardReplacement::Refused(_)));
         match self.replacement {
             CardReplacement::Refused(CardRefusal::Delegation) => self
                 .delegation_failure
@@ -208,7 +209,9 @@ impl CardVerdict {
                 .unwrap_or("delegation_invalid"),
             CardReplacement::Refused(CardRefusal::RevisionStep) => "revision_step",
             CardReplacement::Refused(CardRefusal::RevisionCeiling) => "revision_ceiling",
-            _ => "authority_unknown",
+            CardReplacement::Refused(CardRefusal::Authority)
+            | CardReplacement::Replace
+            | CardReplacement::Stale => "authority_unknown",
         }
     }
 }
@@ -384,7 +387,9 @@ impl CardDelegation {
     }
 
     /// Verify this delegation against `card`, `context`, `now_ms`,
-    /// `revocations`, and `floors`. Cheap checks run strictly before ML-DSA.
+    /// `revocations`, and `floors` following the design §4.2 check order
+    /// (all cheap structural, binding, axis, time, floor, and revocation
+    /// checks strictly precede ML-DSA-65 verification).
     pub fn verify(
         &self,
         card: &GroupCard,
@@ -393,7 +398,6 @@ impl CardDelegation {
         revocations: &RevocationSet,
         floors: &DelegationFloorRegister,
     ) -> Result<(), DelegationFailure> {
-        // 1. Version and exact-width lowercase hex fields.
         if self.version != CARD_DELEGATION_VERSION {
             return Err(DelegationFailure::Invalid);
         }
@@ -409,12 +413,10 @@ impl CardDelegation {
         let sig_raw = decode_lowercase_hex_exact(&self.signature, ML_DSA_65_SIGNATURE_BYTES)
             .ok_or(DelegationFailure::Invalid)?;
 
-        // 2. Owner cannot delegate to self.
         if self.delegate_agent_id == self.owner_agent_id {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 3. Card binding (ASCII-case-insensitive for legacy JSON card fields).
         if !self.group_id.eq_ignore_ascii_case(&card.group_id)
             || !self
                 .owner_agent_id
@@ -426,7 +428,6 @@ impl CardDelegation {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 4. Context binding (cached card owner + defence-in-depth stub owner).
         if let Some(cached) = context.cached_card {
             if cached.owner_agent_id.is_empty()
                 || !self
@@ -442,15 +443,19 @@ impl CardDelegation {
             }
         }
 
-        // 5. Axis exclusion: OwnerCertified / Home (and Unknown) never accept card delegation.
         if matches!(
             card.policy_summary.admission,
             GroupAdmission::OwnerCertified(_) | GroupAdmission::Unknown
-        ) {
+        ) || context.cached_card.is_some_and(|cached| {
+            cached.is_signed()
+                && matches!(
+                    cached.policy_summary.admission,
+                    GroupAdmission::OwnerCertified(_)
+                )
+        }) {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 6. Time sanity (all saturating; reject, never clamp).
         if self.expires_at <= self.issued_at {
             return Err(DelegationFailure::Invalid);
         }
@@ -467,12 +472,10 @@ impl CardDelegation {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 7. Revision sanity (no u64::MAX, no backdating).
         if self.granted_at_revision == u64::MAX || card.revision < self.granted_at_revision {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 8. Effective floor: max(register floor, cached OwnerSigned card floor).
         let register_floor = floors
             .get_at(&self.group_id, &self.owner_agent_id, now_ms)
             .unwrap_or(0);
@@ -503,7 +506,6 @@ impl CardDelegation {
             return Err(DelegationFailure::Floored);
         }
 
-        // 9. Neither delegate nor owner revoked.
         let mut delegate_arr = [0u8; RAW_ID_BYTES];
         delegate_arr.copy_from_slice(&delegate_raw);
         let mut owner_arr = [0u8; RAW_ID_BYTES];
@@ -514,7 +516,6 @@ impl CardDelegation {
             return Err(DelegationFailure::Invalid);
         }
 
-        // 10. ML-DSA-65 signature verify under owner_public_key derived to owner_agent_id.
         let pubkey =
             MlDsaPublicKey::from_bytes(&owner_pk_raw).map_err(|_| DelegationFailure::Invalid)?;
         let derived = ant_quic::derive_peer_id_from_public_key(&pubkey).0;
@@ -620,6 +621,8 @@ struct PersistedFloorRegisterFile {
     entries: Vec<PersistedFloorRecord>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     fail_closed_unknown_floors: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fail_closed_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     reseeded_owners: Vec<(String, String)>,
 }
@@ -628,13 +631,15 @@ struct PersistedFloorRegisterFile {
 /// normalised lowercase `(group_id, owner_agent_id)`.
 ///
 /// Decoupled from the 24 h card cache so cache pruning cannot resurrect a
-/// demoted admin. Entries for groups held locally (memberships, stubs, or live
-/// cached cards) are pinned against LRU eviction; unpinned entries are bounded
-/// both globally and per normalised `owner_agent_id`.
+/// demoted admin. Entries for groups held locally in `named_groups`
+/// (memberships and stubs) are pinned against LRU eviction; unpinned entries
+/// (including cards present only in the discovery cache) are bounded both
+/// globally and per normalised `owner_agent_id`.
 #[derive(Debug, Clone)]
 pub struct DelegationFloorRegister {
     entries: BTreeMap<(String, String), DelegationFloorEntry>,
     fail_closed_unknown_floors: bool,
+    fail_closed_since_ms: Option<u64>,
     reseeded_owners: BTreeSet<(String, String)>,
     persist_blocked: bool,
     mutation_gen: u64,
@@ -658,6 +663,7 @@ impl DelegationFloorRegister {
         Self {
             entries: BTreeMap::new(),
             fail_closed_unknown_floors: false,
+            fail_closed_since_ms: None,
             reseeded_owners: BTreeSet::new(),
             persist_blocked: false,
             mutation_gen: 0,
@@ -674,12 +680,57 @@ impl DelegationFloorRegister {
         )
     }
 
-    /// True when the register started in fail-closed mode after a corrupt or
-    /// unreadable persisted file, refusing delegated cards for any `(group, owner)`
-    /// until a verified owner-signed card re-seeds it.
+    fn current_unix_ms() -> u64 {
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
+    /// True when the register is flagged fail-closed after a corrupt or
+    /// unreadable persisted file.
     #[must_use]
     pub fn is_fail_closed(&self) -> bool {
         self.fail_closed_unknown_floors
+    }
+
+    /// True when fail-closed mode is still active at `now_ms`.
+    #[must_use]
+    pub fn is_fail_closed_at(&self, now_ms: u64) -> bool {
+        if !self.fail_closed_unknown_floors {
+            return false;
+        }
+        match self.fail_closed_since_ms {
+            Some(since) => now_ms < since.saturating_add(FLOOR_REGISTER_TTL_MS),
+            None => true,
+        }
+    }
+
+    /// Timestamp when fail-closed mode started, if active.
+    #[must_use]
+    pub fn fail_closed_since_ms(&self) -> Option<u64> {
+        self.fail_closed_since_ms
+    }
+
+    /// Number of unfloored owner reseeds recorded during the current
+    /// fail-closed window.
+    #[must_use]
+    pub fn reseeded_owner_count(&self) -> usize {
+        self.reseeded_owners.len()
+    }
+
+    fn maybe_clear_expired_fail_closed(&mut self, now_ms: u64) -> bool {
+        if self.fail_closed_unknown_floors && !self.is_fail_closed_at(now_ms) {
+            self.fail_closed_unknown_floors = false;
+            self.fail_closed_since_ms = None;
+            self.reseeded_owners.clear();
+            self.mutation_gen = self.mutation_gen.saturating_add(1);
+            return true;
+        }
+        false
     }
 
     /// Monotonic local mutation counter used to coalesce concurrent saves.
@@ -719,9 +770,9 @@ impl DelegationFloorRegister {
 
     /// Look up the live (unexpired at `now_ms`) floor for `(group_id, owner_agent_id)`.
     ///
-    /// When the register is in fail-closed mode after a corrupt persisted file,
-    /// any `(group_id, owner_agent_id)` not yet re-seeded by a verified owner
-    /// card returns `Some(u64::MAX)` so delegated cards are refused.
+    /// While fail-closed mode is active at `now_ms` after a corrupt persisted
+    /// file, any `(group_id, owner_agent_id)` without a live entry and not
+    /// re-seeded returns `Some(u64::MAX)` so delegated cards are refused.
     #[must_use]
     pub fn get_at(&self, group_id: &str, owner_agent_id: &str, now_ms: u64) -> Option<u64> {
         let key = Self::norm_key(group_id, owner_agent_id);
@@ -733,14 +784,16 @@ impl DelegationFloorRegister {
         {
             return Some(floor);
         }
-        if self.fail_closed_unknown_floors && !self.reseeded_owners.contains(&key) {
+        if self.is_fail_closed_at(now_ms) && !self.reseeded_owners.contains(&key) {
             return Some(u64::MAX);
         }
         None
     }
 
-    /// Drop entries whose TTL expired at or before `now_ms`.
+    /// Drop entries whose TTL expired at or before `now_ms`, and clear
+    /// fail-closed mode once its TTL window has elapsed.
     pub fn prune_expired(&mut self, now_ms: u64) -> usize {
+        self.maybe_clear_expired_fail_closed(now_ms);
         let before = self.entries.len();
         self.entries.retain(|_, e| now_ms < e.expires_at_ms);
         before.saturating_sub(self.entries.len())
@@ -749,7 +802,8 @@ impl DelegationFloorRegister {
     /// Record a monotonic floor for `(group_id, owner_agent_id)`.
     ///
     /// Floors of `0` are never stored. `is_pinned` receives the normalised
-    /// lowercase `group_id` and protects held/cached groups from LRU eviction.
+    /// lowercase `group_id` and protects locally held groups (memberships and
+    /// stubs) from LRU eviction. Unpinned caps are enforced on every insert.
     /// Returns `true` when the register state changed.
     pub fn record(
         &mut self,
@@ -762,25 +816,21 @@ impl DelegationFloorRegister {
         if floor == 0 || group_id.is_empty() || owner_agent_id.is_empty() {
             return false;
         }
-        self.prune_expired(now_ms);
+        let fail_closed_cleared = self.maybe_clear_expired_fail_closed(now_ms);
+        self.entries.retain(|_, e| now_ms < e.expires_at_ms);
         let key = Self::norm_key(group_id, owner_agent_id);
         let expires_at_ms = now_ms.saturating_add(FLOOR_REGISTER_TTL_MS);
-        let reseeded = if self.fail_closed_unknown_floors {
-            self.reseeded_owners.insert(key.clone())
-        } else {
-            false
-        };
 
         if let Some(existing) = self.entries.get_mut(&key) {
             if floor < existing.floor {
-                if reseeded {
-                    self.mutation_gen = self.mutation_gen.saturating_add(1);
-                }
-                return reseeded;
+                // Safe not to refresh `expires_at_ms`: `FLOOR_REGISTER_TTL_MS >=
+                // MAX_DELEGATION_VALIDITY_MS`, so any delegation predating
+                // `existing.floor` has already expired before `existing.expires_at_ms`.
+                return fail_closed_cleared;
             }
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
-            let changed = reseeded
+            let changed = fail_closed_cleared
                 || floor > existing.floor
                 || expires_at_ms > existing.expires_at_ms
                 || now_ms > existing.updated_at_ms;
@@ -797,7 +847,6 @@ impl DelegationFloorRegister {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
         let owner_norm = key.1.clone();
-        let inserted_pinned = is_pinned(&key.0);
         self.entries.insert(
             key,
             DelegationFloorEntry {
@@ -808,10 +857,8 @@ impl DelegationFloorRegister {
             },
         );
 
-        if !inserted_pinned {
-            self.enforce_per_owner_cap(&owner_norm, &is_pinned);
-            self.enforce_global_cap(&is_pinned);
-        }
+        self.enforce_per_owner_cap(&owner_norm, &is_pinned);
+        self.enforce_global_cap(&is_pinned);
         self.mutation_gen = self.mutation_gen.saturating_add(1);
         true
     }
@@ -850,55 +897,76 @@ impl DelegationFloorRegister {
                 is_pinned,
             );
         }
+        let fail_closed_cleared = self.maybe_clear_expired_fail_closed(now_ms);
         if self.fail_closed_unknown_floors {
+            // An unfloored owner card issued at or before the corruption
+            // timestamp may predate a demotion whose floor was lost.
+            let issued_after_corruption = self
+                .fail_closed_since_ms
+                .is_some_and(|since| card.issued_at > since);
+            if !issued_after_corruption {
+                return fail_closed_cleared;
+            }
             let key = Self::norm_key(&card.group_id, &card.owner_agent_id);
+            if self.reseeded_owners.contains(&key) {
+                return fail_closed_cleared;
+            }
+            if !is_pinned(&key.0) {
+                let owner_unpinned = self
+                    .reseeded_owners
+                    .iter()
+                    .filter(|(g, o)| o == &key.1 && !is_pinned(g))
+                    .count();
+                let global_unpinned = self
+                    .reseeded_owners
+                    .iter()
+                    .filter(|(g, _)| !is_pinned(g))
+                    .count();
+                if owner_unpinned >= self.per_owner_unpinned_cap
+                    || global_unpinned >= self.global_unpinned_cap
+                {
+                    return fail_closed_cleared;
+                }
+            }
             if self.reseeded_owners.insert(key) {
                 self.mutation_gen = self.mutation_gen.saturating_add(1);
                 return true;
             }
         }
-        false
+        fail_closed_cleared
     }
 
     fn enforce_per_owner_cap(&mut self, owner_norm: &str, is_pinned: &impl Fn(&str) -> bool) {
-        loop {
-            let unpinned: Vec<((String, String), u64, u64)> = self
-                .entries
-                .iter()
-                .filter(|((g, o), _)| o == owner_norm && !is_pinned(g))
-                .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
-                .collect();
-            if unpinned.len() <= self.per_owner_unpinned_cap {
-                break;
-            }
-            let Some((oldest_key, _, _)) = unpinned
-                .into_iter()
-                .min_by_key(|(_, updated, seq)| (*updated, *seq))
-            else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
+        let mut unpinned: Vec<((String, String), u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|((g, o), _)| o == owner_norm && !is_pinned(g))
+            .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
+            .collect();
+        if unpinned.len() <= self.per_owner_unpinned_cap {
+            return;
+        }
+        let to_evict = unpinned.len() - self.per_owner_unpinned_cap;
+        unpinned.sort_unstable_by_key(|(_, updated, seq)| (*updated, *seq));
+        for (key, _, _) in unpinned.into_iter().take(to_evict) {
+            self.entries.remove(&key);
         }
     }
 
     fn enforce_global_cap(&mut self, is_pinned: &impl Fn(&str) -> bool) {
-        loop {
-            let unpinned: Vec<((String, String), u64, u64)> = self
-                .entries
-                .iter()
-                .filter(|((g, _), _)| !is_pinned(g))
-                .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
-                .collect();
-            if unpinned.len() <= self.global_unpinned_cap {
-                break;
-            }
-            let Some((oldest_key, _, _)) = unpinned
-                .into_iter()
-                .min_by_key(|(_, updated, seq)| (*updated, *seq))
-            else {
-                break;
-            };
-            self.entries.remove(&oldest_key);
+        let mut unpinned: Vec<((String, String), u64, u64)> = self
+            .entries
+            .iter()
+            .filter(|((g, _), _)| !is_pinned(g))
+            .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
+            .collect();
+        if unpinned.len() <= self.global_unpinned_cap {
+            return;
+        }
+        let to_evict = unpinned.len() - self.global_unpinned_cap;
+        unpinned.sort_unstable_by_key(|(_, updated, seq)| (*updated, *seq));
+        for (key, _, _) in unpinned.into_iter().take(to_evict) {
+            self.entries.remove(&key);
         }
     }
 
@@ -918,6 +986,7 @@ impl DelegationFloorRegister {
                 })
                 .collect(),
             fail_closed_unknown_floors: self.fail_closed_unknown_floors,
+            fail_closed_since_ms: self.fail_closed_since_ms,
             reseeded_owners: self.reseeded_owners.iter().cloned().collect(),
         };
         serde_json::to_vec(&file)
@@ -928,15 +997,16 @@ impl DelegationFloorRegister {
     ///
     /// Caps and pinning are intentionally not enforced during deserialization:
     /// whether a group is pinned depends on external runtime state (local
-    /// memberships, stubs, and live cached cards) unavailable here, and
-    /// evicting without the pin predicate could drop a pinned group's floor
-    /// across a restart and resurrect a demoted admin. The local daemon
-    /// enforces both per-owner and global unpinned caps on every
-    /// [`Self::record`] call against the live pin predicate before persisting.
+    /// memberships and stubs) unavailable here, and evicting without the pin
+    /// predicate could drop a pinned group's floor across a restart and
+    /// resurrect a demoted admin. The local daemon enforces both per-owner and
+    /// global unpinned caps on every [`Self::record`] call against the live
+    /// pin predicate before persisting.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, serde_json::Error> {
         let file: PersistedFloorRegisterFile = serde_json::from_slice(bytes)?;
         let mut reg = Self {
             fail_closed_unknown_floors: file.fail_closed_unknown_floors,
+            fail_closed_since_ms: file.fail_closed_since_ms,
             ..Self::default()
         };
         for (g, o) in file.reseeded_owners {
@@ -974,59 +1044,73 @@ impl DelegationFloorRegister {
 
     /// Load a persisted floor register from `path` (returns default if absent).
     ///
-    /// On a corrupt or unreadable file, preserves the corrupt file (moving it
-    /// aside when possible), logs loudly, and returns a fail-closed register
-    /// that refuses delegated cards until a verified owner card re-seeds each
-    /// `(group_id, owner_agent_id)`.
+    /// On a corrupt or unreadable file, preserves a durable backup of the
+    /// corrupt file and atomically replaces `path` with a fail-closed marker
+    /// stamped with the current timestamp (so `path` is never absent across a
+    /// crash). Fail-closed mode expires automatically after
+    /// `FLOOR_REGISTER_TTL_MS`.
     pub async fn load_from(path: &Path) -> Self {
+        Self::load_from_at(path, Self::current_unix_ms()).await
+    }
+
+    /// Deterministic-clock variant of [`Self::load_from`].
+    pub async fn load_from_at(path: &Path, now_ms: u64) -> Self {
         match tokio::fs::read(path).await {
             Ok(bytes) => match Self::from_json_bytes(&bytes) {
-                Ok(reg) => reg,
+                Ok(mut reg) => {
+                    if reg.fail_closed_unknown_floors && reg.fail_closed_since_ms.is_none() {
+                        reg.fail_closed_since_ms = Some(now_ms);
+                        reg.mutation_gen = reg.mutation_gen.saturating_add(1);
+                        let _ = reg.save_to(path).await;
+                    } else if reg.maybe_clear_expired_fail_closed(now_ms) {
+                        let _ = reg.save_to(path).await;
+                    }
+                    reg
+                }
                 Err(e) => {
                     tracing::error!(
                         path = %path.display(),
-                        "corrupt persisted delegation floor register ({e}); failing closed until owner cards re-seed floors"
+                        "corrupt persisted delegation floor register ({e}); failing closed until owner cards re-seed floors or TTL elapses"
                     );
-                    let ts = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis();
                     let file_name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "delegation-floors.json".to_string());
-                    let aside = path.with_file_name(format!("{file_name}.corrupt.{ts}"));
-                    match tokio::fs::rename(path, &aside).await {
-                        Ok(()) => {
-                            tracing::error!(
-                                from = %path.display(),
-                                to = %aside.display(),
-                                "moved corrupt delegation floor register aside"
-                            );
-                            let reg = Self {
-                                fail_closed_unknown_floors: true,
-                                ..Self::default()
-                            };
-                            if let Err(save_err) = reg.save_to(path).await {
-                                tracing::error!(
-                                    path = %path.display(),
-                                    "failed to persist fail-closed delegation floor marker: {save_err}"
-                                );
-                            }
-                            reg
-                        }
-                        Err(rename_err) => {
-                            tracing::error!(
-                                path = %path.display(),
-                                "failed to move corrupt delegation floor register aside ({rename_err}); keeping corrupt file and refusing writes"
-                            );
-                            Self {
-                                fail_closed_unknown_floors: true,
-                                persist_blocked: true,
-                                ..Self::default()
-                            }
-                        }
+                    let aside = path.with_file_name(format!("{file_name}.corrupt.{now_ms}"));
+                    // Preserve the corrupt bytes atomically before touching `path` so
+                    // a crash or write failure never leaves `path` missing (fail-open).
+                    if let Err(backup_err) = crate::profile::write_atomically(&aside, &bytes).await
+                    {
+                        tracing::error!(
+                            path = %path.display(),
+                            backup = %aside.display(),
+                            "failed to archive corrupt delegation floor register ({backup_err}); keeping corrupt file and refusing writes"
+                        );
+                        return Self {
+                            fail_closed_unknown_floors: true,
+                            fail_closed_since_ms: Some(now_ms),
+                            persist_blocked: true,
+                            ..Self::default()
+                        };
                     }
+                    tracing::error!(
+                        from = %path.display(),
+                        to = %aside.display(),
+                        "archived corrupt delegation floor register"
+                    );
+                    let mut reg = Self {
+                        fail_closed_unknown_floors: true,
+                        fail_closed_since_ms: Some(now_ms),
+                        ..Self::default()
+                    };
+                    if let Err(save_err) = reg.save_to(path).await {
+                        tracing::error!(
+                            path = %path.display(),
+                            "failed to persist fail-closed delegation floor marker ({save_err}); keeping corrupt file and refusing writes"
+                        );
+                        reg.persist_blocked = true;
+                    }
+                    reg
                 }
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -1037,6 +1121,7 @@ impl DelegationFloorRegister {
                 );
                 Self {
                     fail_closed_unknown_floors: true,
+                    fail_closed_since_ms: Some(now_ms),
                     persist_blocked: true,
                     ..Self::default()
                 }
@@ -1698,7 +1783,7 @@ impl GroupCard {
         match &effective_cached_trust {
             CachedCardTrust::OwnerSigned => {
                 if is_same_key {
-                    return in_order(CachedCardTrust::OwnerSigned);
+                    return in_order(CachedCardTrust::inferred_without_delegation(self));
                 }
                 match eval_delegation(Some(cached), Some(&effective_cached_trust)) {
                     Some(Ok(del)) => in_order(delegated_trust(del)),
@@ -1970,7 +2055,7 @@ fn delegated_trust(del: &CardDelegation) -> CachedCardTrust {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cached_delegation_is_live(
+pub(crate) fn cached_delegation_is_live(
     cached: &GroupCard,
     delegate: &str,
     granted_at_revision: u64,
@@ -4704,5 +4789,197 @@ mod tests {
         let blocked = DelegationFloorRegister::load_from(&unreadable_as_dir).await;
         assert!(blocked.is_fail_closed());
         assert!(blocked.save_to(&unreadable_as_dir).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn owner_offline_delegation_fail_closed_expires_and_gates_unfloored_reseeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("delegation-floors.json");
+        tokio::fs::write(&path, b"{corrupt").await.unwrap();
+
+        let owner = AgentKeypair::generate().unwrap();
+        let stranger = AgentKeypair::generate().unwrap();
+        let owner_hex = agent_hex(&owner);
+        let stranger_hex = agent_hex(&stranger);
+        let gid1 = "f1".repeat(32);
+        let gid2 = "f2".repeat(32);
+        let gid3 = "f3".repeat(32);
+        let corrupt_at = TEST_NOW_MS;
+
+        let mut reg = DelegationFloorRegister::load_from_at(&path, corrupt_at).await;
+        assert!(reg.is_fail_closed());
+        assert!(reg.is_fail_closed_at(corrupt_at));
+        assert_eq!(reg.fail_closed_since_ms(), Some(corrupt_at));
+        assert_eq!(reg.get_at(&gid1, &owner_hex, corrupt_at), Some(u64::MAX));
+
+        // Pre-corruption unfloored owner card (issued_at <= corrupt_at) MUST NOT reseed.
+        let pre_corrupt_card = card_for(&gid1, &owner_hex, 3, corrupt_at, &owner, None, None);
+        assert!(!reg.record_from_verified_card(
+            &pre_corrupt_card,
+            true,
+            false,
+            false,
+            corrupt_at + 10,
+            |_| true,
+        ));
+        assert_eq!(
+            reg.get_at(&gid1, &owner_hex, corrupt_at + 10),
+            Some(u64::MAX)
+        );
+
+        let older_card = card_for(&gid1, &owner_hex, 3, corrupt_at - 1_000, &owner, None, None);
+        assert!(!reg.record_from_verified_card(
+            &older_card,
+            true,
+            false,
+            false,
+            corrupt_at + 10,
+            |_| true,
+        ));
+        assert_eq!(
+            reg.get_at(&gid1, &owner_hex, corrupt_at + 10),
+            Some(u64::MAX)
+        );
+
+        // Post-corruption unfloored owner card (issued_at > corrupt_at) reseeds (gid1, owner).
+        let post_corrupt_card = card_for(&gid1, &owner_hex, 4, corrupt_at + 1, &owner, None, None);
+        assert!(reg.record_from_verified_card(
+            &post_corrupt_card,
+            true,
+            false,
+            false,
+            corrupt_at + 20,
+            |_| true,
+        ));
+        assert_eq!(reg.get_at(&gid1, &owner_hex, corrupt_at + 20), None);
+        assert_eq!(
+            reg.get_at(&gid2, &owner_hex, corrupt_at + 20),
+            Some(u64::MAX)
+        );
+
+        // Floored owner card reseeds (gid2, owner) with its floor even if issued_at <= corrupt_at.
+        let floored_card = card_for(
+            &gid2,
+            &owner_hex,
+            7,
+            corrupt_at - 500,
+            &owner,
+            None,
+            Some(7),
+        );
+        assert!(reg.record_from_verified_card(
+            &floored_card,
+            true,
+            false,
+            false,
+            corrupt_at + 30,
+            |_| true,
+        ));
+        assert_eq!(reg.get_at(&gid2, &owner_hex, corrupt_at + 30), Some(7));
+
+        // Stranger unpinned unfloored cards cannot grow reseeded_owners past per-owner cap.
+        let mut small = DelegationFloorRegister::new(8, 3);
+        small.fail_closed_unknown_floors = true;
+        small.fail_closed_since_ms = Some(corrupt_at);
+        for i in 0..10u8 {
+            let g = format!("{i:02x}").repeat(32);
+            let card = card_for(
+                &g,
+                &stranger_hex,
+                1,
+                corrupt_at + 1 + u64::from(i),
+                &stranger,
+                None,
+                None,
+            );
+            let _ = small.record_from_verified_card(
+                &card,
+                true,
+                false,
+                false,
+                corrupt_at + 100 + u64::from(i),
+                |_| false,
+            );
+        }
+        assert_eq!(small.reseeded_owner_count(), 3);
+
+        // Fail-closed expires automatically at corrupt_at + FLOOR_REGISTER_TTL_MS.
+        let after_ttl = corrupt_at + FLOOR_REGISTER_TTL_MS;
+        assert!(!reg.is_fail_closed_at(after_ttl));
+        assert_eq!(reg.get_at(&gid3, &owner_hex, after_ttl), None);
+
+        reg.save_to(&path).await.unwrap();
+        let reloaded_expired = DelegationFloorRegister::load_from_at(&path, after_ttl).await;
+        assert!(!reloaded_expired.is_fail_closed());
+        assert_eq!(reloaded_expired.reseeded_owner_count(), 0);
+        assert_eq!(reloaded_expired.get_at(&gid3, &owner_hex, after_ttl), None);
+    }
+
+    #[test]
+    fn owner_offline_delegation_caps_enforced_even_on_pinned_insert_and_cached_owner_certified() {
+        let owner = AgentKeypair::generate().unwrap();
+        let admin = AgentKeypair::generate().unwrap();
+        let owner_hex = agent_hex(&owner);
+        let admin_hex = agent_hex(&admin);
+        let revocations = RevocationSet::new();
+
+        // Caps apply on every insert path, including when inserting a pinned group
+        // after previously pinned groups became unpinned.
+        let mut reg = DelegationFloorRegister::new(4, 2);
+        let g1 = "a1".repeat(32);
+        let g2 = "a2".repeat(32);
+        let g3 = "a3".repeat(32);
+        let g4 = "a4".repeat(32);
+        let pinned_g = "a5".repeat(32);
+        // Initially g1..g4 are pinned, so all 4 are stored.
+        for (idx, g) in [&g1, &g2, &g3, &g4].iter().enumerate() {
+            assert!(reg.record(g, &owner_hex, 1, TEST_NOW_MS + idx as u64, |_| true));
+        }
+        assert_eq!(reg.owner_entry_count(&owner_hex), 4);
+        // Now only pinned_g is pinned; inserting pinned_g still enforces caps on g1..g4.
+        assert!(reg.record(&pinned_g, &owner_hex, 2, TEST_NOW_MS + 10, |g| g
+            == pinned_g));
+        assert_eq!(reg.get(&pinned_g, &owner_hex), Some(2));
+        assert_eq!(reg.owner_entry_count(&owner_hex), 3); // pinned_g + 2 newest unpinned (g3, g4)
+        assert_eq!(reg.get(&g1, &owner_hex), None);
+        assert_eq!(reg.get(&g2, &owner_hex), None);
+        assert_eq!(reg.get(&g3, &owner_hex), Some(1));
+        assert_eq!(reg.get(&g4, &owner_hex), Some(1));
+
+        // Cached signed OwnerCertified card refuses incoming delegation even if
+        // incoming card self-declares RequestAccess.
+        let gid = "b7".repeat(32);
+        let mut cached_home = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &owner, None, None);
+        cached_home.policy_summary.admission =
+            GroupAdmission::OwnerCertified(crate::identity::UserId([0x77; 32]));
+        cached_home.sign(&owner).unwrap();
+
+        let del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &admin_hex,
+            2,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let incoming = card_for(
+            &gid,
+            &owner_hex,
+            3,
+            TEST_NOW_MS + 1,
+            &admin,
+            Some(del.clone()),
+            None,
+        );
+        let ctx = DelegationContext {
+            cached_card: Some(&cached_home),
+            cached_trust: Some(&CachedCardTrust::OwnerSigned),
+            stub_genesis_owner: None,
+        };
+        assert_eq!(
+            del.verify(&incoming, &ctx, TEST_NOW_MS + 1, &revocations, &reg),
+            Err(DelegationFailure::Invalid)
+        );
     }
 }

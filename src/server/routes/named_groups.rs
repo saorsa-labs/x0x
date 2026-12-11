@@ -397,7 +397,11 @@ async fn stub_delegate_provenance_is_live(
                     && cached.group_id.eq_ignore_ascii_case(group_id)
                     && cached.owner_agent_id.eq_ignore_ascii_case(&owner_hex)
             })
-            .and_then(|cached| cached.delegation_floor)
+            .and_then(|cached| {
+                cached
+                    .delegation_floor
+                    .filter(|&f| f > 0 && f <= cached.revision)
+            })
             .unwrap_or(0)
     };
     let effective_floor = reg_floor.max(cached_owner_floor);
@@ -419,22 +423,71 @@ async fn stub_delegate_provenance_is_live(
     true
 }
 
-async fn collect_pinned_floor_groups(
-    state: &AppState,
-    extra_cache_keys: impl IntoIterator<Item = String>,
-) -> HashSet<String> {
+/// Minimum interval between disk persists of `delegation-floors.json` driven
+/// by unpinned gossip cards. Pinned groups and explicit HTTP imports persist
+/// immediately; debounced writes and failed saves are flushed by the periodic
+/// worker and on shutdown.
+const DELEGATION_FLOORS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn collect_pinned_floor_groups(state: &AppState) -> HashSet<String> {
     let mut pinned = HashSet::new();
-    {
-        let groups = state.named_groups.read().await;
-        for (key, info) in groups.iter() {
-            pinned.insert(key.to_ascii_lowercase());
-            pinned.insert(info.stable_group_id().to_ascii_lowercase());
-        }
-    }
-    for key in extra_cache_keys {
+    let groups = state.named_groups.read().await;
+    for (key, info) in groups.iter() {
         pinned.insert(key.to_ascii_lowercase());
+        pinned.insert(info.stable_group_id().to_ascii_lowercase());
     }
     pinned
+}
+
+async fn persist_delegation_floors(state: &AppState, target_gen: Option<u64>, immediate: bool) {
+    let mut persist_state = state.delegation_floors_persistence_lock.lock().await;
+    if let Some(target) = target_gen {
+        if persist_state.persisted_gen >= target {
+            return;
+        }
+    }
+    if !immediate
+        && persist_state
+            .last_save_at
+            .is_some_and(|last| last.elapsed() < DELEGATION_FLOORS_SAVE_DEBOUNCE)
+    {
+        return;
+    }
+    let (floors_snapshot, snap_gen) = {
+        let floors = state.delegation_floors.read().await;
+        let current_gen = floors.mutation_gen();
+        if current_gen <= persist_state.persisted_gen {
+            return;
+        }
+        (floors.clone(), current_gen)
+    };
+    match floors_snapshot.save_to(&state.delegation_floors_path).await {
+        Ok(()) => {
+            persist_state.persisted_gen = persist_state.persisted_gen.max(snap_gen);
+            persist_state.last_save_at = Some(std::time::Instant::now());
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %state.delegation_floors_path.display(),
+                "failed to persist delegation floor register: {e}"
+            );
+        }
+    }
+}
+
+/// Flush any debounced or previously failed `delegation_floors` mutations to
+/// disk, and clear an expired fail-closed marker if its TTL window has elapsed.
+pub(in crate::server) async fn flush_delegation_floors_if_dirty(state: &AppState) {
+    let now_ms = now_millis_u64();
+    let expired_fail_closed = {
+        let floors = state.delegation_floors.read().await;
+        floors.is_fail_closed() && !floors.is_fail_closed_at(now_ms)
+    };
+    if expired_fail_closed {
+        let mut floors = state.delegation_floors.write().await;
+        floors.prune_expired(now_ms);
+    }
+    persist_delegation_floors(state, None, true).await;
 }
 
 async fn maybe_record_floor_from_card(
@@ -444,7 +497,7 @@ async fn maybe_record_floor_from_card(
     cached_owner_matches: bool,
     stub_genesis_owner_matches: bool,
     now_ms: u64,
-    cache_keys: Vec<String>,
+    immediate_if_unpinned: bool,
 ) {
     let is_owner_self = !card.owner_agent_id.is_empty()
         && card
@@ -456,7 +509,8 @@ async fn maybe_record_floor_from_card(
     if card.delegation_floor.is_none() && !state.delegation_floors.read().await.is_fail_closed() {
         return;
     }
-    let pinned = collect_pinned_floor_groups(state, cache_keys).await;
+    let pinned = collect_pinned_floor_groups(state).await;
+    let is_group_pinned = pinned.contains(&card.group_id.to_ascii_lowercase());
     let target_gen = {
         let mut floors = state.delegation_floors.write().await;
         let changed = floors.record_from_verified_card(
@@ -472,25 +526,22 @@ async fn maybe_record_floor_from_card(
         }
         floors.mutation_gen()
     };
-    let mut persisted_gen = state.delegation_floors_persistence_lock.lock().await;
-    if *persisted_gen >= target_gen {
-        return;
+    if let Some(floor) = card
+        .delegation_floor
+        .filter(|&f| f > 0 && f <= card.revision)
+    {
+        state
+            .directory_cache
+            .write()
+            .await
+            .evict_floored_delegations_for_group(&card.group_id, &card.owner_agent_id, floor);
     }
-    let (floors_snapshot, snap_gen) = {
-        let floors = state.delegation_floors.read().await;
-        (floors.clone(), floors.mutation_gen())
-    };
-    match floors_snapshot.save_to(&state.delegation_floors_path).await {
-        Ok(()) => {
-            *persisted_gen = (*persisted_gen).max(snap_gen);
-        }
-        Err(e) => {
-            tracing::warn!(
-                path = %state.delegation_floors_path.display(),
-                "failed to persist delegation floor register: {e}"
-            );
-        }
-    }
+    persist_delegation_floors(
+        state,
+        Some(target_gen),
+        immediate_if_unpinned || is_group_pinned,
+    )
+    .await;
 }
 
 async fn stub_genesis_owner_in_state(state: &AppState, group_id: &str) -> Option<String> {
@@ -525,7 +576,40 @@ async fn admit_remote_group_card_for_state(
     let stub_genesis_owner_matches = stub_owner
         .as_deref()
         .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
-    let (verdict, cached_owner_matches, cache_keys) = {
+
+    // Snapshot cache entry under a read lock and evaluate delegation ML-DSA
+    // outside the cache write locks so spammed delegated cards cannot stall
+    // concurrent `discover_groups` / `get_group_card` readers (#1224).
+    let (snapshot_card, snapshot_trust) = {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        match cache.get(&key) {
+            Some(existing) if !group_card_is_expired(existing, now_ms) => {
+                (Some(existing.clone()), trust.get(&key).cloned())
+            }
+            _ => (None, None),
+        }
+    };
+    let (precomputed_verdict, precomputed_rev_gen, precomputed_floor_gen) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let ctx = x0x::groups::DelegationContext {
+            cached_card: snapshot_card.as_ref(),
+            cached_trust: snapshot_trust.as_ref(),
+            stub_genesis_owner: stub_owner.as_deref(),
+        };
+        let verdict = card.replacement_verdict_with_context(
+            &ctx,
+            roster_admins,
+            now_ms,
+            &revocations,
+            &floors,
+        );
+        (verdict, revocations.generation(), floors.mutation_gen())
+    };
+
+    let (verdict, cached_owner_matches) = {
         let revocation_set = state.agent.revocation_set();
         let revocations = revocation_set.read().await;
         let floors = state.delegation_floors.read().await;
@@ -538,18 +622,26 @@ async fn admit_remote_group_card_for_state(
                     .owner_agent_id
                     .eq_ignore_ascii_case(&cached.owner_agent_id)
         });
-        let ctx = x0x::groups::DelegationContext {
-            cached_card: cache.get(&key),
-            cached_trust: trust.get(&key),
-            stub_genesis_owner: stub_owner.as_deref(),
+        let snapshot_matches = revocations.generation() == precomputed_rev_gen
+            && floors.mutation_gen() == precomputed_floor_gen
+            && cache.get(&key) == snapshot_card.as_ref()
+            && trust.get(&key) == snapshot_trust.as_ref();
+        let verdict = if snapshot_matches {
+            precomputed_verdict
+        } else {
+            let ctx = x0x::groups::DelegationContext {
+                cached_card: cache.get(&key),
+                cached_trust: trust.get(&key),
+                stub_genesis_owner: stub_owner.as_deref(),
+            };
+            card.replacement_verdict_with_context(
+                &ctx,
+                roster_admins,
+                now_ms,
+                &revocations,
+                &floors,
+            )
         };
-        let verdict = card.replacement_verdict_with_context(
-            &ctx,
-            roster_admins,
-            now_ms,
-            &revocations,
-            &floors,
-        );
         match verdict.replacement {
             x0x::groups::CardReplacement::Replace => {
                 let admitted_trust = verdict.admitted_trust.clone().unwrap_or_else(|| {
@@ -564,13 +656,7 @@ async fn admit_remote_group_card_for_state(
                 note_group_card_refusal(surface, &card, refusal);
             }
         }
-        let need_keys = card.delegation_floor.is_some() || floors.is_fail_closed();
-        let keys = if need_keys {
-            cache.keys().cloned().collect()
-        } else {
-            Vec::new()
-        };
-        (verdict, cached_owner_matches, keys)
+        (verdict, cached_owner_matches)
     };
     maybe_record_floor_from_card(
         state,
@@ -579,7 +665,7 @@ async fn admit_remote_group_card_for_state(
         cached_owner_matches,
         stub_genesis_owner_matches,
         now_ms,
-        cache_keys,
+        surface == "import",
     )
     .await;
     verdict
@@ -600,7 +686,7 @@ async fn withdraw_remote_group_card_for_state(
     let stub_genesis_owner_matches = stub_owner
         .as_deref()
         .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
-    let (verdict, existed, cached_owner_matches, cache_keys) = {
+    let (verdict, existed, cached_owner_matches) = {
         let revocation_set = state.agent.revocation_set();
         let revocations = revocation_set.read().await;
         let floors = state.delegation_floors.read().await;
@@ -632,13 +718,7 @@ async fn withdraw_remote_group_card_for_state(
                 note_group_card_refusal(surface, card, refusal);
             }
         }
-        let need_keys = card.delegation_floor.is_some() || floors.is_fail_closed();
-        let keys = if need_keys {
-            cache.keys().cloned().collect()
-        } else {
-            Vec::new()
-        };
-        (verdict, existed, cached_owner_matches, keys)
+        (verdict, existed, cached_owner_matches)
     };
     maybe_record_floor_from_card(
         state,
@@ -647,7 +727,7 @@ async fn withdraw_remote_group_card_for_state(
         cached_owner_matches,
         stub_genesis_owner_matches,
         now_ms,
-        cache_keys,
+        surface == "import",
     )
     .await;
     (verdict, existed)
@@ -747,7 +827,9 @@ async fn remint_surviving_admins_after_admin_loss(
         let Some(info) = groups.get(group_id) else {
             return;
         };
-        if !is_delegation_eligible_owner(info, &caller_hex) {
+        if !is_delegation_eligible_owner(info, &caller_hex)
+            || group_recovery::is_card_held_back(state, info.stable_group_id())
+        {
             return;
         }
         let survivors: Vec<String> = info
@@ -825,6 +907,27 @@ async fn remint_surviving_admins_after_admin_loss(
             &[],
         );
     }
+}
+
+/// Select groups eligible for periodic card-delegation minting/re-minting:
+/// owner-held, non-withdrawn, non-owner-axis groups with at least one active
+/// non-owner Admin.
+pub(in crate::server) fn group_ids_eligible_for_card_delegation_remint(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    caller_hex: &str,
+) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|(_, info)| {
+            is_delegation_eligible_owner(info, caller_hex)
+                && info.members_v2.iter().any(|(agent_id, m)| {
+                    m.is_active()
+                        && m.role.at_least(x0x::groups::GroupRole::Admin)
+                        && !agent_id.eq_ignore_ascii_case(caller_hex)
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// Automatically re-mint card delegations for active non-owner admins whose
@@ -4335,9 +4438,28 @@ async fn publish_group_card_to_discovery_inner(
     let shards =
         x0x::groups::shards_for_public(&signed_card.tags, &signed_card.name, &signed_card.group_id);
     {
+        let local_trust = match signed_card.delegation.as_ref() {
+            Some(del)
+                if signed_card
+                    .authority_agent_id
+                    .eq_ignore_ascii_case(&del.delegate_agent_id) =>
+            {
+                x0x::groups::CachedCardTrust::Delegated {
+                    delegate: del.delegate_agent_id.clone(),
+                    granted_at_revision: del.granted_at_revision,
+                    expires_at: del.expires_at,
+                }
+            }
+            _ => x0x::groups::CachedCardTrust::inferred_without_delegation(&signed_card),
+        };
         let mut cache = state.directory_cache.write().await;
         for (kind, shard, _) in &shards {
-            let _ = cache.insert(*kind, *shard, signed_card.clone());
+            let _ = cache.insert_with_verified_trust(
+                *kind,
+                *shard,
+                signed_card.clone(),
+                local_trust.clone(),
+            );
         }
     }
     for (kind, shard, key) in shards {
@@ -5131,15 +5253,14 @@ pub(in crate::server) async fn handle_directory_message(
                 let stub_genesis_owner_matches = stub_owner
                     .as_deref()
                     .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
-                let (cached_owner_matches, cache_keys) = {
+                let cached_owner_matches = {
                     let cache = state.group_card_cache.read().await;
-                    let matches = cache.get(&card.group_id).is_some_and(|cached| {
+                    cache.get(&card.group_id).is_some_and(|cached| {
                         !cached.owner_agent_id.is_empty()
                             && card
                                 .owner_agent_id
                                 .eq_ignore_ascii_case(&cached.owner_agent_id)
-                    });
-                    (matches, cache.keys().cloned().collect())
+                    })
                 };
                 maybe_record_floor_from_card(
                     state,
@@ -5148,7 +5269,7 @@ pub(in crate::server) async fn handle_directory_message(
                     cached_owner_matches,
                     stub_genesis_owner_matches,
                     now_ms,
-                    cache_keys,
+                    false,
                 )
                 .await;
             }
@@ -60788,7 +60909,9 @@ pub(in crate::server) mod tests {
             group_card_trust: RwLock::new(HashMap::new()),
             delegation_floors: RwLock::new(delegation_floors),
             delegation_floors_path,
-            delegation_floors_persistence_lock: Mutex::new(0),
+            delegation_floors_persistence_lock: Mutex::new(
+                crate::server::state::DelegationFloorsPersistenceState::default(),
+            ),
             directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
             directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
             directory_subscriptions_path: data_dir.join("directory-subscriptions.json"),

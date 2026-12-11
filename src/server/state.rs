@@ -1032,6 +1032,13 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Persistence coalescing and debounce state for [`AppState::delegation_floors`].
+#[derive(Debug, Default)]
+pub(super) struct DelegationFloorsPersistenceState {
+    pub(super) persisted_gen: u64,
+    pub(super) last_save_at: Option<std::time::Instant>,
+}
+
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
@@ -1129,9 +1136,9 @@ pub(super) struct AppState {
     pub(super) delegation_floors: RwLock<x0x::groups::DelegationFloorRegister>,
     /// Disk location for `delegation_floors` persistence.
     pub(super) delegation_floors_path: PathBuf,
-    /// Serialises durable saves of `delegation_floors` and stores the highest
-    /// persisted `mutation_gen` so concurrent saves coalesce without rollback.
-    pub(super) delegation_floors_persistence_lock: Mutex<u64>,
+    /// Serialises durable saves of `delegation_floors`, tracking the highest
+    /// persisted `mutation_gen` and last successful save time for debouncing.
+    pub(super) delegation_floors_persistence_lock: Mutex<DelegationFloorsPersistenceState>,
     /// Phase C.2: per-shard cache of signed cards received via
     /// `x0x.directory.{tag|name|id}.{N}` gossip topics.
     pub(super) directory_cache: RwLock<x0x::groups::DirectoryShardCache>,

@@ -598,6 +598,34 @@ pub(in crate::server) async fn load_delegation_floors_for_data_dir(
     (path, floors)
 }
 
+/// One tick of the periodic group-card republish, delegation auto-remint,
+/// and floor-register persistence flush worker.
+pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &AppState) {
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let (current_ids, remint_ids): (Vec<String>, Vec<String>) = {
+        let groups = state.named_groups.read().await;
+        let pub_ids = groups
+            .iter()
+            .filter(|(_, info)| {
+                info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let remint = routes::named_groups::group_ids_eligible_for_card_delegation_remint(
+            &groups,
+            &caller_hex,
+        );
+        (pub_ids, remint)
+    };
+    for id in remint_ids {
+        routes::named_groups::remint_expiring_card_delegations(state, &id).await;
+    }
+    for id in current_ids {
+        publish_group_card_to_discovery(state, &id).await;
+    }
+    routes::named_groups::flush_delegation_floors_if_dirty(state).await;
+}
+
 /// Start the x0x server in-process with explicit runtime options.
 ///
 /// All synchronous, fallible startup (data-dir create, identity load/gen,
@@ -1318,7 +1346,9 @@ async fn serve_with_options_inner(
         group_card_trust: RwLock::new(HashMap::new()),
         delegation_floors: RwLock::new(delegation_floors),
         delegation_floors_path,
-        delegation_floors_persistence_lock: Mutex::new(0),
+        delegation_floors_persistence_lock: Mutex::new(
+            state::DelegationFloorsPersistenceState::default(),
+        ),
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),
@@ -2090,32 +2120,7 @@ async fn serve_with_options_inner(
                 if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
                     break;
                 }
-                let (current_ids, remint_ids): (Vec<String>, Vec<String>) = {
-                    let groups = state_for_republish.named_groups.read().await;
-                    let pub_ids = groups
-                        .iter()
-                        .filter(|(_, info)| {
-                            info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
-                        })
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    let remint = groups
-                        .iter()
-                        .filter(|(_, info)| !info.withdrawn && !info.minted_delegations.is_empty())
-                        .map(|(id, _)| id.clone())
-                        .collect();
-                    (pub_ids, remint)
-                };
-                for id in remint_ids {
-                    routes::named_groups::remint_expiring_card_delegations(
-                        &state_for_republish,
-                        &id,
-                    )
-                    .await;
-                }
-                for id in current_ids {
-                    publish_group_card_to_discovery(&state_for_republish, &id).await;
-                }
+                run_group_card_republish_and_remint_tick(&state_for_republish).await;
                 tokio::select! {
                     biased;
                     () = state_for_republish.shutdown_started.cancelled() => break,
@@ -4402,6 +4407,7 @@ async fn drain_server_tasks(
     // a daemon restarted on this data dir must not see a late write land
     // over its own state. The issuance journal writer runs each write in
     // its own task too; wait for one in flight from any other caller.
+    routes::named_groups::flush_delegation_floors_if_dirty(state).await;
     if let Some(sync) = state.owner_sync.as_ref() {
         sync.store().release_write_custody().await;
     }

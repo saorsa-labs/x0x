@@ -27,7 +27,8 @@
 //! immediate replacement.
 
 use crate::groups::directory::{
-    CachedCardTrust, CardRefusal, CardReplacement, CardVerdict, DelegationFloorRegister, GroupCard,
+    cached_delegation_is_live, CachedCardTrust, CardRefusal, CardReplacement, CardVerdict,
+    DelegationFloorRegister, GroupCard,
 };
 use crate::groups::policy::GroupDiscoverability;
 use crate::revocation::RevocationSet;
@@ -330,6 +331,18 @@ impl DirectoryShardCache {
         self.insert_with_trust(kind, shard, card, Some(inferred))
     }
 
+    /// Insert a locally-signed or pre-verified card into a shard with explicit
+    /// trust provenance (e.g. [`CachedCardTrust::Delegated`]).
+    pub fn insert_with_verified_trust(
+        &mut self,
+        kind: ShardKind,
+        shard: u32,
+        card: GroupCard,
+        trust: CachedCardTrust,
+    ) -> bool {
+        self.insert_with_trust(kind, shard, card, Some(trust))
+    }
+
     fn insert_with_trust(
         &mut self,
         kind: ShardKind,
@@ -461,22 +474,65 @@ impl DirectoryShardCache {
             }
         };
 
+        let key = (kind, shard);
+        let is_owner_self = card.is_signed()
+            && !card.owner_agent_id.is_empty()
+            && card
+                .authority_agent_id
+                .eq_ignore_ascii_case(&card.owner_agent_id);
+        let incoming_owner_floor = if is_owner_self {
+            card.delegation_floor
+                .filter(|&f| f > 0 && f <= card.revision)
+        } else {
+            None
+        };
+
         let mut any_live = false;
         let mut admitted_trust: Option<CachedCardTrust> = None;
+        let mut evict_other_shards: Vec<(ShardKind, u32)> = Vec::new();
         for (shard_key, slot) in &self.shards {
             if let Some(cached) = slot.get(&card.group_id) {
-                if cached.expiry_millis() >= now_ms {
-                    any_live = true;
-                    let trust = self
-                        .trust
-                        .get(shard_key)
-                        .and_then(|t| t.get(&card.group_id));
-                    let verdict = verdict_for(Some(cached), trust);
-                    if let CardReplacement::Refused(refusal) = verdict.replacement {
-                        return Err(refusal);
+                if cached.expiry_millis() < now_ms {
+                    if *shard_key != key {
+                        evict_other_shards.push(*shard_key);
                     }
-                    if verdict.admitted_trust.is_some() {
-                        admitted_trust = verdict.admitted_trust;
+                    continue;
+                }
+                any_live = true;
+                let trust = self
+                    .trust
+                    .get(shard_key)
+                    .and_then(|t| t.get(&card.group_id));
+                let verdict = verdict_for(Some(cached), trust);
+                if let CardReplacement::Refused(refusal) = verdict.replacement {
+                    return Err(refusal);
+                }
+                if verdict.admitted_trust.is_some() {
+                    admitted_trust = verdict.admitted_trust;
+                }
+                if *shard_key != key {
+                    let cached_delegation_invalid = matches!(
+                        trust,
+                        Some(CachedCardTrust::Delegated {
+                            delegate,
+                            granted_at_revision,
+                            expires_at,
+                        }) if !cached_delegation_is_live(
+                            cached,
+                            delegate,
+                            *granted_at_revision,
+                            *expires_at,
+                            incoming_owner_floor,
+                            now_ms,
+                            revocations,
+                            floors,
+                        )
+                    );
+                    let is_non_monotonic_reclaim = verdict.replacement == CardReplacement::Replace
+                        && !card.supersedes(cached)
+                        && card.revision <= cached.revision;
+                    if card.withdrawn || cached_delegation_invalid || is_non_monotonic_reclaim {
+                        evict_other_shards.push(*shard_key);
                     }
                 }
             }
@@ -489,7 +545,10 @@ impl DirectoryShardCache {
             admitted_trust = verdict.admitted_trust;
         }
 
-        let key = (kind, shard);
+        for (other_kind, other_shard) in evict_other_shards {
+            self.remove(other_kind, other_shard, &card.group_id);
+        }
+
         let same_shard = self
             .shards
             .get(&key)
@@ -522,15 +581,54 @@ impl DirectoryShardCache {
         })
     }
 
-    /// Look up a card by `group_id` across all subscribed shards.
+    /// Evict any cached `Delegated` cards for `(group_id, owner_agent_id)`
+    /// across all shards whose `granted_at_revision < floor`.
+    pub fn evict_floored_delegations_for_group(
+        &mut self,
+        group_id: &str,
+        owner_agent_id: &str,
+        floor: u64,
+    ) -> usize {
+        if floor == 0 || group_id.is_empty() || owner_agent_id.is_empty() {
+            return 0;
+        }
+        let to_evict: Vec<(ShardKind, u32, String)> = self
+            .shards
+            .iter()
+            .filter_map(|(shard_key, slot)| {
+                let (gid, cached) = slot
+                    .iter()
+                    .find(|(gid, _)| gid.eq_ignore_ascii_case(group_id))?;
+                if !cached.owner_agent_id.eq_ignore_ascii_case(owner_agent_id) {
+                    return None;
+                }
+                let trust = self.trust.get(shard_key).and_then(|t| t.get(gid));
+                match trust {
+                    Some(CachedCardTrust::Delegated {
+                        granted_at_revision,
+                        ..
+                    }) if *granted_at_revision < floor => {
+                        Some((shard_key.0, shard_key.1, gid.clone()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect();
+        let evicted = to_evict.len();
+        for (kind, shard, gid) in to_evict {
+            self.remove(kind, shard, &gid);
+        }
+        evicted
+    }
+
+    /// Look up a card by `group_id` across all subscribed shards, preferring
+    /// the highest `(revision, issued_at)` when multiple shards cache the group.
     #[must_use]
     pub fn get(&self, group_id: &str) -> Option<&GroupCard> {
-        for slot in self.shards.values() {
-            if let Some(card) = slot.get(group_id) {
-                return Some(card);
-            }
-        }
-        None
+        self.shards
+            .values()
+            .filter_map(|slot| slot.get(group_id))
+            .max_by_key(|card| (card.revision, card.issued_at))
     }
 
     /// Remove a group from a specific shard. Idempotent.
@@ -991,5 +1089,171 @@ mod tests {
         assert_eq!(e.group_id, "g1");
         assert_eq!(e.revision, 3);
         assert_eq!(e.state_hash, "h3");
+    }
+
+    #[test]
+    fn owner_offline_delegation_cross_shard_reclaim_and_floor_invalidation() {
+        use crate::groups::directory::{CardDelegation, DEFAULT_DELEGATION_VALIDITY_MS};
+        use crate::identity::AgentKeypair;
+
+        let owner = AgentKeypair::generate().unwrap();
+        let rogue_admin = AgentKeypair::generate().unwrap();
+        let surviving_admin = AgentKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner.agent_id().as_bytes());
+        let rogue_hex = hex::encode(rogue_admin.agent_id().as_bytes());
+        let survivor_hex = hex::encode(surviving_admin.agent_id().as_bytes());
+        let gid = "42".repeat(32);
+        let now_ms: u64 = 1_700_000_000_000;
+        let revocations = RevocationSet::new();
+        let mut floors = DelegationFloorRegister::default();
+
+        let sign_card = |rev: u64,
+                         issued: u64,
+                         signer: &AgentKeypair,
+                         del: Option<CardDelegation>,
+                         floor: Option<u64>,
+                         name: &str| {
+            let mut card = make_card(&gid, rev, false);
+            card.name = name.to_string();
+            card.owner_agent_id = owner_hex.clone();
+            card.issued_at = issued;
+            card.expires_at = now_ms + 86_400_000;
+            card.delegation = del;
+            card.delegation_floor = floor;
+            card.sign(signer).unwrap();
+            card
+        };
+
+        let rogue_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &rogue_hex,
+            2,
+            now_ms,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let rogue_card = sign_card(
+            1_000,
+            now_ms + 5,
+            &rogue_admin,
+            Some(rogue_del),
+            None,
+            "Rogue Inflated",
+        );
+
+        let mut cache = DirectoryShardCache::default();
+        // Cache the rogue delegated card across Tag, Name, and Id shards.
+        for (kind, shard) in [(ShardKind::Tag, 1), (ShardKind::Name, 2), (ShardKind::Id, 3)] {
+            let v = cache
+                .insert_checked_with_delegation(
+                    kind,
+                    shard,
+                    rogue_card.clone(),
+                    None,
+                    now_ms + 10,
+                    &revocations,
+                    &floors,
+                )
+                .unwrap();
+            assert_eq!(v.replacement, CardReplacement::Replace);
+        }
+        assert_eq!(cache.get(&gid).unwrap().name, "Rogue Inflated");
+
+        // Owner reclaims on ONLY the Id shard at lower revision (5 < 1000) with floor 5.
+        let owner_reclaim = sign_card(5, now_ms + 20, &owner, None, Some(5), "Owner Reclaimed");
+        let reclaim_v = cache
+            .insert_checked_with_delegation(
+                ShardKind::Id,
+                3,
+                owner_reclaim.clone(),
+                None,
+                now_ms + 25,
+                &revocations,
+                &floors,
+            )
+            .unwrap();
+        assert_eq!(reclaim_v.replacement, CardReplacement::Replace);
+
+        // Rogue card must be evicted from Tag and Name shards too so get() and
+        // shard pull responses cannot serve it.
+        assert!(cache.shard_cards(ShardKind::Tag, 1).is_empty());
+        assert!(cache.shard_cards(ShardKind::Name, 2).is_empty());
+        assert_eq!(cache.shard_cards(ShardKind::Id, 3).len(), 1);
+        let got = cache.get(&gid).unwrap();
+        assert_eq!(got.name, "Owner Reclaimed");
+        assert_eq!(got.revision, 5);
+
+        // Also test when rogue card lives on Tag & Name shards and a surviving
+        // admin's post-floor delegated card arrives on Id shard after floor is recorded.
+        let mut cache2 = DirectoryShardCache::default();
+        for (kind, shard) in [(ShardKind::Tag, 10), (ShardKind::Name, 20)] {
+            cache2
+                .insert_checked_with_delegation(
+                    kind,
+                    shard,
+                    rogue_card.clone(),
+                    None,
+                    now_ms + 10,
+                    &revocations,
+                    &floors,
+                )
+                .unwrap();
+        }
+        floors.record(&gid, &owner_hex, 5, now_ms + 30, |_| true);
+        let survivor_del = CardDelegation::mint(
+            &owner,
+            &gid,
+            &survivor_hex,
+            5,
+            now_ms + 30,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let survivor_card = sign_card(
+            1_001,
+            now_ms + 35,
+            &surviving_admin,
+            Some(survivor_del),
+            None,
+            "Survivor Admin",
+        );
+        let surv_v = cache2
+            .insert_checked_with_delegation(
+                ShardKind::Id,
+                30,
+                survivor_card,
+                None,
+                now_ms + 40,
+                &revocations,
+                &floors,
+            )
+            .unwrap();
+        assert_eq!(surv_v.replacement, CardReplacement::Replace);
+        assert!(cache2.shard_cards(ShardKind::Tag, 10).is_empty());
+        assert!(cache2.shard_cards(ShardKind::Name, 20).is_empty());
+        assert_eq!(cache2.get(&gid).unwrap().name, "Survivor Admin");
+
+        // Direct cross-shard floor eviction helper (used when floor arrives off-shard).
+        let mut cache3 = DirectoryShardCache::default();
+        let empty_floors = DelegationFloorRegister::default();
+        for (kind, shard) in [(ShardKind::Tag, 40), (ShardKind::Name, 50)] {
+            cache3
+                .insert_checked_with_delegation(
+                    kind,
+                    shard,
+                    rogue_card.clone(),
+                    None,
+                    now_ms + 10,
+                    &revocations,
+                    &empty_floors,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            cache3.evict_floored_delegations_for_group(&gid, &owner_hex, 5),
+            2
+        );
+        assert!(cache3.get(&gid).is_none());
     }
 }
