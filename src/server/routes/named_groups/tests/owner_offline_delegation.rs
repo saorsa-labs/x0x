@@ -842,11 +842,41 @@ async fn owner_offline_delegation_auto_remint_and_owner_certified_excluded() -> 
     assert!(after_late.expires_at > first_del.expires_at);
     assert_eq!(watermark, Some(after_late.expires_at));
 
+    // Pre-upgrade admin (active Admin with no entry in minted_delegations) must be treated as due.
+    {
+        let mut groups = owner.named_groups.write().await;
+        let info = groups.get_mut(&gid).unwrap();
+        info.minted_delegations.remove(&a_hex);
+    }
+    assert_eq!(
+        save_named_groups_checked(&owner).await?,
+        AtomicWriteOutcome::Durable
+    );
+    remint_expiring_card_delegations_at(&owner, &gid, late_now + 10).await;
+    assert!(
+        owner
+            .named_groups
+            .read()
+            .await
+            .get(&gid)
+            .unwrap()
+            .minted_delegations
+            .contains_key(&a_hex),
+        "active admin promoted before upgrade (missing minted_delegations entry) must be minted"
+    );
+
     // OwnerCertified / Home group must never mint a card delegation.
+    let owner_user = x0x::identity::UserKeypair::generate()?;
+    let owner_cert =
+        x0x::identity::AgentCertificate::issue(&owner_user, owner.agent.identity().agent_keypair())?;
+    let admin_a_cert = x0x::identity::AgentCertificate::issue(
+        &owner_user,
+        admin_a.agent.identity().agent_keypair(),
+    )?;
+    let owner_hex = agent_hex(&owner);
     let home_gid = hex::encode(blake3::hash(b"owner-certified-excluded").as_bytes());
     let mut home_policy = x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy();
-    home_policy.admission =
-        x0x::groups::GroupAdmission::OwnerCertified(x0x::identity::UserId([0x77; 32]));
+    home_policy.admission = x0x::groups::GroupAdmission::OwnerCertified(owner_user.user_id());
     let mut home_info = x0x::groups::GroupInfo::with_policy(
         "Home".to_string(),
         String::new(),
@@ -854,13 +884,26 @@ async fn owner_offline_delegation_auto_remint_and_owner_certified_excluded() -> 
         home_gid.clone(),
         home_policy,
     );
+    home_info
+        .set_member_certificate(&owner_hex, owner_cert)
+        .expect("bind owner cert");
     home_info.add_member(
         a_hex.clone(),
         x0x::groups::GroupRole::Member,
-        Some(agent_hex(&owner)),
+        Some(owner_hex),
         None,
     );
-    home_info.seal_commit(owner.agent.identity().agent_keypair(), now_millis_u64())?;
+    home_info
+        .set_member_certificate(&a_hex, admin_a_cert)
+        .expect("bind admin_a cert");
+    let now_ms = now_millis_u64();
+    let verdict =
+        home_info.owner_cert_verdict(&x0x::groups::owner_cert::OwnerCertEvidence::new(now_ms / 1000));
+    home_info.seal_commit_with_owner_certs(
+        owner.agent.identity().agent_keypair(),
+        now_ms,
+        &verdict,
+    )?;
     let home_key = home_info.stable_group_id().to_string();
     owner
         .named_groups
@@ -897,5 +940,387 @@ async fn owner_offline_delegation_auto_remint_and_owner_certified_excluded() -> 
         .clone();
     assert!(home_after.minted_delegations.is_empty());
     assert!(home_after.max_minted_delegation_expires_at.is_none());
+    Ok(())
+}
+
+async fn promote_admin_for_test(owner: &Arc<AppState>, gid: &str, target_hex: &str) -> Result<()> {
+    let (status, body) = response_json(
+        update_member_role(
+            State(Arc::clone(owner)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Path((gid.to_string(), target_hex.to_string())),
+            Json(UpdateMemberRoleRequest {
+                role: "admin".to_string(),
+            }),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_offline_delegation_ban_remove_and_self_leave_raise_floor_and_remint_survivors(
+) -> Result<()> {
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (admin_a, _a_dir) = secure_endpoint_test_state().await?;
+    let (admin_b, _b_dir) = secure_endpoint_test_state().await?;
+    let (survivor_c, _c_dir) = secure_endpoint_test_state().await?;
+    let (visitor, _v_dir) = secure_endpoint_test_state().await?;
+
+    let a_hex = agent_hex(&admin_a);
+    let b_hex = agent_hex(&admin_b);
+    let c_hex = agent_hex(&survivor_c);
+
+    // 1. Ban of an admin raises floor, preserves pre-remint watermark, drops admin, re-mints survivor.
+    let ban_gid = install_request_access_group(
+        &owner,
+        b"admin-ban-floor",
+        &[a_hex.clone(), c_hex.clone()],
+    )
+    .await;
+    promote_admin_for_test(&owner, &ban_gid, &a_hex).await?;
+    promote_admin_for_test(&owner, &ban_gid, &c_hex).await?;
+    let (a_old_del, pre_ban_watermark) = {
+        let groups = owner.named_groups.read().await;
+        let info = groups.get(&ban_gid).unwrap();
+        (
+            info.minted_delegations.get(&a_hex).cloned().unwrap(),
+            info.max_minted_delegation_expires_at.unwrap(),
+        )
+    };
+    let (status, body) = response_json(
+        ban_group_member(
+            State(Arc::clone(&owner)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Path((ban_gid.clone(), a_hex.clone())),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ban_floor = {
+        let groups = owner.named_groups.read().await;
+        let info = groups.get(&ban_gid).unwrap();
+        let floor = info.delegation_floor.expect("ban must set delegation_floor");
+        assert_eq!(
+            info.delegation_floor_until,
+            Some(pre_ban_watermark),
+            "ban floor_until must come from pre-remint watermark"
+        );
+        assert!(!info.minted_delegations.contains_key(&a_hex));
+        let c_remint = info
+            .minted_delegations
+            .get(&c_hex)
+            .expect("survivor C must be re-minted on ban");
+        assert_eq!(c_remint.granted_at_revision, floor);
+        floor
+    };
+    let owner_ban_card = signed_card_from(&owner, &ban_gid).await;
+    assert_eq!(owner_ban_card.delegation_floor, Some(ban_floor));
+    let (status, body) = import_card_response(&visitor, owner_ban_card.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut a_post_ban_card = owner_ban_card.clone();
+    a_post_ban_card.revision += 1;
+    a_post_ban_card.issued_at += 5;
+    a_post_ban_card.delegation_floor = None;
+    a_post_ban_card.delegation = Some(a_old_del);
+    a_post_ban_card.sign(admin_a.agent.identity().agent_keypair())?;
+    let (status, body) = import_card_response(&visitor, a_post_ban_card).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+
+    // 2. Remove of an admin runs the exact same shared step.
+    let remove_gid = install_request_access_group(
+        &owner,
+        b"admin-remove-floor",
+        &[b_hex.clone(), c_hex.clone()],
+    )
+    .await;
+    {
+        let mut groups = owner.named_groups.write().await;
+        let info = groups.get_mut(&remove_gid).unwrap();
+        let c_kem_b64 = BASE64.encode(&survivor_c.agent_kem_keypair.public_bytes);
+        info.members_v2
+            .get_mut(&c_hex)
+            .unwrap()
+            .kem_public_key_b64 = Some(c_kem_b64);
+    }
+    assert_eq!(
+        save_named_groups_checked(&owner).await?,
+        AtomicWriteOutcome::Durable
+    );
+    promote_admin_for_test(&owner, &remove_gid, &b_hex).await?;
+    promote_admin_for_test(&owner, &remove_gid, &c_hex).await?;
+    let pre_remove_watermark = owner
+        .named_groups
+        .read()
+        .await
+        .get(&remove_gid)
+        .unwrap()
+        .max_minted_delegation_expires_at
+        .unwrap();
+    let (status, body) = response_json(
+        remove_named_group_member(
+            State(Arc::clone(&owner)),
+            axum::extract::Extension(crate::server::rider_auth::ActorContext::Owner {
+                durable: true,
+            }),
+            Path((remove_gid.clone(), b_hex.clone())),
+        )
+        .await
+        .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let groups = owner.named_groups.read().await;
+        let info = groups.get(&remove_gid).unwrap();
+        let floor = info
+            .delegation_floor
+            .expect("remove must set delegation_floor");
+        assert_eq!(info.delegation_floor_until, Some(pre_remove_watermark));
+        assert!(!info.minted_delegations.contains_key(&b_hex));
+        let c_remint = info
+            .minted_delegations
+            .get(&c_hex)
+            .expect("survivor C must be re-minted on remove");
+        assert_eq!(c_remint.granted_at_revision, floor);
+    }
+
+    // 3. Self-leave of an admin (as seen by the owner) runs the exact same shared step.
+    let leave_gid = install_request_access_group(
+        &owner,
+        b"admin-self-leave-floor",
+        &[a_hex.clone(), c_hex.clone()],
+    )
+    .await;
+    promote_admin_for_test(&owner, &leave_gid, &a_hex).await?;
+    promote_admin_for_test(&owner, &leave_gid, &c_hex).await?;
+    let (leave_info_snapshot, pre_leave_watermark) = {
+        let groups = owner.named_groups.read().await;
+        let info = groups.get(&leave_gid).unwrap();
+        (
+            info.clone(),
+            info.max_minted_delegation_expires_at.unwrap(),
+        )
+    };
+    let mut leaver_next = leave_info_snapshot;
+    leaver_next.roster_revision = leaver_next.roster_revision.saturating_add(1);
+    let leave_rev = leaver_next.roster_revision;
+    leaver_next.remove_member(&a_hex, Some(a_hex.clone()));
+    let leave_commit =
+        leaver_next.seal_commit(admin_a.agent.identity().agent_keypair(), now_millis_u64())?;
+    let self_leave_event = NamedGroupMetadataEvent::MemberRemoved {
+        target_key_package_b64: None,
+        group_id: leave_gid.clone(),
+        revision: leave_rev,
+        actor: a_hex.clone(),
+        agent_id: a_hex.clone(),
+        treekem_commit_b64: None,
+        treekem_epoch: None,
+        secret_epoch: None,
+        commit: Some(leave_commit),
+    };
+    let applied = apply_named_group_metadata_event(
+        &owner,
+        self_leave_event,
+        admin_a.agent.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    assert!(applied.accepted, "owner accepts admin self-leave");
+    {
+        let groups = owner.named_groups.read().await;
+        let info = groups.get(&leave_gid).unwrap();
+        let floor = info
+            .delegation_floor
+            .expect("self-leave of admin must set delegation_floor");
+        assert_eq!(info.delegation_floor_until, Some(pre_leave_watermark));
+        assert!(!info.minted_delegations.contains_key(&a_hex));
+        let c_remint = info
+            .minted_delegations
+            .get(&c_hex)
+            .expect("survivor C must be re-minted on admin self-leave");
+        assert_eq!(c_remint.granted_at_revision, floor);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_offline_delegation_floor_persists_across_restart_and_corrupt_file_fails_closed(
+) -> Result<()> {
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (admin, _admin_dir) = secure_endpoint_test_state().await?;
+    let owner_hex = agent_hex(&owner);
+    let admin_hex = agent_hex(&admin);
+    let gid =
+        install_request_access_group(&owner, b"floor-restart", std::slice::from_ref(&admin_hex))
+            .await;
+    let now_ms = now_millis_u64();
+
+    // Part 1: Floor register survives a restart through the real server/mod.rs load path.
+    let visitor_dir = tempfile::tempdir()?;
+    let visitor_agent = Arc::new(
+        Agent::builder()
+            .with_network_config(x0x::network::NetworkConfig::default())
+            .build()
+            .await?,
+    );
+    let visitor_before =
+        secure_endpoint_test_state_at(visitor_dir.path(), Arc::clone(&visitor_agent)).await?;
+
+    let mut floored_owner = signed_card_from(&owner, &gid).await;
+    floored_owner.revision = 5;
+    floored_owner.delegation_floor = Some(5);
+    floored_owner.issued_at = now_ms;
+    floored_owner.expires_at = now_ms + 86_400_000;
+    floored_owner.sign(owner.agent.identity().agent_keypair())?;
+
+    let (status, body) = import_card_response(&visitor_before, floored_owner.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(visitor_dir.path().join("delegation-floors.json").exists());
+    drop(visitor_before);
+
+    // Restart with a fresh AppState on the same data_dir (empty card cache, real server load path).
+    let visitor_after =
+        secure_endpoint_test_state_at(visitor_dir.path(), Arc::clone(&visitor_agent)).await?;
+    assert!(visitor_after.group_card_cache.read().await.is_empty());
+    assert_eq!(
+        visitor_after
+            .delegation_floors
+            .read()
+            .await
+            .get(&gid, &owner_hex),
+        Some(5)
+    );
+
+    let pre_floor_del = x0x::groups::CardDelegation::mint(
+        owner.agent.identity().agent_keypair(),
+        &gid,
+        &admin_hex,
+        2,
+        now_ms,
+        x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+    )?;
+    let mut stale_del_card = floored_owner.clone();
+    stale_del_card.revision = 6;
+    stale_del_card.delegation_floor = None;
+    stale_del_card.delegation = Some(pre_floor_del);
+    stale_del_card.issued_at = now_ms + 5;
+    stale_del_card.sign(admin.agent.identity().agent_keypair())?;
+
+    let (status, body) = import_card_response(&visitor_after, stale_del_card).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+
+    // Part 2: Concurrent floor persists coalesce cleanly without corruption or rollback.
+    let mut tasks = Vec::new();
+    for idx in 0..8u8 {
+        let mut extra_card = floored_owner.clone();
+        extra_card.group_id = hex::encode(blake3::hash(&[0x50, idx]).as_bytes());
+        extra_card.revision = 10 + u64::from(idx);
+        extra_card.delegation_floor = Some(10 + u64::from(idx));
+        extra_card.issued_at = now_ms + 10 + u64::from(idx);
+        extra_card.sign(owner.agent.identity().agent_keypair())?;
+        let state = Arc::clone(&visitor_after);
+        tasks.push(tokio::spawn(async move {
+            import_card_response(&state, extra_card).await
+        }));
+    }
+    for task in tasks {
+        let (status, body) = task.await?;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (_, reloaded_concurrent) =
+        crate::server::load_delegation_floors_for_data_dir(visitor_dir.path()).await;
+    assert!(!reloaded_concurrent.is_fail_closed());
+    for idx in 0..8u8 {
+        let g = hex::encode(blake3::hash(&[0x50, idx]).as_bytes());
+        assert_eq!(
+            reloaded_concurrent.get(&g, &owner_hex),
+            Some(10 + u64::from(idx))
+        );
+    }
+
+    // Part 3: Corrupt delegation-floors.json is set aside and fails closed until owner re-seeds.
+    let corrupt_dir = tempfile::tempdir()?;
+    let corrupt_path = corrupt_dir.path().join("delegation-floors.json");
+    tokio::fs::write(&corrupt_path, b"{not valid json!!!").await?;
+
+    let corrupt_visitor =
+        secure_endpoint_test_state_at(corrupt_dir.path(), Arc::clone(&visitor_agent)).await?;
+    assert!(
+        corrupt_visitor.delegation_floors.read().await.is_fail_closed(),
+        "corrupt floor file must enter fail-closed mode"
+    );
+    let mut found_corrupt_backup = false;
+    let mut rd = tokio::fs::read_dir(corrupt_dir.path()).await?;
+    while let Some(entry) = rd.next_entry().await? {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("delegation-floors.json.corrupt.")
+        {
+            found_corrupt_backup = true;
+            break;
+        }
+    }
+    assert!(
+        found_corrupt_backup,
+        "corrupt floor file must be set aside, not silently discarded"
+    );
+
+    let live_del = x0x::groups::CardDelegation::mint(
+        owner.agent.identity().agent_keypair(),
+        &gid,
+        &admin_hex,
+        2,
+        now_ms,
+        x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+    )?;
+    let mut del_card = signed_card_from(&owner, &gid).await;
+    del_card.revision = 3;
+    del_card.delegation_floor = None;
+    del_card.delegation = Some(live_del);
+    del_card.issued_at = now_ms + 2;
+    del_card.expires_at = now_ms + 86_400_000;
+    del_card.sign(admin.agent.identity().agent_keypair())?;
+
+    // Delegated card refused fail-closed before owner card re-seeds this (group, owner).
+    let (status, body) = import_card_response(&corrupt_visitor, del_card.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+
+    // Second restart still stays fail-closed for unseeded groups.
+    drop(corrupt_visitor);
+    let corrupt_visitor_2 =
+        secure_endpoint_test_state_at(corrupt_dir.path(), Arc::clone(&visitor_agent)).await?;
+    assert!(corrupt_visitor_2.delegation_floors.read().await.is_fail_closed());
+    let (status, body) = import_card_response(&corrupt_visitor_2, del_card.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+
+    // Verified owner card (even with delegation_floor: None) re-seeds (gid, owner_hex).
+    let mut owner_reseed = signed_card_from(&owner, &gid).await;
+    owner_reseed.revision = 2;
+    owner_reseed.delegation_floor = None;
+    owner_reseed.issued_at = now_ms;
+    owner_reseed.expires_at = now_ms + 86_400_000;
+    owner_reseed.sign(owner.agent.identity().agent_keypair())?;
+    let (status, body) = import_card_response(&corrupt_visitor_2, owner_reseed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Now the valid delegated card for (gid, owner_hex) is admitted.
+    let (status, body) = import_card_response(&corrupt_visitor_2, del_card).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())
 }

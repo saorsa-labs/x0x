@@ -3854,4 +3854,118 @@ mod tests {
             .into_old_card();
         assert!(old_floored.verify_signature().is_err());
     }
+
+    #[test]
+    fn owner_offline_delegation_exact_case_verify_trust_inference_stub_owner_and_conflict_details()
+    {
+        let owner = AgentKeypair::generate().unwrap();
+        let other = AgentKeypair::generate().unwrap();
+        let admin = AgentKeypair::generate().unwrap();
+        let gid = "ab".repeat(32);
+        let owner_hex = agent_hex(&owner);
+        let other_hex = agent_hex(&other);
+        let admin_hex = agent_hex(&admin);
+        let revocations = RevocationSet::new();
+        let floors = DelegationFloorRegister::default();
+
+        // NIT 8: verify_signature requires exact-case authority_agent_id.
+        let mut upper_auth = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &owner, None, None);
+        upper_auth.authority_agent_id = upper_auth.authority_agent_id.to_ascii_uppercase();
+        assert!(upper_auth.verify_signature().is_err());
+
+        // NIT 9: incoming card signed by cached.owner_agent_id whose own
+        // owner_agent_id differs must not be recorded as OwnerSigned.
+        let cached_unproven = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &admin, None, None);
+        let incoming_mismatched_owner =
+            card_for(&gid, &other_hex, 3, TEST_NOW_MS + 1, &owner, None, None);
+        let v_unproven = incoming_mismatched_owner.replacement_verdict_with_delegation(
+            Some(&cached_unproven),
+            Some(&CachedCardTrust::Unproven),
+            None,
+            TEST_NOW_MS + 1,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(v_unproven.replacement, CardReplacement::Replace);
+        assert_eq!(v_unproven.admitted_trust, Some(CachedCardTrust::Unproven));
+
+        // NIT 10: stub_genesis_owner rejects a delegated card claiming a different owner.
+        let fake_del = CardDelegation::mint(
+            &other,
+            &gid,
+            &admin_hex,
+            2,
+            TEST_NOW_MS,
+            DEFAULT_DELEGATION_VALIDITY_MS,
+        )
+        .unwrap();
+        let fake_del_card = card_for(
+            &gid,
+            &other_hex,
+            3,
+            TEST_NOW_MS + 1,
+            &admin,
+            Some(fake_del),
+            None,
+        );
+        let mut floors_with_entry = DelegationFloorRegister::default();
+        floors_with_entry.record(&gid, &other_hex, 1, TEST_NOW_MS, |_| true);
+        let ctx_with_stub = DelegationContext {
+            cached_card: None,
+            cached_trust: None,
+            stub_genesis_owner: Some(&owner_hex),
+        };
+        let v_stub = fake_del_card.replacement_verdict_with_context(
+            &ctx_with_stub,
+            None,
+            TEST_NOW_MS + 1,
+            &revocations,
+            &floors_with_entry,
+        );
+        assert_eq!(
+            v_stub.replacement,
+            CardReplacement::Refused(CardRefusal::Delegation)
+        );
+        assert_eq!(v_stub.conflict_detail(), "delegation_invalid");
+
+        // NIT 11: RevisionStep and RevisionCeiling map to accurate conflict_detail values.
+        let owner_r2 = card_for(&gid, &owner_hex, 2, TEST_NOW_MS, &owner, None, None);
+        let owner_big_step = card_for(
+            &gid,
+            &owner_hex,
+            2 + MAX_CARD_REVISION_STEP + 1,
+            TEST_NOW_MS + 1,
+            &owner,
+            None,
+            None,
+        );
+        let v_step = owner_big_step.replacement_verdict_with_delegation(
+            Some(&owner_r2),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 1,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_step.replacement,
+            CardReplacement::Refused(CardRefusal::RevisionStep)
+        );
+        assert_eq!(v_step.conflict_detail(), "revision_step");
+
+        let owner_max = card_for(&gid, &owner_hex, u64::MAX, TEST_NOW_MS + 1, &owner, None, None);
+        let v_ceil = owner_max.replacement_verdict_with_delegation(
+            Some(&owner_r2),
+            Some(&CachedCardTrust::OwnerSigned),
+            None,
+            TEST_NOW_MS + 1,
+            &revocations,
+            &floors,
+        );
+        assert_eq!(
+            v_ceil.replacement,
+            CardReplacement::Refused(CardRefusal::RevisionCeiling)
+        );
+        assert_eq!(v_ceil.conflict_detail(), "revision_ceiling");
+    }
 }
