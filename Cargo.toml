@@ -42,14 +42,14 @@ members = [
 ]
 
 [workspace.package]
-version = "0.62.1"
+version = "0.63.0"
 
 [dependencies]
-x0x-api = { path = "crates/x0x-api", version = "=0.62.1" }
-x0x-client = { path = "crates/x0x-client", version = "=0.62.1" }
-x0x-gui = { path = "crates/x0x-gui", version = "=0.62.1" }
-x0x-identity = { path = "crates/x0x-identity", version = "=0.62.1" }
-x0x-release = { path = "crates/x0x-release", version = "=0.62.1" }
+x0x-api = { path = "crates/x0x-api", version = "=0.63.0" }
+x0x-client = { path = "crates/x0x-client", version = "=0.63.0" }
+x0x-gui = { path = "crates/x0x-gui", version = "=0.63.0" }
+x0x-identity = { path = "crates/x0x-identity", version = "=0.63.0" }
+x0x-release = { path = "crates/x0x-release", version = "=0.63.0" }
 anyhow = "1.0"
 # 0.36.0 ships Phase 2 NAT traversal & dual-stack connectivity (ant-quic #401,
 # #402, ADR-024): runtime-toggleable MasqueRelayServer with RelayServiceQuota
@@ -186,7 +186,7 @@ voice = ["dep:saorsa-webrtc-core", "dep:saorsa-webrtc-codecs"]
 m2-launcher = []
 
 [dev-dependencies]
-x0x-release = { path = "crates/x0x-release", version = "=0.62.1", features = ["test-api-base-override"] }
+x0x-release = { path = "crates/x0x-release", version = "=0.63.0", features = ["test-api-base-override"] }
 # `start_paused` virtual-clock tests for the state-request bootstrap tail
 # (issue #238) — multi-minute retry schedules run in milliseconds.
 tokio = { version = "1", features = ["full", "test-util"] }
