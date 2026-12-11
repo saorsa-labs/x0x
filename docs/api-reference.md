@@ -200,6 +200,9 @@ SESSION=$(curl -s -X POST "http://$API/auth/session" -H "Authorization: Bearer $
 websocat -H "Authorization: Bearer $SESSION" "ws://$API/ws"
 ```
 
+A browser cannot set the header, so it must use
+`ws://$API/ws?token=$SESSION`.
+
 ## Changed in v0.41 (pre-release)
 
 The Home Suite campaign (ADRs 0036–0043, plus the 0044–0058 backfills) added:
@@ -786,7 +789,8 @@ payload. Each accepting command takes the full link or the raw base64.
 | `x0x://agent/<base64url(json AgentCard)>` | A signed agent card | `GET /agent/card`, `x0x agent card` | `POST /agent/card/import`, `x0x agent import` |
 | `x0x://invite/<base64url(json SignedInvite)>` | A signed group invite | `POST /groups/:id/invite`, `x0x group invite` | `POST /groups/join`, `x0x group join` |
 
-Import verifies the agent card signature. An invite link carries a one-time
+Import rejects a signed card whose signature does not verify. A legacy
+unsigned card still imports, unauthenticated. An invite link carries a one-time
 bearer secret: anyone who holds the link can use it once. Share an invite
 link only with the intended joiner.
 
@@ -802,7 +806,8 @@ announcing agent, and names the same user. A `user_id` without a certificate
 is rejected. A certificate without a `user_id` is rejected.
 `GET /agents/discovered` then reports the `user_id`. `POST /names/resolve`
 reports `owner_user_id` only for an agent whose valid, unexpired, unrevoked
-`AgentCertificate` chains to the owner; otherwise it returns
+`AgentCertificate` chains to the owner. A name that nothing claims returns
+`unknown_name` (404). A name that is claimed but not verified returns
 `unverified_owner` (422).
 
 There is no `is_agent` flag. Such a flag would be self-asserted, so x0x does
