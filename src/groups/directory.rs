@@ -4390,7 +4390,7 @@ mod tests {
 
     #[test]
     fn owner_offline_delegation_floor_register_ttl_expiry_and_prune() {
-        assert!(FLOOR_REGISTER_TTL_MS >= MAX_DELEGATION_VALIDITY_MS);
+        const { assert!(FLOOR_REGISTER_TTL_MS >= MAX_DELEGATION_VALIDITY_MS) };
 
         let mut floors = DelegationFloorRegister::default();
         let gid1 = "d1".repeat(32);
