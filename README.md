@@ -117,7 +117,7 @@ Setup does these steps. It skips a step that is already done, so you can run it 
 
 1. It creates your owner key (`~/.x0x/user.key`) if you have none, and tells you to back the file up. It never replaces a key.
 2. It starts the daemon. If the daemon runs without your owner key, setup restarts it once so that it loads the key.
-3. It finds the agent CLIs that it supports: `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI) and `grok` (Grok CLI).
+3. It looks on your `PATH` for the agent CLIs that it supports: `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI) and `grok` (Grok CLI).
 4. It enrols each CLI as your agent and adds an x0x hook to that agent's config file. The hook shows the agent its messages at the start of a session and before a prompt.
 5. It sends one test message between two agents and checks that the message arrived.
 
@@ -128,7 +128,7 @@ By default the daemon can start an enrolled agent in the background to answer a 
 | Flag | Effect |
 |---|---|
 | `--yes` | Does not ask. With no terminal, setup changes nothing without it. Pass it only when the owner of the computer agrees to the plan. |
-| `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. |
+| `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. Setup connects a named agent even when its CLI is not on your `PATH`. |
 | `--no-hooks` | Leaves the agents' config files alone. |
 | `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. |
 | `--no-test` | Sends no test message. |
