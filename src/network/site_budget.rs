@@ -4,9 +4,11 @@
 //! a local census (`N_site`) from kernel-released same-host flock lease files,
 //! `ant-quic` mDNS discoveries, directly connected `LocalNetwork`-scope peers,
 //! and bounded observed-public-IP corroboration gated on mDNS health after a
-//! 60 s startup grace (`[network] site_observed_ip`). The census drives both
-//! the per-site upload divisor and the single-promoter-per-site MASQUE relay
-//! election with zero wire-format changes.
+//! 60 s startup grace (`[network] site_observed_ip`). `N_site` drives the
+//! per-site upload divisor; the single-promoter-per-site MASQUE relay election
+//! considers only same-host flock leases and authenticated, direct
+//! `LocalNetwork`-scope peers (never unauthenticated mDNS claims or
+//! observed-public-IP matches), with zero wire-format changes.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -382,11 +384,6 @@ pub fn is_site_promoter(self_id: [u8; 32], eligible_peer_ids: &[[u8; 32]]) -> bo
 pub fn collect_site_peers(input: &SiteCensusInput<'_>) -> SiteCensusSnapshot {
     let mut primary_peers: HashSet<[u8; 32]> = HashSet::new();
     let mut promoter_candidates: HashSet<[u8; 32]> = HashSet::new();
-    let connected_ids: HashSet<[u8; 32]> = input
-        .connected_origins
-        .iter()
-        .map(|origin| origin.machine_id)
-        .collect();
 
     primary_peers.insert(input.self_machine_id);
 
@@ -397,13 +394,10 @@ pub fn collect_site_peers(input: &SiteCensusInput<'_>) -> SiteCensusSnapshot {
         }
     }
 
+    // mDNS TXT claimed_peer_id is unauthenticated: count toward N_site only,
+    // never promoter_candidates (direct LocalNetwork peers authenticate below).
     for &peer_id in input.mdns_peer_ids {
         primary_peers.insert(peer_id);
-        // mDNS TXT claimed_peer_id is unauthenticated; require a live QUIC
-        // connection proving the peer's MachineId before it can suppress promotion.
-        if connected_ids.contains(&peer_id) {
-            promoter_candidates.insert(peer_id);
-        }
     }
 
     for origin in input.connected_origins {
@@ -1131,13 +1125,13 @@ mod tests {
     }
 
     #[test]
-    fn mdns_promoter_candidate_requires_authenticated_connection() {
+    fn mdns_peers_count_in_site_census_but_never_enter_promoter_election() {
         let id_low = machine(0x01);
         let id_self = machine(0x10);
         let global: SocketAddr = "93.184.216.34:5483".parse().expect("global");
+        let lan: SocketAddr = "192.168.1.25:5483".parse().expect("lan");
 
-        // An unauthenticated mDNS-only claim with a lower MachineId counts toward
-        // N_site (bounded by the 1.0 Mbps floor) but must not steal the promoter slot.
+        // An mDNS-only lower MachineId counts toward N_site but never takes the promoter slot.
         let mdns_only = collect_site_peers(&SiteCensusInput {
             mode: ParticipationMode::Leaf,
             self_machine_id: id_self,
@@ -1155,10 +1149,43 @@ mod tests {
         assert_eq!(mdns_only.site_peer_count, 2);
         assert!(mdns_only.site_promoter_elected);
 
-        // Once the same lower ID is authenticated in connected_origins (even on a
-        // non-LAN/relayed origin so the LocalNetwork branch does not fire), it
-        // enters the promoter candidate set and id_self defers.
-        let mdns_connected = collect_site_peers(&SiteCensusInput {
+        // Even when the claimed lower ID matches a connected peer over a relayed or
+        // global origin (e.g. a public bootstrap seed), mDNS still cannot suppress promotion.
+        for (addr, direct) in [(global, false), (global, true), (lan, false)] {
+            let spoofed = collect_site_peers(&SiteCensusInput {
+                mode: ParticipationMode::Leaf,
+                self_machine_id: id_self,
+                self_promotable: true,
+                host_leases: &[],
+                mdns_browsing: true,
+                mdns_advertising: true,
+                ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+                site_observed_ip: SiteObservedIpMode::Auto,
+                mdns_peer_ids: &[id_low],
+                connected_origins: &[SitePeerOrigin {
+                    machine_id: id_low,
+                    remote_addr: Some(addr),
+                    direct,
+                }],
+                self_observed_addrs: &[],
+            });
+            assert_eq!(spoofed.primary_peer_count, 2);
+            assert_eq!(spoofed.site_peer_count, 2);
+            assert!(
+                spoofed.site_promoter_elected,
+                "mDNS claim matching addr={addr} direct={direct} must not steal promoter slot"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_local_network_peer_with_lower_machine_id_defers_promotion() {
+        let id_low = machine(0x01);
+        let id_self = machine(0x10);
+        let id_high = machine(0x20);
+        let lan: SocketAddr = "192.168.1.25:5483".parse().expect("lan");
+
+        let deferred = collect_site_peers(&SiteCensusInput {
             mode: ParticipationMode::Leaf,
             self_machine_id: id_self,
             self_promotable: true,
@@ -1167,17 +1194,39 @@ mod tests {
             mdns_advertising: true,
             ticks_since_start: OBSERVED_IP_GRACE_TICKS,
             site_observed_ip: SiteObservedIpMode::Auto,
-            mdns_peer_ids: &[id_low],
+            mdns_peer_ids: &[],
             connected_origins: &[SitePeerOrigin {
                 machine_id: id_low,
-                remote_addr: Some(global),
-                direct: false,
+                remote_addr: Some(lan),
+                direct: true,
             }],
             self_observed_addrs: &[],
         });
-        assert_eq!(mdns_connected.primary_peer_count, 2);
-        assert_eq!(mdns_connected.site_peer_count, 2);
-        assert!(!mdns_connected.site_promoter_elected);
+        assert_eq!(deferred.primary_peer_count, 2);
+        assert_eq!(deferred.site_peer_count, 2);
+        assert!(!deferred.site_promoter_elected);
+
+        // A direct LocalNetwork peer with a higher MachineId counts in N_site while self wins.
+        let elected = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: id_self,
+            self_promotable: true,
+            host_leases: &[],
+            mdns_browsing: true,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
+            mdns_peer_ids: &[],
+            connected_origins: &[SitePeerOrigin {
+                machine_id: id_high,
+                remote_addr: Some(lan),
+                direct: true,
+            }],
+            self_observed_addrs: &[],
+        });
+        assert_eq!(elected.primary_peer_count, 2);
+        assert_eq!(elected.site_peer_count, 2);
+        assert!(elected.site_promoter_elected);
     }
 
     #[test]
