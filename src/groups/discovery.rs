@@ -569,6 +569,20 @@ impl DirectoryShardCache {
                 CardReplacement::Refused(refusal) => return Err(refusal),
             }
         }
+        if admitted_trust.is_none()
+            && !card.withdrawn
+            && card.delegation.is_some()
+            && roster_admins.is_none()
+        {
+            // When another shard already holds the same or newer revision,
+            // cross-shard checks return `Stale` (`admitted_trust: None`).
+            // Evaluate against an empty slot so this shard records verified
+            // `Delegated` trust rather than degrading to `Unproven`.
+            let fresh = verdict_for(None, None);
+            if fresh.replacement == CardReplacement::Replace {
+                admitted_trust = fresh.admitted_trust;
+            }
+        }
         let inserted = self.insert_with_trust(kind, shard, card, admitted_trust.clone());
         Ok(CardVerdict {
             replacement: if inserted {
@@ -1144,7 +1158,11 @@ mod tests {
 
         let mut cache = DirectoryShardCache::default();
         // Cache the rogue delegated card across Tag, Name, and Id shards.
-        for (kind, shard) in [(ShardKind::Tag, 1), (ShardKind::Name, 2), (ShardKind::Id, 3)] {
+        for (kind, shard) in [
+            (ShardKind::Tag, 1),
+            (ShardKind::Name, 2),
+            (ShardKind::Id, 3),
+        ] {
             let v = cache
                 .insert_checked_with_delegation(
                     kind,

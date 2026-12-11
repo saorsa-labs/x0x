@@ -573,7 +573,7 @@ async fn owner_offline_delegation_full_lifecycle_promote_offline_admit_demote_re
     a_later_card.revision = floored_owner_card.revision + 1;
     a_later_card.issued_at = floored_owner_card.issued_at + 10;
     a_later_card.sign(admin_a.agent.identity().agent_keypair())?;
-    let (status, body) = import_card_response(&visitor_b2, a_later_card).await;
+    let (status, body) = import_card_response(&visitor_b2, a_later_card.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"], "delegation_floored");
 
@@ -590,6 +590,20 @@ async fn owner_offline_delegation_full_lifecycle_promote_offline_admit_demote_re
     );
     let (status, body) = import_card_response(&visitor_b2, c_card).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Design §9 integration test 2 final step: prune B2's card cache, then
+    // demoted A retries both with and without its pre-floor delegation.
+    visitor_b2.group_card_cache.write().await.clear();
+    visitor_b2.group_card_trust.write().await.clear();
+    let (status, body) = import_card_response(&visitor_b2, a_later_card.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+    let mut a_without_del = a_later_card;
+    a_without_del.delegation = None;
+    a_without_del.sign(admin_a.agent.identity().agent_keypair())?;
+    let (status, body) = import_card_response(&visitor_b2, a_without_del).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "authority_unknown");
 
     // Event-time stub provenance re-check + gossip rebuild on B3.
     let (status, _) = import_card_response(&visitor_b3, owner_initial_card).await;
@@ -1313,12 +1327,33 @@ async fn owner_offline_delegation_floor_persists_across_restart_and_corrupt_file
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["detail"], "delegation_floored");
 
-    // Verified owner card (even with delegation_floor: None) re-seeds (gid, owner_hex).
+    // Replayed pre-corruption unfloored owner card (issued_at <= fail_closed_since_ms)
+    // must NOT re-seed (gid, owner_hex), so the delegated card stays refused.
+    let fail_closed_since = corrupt_visitor_2
+        .delegation_floors
+        .read()
+        .await
+        .fail_closed_since_ms()
+        .expect("fail-closed timestamp recorded");
+    let mut pre_corrupt_owner = signed_card_from(&owner, &gid).await;
+    pre_corrupt_owner.revision = 2;
+    pre_corrupt_owner.delegation_floor = None;
+    pre_corrupt_owner.issued_at = fail_closed_since.saturating_sub(1_000);
+    pre_corrupt_owner.expires_at = fail_closed_since + 86_400_000;
+    pre_corrupt_owner.sign(owner.agent.identity().agent_keypair())?;
+    let (status, body) = import_card_response(&corrupt_visitor_2, pre_corrupt_owner).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = import_card_response(&corrupt_visitor_2, del_card.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+
+    // Post-corruption verified owner card (issued_at > fail_closed_since_ms)
+    // re-seeds (gid, owner_hex).
     let mut owner_reseed = signed_card_from(&owner, &gid).await;
     owner_reseed.revision = 2;
     owner_reseed.delegation_floor = None;
-    owner_reseed.issued_at = now_ms;
-    owner_reseed.expires_at = now_ms + 86_400_000;
+    owner_reseed.issued_at = fail_closed_since.saturating_add(1);
+    owner_reseed.expires_at = fail_closed_since + 86_400_000;
     owner_reseed.sign(owner.agent.identity().agent_keypair())?;
     let (status, body) = import_card_response(&corrupt_visitor_2, owner_reseed).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1326,5 +1361,257 @@ async fn owner_offline_delegation_floor_persists_across_restart_and_corrupt_file
     // Now the valid delegated card for (gid, owner_hex) is admitted.
     let (status, body) = import_card_response(&corrupt_visitor_2, del_card).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_offline_delegation_stranger_discovery_flood_capped_and_debounced() -> Result<()> {
+    let (honest_owner, _honest_dir) = secure_endpoint_test_state().await?;
+    let (pinned_owner, _pinned_dir) = secure_endpoint_test_state().await?;
+    let (stranger, _stranger_dir) = secure_endpoint_test_state().await?;
+    let (visitor, _visitor_dir) = secure_endpoint_test_state().await?;
+
+    let honest_hex = agent_hex(&honest_owner);
+    let pinned_hex = agent_hex(&pinned_owner);
+    let stranger_hex = agent_hex(&stranger);
+    let now_ms = now_millis_u64();
+
+    // Visitor imports pinned_owner's floored card (creating a pinned stub in named_groups).
+    let pinned_gid = install_request_access_group(&pinned_owner, b"pinned-floor", &[]).await;
+    let mut pinned_card = signed_card_from(&pinned_owner, &pinned_gid).await;
+    pinned_card.revision = 4;
+    pinned_card.delegation_floor = Some(4);
+    pinned_card.issued_at = now_ms;
+    pinned_card.expires_at = now_ms + 86_400_000;
+    pinned_card.sign(pinned_owner.agent.identity().agent_keypair())?;
+    let (status, body) = import_card_response(&visitor, pinned_card).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Visitor also learns one unpinned floor from honest_owner via global discovery.
+    let honest_gid = install_request_access_group(&honest_owner, b"honest-unpinned", &[]).await;
+    let mut honest_card = signed_card_from(&honest_owner, &honest_gid).await;
+    honest_card.revision = 3;
+    honest_card.delegation_floor = Some(3);
+    honest_card.issued_at = now_ms;
+    honest_card.expires_at = now_ms + 86_400_000;
+    honest_card.sign(honest_owner.agent.identity().agent_keypair())?;
+    apply_global_discovery_payload(&visitor, &discovery_event_bytes(&honest_card)).await;
+
+    // Stranger floods self-signed floored cards for fresh group IDs over global discovery.
+    let flood_count = x0x::groups::DEFAULT_FLOOR_REGISTER_PER_OWNER_CAP + 20;
+    for idx in 0..flood_count {
+        let mut card = honest_card.clone();
+        card.group_id =
+            hex::encode(blake3::hash(&format!("stranger-flood-{idx}").into_bytes()).as_bytes());
+        card.owner_agent_id = stranger_hex.clone();
+        card.revision = 1;
+        card.delegation_floor = Some(1);
+        card.issued_at = now_ms + 10 + idx as u64;
+        card.expires_at = now_ms + 86_400_000;
+        card.sign(stranger.agent.identity().agent_keypair())?;
+        apply_global_discovery_payload(&visitor, &discovery_event_bytes(&card)).await;
+    }
+
+    {
+        let floors = visitor.delegation_floors.read().await;
+        assert_eq!(
+            floors.owner_entry_count(&stranger_hex),
+            x0x::groups::DEFAULT_FLOOR_REGISTER_PER_OWNER_CAP,
+            "stranger cards cached only in group_card_cache must count against the per-owner unpinned cap"
+        );
+        assert_eq!(
+            floors.get(&pinned_gid, &pinned_hex),
+            Some(4),
+            "pinned group's floor must survive stranger flood"
+        );
+        assert_eq!(
+            floors.get(&honest_gid, &honest_hex),
+            Some(3),
+            "stranger flood must only churn its own per-owner quota"
+        );
+    }
+
+    // Unpinned burst writes were debounced (disk lags in-memory mutation_gen);
+    // explicit flush persists the latest capped snapshot.
+    let gen_before_flush = visitor.delegation_floors.read().await.mutation_gen();
+    let persisted_before_flush = visitor
+        .delegation_floors_persistence_lock
+        .lock()
+        .await
+        .persisted_gen;
+    assert!(
+        persisted_before_flush < gen_before_flush,
+        "burst of unpinned stranger discovery cards must be debounced instead of fsyncing every card"
+    );
+
+    flush_delegation_floors_if_dirty(&visitor).await;
+    let persisted_after_flush = visitor
+        .delegation_floors_persistence_lock
+        .lock()
+        .await
+        .persisted_gen;
+    assert_eq!(persisted_after_flush, gen_before_flush);
+    let reloaded =
+        x0x::groups::DelegationFloorRegister::load_from(&visitor.delegation_floors_path).await;
+    assert_eq!(
+        reloaded.owner_entry_count(&stranger_hex),
+        x0x::groups::DEFAULT_FLOOR_REGISTER_PER_OWNER_CAP
+    );
+    assert_eq!(reloaded.get(&pinned_gid, &pinned_hex), Some(4));
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_offline_delegation_periodic_remint_tick_mints_pre_upgrade_admins() -> Result<()> {
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (other_owner, _other_dir) = secure_endpoint_test_state().await?;
+    let (admin_a, _a_dir) = secure_endpoint_test_state().await?;
+    let (member_m, _m_dir) = secure_endpoint_test_state().await?;
+
+    let owner_hex = agent_hex(&owner);
+    let a_hex = agent_hex(&admin_a);
+    let m_hex = agent_hex(&member_m);
+    let now_ms = now_millis_u64();
+
+    // 1. Pre-upgrade owner-held RequestAccess group: active non-owner Admin with
+    //    EMPTY minted_delegations (the Willie/keeper scenario).
+    let pre_upgrade_gid =
+        install_request_access_group(&owner, b"pre-upgrade-willie", std::slice::from_ref(&a_hex))
+            .await;
+    {
+        let mut groups = owner.named_groups.write().await;
+        let info = groups.get_mut(&pre_upgrade_gid).unwrap();
+        info.set_member_role(&a_hex, x0x::groups::GroupRole::Admin);
+        assert!(info.minted_delegations.is_empty());
+    }
+
+    // 2. Owner-held OwnerCertified (Home) group with active non-owner Admin -> excluded.
+    let owner_user = x0x::identity::UserKeypair::generate()?;
+    let owner_cert = x0x::identity::AgentCertificate::issue(
+        &owner_user,
+        owner.agent.identity().agent_keypair(),
+    )?;
+    let admin_cert = x0x::identity::AgentCertificate::issue(
+        &owner_user,
+        admin_a.agent.identity().agent_keypair(),
+    )?;
+    let home_gid = hex::encode(blake3::hash(b"tick-home-excluded").as_bytes());
+    let mut home_policy = x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy();
+    home_policy.admission = x0x::groups::GroupAdmission::OwnerCertified(owner_user.user_id());
+    let mut home_info = x0x::groups::GroupInfo::with_policy(
+        "Home".to_string(),
+        String::new(),
+        owner.agent.agent_id(),
+        home_gid.clone(),
+        home_policy,
+    );
+    home_info
+        .set_member_certificate(&owner_hex, owner_cert)
+        .expect("bind owner cert");
+    home_info.add_member(
+        a_hex.clone(),
+        x0x::groups::GroupRole::Admin,
+        Some(owner_hex.clone()),
+        None,
+    );
+    home_info
+        .set_member_certificate(&a_hex, admin_cert)
+        .expect("bind admin cert");
+    let home_verdict = home_info.owner_cert_verdict(
+        &x0x::groups::owner_cert::OwnerCertEvidence::new(now_ms / 1000),
+    );
+    home_info.seal_commit_with_owner_certs(
+        owner.agent.identity().agent_keypair(),
+        now_ms,
+        &home_verdict,
+    )?;
+    owner
+        .named_groups
+        .write()
+        .await
+        .insert(home_gid.clone(), home_info);
+
+    // 3. Withdrawn owner-held RequestAccess group with active non-owner Admin -> excluded.
+    let withdrawn_gid =
+        install_request_access_group(&owner, b"tick-withdrawn", std::slice::from_ref(&a_hex)).await;
+    {
+        let mut groups = owner.named_groups.write().await;
+        let info = groups.get_mut(&withdrawn_gid).unwrap();
+        info.set_member_role(&a_hex, x0x::groups::GroupRole::Admin);
+        info.withdrawn = true;
+    }
+
+    // 4. Owner-held RequestAccess group with only regular Members -> excluded.
+    let member_only_gid =
+        install_request_access_group(&owner, b"tick-member-only", std::slice::from_ref(&m_hex))
+            .await;
+
+    // 5. Non-owner RequestAccess group (this node is Admin, not Owner) -> excluded.
+    let non_owner_gid = hex::encode(blake3::hash(b"tick-non-owner").as_bytes());
+    let mut non_owner_info = x0x::groups::GroupInfo::with_policy(
+        "Not Mine".to_string(),
+        String::new(),
+        other_owner.agent.agent_id(),
+        non_owner_gid.clone(),
+        x0x::groups::GroupPolicyPreset::PublicRequestSecure.to_policy(),
+    );
+    non_owner_info.add_member(
+        owner_hex.clone(),
+        x0x::groups::GroupRole::Admin,
+        Some(agent_hex(&other_owner)),
+        None,
+    );
+    non_owner_info.add_member(
+        a_hex.clone(),
+        x0x::groups::GroupRole::Admin,
+        Some(agent_hex(&other_owner)),
+        None,
+    );
+    non_owner_info.seal_commit(other_owner.agent.identity().agent_keypair(), now_ms)?;
+    owner
+        .named_groups
+        .write()
+        .await
+        .insert(non_owner_gid.clone(), non_owner_info);
+
+    assert_eq!(
+        save_named_groups_checked(&owner).await?,
+        AtomicWriteOutcome::Durable
+    );
+
+    // Verify the production selection filter directly AND drive the production tick.
+    {
+        let groups = owner.named_groups.read().await;
+        let selected = group_ids_eligible_for_card_delegation_remint(&groups, &owner_hex);
+        assert_eq!(selected, vec![pre_upgrade_gid.clone()]);
+    }
+
+    crate::server::run_group_card_republish_and_remint_tick(&owner).await;
+
+    let groups = owner.named_groups.read().await;
+    let minted = groups
+        .get(&pre_upgrade_gid)
+        .unwrap()
+        .minted_delegations
+        .get(&a_hex)
+        .expect("production periodic tick must mint delegation for pre-upgrade admin");
+    assert_eq!(minted.delegate_agent_id, a_hex);
+    assert_eq!(minted.owner_agent_id, owner_hex);
+    assert!(groups.get(&home_gid).unwrap().minted_delegations.is_empty());
+    assert!(groups
+        .get(&withdrawn_gid)
+        .unwrap()
+        .minted_delegations
+        .is_empty());
+    assert!(groups
+        .get(&member_only_gid)
+        .unwrap()
+        .minted_delegations
+        .is_empty());
+    assert!(groups
+        .get(&non_owner_gid)
+        .unwrap()
+        .minted_delegations
+        .is_empty());
     Ok(())
 }
