@@ -427,10 +427,7 @@ pub(in crate::server) async fn sample_verdict_inputs(
                 .map(str::to_string);
         }
     }
-    sample.upgrade_handoff_pending = state
-        .data_dir
-        .join(crate::upgrade::restart::HANDOFF_FILE_NAME)
-        .exists();
+    sample.upgrade_handoff_pending = handoff_pending(&state.data_dir);
     // Read at the initial sample and every refresh. Corrupt and unknown records
     // degrade the existing verdict without blocking configured daemon startup,
     // following recorded paths, or attempting recovery (ADR 0094 section 6).
@@ -522,6 +519,22 @@ fn companion_sample(
     }
 }
 
+/// Whether a staged upgrade handoff still requires a restart.
+///
+/// Pending iff the handoff file exists and either fails to parse or names a
+/// target other than the running binary's version. A corrupt file must stay
+/// degraded rather than silently report healthy.
+fn handoff_pending(data_dir: &Path) -> bool {
+    let path = data_dir.join(crate::upgrade::restart::HANDOFF_FILE_NAME);
+    if !path.exists() {
+        return false;
+    }
+    match crate::upgrade::restart::UpgradeHandoff::read(&path) {
+        Ok(handoff) => handoff.to_version != env!("CARGO_PKG_VERSION"),
+        Err(_) => true,
+    }
+}
+
 /// Publish the boot-time diagnosis before HTTP starts serving or refresh waits.
 /// This inspection is read-only and cannot reject configured daemon startup.
 pub(in crate::server) fn initial_health_snapshot(data_dir: &Path) -> HealthSnapshot {
@@ -531,9 +544,7 @@ pub(in crate::server) fn initial_health_snapshot(data_dir: &Path) -> HealthSnaps
         tracing::warn!("{reason}; starting configured binary normally");
     }
     snapshot.store_verdict_sample(VerdictSample {
-        upgrade_handoff_pending: data_dir
-            .join(crate::upgrade::restart::HANDOFF_FILE_NAME)
-            .exists(),
+        upgrade_handoff_pending: handoff_pending(data_dir),
         upgrade_record_diagnostic: diagnostic,
         upgrade_journal: journal_report(data_dir),
         ..VerdictSample::unsampled()
@@ -1884,6 +1895,88 @@ mod tests {
             .iter()
             .any(|reason| reason.contains("restart pending")));
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn handoff_for_running_version_is_not_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME);
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "from_version": "0.48.0",
+            "to_version": env!("CARGO_PKG_VERSION"),
+            "target_path": dir.path().join("x0xd"),
+            "backup_path": dir.path().join("x0xd.backup"),
+            "argv": ["x0xd"],
+            "cwd": dir.path(),
+            "env": {},
+            "old_pid": 123,
+            "api_addr": "127.0.0.1:12700",
+            "started_at": 1,
+            "mode": "SupervisedExit"
+        }))
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let snapshot = initial_health_snapshot(dir.path()).verdict_sample();
+        assert!(!snapshot.upgrade_handoff_pending);
+        let mut inputs = sample();
+        inputs.upgrade_handoff_pending = snapshot.upgrade_handoff_pending;
+        inputs.upgrade_record_diagnostic = snapshot.upgrade_record_diagnostic;
+        let verdict = classify(&inputs);
+        assert!(!verdict
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("restart pending")));
+    }
+
+    #[test]
+    fn corrupt_handoff_file_stays_restart_pending() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME);
+        std::fs::write(&path, b"{ not json").unwrap();
+        let snapshot = initial_health_snapshot(dir.path()).verdict_sample();
+        assert!(snapshot.upgrade_handoff_pending);
+        let mut inputs = sample();
+        inputs.upgrade_handoff_pending = snapshot.upgrade_handoff_pending;
+        inputs.upgrade_record_diagnostic = snapshot.upgrade_record_diagnostic;
+        // A corrupt handoff file also yields a recovery diagnostic, which classify()
+        // reports ahead of the "restart pending" reason.
+        assert!(inputs.upgrade_record_diagnostic.is_some());
+        let verdict = classify(&inputs);
+        assert_eq!(verdict.inputs.upgrade.state, "degraded");
+        assert!(!verdict.reasons.is_empty());
+    }
+
+    #[test]
+    fn handoff_helper_backs_both_computation_sites() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME);
+        assert!(!handoff_pending(dir.path()));
+        assert!(
+            !initial_health_snapshot(dir.path())
+                .verdict_sample()
+                .upgrade_handoff_pending
+        );
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "from_version": "0.48.0",
+            "to_version": "0.48.1",
+            "target_path": dir.path().join("x0xd"),
+            "backup_path": dir.path().join("x0xd.backup"),
+            "argv": ["x0xd"],
+            "cwd": dir.path(),
+            "env": {},
+            "old_pid": 123,
+            "api_addr": "127.0.0.1:12700",
+            "started_at": 1,
+            "mode": "SupervisedExit"
+        }))
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(handoff_pending(dir.path()));
+        assert!(
+            initial_health_snapshot(dir.path())
+                .verdict_sample()
+                .upgrade_handoff_pending
+        );
     }
 
     /// #2012 (#1378 done-when): `/health` shows a failed launcher-protected
