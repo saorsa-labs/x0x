@@ -302,15 +302,20 @@ impl HistoryHandle {
         self.writer.record_committed(record).await
     }
 
-    /// Enqueue a locally-sent DM row at send time, `pending` under the wire
-    /// `request_id` (#2454). The policy check of [`Self::record`] applies: a
-    /// suppressed DM writes no row and so never carries a state.
-    pub(crate) fn record_outbound_dm(&self, record: HistoryRecord, request_id: [u8; 16]) {
+    /// Enqueue a locally-sent DM row at send time under the wire
+    /// `request_id` (#2454); `write` decides its state. The policy check of
+    /// [`Self::record`] applies: a suppressed DM writes no row and so never
+    /// carries a state.
+    pub(crate) fn record_outbound_dm(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) {
         if self.suppressed_by_policy(&record) {
             return;
         }
-        self.writer
-            .record_outbound_dm(record, request_id, OutboundDmWrite::Attempt);
+        self.writer.record_outbound_dm(record, request_id, write);
     }
 
     /// Write the row of a queued send and wait for the commit (#2454). A new

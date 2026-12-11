@@ -991,15 +991,23 @@ impl Store {
     }
 
     /// Remove the locally-sent DM row `msg_id` and its state (#2454): the
-    /// queue refused the send the row was written for.
+    /// queue refused the send the row was written for. Only a row still
+    /// `pending` goes; a row another send of the same bytes has since
+    /// settled stays.
     pub(crate) fn remove_outbound_dm(&self, msg_id: [u8; 32]) -> HistoryResult<usize> {
         let guard = lock_conn(&self.conn)?;
+        if !self.dm_delivery_table_exists(&guard)? {
+            return Ok(0);
+        }
         Ok(guard.execute(
-            "DELETE FROM history WHERE msg_id = ?1 AND direction = ?2 AND provenance = ?3",
+            "DELETE FROM history WHERE msg_id = ?1 AND direction = ?2 AND provenance = ?3 \
+             AND EXISTS (SELECT 1 FROM history_dm_delivery \
+             WHERE history_msg_id = ?1 AND state = ?4)",
             rusqlite::params![
                 &msg_id[..],
                 Direction::Outbound.as_i64(),
-                Provenance::LocalSend.as_i64()
+                Provenance::LocalSend.as_i64(),
+                DmDeliveryState::Pending.as_str()
             ],
         )?)
     }

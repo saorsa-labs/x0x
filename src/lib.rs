@@ -13142,7 +13142,13 @@ impl Agent {
             }) {
                 let (record, request_id) = record;
                 let msg_id = record.msg_id;
-                history_handle.record_outbound_dm(record, request_id);
+                // An outbox attempt only heals a missing row: the outbox
+                // owns the state, and may already have settled it.
+                let write = match outcome {
+                    OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
+                    OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
+                };
+                history_handle.record_outbound_dm(record, request_id, write);
                 if matches!(outcome, OutboundHistoryOutcome::Mirror) {
                     guard = Some(OutboundDmMirror {
                         history: history_handle,
@@ -13179,7 +13185,7 @@ impl Agent {
     }
 
     /// #2454: one attempt of a queued (`deliver_until_ms`) send. It writes
-    /// the row like any send but leaves the outcome to the outbox: a
+    /// the row only when it is missing, and never changes its state: a
     /// retryable error keeps the send `pending`, and the outbox reports
     /// `delivered`, `expired` or `failed` when the obligation ends.
     pub(crate) async fn send_direct_queued_attempt(
@@ -36068,7 +36074,11 @@ mod tests {
                 .expect("durable payload");
             let msg_id = record.msg_id;
             let history_handle = agent.history_handle.as_ref().expect("history");
-            history_handle.record_outbound_dm(record, request_id);
+            history_handle.record_outbound_dm(
+                record,
+                request_id,
+                history::OutboundDmWrite::Attempt,
+            );
             if durable {
                 let _waiter =
                     acks.register_for_protocol(request_id, dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
@@ -36175,6 +36185,47 @@ mod tests {
             .expect("marker committed after every earlier write");
         let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
         assert!(rows.is_empty(), "no row for a non-durable payload");
+    }
+
+    /// #2454 round-2 review: an outbox attempt that runs after the outbox
+    /// settled the send (cancelled → `failed`, or `expired`) does not move
+    /// the row back to `pending`.
+    #[tokio::test]
+    async fn issue2454_outbox_attempt_never_downgrades_a_settled_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let history_handle = agent.history_handle.as_ref().expect("history");
+        for (request_id, settled) in [
+            ([0x49; 16], history::DmDeliveryState::Failed),
+            ([0x4a; 16], history::DmDeliveryState::Expired),
+        ] {
+            let stranger = identity::AgentId([request_id[0]; 32]);
+            let payload = b"issue2454 settled before the attempt".to_vec();
+            let msg_id = agent
+                .record_queued_dm(&stranger, &payload, request_id)
+                .await
+                .expect("the queued row is created");
+            // What the outbox reports when it settles the send.
+            history_handle.mirror_dm_delivery(request_id, None, settled);
+            let config = dm::DmSendConfig {
+                require_durable_app_ack: true,
+                logical_request_id: Some(request_id),
+                ..dm::DmSendConfig::default()
+            };
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                agent.send_direct_queued_attempt(&stranger, payload, config),
+            )
+            .await;
+            history_handle
+                .record_committed(issue2454_marker_row())
+                .await
+                .expect("marker committed after every earlier write");
+            let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0.record.msg_id, msg_id);
+            assert_eq!(rows[0].1, Some(settled), "the attempt kept {settled:?}");
+        }
     }
 
     /// An unrelated row; its commit means every write queued before it ran.
@@ -36288,7 +36339,7 @@ mod tests {
             .expect("durable payload");
         let msg_id = record.msg_id;
         let history_handle = agent.history_handle.as_ref().expect("history");
-        history_handle.record_outbound_dm(record, request_id);
+        history_handle.record_outbound_dm(record, request_id, history::OutboundDmWrite::Attempt);
         // What the send funnel reports when the ACK window runs out.
         history_handle.mirror_dm_delivery(
             request_id,

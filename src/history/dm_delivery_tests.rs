@@ -285,6 +285,27 @@ fn removing_a_refused_queued_row_removes_its_state() {
     assert_eq!(raw_state(&path, &row), None);
 }
 
+/// Round-2 review: a row another send of the same bytes has settled is not
+/// removed by a refused queue write.
+#[test]
+fn removing_a_queued_row_keeps_a_settled_row() {
+    for settled in [
+        DmDeliveryState::AckUnknown,
+        DmDeliveryState::Delivered,
+        DmDeliveryState::Expired,
+        DmDeliveryState::Failed,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("history.db")).unwrap();
+        let row = outbound(REQUEST, "settled by a direct send");
+        queue(&store, &row);
+        advance(&store, settled);
+        assert_eq!(store.remove_outbound_dm(row.msg_id).unwrap(), 0);
+        assert_eq!(rows(&store), 1);
+        assert_eq!(state(&store, &row), Some(settled));
+    }
+}
+
 #[test]
 fn inbound_rows_and_unknown_requests_carry_no_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -369,7 +390,7 @@ async fn ephemeral_dm_policy_writes_no_row_and_no_state() {
     let handle = service.handle();
     let row = outbound(REQUEST, "ephemeral words");
     let queued = outbound([0x07; 16], "ephemeral queued words");
-    handle.record_outbound_dm(row.clone(), REQUEST);
+    handle.record_outbound_dm(row.clone(), REQUEST, OutboundDmWrite::Attempt);
     assert_eq!(
         handle
             .record_queued_dm(queued.clone(), [0x07; 16])
@@ -403,7 +424,7 @@ async fn handle_writes_the_row_before_its_state_change() {
     .unwrap();
     let handle = service.handle();
     let row = outbound(REQUEST, "ordered");
-    handle.record_outbound_dm(row.clone(), REQUEST);
+    handle.record_outbound_dm(row.clone(), REQUEST, OutboundDmWrite::Attempt);
     handle.mirror_dm_delivery(REQUEST, Some(row.msg_id), DmDeliveryState::AckUnknown);
 
     let queued = outbound([0x08; 16], "queued and committed");

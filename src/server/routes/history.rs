@@ -2397,9 +2397,10 @@ mod discovery_auth_tests {
                 "{path}: {json}"
             );
             let inbound = state_of(&json["records"], &received.msg_id);
-            assert!(
-                matches!(inbound, Some(None) | Some(Some(serde_json::Value::Null))),
-                "{path}: a received row has no state: {json}"
+            assert_eq!(
+                inbound,
+                Some(None),
+                "{path}: a received row has no delivery_state key: {json}"
             );
         }
 

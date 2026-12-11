@@ -3814,7 +3814,9 @@ fn issue2454_history(
         logical_request_id: None,
     };
     let msg_id = record.msg_id;
-    service.handle().record_outbound_dm(record, rid);
+    service
+        .handle()
+        .record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
     (service, msg_id)
 }
 
