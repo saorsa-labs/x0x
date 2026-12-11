@@ -2018,6 +2018,12 @@
           "in": "body",
           "name": "ack_timeout_ms",
           "required": false
+        },
+        {
+          "cli": "--queue-on-timeout",
+          "in": "body",
+          "name": "queue_on_ack_timeout_ms",
+          "required": false
         }
       ],
       "kind": "fields"

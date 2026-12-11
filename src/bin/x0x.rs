@@ -1874,6 +1874,20 @@ enum DirectSub {
         /// --require-ack-ms, which is a post-send liveness probe.
         #[arg(long, conflicts_with = "deliver_until_ms")]
         ack_timeout_ms: Option<u64>,
+        /// Opt-in, off by default (#2378): if the durable ACK times out after
+        /// the message was published, queue it for this long (seconds, or
+        /// 90s / 15m / 2h; at most 24 h) under the same logical id instead
+        /// of failing with 504. The daemon then answers 202
+        /// `outcome: "queued"`: the message is QUEUED, not delivered. Exit
+        /// status is still 0, so scripts must check `outcome`; follow up
+        /// with `x0x direct receipt`. If the outbox refuses, the 504 stands.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = commands::direct::parse_queue_on_timeout,
+            conflicts_with_all = ["deliver_until_ms", "no_durable_ack"]
+        )]
+        queue_on_timeout: Option<u64>,
     },
     /// List established direct connections.
     Connections,
@@ -3513,6 +3527,7 @@ async fn run(
                 logical_id,
                 deliver_until_ms,
                 ack_timeout_ms,
+                queue_on_timeout,
             } => {
                 commands::direct::send(
                     &client,
@@ -3527,6 +3542,7 @@ async fn run(
                     logical_id.as_deref(),
                     deliver_until_ms,
                     ack_timeout_ms,
+                    queue_on_timeout,
                 )
                 .await
             }
@@ -4819,6 +4835,53 @@ mod tests {
         match refused {
             Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
             Ok(_) => anyhow::bail!("--ack-timeout-ms must conflict with --deliver-until-ms"),
+        }
+        Ok(())
+    }
+
+    // #2378: `--queue-on-timeout` is off unless given, parses a duration to
+    // ms, and refuses a queued or non-durable send.
+    #[test]
+    fn direct_send_queue_on_timeout_is_opt_in_and_parses_a_duration() -> anyhow::Result<()> {
+        let agent = "aa".repeat(32);
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["x0x", "direct", "send", agent.as_str(), "hi"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        let queue_of = |cli: Cli| match cli.command {
+            Commands::Direct {
+                sub: DirectSub::Send {
+                    queue_on_timeout, ..
+                },
+            } => Ok(queue_on_timeout),
+            _ => anyhow::bail!("expected direct send"),
+        };
+        assert_eq!(queue_of(parse(&[])?)?, None);
+        assert_eq!(
+            queue_of(parse(&["--queue-on-timeout", "15m"])?)?,
+            Some(900_000)
+        );
+        assert_eq!(
+            queue_of(parse(&["--queue-on-timeout", "30"])?)?,
+            Some(30_000)
+        );
+        assert!(parse(&["--queue-on-timeout", "0"]).is_err());
+        for conflicting in [
+            &["--no-durable-ack", "--queue-on-timeout", "15m"][..],
+            &[
+                "--logical-id",
+                "order-1",
+                "--deliver-until-ms",
+                "1800000000000",
+                "--queue-on-timeout",
+                "15m",
+            ][..],
+        ] {
+            match parse(conflicting) {
+                Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
+                Ok(_) => anyhow::bail!("{conflicting:?} must conflict"),
+            }
         }
         Ok(())
     }

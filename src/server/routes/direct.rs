@@ -126,6 +126,13 @@ pub(in crate::server) struct DirectSendRequest {
     /// owns its attempt budget.
     #[serde(default)]
     pub(in crate::server) ack_timeout_ms: Option<u64>,
+    /// #2378, opt-in: when this durable synchronous send times out after its
+    /// envelope was published (`ack_wait_ms > 0`), queue it under the same
+    /// `logical_id` until now plus this many ms (at most 24 h) and answer
+    /// 202 `outcome: "queued"` instead of the 504. 0 or absent: off. Refused
+    /// with `require_durable_app_ack: false` and with `deliver_until_ms`.
+    #[serde(default)]
+    pub(in crate::server) queue_on_ack_timeout_ms: Option<u64>,
 }
 
 /// A request the route refuses before any send is attempted, carrying the
@@ -374,6 +381,26 @@ fn direct_send_config_for_request(
         }
         config.timeout_per_attempt = x0x::dm::direct_send_ack_timeout(ack_timeout_ms);
     }
+    if queue_on_ack_timeout_horizon_ms(req).is_some() {
+        if !config.require_durable_app_ack {
+            return Err(DirectSendRequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                code: "queue_on_ack_timeout_requires_durable_ack",
+                detail: "queue_on_ack_timeout_ms needs durable delivery; remove \
+                         require_durable_app_ack: false or drop queue_on_ack_timeout_ms"
+                    .to_string(),
+            });
+        }
+        if req.deliver_until_ms.is_some() {
+            return Err(DirectSendRequestRejection {
+                status: StatusCode::BAD_REQUEST,
+                code: "queue_on_ack_timeout_with_deliver_until",
+                detail: "deliver_until_ms already queues the send; drop \
+                         queue_on_ack_timeout_ms"
+                    .to_string(),
+            });
+        }
+    }
     if let Some(raw_logical_id) = &req.logical_id {
         let logical_id = x0x::dm::DmLogicalId::parse(raw_logical_id).map_err(|detail| {
             DirectSendRequestRejection {
@@ -427,6 +454,82 @@ fn effective_logical_id(
 /// attempt's timeout plus the backoff between attempts (24 s by default).
 fn configured_ack_window_ms(config: &x0x::dm::DmSendConfig) -> u64 {
     u64::try_from(config.ack_window().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// #2378: the queue horizon `queue_on_ack_timeout_ms` asks for, clamped to
+/// [`DIRECT_SEND_MAX_HORIZON_MS`]; `None` when the field is absent or 0.
+fn queue_on_ack_timeout_horizon_ms(req: &DirectSendRequest) -> Option<u64> {
+    req.queue_on_ack_timeout_ms
+        .filter(|ms| *ms > 0)
+        .map(|ms| ms.min(DIRECT_SEND_MAX_HORIZON_MS))
+}
+
+/// #2378: what an opted-in send keeps to queue itself after an ACK timeout.
+struct QueueOnAckTimeout {
+    horizon_ms: u64,
+    payload: Vec<u8>,
+    options: DirectSendOptions,
+}
+
+/// #2378: queue an opted-in durable send that timed out after its envelope
+/// was published, under the same `logical_id` and request id, and answer
+/// the 202 `outcome: "queued"` with `queued_after: "ack_timeout"` and the
+/// 504's stage timers. `None` keeps the plain 504: the send was not opted
+/// in, `e` is not a published-then-waited timeout, or the outbox refused.
+async fn queue_after_ack_timeout(
+    state: &AppState,
+    e: &x0x::dm::DmError,
+    queue: Option<QueueOnAckTimeout>,
+    logical_id: Option<&str>,
+    request_id: Option<[u8; 16]>,
+    recipient: x0x::identity::AgentId,
+) -> Option<(StatusCode, Json<serde_json::Value>)> {
+    let (Some(queue), Some(logical_id), Some(request_id)) = (queue, logical_id, request_id) else {
+        return None;
+    };
+    let x0x::dm::DmError::Timeout {
+        stages: Some(stages),
+        ..
+    } = e
+    else {
+        return None;
+    };
+    if stages.ack_wait_ms == 0 {
+        return None;
+    }
+    let now_ms = now_unix_ms();
+    let obligation = queued_obligation(
+        logical_id,
+        queue.options,
+        recipient,
+        queue.payload,
+        (now_ms.saturating_add(queue.horizon_ms), request_id),
+        now_ms,
+    );
+    let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &request_id);
+    let (status, Json(mut body)) =
+        queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
+    if status != StatusCode::ACCEPTED {
+        tracing::warn!(
+            logical_id,
+            status = status.as_u16(),
+            "queue_on_ack_timeout_ms: the outbox refused the timed-out send; answering 504"
+        );
+        return None;
+    }
+    body["queued_after"] = serde_json::json!("ack_timeout");
+    let timeout_body = dm_error_body("timeout", e);
+    for key in [
+        "reason",
+        "strict_gate_ms",
+        "publish_ms",
+        "ack_wait_ms",
+        "elapsed_ms",
+        "budget_stage",
+    ] {
+        body[key] = timeout_body[key].clone();
+    }
+    Some((status, Json(body)))
 }
 
 /// POST /agents/connect — connect to a discovered agent.
@@ -652,6 +755,12 @@ pub(in crate::server) async fn direct_send(
         return queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
     }
 
+    let queue_on_timeout =
+        queue_on_ack_timeout_horizon_ms(&req).map(|horizon_ms| QueueOnAckTimeout {
+            horizon_ms,
+            payload: payload.clone(),
+            options: direct_send_options(&req),
+        });
     let result = state
         .agent
         .send_direct_with_config_with_provenance(&agent_id, payload, send_config)
@@ -750,14 +859,28 @@ pub(in crate::server) async fn direct_send(
             );
             (StatusCode::OK, Json(body))
         }
-        Err(e) => direct_send_error_response(
-            &state,
-            &e,
-            durable,
-            logical_id.as_deref(),
-            agent_id,
-            ack_window_ms,
-        ),
+        Err(e) => {
+            if let Some(queued) = queue_after_ack_timeout(
+                &state,
+                &e,
+                queue_on_timeout,
+                logical_id.as_deref(),
+                logical_request_id,
+                agent_id,
+            )
+            .await
+            {
+                return queued;
+            }
+            direct_send_error_response(
+                &state,
+                &e,
+                durable,
+                logical_id.as_deref(),
+                agent_id,
+                ack_window_ms,
+            )
+        }
     }
 }
 
@@ -1534,6 +1657,7 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
+                queue_on_ack_timeout_ms: None,
             }),
         )
         .await
@@ -1624,6 +1748,7 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
+                queue_on_ack_timeout_ms: None,
             }),
         )
         .await
@@ -2010,6 +2135,7 @@ mod tests {
                 logical_id: None,
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
+                queue_on_ack_timeout_ms: None,
             }),
         )
         .await
@@ -2420,5 +2546,243 @@ mod tests {
             "ack_timeout_ms": 12_000,
         }));
         assert_eq!(v1.timeout_per_attempt, Duration::from_secs(12));
+    }
+
+    /// WHY: #2378 `queue_on_ack_timeout_ms` is opt-in: 0 is off, the
+    /// horizon is clamped to 24 h, and it is refused where it cannot mean
+    /// what it says (non-durable, or a send `deliver_until_ms` already queues).
+    #[test]
+    fn issue2378_queue_on_ack_timeout_validation_and_horizon_clamp() {
+        let horizon = |extra| queue_on_ack_timeout_horizon_ms(&durable_request(extra));
+        assert_eq!(horizon(serde_json::json!({})), None);
+        assert_eq!(
+            horizon(serde_json::json!({"queue_on_ack_timeout_ms": 0})),
+            None
+        );
+        assert_eq!(
+            horizon(serde_json::json!({"queue_on_ack_timeout_ms": 900_000})),
+            Some(900_000)
+        );
+        assert_eq!(
+            horizon(serde_json::json!({"queue_on_ack_timeout_ms": u64::MAX})),
+            Some(DIRECT_SEND_MAX_HORIZON_MS)
+        );
+
+        let refusal = |extra| {
+            direct_send_config_for_request(
+                &durable_request(extra),
+                test_agent_id(1),
+                test_agent_id(2),
+            )
+            .map(|_| ())
+            .map_err(|r| (r.status, r.code))
+        };
+        assert_eq!(
+            refusal(serde_json::json!({
+                "require_durable_app_ack": false,
+                "queue_on_ack_timeout_ms": 60_000,
+            })),
+            Err((
+                StatusCode::BAD_REQUEST,
+                "queue_on_ack_timeout_requires_durable_ack"
+            ))
+        );
+        assert_eq!(
+            refusal(serde_json::json!({
+                "logical_id": "order-1",
+                "deliver_until_ms": 1_800_000_000_000u64,
+                "queue_on_ack_timeout_ms": 60_000,
+            })),
+            Err((
+                StatusCode::BAD_REQUEST,
+                "queue_on_ack_timeout_with_deliver_until"
+            ))
+        );
+        assert_eq!(
+            refusal(serde_json::json!({
+                "require_durable_app_ack": false,
+                "queue_on_ack_timeout_ms": 0,
+            })),
+            Ok(()),
+            "0 is off, so it is not refused"
+        );
+        assert_eq!(
+            refusal(serde_json::json!({"queue_on_ack_timeout_ms": 60_000})),
+            Ok(())
+        );
+    }
+
+    fn published_timeout(ack_wait_ms: u64) -> x0x::dm::DmError {
+        x0x::dm::DmError::Timeout {
+            retries: 1,
+            elapsed: Duration::from_millis(3_012 + ack_wait_ms),
+            reason: x0x::dm::TimeoutReason::AckTimeout,
+            stages: Some(x0x::dm::DurableSendStages {
+                strict_gate_ms: 12,
+                publish_ms: 3_000,
+                ack_wait_ms,
+                elapsed_ms: 3_012 + ack_wait_ms,
+            }),
+        }
+    }
+
+    fn queue_for(horizon_ms: u64) -> Option<QueueOnAckTimeout> {
+        Some(QueueOnAckTimeout {
+            horizon_ms,
+            payload: b"hello".to_vec(),
+            options: DirectSendOptions::default(),
+        })
+    }
+
+    /// WHY: #2378 an opted-in durable send that published and timed out is
+    /// queued under the same logical_id and request id, answers 202
+    /// `queued` with `queued_after` and the 504's stage timers, and its
+    /// receipt then reads `queued`.
+    #[tokio::test]
+    async fn issue2378_queue_on_ack_timeout_queues_under_the_same_ids() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(9);
+        let rid = x0x::dm::DmLogicalId::parse("order-2378")
+            .expect("valid")
+            .request_id(me, peer);
+        let err = published_timeout(24_000);
+        let before = now_unix_ms();
+        let (status, Json(body)) = queue_after_ack_timeout(
+            &state,
+            &err,
+            queue_for(900_000),
+            Some("order-2378"),
+            Some(rid),
+            peer,
+        )
+        .await
+        .expect("an opted-in published timeout is queued");
+        let after = now_unix_ms();
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["outcome"], "queued");
+        assert_eq!(body["queued_after"], "ack_timeout");
+        assert_eq!(body["logical_id"], "order-2378");
+        assert_eq!(body["request_id"], hex::encode(rid));
+        assert_eq!(body["agent_id"], hex::encode(peer.as_bytes()));
+        let until = body["deliver_until_ms"].as_u64().expect("deadline");
+        assert!((before + 900_000..=after + 900_000).contains(&until));
+        let timeout_body = dm_error_body("timeout", &err);
+        for key in [
+            "reason",
+            "strict_gate_ms",
+            "publish_ms",
+            "ack_wait_ms",
+            "elapsed_ms",
+            "budget_stage",
+        ] {
+            assert_eq!(body[key], timeout_body[key], "{key}");
+        }
+        assert_eq!(body["reason"], "ack_timeout");
+
+        let held = state.direct_send_outbox.snapshot().await;
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].logical_id, "order-2378");
+        assert_eq!(held[0].request_id, hex::encode(rid));
+        assert_eq!(held[0].payload, b"hello");
+        assert_eq!(held[0].deliver_until_ms, until);
+
+        let acks = state.agent.dm_inflight_acks();
+        let lookup = direct_receipt_body("order-2378", &hex::encode(peer.as_bytes()), me, &acks)
+            .expect("valid receipt key");
+        let receipt = state
+            .direct_send_outbox
+            .receipt(&lookup.recipient, &lookup.request_id, lookup.ledger)
+            .await;
+        assert_eq!(receipt.status, "queued");
+    }
+
+    /// WHY: #2378 only an opted-in, published-then-waited timeout queues.
+    /// Without the field, before the ACK wait, and on a strict-gate refusal
+    /// the plain error stands and nothing is stored.
+    #[tokio::test]
+    async fn issue2378_queue_on_ack_timeout_keeps_the_error_when_not_eligible() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let peer = test_agent_id(9);
+        let rid = [0x23; 16];
+        let cases = [
+            (published_timeout(24_000), None),
+            (published_timeout(0), queue_for(60_000)),
+            (
+                x0x::dm::DmError::RecipientKeyUnavailable("no advert".to_string()),
+                queue_for(60_000),
+            ),
+            (
+                x0x::dm::DmError::RecipientUpgradeRequired {
+                    capability: "durable_ack",
+                },
+                queue_for(60_000),
+            ),
+        ];
+        for (err, queue) in cases {
+            let queued =
+                queue_after_ack_timeout(&state, &err, queue, Some("order-1"), Some(rid), peer)
+                    .await;
+            assert!(queued.is_none(), "{err:?} must not queue");
+        }
+        assert!(state.direct_send_outbox.snapshot().await.is_empty());
+    }
+
+    /// WHY: #2378 a full outbox must not turn the timeout into a refusal the
+    /// caller did not ask about: the route answers the plain 504.
+    #[tokio::test]
+    async fn issue2378_queue_on_ack_timeout_full_outbox_keeps_the_504() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let me = state.agent.agent_id();
+        let peer = test_agent_id(9);
+        let caps = super::super::direct_outbox::DIRECT_SEND_OUTBOX_CAPS;
+        for i in 0..caps.per_partition {
+            let logical_id = format!("cap-{i}");
+            let rid = x0x::dm::DmLogicalId::parse(&logical_id)
+                .expect("valid")
+                .request_id(me, peer);
+            let obligation = queued_obligation(
+                &logical_id,
+                DirectSendOptions::default(),
+                peer,
+                b"hello".to_vec(),
+                (now_unix_ms() + 60_000, rid),
+                now_unix_ms(),
+            );
+            assert_eq!(
+                state
+                    .direct_send_outbox
+                    .enqueue(obligation, no_ledger_record())
+                    .await,
+                EnqueueOutcome::Queued
+            );
+        }
+        let rid = x0x::dm::DmLogicalId::parse("order-over")
+            .expect("valid")
+            .request_id(me, peer);
+        let queued = queue_after_ack_timeout(
+            &state,
+            &published_timeout(24_000),
+            queue_for(60_000),
+            Some("order-over"),
+            Some(rid),
+            peer,
+        )
+        .await;
+        assert!(queued.is_none());
+        assert_eq!(
+            state.direct_send_outbox.snapshot().await.len(),
+            caps.per_partition
+        );
     }
 }

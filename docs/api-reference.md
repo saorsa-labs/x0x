@@ -1922,7 +1922,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2043,6 +2043,47 @@ Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
 send waits for the message ACK.
 
+### Queue on ACK timeout (#2378, opt-in)
+
+`queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
+default. Absent or 0, a durable ACK timeout is the 504 `ack_unknown` described
+above. Set to a horizon in ms, it changes only this case: the durable
+synchronous send timed out (`error: "timeout"`) after its envelope was
+published and the ACK wait ran (`ack_wait_ms > 0`), for any `reason`. The
+daemon then stores the send on the [queued send](#queued-durable-send-1109)
+outbox under the same `logical_id` (the caller's or the `auto:` id) and so
+the same `request_id`, with `deliver_until_ms` = now + the horizon (clamped
+to 24 h), and answers 202:
+
+```json
+{"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
+ "logical_id": "auto:0b6c...", "agent_id": "8a3f...", "request_id": "5c1e...",
+ "deliver_until_ms": 1795000900000, "reason": "ack_timeout",
+ "strict_gate_ms": 12, "publish_ms": 3000, "ack_wait_ms": 24000,
+ "elapsed_ms": 27012, "budget_stage": "ack_wait_ms"}
+```
+
+`queued` is not delivered: the message may still arrive, late or by a worker
+retry (the recipient deduplicates the same `request_id`). Read the outcome
+with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
+(or `expired`, `failed`, `cancelled`), as for any queued send.
+
+The plain 504 still answers when the send timed out before any ACK wait
+(`ack_wait_ms` 0, for example the 3 s strict gate), and when the outbox
+refuses the send (full, `idempotency_conflict`, `send_in_flight`, write
+failure). Every other error, including the strict-gate 404/409 refusals,
+answers as before. The field needs durable delivery: with
+`require_durable_app_ack: false` it is 400
+`queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
+400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
+from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
+and with `--deliver-until-ms`.
+
+`--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
+202 still exits 0, so a script must read `outcome`: `queued` is not
+delivered. Text output also prints `QUEUED, not delivered` and the
+`x0x direct receipt <logical_id> <agent_id>` command on stderr.
+
 ### Direct send ACK transport diagnostics
 
 On a successful `POST /direct/send`, `path` names the payload send strategy.
@@ -2068,6 +2109,8 @@ Notable codes:
 | 400 | `deliver_until_passed` | `deliver_until_ms` is not after the daemon's current time. |
 | 400 | `deliver_until_too_far` | `deliver_until_ms` is more than 24 h after the daemon's current time. |
 | 400 | `ack_timeout_with_deliver_until` | `ack_timeout_ms` with `deliver_until_ms`. A queued send uses the worker's attempt budget (#2378). |
+| 400 | `queue_on_ack_timeout_requires_durable_ack` | `queue_on_ack_timeout_ms` (non-zero) with `require_durable_app_ack: false` (#2378). |
+| 400 | `queue_on_ack_timeout_with_deliver_until` | `queue_on_ack_timeout_ms` (non-zero) with `deliver_until_ms`, which already queues the send (#2378). |
 | 409 | `idempotency_conflict` (queued) | A queued send with this `logical_id` to this recipient is held, or was delivered, with different bytes. |
 | 409 | `send_in_flight` | An attempt for this queued `logical_id` and recipient is in flight. Retry after it ends; then read the receipt. |
 | 503 | `outbox_not_durable` | The queued send was written but the directory fsync failed: it is held and may still be sent, but may not survive a crash. Read its receipt or cancel it. |

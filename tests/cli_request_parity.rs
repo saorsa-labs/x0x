@@ -591,7 +591,9 @@ fn dump_request(ep: &EndpointDef, tokens: &[String]) -> Result<serde_json::Value
     Ok(serde_json::Value::Array(dumps))
 }
 
-/// Parse `the argument 'A' cannot be used with 'B'` from a clap error.
+/// Parse `the argument 'A' cannot be used with 'B'` from a clap error. With
+/// several conflicts clap lists them on lines after `cannot be used with:`;
+/// the first one is returned, and the caller's retry loop meets the rest.
 fn conflicting_flag(err: &str) -> Option<(String, String)> {
     let first_idx = err.find("the argument '")? + "the argument '".len();
     let first_end = first_idx + err[first_idx..].find('\'')?;
@@ -599,6 +601,13 @@ fn conflicting_flag(err: &str) -> Option<(String, String)> {
         .split_whitespace()
         .next()?
         .to_string();
+    if let Some(list_idx) = err.find("cannot be used with:") {
+        let second = err[list_idx + "cannot be used with:".len()..]
+            .split_whitespace()
+            .next()?
+            .to_string();
+        return Some((first, second));
+    }
     let second_idx = err.find("cannot be used with '")? + "cannot be used with '".len();
     let second_end = second_idx + err[second_idx..].find('\'')?;
     let second = err[second_idx..second_end]
