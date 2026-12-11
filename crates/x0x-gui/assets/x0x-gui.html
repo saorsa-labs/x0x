@@ -2636,6 +2636,8 @@ let currentSpacePolicy=null;
 let currentSpaceRole=null;
 let currentSpaceMembershipState='';
 const currentSpaceMembers={}; // { sid: { agent_id: display_name } }
+const rosterNameCache={}; // { agent_id: { name, seq } } — latest roster fetch wins
+let rosterNameSeq=0;
 const signedPublicPagination={}; // { sid: { hasMore, nextBefore, loading } }
 let currentSwarmTopics=[];
 const chatHistory={};
@@ -2664,6 +2666,12 @@ function resolveKnownSenderName(sid,agentId){
   const disc=(S.get('discovered')||[]).find(d=>d.agent_id===agentId);
   if(disc&&disc.display_name)return disc.display_name;
   return '';
+}
+
+function resolveRosterDisplayName(agentId){
+  if(!agentId)return '';
+  const hit=rosterNameCache[agentId];
+  return hit&&hit.name?hit.name:'';
 }
 
 function resolveSpaceSenderName(sid,agentId){
@@ -2746,7 +2754,11 @@ async function mountSpace(){
     const myAid=S.get('agentId')||'';
     members.forEach(m=>{
       if(m&&m.agent_id){
-        if(m.display_name&&m.display_name.trim())map[m.agent_id]=m.display_name.trim();
+        if(m.display_name&&m.display_name.trim()){
+          const nm=m.display_name.trim();
+          map[m.agent_id]=nm;
+          rosterNameCache[m.agent_id]={name:nm,seq:++rosterNameSeq};
+        }
         if(m.agent_id===myAid)currentSpaceRole=m.role||null;
       }
     });
@@ -4512,7 +4524,8 @@ const dmHistory={};
 function renderDm(){
   const target=S.get('dmTarget');
   const contact=(S.get('contacts')||[]).find(c=>c.agent_id===target);
-  const name=contact?contact.label||short(target):short(target);
+  const rosterName=resolveRosterDisplayName(target);
+  const name=(contact&&contact.label)?contact.label:(rosterName||short(target));
   const trust=contact?contact.trust_level:'Unknown';
   const cats=Object.keys(EMOJI_CATS);
   return `<div class="row mb" style="justify-content:space-between">
