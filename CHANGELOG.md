@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`x0x setup` takes a fresh install to two local agents that exchanged a message (#2424):** One command creates the owner key if there is none (it asks first, tells the owner to back the file up, and never replaces a key), starts the daemon or restarts it once so that it holds the key, finds the installed agent CLIs (`claude`, `agy`, `gemini`, `grok`), enrols each one, adds its hook from the same table that `x0x harness setup` uses, and sends one `[auto]` test message between two agents, which it acknowledges for the receiver so that the daemon does not start an agent to answer it. Each step checks what is in place, so a second run changes nothing. Flags: `--yes`, `--agent`, `--no-hooks`, `--no-auto-wake`, `--no-test`, `--dry-run`; `x0x --json setup` prints one report on stdout. With `--name` or `--api` setup adds no hook, and it does not restart a daemon named with `--api`. A restart waits for a daemon under systemd or launchd to come back by itself before setup starts one. `x0x harness enrol`, `x0x harness send`, `x0x harness setup`, `x0x start` and `x0x stop` behave as before.
+
 ### Fixed
 
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.

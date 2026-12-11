@@ -224,6 +224,7 @@ Names surface in `x0x agent`, agent cards, and V3.1 identity announcements (`dis
 Connect every local AI harness (Claude Code, Antigravity, Gemini CLI, Grok) through one `x0xd` daemon — **no separate listener daemon or external scripts**:
 
 ```bash
+x0x setup                      # all of this in one command; --yes only with the human's consent
 x0x harness enrol claude       # generates sub-agent keypair, mints v2 rider token, joins room, registers wake supervisor
 x0x harness enrol antigravity
 x0x harness setup all          # non-destructively merges hooks for Claude, Antigravity, Gemini CLI, Grok

@@ -104,6 +104,44 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
 
+### Connect the AI agents on this computer
+
+`x0x setup` takes a fresh install to local AI agents that can message each other. Run it in a terminal:
+
+```bash
+x0x setup              # prints its plan, then asks before it changes anything
+x0x setup --dry-run    # prints the plan and changes nothing
+```
+
+Setup does these steps. It skips a step that is already done, so you can run it again at any time:
+
+1. It creates your owner key (`~/.x0x/user.key`) if you have none, and tells you to back the file up. It never replaces a key.
+2. It starts the daemon. If the daemon runs without your owner key, setup restarts it once so that it loads the key.
+3. It finds the agent CLIs that it supports: `claude` (Claude Code), `agy` (Antigravity), `gemini` (Gemini CLI) and `grok` (Grok CLI).
+4. It enrols each CLI as your agent and adds an x0x hook to that agent's config file. The hook shows the agent its messages at the start of a session and before a prompt.
+5. It sends one test message between two agents and checks that the message arrived.
+
+Then setup prints the next steps, for example the command that sends a first message.
+
+By default the daemon can start an enrolled agent in the background to answer a message. It does so when no session of that agent has read the message after about 30 seconds. `--no-auto-wake` turns this off, for new agents and for agents that are already enrolled.
+
+| Flag | Effect |
+|---|---|
+| `--yes` | Does not ask. With no terminal, setup changes nothing without it. Pass it only when the owner of the computer agrees to the plan. |
+| `--agent <name>` | Connects only this agent: `claude`, `antigravity`, `gemini` or `grok`. Repeat the flag for more. |
+| `--no-hooks` | Leaves the agents' config files alone. |
+| `--no-auto-wake` | Stops the daemon from starting an enrolled agent in the background. |
+| `--no-test` | Sends no test message. |
+| `--dry-run` | Prints the plan and changes nothing. |
+
+`x0x --json setup` prints one JSON report on stdout and the progress text on stderr.
+
+Limits:
+
+- With fewer than two agent CLIs, setup connects what it finds and tells you what is missing.
+- Setup adds hooks for the default daemon only. With `--name` or `--api` it enrols the agents and sends the test message, but adds no hook.
+- Setup does not restart a daemon that you name with `--api`. It tells you to restart that daemon yourself.
+
 ---
 
 ## 2. Upgrade a running x0x daemon
@@ -357,6 +395,8 @@ x0x onboard --json                   # structured JSON recipe for automated harn
 For agent-oriented REST/CLI reference, point your agent at **[SKILL.md](./SKILL.md)** and the topic pages under `docs/skill/`.
 
 ### Add sub-agents to your team (ADR-0039)
+
+For the agent CLIs on one computer, [`x0x setup`](#connect-the-ai-agents-on-this-computer) does the enrolment and the hooks in one command. The two modes below are the building blocks.
 
 When you run multiple AI harnesses (coding agents, reviewers, research bots), attach them under your owner key in one of two modes:
 
