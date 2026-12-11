@@ -24,6 +24,42 @@ pub fn instance_user_key_path(name: &str) -> Result<PathBuf> {
     Ok(dir.join("user.key"))
 }
 
+/// Issue #2423: what `x0x user-id create` prints after it writes a key.
+///
+/// x0xd reads the owner key only at start-up (the live load is #2416), so a
+/// running daemon keeps answering `409 no owner` until it restarts. The key is
+/// also the one file x0x cannot regenerate, so the notice asks for a backup.
+/// `instance` is the global `--name` selector, echoed into the commands.
+pub fn post_create_notice(
+    path: &std::path::Path,
+    instance: Option<&str>,
+    daemon_running: bool,
+) -> String {
+    let sel = instance
+        .map(|name| format!(" --name {name}"))
+        .unwrap_or_default();
+    let key = path.display();
+    let next = if daemon_running {
+        format!(
+            "x0xd is running and reads the owner key only at start-up. \
+             Restart it to load the key: `x0x{sel} stop`, then `x0x{sel} start`."
+        )
+    } else {
+        format!("x0xd reads the owner key at start-up. The next `x0x{sel} start` loads it.")
+    };
+    format!(
+        "Created user identity keypair at {key}\n\
+         Back up {key} now. It is your owner key, and x0x cannot recover it if it is lost.\n\
+         {next}"
+    )
+}
+
+/// Issue #2423: whether a daemon for this instance is listening now, so
+/// `user-id create` can say a restart is needed.
+pub fn daemon_running(instance: Option<&str>) -> bool {
+    super::daemon::daemon_listening(instance)
+}
+
 /// Inter-process lock around the `user.key` + `owner.json` two-file update
 /// (review R2). Per-file writes stay atomic (temp+rename); the lock
 /// prevents two concurrent creates/rotates from interleaving their write
@@ -533,4 +569,48 @@ mod tests {
         );
     }
     const SEED_B: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+
+    /// Issue #2423: with a daemon running, the notice names the restart
+    /// (stop, then start) and the backup, so the next enrol does not loop.
+    #[test]
+    fn post_create_notice_names_restart_and_backup_when_running() {
+        let path = std::path::Path::new("/home/u/.x0x/user.key");
+        let notice = post_create_notice(path, None, true);
+        assert!(
+            notice.starts_with("Created user identity keypair at /home/u/.x0x/user.key"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("Back up /home/u/.x0x/user.key now"),
+            "{notice}"
+        );
+        assert!(notice.contains("x0xd is running"), "{notice}");
+        assert!(notice.contains("`x0x stop`, then `x0x start`"), "{notice}");
+    }
+
+    /// Issue #2423: with no daemon running, the notice says the next start
+    /// loads the key and does not ask for a stop.
+    #[test]
+    fn post_create_notice_says_next_start_loads_key_when_stopped() {
+        let path = std::path::Path::new("/home/u/.x0x/user.key");
+        let notice = post_create_notice(path, None, false);
+        assert!(notice.contains("Back up"), "{notice}");
+        assert!(
+            notice.contains("The next `x0x start` loads it."),
+            "{notice}"
+        );
+        assert!(!notice.contains("x0x stop"), "{notice}");
+    }
+
+    /// Issue #2423: a named instance gets `--name` in the commands it is told
+    /// to run, so the restart hits the right daemon.
+    #[test]
+    fn post_create_notice_echoes_instance_selector() {
+        let path = std::path::Path::new("/home/u/.x0x-alice/user.key");
+        let notice = post_create_notice(path, Some("alice"), true);
+        assert!(
+            notice.contains("`x0x --name alice stop`, then `x0x --name alice start`"),
+            "{notice}"
+        );
+    }
 }

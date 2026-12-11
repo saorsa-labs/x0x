@@ -2809,13 +2809,22 @@ async fn run(
                 };
                 let resolved =
                     commands::user_id::create(output, from_seed.as_deref(), *rotate_owner).await?;
+                // Issue #2423: x0xd loads the key only at start-up, so say
+                // when a running daemon needs a restart, and ask for a backup.
+                let running = commands::user_id::daemon_running(name);
                 match format {
                     OutputFormat::Json => x0x::cli::print_value(
                         format,
-                        &serde_json::json!({ "path": resolved.to_string_lossy() }),
+                        &serde_json::json!({
+                            "path": resolved.to_string_lossy(),
+                            "restart_required": running,
+                        }),
                     ),
                     OutputFormat::Text => {
-                        println!("Created user identity keypair at {}", resolved.display());
+                        println!(
+                            "{}",
+                            commands::user_id::post_create_notice(&resolved, name, running)
+                        );
                     }
                 }
                 return Ok(());
