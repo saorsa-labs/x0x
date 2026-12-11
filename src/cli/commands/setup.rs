@@ -103,8 +103,6 @@ pub(crate) struct Host {
     /// Holds the agents' config files.
     home: PathBuf,
     path_var: Option<OsString>,
-    /// Directories the daemon also searches when it starts an agent.
-    extra_bin_dirs: Vec<PathBuf>,
     cwd: PathBuf,
     exe: Option<PathBuf>,
     owner_load_wait: Duration,
@@ -123,7 +121,6 @@ impl Host {
             api: api.map(str::to_string),
             user_key,
             data_dir: resolve_data_dir(instance)?,
-            extra_bin_dirs: crate::server::harness_supervisor::fallback_bin_dirs(Some(&home)),
             home,
             path_var: std::env::var_os("PATH"),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -536,7 +533,7 @@ fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
             continue;
         }
         let bin = harness::default_bin_for_label(target.label);
-        let cli = find_agent_cli(host, &bin);
+        let cli = host.on_path(&bin);
         if cli.is_none() && !named {
             selection.not_found.push(target.label);
             continue;
@@ -548,17 +545,6 @@ fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
 
 fn known_agents() -> Vec<&'static str> {
     harness::HOOK_TARGETS.iter().map(|t| t.label).collect()
-}
-
-/// Where an agent CLI is: on `PATH` first, then in the directories the
-/// daemon searches when it starts an agent.
-fn find_agent_cli(host: &Host, bin: &str) -> Option<PathBuf> {
-    host.on_path(bin).or_else(|| {
-        host.extra_bin_dirs
-            .iter()
-            .map(|dir| dir.join(bin))
-            .find(|candidate| is_executable_file(candidate))
-    })
 }
 
 /// The path to register for background starts, when the daemon accepts its
@@ -884,7 +870,10 @@ fn print_looked(
     for agent in &selection.agents {
         let place = match &agent.cli {
             Some(cli) => cli.display().to_string(),
-            None => format!("`{}` not found; connected because you named it", agent.bin),
+            None => format!(
+                "`{}` is not on PATH; connected because you named it",
+                agent.bin
+            ),
         };
         writeln!(out, "  {heading} {:<12} {place}", agent.label())?;
         heading = "          ";
@@ -896,7 +885,7 @@ fn print_looked(
     if !selection.not_found.is_empty() {
         writeln!(
             out,
-            "  {heading} not found: {}",
+            "  {heading} not on PATH: {}",
             selection.not_found.join(", ")
         )?;
     }
@@ -1538,8 +1527,8 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
     }
     match labels.as_slice() {
         [] => steps.push(format!(
-            "Install an agent CLI, then run `{x0x} setup` again. Setup looks for: {}. If one \
-             is installed where setup did not look, name it: `{x0x} setup --agent claude`.",
+            "Install an agent CLI, then run `{x0x} setup` again. Setup looks on your PATH \
+             for: {}. If one is installed elsewhere, name it: `{x0x} setup --agent claude`.",
             harness::HOOK_TARGETS
                 .iter()
                 .map(|target| format!(
@@ -1552,8 +1541,9 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
         )),
         [only] => steps.push(format!(
             "Connect a second agent, because {only} has nobody to message yet. Install \
-             another agent CLI and run `{x0x} setup` again. To reach an agent on another \
-             computer, run `{x0x} onboard`."
+             another agent CLI and run `{x0x} setup` again. If one is installed but is not \
+             on your PATH, name it: `{x0x} setup --agent <name>`. To reach an agent on \
+             another computer, run `{x0x} onboard`."
         )),
         [from, to, ..] => {
             let wakes = report
@@ -1918,7 +1908,6 @@ mod tests {
             data_dir: dir.path().join("data"),
             home,
             path_var: Some(bin.clone().into_os_string()),
-            extra_bin_dirs: Vec::new(),
             cwd: dir.path().to_path_buf(),
             exe: Some(bin.join("x0x")),
             owner_load_wait: Duration::from_millis(300),
@@ -2280,19 +2269,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_agent_in_a_daemon_search_directory_is_found() {
+    async fn an_agent_cli_outside_path_is_not_found_and_setup_says_how_to_name_it() {
         let mut rig = rig(&["gemini", "x0x"]).await;
         let local = rig.dir.path().join("home/.claude/local");
         std::fs::create_dir_all(&local).unwrap();
         executable(&local.join("claude"));
-        rig.host.extra_bin_dirs = vec![local.clone()];
-        let (report, _) = rig.run_yes().await;
+        let (report, out) = rig.run_yes().await;
 
-        assert_eq!(
-            report.agents[0].cli.as_deref(),
-            local.join("claude").to_str()
+        let labels: Vec<&str> = report.agents.iter().map(|agent| agent.label).collect();
+        assert_eq!(labels, ["gemini"]);
+        assert_eq!(report.not_found, ["claude", "antigravity", "grok"]);
+        assert!(
+            out.contains("not on PATH: claude, antigravity, grok"),
+            "{out}"
         );
-        assert!(report.ready);
+        assert!(
+            report
+                .next_steps
+                .join("\n")
+                .contains("x0x setup --agent <name>"),
+            "{:?}",
+            report.next_steps
+        );
     }
 
     #[tokio::test]
@@ -2318,7 +2316,7 @@ mod tests {
         let mut lone = self::rig(&["x0x"]).await;
         let (result, out) = lone.run(&options, &mut Script::default()).await;
         assert_eq!(result.unwrap().agents[0].cli, None);
-        assert!(out.contains("`gemini` not found; connected because you named it"));
+        assert!(out.contains("`gemini` is not on PATH; connected because you named it"));
         assert!(out.contains("x0x harness enrol gemini --bin-path <ABS_PATH>"));
         assert!(!out.contains("re-run with --bin-path"));
 
