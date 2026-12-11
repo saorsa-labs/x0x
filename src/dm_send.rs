@@ -777,6 +777,70 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// The lifetime of an envelope published by [`publish_inbox_envelope_once`].
+pub(crate) const ADMITTED_INBOX_ENVELOPE_LIFETIME_MS: u64 = 30_000;
+
+/// Seal `payload` to the recipient's KEM key and publish it ONCE on the
+/// recipient's gossip inbox: no ACK wait, no retry, no bus copy, no relay.
+/// `seam` runs immediately before the envelope is sealed; `false` writes
+/// nothing and returns `Ok(false)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_inbox_envelope_once(
+    pubsub: &PubSubManager,
+    signing: &SigningContext,
+    self_agent_id: AgentId,
+    self_machine_id: MachineId,
+    machine_keypair: &MachineKeypair,
+    recipient_agent_id: AgentId,
+    recipient_machine_id: MachineId,
+    recipient_kem_public_key: &[u8],
+    payload: &[u8],
+    seam: impl FnOnce() -> bool,
+) -> Result<bool, DmError> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(DmError::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+    if recipient_kem_public_key.is_empty() {
+        return Err(DmError::RecipientKeyUnavailable(
+            "recipient has no published KEM public key".to_string(),
+        ));
+    }
+    if !seam() {
+        return Ok(false);
+    }
+    let created = now_unix_ms();
+    let envelope = EnvelopeBuilder::build_payload_envelope_with_version_ref(
+        DM_PROTOCOL_V1,
+        fresh_request_id(),
+        &self_agent_id,
+        &self_machine_id,
+        machine_keypair,
+        &recipient_agent_id,
+        recipient_kem_public_key,
+        created,
+        created.saturating_add(ADMITTED_INBOX_ENVELOPE_LIFETIME_MS),
+        payload,
+        |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+    )?;
+    let wire = envelope.to_wire_bytes().map_err(map_identity_err)?;
+    let topic_id = dm_inbox_topic(&recipient_agent_id);
+    pubsub.note_dm_inbox_owner(topic_id, recipient_machine_id);
+    pubsub
+        .publish_topic_id_with_class(
+            DmInboxService::inbox_topic_name(&recipient_agent_id),
+            topic_id,
+            Bytes::from(wire),
+            crate::network::upload_cap::UploadClass::BriefWait,
+            false,
+        )
+        .await
+        .map_err(|e| DmError::LocalGossipUnavailable(format!("inbox publish failed: {e}")))?;
+    Ok(true)
+}
+
 pub(crate) fn fresh_request_id() -> [u8; 16] {
     use rand::RngCore;
     let mut rid = [0u8; 16];

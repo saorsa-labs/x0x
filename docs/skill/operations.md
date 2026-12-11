@@ -131,7 +131,7 @@ enabled = true                        # db at <data_dir>/history.db
 [gossip]                              # overlay tuning
 
 [network]                             # transport limits and NAT/relay tuning
-auto_promote_public = true            # bounded relay duty on sustained reachability, gossip stays Leaf (false opts out)
+auto_promote_public = true            # bounded relay after 15 min reachability, gossip stays Leaf (false opts out)
 # max_upload_mbps = 3.0               # unset: 3.0 Leaf / off Full; 0.0 off; 0.01..=100000.0
 # relay_forward_mode = "hybrid"       # "hybrid" (default) or "stream"
 # auto_migrate = true                 # relay-to-direct migration (false opts out)

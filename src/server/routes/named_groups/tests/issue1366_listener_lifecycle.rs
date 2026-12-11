@@ -432,6 +432,7 @@ async fn issue1366_refused_join_stub_stops_the_public_listener() -> Result<()> {
                 tasks: Vec::new(),
                 listener_token: token,
                 held_pending_notice: None,
+                artifact_failure: None,
             },
         );
     let lock = group_membership_lock_for_known_group(&state, group_id)

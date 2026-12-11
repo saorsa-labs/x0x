@@ -54,6 +54,8 @@ Live events must carry enough identity and scope for correct routing. Applicatio
 
 State-changing actions must recheck current permissions. A previous successful read is not authority for a later write.
 
+Join pollers and the keys state (amendment of 10 Dec 2026; Claude under David's delegation of 10 Nov 2026 and A15 as amended on 12 Nov 2026; design approved by David, 10 Dec 2026). [A08](A08-r01-groups-home-membership-and-repair.md) (amendment of 10 Dec 2026, keys state) adds the value `awaiting_keys` to `membership_state` and `join_state` and the top-level field `keys_state`. A local client that waits only while `join_state` is `pending_authority_commit` stops early on `awaiting_keys`. Clients must wait while `join_state` is `pending_authority_commit` or `awaiting_keys`, and use `keys_state` to tell a seat with keys from one without. Retirement row (policy text): clients that know only `pending_authority_commit` are a transition, floor 0.64, last accepted 0.65, rejected from 0.66. The in-tree CLI, GUI and test clients already wait on both values. `docs/api-reference.md` (**Keys state**) carries the same row.
+
 ## Human interaction
 
 The GUI must show the real operation state: waiting, refused, committed or failed. It must not hide unresolved joins, missing keys or failed upgrades behind a general success message.

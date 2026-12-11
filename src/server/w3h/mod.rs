@@ -89,6 +89,7 @@ mod case_1776;
 mod case_811;
 mod case_818;
 mod case_969;
+mod case_join_no_direct_path;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;

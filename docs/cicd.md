@@ -99,20 +99,24 @@ compiler or test error.
   and `Prepare M2 signing controls`. The other five platform builds run on pushes to `main` and on
   `workflow_dispatch`. `Build linux-x64-gnu` is its own job, not a matrix entry, so it keeps its name when
   it is skipped.
-- `train/*` bundle PRs start no hosted jobs. The orchestrator merges a bundle PR with admin rights on the
-  studio1 train result, and each member PR already had its own hosted run. A job skips a PR only when all
-  three hold: the head branch starts with `train/`, the head repository is this repository (not a fork), and
-  the PR author is in the bundle-author list (`["dirvine"]`). Any other `train/*` PR runs full CI. Every job in
-  `ci.yml`, `build.yml`, `integration.yml`, `security.yml`, `release-custody-check.yml`,
-  `python-client-example.yml` and `adr-governance.yml` carries this condition. Each workflow defines it once
-  as the YAML anchor `&run-unless-train-bundle`, and its other jobs use `*run-unless-train-bundle`; a
-  workflow with one job writes the condition in place. Push,
-  schedule and dispatch runs have no pull-request context, so every job runs. The workflows still trigger
-  on the PR (ADR 0087 rule 1), and each skipped job reports "skipped". GitHub counts a job skipped by `if:`
-  as passing a required check; a workflow that does not trigger would leave the check pending. The push of
-  the merge commit to `main` runs the full hosted set, and the release gate reads that push run.
-  `scripts/ci/test_train_bundle_skip.py` (in `Inert CI script controls`) fails if a job lacks the condition
-  or carries a different one. To change the author list, edit that test and the seven anchors together.
+- Release trains (`docs/release-train.md`, David's ruling of 10 Dec 2026): member PRs are checked locally
+  (macOS on David's Mac, the full Linux suite on the studio1 VM) and the `train/<N>` bundle PR is the one that
+  runs the hosted jobs. A job skips a PR only when all four hold: the PR is a draft, the head branch does not
+  start with `train/`, the head repository is this repository (not a fork), and the PR author is in the
+  bundle-author list (`["dirvine"]`). So a draft member PR starts no hosted jobs; a `train/*` PR, a non-draft
+  PR and a fork PR run them all. GitHub refuses to merge a draft, and the seven workflows trigger on
+  `pull_request` types `opened`, `synchronize`, `reopened` and `ready_for_review`, so marking a member ready
+  starts its full run and a skipped run is never what a merge reads. Every job in `ci.yml`, `build.yml`,
+  `integration.yml`, `security.yml`, `release-custody-check.yml`, `python-client-example.yml` and
+  `adr-governance.yml` carries this condition. Each workflow defines it once as the YAML anchor
+  `&run-unless-member-draft`, and its other jobs use `*run-unless-member-draft`; a workflow with one job writes
+  the condition in place. Push, schedule and dispatch runs have no pull-request context, so every job runs.
+  GitHub counts a job skipped by `if:` as passing a required check. The push of the merge commit to `main`
+  still runs the full hosted set, and the release gate reads that push run.
+  `scripts/ci/test_train_bundle_skip.py` (in `Inert CI script controls`) fails if a job lacks the condition,
+  carries a different one, or a workflow drops `ready_for_review`. To change the author list, edit that test
+  and the seven anchors together. This replaces the 22 Nov 2026 rule, under which `train/*` PRs skipped the
+  hosted jobs instead.
 - Every PR workflow cancels an older run for the same PR. Push runs on `main` are never cancelled, so each
   merge commit keeps a terminal `ci.yml` result for the release gate. `ci-full.yml` cancels only an older
   run of the same event on the same ref, so a dispatch never cancels a nightly run.

@@ -376,6 +376,17 @@ pub(in crate::server) async fn mls_decrypt(
 // Agent discovery & connectivity handlers
 // ---------------------------------------------------------------------------
 
+/// Whether `id` names a TreeKEM-plane named group, by any of its ids.
+fn treekem_named_group(
+    groups: &std::collections::HashMap<String, x0x::groups::GroupInfo>,
+    id: &str,
+) -> bool {
+    groups.iter().any(|(key, info)| {
+        (key == id || info.stable_group_id() == id || info.mls_group_id == id)
+            && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
+    })
+}
+
 /// POST /mls/groups/:id/welcome — generate a welcome message for a new member.
 pub(in crate::server) async fn create_mls_welcome(
     State(state): State<Arc<AppState>>,
@@ -396,6 +407,16 @@ pub(in crate::server) async fn create_mls_welcome(
         }
     };
 
+    if treekem_named_group(&*state.named_groups.read().await, &id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "treekem_legacy_welcome_unsupported",
+                "detail": "a TreeKEM group's joiners get their Welcome from the admitting admin during the join"
+            })),
+        );
+    }
     let groups = state.mls_groups.read().await;
     let Some(group) = groups.get(&id) else {
         return not_found("group not found");
@@ -459,4 +480,66 @@ fn make_mls_cipher(
 pub(in crate::server) async fn save_mls_groups(_state: &AppState) {
     // MLS groups backed by saorsa-mls are not serializable.
     // They are recreated each session.
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use super::*;
+
+    #[tokio::test]
+    async fn legacy_welcome_on_a_treekem_group_is_409() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .unwrap();
+        let mls_group_id = "ab".repeat(32);
+        let mut info = x0x::groups::GroupInfo::with_policy(
+            "g".to_string(),
+            String::new(),
+            state.agent.agent_id(),
+            mls_group_id.clone(),
+            x0x::groups::GroupPolicy::default(),
+        );
+        info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+        let stable = info.stable_group_id().to_string();
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(mls_group_id.clone(), info);
+        for id in [mls_group_id, stable] {
+            let response = create_mls_welcome(
+                State(Arc::clone(&state)),
+                Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+                Path(id),
+                Json(CreateWelcomeRequest {
+                    agent_id: "cd".repeat(32),
+                }),
+            )
+            .await
+            .into_response();
+            assert_eq!(response.status(), StatusCode::CONFLICT);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"], "treekem_legacy_welcome_unsupported");
+        }
+    }
+
+    #[test]
+    fn a_gss_group_is_not_treekem() {
+        let mut groups = std::collections::HashMap::new();
+        let mut info = x0x::groups::GroupInfo::with_policy(
+            "g".to_string(),
+            String::new(),
+            x0x::identity::AgentId([7; 32]),
+            "ef".repeat(32),
+            x0x::groups::GroupPolicy::default(),
+        );
+        info.secure_plane = x0x::mls::SecureGroupPlane::Gss;
+        groups.insert("ef".repeat(32), info);
+        assert!(!treekem_named_group(&groups, &"ef".repeat(32)));
+    }
 }

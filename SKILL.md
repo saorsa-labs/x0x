@@ -259,7 +259,7 @@ x0x direct events                        # GET /direct/events — SSE, flat fram
 
 ### Join a group
 
-Create the group, mint an invite, then join on the other agent. Poll members until your `agent_id` is `active` before you post. A post before that returns 403 members-only.
+Create the group, mint an invite, then join on the other agent. Poll members until your `agent_id` is `active` before you post. A post before that returns 403 members-only. On a TreeKEM (private) group, also wait until `GET /groups/<gid>/join-status` shows `keys_state` `ready`: `awaiting_keys` means you hold a seat but not the group keys yet, so stores and secure sends answer 409.
 
 ```bash
 x0x group create my-group                        # POST /groups {"name":"my-group"}
