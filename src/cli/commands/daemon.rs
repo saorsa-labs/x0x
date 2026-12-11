@@ -1731,7 +1731,7 @@ fn launchd_gui_domain() -> String {
 /// Whether the job `label` is loaded in `domain` (`launchctl print`).
 #[cfg(target_os = "macos")]
 fn launchd_job_loaded(domain: &str, label: &str) -> bool {
-    std::process::Command::new("launchctl")
+    system_command("launchctl")
         .args(["print", &format!("{domain}/{label}")])
         .output()
         .is_ok_and(|out| out.status.success())
@@ -1742,7 +1742,7 @@ fn launchd_job_loaded(domain: &str, label: &str) -> bool {
 /// afterwards (#2063 review): an error only when it is.
 #[cfg(target_os = "macos")]
 fn launchd_bootout(domain: &str, label: &str) -> Result<()> {
-    let out = std::process::Command::new("launchctl")
+    let out = system_command("launchctl")
         .args(["bootout", &format!("{domain}/{label}")])
         .output()
         .context("failed to run launchctl bootout")?;
@@ -1759,7 +1759,7 @@ fn launchd_bootout(domain: &str, label: &str) -> Result<()> {
 /// Load `plist` into `domain`.
 #[cfg(target_os = "macos")]
 fn launchd_bootstrap(domain: &str, plist: &Path) -> Result<()> {
-    let out = std::process::Command::new("launchctl")
+    let out = system_command("launchctl")
         .args(["bootstrap", domain])
         .arg(plist)
         .output()
@@ -1951,7 +1951,7 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         let unit = render_systemd_unit_keeping_environment(&x0xd, &args, existing.as_deref())?;
         write_systemd_unit(&unit_path, &unit)?;
 
-        let status = std::process::Command::new("systemctl")
+        let status = system_command("systemctl")
             .args(["--user", "daemon-reload"])
             .status()
             .context("systemctl daemon-reload failed")?;
@@ -1959,7 +1959,7 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
             anyhow::bail!("systemctl daemon-reload failed");
         }
 
-        let status = std::process::Command::new("systemctl")
+        let status = system_command("systemctl")
             .args(["--user", "enable", "x0xd"])
             .status()
             .context("systemctl enable failed")?;
@@ -2127,7 +2127,7 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
              \"{}\"",
             wrapper_path.display()
         );
-        let registered = std::process::Command::new("schtasks")
+        let registered = system_command("schtasks")
             .args(["/Create", "/TN", WINDOWS_AUTOSTART_TASK, "/SC", "ONLOGON"])
             .arg("/TR")
             .arg(&task_run)
@@ -3406,42 +3406,104 @@ fn apply_supervised_marker(path: &Path, has_env_dict: bool) -> Result<()> {
     Ok(())
 }
 
+/// Build a [`std::process::Command`], panicking under `cfg(test)` for host autostart tools.
+fn system_command(program: &str) -> std::process::Command {
+    #[cfg(test)]
+    if matches!(program, "launchctl" | "systemctl" | "schtasks") {
+        panic!("test tripwire: real {program} invoked under cfg(test); inject a fake host (#2452)");
+    }
+    std::process::Command::new(program)
+}
+
+/// Exit status and captured stderr from a host autostart command.
+struct CommandOutcome {
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    success: bool,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    stderr: String,
+}
+
+/// Host environment seam for autostart removal operations.
+trait AutostartHost {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    fn home_dir(&self) -> Result<std::path::PathBuf>;
+
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    fn config_dir(&self) -> Result<std::path::PathBuf>;
+
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+        allow(dead_code)
+    )]
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome>;
+}
+
+/// Production [`AutostartHost`] backed by user directories and [`system_command`].
+struct RealAutostartHost;
+
+impl AutostartHost for RealAutostartHost {
+    fn home_dir(&self) -> Result<std::path::PathBuf> {
+        dirs::home_dir().context("cannot determine home directory")
+    }
+
+    fn config_dir(&self) -> Result<std::path::PathBuf> {
+        dirs::config_dir().context("cannot determine config directory")
+    }
+
+    fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome> {
+        let out = system_command(program)
+            .args(args)
+            .output()
+            .with_context(|| format!("failed to run {program}"))?;
+        Ok(CommandOutcome {
+            success: out.status.success(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
 /// `x0x autostart --remove` — remove autostart configuration.
 pub async fn autostart_remove() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    refuse_privileged_caller()?;
+    autostart_remove_with(&RealAutostartHost)
+}
+
+/// Remove autostart configuration using the supplied [`AutostartHost`].
+fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "disable", "x0xd"])
-            .status();
-        let unit_path = dirs::config_dir()
-            .context("cannot determine config directory")?
-            .join("systemd/user/x0xd.service");
+        let _ = host.run("systemctl", &["--user", "disable", "x0xd"]);
+        let unit_path = host.config_dir()?.join("systemd/user/x0xd.service");
         if unit_path.exists() {
             std::fs::remove_file(&unit_path)?;
         }
-        let _ = std::process::Command::new("systemctl")
-            .args(["--user", "daemon-reload"])
-            .status();
+        let _ = host.run("systemctl", &["--user", "daemon-reload"]);
         println!("Autostart removed (systemd)");
     }
 
     #[cfg(target_os = "macos")]
     {
-        refuse_privileged_caller()?;
-        let plist_path = dirs::home_dir()
-            .context("cannot determine home directory")?
-            .join(format!(
-                "Library/LaunchAgents/{AUTOSTART_LAUNCHD_LABEL}.plist"
-            ));
+        let launch_agents = host.home_dir()?.join("Library/LaunchAgents");
+        let plist_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
         if plist_path.exists() {
-            launchd_bootout(&launchd_gui_domain(), AUTOSTART_LAUNCHD_LABEL)?;
+            let domain = launchd_gui_domain();
+            let target = format!("{domain}/{AUTOSTART_LAUNCHD_LABEL}");
+            let bootout = host
+                .run("launchctl", &["bootout", &target])
+                .context("failed to run launchctl bootout")?;
+            let still_loaded = host
+                .run("launchctl", &["print", &target])
+                .is_ok_and(|out| out.success);
+            if still_loaded {
+                anyhow::bail!(
+                    "launchctl bootout {target} left the job loaded: {}",
+                    bootout.stderr.trim()
+                );
+            }
             std::fs::remove_file(&plist_path)?;
         }
-        let anchor_path = dirs::home_dir()
-            .context("cannot determine home directory")?
-            .join(format!(
-                "Library/LaunchAgents/{AUTOSTART_LAUNCHD_LABEL}.anchor.json"
-            ));
+        let anchor_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.anchor.json"));
         if anchor_path.exists() {
             let _ = std::fs::remove_file(&anchor_path);
         }
@@ -3450,28 +3512,23 @@ pub async fn autostart_remove() -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
-        // Delete the task FIRST and require the delete to have run and
-        // succeeded (when the task exists) before removing the script: a
-        // leftover logon task pointing at a deleted script fails silently at
-        // every sign-in (review round 2 of #1612). On a failed delete the
-        // wrapper stays so the task keeps working, and the operator gets the
-        // manual command.
-        let task_exists = std::process::Command::new("schtasks")
-            .args(["/Query", "/TN", WINDOWS_AUTOSTART_TASK])
-            .status()
-            .map(|status| status.success())
-            .unwrap_or(false);
+        // Delete the logon task before removing the wrapper so a failed delete
+        // never leaves a scheduled task pointing at a missing script.
+        let task_exists = host
+            .run("schtasks", &["/Query", "/TN", WINDOWS_AUTOSTART_TASK])
+            .is_ok_and(|out| out.success);
+        let wrapper_path = host
+            .config_dir()?
+            .join("x0x")
+            .join(WINDOWS_WRAPPER_FILE_NAME);
         if task_exists {
-            let deleted = std::process::Command::new("schtasks")
-                .args(["/Delete", "/TN", WINDOWS_AUTOSTART_TASK, "/F"])
-                .status()
-                .map(|status| status.success())
-                .unwrap_or(false);
+            let deleted = host
+                .run(
+                    "schtasks",
+                    &["/Delete", "/TN", WINDOWS_AUTOSTART_TASK, "/F"],
+                )
+                .is_ok_and(|out| out.success);
             if !deleted {
-                let wrapper_path = dirs::config_dir()
-                    .context("cannot determine config directory")?
-                    .join("x0x")
-                    .join(WINDOWS_WRAPPER_FILE_NAME);
                 anyhow::bail!(
                     "could not delete the logon task {WINDOWS_AUTOSTART_TASK} \
                      (schtasks /Delete failed); the wrapper {} was left in place so the \
@@ -3482,10 +3539,6 @@ pub async fn autostart_remove() -> Result<()> {
                 );
             }
         }
-        let wrapper_path = dirs::config_dir()
-            .context("cannot determine config directory")?
-            .join("x0x")
-            .join(WINDOWS_WRAPPER_FILE_NAME);
         if wrapper_path.exists() {
             std::fs::remove_file(&wrapper_path)?;
         }
@@ -3493,7 +3546,10 @@ pub async fn autostart_remove() -> Result<()> {
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    println!("Autostart not supported on this platform.");
+    {
+        let _ = host;
+        println!("Autostart not supported on this platform.");
+    }
 
     Ok(())
 }
@@ -5621,15 +5677,296 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn autostart_remove_does_not_panic() {
-        // Should not panic even without autostart configured
-        let result = autostart_remove().await;
-        assert!(
-            result.is_ok(),
-            "autostart_remove should not fail: {:?}",
-            result
+    /// Canned outcome for each command the fake host runs.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    type FakeResponder = Box<dyn Fn(&str, &[&str]) -> CommandOutcome>;
+
+    /// Recording test double for [`AutostartHost`].
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    struct FakeAutostartHost {
+        home: std::path::PathBuf,
+        config: std::path::PathBuf,
+        calls: std::sync::Mutex<Vec<String>>,
+        respond: FakeResponder,
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    impl FakeAutostartHost {
+        fn new(root: &Path, respond: impl Fn(&str, &[&str]) -> CommandOutcome + 'static) -> Self {
+            Self {
+                home: root.join("home"),
+                config: root.join("config"),
+                calls: std::sync::Mutex::new(Vec::new()),
+                respond: Box::new(respond),
+            }
+        }
+
+        fn recorded_calls(&self) -> Vec<String> {
+            match self.calls.lock() {
+                Ok(guard) => guard.clone(),
+                Err(poisoned) => poisoned.into_inner().clone(),
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    impl AutostartHost for FakeAutostartHost {
+        fn home_dir(&self) -> Result<std::path::PathBuf> {
+            Ok(self.home.clone())
+        }
+
+        fn config_dir(&self) -> Result<std::path::PathBuf> {
+            Ok(self.config.clone())
+        }
+
+        fn run(&self, program: &str, args: &[&str]) -> Result<CommandOutcome> {
+            let line = if args.is_empty() {
+                program.to_string()
+            } else {
+                format!("{program} {}", args.join(" "))
+            };
+            match self.calls.lock() {
+                Ok(mut guard) => guard.push(line),
+                Err(poisoned) => poisoned.into_inner().push(line),
+            }
+            Ok((self.respond)(program, args))
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_remove_macos_no_plist_is_noop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+            success: false,
+            stderr: String::new(),
+        });
+        std::fs::create_dir_all(&host.home)?;
+        std::fs::create_dir_all(&host.config)?;
+
+        autostart_remove_with(&host)?;
+
+        assert!(host.recorded_calls().is_empty());
+        assert!(std::fs::read_dir(&host.home)?.next().is_none());
+        assert!(std::fs::read_dir(&host.config)?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_remove_macos_unloads_and_deletes_plist_and_anchor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, args| match args.first().copied() {
+            Some("print") => CommandOutcome {
+                success: false,
+                stderr: String::new(),
+            },
+            _ => CommandOutcome {
+                success: false,
+                stderr: "No such process".to_string(),
+            },
+        });
+        let launch_agents = host.home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&launch_agents)?;
+        let plist_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
+        let anchor_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.anchor.json"));
+        std::fs::write(&plist_path, b"plist")?;
+        std::fs::write(&anchor_path, b"{}")?;
+
+        autostart_remove_with(&host)?;
+
+        let domain = launchd_gui_domain();
+        let target = format!("{domain}/{AUTOSTART_LAUNCHD_LABEL}");
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                format!("launchctl bootout {target}"),
+                format!("launchctl print {target}"),
+            ]
         );
+        assert!(!plist_path.exists());
+        assert!(!anchor_path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn autostart_remove_macos_keeps_plist_when_still_loaded() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, args| match args.first().copied() {
+            Some("print") => CommandOutcome {
+                success: true,
+                stderr: String::new(),
+            },
+            _ => CommandOutcome {
+                success: false,
+                stderr: "Boot-out failed: 5: Input/output error\n".to_string(),
+            },
+        });
+        let launch_agents = host.home.join("Library/LaunchAgents");
+        std::fs::create_dir_all(&launch_agents)?;
+        let plist_path = launch_agents.join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
+        std::fs::write(&plist_path, b"plist")?;
+
+        let Err(err) = autostart_remove_with(&host) else {
+            anyhow::bail!("expected error when launchd job remains loaded");
+        };
+
+        assert!(
+            err.to_string().contains("left the job loaded"),
+            "unexpected error: {err}"
+        );
+        assert!(plist_path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_remove_linux_removes_unit_and_reloads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+            success: true,
+            stderr: String::new(),
+        });
+        let unit_path = host.config.join("systemd/user/x0xd.service");
+        if let Some(parent) = unit_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&unit_path, b"[Unit]\n")?;
+
+        autostart_remove_with(&host)?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "systemctl --user disable x0xd".to_string(),
+                "systemctl --user daemon-reload".to_string(),
+            ]
+        );
+        assert!(!unit_path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_remove_linux_without_unit_still_runs_systemctl() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+            success: false,
+            stderr: String::new(),
+        });
+
+        autostart_remove_with(&host)?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                "systemctl --user disable x0xd".to_string(),
+                "systemctl --user daemon-reload".to_string(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_remove_windows_deletes_task_and_wrapper() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+            success: true,
+            stderr: String::new(),
+        });
+        let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+        if let Some(parent) = wrapper_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&wrapper_path, b"# wrapper")?;
+
+        autostart_remove_with(&host)?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![
+                format!("schtasks /Query /TN {WINDOWS_AUTOSTART_TASK}"),
+                format!("schtasks /Delete /TN {WINDOWS_AUTOSTART_TASK} /F"),
+            ]
+        );
+        assert!(!wrapper_path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_remove_windows_keeps_wrapper_when_delete_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, args| CommandOutcome {
+            success: args.first().copied() == Some("/Query"),
+            stderr: String::new(),
+        });
+        let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+        if let Some(parent) = wrapper_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&wrapper_path, b"# wrapper")?;
+
+        let Err(err) = autostart_remove_with(&host) else {
+            anyhow::bail!("expected error when schtasks /Delete fails");
+        };
+
+        assert!(
+            err.to_string().contains("schtasks /Delete failed"),
+            "unexpected error: {err}"
+        );
+        assert!(wrapper_path.exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn autostart_remove_windows_no_task_skips_delete() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+            success: false,
+            stderr: String::new(),
+        });
+        let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+        if let Some(parent) = wrapper_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&wrapper_path, b"# wrapper")?;
+
+        autostart_remove_with(&host)?;
+
+        assert_eq!(
+            host.recorded_calls(),
+            vec![format!("schtasks /Query /TN {WINDOWS_AUTOSTART_TASK}")]
+        );
+        assert!(!wrapper_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[should_panic(expected = "test tripwire")]
+    fn system_command_tripwire_blocks_launchctl() {
+        let _ = system_command("launchctl");
+    }
+
+    #[test]
+    #[should_panic(expected = "test tripwire")]
+    fn system_command_tripwire_blocks_systemctl() {
+        let _ = system_command("systemctl");
+    }
+
+    #[test]
+    #[should_panic(expected = "test tripwire")]
+    fn system_command_tripwire_blocks_schtasks() {
+        let _ = system_command("schtasks");
+    }
+
+    #[test]
+    fn system_command_allows_non_autostart_program() {
+        let cmd = system_command("plutil");
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("plutil"));
     }
     // ===================================================================
     // #690: versioned template rendering and argument escaping
