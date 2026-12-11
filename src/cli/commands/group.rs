@@ -944,6 +944,53 @@ mod tests {
         assert!(rendered.contains("`x0x gui`"), "{rendered}");
     }
 
+    /// The daemon's real 400 bodies, through the commands a user runs.
+    #[tokio::test]
+    async fn encrypted_space_send_through_the_command_names_the_web_app() {
+        use crate::cli::commands::test_support::start_mock_server_with_status;
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "group is not SignedPublic — use /groups/:id/secure/encrypt",
+        });
+        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
+        let err = send(&client, "abcd", "hello", None, None, None, &[], None)
+            .await
+            .expect_err("the daemon refused the send");
+        let rendered = err.to_string();
+        assert!(
+            rendered.starts_with("this is an encrypted Space"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("`x0x group send`"), "{rendered}");
+        assert!(rendered.contains("`x0x gui`"), "{rendered}");
+        assert!(
+            rendered.ends_with(
+                "daemon said: group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_space_messages_through_the_command_names_the_web_app() {
+        use crate::cli::commands::test_support::start_mock_server_with_status;
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "MlsEncrypted groups do not publish a plaintext message history",
+        });
+        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
+        for limit in [None, Some(5)] {
+            let rendered = messages(&client, "abcd", None, limit, None)
+                .await
+                .expect_err("the daemon refused the read")
+                .to_string();
+            assert!(rendered.contains("`x0x group messages`"), "{rendered}");
+            assert!(rendered.contains("`x0x gui`"), "{rendered}");
+        }
+    }
+
     #[test]
     fn other_group_errors_are_unchanged() {
         let err = anyhow::anyhow!("members-only read policy (HTTP 403)");
