@@ -71,9 +71,9 @@ const FACT_STORE_CREATE_CMD: &str =
     "the store-create CLI form (`x0x store create demo demo-store`)";
 const FACT_JOIN_ENDPOINT: &str = "the group-join endpoint (`POST /groups/join`)";
 const FACT_MEMBERS_ENDPOINT: &str = "the group members endpoint (`GET /groups/<gid>/members`)";
-const FACT_STORE_PUT_ENDPOINT: &str = "the scratch put endpoint (`PUT /stores/demo-store/note`)";
+const FACT_STORE_PUT_ENDPOINT: &str = "the demo-store put endpoint (`PUT /stores/demo-store/note`)";
 const FACT_STORE_READBACK_ENDPOINT: &str =
-    "the scratch readback endpoint (`GET /stores/demo-store/note`)";
+    "the demo-store readback endpoint (`GET /stores/demo-store/note`)";
 /// The one fact a step locates individually (to cite where the
 /// `--no-durable-ack` fallback was found).
 const FACT_NO_DURABLE_ACK: &str = "the documented non-durable resend flag (`--no-durable-ack`)";
@@ -330,13 +330,13 @@ const FACTS: &[DocFact] = &[
     },
     DocFact {
         step: "scratch-write",
-        fact: "the scratch put body `value` field (base64)",
+        fact: "the demo-store put body `value` field (base64)",
         source: DocSource::Skill,
         needle: "{\"value\":\"'$(echo -n",
     },
     DocFact {
         step: "scratch-write",
-        fact: "the scratch put body `content_type` field (`text/plain`)",
+        fact: "the demo-store put body `content_type` field (`text/plain`)",
         source: DocSource::Skill,
         needle: "\"content_type\":\"text/plain\"}",
     },

@@ -98,7 +98,7 @@ def check(root: Path) -> list[str]:
                 )
             if FALSE_LOCALITY in core_text:
                 errors.append(
-                    f"{CORE}: scratch example claims same-daemon locality"
+                    f"{CORE}: demo example claims same-daemon locality"
                 )
             for page in PAGES:
                 url = TOPIC_URL + page
@@ -234,7 +234,7 @@ def self_test() -> int:
             VALID_CORE + "\nThe local: prefix keeps this topic on this daemon.\n",
             _valid_pages(),
         )
-        expect_fail("false scratch locality", local_claim, "same-daemon locality")
+        expect_fail("false demo locality", local_claim, "same-daemon locality")
 
     if failures:
         for failure in failures:
