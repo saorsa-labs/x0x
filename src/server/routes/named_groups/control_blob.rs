@@ -1212,6 +1212,7 @@ pub(in crate::server) async fn handle_control_blob_message(
                             "join_result_chunk",
                             admission,
                             deadline,
+                            super::JoinArtifactDelivery::PinnedThenAdmittedInbox,
                         )
                         .await
                         {
@@ -2438,6 +2439,7 @@ mod tests {
                     tasks: Vec::new(),
                     listener_token: None,
                     held_pending_notice: None,
+                    artifact_failure: None,
                 },
             );
         record_expected_join_result_inviter(&state, key.clone(), source.clone());

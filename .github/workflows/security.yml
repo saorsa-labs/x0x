@@ -5,6 +5,7 @@ on:
     # Run daily at 00:00 UTC
     - cron: '0 0 * * *'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   workflow_dispatch:
@@ -19,7 +20,7 @@ env:
 jobs:
   audit:
     name: Cargo Audit
-    if: &run-unless-train-bundle ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
+    if: &run-unless-member-draft ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -52,7 +53,7 @@ jobs:
 
   panic-check:
     name: Panic Scanner
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -68,7 +69,7 @@ jobs:
 
   crate-direction:
     name: Crate Direction
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

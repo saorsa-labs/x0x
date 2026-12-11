@@ -1560,6 +1560,12 @@ pub(crate) type ArtifactAdmission = std::sync::Arc<
 /// x0x #1150: the error text of a pinned send that its admission refused.
 pub(crate) const PINNED_ADMISSION_REFUSED: &str = "recovery-response admission refused";
 
+/// A08 (amendment of 10 Dec 2026): the error text of an admitted inbox
+/// send refused because the recipient's verified capability advert names a
+/// different machine than the one the frame is pinned to (#1664).
+pub(crate) const INBOX_FALLBACK_PIN_MISMATCH: &str =
+    "admitted inbox send refused: the recipient's advert names a different machine than the pin";
+
 /// x0x #1150 (g10-1190a): the longest a pinned send waits for a verified
 /// source to learn its recipient's machine. A daemon that has just
 /// restarted has a cold discovery cache, DM registry and peer evidence.
