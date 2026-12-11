@@ -128,6 +128,7 @@ pub async fn card(
     display_name: Option<&str>,
     include_groups: bool,
     include_local_addresses: bool,
+    verbose: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
     // Build the query with reqwest's encoder so a `display_name` containing
@@ -144,15 +145,57 @@ pub async fn card(
     }
     let resp = client.get_query("/agent/card", &query).await?;
 
-    // Print the link prominently
-    if let Some(link) = resp.get("link").and_then(|v| v.as_str()) {
-        eprintln!("\nYour shareable identity card:\n");
-        eprintln!("  {link}\n");
-        eprintln!("Share this link with anyone — they can import it with:");
-        eprintln!("  x0x agent import <link>\n");
+    if super::direct::full_output(client, verbose) {
+        if let Some(link) = resp.get("link").and_then(|v| v.as_str()) {
+            eprintln!("\nYour shareable identity card:\n");
+            eprintln!("  {link}\n");
+            eprintln!("Share this link with anyone — they can import it with:");
+            eprintln!("  x0x agent import <link>\n");
+        }
+        print_value(client.format(), &resp);
+        return Ok(());
     }
-    print_value(client.format(), &resp);
+    // The full card is about 1,300 lines of text; the link alone goes to
+    // stdout so `x0x agent card | pbcopy` copies what a user shares.
+    let (summary, link) = card_summary(&resp);
+    eprintln!("{summary}");
+    match link {
+        Some(link) => println!("{link}"),
+        None => print_value(client.format(), &resp),
+    }
     Ok(())
+}
+
+/// The human summary of a `GET /agent/card` response and its share link.
+fn card_summary(resp: &serde_json::Value) -> (String, Option<&str>) {
+    let card = resp.get("card").unwrap_or(&serde_json::Value::Null);
+    let field = |key: &str| {
+        card.get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    let mut out = String::from("Your shareable identity card:\n");
+    match field("display_name") {
+        Some(name) => out.push_str(&format!("  name:    {name}\n")),
+        None => out.push_str("  name:    (not set; run: x0x profile set --display-name <NAME>)\n"),
+    }
+    if let Some(agent) = field("agent_id") {
+        out.push_str(&format!("  agent:   {agent}\n"));
+    }
+    if let Some(machine) = field("machine_id") {
+        out.push_str(&format!("  machine: {machine}\n"));
+    }
+    if let Some(user) = field("user_id") {
+        out.push_str(&format!("  user:    {user}\n"));
+    }
+    let link = resp.get("link").and_then(|v| v.as_str());
+    if link.is_some() {
+        out.push_str(
+            "\nShare the link below. Others import it with: x0x agent import <link>\n\
+             Full card: x0x agent card --verbose\n",
+        );
+    }
+    (out, link)
 }
 
 /// `x0x agent introduction` — GET /introduction
@@ -998,12 +1041,69 @@ mod tests {
         }
     }
 
+    /// S2 (fresh-install test, 10 Dec 2026): the default card output was
+    /// about 1,270 lines with the link at the bottom.
+    #[test]
+    fn card_summary_is_short_and_returns_the_link() {
+        let resp = serde_json::json!({
+            "ok": true,
+            "link": "x0x://agent/AAAA",
+            "card": {
+                "display_name": "x0x Fresh Test",
+                "agent_id": "a0cea267",
+                "machine_id": "7a9ae856",
+                "user_id": null,
+                "agent_public_key": "5f25f0f3".repeat(500),
+                "stores": [{"name": "s", "topic": "t"}],
+            },
+        });
+        let (summary, link) = card_summary(&resp);
+        assert_eq!(link, Some("x0x://agent/AAAA"));
+        assert_eq!(
+            summary,
+            "Your shareable identity card:\n  \
+             name:    x0x Fresh Test\n  \
+             agent:   a0cea267\n  \
+             machine: 7a9ae856\n\n\
+             Share the link below. Others import it with: x0x agent import <link>\n\
+             Full card: x0x agent card --verbose\n"
+        );
+        assert!(
+            !summary.contains("5f25f0f3"),
+            "no key material in the summary"
+        );
+    }
+
+    #[test]
+    fn card_summary_without_a_name_says_how_to_set_one() {
+        let resp =
+            serde_json::json!({"ok": true, "link": "x0x://agent/AAAA", "card": {"agent_id": "a0"}});
+        let (summary, _) = card_summary(&resp);
+        assert!(
+            summary.contains("x0x profile set --display-name <NAME>"),
+            "{summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn card_text_mode_succeeds_with_and_without_verbose() {
+        let mock_resp =
+            serde_json::json!({"ok": true, "link": "x0x://agent/AAAA", "card": {"agent_id": "a0"}});
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        for verbose in [false, true] {
+            card(&client, None, false, false, verbose)
+                .await
+                .expect("text-mode card");
+        }
+    }
+
     #[tokio::test]
     async fn card_handles_shareable_link_response() {
         let mock_resp = serde_json::json!({"link": "x0x-card:abc", "ok": true});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = card(&client, Some("Alice"), true, false).await;
+        let result = card(&client, Some("Alice"), true, false, false).await;
         assert!(result.is_ok(), "card should succeed: {:?}", result);
     }
 
@@ -1101,7 +1201,7 @@ mod tests {
 
         let url = format!("http://{addr}");
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = card(&client, Some("Alice & Bob"), false, false).await;
+        let result = card(&client, Some("Alice & Bob"), false, false, false).await;
         assert!(result.is_ok(), "card should succeed: {result:?}");
 
         let uri = captured.lock().await.clone().expect("request captured");
