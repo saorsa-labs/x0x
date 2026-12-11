@@ -72,7 +72,7 @@ fn upsert_peer(data_dir: &Path, entry: HarnessPeerEntry) -> Result<()> {
     write_secret_file(&path, &bytes)
 }
 
-fn default_bin_for_label(label: &str) -> String {
+pub(crate) fn default_bin_for_label(label: &str) -> String {
     match label {
         "antigravity" | "agy" => "agy".to_string(),
         other => other.to_string(),
@@ -278,6 +278,56 @@ async fn enrol_in_dir(
     extra_scopes: &[String],
     allow_drop_bin_path: bool,
 ) -> Result<()> {
+    let state = enrol_rider(
+        client,
+        data_dir,
+        label,
+        group_id,
+        bin,
+        bin_path,
+        cwd,
+        ttl_days,
+        auto_wake,
+        allow_foreign_wake,
+        foreign_wake_profile,
+        extra_scopes,
+        allow_drop_bin_path,
+        &mut |warning| eprintln!("{warning}"),
+    )
+    .await?;
+    match client.format() {
+        OutputFormat::Json => {
+            println!("{}", serde_json::to_string_pretty(&state)?);
+        }
+        OutputFormat::Text => {
+            println!(
+                "Enrolled harness {label:?} (sub_agent_id={}, group={}, token_id={}, auto_wake={auto_wake})",
+                state.sub_agent_id, state.group_id, state.token_id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Enrol `label` and return its saved state. Prints nothing: each warning
+/// goes to `warn`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn enrol_rider(
+    client: &DaemonClient,
+    data_dir: &Path,
+    label: &str,
+    group_id: Option<&str>,
+    bin: Option<&str>,
+    bin_path: Option<&str>,
+    cwd: Option<&str>,
+    ttl_days: u64,
+    auto_wake: bool,
+    allow_foreign_wake: bool,
+    foreign_wake_profile: ForeignWakeProfile,
+    extra_scopes: &[String],
+    allow_drop_bin_path: bool,
+    warn: &mut (dyn FnMut(String) + Send),
+) -> Result<HarnessLocalState> {
     validate_label(label)?;
     let resolved_bin = bin
         .map(str::to_string)
@@ -288,7 +338,7 @@ async fn enrol_in_dir(
         .await
         .map_err(|e| enrol_step_error(e, "GET /owner/riders", label))?;
     if let Some(warning) = bin_warning {
-        eprintln!("{warning}");
+        warn(warning);
     }
     let daemon_info = client.get("/agent").await?;
     let daemon_agent_id = daemon_info["agent_id"]
@@ -436,29 +486,18 @@ async fn enrol_in_dir(
             }
         })?;
     if let Some(warning) = reg_warning {
-        eprintln!("{warning}");
+        warn(warning);
     }
     if let Some(warning) =
         foreign_wake_master_switch_warning(label, allow_foreign_wake, foreign_wake_profile)
     {
-        eprintln!("{warning}");
+        warn(warning);
     }
     if final_bin_path != state.bin_path {
         state.bin_path = final_bin_path;
         save_local_state(data_dir, &state)?;
     }
-
-    match client.format() {
-        OutputFormat::Json => {
-            println!("{}", serde_json::to_string_pretty(&state)?);
-        }
-        OutputFormat::Text => {
-            println!(
-                "Enrolled harness {label:?} (sub_agent_id={sub_agent_id}, group={gid}, token_id={token_id}, auto_wake={auto_wake})"
-            );
-        }
-    }
-    Ok(())
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -1061,6 +1100,36 @@ pub async fn send(
     format: OutputFormat,
 ) -> Result<()> {
     let mut rc = RiderClient::open(instance, api_override, from_label)?;
+    let sent = send_as(&mut rc, group_override, auto_reply, target, message).await?;
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sent.response)?),
+        OutputFormat::Text => {
+            let mid = sent.response["msg_id"].as_str().unwrap_or("");
+            println!(
+                "Sent to {} in {} (msg_id={mid})",
+                sent.display_target, sent.group_id
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A message a rider sent to its harness group.
+pub(crate) struct SentMessage {
+    pub(crate) display_target: String,
+    pub(crate) group_id: String,
+    pub(crate) response: serde_json::Value,
+}
+
+/// Send `message` to `target` as the rider `rc`. Prints nothing.
+pub(crate) async fn send_as(
+    rc: &mut RiderClient,
+    group_override: Option<&str>,
+    auto_reply: bool,
+    target: &str,
+    message: &str,
+) -> Result<SentMessage> {
+    let from_label = rc.label().to_string();
     let gid = group_override
         .map(str::to_string)
         .unwrap_or_else(|| rc.state.group_id.clone());
@@ -1081,7 +1150,7 @@ pub async fn send(
         "body": body,
         "mentions": mentions,
     });
-    let resp = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
+    let response = match rc.post_json(&format!("/groups/{gid}/send"), &payload).await {
         Ok(v) => v,
         Err(err) if err.to_string().contains("not SignedPublic") => {
             rc.post_json(&format!("/groups/{gid}/secure/send"), &payload)
@@ -1089,14 +1158,11 @@ pub async fn send(
         }
         Err(err) => return Err(err),
     };
-    match format {
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
-        OutputFormat::Text => {
-            let mid = resp["msg_id"].as_str().unwrap_or("");
-            println!("Sent to {display_target} in {gid} (msg_id={mid})");
-        }
-    }
-    Ok(())
+    Ok(SentMessage {
+        display_target,
+        group_id: gid,
+        response,
+    })
 }
 
 /// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
@@ -1356,23 +1422,35 @@ pub fn merge_hook_json(
     root
 }
 
-fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u64) -> Result<()> {
-    let existing: serde_json::Value = if path.exists() {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
-        serde_json::from_str(&raw).with_context(|| {
-            format!(
-                "refusing to overwrite unparseable JSON config {}",
-                path.display()
-            )
-        })?
-    } else {
-        serde_json::json!({})
-    };
-    let mut updated = existing;
+fn read_hook_config(path: &Path) -> Result<serde_json::Value> {
+    if !path.exists() {
+        return Ok(serde_json::json!({}));
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "refusing to overwrite unparseable JSON config {}",
+            path.display()
+        )
+    })
+}
+
+fn merge_hook_events(
+    existing: &serde_json::Value,
+    event_keys: &[&str],
+    command: &str,
+    timeout: u64,
+) -> serde_json::Value {
+    let mut updated = existing.clone();
     for key in event_keys {
         updated = merge_hook_json(&updated, key, command, timeout);
     }
+    updated
+}
+
+fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u64) -> Result<()> {
+    let updated = merge_hook_events(&read_hook_config(path)?, event_keys, command, timeout);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -1383,60 +1461,92 @@ fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u
     Ok(())
 }
 
+/// One agent tool that x0x can hook: its config file and the command the
+/// hook runs. `x0x harness setup` and `x0x setup` both read this table, so
+/// a hook has one definition.
+#[derive(Debug)]
+pub(crate) struct HookTarget {
+    pub(crate) label: &'static str,
+    pub(crate) tool: &'static str,
+    config: &'static str,
+    events: &'static [&'static str],
+    pub(crate) command: &'static str,
+    timeout: u64,
+}
+
+pub(crate) static HOOK_TARGETS: [HookTarget; 4] = [
+    HookTarget {
+        label: "claude",
+        tool: "Claude Code",
+        config: ".claude/settings.json",
+        events: &["SessionStart", "UserPromptSubmit"],
+        command: "x0x harness inbox --as claude --mode claude",
+        timeout: 10,
+    },
+    HookTarget {
+        label: "antigravity",
+        tool: "Antigravity",
+        config: ".gemini/config/hooks.json",
+        events: &["PreInvocation"],
+        command: "x0x harness inbox --as antigravity --mode agy",
+        timeout: 10,
+    },
+    HookTarget {
+        label: "gemini",
+        tool: "Gemini CLI",
+        config: ".gemini/settings.json",
+        events: &["SessionStart", "BeforeAgent"],
+        command: "x0x harness inbox --as gemini --mode gemini",
+        timeout: 10_000,
+    },
+    HookTarget {
+        label: "grok",
+        tool: "Grok CLI",
+        config: ".grok/hooks/x0x-harness.json",
+        events: &["SessionStart", "UserPromptSubmit"],
+        command: "x0x harness inbox --as grok --mode grok",
+        timeout: 10,
+    },
+];
+
+impl HookTarget {
+    pub(crate) fn find(label: &str) -> Option<&'static Self> {
+        HOOK_TARGETS.iter().find(|target| target.label == label)
+    }
+
+    /// The tool's config file under `home`.
+    pub(crate) fn path(&self, home: &Path) -> std::path::PathBuf {
+        home.join(self.config)
+    }
+
+    /// Whether [`Self::install`] would change the config file. Reads only.
+    pub(crate) fn pending(&self, home: &Path) -> Result<bool> {
+        let existing = read_hook_config(&self.path(home))?;
+        let merged = merge_hook_events(&existing, self.events, self.command, self.timeout);
+        Ok(merged != existing)
+    }
+
+    /// Merge the hook into the tool's config file under `home`.
+    pub(crate) fn install(&self, home: &Path) -> Result<()> {
+        install_hook_file(&self.path(home), self.events, self.command, self.timeout)
+    }
+}
+
 /// `x0x harness setup <claude|antigravity|gemini|grok|all>` — merge native hooks.
 pub fn setup(target: &str) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
-    let targets: Vec<&str> = match target {
-        "all" => vec!["claude", "antigravity", "gemini", "grok"],
-        "claude" | "antigravity" | "gemini" | "grok" => vec![target],
-        other => {
-            bail!("unknown harness setup target {other:?} (use claude|antigravity|gemini|grok|all)")
-        }
+    let targets: Vec<&HookTarget> = match target {
+        "all" => HOOK_TARGETS.iter().collect(),
+        other => match HookTarget::find(other) {
+            Some(found) => vec![found],
+            None => bail!(
+                "unknown harness setup target {other:?} (use claude|antigravity|gemini|grok|all)"
+            ),
+        },
     };
     for t in targets {
-        match t {
-            "claude" => {
-                let p = home.join(".claude/settings.json");
-                install_hook_file(
-                    &p,
-                    &["SessionStart", "UserPromptSubmit"],
-                    "x0x harness inbox --as claude --mode claude",
-                    10,
-                )?;
-                println!("Configured Claude Code hooks in {}", p.display());
-            }
-            "antigravity" => {
-                let p = home.join(".gemini/config/hooks.json");
-                install_hook_file(
-                    &p,
-                    &["PreInvocation"],
-                    "x0x harness inbox --as antigravity --mode agy",
-                    10,
-                )?;
-                println!("Configured Antigravity hooks in {}", p.display());
-            }
-            "gemini" => {
-                let p = home.join(".gemini/settings.json");
-                install_hook_file(
-                    &p,
-                    &["SessionStart", "BeforeAgent"],
-                    "x0x harness inbox --as gemini --mode gemini",
-                    10_000,
-                )?;
-                println!("Configured Gemini CLI hooks in {}", p.display());
-            }
-            "grok" => {
-                let p = home.join(".grok/hooks/x0x-harness.json");
-                install_hook_file(
-                    &p,
-                    &["SessionStart", "UserPromptSubmit"],
-                    "x0x harness inbox --as grok --mode grok",
-                    10,
-                )?;
-                println!("Configured Grok CLI hooks in {}", p.display());
-            }
-            _ => {}
-        }
+        t.install(&home)?;
+        println!("Configured {} hooks in {}", t.tool, t.path(&home).display());
     }
     Ok(())
 }

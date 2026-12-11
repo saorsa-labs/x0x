@@ -143,7 +143,7 @@ fn validate_harness_bin_path(bin: &str, bin_path: &Path) -> bool {
         && is_safe_harness_bin_target(bin_path)
 }
 
-fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn fallback_bin_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
