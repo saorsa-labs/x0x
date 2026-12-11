@@ -578,6 +578,15 @@ shell_rc_file() {
         zsh) echo "${ZDOTDIR:-$HOME}/.zshrc" ;;
         bash)
             if [ "$OS" = "Darwin" ]; then
+                # Terminal.app starts login shells, which read only the first
+                # of these that exists. Creating ~/.bash_profile beside an
+                # existing ~/.profile would stop bash reading ~/.profile.
+                for f in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
+                    if [ -f "$f" ]; then
+                        echo "$f"
+                        return 0
+                    fi
+                done
                 echo "$HOME/.bash_profile"
             else
                 echo "$HOME/.bashrc"
@@ -616,8 +625,13 @@ path_advice() {
         read -r ANSWER </dev/tty || ANSWER=""
         case "$ANSWER" in
             y | Y | yes | YES)
-                printf '\n# Added by the x0x installer\n%s\n' "$PATH_LINE" >> "$RC_FILE"
-                echo "Added to $RC_FILE. Open a new terminal, or run the line above."
+                # Best effort: the install has already succeeded, so an
+                # unwritable file is a warning, not a failed install.
+                if { printf '\n# Added by the x0x installer\n%s\n' "$PATH_LINE" >> "$RC_FILE"; } 2>/dev/null; then
+                    echo "Added to $RC_FILE. Open a new terminal, or run the line above."
+                    return 0
+                fi
+                echo "Warning: could not write to $RC_FILE; add the line above to it yourself." >&2
                 return 0
                 ;;
         esac

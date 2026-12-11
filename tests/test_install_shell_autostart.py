@@ -513,7 +513,9 @@ esac
         env.pop("ZDOTDIR", None)
         env.update(extra_env or {})
         if answer is not None:
-            return self.run_on_tty(args, env, answer), home
+            result = self.run_on_tty(args, env, answer)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            return result, home
         result = subprocess.run(
             ["sh", str(INSTALL_SH), *args],
             cwd=ROOT,
@@ -585,6 +587,23 @@ esac
                 '\n# Added by the x0x installer\nexport PATH="$HOME/.local/bin:$PATH"\n',
             )
 
+    def test_unwritable_rc_file_warns_and_the_install_still_succeeds(self) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root can write a read-only file")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            zdot = tmp / "zdot"
+            zdot.mkdir()
+            rc = zdot / ".zshrc"
+            rc.write_text("# user settings\n", encoding="utf-8")
+            rc.chmod(0o444)
+            try:
+                result, _ = self.run_install(tmp, [], {"ZDOTDIR": str(zdot)}, answer="y")
+            finally:
+                rc.chmod(0o644)
+            self.assertIn(f"Warning: could not write to {rc}", result.stdout)
+            self.assertEqual(rc.read_text(encoding="utf-8"), "# user settings\n")
+
     def test_the_default_answer_writes_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             result, home = self.run_install(Path(tmpdir), [], answer="")
@@ -646,6 +665,61 @@ esac
             result, home = self.run_install(Path(tmpdir), ["--no-start"])
             self.assertIn(f"Start it later with: {home}/.local/bin/x0x start", result.stdout)
             self.assertIn("not on your PATH", result.stdout)
+
+
+
+def shell_rc_file(os_name: str, shell: str, home: Path) -> str:
+    """Run install.sh's shell_rc_file() on its own, with OS and SHELL set,
+    so the per-platform choice is tested without a whole fake install."""
+    text = INSTALL_SH.read_text(encoding="utf-8")
+    start = text.index("shell_rc_file() {")
+    end = text.index("\n}\n", start) + 3
+    script = f'{text[start:end]}\nOS="$1"\nshell_rc_file\n'
+    result = subprocess.run(
+        ["sh", "-c", script, "sh", os_name],
+        env={"HOME": str(home), "SHELL": shell, "PATH": os.environ["PATH"]},
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+class InstallShellRcFileTests(unittest.TestCase):
+    """Review on #2400: on macOS, bash login shells read only the first of
+    ~/.bash_profile, ~/.bash_login and ~/.profile. Creating ~/.bash_profile
+    when only ~/.profile exists would silently drop the user's ~/.profile."""
+
+    def test_macos_bash_appends_to_an_existing_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text("export A=1\n", encoding="utf-8")
+            self.assertEqual(shell_rc_file("Darwin", "/bin/bash", home), f"{home}/.profile")
+
+    def test_macos_bash_prefers_the_file_bash_reads_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            for name in (".profile", ".bash_login", ".bash_profile"):
+                (home / name).write_text("", encoding="utf-8")
+            self.assertEqual(
+                shell_rc_file("Darwin", "/bin/bash", home), f"{home}/.bash_profile"
+            )
+            (home / ".bash_profile").unlink()
+            self.assertEqual(shell_rc_file("Darwin", "/bin/bash", home), f"{home}/.bash_login")
+
+    def test_macos_bash_with_no_startup_file_uses_bash_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            self.assertEqual(
+                shell_rc_file("Darwin", "/bin/bash", home), f"{home}/.bash_profile"
+            )
+
+    def test_linux_bash_uses_bashrc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir)
+            (home / ".profile").write_text("", encoding="utf-8")
+            self.assertEqual(shell_rc_file("Linux", "/bin/bash", home), f"{home}/.bashrc")
 
 
 if __name__ == "__main__":
