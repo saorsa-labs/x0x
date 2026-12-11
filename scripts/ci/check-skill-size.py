@@ -2,7 +2,7 @@
 """Fail when the x0x skill exceeds its token budget (#1173).
 
 SKILL.md is the core file an agent can use alone for a first direct message,
-a group join, and a scratch KV write. The four topic pages hold the rest.
+a group join, and a KV store write. The four topic pages hold the rest.
 There are at most five skill files.
 
 One token is 4 UTF-8 bytes, rounded up. That is the same scale as the issue's
@@ -42,13 +42,13 @@ CORE_MARKERS = (
     "x0x store create",
     "-X PUT",
     "/stores/",
-    # The scratch example must say the value can leave the daemon.
+    # The plain-store example must say the value can leave the daemon.
     "non-blocked contacts",
     "non-sensitive",
     "not a private store",
 )
 # A local: pub/sub prefix does not make this store write local. Reject the
-# claim that the scratch topic stays on this daemon.
+# claim that the example topic stays on this daemon.
 FALSE_LOCALITY = "keeps this topic on this daemon"
 
 
@@ -98,7 +98,7 @@ def check(root: Path) -> list[str]:
                 )
             if FALSE_LOCALITY in core_text:
                 errors.append(
-                    f"{CORE}: scratch example claims same-daemon locality"
+                    f"{CORE}: demo example claims same-daemon locality"
                 )
             for page in PAGES:
                 url = TOPIC_URL + page
@@ -234,7 +234,7 @@ def self_test() -> int:
             VALID_CORE + "\nThe local: prefix keeps this topic on this daemon.\n",
             _valid_pages(),
         )
-        expect_fail("false scratch locality", local_claim, "same-daemon locality")
+        expect_fail("false demo locality", local_claim, "same-daemon locality")
 
     if failures:
         for failure in failures:

@@ -1,6 +1,6 @@
 # Stores, files, and history
 
-Task lists, KV stores, files, remote exec, WebSocket, and local history. The scratch write stays in [SKILL.md](../../SKILL.md).
+Task lists, KV stores, files, remote exec, WebSocket, and local history. The KV store write stays in [SKILL.md](../../SKILL.md).
 
 ### 4.5 Task lists & KV stores (CRDTs)
 

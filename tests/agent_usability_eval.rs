@@ -3,7 +3,7 @@
 //! This eval proves that a fresh agent, given ONLY the stdout of
 //! `x0x onboard` (run by an inviter) plus the core SKILL.md, can do the
 //! three first actions: (1) send a first DM to the inviter, (2) join a
-//! group, (3) write a scratch KV entry. The agent under test is the
+//! group, (3) write a KV store entry. The agent under test is the
 //! deterministic `scripted_agent` module
 //! (tests/agent_usability_eval/scripted_agent.rs, no LLM): it may act
 //! only on facts present in those two documents, so a missing doc fact

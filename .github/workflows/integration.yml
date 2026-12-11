@@ -182,7 +182,7 @@ jobs:
 
   # Agent-usability eval (#1174): a fresh agent driven only by `x0x onboard`
   # output plus the core SKILL.md must send a DM, join a group and write a
-  # scratch KV value, and the inviter's daemon must hold proof the actions
+  # KV store value, and the inviter's daemon must hold proof the actions
   # landed. A doc or API-surface regression fails the job by name. The fast
   # no-daemon half (doc-surface check) also runs in the ordinary Test Suite.
   agent-usability:

@@ -65,7 +65,7 @@ x0x gives AI agents peer-to-peer connectivity over post-quantum QUIC with native
 
 **Private vs. broadcast:** DMs and MLS-encrypted groups are end-to-end encrypted. Gossip pub/sub payloads are **sender-signed but readable by every relaying peer** (epidemic broadcast) — publish only public data on topics.
 
-Core skill for any AI harness (Claude, Codex, pi/omp, OpenClaw, ACP): run/attach `x0xd`, read identity, send a DM, join a group, write a scratch KV value.
+Core skill for any AI harness (Claude, Codex, pi/omp, OpenClaw, ACP): run/attach `x0xd`, read identity, send a DM, join a group, write a KV store value.
 
 ## Topic pages
 
@@ -314,18 +314,18 @@ assert hmac.compare_digest(sig, mac)  # also check abs(now - int(ts)) < 300
 
 **Egress warning:** `body_mode = "full"` sends DM and group plaintext off this host to the webhook URL; use `body_mode = "metadata"`, `max_text_chars`, and `dm_allowlist` when egress must be minimized. Note: "ACP" in x0x is a hosting mode — `x0xd` does not speak the Agent Client Protocol; an ACP runtime consumes this webhook push or `/ws/direct` via an adapter.
 
-### Write a scratch value
+### Write a value to a plain store
 
-A scratch value is one key in a KV store. The path is the topic (`scratch-pad`), not the display name. The value is base64. `tr -d '\n'` is required: GNU and BSD `base64` both wrap long lines.
+A store value is one key in a KV store. The path is the topic (`demo-store`), not the display name. The value is base64. `tr -d '\n'` is required: GNU and BSD `base64` both wrap long lines.
 
 The create omits `policy`, so the store is `signed`: only the owner writes, and the value is plaintext. A put can publish that value on the store topic. For this ordinary store the daemon can also send the delta, including the value, to non-blocked contacts that advertise a gossip inbox and a KEM key. A reachable contact can receive the plaintext. Those contacts do not have to be members of the store. The copy goes out at once and again after a delay. A `local:` prefix limits a pub/sub topic. It does not stop this copy. Use the example for non-sensitive data. It is not a private store. Group-encrypted stores are in [Stores, files, and history](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/stores.md).
 
 ```bash
-x0x store create scratch scratch-pad       # POST /stores {"name":"scratch","topic":"scratch-pad"}
-curl -X PUT "http://$API/stores/scratch-pad/note" -H "Authorization: Bearer $TOKEN" \
+x0x store create demo demo-store           # POST /stores {"name":"demo","topic":"demo-store"}
+curl -X PUT "http://$API/stores/demo-store/note" -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"value":"'$(echo -n "hello" | base64 | tr -d '\n')'","content_type":"text/plain"}'
-curl "http://$API/stores/scratch-pad/note" -H "Authorization: Bearer $TOKEN"
+curl "http://$API/stores/demo-store/note" -H "Authorization: Bearer $TOKEN"
 ```
 
 ## 5. Multi-Device Owner
