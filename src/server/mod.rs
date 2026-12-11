@@ -999,7 +999,7 @@ async fn serve_with_options_inner(
                 tracing::warn!(
                     dir = %site_leases_dir.display(),
                     error = %err,
-                    "failed to acquire per-site lease; continuing without same-host lease file"
+                    "failed to acquire per-site lease; will retry on census ticks"
                 );
                 None
             }
@@ -2478,6 +2478,9 @@ async fn serve_with_options_inner(
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         bg_tasks.push(spawn_built(move || async move {
+            // Kept in the census task so it lives for the daemon's lifetime
+            // and can be populated on retry if startup acquisition contended.
+            let mut site_lease_guard = site_lease_guard;
             for _ in 0..60 {
                 if let Some(pubsub) = promote_state.agent.pubsub() {
                     pubsub.set_auto_promote_state(auto_promote_enabled, false);
@@ -2495,12 +2498,44 @@ async fn serve_with_options_inner(
                 x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
             let mut ticks_since_start: u32 = 0;
 
-            let run_site_census = |ns: Option<&ant_quic::NodeStatus>,
+            let run_site_census = |site_lease_guard: &mut Option<
+                x0x::network::site_budget::SiteLeaseGuard,
+            >,
+                                   ns: Option<&ant_quic::NodeStatus>,
                                    mdns: Option<ant_quic::mdns::MdnsSnapshot>,
                                    origins: Vec<x0x::network::site_budget::SitePeerOrigin>,
                                    ticks_since_start: u32,
                                    network: &x0x::network::NetworkNode,
                                    pubsub: &x0x::gossip::PubSubManager| {
+                if site_lease_guard.is_none()
+                    && participation_mode == x0x::gossip::ParticipationMode::Leaf
+                {
+                    match x0x::network::site_budget::SiteLeaseGuard::ensure_acquired(
+                        site_lease_guard,
+                        participation_mode,
+                        &leases_dir,
+                        self_machine_id,
+                        self_promotable,
+                    ) {
+                        Ok(true) => {
+                            if let Some(guard) = site_lease_guard.as_ref() {
+                                tracing::info!(
+                                    lease = %guard.path().display(),
+                                    promotable = self_promotable,
+                                    "acquired per-site lease on census retry"
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(
+                                dir = %leases_dir.display(),
+                                error = %err,
+                                "per-site lease retry failed; will retry on next census tick"
+                            );
+                        }
+                    }
+                }
                 let host_leases =
                     x0x::network::site_budget::scan_host_lease_peers(&leases_dir, self_machine_id);
                 let (mdns_browsing, mdns_advertising, mdns_peer_ids) = mdns.as_ref().map_or_else(
@@ -2559,7 +2594,15 @@ async fn serve_with_options_inner(
                     .iter()
                     .map(Into::into)
                     .collect();
-                let _ = run_site_census(ns.as_ref(), mdns, origins, ticks_since_start, network, &pubsub);
+                let _ = run_site_census(
+                    &mut site_lease_guard,
+                    ns.as_ref(),
+                    mdns,
+                    origins,
+                    ticks_since_start,
+                    network,
+                    &pubsub,
+                );
             }
 
             let mut ticker = tokio::time::interval(auto_promote_interval);
@@ -2584,8 +2627,15 @@ async fn serve_with_options_inner(
                     .iter()
                     .map(Into::into)
                     .collect();
-                let census =
-                    run_site_census(ns.as_ref(), mdns, origins, ticks_since_start, network, &pubsub);
+                let census = run_site_census(
+                    &mut site_lease_guard,
+                    ns.as_ref(),
+                    mdns,
+                    origins,
+                    ticks_since_start,
+                    network,
+                    &pubsub,
+                );
                 if !auto_promote_enabled {
                     continue;
                 }
@@ -2640,9 +2690,6 @@ async fn serve_with_options_inner(
                         }
                     }
                     x0x::gossip::AutoPromoteTransition::Demote => {
-                        if self_promotable && !census.site_promoter_elected {
-                            pubsub.set_site_promoter_state(false, true);
-                        }
                         tracing::info!(
                             target: "x0x::auto_promote",
                             site_promoter_elected = census.site_promoter_elected,
@@ -3710,7 +3757,6 @@ async fn serve_with_options_inner(
         // overlapping two servers on them.
         let _instance_lock = instance_lock;
         let _identity_lock = identity_lock;
-        let _site_lease_guard = site_lease_guard;
         let mut server_shutdown_rx = state.shutdown_notify.subscribe();
         let mut server = spawn_built(move || async move {
             // Before the accept loop. A `/health` success cannot precede this

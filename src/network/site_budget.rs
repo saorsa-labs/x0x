@@ -102,8 +102,8 @@ impl SiteLeaseGuard {
     ///
     /// # Errors
     /// Returns an I/O error if the directory cannot be created, the lockfile
-    /// cannot be opened, or another live process already holds this machine's
-    /// lease.
+    /// cannot be opened, another live process already holds this machine's
+    /// lease, or the lease metadata cannot be written.
     pub fn acquire(
         leases_dir: &Path,
         machine_id: [u8; 32],
@@ -124,13 +124,31 @@ impl SiteLeaseGuard {
             std::process::id(),
             u8::from(promotable)
         );
-        let _ = file
-            .set_len(0)
-            .and_then(|()| file.seek(SeekFrom::Start(0)))
-            .and_then(|_| file.write_all(metadata.as_bytes()))
-            .and_then(|()| file.flush());
+        let bytes = metadata.as_bytes();
+        // Write before truncating so concurrent scanners never observe a zero-length file.
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(bytes)?;
+        file.set_len(bytes.len() as u64)?;
+        file.flush()?;
 
         Ok(Self { _file: file, path })
+    }
+
+    /// Retry acquiring the per-site lease when `guard` is `None` and `mode` is
+    /// `Leaf`. Returns `Ok(true)` if a lease was newly acquired, `Ok(false)` if
+    /// already held or not a `Leaf`, and `Err` on acquisition failure.
+    pub(crate) fn ensure_acquired(
+        guard: &mut Option<Self>,
+        mode: ParticipationMode,
+        leases_dir: &Path,
+        machine_id: [u8; 32],
+        promotable: bool,
+    ) -> std::io::Result<bool> {
+        if guard.is_some() || mode != ParticipationMode::Leaf {
+            return Ok(false);
+        }
+        *guard = Some(Self::acquire(leases_dir, machine_id, promotable)?);
+        Ok(true)
     }
 
     /// Path of the held lease file.
@@ -364,6 +382,11 @@ pub fn is_site_promoter(self_id: [u8; 32], eligible_peer_ids: &[[u8; 32]]) -> bo
 pub fn collect_site_peers(input: &SiteCensusInput<'_>) -> SiteCensusSnapshot {
     let mut primary_peers: HashSet<[u8; 32]> = HashSet::new();
     let mut promoter_candidates: HashSet<[u8; 32]> = HashSet::new();
+    let connected_ids: HashSet<[u8; 32]> = input
+        .connected_origins
+        .iter()
+        .map(|origin| origin.machine_id)
+        .collect();
 
     primary_peers.insert(input.self_machine_id);
 
@@ -376,7 +399,11 @@ pub fn collect_site_peers(input: &SiteCensusInput<'_>) -> SiteCensusSnapshot {
 
     for &peer_id in input.mdns_peer_ids {
         primary_peers.insert(peer_id);
-        promoter_candidates.insert(peer_id);
+        // mDNS TXT claimed_peer_id is unauthenticated; require a live QUIC
+        // connection proving the peer's MachineId before it can suppress promotion.
+        if connected_ids.contains(&peer_id) {
+            promoter_candidates.insert(peer_id);
+        }
     }
 
     for origin in input.connected_origins {
@@ -1101,5 +1128,132 @@ mod tests {
         });
         assert_eq!(snap_obs.site_peer_count, 2);
         assert!(snap_obs.site_promoter_elected);
+    }
+
+    #[test]
+    fn mdns_promoter_candidate_requires_authenticated_connection() {
+        let id_low = machine(0x01);
+        let id_self = machine(0x10);
+        let global: SocketAddr = "93.184.216.34:5483".parse().expect("global");
+
+        // An unauthenticated mDNS-only claim with a lower MachineId counts toward
+        // N_site (bounded by the 1.0 Mbps floor) but must not steal the promoter slot.
+        let mdns_only = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: id_self,
+            self_promotable: true,
+            host_leases: &[],
+            mdns_browsing: true,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
+            mdns_peer_ids: &[id_low],
+            connected_origins: &[],
+            self_observed_addrs: &[],
+        });
+        assert_eq!(mdns_only.primary_peer_count, 2);
+        assert_eq!(mdns_only.site_peer_count, 2);
+        assert!(mdns_only.site_promoter_elected);
+
+        // Once the same lower ID is authenticated in connected_origins (even on a
+        // non-LAN/relayed origin so the LocalNetwork branch does not fire), it
+        // enters the promoter candidate set and id_self defers.
+        let mdns_connected = collect_site_peers(&SiteCensusInput {
+            mode: ParticipationMode::Leaf,
+            self_machine_id: id_self,
+            self_promotable: true,
+            host_leases: &[],
+            mdns_browsing: true,
+            mdns_advertising: true,
+            ticks_since_start: OBSERVED_IP_GRACE_TICKS,
+            site_observed_ip: SiteObservedIpMode::Auto,
+            mdns_peer_ids: &[id_low],
+            connected_origins: &[SitePeerOrigin {
+                machine_id: id_low,
+                remote_addr: Some(global),
+                direct: false,
+            }],
+            self_observed_addrs: &[],
+        });
+        assert_eq!(mdns_connected.primary_peer_count, 2);
+        assert_eq!(mdns_connected.site_peer_count, 2);
+        assert!(!mdns_connected.site_promoter_elected);
+    }
+
+    #[test]
+    fn site_lease_ensure_acquired_retries_after_contention_and_truncates_cleanly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leases_dir = dir.path().join(SITE_LEASES_DIR_NAME);
+        let id_self = machine(0x11);
+        let id_observer = machine(0x22);
+
+        // Pre-populate a longer stale lease file to verify write-before-truncate
+        // trims trailing bytes and records promotable=0 accurately.
+        std::fs::create_dir_all(&leases_dir).expect("create dir");
+        std::fs::write(
+            lease_file_path(&leases_dir, id_self),
+            "pid=999999999999\npromotable=1\nextra-stale-padding-line\n",
+        )
+        .expect("seed longer stale file");
+
+        let blocker = SiteLeaseGuard::acquire(&leases_dir, id_self, true).expect("blocker lock");
+        let mut guard: Option<SiteLeaseGuard> = None;
+
+        // Full mode never acquires a site lease.
+        assert!(!SiteLeaseGuard::ensure_acquired(
+            &mut guard,
+            ParticipationMode::Full,
+            &leases_dir,
+            id_self,
+            false,
+        )
+        .expect("full mode no-op"));
+        assert!(guard.is_none());
+
+        // Contended Leaf retry returns WouldBlock and leaves guard as None.
+        let err = SiteLeaseGuard::ensure_acquired(
+            &mut guard,
+            ParticipationMode::Leaf,
+            &leases_dir,
+            id_self,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(guard.is_none());
+
+        // Once the competing holder drops, retry acquires and publishes promotable=0.
+        drop(blocker);
+        assert!(SiteLeaseGuard::ensure_acquired(
+            &mut guard,
+            ParticipationMode::Leaf,
+            &leases_dir,
+            id_self,
+            false,
+        )
+        .expect("retry succeeds"));
+        assert!(guard.is_some());
+
+        // Subsequent tick with an already-held guard is a no-op.
+        assert!(!SiteLeaseGuard::ensure_acquired(
+            &mut guard,
+            ParticipationMode::Leaf,
+            &leases_dir,
+            id_self,
+            false,
+        )
+        .expect("already held no-op"));
+
+        let peers = scan_host_lease_peers(&leases_dir, id_observer);
+        assert_eq!(
+            peers,
+            vec![HostLeasePeer {
+                machine_id: id_self,
+                promotable: false,
+            }]
+        );
+        let raw = std::fs::read_to_string(lease_file_path(&leases_dir, id_self)).expect("read");
+        assert!(!raw.contains("extra-stale-padding"));
+        assert!(raw.contains("promotable=0\n"));
     }
 }
