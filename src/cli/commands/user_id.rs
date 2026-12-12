@@ -24,9 +24,9 @@ pub fn instance_user_key_path(name: &str) -> Result<PathBuf> {
     Ok(dir.join("user.key"))
 }
 
-/// Issue #2423: what `x0x user-id create` prints after it writes a key.
+/// What `x0x user-id create` prints after it writes a key.
 ///
-/// x0xd reads the owner key only at start-up (the live load is #2416), so a
+/// x0xd reads the owner key only at start-up, so a
 /// running daemon keeps answering `409 no owner` until it restarts. The key is
 /// also the one file x0x cannot regenerate, so the notice asks for a backup.
 /// `instance` is the global `--name` selector, echoed into the commands.
@@ -54,7 +54,7 @@ pub fn post_create_notice(
     )
 }
 
-/// Issue #2423: whether a daemon for this instance is listening now, so
+/// Whether a daemon for this instance is listening now, so
 /// `user-id create` can say a restart is needed.
 pub fn daemon_running(instance: Option<&str>) -> bool {
     super::daemon::daemon_listening(instance)
@@ -570,7 +570,7 @@ mod tests {
     }
     const SEED_B: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
-    /// Issue #2423: with a daemon running, the notice names the restart
+    /// With a daemon running, the notice names the restart
     /// (stop, then start) and the backup, so the next enrol does not loop.
     #[test]
     fn post_create_notice_names_restart_and_backup_when_running() {
@@ -588,7 +588,7 @@ mod tests {
         assert!(notice.contains("`x0x stop`, then `x0x start`"), "{notice}");
     }
 
-    /// Issue #2423: with no daemon running, the notice says the next start
+    /// With no daemon running, the notice says the next start
     /// loads the key and does not ask for a stop.
     #[test]
     fn post_create_notice_says_next_start_loads_key_when_stopped() {
@@ -602,7 +602,7 @@ mod tests {
         assert!(!notice.contains("x0x stop"), "{notice}");
     }
 
-    /// Issue #2423: a named instance gets `--name` in the commands it is told
+    /// A named instance gets `--name` in the commands it is told
     /// to run, so the restart hits the right daemon.
     #[test]
     fn post_create_notice_echoes_instance_selector() {

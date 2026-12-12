@@ -2809,7 +2809,7 @@ async fn run(
                 };
                 let resolved =
                     commands::user_id::create(output, from_seed.as_deref(), *rotate_owner).await?;
-                // Issue #2423: x0xd loads the key only at start-up, so say
+                // x0xd loads the key only at start-up, so say
                 // when a running daemon needs a restart, and ask for a backup.
                 let running = commands::user_id::daemon_running(name);
                 match format {

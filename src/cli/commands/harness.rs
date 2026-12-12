@@ -217,14 +217,15 @@ fn is_owner_missing(err: &anyhow::Error) -> bool {
     })
 }
 
-/// Issue #2423: x0xd reads the owner key only at start-up (the live load is
-/// #2416), so creating the key is not enough. The hint names the restart, or
-/// the re-run hits the same 409 and the newcomer loops.
+/// x0xd reads the owner key only at start-up, so creating the key is not
+/// enough. The hint names the restart, or the re-run hits the same 409 and
+/// the newcomer loops.
 fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
     if is_owner_missing(&err) {
         anyhow::anyhow!(
             "this daemon has no owner identity. Run `x0x user-id create` and back up the key it writes, \
-             restart the daemon so it loads the key (`x0x stop`, then `x0x start`), \
+             restart the daemon so it loads the key (`x0x stop`, then `x0x start`, \
+             with `--name <instance>` on both for a named instance), \
              then re-run `x0x harness enrol {label}`"
         )
     } else {

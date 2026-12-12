@@ -3515,7 +3515,7 @@ fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
     Ok(Some(format!("http://{addr}")))
 }
 
-/// Issue #2423: best-effort check that a daemon for this instance is
+/// Best-effort check that a daemon for this instance is
 /// listening on the address in its `api.port` file. A stale file from a
 /// crashed daemon fails the connect, so it does not count as running.
 pub(crate) fn daemon_listening(name: Option<&str>) -> bool {
