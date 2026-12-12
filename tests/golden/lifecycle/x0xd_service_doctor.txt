@@ -1,0 +1,11 @@
+Pre-flight diagnostics
+
+Usage: x0xd service doctor [OPTIONS]
+
+Options:
+      --name <NAME>        Named instance
+      --api <API>          Daemon API address override, `host:port` or a full URL
+      --json               Output as JSON
+      --dump-request       Print the wire requests instead of sending them
+      --bundle [<BUNDLE>]  Write a redacted diagnostic bundle to this file; a bare --bundle writes ./x0x-doctor-bundle-<unix-secs>.json
+  -h, --help               Print help

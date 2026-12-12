@@ -32,3 +32,6 @@ pub mod names;
 
 /// Pure onboarding card file-name validator.
 pub mod onboard;
+
+/// The `x0xd service --version` probe line shared by x0xd and the x0x CLI.
+pub mod service_contract;

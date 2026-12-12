@@ -247,6 +247,9 @@ pub use x0x_api::api;
 /// CLI infrastructure and command implementations.
 pub mod cli;
 
+/// Daemon lifecycle commands behind `x0xd service` and `x0xd admin`.
+pub mod lifecycle;
+
 /// Embedded GUI shell, view grammar, and ADR 0083 show runtime.
 pub mod gui;
 

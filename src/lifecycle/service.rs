@@ -1,4 +1,4 @@
-//! Daemon lifecycle CLI commands.
+//! Daemon lifecycle commands run by `x0xd service ...`.
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -103,24 +103,6 @@ pub async fn start(name: Option<&str>, config: Option<&Path>, foreground: bool) 
     let fallback_url =
         discovered_base_url(name)?.unwrap_or_else(|| String::from("http://127.0.0.1:12700"));
     println!("Daemon spawned but not yet reachable at {fallback_url}");
-    Ok(())
-}
-
-/// `x0x stop` — POST /shutdown
-pub async fn stop(client: &DaemonClient) -> Result<()> {
-    client.ensure_running().await?;
-    match client.post_empty("/shutdown").await {
-        Ok(_) => println!("Daemon shutting down."),
-        Err(e) => {
-            // Connection reset is expected when the server shuts down.
-            let msg = format!("{e:#}");
-            if msg.contains("connection") || msg.contains("reset") || msg.contains("closed") {
-                println!("Daemon shutting down.");
-            } else {
-                return Err(e);
-            }
-        }
-    }
     Ok(())
 }
 
@@ -1922,7 +1904,8 @@ fn job_data_dir(
 /// `x0x autostart` — configure daemon to start on boot. With `launcher`
 /// (macOS, opt-in while the launcher is dormant) the launchd job runs the
 /// stable launcher installed next to x0xd, with its trial authority (#1379).
-pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+pub async fn autostart(name: Option<&str>, launcher: bool, cli: Option<&Path>) -> Result<()> {
     let x0xd_path = find_x0xd()?;
     let x0xd = x0xd_path.to_string_lossy();
     #[cfg(not(target_os = "macos"))]
@@ -2032,7 +2015,7 @@ pub async fn autostart(name: Option<&str>, launcher: bool) -> Result<()> {
         let host_root = data_dir.to_string_lossy();
         let launcher_str = launcher_path.as_ref().map(|path| path.to_string_lossy());
         let anchor_path = if let Some(inst) = &instance {
-            let cli_target = sibling_cli_for_anchor(Path::new(&x0xd))?;
+            let cli_target = sibling_cli_for_anchor(Path::new(&x0xd), cli)?;
             let canonical_anchor = write_macos_plan_anchor(
                 &plist_dir.join(format!("{AUTOSTART_LAUNCHD_LABEL}.anchor.json")),
                 Path::new(&x0xd),
@@ -2918,7 +2901,7 @@ fn missing_daemon_check(
 /// `dry_run` it prints what it would change and writes nothing. A job file
 /// that is not this user's own, or that others can write, is refused.
 #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
-pub async fn autostart_repair(launcher: bool, dry_run: bool) -> Result<()> {
+pub async fn autostart_repair(launcher: bool, dry_run: bool, cli: Option<&Path>) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         refuse_privileged_caller()?;
@@ -2968,7 +2951,7 @@ pub async fn autostart_repair(launcher: bool, dry_run: bool) -> Result<()> {
                     println!("  Left unchanged.");
                 }
                 RepairVerdict::NotAnX0xdJob => continue,
-                _ if launcher => match migrate_job_to_launcher(&path, &job, dry_run) {
+                _ if launcher => match migrate_job_to_launcher(&path, &job, dry_run, cli) {
                     Ok(true) => repaired += 1,
                     Ok(false) => compliant += 1,
                     Err(error) => {
@@ -3074,7 +3057,7 @@ pub async fn autostart_repair(launcher: bool, dry_run: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn sibling_cli_for_anchor(daemon: &Path) -> Result<std::path::PathBuf> {
+fn sibling_cli_for_anchor(daemon: &Path, cli: Option<&Path>) -> Result<std::path::PathBuf> {
     if let Some(parent) = daemon.parent() {
         let sibling = parent.join("x0x");
         if sibling.is_file() {
@@ -3083,8 +3066,7 @@ fn sibling_cli_for_anchor(daemon: &Path) -> Result<std::path::PathBuf> {
                 .with_context(|| format!("canonicalize {}", sibling.display()));
         }
     }
-    std::env::current_exe()
-        .context("locate x0x CLI")?
+    cli.context("locate x0x CLI: pass --cli <path to x0x>")?
         .canonicalize()
         .context("canonicalize x0x CLI")
 }
@@ -3174,7 +3156,12 @@ fn print_reload_hint(path: &Path, label: &str) {
 /// `Ok(false)` when the job already runs the launcher. With `dry_run` the
 /// planned job is checked and printed, and nothing is written.
 #[cfg(target_os = "macos")]
-fn migrate_job_to_launcher(path: &Path, job: &serde_json::Value, dry_run: bool) -> Result<bool> {
+fn migrate_job_to_launcher(
+    path: &Path,
+    job: &serde_json::Value,
+    dry_run: bool,
+    cli: Option<&Path>,
+) -> Result<bool> {
     use std::os::unix::fs::PermissionsExt;
     let host = MigrationHost {
         canonical_daemon: &|daemon| {
@@ -3222,7 +3209,7 @@ fn migrate_job_to_launcher(path: &Path, job: &serde_json::Value, dry_run: bool) 
             let anchor_str = if dry_run {
                 anchor_dest.to_string_lossy().into_owned()
             } else {
-                let cli_target = sibling_cli_for_anchor(Path::new(&daemon_str))?;
+                let cli_target = sibling_cli_for_anchor(Path::new(&daemon_str), cli)?;
                 write_macos_plan_anchor(
                     &anchor_dest,
                     Path::new(&daemon_str),
@@ -3606,15 +3593,33 @@ mod tests {
         assert!(result.is_ok());
     }
 
-    use crate::cli::commands::test_support::start_mock_server;
-    #[tokio::test]
-    async fn stop_sends_shutdown_request() {
-        let mock_resp = serde_json::json!({"ok": true});
-        let (url, _shutdown) = start_mock_server(mock_resp).await;
-        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = stop(&client).await;
-        assert!(result.is_ok(), "stop should succeed: {:?}", result);
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn anchor_cli_is_the_sibling_then_the_passed_cli_never_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let daemon = root.join("bin/x0xd");
+        std::fs::create_dir_all(daemon.parent().unwrap()).unwrap();
+        let passed = root.join("elsewhere/x0x");
+        std::fs::create_dir_all(passed.parent().unwrap()).unwrap();
+        std::fs::write(&passed, b"").unwrap();
+
+        let err = sibling_cli_for_anchor(&daemon, None).unwrap_err();
+        assert!(format!("{err:#}").contains("pass --cli"), "{err:#}");
+        assert_eq!(
+            sibling_cli_for_anchor(&daemon, Some(&passed)).unwrap(),
+            passed
+        );
+
+        let sibling = root.join("bin/x0x");
+        std::fs::write(&sibling, b"").unwrap();
+        assert_eq!(
+            sibling_cli_for_anchor(&daemon, Some(&passed)).unwrap(),
+            sibling
+        );
     }
+
+    use crate::cli::commands::test_support::start_mock_server;
 
     #[tokio::test]
     async fn doctor_runs_all_checks() {
@@ -4648,7 +4653,7 @@ mod tests {
         let path = root.join("job.plist");
         let before = json_to_plist(&job).unwrap();
         std::fs::write(&path, &before).unwrap();
-        assert!(migrate_job_to_launcher(&path, &job, true).unwrap());
+        assert!(migrate_job_to_launcher(&path, &job, true, None).unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(!path.with_extension("plist.x0x-backup").exists());
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);

@@ -33,7 +33,7 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
         self.script = SCRIPT.read_text(encoding='utf-8')
 
     def test_wrapper_markers_match_the_template(self):
-        template = read('src/cli/commands/windows-wrapper.ps1')
+        template = read('src/lifecycle/windows-wrapper.ps1')
         for line in ("$x0xWrapperVersion = __X0X_WRAPPER_VERSION__",
                      "$x0xExecutable = '__X0X_EXECUTABLE__'",
                      "$x0xArguments = @(__X0X_ARGUMENTS__)",
@@ -48,7 +48,7 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
         restart = read('src/upgrade/restart.rs')
         self.assertIn('pub(crate) const WINDOWS_WRAPPER_TESTED_VERSION: u32 = 2;', restart)
         self.assertIn("'$x0xWrapperVersion = 2'", self.script)
-        daemon = read('src/cli/commands/daemon.rs')
+        daemon = read('src/lifecycle/service.rs')
         self.assertIn('.map(|arg| format!("\'{}\'", ps_single_quote_escape(arg)))', daemon)
         self.assertIn('.join(",");', daemon)
         self.assertIn('const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";', daemon)

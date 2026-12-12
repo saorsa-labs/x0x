@@ -1,0 +1,9 @@
+Offline operator commands
+
+Usage: x0xd admin <COMMAND>
+
+Commands:
+  identity  Offline identity-store operations. Stop x0xd first
+
+Options:
+  -h, --help  Print help

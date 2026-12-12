@@ -1,0 +1,11 @@
+Start the x0xd daemon
+
+Usage: x0x start [OPTIONS]
+
+Options:
+      --config <CONFIG>  Path to config file
+      --name <INSTANCE>  Named instance to target (reads port + token from that instance's data dir)
+      --api <API>        Daemon API address override, `host:port` or a full URL (default: auto-detect). Pair with `X0X_API_TOKEN` when the target daemon's token is not in the local data dir
+      --foreground       Run in foreground (default: background)
+      --json             Output as JSON
+  -h, --help             Print help
