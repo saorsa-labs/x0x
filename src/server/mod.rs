@@ -156,7 +156,7 @@ async fn finish_startup_error(
     shutdown_notify: &watch::Sender<bool>,
     forward_service: Option<&x0x::forward::ForwardService>,
     socks: Option<&x0x::socks::SocksService>,
-    background_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    background_tasks: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     primary: anyhow::Error,
 ) -> anyhow::Error {
     boxed_future(|| {
@@ -179,7 +179,7 @@ async fn finish_startup_error_inner(
     shutdown_notify: &watch::Sender<bool>,
     forward_service: Option<&x0x::forward::ForwardService>,
     socks: Option<&x0x::socks::SocksService>,
-    background_tasks: &mut Vec<tokio::task::JoinHandle<()>>,
+    background_tasks: &mut Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     primary: anyhow::Error,
 ) -> anyhow::Error {
     // Release the SOCKS listen port before exec, forward, and agent teardown.
@@ -194,10 +194,10 @@ async fn finish_startup_error_inner(
     agent.begin_shutdown();
     let _ = shutdown_notify.send(true);
     let handles = std::mem::take(background_tasks);
-    for handle in &handles {
+    for (_, handle) in &handles {
         handle.abort();
     }
-    for handle in handles {
+    for (_, handle) in handles {
         let _ = handle.await;
     }
     match agent.try_shutdown().await {
@@ -598,32 +598,77 @@ pub(in crate::server) async fn load_delegation_floors_for_data_dir(
     (path, floors)
 }
 
+pub(in crate::server) async fn remint_expiring_card_delegations_step(
+    state: &AppState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let remint_ids: Vec<String> = {
+        let groups = state.named_groups.read().await;
+        routes::named_groups::group_ids_eligible_for_card_delegation_remint(&groups, &caller_hex)
+    };
+    for id in remint_ids {
+        if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return false,
+            _ = shutdown.changed() => return false,
+            () = routes::named_groups::remint_expiring_card_delegations(state, &id) => {}
+        }
+    }
+    true
+}
+
+pub(in crate::server) async fn flush_delegation_floors_step(
+    state: &AppState,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => false,
+        _ = shutdown.changed() => false,
+        () = routes::named_groups::flush_delegation_floors_if_dirty(state) => true,
+    }
+}
+
 /// One tick of the periodic group-card republish, delegation auto-remint,
 /// and floor-register persistence flush worker.
+#[cfg(test)]
 pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &AppState) {
-    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
-    let (current_ids, remint_ids): (Vec<String>, Vec<String>) = {
+    let mut shutdown = state.shutdown_notify.subscribe();
+    if !remint_expiring_card_delegations_step(state, &mut shutdown).await {
+        return;
+    }
+    let current_ids: Vec<String> = {
         let groups = state.named_groups.read().await;
-        let pub_ids = groups
+        groups
             .iter()
             .filter(|(_, info)| {
                 info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
             })
             .map(|(id, _)| id.clone())
-            .collect();
-        let remint = routes::named_groups::group_ids_eligible_for_card_delegation_remint(
-            &groups,
-            &caller_hex,
-        );
-        (pub_ids, remint)
+            .collect()
     };
-    for id in remint_ids {
-        routes::named_groups::remint_expiring_card_delegations(state, &id).await;
-    }
     for id in current_ids {
-        publish_group_card_to_discovery(state, &id).await;
+        if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            _ = shutdown.changed() => return,
+            () = publish_group_card_to_discovery(state, &id) => {}
+        }
     }
-    routes::named_groups::flush_delegation_floors_if_dirty(state).await;
+    let _ = flush_delegation_floors_step(state, &mut shutdown).await;
 }
 
 /// Start the x0x server in-process with explicit runtime options.
@@ -1042,55 +1087,58 @@ async fn serve_with_options_inner(
     let (leaf_protocol_dm_tx, mut leaf_protocol_dm_rx) =
         mpsc::channel::<x0x::dm_inbox::DmTypedPayload>(256);
     let exec_service = x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
-    let mut startup_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut startup_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)> = Vec::new();
 
     if let Some(window) = config.zero_peer_restart_secs {
         let watchdog_agent = Arc::clone(&agent);
         let watchdog_shutdown = shutdown_tx.clone();
         let mut watchdog_stop = shutdown_notify.subscribe();
-        startup_tasks.push(spawn_built(move || async move {
-            if *watchdog_stop.borrow() {
-                return;
-            }
-            let window = std::time::Duration::from_secs(window.max(60));
-            let mut zero_since: Option<std::time::Instant> = None;
-            tokio::select! {
-                biased;
-                _ = watchdog_stop.changed() => return,
-                _ = tokio::time::sleep(window) => {}
-            }
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = watchdog_stop.changed() => return,
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
-                }
+        startup_tasks.push((
+            "zero_peer_watchdog",
+            spawn_built(move || async move {
                 if *watchdog_stop.borrow() {
                     return;
                 }
-                let peers = watchdog_agent
-                    .peers()
-                    .await
-                    .map(|p| p.len())
-                    .unwrap_or(usize::MAX);
-                if peers == 0 {
-                    let since = *zero_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() >= window {
-                        tracing::error!(
-                            window_secs = window.as_secs(),
-                            "zero-peer watchdog tripped (issue #262): no peers for the \
+                let window = std::time::Duration::from_secs(window.max(60));
+                let mut zero_since: Option<std::time::Instant> = None;
+                tokio::select! {
+                    biased;
+                    _ = watchdog_stop.changed() => return,
+                    _ = tokio::time::sleep(window) => {}
+                }
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = watchdog_stop.changed() => return,
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}
+                    }
+                    if *watchdog_stop.borrow() {
+                        return;
+                    }
+                    let peers = watchdog_agent
+                        .peers()
+                        .await
+                        .map(|p| p.len())
+                        .unwrap_or(usize::MAX);
+                    if peers == 0 {
+                        let since = *zero_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= window {
+                            tracing::error!(
+                                window_secs = window.as_secs(),
+                                "zero-peer watchdog tripped (issue #262): no peers for the \
                              full window — transport presumed wedged; exiting for \
                              supervisor restart"
-                        );
-                        let _ = watchdog_shutdown.send(()).await;
-                        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                        std::process::exit(86);
+                            );
+                            let _ = watchdog_shutdown.send(()).await;
+                            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                            std::process::exit(86);
+                        }
+                    } else {
+                        zero_since = None;
                     }
-                } else {
-                    zero_since = None;
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     // API-unserved watchdog (issue #384): a dedicated OS thread probing the
@@ -1381,6 +1429,7 @@ async fn serve_with_options_inner(
         pending_welcome_acks: RwLock::new(HashMap::new()),
         pending_welcome_streams: Mutex::new(Some(HashMap::new())),
         detached_tasks: StdMutex::new(Some(Vec::new())),
+        detached_task_labels: StdMutex::new(HashMap::new()),
         shielded_tasks: StdMutex::new(Some(Vec::new())),
         shutdown_started: tokio_util::sync::CancellationToken::new(),
         join_artifact_egress: StdMutex::new(HashMap::new()),
@@ -1645,30 +1694,33 @@ async fn serve_with_options_inner(
         let restore_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
         let mut cert_rx = state.agent.subscribe_verified_certificates();
-        bg_tasks.push(spawn_built(move || async move {
-            let mut next = tokio::time::Instant::now();
-            loop {
-                tokio::select! {
-                    _ = tokio::time::sleep_until(next) => {}
-                    recv = cert_rx.recv() => {
-                        match recv {
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                restore_state.forwards.wake_transient_retries().await;
+        bg_tasks.push((
+            "restore_forwards",
+            spawn_built(move || async move {
+                let mut next = tokio::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(next) => {}
+                        recv = cert_rx.recv() => {
+                            match recv {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    restore_state.forwards.wake_transient_retries().await;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                             }
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                         }
+                        _ = shutdown_rx.changed() => return,
                     }
-                    _ = shutdown_rx.changed() => return,
+                    if *shutdown_rx.borrow() {
+                        return;
+                    }
+                    let Some(deadline) = routes::connect::restore_forwards(&restore_state).await else {
+                        return;
+                    };
+                    next = deadline;
                 }
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                let Some(deadline) = routes::connect::restore_forwards(&restore_state).await else {
-                    return;
-                };
-                next = deadline;
-            }
-        }));
+            }),
+        ));
     }
 
     // Issue #600: keep the peer-table traversal that `/health` used to do
@@ -1696,74 +1748,80 @@ async fn serve_with_options_inner(
             identity_dir.clone().or_else(crate::storage::x0x_home_dir),
         );
         let mut health_tracker = upgrade_health_commit::Tracker::default();
-        bg_tasks.push(spawn_built(move || async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
-                routes::status::HEALTH_SNAPSHOT_REFRESH_SECS,
-            ));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = shutdown_rx.changed() => return,
-                }
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                let peers = snapshot_state
-                    .agent
-                    .peers()
-                    .await
-                    .map(|p| p.len())
-                    .unwrap_or(0);
-                match snapshot_state.agent.network() {
-                    Some(network) => {
-                        routes::status::publish_one_sided_health(
-                            network,
-                            &snapshot_state.health_snapshot,
-                            peers,
-                        )
-                        .await;
+        bg_tasks.push((
+            "health_snapshot_refresh",
+            spawn_built(move || async move {
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(
+                    routes::status::HEALTH_SNAPSHOT_REFRESH_SECS,
+                ));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {}
+                        _ = shutdown_rx.changed() => return,
                     }
-                    None => {
-                        snapshot_state.health_snapshot.store(peers, 0, 0);
-                        snapshot_state.health_snapshot.clear_one_sided_ids();
+                    if *shutdown_rx.borrow() {
+                        return;
                     }
-                };
-                let sample = health_verdict::sample_verdict_inputs(
-                    &snapshot_state,
-                    resolved_plane.clone(),
-                    &mut verdict_windows,
-                )
-                .await;
-                if let Some(candidate) = &health_candidate {
-                    let (_, send_ready, _) = snapshot_state.health_snapshot.load();
-                    let observation = upgrade_health_commit::Observation {
-                        stores_initialized: true,
-                        local_verdict: upgrade_health_commit::candidate_local_verdict(
-                            &snapshot_state.health_snapshot,
-                            &sample,
-                        ),
-                        send_ready_peers: send_ready,
+                    let peers = snapshot_state
+                        .agent
+                        .peers()
+                        .await
+                        .map(|p| p.len())
+                        .unwrap_or(0);
+                    match snapshot_state.agent.network() {
+                        Some(network) => {
+                            routes::status::publish_one_sided_health(
+                                network,
+                                &snapshot_state.health_snapshot,
+                                peers,
+                            )
+                            .await;
+                        }
+                        None => {
+                            snapshot_state.health_snapshot.store(peers, 0, 0);
+                            snapshot_state.health_snapshot.clear_one_sided_ids();
+                        }
                     };
-                    if let Err(error) =
-                        health_tracker.commit(candidate, observation, std::time::Instant::now())
-                    {
-                        tracing::warn!("upgrade health commit not written: {error}");
+                    let sample = health_verdict::sample_verdict_inputs(
+                        &snapshot_state,
+                        resolved_plane.clone(),
+                        &mut verdict_windows,
+                    )
+                    .await;
+                    if let Some(candidate) = &health_candidate {
+                        let (_, send_ready, _) = snapshot_state.health_snapshot.load();
+                        let observation = upgrade_health_commit::Observation {
+                            stores_initialized: true,
+                            local_verdict: upgrade_health_commit::candidate_local_verdict(
+                                &snapshot_state.health_snapshot,
+                                &sample,
+                            ),
+                            send_ready_peers: send_ready,
+                        };
+                        if let Err(error) =
+                            health_tracker.commit(candidate, observation, std::time::Instant::now())
+                        {
+                            tracing::warn!("upgrade health commit not written: {error}");
+                        }
                     }
+                    snapshot_state.health_snapshot.store_verdict_sample(sample);
+                    system_events::emit_changes(&snapshot_state, &mut system_events);
                 }
-                snapshot_state.health_snapshot.store_verdict_sample(sample);
-                system_events::emit_changes(&snapshot_state, &mut system_events);
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let probe_agent = Arc::clone(&state.agent);
         let probe_snapshot = Arc::clone(&state.health_snapshot);
         let shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
-            health_verdict::run_delivery_probe(probe_agent, probe_snapshot, shutdown_rx).await;
-        }));
+        bg_tasks.push((
+            "delivery_probe",
+            spawn_built(move || async move {
+                health_verdict::run_delivery_probe(probe_agent, probe_snapshot, shutdown_rx).await;
+            }),
+        ));
     }
 
     agent.set_revocation_group_seen(revocation_group_seen_check(&state));
@@ -1902,9 +1960,12 @@ async fn serve_with_options_inner(
         routes::DaemonView::attach(sync, &state).await;
         let service = Arc::clone(sync);
         let shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
-            service.spawn_periodic(shutdown_rx).await;
-        }));
+        bg_tasks.push((
+            "owner_sync_periodic",
+            spawn_built(move || async move {
+                service.spawn_periodic(shutdown_rx).await;
+            }),
+        ));
     }
 
     // A previous daemon instance may have left an API advertisement behind.
@@ -1987,6 +2048,10 @@ async fn serve_with_options_inner(
     if let Err(error) = load_requester_offer_outbox(&state).await {
         tracing::error!("#908 startup: requester offer outbox not loaded: {error}");
     }
+    // #2454: before the load, so no outcome can settle unmirrored.
+    if let Some(history) = state.agent.history() {
+        state.direct_send_outbox.mirror_outcomes_to(history.clone());
+    }
     if let Err(error) = state
         .direct_send_outbox
         .load_at(routes::direct_outbox::DirectSendNow::current())
@@ -2038,16 +2103,19 @@ async fn serve_with_options_inner(
 
     routes::named_groups::refresh_group_rosters_for_gossip(&state).await;
     let roster_refresh_state = Arc::clone(&state);
-    bg_tasks.push(spawn_built(move || async move {
-        loop {
-            tokio::select! {
-                biased;
-                () = roster_refresh_state.shutdown_started.cancelled() => break,
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+    bg_tasks.push((
+        "group_roster_refresh",
+        spawn_built(move || async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = roster_refresh_state.shutdown_started.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                }
+                routes::named_groups::refresh_group_rosters_for_gossip(&roster_refresh_state).await;
             }
-            routes::named_groups::refresh_group_rosters_for_gossip(&roster_refresh_state).await;
-        }
-    }));
+        }),
+    ));
 
     routes::named_groups::restore_named_group_listeners(Arc::clone(&state)).await;
 
@@ -2062,7 +2130,7 @@ async fn serve_with_options_inner(
     })
     .await
     {
-        bg_tasks.push(task);
+        bg_tasks.push(("provision_home_at_startup", task));
     }
 
     {
@@ -2088,47 +2156,112 @@ async fn serve_with_options_inner(
         }
     }
 
-    bg_tasks.extend(spawn_global_discovery_listener(Arc::clone(&state)).await);
-    bg_tasks.extend(spawn_directory_resubscribe(Arc::clone(&state)).await);
+    bg_tasks.extend(
+        spawn_global_discovery_listener(Arc::clone(&state))
+            .await
+            .into_iter()
+            .map(|h| ("global_discovery_listener", h)),
+    );
+    bg_tasks.extend(
+        spawn_directory_resubscribe(Arc::clone(&state))
+            .await
+            .into_iter()
+            .map(|h| ("directory_resubscribe", h)),
+    );
     crdt_subscriptions::load(&state).await;
-    bg_tasks.extend(spawn_listed_to_contacts_listener(Arc::clone(&state)).await);
-    bg_tasks.extend(spawn_global_public_message_listener(Arc::clone(&state)).await);
-    bg_tasks.extend(spawn_secure_group_chat_listener(Arc::clone(&state)).await);
-    bg_tasks.extend(kv_change_events::spawn(Arc::clone(&state)));
+    bg_tasks.extend(
+        spawn_listed_to_contacts_listener(Arc::clone(&state))
+            .await
+            .into_iter()
+            .map(|h| ("listed_to_contacts_listener", h)),
+    );
+    bg_tasks.extend(
+        spawn_global_public_message_listener(Arc::clone(&state))
+            .await
+            .into_iter()
+            .map(|h| ("global_public_message_listener", h)),
+    );
+    bg_tasks.extend(
+        spawn_secure_group_chat_listener(Arc::clone(&state))
+            .await
+            .into_iter()
+            .map(|h| ("secure_group_chat_listener", h)),
+    );
+    bg_tasks.extend(
+        kv_change_events::spawn(Arc::clone(&state))
+            .into_iter()
+            .map(|h| ("kv_change_events", h)),
+    );
 
-    bg_tasks.push(tokio::spawn(supervise_member_certificate_bridge(
-        Arc::clone(&state),
-        cert_events_rx,
-    )));
+    bg_tasks.push((
+        "member_certificate_bridge",
+        tokio::spawn(supervise_member_certificate_bridge(
+            Arc::clone(&state),
+            cert_events_rx,
+        )),
+    ));
 
     delegations::rebuild_global_delegation_registry(&state).await;
     let republish_interval_secs = config.group_card_republish_interval_secs.unwrap_or(600);
     if republish_interval_secs > 0 {
         let state_for_republish = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut shutdown = state_for_republish.shutdown_notify.subscribe();
-            if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
-                return;
-            }
-            tokio::select! {
-                biased;
-                () = state_for_republish.shutdown_started.cancelled() => return,
-                _ = shutdown.changed() => return,
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            }
-            loop {
+        bg_tasks.push((
+            "group_card_republish",
+            spawn_built(move || async move {
+                let mut shutdown = state_for_republish.shutdown_notify.subscribe();
                 if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
-                    break;
+                    return;
                 }
-                run_group_card_republish_and_remint_tick(&state_for_republish).await;
                 tokio::select! {
                     biased;
-                    () = state_for_republish.shutdown_started.cancelled() => break,
-                    _ = shutdown.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(republish_interval_secs)) => {}
+                    () = state_for_republish.shutdown_started.cancelled() => return,
+                    _ = shutdown.changed() => return,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
-            }
-        }));
+                loop {
+                    if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
+                        break;
+                    }
+                    if !remint_expiring_card_delegations_step(&state_for_republish, &mut shutdown)
+                        .await
+                    {
+                        return;
+                    }
+                    let current_ids: Vec<String> = {
+                        let groups = state_for_republish.named_groups.read().await;
+                        groups
+                            .iter()
+                            .filter(|(_, info)| {
+                                info.policy.discoverability
+                                    != x0x::groups::GroupDiscoverability::Hidden
+                            })
+                            .map(|(id, _)| id.clone())
+                            .collect()
+                    };
+                    for id in current_ids {
+                        if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled()
+                        {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = state_for_republish.shutdown_started.cancelled() => return,
+                            _ = shutdown.changed() => return,
+                            () = publish_group_card_to_discovery(&state_for_republish, &id) => {}
+                        }
+                    }
+                    if !flush_delegation_floors_step(&state_for_republish, &mut shutdown).await {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = state_for_republish.shutdown_started.cancelled() => break,
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(republish_interval_secs)) => {}
+                    }
+                }
+            }),
+        ));
     }
 
     let join_agent = Arc::clone(&agent);
@@ -2149,23 +2282,26 @@ async fn serve_with_options_inner(
     let dm_inbox_wire_v4_route_tx = wire_v4_dm_tx.clone();
     let dm_inbox_leaf_protocol_route_tx = leaf_protocol_dm_tx.clone();
     let dm_inbox_leaf_protocol_handle = Arc::clone(&state.leaf_protocol);
-    bg_tasks.push(tokio::spawn(start_dm_inbox_when_gossip_ready(
-        dm_inbox_agent,
-        dm_inbox_kem,
-        dm_inbox_exec_route_tx,
-        dm_inbox_group_public_route_tx,
-        dm_inbox_public_group_bootstrap_route_tx,
-        dm_inbox_kv_store_delta_route_tx,
-        dm_inbox_predecessor_relay_route_tx,
-        dm_inbox_share_grant_route_tx,
-        dm_inbox_gui_show_route_tx,
-        dm_inbox_revocation_push_route_tx,
-        dm_inbox_data_read_route_tx,
-        dm_inbox_wire_v4_route_tx,
-        dm_inbox_leaf_protocol_route_tx,
-        dm_inbox_leaf_protocol_handle,
-        state.shutdown_started.clone(),
-    )));
+    bg_tasks.push((
+        "dm_inbox_starter",
+        tokio::spawn(start_dm_inbox_when_gossip_ready(
+            dm_inbox_agent,
+            dm_inbox_kem,
+            dm_inbox_exec_route_tx,
+            dm_inbox_group_public_route_tx,
+            dm_inbox_public_group_bootstrap_route_tx,
+            dm_inbox_kv_store_delta_route_tx,
+            dm_inbox_predecessor_relay_route_tx,
+            dm_inbox_share_grant_route_tx,
+            dm_inbox_gui_show_route_tx,
+            dm_inbox_revocation_push_route_tx,
+            dm_inbox_data_read_route_tx,
+            dm_inbox_wire_v4_route_tx,
+            dm_inbox_leaf_protocol_route_tx,
+            dm_inbox_leaf_protocol_handle,
+            state.shutdown_started.clone(),
+        )),
+    ));
 
     // Restart-amnesia fix: re-register every persisted task-list/kv-store
     // subscription via the same Agent create/join paths the REST handlers
@@ -2181,32 +2317,39 @@ async fn serve_with_options_inner(
     // network needed) behind an unreachable bootstrap peer's full dial
     // schedule (~70s of "store not found").
     let crdt_rehydrate_state = Arc::clone(&state);
-    bg_tasks.push(spawn_built(move || async move {
-        crdt_subscriptions::rehydrate(crdt_rehydrate_state).await;
-    }));
+    bg_tasks.push((
+        "crdt_rehydrate",
+        spawn_built(move || async move {
+            crdt_subscriptions::rehydrate(crdt_rehydrate_state).await;
+        }),
+    ));
     let join_rekey_state = Arc::clone(&state);
-    bg_tasks.push(spawn_built(move || async move {
-        match join_agent.join_network().await {
-            Ok(()) => {
-                tracing::info!("Network joined");
-                if let Some(sync) = join_rekey_state.owner_sync.as_ref() {
-                    sync.kick();
-                }
-                routes::named_groups::retry_startup_self_leave_catchup(&join_rekey_state).await;
-                if rendezvous_enabled {
-                    if let Err(e) = join_agent.advertise_identity(rendezvous_validity_ms).await {
-                        tracing::warn!("Initial rendezvous advertisement failed: {e}");
-                    } else {
-                        tracing::info!("Rendezvous advertisement published");
+    bg_tasks.push((
+        "join_network",
+        spawn_built(move || async move {
+            match join_agent.join_network().await {
+                Ok(()) => {
+                    tracing::info!("Network joined");
+                    if let Some(sync) = join_rekey_state.owner_sync.as_ref() {
+                        sync.kick();
+                    }
+                    routes::named_groups::retry_startup_self_leave_catchup(&join_rekey_state).await;
+                    if rendezvous_enabled {
+                        if let Err(e) = join_agent.advertise_identity(rendezvous_validity_ms).await
+                        {
+                            tracing::warn!("Initial rendezvous advertisement failed: {e}");
+                        } else {
+                            tracing::info!("Rendezvous advertisement published");
+                        }
                     }
                 }
+                Err(e) => {
+                    tracing::error!("Failed to join network: {e}");
+                }
             }
-            Err(e) => {
-                tracing::error!("Failed to join network: {e}");
-            }
-        }
-        routes::named_groups::retry_treekem_start_catchup(&join_rekey_state);
-    }));
+            routes::named_groups::retry_treekem_start_catchup(&join_rekey_state);
+        }),
+    ));
 
     let self_published_release_manifests = Arc::clone(&state.self_published_release_manifests);
 
@@ -2216,23 +2359,26 @@ async fn serve_with_options_inner(
     // records prevent cleanup. A validated legacy-only handoff can permit it.
     // Never delete recovery material merely to make configured startup succeed.
     let upgrade_record_root = config.data_dir.clone();
-    bg_tasks.push(spawn_built(move || async move {
-        let removed = x0x::history::run_blocking(move || {
-            let exe = x0x::upgrade::apply::current_binary_path().ok()?;
-            let dir = exe.parent()?.to_path_buf();
-            Some(crate::upgrade::journal::sweep_if_no_pending_records(
-                &upgrade_record_root,
-                || x0x::upgrade::sweep_stale_upgrade_artifacts(&dir, Duration::from_secs(3600)),
-            ))
-        })
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0);
-        if removed > 0 {
-            tracing::info!(removed, "Reclaimed stale upgrade artifacts at startup");
-        }
-    }));
+    bg_tasks.push((
+        "sweep_stale_upgrade_artifacts",
+        spawn_built(move || async move {
+            let removed = x0x::history::run_blocking(move || {
+                let exe = x0x::upgrade::apply::current_binary_path().ok()?;
+                let dir = exe.parent()?.to_path_buf();
+                Some(crate::upgrade::journal::sweep_if_no_pending_records(
+                    &upgrade_record_root,
+                    || x0x::upgrade::sweep_stale_upgrade_artifacts(&dir, Duration::from_secs(3600)),
+                ))
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+            if removed > 0 {
+                tracing::info!(removed, "Reclaimed stale upgrade artifacts at startup");
+            }
+        }),
+    ));
 
     if self_update_enabled && config.update.enabled {
         let startup_check_config = config.clone();
@@ -2245,52 +2391,55 @@ async fn serve_with_options_inner(
         let startup_identity_dir = identity_dir.clone();
         #[cfg(unix)]
         let startup_machine_id = *state.agent.machine_id().as_bytes();
-        bg_tasks.push(spawn_built(move || async move {
-            let data_dir = startup_check_config.data_dir.clone();
-            #[cfg(unix)]
-            let staging = match async {
-                let identity_root = match startup_identity_dir {
-                    Some(path) => path,
-                    None => crate::storage::x0x_dir().await?,
-                };
-                Ok::<_, anyhow::Error>(routes::StartupStagingContext {
-                    install: crate::upgrade::apply::current_binary_path()?.canonicalize()?,
-                    identity_root: identity_root.canonicalize()?,
-                    machine_id: startup_machine_id,
-                    #[cfg(test)]
-                    clock: None,
-                    #[cfg(test)]
-                    observed: None,
-                })
-            }
-            .await
-            {
-                Ok(context) => context,
-                Err(error) => {
-                    tracing::warn!(%error, "Startup upgrade staging identity is unavailable");
-                    return;
+        bg_tasks.push((
+            "startup_update_check",
+            spawn_built(move || async move {
+                let data_dir = startup_check_config.data_dir.clone();
+                #[cfg(unix)]
+                let staging = match async {
+                    let identity_root = match startup_identity_dir {
+                        Some(path) => path,
+                        None => crate::storage::x0x_dir().await?,
+                    };
+                    Ok::<_, anyhow::Error>(routes::StartupStagingContext {
+                        install: crate::upgrade::apply::current_binary_path()?.canonicalize()?,
+                        identity_root: identity_root.canonicalize()?,
+                        machine_id: startup_machine_id,
+                        #[cfg(test)]
+                        clock: None,
+                        #[cfg(test)]
+                        observed: None,
+                    })
                 }
-            };
-            if let Err(e) = run_startup_update_check(
-                &startup_check_config,
-                Some(StartupUpdateCheckRuntime {
-                    restart_context: listener_restart_context(
-                        &data_dir,
-                        startup_api_addr,
-                        startup_shutdown,
-                    ),
-                    upgrade_apply_lock: startup_apply_lock,
-                    shutdown_watch: startup_shutdown_watch,
-                    #[cfg(unix)]
-                    staging,
-                    observations: Some(startup_observations),
-                }),
-            )
-            .await
-            {
-                tracing::warn!(error = %e, "Startup update check failed: {e}");
-            }
-        }));
+                .await
+                {
+                    Ok(context) => context,
+                    Err(error) => {
+                        tracing::warn!(%error, "Startup upgrade staging identity is unavailable");
+                        return;
+                    }
+                };
+                if let Err(e) = run_startup_update_check(
+                    &startup_check_config,
+                    Some(StartupUpdateCheckRuntime {
+                        restart_context: listener_restart_context(
+                            &data_dir,
+                            startup_api_addr,
+                            startup_shutdown,
+                        ),
+                        upgrade_apply_lock: startup_apply_lock,
+                        shutdown_watch: startup_shutdown_watch,
+                        #[cfg(unix)]
+                        staging,
+                        observations: Some(startup_observations),
+                    }),
+                )
+                .await
+                {
+                    tracing::warn!(error = %e, "Startup update check failed: {e}");
+                }
+            }),
+        ));
     }
 
     let background_submit = if self_update_enabled
@@ -2315,7 +2464,7 @@ async fn serve_with_options_inner(
             Ok(runtime) => {
                 let (submit, owner) = routes::background_channel(runtime);
                 let _ = state.background_submit.set(submit.clone());
-                bg_tasks.push(tokio::spawn(owner.run()));
+                bg_tasks.push(("upgrade_background_owner", tokio::spawn(owner.run())));
                 Some(submit)
             }
             Err(error) => {
@@ -2330,129 +2479,146 @@ async fn serve_with_options_inner(
     // Gossip-based release subscription (primary update mechanism). This
     // listener can download + install + restart, so it is gated on
     // `self_update_enabled` — embedders never replace the host binary.
-    bg_tasks.extend(routes::BackgroundRuntime::spawn_source(
-        self_update_enabled && config.update.enabled && config.update.gossip_updates,
-        background_submit.clone(),
-        |submit| {
-            let agent_for_gossip = Arc::clone(&state.agent);
-            let self_published_for_gossip = Arc::clone(&self_published_release_manifests);
-            let observations_for_gossip = Arc::clone(&state.upgrade_observations);
-            let gossip_shutdown_watch = state.shutdown_notify.subscribe();
-            async move {
-                run_gossip_update_listener(
-                    agent_for_gossip,
-                    submit,
-                    self_published_for_gossip,
-                    observations_for_gossip,
-                    gossip_shutdown_watch,
-                )
-                .await;
-            }
-        },
-    ));
+    bg_tasks.extend(
+        routes::BackgroundRuntime::spawn_source(
+            self_update_enabled && config.update.enabled && config.update.gossip_updates,
+            background_submit.clone(),
+            |submit| {
+                let agent_for_gossip = Arc::clone(&state.agent);
+                let self_published_for_gossip = Arc::clone(&self_published_release_manifests);
+                let observations_for_gossip = Arc::clone(&state.upgrade_observations);
+                let gossip_shutdown_watch = state.shutdown_notify.subscribe();
+                async move {
+                    run_gossip_update_listener(
+                        agent_for_gossip,
+                        submit,
+                        self_published_for_gossip,
+                        observations_for_gossip,
+                        gossip_shutdown_watch,
+                    )
+                    .await;
+                }
+            },
+        )
+        .into_iter()
+        .map(|h| ("gossip_update_listener", h)),
+    );
 
     if self_update_enabled && config.update.enabled {
         let agent_for_broadcast = Arc::clone(&state.agent);
         let update_config = config.update.clone();
         let data_dir_for_broadcast = config.data_dir.clone();
         let self_published_for_broadcast = Arc::clone(&self_published_release_manifests);
-        bg_tasks.push(spawn_built(move || async move {
-            broadcast_current_manifest(
-                &agent_for_broadcast,
-                &update_config.repo,
-                update_config.include_prereleases,
-                &data_dir_for_broadcast,
-                self_published_for_broadcast,
-            )
-            .await;
-        }));
-    }
-
-    bg_tasks.extend(routes::BackgroundRuntime::spawn_source(
-        self_update_enabled
-            && config.update.enabled
-            && config.update.fallback_check_interval_minutes > 0,
-        background_submit,
-        |submit| {
-            let update_config = config.update.clone();
-            let agent_for_poll = Arc::clone(&state.agent);
-            let self_published_for_poll = Arc::clone(&self_published_release_manifests);
-            let observations_for_poll = Arc::clone(&state.upgrade_observations);
-            let poll_shutdown_watch = state.shutdown_notify.subscribe();
-            async move {
-                run_fallback_github_poll(
-                    agent_for_poll,
-                    update_config,
-                    submit,
-                    self_published_for_poll,
-                    observations_for_poll,
-                    poll_shutdown_watch,
+        bg_tasks.push((
+            "broadcast_current_manifest",
+            spawn_built(move || async move {
+                broadcast_current_manifest(
+                    &agent_for_broadcast,
+                    &update_config.repo,
+                    update_config.include_prereleases,
+                    &data_dir_for_broadcast,
+                    self_published_for_broadcast,
                 )
                 .await;
-            }
-        },
-    ));
+            }),
+        ));
+    }
+
+    bg_tasks.extend(
+        routes::BackgroundRuntime::spawn_source(
+            self_update_enabled
+                && config.update.enabled
+                && config.update.fallback_check_interval_minutes > 0,
+            background_submit,
+            |submit| {
+                let update_config = config.update.clone();
+                let agent_for_poll = Arc::clone(&state.agent);
+                let self_published_for_poll = Arc::clone(&self_published_release_manifests);
+                let observations_for_poll = Arc::clone(&state.upgrade_observations);
+                let poll_shutdown_watch = state.shutdown_notify.subscribe();
+                async move {
+                    run_fallback_github_poll(
+                        agent_for_poll,
+                        update_config,
+                        submit,
+                        self_published_for_poll,
+                        observations_for_poll,
+                        poll_shutdown_watch,
+                    )
+                    .await;
+                }
+            },
+        )
+        .into_iter()
+        .map(|h| ("fallback_github_poll", h)),
+    );
 
     if config.rendezvous_enabled && config.rendezvous_validity_ms > 0 {
         let rendezvous_agent = Arc::clone(&state.agent);
         let validity_ms = config.rendezvous_validity_ms;
         let mut shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
-            let interval_secs = (validity_ms / 2).max(60_000) / 1000;
-            let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = ticker.tick() => {}
+        bg_tasks.push((
+            "rendezvous_readvertise",
+            spawn_built(move || async move {
+                let interval_secs = (validity_ms / 2).max(60_000) / 1000;
+                let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    if let Err(e) = rendezvous_agent.advertise_identity(validity_ms).await {
+                        tracing::warn!("Periodic rendezvous re-advertisement failed: {e}");
+                    } else {
+                        tracing::debug!("Rendezvous re-advertisement published");
+                    }
                 }
-                if let Err(e) = rendezvous_agent.advertise_identity(validity_ms).await {
-                    tracing::warn!("Periodic rendezvous re-advertisement failed: {e}");
-                } else {
-                    tracing::debug!("Rendezvous re-advertisement published");
-                }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let diag_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(60));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = ticker.tick() => {}
+        bg_tasks.push((
+            "connectivity_diag",
+            spawn_built(move || async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(60));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    let Some(network) = diag_state.agent.network() else {
+                        continue;
+                    };
+                    let Some(ns) = network.node_status().await else {
+                        continue;
+                    };
+                    tracing::info!(
+                        target: "x0x::diag::connectivity",
+                        nat_type = ?ns.nat_type,
+                        can_receive_direct = ?ns.can_receive_direct,
+                        has_global_address = ns.has_global_address,
+                        external_addrs = ns.external_addrs.len(),
+                        port_mapping_active = ns.port_mapping_active,
+                        port_mapping_addr = ?ns.port_mapping_addr,
+                        mdns_browsing = ns.mdns_browsing,
+                        mdns_advertising = ns.mdns_advertising,
+                        mdns_discovered = ns.mdns_discovered_peers,
+                        connected_peers = ns.connected_peers,
+                        direct_connections = ns.direct_connections,
+                        relayed_connections = ns.relayed_connections,
+                        hole_punch_success_rate = ns.hole_punch_success_rate,
+                        avg_rtt_ms = ns.avg_rtt.as_millis() as u64,
+                        uptime_s = ns.uptime.as_secs(),
+                        "connectivity snapshot"
+                    );
                 }
-                let Some(network) = diag_state.agent.network() else {
-                    continue;
-                };
-                let Some(ns) = network.node_status().await else {
-                    continue;
-                };
-                tracing::info!(
-                    target: "x0x::diag::connectivity",
-                    nat_type = ?ns.nat_type,
-                    can_receive_direct = ?ns.can_receive_direct,
-                    has_global_address = ns.has_global_address,
-                    external_addrs = ns.external_addrs.len(),
-                    port_mapping_active = ns.port_mapping_active,
-                    port_mapping_addr = ?ns.port_mapping_addr,
-                    mdns_browsing = ns.mdns_browsing,
-                    mdns_advertising = ns.mdns_advertising,
-                    mdns_discovered = ns.mdns_discovered_peers,
-                    connected_peers = ns.connected_peers,
-                    direct_connections = ns.direct_connections,
-                    relayed_connections = ns.relayed_connections,
-                    hole_punch_success_rate = ns.hole_punch_success_rate,
-                    avg_rtt_ms = ns.avg_rtt.as_millis() as u64,
-                    uptime_s = ns.uptime.as_secs(),
-                    "connectivity snapshot"
-                );
-            }
-        }));
+            }),
+        ));
     }
 
     {
@@ -2471,7 +2637,9 @@ async fn serve_with_options_inner(
         );
         let promote_state = Arc::clone(&state);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
+        bg_tasks.push((
+            "public_auto_promote",
+            spawn_built(move || async move {
             for _ in 0..60 {
                 if let Some(pubsub) = promote_state.agent.pubsub() {
                     pubsub.set_auto_promote_state(auto_promote_enabled, false);
@@ -2579,73 +2747,88 @@ async fn serve_with_options_inner(
                     x0x::gossip::AutoPromoteTransition::None => {}
                 }
             }
-        }));
+        }),
+        ));
     }
 
     {
         let file_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            if let Err(e) = crate::w3h_inline::fs::create_dir_all(&file_state.transfers_dir).await {
-                tracing::error!("Failed to create transfers dir: {e}");
-            }
-            let mut rx = file_state.agent.subscribe_direct();
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = file_state.shutdown_started.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(msg) = msg else { break };
-                let Some((sender, file_msg)) = routes::decode_file_message(&msg) else {
-                    continue;
-                };
-                handle_file_message(&file_state, sender, file_msg).await;
-            }
-        }));
+        bg_tasks.push((
+            "file_transfer_listener",
+            spawn_built(move || async move {
+                if let Err(e) =
+                    crate::w3h_inline::fs::create_dir_all(&file_state.transfers_dir).await
+                {
+                    tracing::error!("Failed to create transfers dir: {e}");
+                }
+                let mut rx = file_state.agent.subscribe_direct();
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = file_state.shutdown_started.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    let Some((sender, file_msg)) = routes::decode_file_message(&msg) else {
+                        continue;
+                    };
+                    handle_file_message(&file_state, sender, file_msg).await;
+                }
+            }),
+        ));
     }
 
-    bg_tasks.push(tokio::spawn(routes::calls::run_call_listener(Arc::clone(
-        &state,
-    ))));
-    bg_tasks.push(tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(
-        &state,
-    ))));
+    bg_tasks.push((
+        "call_listener",
+        tokio::spawn(routes::calls::run_call_listener(Arc::clone(&state))),
+    ));
+    bg_tasks.push((
+        "call_sweeper",
+        tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(&state))),
+    ));
 
-    bg_tasks.push(tokio::spawn(run_join_result_listener(
-        Arc::clone(&state),
-        state.agent.subscribe_direct(),
-    )));
+    bg_tasks.push((
+        "join_result_listener",
+        tokio::spawn(run_join_result_listener(
+            Arc::clone(&state),
+            state.agent.subscribe_direct(),
+        )),
+    ));
 
-    bg_tasks.push(tokio::spawn(report::run_received_report_listener(
-        Arc::clone(&state),
-    )));
+    bg_tasks.push((
+        "received_report_listener",
+        tokio::spawn(report::run_received_report_listener(Arc::clone(&state))),
+    ));
 
     {
         let welcome_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut rx = welcome_state.agent.subscribe_direct();
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = welcome_state.shutdown_started.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(msg) = msg else { break };
-                let Some((sender, welcome_msg)) =
-                    routes::named_groups::decode_welcome_blob_message(&msg)
-                else {
-                    continue;
-                };
-                tracing::debug!(
-                    target: "treekem.trace",
-                    stage = "direct_classified_welcome_blob",
-                    sender = %hex::encode(msg.sender.as_bytes()),
-                    len = msg.payload.len(),
-                    verified = msg.verified,
-                );
-                dispatch_welcome_blob_message(&welcome_state, sender, welcome_msg).await;
-            }
-        }));
+        bg_tasks.push((
+            "welcome_blob_listener",
+            spawn_built(move || async move {
+                let mut rx = welcome_state.agent.subscribe_direct();
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = welcome_state.shutdown_started.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    let Some((sender, welcome_msg)) =
+                        routes::named_groups::decode_welcome_blob_message(&msg)
+                    else {
+                        continue;
+                    };
+                    tracing::debug!(
+                        target: "treekem.trace",
+                        stage = "direct_classified_welcome_blob",
+                        sender = %hex::encode(msg.sender.as_bytes()),
+                        len = msg.payload.len(),
+                        verified = msg.verified,
+                    );
+                    dispatch_welcome_blob_message(&welcome_state, sender, welcome_msg).await;
+                }
+            }),
+        ));
     }
 
     // Large named-group controls use a reference and an exact-byte pull.
@@ -2653,119 +2836,132 @@ async fn serve_with_options_inner(
     // stay free to receive their fetches and chunks.
     {
         let control_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut rx = control_state.agent.subscribe_direct();
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = control_state.shutdown_started.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(msg) = msg else { break };
-                let Ok(control_msg) = crate::wire_compat::decode_json::<ControlBlobMessage>(
-                    "ControlBlobMessage",
-                    "control_blob_",
-                    &msg.payload,
-                ) else {
-                    continue;
-                };
-                handle_control_blob_message(
-                    &control_state,
-                    &msg.sender,
-                    &msg.machine_id,
-                    msg.verified,
-                    control_msg,
-                )
-                .await;
-            }
-        }));
+        bg_tasks.push((
+            "control_blob_listener",
+            spawn_built(move || async move {
+                let mut rx = control_state.agent.subscribe_direct();
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = control_state.shutdown_started.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    let Ok(control_msg) = crate::wire_compat::decode_json::<ControlBlobMessage>(
+                        "ControlBlobMessage",
+                        "control_blob_",
+                        &msg.payload,
+                    ) else {
+                        continue;
+                    };
+                    handle_control_blob_message(
+                        &control_state,
+                        &msg.sender,
+                        &msg.machine_id,
+                        msg.verified,
+                        control_msg,
+                    )
+                    .await;
+                }
+            }),
+        ));
     }
 
     {
         let catchup_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut rx = catchup_state.agent.subscribe_direct();
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = catchup_state.shutdown_started.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(msg) = msg else { break };
-                if !routes::named_groups::dispatch_treekem_catchup_message(
-                    &catchup_state,
-                    &msg.sender,
-                    &msg.machine_id,
-                    msg.verified,
-                    &msg.payload,
-                )
-                .await
-                {
-                    break;
+        bg_tasks.push((
+            "treekem_catchup_listener",
+            spawn_built(move || async move {
+                let mut rx = catchup_state.agent.subscribe_direct();
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = catchup_state.shutdown_started.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    if !routes::named_groups::dispatch_treekem_catchup_message(
+                        &catchup_state,
+                        &msg.sender,
+                        &msg.machine_id,
+                        msg.verified,
+                        &msg.payload,
+                    )
+                    .await
+                    {
+                        break;
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let bootstrap_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut rx = bootstrap_state.agent.subscribe_direct();
-            loop {
-                let msg = tokio::select! {
-                    biased;
-                    () = bootstrap_state.shutdown_started.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(msg) = msg else { break };
-                let Ok(bootstrap) = serde_json::from_slice::<PublicGroupBootstrap>(&msg.payload)
-                else {
-                    continue;
-                };
-                // Installing a group persists state and spawns listener tasks,
-                // so require the transport-verified AgentId→MachineId binding
-                // before the consent gate consults contact trust for `sender`.
-                if !msg.verified {
-                    tracing::warn!(
+        bg_tasks.push((
+            "public_group_bootstrap_listener",
+            spawn_built(move || async move {
+                let mut rx = bootstrap_state.agent.subscribe_direct();
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = bootstrap_state.shutdown_started.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(msg) = msg else { break };
+                    let Ok(bootstrap) =
+                        serde_json::from_slice::<PublicGroupBootstrap>(&msg.payload)
+                    else {
+                        continue;
+                    };
+                    // Installing a group persists state and spawns listener tasks,
+                    // so require the transport-verified AgentId→MachineId binding
+                    // before the consent gate consults contact trust for `sender`.
+                    if !msg.verified {
+                        tracing::warn!(
+                            sender = %hex::encode(msg.sender.as_bytes()),
+                            "dropping signed-public group bootstrap from unverified direct sender"
+                        );
+                        continue;
+                    }
+                    tracing::debug!(
                         sender = %hex::encode(msg.sender.as_bytes()),
-                        "dropping signed-public group bootstrap from unverified direct sender"
+                        len = msg.payload.len(),
+                        verified = msg.verified,
+                        "direct classified signed-public group bootstrap"
                     );
-                    continue;
-                }
-                tracing::debug!(
-                    sender = %hex::encode(msg.sender.as_bytes()),
-                    len = msg.payload.len(),
-                    verified = msg.verified,
-                    "direct classified signed-public group bootstrap"
-                );
-                let apply_state = Arc::clone(&bootstrap_state);
-                let sender = msg.sender;
-                let machine_id = msg.machine_id;
-                let admitted = bootstrap_state
-                    .run_shielded(Box::pin(async move {
-                        let _ = admit_public_group_bootstrap(
-                            &apply_state,
-                            sender,
-                            Some(machine_id),
-                            bootstrap,
-                        )
+                    let apply_state = Arc::clone(&bootstrap_state);
+                    let sender = msg.sender;
+                    let machine_id = msg.machine_id;
+                    let admitted = bootstrap_state
+                        .run_shielded(Box::pin(async move {
+                            let _ = admit_public_group_bootstrap(
+                                &apply_state,
+                                sender,
+                                Some(machine_id),
+                                bootstrap,
+                            )
+                            .await;
+                        }))
                         .await;
-                    }))
-                    .await;
-                if admitted.is_none() {
-                    break;
+                    if admitted.is_none() {
+                        break;
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     // Install startup self-leave gates before this listener can schedule a
     // rekey. `startup_self_leave_rekey` clears the hold after the gates exist.
     routes::named_groups::self_leave_startup_hold_for_gate_install(&state);
-    bg_tasks.push(tokio::spawn(run_direct_metadata_listener(
-        Arc::clone(&state),
-        state.agent.subscribe_direct(),
-    )));
+    bg_tasks.push((
+        "direct_metadata_listener",
+        tokio::spawn(run_direct_metadata_listener(
+            Arc::clone(&state),
+            state.agent.subscribe_direct(),
+        )),
+    ));
 
     // ADR 0014 / ADR 0016: a self-leave that landed while this daemon was
     // offline still has the leaver's ratchet leaf. The lowest active admin
@@ -2775,233 +2971,270 @@ async fn serve_with_options_inner(
     // journal commit and the publish.
     {
         let rekey_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let shielded = Arc::clone(&rekey_state);
-            let _ = rekey_state
-                .run_shielded(async move {
-                    routes::named_groups::startup_self_leave_rekey(&shielded).await;
-                })
-                .await;
-        }));
+        bg_tasks.push((
+            "startup_self_leave_rekey",
+            spawn_built(move || async move {
+                let shielded = Arc::clone(&rekey_state);
+                let _ = rekey_state
+                    .run_shielded(async move {
+                        routes::named_groups::startup_self_leave_rekey(&shielded).await;
+                    })
+                    .await;
+            }),
+        ));
     }
 
-    bg_tasks.push(tokio::spawn(
-        routes::named_groups::run_treekem_start_catchup(Arc::clone(&state)),
+    bg_tasks.push((
+        "treekem_start_catchup",
+        tokio::spawn(routes::named_groups::run_treekem_start_catchup(Arc::clone(
+            &state,
+        ))),
     ));
-    bg_tasks.push(tokio::spawn(
-        routes::named_groups::run_treekem_reconnect_catchup(Arc::clone(&state)),
+    bg_tasks.push((
+        "treekem_reconnect_catchup",
+        tokio::spawn(routes::named_groups::run_treekem_reconnect_catchup(
+            Arc::clone(&state),
+        )),
     ));
 
     {
         let republish_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            routes::named_groups::republish_outstanding_keyless_seats(&republish_state).await;
-        }));
+        bg_tasks.push((
+            "republish_outstanding_keyless_seats",
+            spawn_built(move || async move {
+                routes::named_groups::republish_outstanding_keyless_seats(&republish_state).await;
+            }),
+        ));
     }
 
     // #2135: the removal-binding gate reads the sticky record, so it is
     // loaded before the workers that seal removals start.
-    bg_tasks.push(sticky_capabilities::start(&state).await);
-    bg_tasks.push(tokio::spawn(
-        routes::named_groups::run_revocation_eviction_worker(Arc::clone(&state)),
+    bg_tasks.push((
+        "sticky_capabilities",
+        sticky_capabilities::start(&state).await,
+    ));
+    bg_tasks.push((
+        "revocation_eviction_worker",
+        tokio::spawn(routes::named_groups::run_revocation_eviction_worker(
+            Arc::clone(&state),
+        )),
     ));
 
-    bg_tasks.push(tokio::spawn(
-        routes::named_groups::run_group_recovery_worker(Arc::clone(&state)),
+    bg_tasks.push((
+        "group_recovery_worker",
+        tokio::spawn(routes::named_groups::run_group_recovery_worker(Arc::clone(
+            &state,
+        ))),
     ));
 
     {
         let public_dm_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = public_dm_state.shutdown_started.cancelled() => break,
-                    typed = group_public_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let Some(payload) = typed.payload.strip_prefix(GROUP_PUBLIC_MESSAGE_DM_PREFIX)
-                else {
-                    continue;
-                };
+        bg_tasks.push((
+            "group_public_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = public_dm_state.shutdown_started.cancelled() => break,
+                        typed = group_public_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let Some(payload) = typed.payload.strip_prefix(GROUP_PUBLIC_MESSAGE_DM_PREFIX)
+                    else {
+                        continue;
+                    };
 
-                let Ok(msg) = crate::wire_compat::decode_group_public_message_wire(payload) else {
+                    let Ok(msg) = crate::wire_compat::decode_group_public_message_wire(payload)
+                    else {
+                        tracing::debug!(
+                            sender = %hex::encode(typed.sender.as_bytes()),
+                            "typed group-public DM payload was not a GroupPublicMessage"
+                        );
+                        continue;
+                    };
+                    let group_id = msg.group_id.clone();
+                    if !typed.verified {
+                        reject_unverified_direct_public_message(
+                            &public_dm_state.groups_diagnostics,
+                            &group_id,
+                            &hex::encode(typed.sender.as_bytes()),
+                        );
+                        continue;
+                    }
                     tracing::debug!(
+                        group_id = %group_id,
                         sender = %hex::encode(typed.sender.as_bytes()),
-                        "typed group-public DM payload was not a GroupPublicMessage"
+                        "direct-delivered public group message received"
                     );
-                    continue;
-                };
-                let group_id = msg.group_id.clone();
-                if !typed.verified {
-                    reject_unverified_direct_public_message(
-                        &public_dm_state.groups_diagnostics,
-                        &group_id,
-                        &hex::encode(typed.sender.as_bytes()),
-                    );
-                    continue;
+                    ingest_public_message(&public_dm_state, msg, &group_id).await;
                 }
-                tracing::debug!(
-                    group_id = %group_id,
-                    sender = %hex::encode(typed.sender.as_bytes()),
-                    "direct-delivered public group message received"
-                );
-                ingest_public_message(&public_dm_state, msg, &group_id).await;
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let relay_state = Arc::clone(&state);
         let local_agent_hex = hex::encode(relay_state.agent.agent_id().as_bytes());
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = relay_state.shutdown_started.cancelled() => break,
-                    typed = predecessor_relay_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let apply_state = Arc::clone(&relay_state);
-                let local_agent_hex = local_agent_hex.clone();
-                let handled = relay_state
-                    .run_shielded(Box::pin(async move {
-                        handle_predecessor_relay_typed_payload(
-                            &apply_state,
-                            &local_agent_hex,
-                            typed,
-                        )
+        bg_tasks.push((
+            "predecessor_relay_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = relay_state.shutdown_started.cancelled() => break,
+                        typed = predecessor_relay_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let apply_state = Arc::clone(&relay_state);
+                    let local_agent_hex = local_agent_hex.clone();
+                    let handled = relay_state
+                        .run_shielded(Box::pin(async move {
+                            handle_predecessor_relay_typed_payload(
+                                &apply_state,
+                                &local_agent_hex,
+                                typed,
+                            )
+                            .await;
+                        }))
                         .await;
-                    }))
-                    .await;
-                if handled.is_none() {
-                    break;
+                    if handled.is_none() {
+                        break;
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let kv_delta_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = kv_delta_state.shutdown_started.cancelled() => break,
-                    typed = kv_store_delta_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                if !typed.verified {
-                    continue;
+        bg_tasks.push((
+            "kv_store_delta_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = kv_delta_state.shutdown_started.cancelled() => break,
+                        typed = kv_store_delta_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    if !typed.verified {
+                        continue;
+                    }
+                    let Some(payload) = typed.payload.strip_prefix(KV_STORE_DELTA_DM_PREFIX) else {
+                        continue;
+                    };
+                    // #1041: the payload is BINCODE (a serde_json payload
+                    // cannot carry the delta's PeerId-keyed maps). A JSON
+                    // payload from an r1 sender is still accepted — the r1
+                    // shape serialized only when it had no non-string keys.
+                    let delta_msg = bincode::deserialize::<KvStoreDirectDelta>(payload)
+                        .or_else(|_| serde_json::from_slice::<KvStoreDirectDelta>(payload));
+                    let Ok(delta_msg) = delta_msg else {
+                        tracing::debug!(
+                            sender = %hex::encode(typed.sender.as_bytes()),
+                            "typed kv-store DM payload was not a KvStoreDirectDelta"
+                        );
+                        continue;
+                    };
+                    let apply_state = Arc::clone(&kv_delta_state);
+                    let sender = typed.sender;
+                    let applied = kv_delta_state
+                        .run_shielded(Box::pin(async move {
+                            apply_direct_kv_store_delta(&apply_state, sender, delta_msg).await;
+                        }))
+                        .await;
+                    if applied.is_none() {
+                        break;
+                    }
                 }
-                let Some(payload) = typed.payload.strip_prefix(KV_STORE_DELTA_DM_PREFIX) else {
-                    continue;
-                };
-                // #1041: the payload is BINCODE (a serde_json payload
-                // cannot carry the delta's PeerId-keyed maps). A JSON
-                // payload from an r1 sender is still accepted — the r1
-                // shape serialized only when it had no non-string keys.
-                let delta_msg = bincode::deserialize::<KvStoreDirectDelta>(payload)
-                    .or_else(|_| serde_json::from_slice::<KvStoreDirectDelta>(payload));
-                let Ok(delta_msg) = delta_msg else {
-                    tracing::debug!(
-                        sender = %hex::encode(typed.sender.as_bytes()),
-                        "typed kv-store DM payload was not a KvStoreDirectDelta"
-                    );
-                    continue;
-                };
-                let apply_state = Arc::clone(&kv_delta_state);
-                let sender = typed.sender;
-                let applied = kv_delta_state
-                    .run_shielded(Box::pin(async move {
-                        apply_direct_kv_store_delta(&apply_state, sender, delta_msg).await;
-                    }))
-                    .await;
-                if applied.is_none() {
-                    break;
-                }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let relay_step_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut shutdown_rx = relay_step_state.shutdown_notify.subscribe();
-            loop {
-                if *shutdown_rx.borrow() || relay_step_state.shutdown_started.is_cancelled() {
-                    break;
-                }
-                let now_ms = now_millis_u64();
-                let next_deadline_ms = {
-                    let outbox = relay_step_state.predecessor_relay_outbox.read().await;
-                    outbox
-                        .values()
-                        .flatten()
-                        .filter(|o| o.completed_at_ms.is_none())
-                        .map(|o| o.next_retry_at_ms)
-                        .min()
-                };
-                let sleep_dur = match next_deadline_ms {
-                    Some(deadline) if deadline > now_ms => {
-                        std::time::Duration::from_millis((deadline - now_ms).min(30_000))
+        bg_tasks.push((
+            "causal_relay_outbox",
+            spawn_built(move || async move {
+                let mut shutdown_rx = relay_step_state.shutdown_notify.subscribe();
+                loop {
+                    if *shutdown_rx.borrow() || relay_step_state.shutdown_started.is_cancelled() {
+                        break;
                     }
-                    _ => std::time::Duration::from_millis(500),
-                };
-                tokio::select! {
-                    biased;
-                    () = relay_step_state.shutdown_started.cancelled() => break,
-                    _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(sleep_dur) => {
-                        causal_relay_step(&relay_step_state).await;
+                    let now_ms = now_millis_u64();
+                    let next_deadline_ms = {
+                        let outbox = relay_step_state.predecessor_relay_outbox.read().await;
+                        outbox
+                            .values()
+                            .flatten()
+                            .filter(|o| o.completed_at_ms.is_none())
+                            .map(|o| o.next_retry_at_ms)
+                            .min()
+                    };
+                    let sleep_dur = match next_deadline_ms {
+                        Some(deadline) if deadline > now_ms => {
+                            std::time::Duration::from_millis((deadline - now_ms).min(30_000))
+                        }
+                        _ => std::time::Duration::from_millis(500),
+                    };
+                    tokio::select! {
+                        biased;
+                        () = relay_step_state.shutdown_started.cancelled() => break,
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(sleep_dur) => {
+                            causal_relay_step(&relay_step_state).await;
+                        }
                     }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let offer_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut shutdown_rx = offer_state.shutdown_notify.subscribe();
-            let mut adverts = offer_state
-                .agent
-                .capability_store()
-                .subscribe_obligation_adverts();
-            loop {
-                if *shutdown_rx.borrow() || offer_state.shutdown_started.is_cancelled() {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    () = offer_state.shutdown_started.cancelled() => break,
-                    _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        requester_offer_step(&offer_state).await;
+        bg_tasks.push((
+            "requester_offer_outbox",
+            spawn_built(move || async move {
+                let mut shutdown_rx = offer_state.shutdown_notify.subscribe();
+                let mut adverts = offer_state
+                    .agent
+                    .capability_store()
+                    .subscribe_obligation_adverts();
+                loop {
+                    if *shutdown_rx.borrow() || offer_state.shutdown_started.is_cancelled() {
+                        break;
                     }
-                    advert = adverts.recv() => match advert {
-                        Ok(authority) => {
-                            if crate::server::routes::named_groups::nudge_requester_offers_for(&offer_state, &authority).await {
-                                requester_offer_step(&offer_state).await;
-                            }
+                    tokio::select! {
+                        biased;
+                        () = offer_state.shutdown_started.cancelled() => break,
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            requester_offer_step(&offer_state).await;
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            adverts = offer_state
-                                .agent
-                                .capability_store()
-                                .subscribe_obligation_adverts();
-                            tokio::select! {
-                                biased;
-                                () = offer_state.shutdown_started.cancelled() => break,
-                                _ = shutdown_rx.changed() => break,
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        advert = adverts.recv() => match advert {
+                            Ok(authority) => {
+                                if crate::server::routes::named_groups::nudge_requester_offers_for(&offer_state, &authority).await {
+                                    requester_offer_step(&offer_state).await;
+                                }
                             }
-                        }
-                    },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                adverts = offer_state
+                                    .agent
+                                    .capability_store()
+                                    .subscribe_obligation_adverts();
+                                tokio::select! {
+                                    biased;
+                                    () = offer_state.shutdown_started.cancelled() => break,
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                }
+                            }
+                        },
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
@@ -3015,77 +3248,86 @@ async fn serve_with_options_inner(
         let mut orphan_acks = acks.subscribe_orphan_acks();
         let ack_tx = wake_tx.clone();
         let orphan_shutdown = state.shutdown_started.clone();
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let recv = tokio::select! {
-                    biased;
-                    () = orphan_shutdown.cancelled() => break,
-                    recv = orphan_acks.recv() => recv,
-                };
-                match recv {
-                    Ok(ack) => {
-                        if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        }));
-        let mut adverts = state.agent.capability_store().subscribe_durable_adverts();
-        let advert_tx = wake_tx.clone();
-        let advert_shutdown = state.shutdown_started.clone();
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let recv = tokio::select! {
-                    biased;
-                    () = advert_shutdown.cancelled() => break,
-                    recv = adverts.recv() => recv,
-                };
-                match recv {
-                    Ok(recipient) => {
-                        if advert_tx
-                            .send(DirectSendWake::Advert(recipient))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => break,
-                }
-            }
-        }));
-        if let Some(network) = state.agent.network() {
-            let mut net_events = network.subscribe();
-            let peer_tx = wake_tx.clone();
-            let peer_shutdown = state.shutdown_started.clone();
-            bg_tasks.push(spawn_built(move || async move {
+        bg_tasks.push((
+            "direct_send_orphan_acks",
+            spawn_built(move || async move {
                 loop {
                     let recv = tokio::select! {
                         biased;
-                        () = peer_shutdown.cancelled() => break,
-                        recv = net_events.recv() => recv,
+                        () = orphan_shutdown.cancelled() => break,
+                        recv = orphan_acks.recv() => recv,
                     };
                     match recv {
-                        Ok(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
-                            if peer_tx
-                                .send(DirectSendWake::PeerConnected(x0x::identity::MachineId(
-                                    peer_id,
-                                )))
+                        Ok(ack) => {
+                            if ack_tx.send(DirectSendWake::LateAck(ack)).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+            }),
+        ));
+        let mut adverts = state.agent.capability_store().subscribe_durable_adverts();
+        let advert_tx = wake_tx.clone();
+        let advert_shutdown = state.shutdown_started.clone();
+        bg_tasks.push((
+            "direct_send_adverts",
+            spawn_built(move || async move {
+                loop {
+                    let recv = tokio::select! {
+                        biased;
+                        () = advert_shutdown.cancelled() => break,
+                        recv = adverts.recv() => recv,
+                    };
+                    match recv {
+                        Ok(recipient) => {
+                            if advert_tx
+                                .send(DirectSendWake::Advert(recipient))
                                 .await
                                 .is_err()
                             {
                                 break;
                             }
                         }
-                        Ok(_) | Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Lagged(_)) => {}
                         Err(RecvError::Closed) => break,
                     }
                 }
-            }));
+            }),
+        ));
+        if let Some(network) = state.agent.network() {
+            let mut net_events = network.subscribe();
+            let peer_tx = wake_tx.clone();
+            let peer_shutdown = state.shutdown_started.clone();
+            bg_tasks.push((
+                "direct_send_peer_events",
+                spawn_built(move || async move {
+                    loop {
+                        let recv = tokio::select! {
+                            biased;
+                            () = peer_shutdown.cancelled() => break,
+                            recv = net_events.recv() => recv,
+                        };
+                        match recv {
+                            Ok(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
+                                if peer_tx
+                                    .send(DirectSendWake::PeerConnected(x0x::identity::MachineId(
+                                        peer_id,
+                                    )))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Ok(_) | Err(RecvError::Lagged(_)) => {}
+                            Err(RecvError::Closed) => break,
+                        }
+                    }
+                }),
+            ));
         } else {
             tracing::debug!(
                 "direct-send worker: network unavailable, PeerConnected wakes disabled"
@@ -3095,29 +3337,34 @@ async fn serve_with_options_inner(
             Ok(mut presence_events) => {
                 let presence_tx = wake_tx.clone();
                 let presence_shutdown = state.shutdown_started.clone();
-                bg_tasks.push(spawn_built(move || async move {
-                    loop {
-                        let recv = tokio::select! {
-                            biased;
-                            () = presence_shutdown.cancelled() => break,
-                            recv = presence_events.recv() => recv,
-                        };
-                        match recv {
-                            Ok(x0x::presence::PresenceEvent::AgentOnline { agent_id, .. }) => {
-                                if presence_tx
-                                    .send(DirectSendWake::AgentOnline(agent_id))
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                bg_tasks.push((
+                    "direct_send_presence_events",
+                    spawn_built(move || async move {
+                        loop {
+                            let recv = tokio::select! {
+                                biased;
+                                () = presence_shutdown.cancelled() => break,
+                                recv = presence_events.recv() => recv,
+                            };
+                            match recv {
+                                Ok(x0x::presence::PresenceEvent::AgentOnline {
+                                    agent_id, ..
+                                }) => {
+                                    if presence_tx
+                                        .send(DirectSendWake::AgentOnline(agent_id))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
+                                Ok(x0x::presence::PresenceEvent::AgentOffline { .. })
+                                | Err(RecvError::Lagged(_)) => {}
+                                Err(RecvError::Closed) => break,
                             }
-                            Ok(x0x::presence::PresenceEvent::AgentOffline { .. })
-                            | Err(RecvError::Lagged(_)) => {}
-                            Err(RecvError::Closed) => break,
                         }
-                    }
-                }));
+                    }),
+                ));
             }
             Err(error) => {
                 tracing::debug!(
@@ -3128,118 +3375,137 @@ async fn serve_with_options_inner(
         }
         drop(wake_tx);
         let send_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut shutdown_rx = send_state.shutdown_notify.subscribe();
-            let worker_shutdown = send_state.shutdown_started.clone();
-            let transport = AgentDirectSendTransport(send_state.as_ref());
-            let ledger = |request_id: &[u8; 16]| LedgerReceipt::of(&acks, request_id);
-            run_direct_send_worker(
-                &send_state.direct_send_outbox,
-                &ledger,
-                &transport,
-                &DirectSendNow::current,
-                wake_rx,
-                async move {
-                    if *shutdown_rx.borrow() || worker_shutdown.is_cancelled() {
-                        return;
-                    }
-                    tokio::select! {
-                        biased;
-                        () = worker_shutdown.cancelled() => {}
-                        _ = shutdown_rx.changed() => {}
-                    }
-                },
-            )
-            .await;
-        }));
+        bg_tasks.push((
+            "direct_send_worker",
+            spawn_built(move || async move {
+                let mut shutdown_rx = send_state.shutdown_notify.subscribe();
+                let worker_shutdown = send_state.shutdown_started.clone();
+                let transport = AgentDirectSendTransport(send_state.as_ref());
+                let ledger = |request_id: &[u8; 16]| LedgerReceipt::of(&acks, request_id);
+                run_direct_send_worker(
+                    &send_state.direct_send_outbox,
+                    &ledger,
+                    &transport,
+                    &DirectSendNow::current,
+                    wake_rx,
+                    async move {
+                        if *shutdown_rx.borrow() || worker_shutdown.is_cancelled() {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = worker_shutdown.cancelled() => {}
+                            _ = shutdown_rx.changed() => {}
+                        }
+                    },
+                )
+                .await;
+            }),
+        ));
     }
 
     {
         let bootstrap_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = bootstrap_state.shutdown_started.cancelled() => break,
-                    typed = public_group_bootstrap_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let apply_state = Arc::clone(&bootstrap_state);
-                let admitted = bootstrap_state
-                    .run_shielded(Box::pin(async move {
-                        handle_public_group_bootstrap_typed_payload(&apply_state, typed).await;
-                    }))
-                    .await;
-                if admitted.is_none() {
-                    break;
+        bg_tasks.push((
+            "public_group_bootstrap_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = bootstrap_state.shutdown_started.cancelled() => break,
+                        typed = public_group_bootstrap_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let apply_state = Arc::clone(&bootstrap_state);
+                    let admitted = bootstrap_state
+                        .run_shielded(Box::pin(async move {
+                            handle_public_group_bootstrap_typed_payload(&apply_state, typed).await;
+                        }))
+                        .await;
+                    if admitted.is_none() {
+                        break;
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let grant_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = grant_state.shutdown_started.cancelled() => break,
-                    typed = share_grant_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let _ = dispatch_share_grant_typed(&grant_state, typed).await;
-            }
-        }));
+        bg_tasks.push((
+            "share_grant_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = grant_state.shutdown_started.cancelled() => break,
+                        typed = share_grant_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let _ = dispatch_share_grant_typed(&grant_state, typed).await;
+                }
+            }),
+        ));
     }
 
     {
         let push_agent = Arc::clone(&agent);
         let push_shutdown = state.shutdown_started.clone();
-        bg_tasks.push(spawn_built(move || async move {
-            let limiter = tokio::sync::Mutex::new(x0x::revocation_push::PushRateLimiter::new());
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = push_shutdown.cancelled() => break,
-                    typed = revocation_push_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let _ = push_agent
-                    .handle_grant_revocation_push_delivery(&limiter, typed)
-                    .await;
-            }
-        }));
+        bg_tasks.push((
+            "revocation_push_dm_listener",
+            spawn_built(move || async move {
+                let limiter = tokio::sync::Mutex::new(x0x::revocation_push::PushRateLimiter::new());
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = push_shutdown.cancelled() => break,
+                        typed = revocation_push_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let _ = push_agent
+                        .handle_grant_revocation_push_delivery(&limiter, typed)
+                        .await;
+                }
+            }),
+        ));
     }
 
-    bg_tasks.push(tokio::spawn(
-        crate::server::data_read::run_data_read_consumer(Arc::clone(&state), data_read_dm_rx),
+    bg_tasks.push((
+        "data_read_consumer",
+        tokio::spawn(crate::server::data_read::run_data_read_consumer(
+            Arc::clone(&state),
+            data_read_dm_rx,
+        )),
     ));
 
     {
         let wire_v4_agent = Arc::clone(&agent);
         let wire_v4_shutdown = state.shutdown_started.clone();
-        bg_tasks.push(spawn_built(move || async move {
-            let receiver = x0x::wire_v4::WireV4Receiver::default();
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = wire_v4_shutdown.cancelled() => break,
-                    typed = wire_v4_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let sender = typed.sender;
-                if let Err(err) = wire_v4_agent
-                    .handle_wire_v4_typed_delivery(&receiver, typed)
-                    .await
-                {
-                    tracing::debug!(
-                        sender = %hex::encode(sender.as_bytes()),
-                        %err,
-                        "wire v4 typed DM delivery rejected"
-                    );
+        bg_tasks.push((
+            "wire_v4_dm_listener",
+            spawn_built(move || async move {
+                let receiver = x0x::wire_v4::WireV4Receiver::default();
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = wire_v4_shutdown.cancelled() => break,
+                        typed = wire_v4_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let sender = typed.sender;
+                    if let Err(err) = wire_v4_agent
+                        .handle_wire_v4_typed_delivery(&receiver, typed)
+                        .await
+                    {
+                        tracing::debug!(
+                            sender = %hex::encode(sender.as_bytes()),
+                            %err,
+                            "wire v4 typed DM delivery rejected"
+                        );
+                    }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
@@ -3298,97 +3564,100 @@ async fn serve_with_options_inner(
             let tap_metrics = Arc::clone(&leaf_metrics);
             let tap_sem = Arc::clone(&push_send_sem);
             let tap_shutdown = leaf_shutdown.clone();
-            bg_tasks.push(spawn_built(move || async move {
-                let mut tap_installed = false;
-                for _ in 0..60 {
-                    if let Some(pubsub) = tap_agent.pubsub() {
-                        pubsub.install_leaf_push_tap(tap_install_tx, tap_dropped, tap_has_subs);
-                        tap_installed = true;
-                        break;
+            bg_tasks.push((
+                "leaf_push_tap",
+                spawn_built(move || async move {
+                    let mut tap_installed = false;
+                    for _ in 0..60 {
+                        if let Some(pubsub) = tap_agent.pubsub() {
+                            pubsub.install_leaf_push_tap(tap_install_tx, tap_dropped, tap_has_subs);
+                            tap_installed = true;
+                            break;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = tap_shutdown.cancelled() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        }
                     }
-                    tokio::select! {
-                        biased;
-                        () = tap_shutdown.cancelled() => return,
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    if !tap_installed {
+                        tracing::warn!("leaf push tap skipped: pubsub not ready within 30s");
                     }
-                }
-                if !tap_installed {
-                    tracing::warn!("leaf push tap skipped: pubsub not ready within 30s");
-                }
-                loop {
-                    let item = tokio::select! {
-                        biased;
-                        () = tap_shutdown.cancelled() => break,
-                        item = leaf_tap_rx.recv() => item,
-                    };
-                    let Some((topic_id, payload, exclude_sender)) = item else {
-                        break;
-                    };
-                    let participation = tap_agent
-                        .pubsub()
-                        .map(|ps| ps.participation())
-                        .unwrap_or(x0x::gossip::ParticipationMode::Leaf);
-                    if participation != x0x::gossip::ParticipationMode::Full {
-                        continue;
-                    }
-                    let now = std::time::Instant::now();
-                    let leaves: Vec<_> = tap_registry
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .matching_leaves(&topic_id, now)
-                        .into_iter()
-                        .filter(|leaf| exclude_sender != Some(*leaf))
-                        .collect();
-                    if leaves.is_empty() {
-                        continue;
-                    }
-                    let push_frame = x0x::leaf_protocol::LeafFilterMessage::Push {
-                        topic_id,
-                        payload: payload.to_vec(),
-                    };
-                    let encoded = match push_frame.encode() {
-                        Ok(b) => b,
-                        Err(_) => {
-                            tap_metrics.push_dropped_full.fetch_add(
-                                leaves.len() as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                    loop {
+                        let item = tokio::select! {
+                            biased;
+                            () = tap_shutdown.cancelled() => break,
+                            item = leaf_tap_rx.recv() => item,
+                        };
+                        let Some((topic_id, payload, exclude_sender)) = item else {
+                            break;
+                        };
+                        let participation = tap_agent
+                            .pubsub()
+                            .map(|ps| ps.participation())
+                            .unwrap_or(x0x::gossip::ParticipationMode::Leaf);
+                        if participation != x0x::gossip::ParticipationMode::Full {
                             continue;
                         }
-                    };
-                    for leaf in leaves {
-                        let Ok(permit) = Arc::clone(&tap_sem).try_acquire_owned() else {
-                            tap_metrics
-                                .push_dropped_full
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let now = std::time::Instant::now();
+                        let leaves: Vec<_> = tap_registry
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .matching_leaves(&topic_id, now)
+                            .into_iter()
+                            .filter(|leaf| exclude_sender != Some(*leaf))
+                            .collect();
+                        if leaves.is_empty() {
                             continue;
+                        }
+                        let push_frame = x0x::leaf_protocol::LeafFilterMessage::Push {
+                            topic_id,
+                            payload: payload.to_vec(),
                         };
-                        let send_agent = Arc::clone(&tap_agent);
-                        let send_metrics = Arc::clone(&tap_metrics);
-                        let frame = encoded.clone();
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            match tokio::time::timeout(
-                                LEAF_DIRECT_SEND_TIMEOUT,
-                                send_agent.send_direct(&leaf, frame),
-                            )
-                            .await
-                            {
-                                Ok(Ok(_)) => {
-                                    send_metrics
-                                        .push_forwarded
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
-                                Ok(Err(_)) | Err(_) => {
-                                    send_metrics
-                                        .push_send_failed
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                }
+                        let encoded = match push_frame.encode() {
+                            Ok(b) => b,
+                            Err(_) => {
+                                tap_metrics.push_dropped_full.fetch_add(
+                                    leaves.len() as u64,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                continue;
                             }
-                        });
+                        };
+                        for leaf in leaves {
+                            let Ok(permit) = Arc::clone(&tap_sem).try_acquire_owned() else {
+                                tap_metrics
+                                    .push_dropped_full
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                continue;
+                            };
+                            let send_agent = Arc::clone(&tap_agent);
+                            let send_metrics = Arc::clone(&tap_metrics);
+                            let frame = encoded.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                match tokio::time::timeout(
+                                    LEAF_DIRECT_SEND_TIMEOUT,
+                                    send_agent.send_direct(&leaf, frame),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {
+                                        send_metrics
+                                            .push_forwarded
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    Ok(Err(_)) | Err(_) => {
+                                        send_metrics
+                                            .push_send_failed
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                            });
+                        }
                     }
-                }
-            }));
+                }),
+            ));
         }
 
         let handler_agent = Arc::clone(&leaf_agent);
@@ -3398,37 +3667,40 @@ async fn serve_with_options_inner(
         let handler_control_sem = Arc::clone(&control_send_sem);
         let handler_tap_tx = leaf_tap_tx;
         let handler_shutdown = leaf_shutdown.clone();
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = handler_shutdown.cancelled() => break,
-                    typed = leaf_protocol_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                let sender = typed.sender;
-                let pubsub = handler_agent.pubsub();
-                if let Some(reply) = handle_leaf_protocol_inbound(
-                    sender,
-                    &typed.payload,
-                    pubsub.as_deref(),
-                    &handler_handle,
-                    &handler_cooldown,
-                    &handler_preverify,
-                    &handler_tap_tx,
-                    std::time::Instant::now(),
-                )
-                .await
-                {
-                    let _ = spawn_control_send(
-                        Arc::clone(&handler_agent),
-                        Arc::clone(&handler_control_sem),
+        bg_tasks.push((
+            "leaf_protocol_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = handler_shutdown.cancelled() => break,
+                        typed = leaf_protocol_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    let sender = typed.sender;
+                    let pubsub = handler_agent.pubsub();
+                    if let Some(reply) = handle_leaf_protocol_inbound(
                         sender,
-                        reply,
-                    );
+                        &typed.payload,
+                        pubsub.as_deref(),
+                        &handler_handle,
+                        &handler_cooldown,
+                        &handler_preverify,
+                        &handler_tap_tx,
+                        std::time::Instant::now(),
+                    )
+                    .await
+                    {
+                        let _ = spawn_control_send(
+                            Arc::clone(&handler_agent),
+                            Arc::clone(&handler_control_sem),
+                            sender,
+                            reply,
+                        );
+                    }
                 }
-            }
-        }));
+            }),
+        ));
 
         let maint_agent = Arc::clone(&leaf_agent);
         let maint_handle = Arc::clone(&leaf_handle);
@@ -3436,162 +3708,181 @@ async fn serve_with_options_inner(
         let maint_control_sem = Arc::clone(&control_send_sem);
         let maint_shutdown = leaf_shutdown.clone();
         let maint_request_counter = std::sync::atomic::AtomicU64::new(1);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(30));
-            ticker.tick().await;
-            loop {
-                tokio::select! {
-                    _ = maint_shutdown.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
-                let now = std::time::Instant::now();
-                let Some(pubsub) = maint_agent.pubsub() else {
-                    continue;
-                };
-                let participation = pubsub.participation();
-                let connected = maint_agent.connected_agents().await;
-                let subscribed_topics = pubsub.subscribed_topic_ids_snapshot();
-                let cap_store = maint_agent.capability_store();
-                let planned = plan_leaf_maintenance_ops(
-                    participation,
-                    &subscribed_topics,
-                    &connected,
-                    |id| {
-                        cap_store.lookup_binding(id).is_some_and(|b| {
-                            b.capabilities
-                                .application_registry
-                                .supports(x0x::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1)
-                        })
-                    },
-                    &maint_handle,
-                    &maint_cooldown,
-                    &maint_request_counter,
-                    now,
-                );
-                for (relay, pending_req_id, bytes) in planned {
-                    if !spawn_control_send(
-                        Arc::clone(&maint_agent),
-                        Arc::clone(&maint_control_sem),
-                        relay,
-                        bytes,
-                    ) {
-                        if let Some(req_id) = pending_req_id {
-                            maint_handle
-                                .client
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .cancel_pending_request(req_id);
+        bg_tasks.push((
+            "leaf_maintenance",
+            spawn_built(move || async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = maint_shutdown.cancelled() => break,
+                        _ = ticker.tick() => {}
+                    }
+                    let now = std::time::Instant::now();
+                    let Some(pubsub) = maint_agent.pubsub() else {
+                        continue;
+                    };
+                    let participation = pubsub.participation();
+                    let connected = maint_agent.connected_agents().await;
+                    let subscribed_topics = pubsub.subscribed_topic_ids_snapshot();
+                    let cap_store = maint_agent.capability_store();
+                    let planned = plan_leaf_maintenance_ops(
+                        participation,
+                        &subscribed_topics,
+                        &connected,
+                        |id| {
+                            cap_store.lookup_binding(id).is_some_and(|b| {
+                                b.capabilities
+                                    .application_registry
+                                    .supports(x0x::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1)
+                            })
+                        },
+                        &maint_handle,
+                        &maint_cooldown,
+                        &maint_request_counter,
+                        now,
+                    );
+                    for (relay, pending_req_id, bytes) in planned {
+                        if !spawn_control_send(
+                            Arc::clone(&maint_agent),
+                            Arc::clone(&maint_control_sem),
+                            relay,
+                            bytes,
+                        ) {
+                            if let Some(req_id) = pending_req_id {
+                                maint_handle
+                                    .client
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .cancel_pending_request(req_id);
+                            }
                         }
                     }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     {
         let gui_show_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            loop {
-                let typed = tokio::select! {
-                    biased;
-                    () = gui_show_state.shutdown_started.cancelled() => break,
-                    typed = gui_show_dm_rx.recv() => typed,
-                };
-                let Some(typed) = typed else { break };
-                crate::server::gui_show_remote::handle_gui_show_typed(&gui_show_state, typed).await;
-            }
-        }));
+        bg_tasks.push((
+            "gui_show_dm_listener",
+            spawn_built(move || async move {
+                loop {
+                    let typed = tokio::select! {
+                        biased;
+                        () = gui_show_state.shutdown_started.cancelled() => break,
+                        typed = gui_show_dm_rx.recv() => typed,
+                    };
+                    let Some(typed) = typed else { break };
+                    crate::server::gui_show_remote::handle_gui_show_typed(&gui_show_state, typed)
+                        .await;
+                }
+            }),
+        ));
     }
 
     if let Some(grant_outbox) = agent.share_grant_outbox() {
         let grant_agent = Arc::clone(&agent);
         let mut shutdown_rx = state.shutdown_notify.subscribe();
-        bg_tasks.push(spawn_built(move || async move {
-            let mut adverts = grant_agent
-                .capability_store()
-                .subscribe_obligation_adverts();
-            loop {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break,
-                    _ = grant_outbox.notified() => {}
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    advert = adverts.recv() => match advert {
-                        Ok(recipient) => {
-                            grant_agent.nudge_share_grant_outbox_for_agent(&recipient);
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                            adverts = grant_agent
-                                .capability_store()
-                                .subscribe_obligation_adverts();
-                            tokio::time::sleep(Duration::from_secs(5)).await;
-                        }
-                    },
+        bg_tasks.push((
+            "share_grant_outbox",
+            spawn_built(move || async move {
+                let mut adverts = grant_agent
+                    .capability_store()
+                    .subscribe_obligation_adverts();
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = grant_outbox.notified() => {}
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                        advert = adverts.recv() => match advert {
+                            Ok(recipient) => {
+                                grant_agent.nudge_share_grant_outbox_for_agent(&recipient);
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                adverts = grant_agent
+                                    .capability_store()
+                                    .subscribe_obligation_adverts();
+                                tokio::time::sleep(Duration::from_secs(5)).await;
+                            }
+                        },
+                    }
+                    let _ = grant_agent.share_grant_outbox_step().await;
                 }
-                let _ = grant_agent.share_grant_outbox_step().await;
-            }
-        }));
+            }),
+        ));
         if let Some(network) = agent.network() {
             let mut events = network.subscribe();
             let nudge_agent = Arc::clone(&agent);
             let mut shutdown_rx = state.shutdown_notify.subscribe();
-            bg_tasks.push(spawn_built(move || async move {
-                loop {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break,
-                        event = events.recv() => match event {
-                            Ok(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
-                                let machine = x0x::identity::MachineId(peer_id);
-                                nudge_agent.nudge_share_grant_outbox_for_machine(&machine).await;
-                            }
-                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                        },
+            bg_tasks.push((
+                "share_grant_peer_nudge",
+                spawn_built(move || async move {
+                    loop {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            event = events.recv() => match event {
+                                Ok(x0x::network::NetworkEvent::PeerConnected { peer_id, .. }) => {
+                                    let machine = x0x::identity::MachineId(peer_id);
+                                    nudge_agent.nudge_share_grant_outbox_for_machine(&machine).await;
+                                }
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            },
+                        }
                     }
-                }
-            }));
+                }),
+            ));
         }
     }
 
     {
         let bootstrap_state = Arc::clone(&state);
-        bg_tasks.push(spawn_built(move || async move {
-            let mut shutdown_rx = bootstrap_state.shutdown_notify.subscribe();
-            loop {
-                if *shutdown_rx.borrow() || bootstrap_state.shutdown_started.is_cancelled() {
-                    break;
-                }
-                tokio::select! {
-                    biased;
-                    () = bootstrap_state.shutdown_started.cancelled() => break,
-                    _ = shutdown_rx.changed() => break,
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                        // #1288: the step persists the outbox around its send.
-                        // Run that pass shielded so the drain awaits the
-                        // write. `None` means admission has closed.
-                        let step_state = Arc::clone(&bootstrap_state);
-                        if bootstrap_state
-                            .run_shielded(async move {
-                                public_group_bootstrap_outbox_step(&step_state).await;
-                            })
-                            .await
-                            .is_none()
-                        {
-                            break;
+        bg_tasks.push((
+            "public_group_bootstrap_outbox",
+            spawn_built(move || async move {
+                let mut shutdown_rx = bootstrap_state.shutdown_notify.subscribe();
+                loop {
+                    if *shutdown_rx.borrow() || bootstrap_state.shutdown_started.is_cancelled() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = bootstrap_state.shutdown_started.cancelled() => break,
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            // #1288: the step persists the outbox around its send.
+                            // Run that pass shielded so the drain awaits the
+                            // write. `None` means admission has closed.
+                            let step_state = Arc::clone(&bootstrap_state);
+                            if bootstrap_state
+                                .run_shielded(async move {
+                                    public_group_bootstrap_outbox_step(&step_state).await;
+                                })
+                                .await
+                                .is_none()
+                            {
+                                break;
+                            }
                         }
                     }
                 }
-            }
-        }));
+            }),
+        ));
     }
 
     if let Some(ref webhooks) = state.webhook_service {
         webhooks.start(Arc::clone(&state)).await;
     }
 
-    bg_tasks.push(harness_supervisor::spawn_harness_supervisor(
-        Arc::clone(&state),
-        Arc::clone(&state.harness_registry),
+    bg_tasks.push((
+        "harness_supervisor",
+        harness_supervisor::spawn_harness_supervisor(
+            Arc::clone(&state),
+            Arc::clone(&state.harness_registry),
+        ),
     ));
 
     let app = build_api_router(&state);
@@ -3713,7 +4004,7 @@ async fn serve_with_options_inner(
         //    returns a `JoinError`; that is expected, never unwrap it. Draining
         //    here (after begin_shutdown, before Agent shutdown) guarantees
         //    join_network has fully stopped before the Agent stops are run.
-        let _server_tasks_finished = drain_server_tasks(&state, bg_tasks).await;
+        let _server_tasks_finished = drain_server_tasks_labeled(&state, bg_tasks).await;
         let backfill_release_incomplete = ws::backfill_release_incomplete(&state.ws_outbound_stats);
         // 3. Now that join_network is stopped (and the token cancelled so any
         //    in-flight start_* no-ops), tear the Agent down: stop heartbeat /
@@ -4209,14 +4500,40 @@ const SERVER_TASK_GRACE: Duration = Duration::from_secs(2);
 
 const JOIN_ARTIFACT_EGRESS_ABORT_BOUND: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy)]
+enum TaskLabel {
+    Static(&'static str),
+    Location(&'static std::panic::Location<'static>),
+}
+
+impl std::fmt::Display for TaskLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Static(name) => f.write_str(name),
+            Self::Location(loc) => std::fmt::Display::fmt(loc, f),
+        }
+    }
+}
+
+struct DrainedTask {
+    label: TaskLabel,
+    handle: tokio::task::JoinHandle<()>,
+}
+
 /// Step 2 of the serve supervisor's shutdown: grace-await, then abort, every
 /// server-owned task (the startup tasks in `bg_tasks`, the AppState handle
 /// maps, the REST `/subscribe` forwarders, the detached registry, the
 /// join-attempt registry and, in place, the join-artifact egress registry),
 /// then await, never abort, the shielded group-state applies.
-async fn drain_server_tasks(
+#[cfg(test)]
+async fn drain_server_tasks(state: &AppState, bg_tasks: Vec<tokio::task::JoinHandle<()>>) -> bool {
+    let labeled = bg_tasks.into_iter().map(|h| ("bg_task", h)).collect();
+    drain_server_tasks_labeled(state, labeled).await
+}
+
+async fn drain_server_tasks_labeled(
     state: &AppState,
-    mut bg_tasks: Vec<tokio::task::JoinHandle<()>>,
+    bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
 ) -> bool {
     let mut complete = true;
     state.shutdown_started.cancel();
@@ -4224,6 +4541,13 @@ async fn drain_server_tasks(
     // Tell them to return before the join below. The launch task does not
     // hold `AppState`.
     state.gui_show.stop_opening();
+    let mut strict_tasks: Vec<DrainedTask> = bg_tasks
+        .into_iter()
+        .map(|(label, handle)| DrainedTask {
+            label: TaskLabel::Static(label),
+            handle,
+        })
+        .collect();
     // #1288 row 2: REST `/subscribe` forwarders. A topic in
     // `[history] record_topics` makes the forwarder clone `HistoryHandle`,
     // which holds `history.db`. Dropping the map would detach that task and
@@ -4231,13 +4555,31 @@ async fn drain_server_tasks(
     // `shutdown_started`, cancelled above and checked under this lock by
     // `subscribe`. Forwarders select on `shutdown_started` and exit cleanly
     // within the grace window (#2228).
-    bg_tasks.extend(routes::take_rest_subscribe_forwarders(state).await);
-    bg_tasks.extend(
+    strict_tasks.extend(
+        routes::take_rest_subscribe_forwarders(state)
+            .await
+            .into_iter()
+            .map(|handle| DrainedTask {
+                label: TaskLabel::Static("rest_subscribe_forwarder"),
+                handle,
+            }),
+    );
+    strict_tasks.extend(
         std::mem::take(&mut *state.group_metadata_tasks.write().await)
             .into_values()
-            .map(|reg| reg.handle),
+            .map(|reg| DrainedTask {
+                label: TaskLabel::Static("group_metadata_listener"),
+                handle: reg.handle,
+            }),
     );
-    bg_tasks.extend(std::mem::take(&mut *state.public_message_tasks.write().await).into_values());
+    strict_tasks.extend(
+        std::mem::take(&mut *state.public_message_tasks.write().await)
+            .into_values()
+            .map(|handle| DrainedTask {
+                label: TaskLabel::Static("public_message_listener"),
+                handle,
+            }),
+    );
     // Taking `Some` closes admission under the same mutex used by
     // FetchRequest replacement. A handler waiting here cannot spawn a
     // stream after this shutdown drain.
@@ -4247,56 +4589,69 @@ async fn drain_server_tasks(
         .await
         .take()
         .unwrap_or_default();
-    bg_tasks.extend(welcome_streams.into_values());
-    bg_tasks.extend(std::mem::take(&mut *state.directory_tasks.write().await).into_values());
-    // #1269: detached best-effort tasks (delayed direct deliveries, the
-    // redelivery schedules, control-blob fetches, the owner-side join-result
-    // and Welcome fetch handlers, delayed publishes; since #1274 also the
-    // public-message fan-out race, the one-shot predecessor-relay fallback
-    // offer, the member-keyed KeyPackage catch-up requests, the KV-store
-    // delta direct deliveries, the outgoing file-chunk streams, and since
-    // #1288 the WebSocket session loop and its writer and forwarders, the
-    // queued GUI reveal that waits on a full outbound queue, and the
-    // startup self-leave catch-up backoff) and the
-    // joiner's join-attempt polls and sends hold the Agent or this AppState.
-    // Left running, one asleep before a delayed delivery keeps the Agent, and
-    // its exclusive `history.db` connection, alive after the supervisor
-    // returns, and a same-dir relaunch is refused. Taking `Some` closes
-    // detached admission; the attempt registry is drained after it, so
-    // `spawn_attempt_task_under_guard` (which checks admission under the
-    // registry lock) either registered its task before this drain or spawns
-    // nothing. None of this work owns a write that an abort could cut (a
-    // successful direct send at most enqueues its outbound DM history row,
-    // synchronously, for the history writer): the deliveries and
-    // publishes are best-effort copies of what the metadata topic and the
-    // join-result fetch carry (the public fan-out re-sends a message already
-    // published and cached; the predecessor fallback runs only after its
-    // durable obligation could not be written, and that write is the request
-    // handler's own, never a detached task's), the redelivery schedules are
-    // deliberately not persisted, and the join-attempt registry is in-memory
-    // and dies with this AppState anyway (recovery after a joiner restart is
-    // ADR 0107's durable carry remnant). Work that does persist runs shielded
-    // (below).
-    bg_tasks.extend(
-        state
-            .detached_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .unwrap_or_default(),
-    );
-    bg_tasks.extend(
-        state
-            .pending_join_attempts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values_mut()
-            .flat_map(|attempt| {
-                std::mem::take(&mut attempt.polls)
-                    .into_iter()
-                    .chain(std::mem::take(&mut attempt.tasks))
+    strict_tasks.extend(welcome_streams.into_values().map(|handle| DrainedTask {
+        label: TaskLabel::Static("pending_welcome_stream"),
+        handle,
+    }));
+    strict_tasks.extend(
+        std::mem::take(&mut *state.directory_tasks.write().await)
+            .into_values()
+            .map(|handle| DrainedTask {
+                label: TaskLabel::Static("directory_listener"),
+                handle,
             }),
     );
+    // #1269: keep detached best-effort tasks and join-attempt polls/sends
+    // separate from `strict_tasks` so an aborted straggler does not mark
+    // shutdown producers unfinished. Persisting group-state work runs shielded
+    // below. Two detached TreeKEM tasks touch the outage-record file on a
+    // blocking thread an abort does not stop (ADR 0094 §4):
+    // `mark_treekem_reconnect_pass` writes it via `write_atomically`
+    // (tmp+rename) and `treekem_start_catchup_done` removes it via
+    // `remove_file`. Both are safe to leave racing the flush: the write is
+    // atomic and the remove idempotent, so a successor sees either state and
+    // at worst repeats a catch-up.
+    let mut detached_tasks: Vec<DrainedTask> = Vec::new();
+    {
+        let mut detached_guard = state
+            .detached_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let detached_handles = detached_guard.take().unwrap_or_default();
+        let mut detached_labels = std::mem::take(
+            &mut *state
+                .detached_task_labels
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        drop(detached_guard);
+        for handle in detached_handles {
+            let label = detached_labels
+                .remove(&handle.id())
+                .map_or(TaskLabel::Static("detached_task"), TaskLabel::Location);
+            detached_tasks.push(DrainedTask { label, handle });
+        }
+    }
+    {
+        let mut attempts = state
+            .pending_join_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for attempt in attempts.values_mut() {
+            for handle in std::mem::take(&mut attempt.polls) {
+                detached_tasks.push(DrainedTask {
+                    label: TaskLabel::Static("pending_join_attempt_poll"),
+                    handle,
+                });
+            }
+            for handle in std::mem::take(&mut attempt.tasks) {
+                detached_tasks.push(DrainedTask {
+                    label: TaskLabel::Static("pending_join_attempt_task"),
+                    handle,
+                });
+            }
+        }
+    }
     // #1269 r2: close shielded admission at the same moment: an apply that
     // has not started is refused from here on (as if it had arrived after
     // the stop), and one that has started is awaited below, never aborted.
@@ -4306,33 +4661,129 @@ async fn drain_server_tasks(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take()
         .unwrap_or_default();
-    // Keep abort handles so stragglers can be aborted after the grace window.
-    // Fix C (issue #116): on the timeout path, AWAIT the aborts too — keep the
-    // JoinHandles owned by `join` (select! over `&mut join` vs the 2s sleep)
-    // so that after aborting we `join.await` the remainder. Without this, the
-    // "join_network fully stopped before Agent shutdown" guarantee would
-    // only hold on the non-timeout path; now it holds on BOTH. A cancelled/
-    // aborted task yields Err(JoinError) — expected, never unwrapped.
-    let abort_handles: Vec<tokio::task::AbortHandle> =
-        bg_tasks.iter().map(|h| h.abort_handle()).collect();
+    let (strict_meta, strict_handles): (Vec<_>, Vec<_>) = strict_tasks
+        .into_iter()
+        .map(|task| ((task.label, task.handle.abort_handle()), task.handle))
+        .unzip();
+    let (detached_meta, detached_handles): (Vec<_>, Vec<_>) = detached_tasks
+        .into_iter()
+        .map(|task| ((task.label, task.handle.abort_handle()), task.handle))
+        .unzip();
     let grace_end = tokio::time::Instant::now() + SERVER_TASK_GRACE;
-    let mut join = futures::future::join_all(bg_tasks);
+    let join = futures::future::join(
+        futures::future::join_all(strict_handles),
+        futures::future::join_all(detached_handles),
+    );
+    tokio::pin!(join);
     tokio::select! {
-        results = &mut join => {
-            complete &= results.iter().all(|r| r.as_ref().err().is_none_or(|e| e.is_cancelled()));
+        (strict_results, detached_results) = &mut join => {
+            for ((label, _), res) in strict_meta.iter().zip(&strict_results) {
+                match res {
+                    Ok(()) => {}
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "x0x::server",
+                            task = %label,
+                            best_effort = false,
+                            error = %err,
+                            "server task panicked before shutdown drain"
+                        );
+                        complete = false;
+                    }
+                }
+            }
+            for ((label, _), res) in detached_meta.iter().zip(&detached_results) {
+                match res {
+                    Ok(()) => {}
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "x0x::server",
+                            task = %label,
+                            best_effort = true,
+                            error = %err,
+                            "detached server task panicked before shutdown drain"
+                        );
+                        complete = false;
+                    }
+                }
+            }
         }
         _ = tokio::time::sleep_until(grace_end) => {
             tracing::warn!("background tasks did not stop within grace; aborting stragglers");
-            for handle in &abort_handles {
+            let mut strict_missed = Vec::with_capacity(strict_meta.len());
+            for (label, handle) in &strict_meta {
+                let missed = !handle.is_finished();
+                strict_missed.push(missed);
+                if missed {
+                    tracing::warn!(
+                        target: "x0x::server",
+                        task = %label,
+                        best_effort = false,
+                        "server task missed the shutdown grace"
+                    );
+                }
+            }
+            for (label, handle) in &detached_meta {
+                if !handle.is_finished() {
+                    tracing::warn!(
+                        target: "x0x::server",
+                        task = %label,
+                        best_effort = true,
+                        "detached task missed the shutdown grace"
+                    );
+                }
+            }
+            for (_, handle) in &strict_meta {
                 handle.abort();
             }
-            let results: Vec<Result<(), tokio::task::JoinError>> = join.await;
+            for (_, handle) in &detached_meta {
+                handle.abort();
+            }
+            let (strict_results, detached_results) = join.await;
             // ADR 0094 §4: an abort cancels a task's next await; it does not
-            // stop blocking work the task already started. A straggler that
-            // missed the grace window is therefore never a finished producer,
-            // whatever its cancelled JoinError says. Only a task that returned
-            // on its own counts as finished here.
-            complete &= results.iter().all(Result::is_ok);
+            // stop blocking work the task already started. A strict straggler
+            // that missed the grace window is never a finished producer.
+            for (((label, _), missed), res) in strict_meta
+                .iter()
+                .zip(strict_missed)
+                .zip(&strict_results)
+            {
+                match res {
+                    Ok(()) => {}
+                    Err(err) if !err.is_cancelled() => {
+                        tracing::warn!(
+                            target: "x0x::server",
+                            task = %label,
+                            best_effort = false,
+                            error = %err,
+                            "server task panicked during shutdown drain"
+                        );
+                        complete = false;
+                    }
+                    Err(_) if missed => {
+                        complete = false;
+                    }
+                    Err(_) => {}
+                }
+            }
+            for ((label, _), res) in detached_meta.iter().zip(&detached_results) {
+                match res {
+                    Ok(()) => {}
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "x0x::server",
+                            task = %label,
+                            best_effort = true,
+                            error = %err,
+                            "detached server task panicked during shutdown drain"
+                        );
+                        complete = false;
+                    }
+                }
+            }
         }
     }
     // #1288: history backfills outlive the session that started them. The
@@ -8144,5 +8595,152 @@ mod revocation_group_seen_tests {
                 ..
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod drain_server_tasks_tests {
+    use super::{drain_server_tasks, SERVER_TASK_GRACE, SHIELDED_APPLY_DRAIN_BOUND};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_aborted_detached_task_still_reports_complete() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        assert!(state.spawn_detached(std::future::pending::<()>()));
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        let complete = drain_server_tasks(&state, Vec::new()).await;
+
+        assert!(
+            complete,
+            "an aborted best-effort detached task must not mark the shutdown drain incomplete"
+        );
+        assert!(
+            started.elapsed() >= SERVER_TASK_GRACE,
+            "the drain must wait out the grace window before aborting the parked detached task"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_stuck_bg_task_reports_incomplete() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let stuck_bg = tokio::spawn(std::future::pending::<()>());
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        let complete = drain_server_tasks(&state, vec![stuck_bg]).await;
+
+        assert!(
+            !complete,
+            "a strict background task aborted at the grace window must mark the drain incomplete"
+        );
+        assert!(started.elapsed() >= SERVER_TASK_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_stuck_shielded_apply_reports_incomplete() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let wait = Arc::clone(&release);
+        assert!(state.spawn_shielded(async move {
+            wait.notified().await;
+        }));
+        tokio::task::yield_now().await;
+
+        let started = tokio::time::Instant::now();
+        let complete = drain_server_tasks(&state, Vec::new()).await;
+        release.notify_one();
+
+        assert!(
+            !complete,
+            "a shielded apply missing its drain bound must mark the drain incomplete"
+        );
+        assert!(started.elapsed() >= SHIELDED_APPLY_DRAIN_BOUND);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_treekem_epoch_ahead_catchup_exits_before_grace() {
+        let (state, _dir) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .expect("test state");
+        let group_id = "treekem-catchup-shutdown-test";
+        let creator = state.agent.agent_id();
+        let mut info = crate::groups::GroupInfo::new(
+            "catchup-shutdown".to_string(),
+            String::new(),
+            creator,
+            group_id.to_string(),
+        );
+        info.secure_plane = crate::mls::SecureGroupPlane::TreeKem;
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(group_id.to_string(), info);
+        let group =
+            crate::mls::TreeKemMlsGroup::create(group_id.as_bytes().to_vec(), creator, &[0x42; 32])
+                .expect("treekem group");
+        let target_epoch = group.epoch() + 1;
+        state.treekem_groups.write().await.insert(
+            group_id.to_string(),
+            Arc::new(tokio::sync::Mutex::new(group)),
+        );
+
+        crate::server::routes::named_groups::spawn_treekem_epoch_ahead_catchup(
+            &state,
+            group_id,
+            target_epoch,
+        );
+        tokio::time::advance(Duration::from_millis(10)).await;
+
+        assert!(
+            state
+                .treekem_epoch_ahead_targets
+                .lock()
+                .await
+                .contains_key(group_id),
+            "catch-up task must register its target and park in the throttle sleep"
+        );
+        let live_detached = state
+            .detached_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("detached admission open")
+            .iter()
+            .filter(|handle| !handle.is_finished())
+            .count();
+        assert_eq!(
+            live_detached, 1,
+            "catch-up task must still be parked in detached_tasks before shutdown"
+        );
+
+        let started = tokio::time::Instant::now();
+        let complete = drain_server_tasks(&state, Vec::new()).await;
+
+        assert!(
+            complete,
+            "a TreeKEM catch-up task cancelled during its throttle sleep must drain cleanly"
+        );
+        assert!(
+            started.elapsed() < SERVER_TASK_GRACE,
+            "request_treekem_catchup_for_epoch_ahead must exit on shutdown_started before the grace window"
+        );
+        assert!(
+            state.treekem_epoch_ahead_targets.lock().await.is_empty(),
+            "clean cancellation must clear the in-memory epoch-ahead target"
+        );
     }
 }

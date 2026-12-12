@@ -1688,6 +1688,8 @@ async fn withdrawn_card_supersedes_keyless_discovery_stub() {
         .send()
         .await
         .unwrap();
+    // 200 holds only because signed_test_card uses 1970 timestamps, so the
+    // cached live card has already expired before the withdrawal verdict.
     assert_eq!(import_outsider.status(), StatusCode::OK);
 
     let state_after_outsider: Value = authed_client(&d)
