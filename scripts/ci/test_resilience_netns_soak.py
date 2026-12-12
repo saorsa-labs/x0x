@@ -1112,33 +1112,330 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
         node.api_req_raw.side_effect = api_fn
         return node
 
-    def test_setup_dual_kv_stores_asserts_2xx_on_create_and_join(self) -> None:
+    @staticmethod
+    def _make_sealed_group_cluster_api(
+        *,
+        group_id: str = "a1b2c3d4e5f60001",
+        v0621_mode: bool = False,
+        fail_rules: dict[tuple[str, str, str], tuple[int, dict[str, object]]] | None = None,
+        transient_409_once: set[tuple[str, str]] | None = None,
+        call_log: list[tuple[str, str, str, object]] | None = None,
+    ) -> object:
+        members_active: set[str] = set()
+        state_rev = {"rev": 1}
+        seen_transient: set[tuple[str, str]] = set()
+        fail_map = fail_rules or {}
+        t409 = transient_409_once or set()
+
+        def make_node_api(node_name: str, agent_id: str) -> object:
+            def _api(
+                method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0
+            ) -> tuple[int, dict[str, object]]:
+                if call_log is not None:
+                    call_log.append((node_name, method, path, body))
+                rule = fail_map.get((node_name, method, path)) or fail_map.get(("*", method, path))
+                if rule is not None:
+                    return rule
+                if method == "POST" and path == "/groups":
+                    members_active.add(agent_id)
+                    return (
+                        201,
+                        {
+                            "ok": True,
+                            "group_id": group_id,
+                            "name": (body or {}).get("name", ""),
+                            "policy": {"confidentiality": "mls_encrypted"},
+                        },
+                    )
+                if method == "POST" and path == f"/groups/{group_id}/invite":
+                    return (
+                        200,
+                        {"ok": True, "invite_link": f"x0x://invite/{group_id}-{len(members_active)}"},
+                    )
+                if method == "POST" and path == "/groups/join":
+                    members_active.add(agent_id)
+                    state_rev["rev"] += 1
+                    resp: dict[str, object] = {
+                        "ok": True,
+                        "group_id": group_id,
+                        "join_state": "active",
+                    }
+                    if not v0621_mode:
+                        resp["keys_state"] = "ready"
+                    return (200, resp)
+                if method == "GET" and path == f"/groups/{group_id}/members":
+                    return (
+                        200,
+                        {
+                            "ok": True,
+                            "group_id": group_id,
+                            "members": [
+                                {"agent_id": aid, "state": "active", "role": "member"}
+                                for aid in sorted(members_active)
+                            ],
+                        },
+                    )
+                if method == "GET" and path == f"/groups/{group_id}/join-status":
+                    resp2: dict[str, object] = {"ok": True, "join_state": "idle"}
+                    if not v0621_mode:
+                        resp2["keys_state"] = "ready"
+                    return (200, resp2)
+                if method == "GET" and path == f"/groups/{group_id}/state":
+                    return (
+                        200,
+                        {
+                            "ok": True,
+                            "group_id": group_id,
+                            "state_revision": state_rev["rev"],
+                            "security_binding": f"treekem:epoch={state_rev['rev']}:commit=deadbeef",
+                        },
+                    )
+                if method == "POST" and path == f"/groups/{group_id}/stores":
+                    app = str((body or {}).get("name", ""))
+                    if (node_name, app) in t409 and (node_name, app) not in seen_transient:
+                        seen_transient.add((node_name, app))
+                        return (409, {"ok": False, "error": "TreeKEM ratchet unavailable"})
+                    topic = f"x0x/group/{group_id}/kv/{app}"
+                    return (
+                        201,
+                        {
+                            "ok": True,
+                            "id": topic,
+                            "topic": topic,
+                            "store_id": f"{app:0>64}"[:64],
+                            "group_id": group_id,
+                            "policy": "encrypted",
+                            "epoch": state_rev["rev"],
+                        },
+                    )
+                return (200, {"ok": True})
+
+            return _api
+
+        return make_node_api
+
+    def test_setup_dual_kv_stores_issues_sealed_group_rest_sequence_and_asserts_2xx(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             runner = self._make_runner(Path(tmp), "r0b")
-            ok_api = lambda method, path, body=None, timeout=15.0: (
-                (201, {"ok": True}) if path == "/stores" else (200, {"ok": True})
-            )
-            sw = self._make_node("seed_w", "ag_w", ok_api)
-            se = self._make_node("seed_e", "ag_e", ok_api)
-            pa = self._make_node("prc_a", "ag_a", ok_api)
+            gid = "a1b2c3d4e5f60001"
+            calls: list[tuple[str, str, str, object]] = []
+            mk = self._make_sealed_group_cluster_api(group_id=gid, call_log=calls)
+            sw = self._make_node("seed_w", "ag_w", mk("seed_w", "ag_w"))
+            se = self._make_node("seed_e", "ag_e", mk("seed_e", "ag_e"))
+            pa = self._make_node("prc_a", "ag_a", mk("prc_a", "ag_a"))
+
             sids = runner._setup_dual_kv_stores(sw, se, [sw, se, pa])
-            self.assertEqual(sids, ["x0x.resilience.r0b.kv.west", "x0x.resilience.r0b.kv.east"])
+            self.assertEqual(sids, [f"x0x/group/{gid}/kv/west", f"x0x/group/{gid}/kv/east"])
+            self.assertEqual(runner._sealed_kv_group_id, gid)
 
-            bad_create = lambda method, path, body=None, timeout=15.0: (500, {"error": "create_fail"})
-            sw_bad = self._make_node("seed_w", "ag_w", bad_create)
-            with self.assertRaises(MOD.InfraError) as ctx:
-                runner._setup_dual_kv_stores(sw_bad, se, [sw_bad, se, pa])
-            self.assertIn("http=500", str(ctx.exception))
-            self.assertIn("create store", str(ctx.exception))
-
-            bad_join = lambda method, path, body=None, timeout=15.0: (
-                (503, {"error": "join_fail"}) if path.endswith("/join") else (200, {"ok": True})
+            # Verify sealed group REST sequence and that NO plain POST /stores is issued for gating stores.
+            self.assertFalse(
+                any(m == "POST" and p == "/stores" for _, m, p, _ in calls),
+                "gating _setup_dual_kv_stores must never create a plain signed store via POST /stores",
             )
-            pa_bad = self._make_node("prc_a", "ag_a", bad_join)
-            with self.assertRaises(MOD.InfraError) as ctx2:
-                runner._setup_dual_kv_stores(sw, se, [sw, se, pa_bad])
-            self.assertIn("http=503", str(ctx2.exception))
-            self.assertIn("join store", str(ctx2.exception))
+            create_calls = [c for c in calls if c[1] == "POST" and c[2] == "/groups"]
+            self.assertEqual(len(create_calls), 1)
+            self.assertEqual(create_calls[0][0], "seed_w")
+            self.assertEqual(create_calls[0][3]["preset"], "private_secure")
+            invite_calls = [c for c in calls if c[1] == "POST" and c[2] == f"/groups/{gid}/invite"]
+            self.assertEqual(len(invite_calls), 2)
+            join_calls = [c for c in calls if c[1] == "POST" and c[2] == "/groups/join"]
+            self.assertEqual([c[0] for c in join_calls], ["seed_e", "prc_a"])
+            open_calls = [(c[0], c[3]["name"]) for c in calls if c[1] == "POST" and c[2] == f"/groups/{gid}/stores"]
+            self.assertEqual(
+                open_calls,
+                [
+                    ("seed_w", "west"),
+                    ("seed_w", "east"),
+                    ("seed_e", "west"),
+                    ("seed_e", "east"),
+                    ("prc_a", "west"),
+                    ("prc_a", "east"),
+                ],
+            )
+
+            # v0.62.1 compatibility: join-status omits keys_state and member store open retries transient 409 once.
+            calls_0621: list[tuple[str, str, str, object]] = []
+            mk_0621 = self._make_sealed_group_cluster_api(
+                group_id=gid,
+                v0621_mode=True,
+                transient_409_once={("prc_a", "west")},
+                call_log=calls_0621,
+            )
+            sw_62 = self._make_node("seed_w", "ag_w", mk_0621("seed_w", "ag_w"))
+            se_62 = self._make_node("seed_e", "ag_e", mk_0621("seed_e", "ag_e"))
+            pa_62 = self._make_node("prc_a", "ag_a", mk_0621("prc_a", "ag_a"))
+            with mock.patch.object(MOD.time, "sleep"):
+                sids_62 = runner._setup_dual_kv_stores(sw_62, se_62, [sw_62, se_62, pa_62], join_timeout_s=5.0)
+            self.assertEqual(sids_62, [f"x0x/group/{gid}/kv/west", f"x0x/group/{gid}/kv/east"])
+            pa_west_opens = [
+                c for c in calls_0621
+                if c[0] == "prc_a" and c[1] == "POST" and c[2] == f"/groups/{gid}/stores" and c[3]["name"] == "west"
+            ]
+            self.assertEqual(len(pa_west_opens), 2)
+
+            # Non-2xx assertions on every setup step raise InfraError immediately.
+            for label, fail_rules, needle in (
+                ("create group 500", {("seed_w", "POST", "/groups"): (500, {"error": "grp_fail"})}, "http=500"),
+                (
+                    "invite 500",
+                    {("seed_w", "POST", f"/groups/{gid}/invite"): (500, {"error": "inv_fail"})},
+                    "create invite",
+                ),
+                ("join 503", {("prc_a", "POST", "/groups/join"): (503, {"error": "join_fail"})}, "http=503"),
+                (
+                    "join-status 404 refused",
+                    {
+                        ("prc_a", "GET", f"/groups/{gid}/join-status"): (
+                            404,
+                            {"last_join_outcome": {"refused": "invite_expired"}},
+                        )
+                    },
+                    "refused/timed out",
+                ),
+                (
+                    "owner open store 500",
+                    {("seed_w", "POST", f"/groups/{gid}/stores"): (500, {"error": "store_fail"})},
+                    "open sealed store",
+                ),
+                (
+                    "member open store 503",
+                    {("prc_a", "POST", f"/groups/{gid}/stores"): (503, {"error": "member_store_fail"})},
+                    "http=503",
+                ),
+                (
+                    "non-sealed policy rejected",
+                    {
+                        ("seed_w", "POST", f"/groups/{gid}/stores"): (
+                            201,
+                            {"ok": True, "id": f"x0x/group/{gid}/kv/west", "policy": "group_signed"},
+                        )
+                    },
+                    "non-sealed policy",
+                ),
+            ):
+                mk_fail = self._make_sealed_group_cluster_api(group_id=gid, fail_rules=fail_rules)
+                n_w = self._make_node("seed_w", "ag_w", mk_fail("seed_w", "ag_w"))
+                n_e = self._make_node("seed_e", "ag_e", mk_fail("seed_e", "ag_e"))
+                n_a = self._make_node("prc_a", "ag_a", mk_fail("prc_a", "ag_a"))
+                with self.assertRaises(MOD.InfraError, msg=label) as ctx:
+                    runner._setup_dual_kv_stores(n_w, n_e, [n_w, n_e, n_a], join_timeout_s=0.1)
+                self.assertIn(needle, str(ctx.exception), msg=label)
+
+    def test_kv_state_hash_and_wait_convergence_use_sealed_group_store_routes_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(Path(tmp), "r6")
+            west_sid = "x0x/group/a1b2c3d4/kv/west"
+            east_sid = "x0x/group/a1b2c3d4/kv/east"
+            enc_w = MOD.urllib.parse.quote(west_sid, safe="")
+            enc_e = MOD.urllib.parse.quote(east_sid, safe="")
+            self.assertIn("%2F", enc_w)
+
+            queried_paths: list[str] = []
+
+            def make_node_api(keys_w: list[dict[str, str]], keys_e: list[dict[str, str]]) -> object:
+                def _api(method: str, path: str, body: object = None, timeout: float = 15.0) -> tuple[int, dict[str, object]]:
+                    queried_paths.append(path)
+                    if path == f"/stores/{enc_w}/keys":
+                        return (200, {"ok": True, "keys": keys_w})
+                    if path == f"/stores/{enc_e}/keys":
+                        return (200, {"ok": True, "keys": keys_e})
+                    return (404, {"error": "store not found"})
+
+                return _api
+
+            kw = [{"key": "r6w_1", "content_hash": "hw1"}]
+            ke = [{"key": "r6e_1", "content_hash": "he1"}]
+            sw = self._make_node("seed_w", "ag_w", make_node_api(kw, ke))
+            se = self._make_node("seed_e", "ag_e", make_node_api(kw, ke))
+
+            h_w = runner._kv_state_hash(sw, [west_sid, east_sid])
+            h_e = runner._kv_state_hash(se, [west_sid, east_sid])
+            self.assertIsNotNone(h_w)
+            self.assertEqual(h_w, h_e)
+
+            ok, elapsed = runner._wait_kv_convergence([sw, se], [west_sid, east_sid], min_keys=2, timeout_s=90.0)
+            self.assertTrue(ok)
+            self.assertGreaterEqual(elapsed, 0.0)
+            self.assertTrue(all("obs_plain" not in p and "kv.west" not in p for p in queried_paths))
+            self.assertIn(f"/stores/{enc_w}/keys", queried_paths)
+            self.assertIn(f"/stores/{enc_e}/keys", queried_paths)
+
+            # Default convergence timeout covers >= 30s StateDigestBeacon interval.
+            self.assertGreaterEqual(MOD.SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S, 60.0)
+
+    def test_non_gating_plain_signed_observation_does_not_affect_gate_verdict(self) -> None:
+        # Sealed gating metrics PASS while plain signed observation fails 0/6 (#2502): overall MUST stay PASS.
+        obs_diverged = {
+            "gating": False,
+            "policy": "signed",
+            "note": MOD.PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+            "store_ids": ["x0x.resilience.r6.kv.obs_plain.west", "x0x.resilience.r6.kv.obs_plain.east"],
+            "setup_error": None,
+            "converged": 0,
+            "total": 6,
+            "cycles": [{"cycle": 1, "converged": False, "distinct_hashes": 2}],
+        }
+        m_r6 = TestGateEvaluation()._r6_passing_metrics()
+        m_r6.update(
+            {
+                "kv_store_policy": "encrypted",
+                "kv_store_preset": MOD.SEALED_KV_GROUP_PRESET,
+                "partition_convergence_note": MOD.SEALED_KV_PARTITION_NOTE,
+                "plain_signed_kv_observation": obs_diverged,
+            }
+        )
+        checks, overall = MOD.evaluate_gates("r6", m_r6, baseline=None)
+        self.assertEqual(overall, "PASS")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["partition_convergence"]["status"], "PASS")
+        self.assertIsNone(by_id["partition_convergence"].get("note"))
+
+        # Existing threshold (p95 <= 30.0s) remains strictly enforced for sealed stores.
+        m_r6_slow = dict(m_r6, partition_conv_p95_s=30.1)
+        checks_slow, overall_slow = MOD.evaluate_gates("r6", m_r6_slow, baseline=None)
+        self.assertEqual(overall_slow, "FAIL")
+        self.assertEqual({c["id"]: c for c in checks_slow}["partition_convergence"]["status"], "FAIL")
+
+        # R0b PASS with sealed stores and diverged plain signed observation.
+        m_r0b = {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "kv_store_policy": "encrypted",
+            "plain_signed_kv_observation": obs_diverged,
+            "r1_dm_pct": 100.0,
+            "r4_conv_p95_s": 14.5,
+            "r5a_dm_pct": 99.0,
+        }
+        r0b_checks, r0b_overall = MOD.evaluate_gates("r0b", m_r0b)
+        self.assertEqual(r0b_overall, "PASS")
+        self.assertIsNone({c["id"]: c for c in r0b_checks}["r0b_calibration_complete"].get("note"))
+
+        # RESULT.md surfaces the non-gating plain signed observation section and #2502 note.
+        md = MOD.render_result_md(
+            {
+                "scenario": "r6",
+                "overall": overall,
+                "start_utc": "2026-12-12T00:00:00Z",
+                "end_utc": "2026-12-12T13:00:00Z",
+                "wall_clock_s": 46800.0,
+                "ant_quic_version": "0.37.3",
+                "ant_quic_source": "cargo_lock",
+                "duration_scale": 1.0,
+                "baseline_path": None,
+                "default_allowlist_enabled": True,
+                "partition_convergence_note": MOD.SEALED_KV_PARTITION_NOTE,
+                "plain_signed_kv_observation": obs_diverged,
+                "checks": checks,
+            }
+        )
+        self.assertIn("## Non-Gating Observation: Plain Signed KV (#2502)", md)
+        self.assertIn("`0/6` cycles converged after heal", md)
+        self.assertIn(MOD.PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE, md)
 
     def test_r4_and_r6_put_500_raises_infra_error_not_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1412,12 +1709,20 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
                 },
             ]
 
+            gid = "r6sealed00000001"
+            west_sid = f"x0x/group/{gid}/kv/west"
+            east_sid = f"x0x/group/{gid}/kv/east"
             stores: dict[str, dict[str, str]] = {
-                "x0x.resilience.r6.kv.west": {},
-                "x0x.resilience.r6.kv.east": {},
+                west_sid: {},
+                east_sid: {},
+                "x0x.resilience.r6.kv.obs_plain.west": {},
+                "x0x.resilience.r6.kv.obs_plain.east": {},
             }
+            group_members: set[str] = set()
             policy_calls: list[dict[str, object]] = []
             conv_calls: list[int] = []
+            conv_store_ids_seen: list[list[str]] = []
+            conv_timeouts_seen: list[float] = []
             fault_fired = {"done": False}
 
             class FakeLab:
@@ -1454,12 +1759,45 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
                 def start_resilience_daemon(
                     self, name: str, role: str, ns: str, *, segment: str = "west", sentinel: bool = False, **_kw: object
                 ) -> object:
+                    agent_id = f"ag_{name}"
+
                     def api_fn(
                         method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0
                     ) -> tuple[int, dict[str, object]]:
-                        if method == "POST" and path == "/stores":
+                        if method == "POST" and path == "/groups":
                             if setup_create_500 and name == "seed_w":
                                 return (500, {"error": "create_store_fail"})
+                            group_members.add(agent_id)
+                            return (201, {"ok": True, "group_id": gid})
+                        if method == "POST" and path == f"/groups/{gid}/invite":
+                            return (200, {"ok": True, "invite_link": f"x0x://invite/{gid}"})
+                        if method == "POST" and path == "/groups/join":
+                            group_members.add(agent_id)
+                            return (200, {"ok": True, "group_id": gid, "join_state": "active", "keys_state": "ready"})
+                        if method == "GET" and path == f"/groups/{gid}/members":
+                            return (
+                                200,
+                                {
+                                    "ok": True,
+                                    "members": [{"agent_id": aid, "state": "active"} for aid in sorted(group_members)],
+                                },
+                            )
+                        if method == "GET" and path == f"/groups/{gid}/join-status":
+                            return (200, {"ok": True, "join_state": "idle", "keys_state": "ready"})
+                        if method == "GET" and path == f"/groups/{gid}/state":
+                            return (
+                                200,
+                                {
+                                    "ok": True,
+                                    "state_revision": len(group_members),
+                                    "security_binding": f"treekem:epoch={len(group_members)}",
+                                },
+                            )
+                        if method == "POST" and path == f"/groups/{gid}/stores":
+                            app = str((body or {}).get("name", ""))
+                            topic = f"x0x/group/{gid}/kv/{app}"
+                            return (201, {"ok": True, "id": topic, "topic": topic, "policy": "encrypted"})
+                        if method == "POST" and path == "/stores":
                             return (201, {"ok": True})
                         if method == "POST" and path.endswith("/join"):
                             return (200, {"ok": True})
@@ -1471,13 +1809,28 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
                                 fault_fired["done"] = True
                                 return fail_resp
                             val = str((body or {}).get("value", ""))
-                            stores[sid][key] = val
+                            stores.setdefault(sid, {})[key] = val
                             return (200, {"ok": True})
+                        if method == "GET" and path.startswith("/stores/") and path.endswith("/keys"):
+                            parts = path.split("/")
+                            sid = MOD.urllib.parse.unquote(parts[2])
+                            # Simulate plain signed obs divergence (#2502): east only sees east obs keys.
+                            if "obs_plain.west" in sid and segment == "east":
+                                return (200, {"ok": True, "keys": []})
+                            if "obs_plain.east" in sid and segment == "west":
+                                return (200, {"ok": True, "keys": []})
+                            return (
+                                200,
+                                {
+                                    "ok": True,
+                                    "keys": [{"key": k, "content_hash": v} for k, v in sorted(stores.get(sid, {}).items())],
+                                },
+                            )
                         if method == "GET" and path.startswith("/direct/receipts/"):
                             return (200, {"status": "delivered"})
                         return (200, {"ok": True})
 
-                    node = TestKvStoreHardeningAndEvidence._make_node(name, f"ag_{name}", api_fn)
+                    node = TestKvStoreHardeningAndEvidence._make_node(name, agent_id, api_fn)
                     node.role = role
                     node.ns = ns
                     node.segment = segment
@@ -1486,9 +1839,11 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
                     return node
 
             def fake_wait_conv(
-                nodes: list[object], store_ids: list[str], *, min_keys: int, timeout_s: float = 60.0
+                nodes: list[object], store_ids: list[str], *, min_keys: int, timeout_s: float = 90.0
             ) -> tuple[bool, float]:
                 conv_calls.append(min_keys)
+                conv_store_ids_seen.append(list(store_ids))
+                conv_timeouts_seen.append(timeout_s)
                 total = sum(len(stores[sid]) for sid in store_ids)
                 return (total >= min_keys), 1.25
 
@@ -1518,8 +1873,11 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
                 "events": events,
                 "policy_calls": policy_calls,
                 "conv_calls": conv_calls,
-                "west_keys": sorted(stores["x0x.resilience.r6.kv.west"].keys()),
-                "east_keys": sorted(stores["x0x.resilience.r6.kv.east"].keys()),
+                "conv_store_ids_seen": conv_store_ids_seen,
+                "conv_timeouts_seen": conv_timeouts_seen,
+                "west_keys": sorted(stores[west_sid].keys()),
+                "east_keys": sorted(stores[east_sid].keys()),
+                "sealed_store_ids": [west_sid, east_sid],
             }
 
     def test_r6_partition_put_500_records_infra_error_heals_and_continues(self) -> None:
@@ -1559,6 +1917,8 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
         )
         # Convergence wait skipped for c01_partition, called once for c02_partition with (2 + 5) * 2 = 14.
         self.assertEqual(res["conv_calls"], [14])
+        self.assertEqual(res["conv_store_ids_seen"], [res["sealed_store_ids"]])
+        self.assertTrue(all(t >= MOD.SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S for t in res["conv_timeouts_seen"]))
         self.assertEqual(res["west_keys"], [f"r6w_{i}" for i in range(1, 8)])
         self.assertEqual(res["east_keys"], [f"r6e_{i}" for i in range(1, 8)])
 
@@ -1566,8 +1926,14 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
         self.assertEqual(started, ["c01_partition", "c02_partition", "c02_quiet_tail"])
         metrics = res["metrics"]
         assert isinstance(metrics, dict)
+        self.assertEqual(metrics["kv_store_policy"], "encrypted")
+        self.assertEqual(metrics["kv_store_preset"], "private_secure")
         self.assertEqual(metrics["partition_total"], 2)
         self.assertEqual(metrics["partition_converged"], 1)
+        plain_obs = metrics["plain_signed_kv_observation"]
+        self.assertFalse(plain_obs["gating"])
+        self.assertEqual(plain_obs["total"], 2)
+        self.assertEqual(plain_obs["converged"], 0)
 
     def test_r6_partition_put_timeout_code_0_resyncs_kv_seq_heals_and_continues(self) -> None:
         # Pair 1 succeeds; pair 2 west succeeds then east times out (http=0).
