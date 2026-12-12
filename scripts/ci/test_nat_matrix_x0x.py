@@ -1831,6 +1831,25 @@ class TestNatMatrixX0x(unittest.TestCase):
             ],
         )
 
+    def test_render_config_history_flag_defaults_false_and_supports_true(self) -> None:
+        cfg_default = MOD.render_x0xd_config(
+            data_dir=Path("/tmp/node-a"),
+            identity_dir=Path("/tmp/node-a/id"),
+            bind_address="0.0.0.0:5483",
+            network_id="test-net",
+            bootstrap_peers=[],
+        )
+        self.assertIs(tomllib.loads(cfg_default)["history"]["enabled"], False)
+        cfg_enabled = MOD.render_x0xd_config(
+            data_dir=Path("/tmp/node-a"),
+            identity_dir=Path("/tmp/node-a/id"),
+            bind_address="0.0.0.0:5483",
+            network_id="test-net",
+            bootstrap_peers=[],
+            history_enabled=True,
+        )
+        self.assertIs(tomllib.loads(cfg_enabled)["history"]["enabled"], True)
+
 
 if __name__ == "__main__":
     unittest.main()

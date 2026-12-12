@@ -94,6 +94,8 @@ SEALED_KV_PARTITION_NOTE = (
 )
 NETWORK_ID_PREFIX = "x0x.resilience."
 EXTERNAL_PROBE_IP = "65.21.157.229"
+CYCLE_B_OUTBOX_POLL_TIMEOUT_S = 90.0
+DIRECT_OR_MASQUE_PATHS: tuple[str, ...] = ("raw_quic", "raw_quic_acked")
 
 # Shipped default ERROR allowlist for expected SIGTERM/SIGKILL churn teardown lines.
 # Kept narrow so genuine runtime errors during load still fail log_cleanliness.
@@ -114,6 +116,24 @@ DEFAULT_ERROR_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
         "Expected QUIC endpoint/connection close ERROR during intentional SIGTERM churn",
     ),
 )
+# Scenario-scoped default ERROR allowlist entries for scenarios that intentionally
+# block direct peer-to-peer paths (r2, r6). Active only for listed scenarios, never r0b.
+_DIRECT_BLOCK_NAT_HOLE_PUNCH_ENTRY: tuple[str, str, str] = (
+    "default:ant_quic_nat_hole_punch_exhausted",
+    r"ant_quic::nat_traversal_api:\s+NAT traversal failed for peer PeerId\(\[(?:\d+|<N>)(?:,\s*(?:\d+|<N>))*\]\)\s+after\s+(?:\d+|<N>)\s+attempts$",
+    "Expected ant-quic hole-punch exhaustion ERROR during intentional direct-blocked/relay windows (r2/r6 only; fallback_available=true)",
+)
+SCENARIO_ERROR_ALLOWLIST: dict[str, tuple[tuple[str, str, str], ...]] = {
+    "r2": (_DIRECT_BLOCK_NAT_HOLE_PUNCH_ENTRY,),
+    "r6": (_DIRECT_BLOCK_NAT_HOLE_PUNCH_ENTRY,),
+}
+
+
+def default_allowlist_entries(scenario: str | None = None) -> list[tuple[str, str, str]]:
+    entries = list(DEFAULT_ERROR_ALLOWLIST)
+    if scenario is not None:
+        entries.extend(SCENARIO_ERROR_ALLOWLIST.get(scenario, ()))
+    return entries
 
 LAB_V4_NETS = (
     ipaddress.ip_network("198.52.0.0/16"),
@@ -311,7 +331,7 @@ def normalize_error_class(line: str) -> str:
     clean = re.sub(r"\b[0-9a-fA-F]{16,}\b", "<HEX>", clean)
     clean = re.sub(r"\b\d+(?:\.\d+)?(?:ms|us|ns|s|B|KiB|MiB)\b", "<DUR>", clean)
     clean = re.sub(r"\b\d+\b", "<N>", clean)
-    return clean[:240]
+    return clean[:320]
 
 
 def redact_bearer_tokens(text: str) -> str:
@@ -324,11 +344,11 @@ def redact_bearer_tokens(text: str) -> str:
 
 
 def load_error_allowlist(
-    path: Path | None, *, include_default: bool = True
+    path: Path | None, *, include_default: bool = True, scenario: str | None = None
 ) -> list[tuple[str, re.Pattern[str]]]:
     out: list[tuple[str, re.Pattern[str]]] = []
     if include_default:
-        for label, pat_str, _desc in DEFAULT_ERROR_ALLOWLIST:
+        for label, pat_str, _desc in default_allowlist_entries(scenario):
             out.append((label, re.compile(pat_str, re.IGNORECASE)))
     if path is not None and path.is_file():
         for raw in path.read_text(encoding="utf-8").splitlines():
@@ -388,6 +408,26 @@ def daemon_cli_args(binary: Path, config_path: Path) -> list[str]:
     ]
 
 
+def dm_v2_advert_ready(dm_diag: dict[str, Any], target_agent_id: str) -> bool:
+    """Return True when /diagnostics/dm directly reports a retained v2+ advert for target_agent_id."""
+    rows = dm_diag.get("per_peer_digest", {}).get("rows", [])
+    for row in rows:
+        if row.get("agent_id") != target_agent_id:
+            continue
+        if row.get("capability_record_state") != "retained":
+            return False
+        base = row.get("base_advert")
+        if not isinstance(base, dict):
+            return False
+        ver = base.get("max_protocol_version")
+        if ver is not None:
+            try:
+                return int(ver) >= 2
+            except (TypeError, ValueError):
+                return False
+    return False
+
+
 def render_daemon_config(
     *,
     scenario: str,
@@ -399,11 +439,17 @@ def render_daemon_config(
     gossip_relay: bool | None = None,
     peer_relay: dict[str, Any] | None = None,
     api_address: str = "127.0.0.1:12700",
+    history_enabled: bool | None = None,
 ) -> str:
     """Render an isolated x0xd config reusing nat-matrix-x0x.render_x0xd_config."""
     network_id = f"{NETWORK_ID_PREFIX}{scenario}"
     for peer in bootstrap_peers:
         _validate_bootstrap_peer_addr(peer)
+    # Durable outbox sends require recipients to publish v2 capability adverts,
+    # which x0xd emits only when [history] enabled = true (ADR 0030 §3).
+    effective_history = (
+        scenario in ("r2", "r2c", "r6") if history_enabled is None else bool(history_enabled)
+    )
     base = NAT.render_x0xd_config(
         data_dir=data_dir,
         identity_dir=identity_dir,
@@ -412,6 +458,7 @@ def render_daemon_config(
         bootstrap_peers=bootstrap_peers,
         relay_service_enabled=relay_service_enabled,
         api_address=api_address,
+        history_enabled=effective_history,
     )
     lines = base.splitlines()
     # Insert port_mapping_enabled = false at top-level before the first [section].
@@ -1060,7 +1107,12 @@ class LogRotator:
         return total
 
     def maybe_rotate(
-        self, log_paths: list[Path], *, now_mono: float | None = None, force: bool = False
+        self,
+        log_paths: list[Path],
+        *,
+        now_mono: float | None = None,
+        force: bool = False,
+        truncate: bool = True,
     ) -> int:
         now = time.monotonic() if now_mono is None else now_mono
         if not force and (now - self._last_rotate_mono) < self.interval_secs:
@@ -1078,8 +1130,9 @@ class LogRotator:
                 gz_path = self.archive_dir / gz_name
                 with log_path.open("rb") as src, gzip.open(gz_path, "wb") as dst:
                     shutil.copyfileobj(src, dst, length=256 * 1024)
-                with log_path.open("r+b") as fh:
-                    fh.truncate(0)
+                if truncate:
+                    with log_path.open("r+b") as fh:
+                        fh.truncate(0)
                 rotated += 1
                 self.rotations += 1
             except OSError:
@@ -1318,8 +1371,14 @@ class ResilienceDaemon(NAT.X0xdHandle):  # type: ignore[misc]
             parsed = {"raw": body_text[:300]}
         return code, parsed if isinstance(parsed, dict) else {"data": parsed}
 
-    def dm_diag(self) -> dict[str, Any]:
-        code, body = self.api_req_raw("GET", "/diagnostics/dm", timeout=10.0)
+    def api_post_raw(
+        self, path: str, body: dict[str, Any], timeout: float = 25.0
+    ) -> tuple[int, dict[str, Any]]:
+        return self.api_req_raw("POST", path, body=body, timeout=timeout)
+
+    def dm_diag(self, agent: str | None = None) -> dict[str, Any]:
+        path = f"/diagnostics/dm?agent={agent}" if agent else "/diagnostics/dm"
+        code, body = self.api_req_raw("GET", path, timeout=10.0)
         return body if code == 200 else {}
 
     def kill_sigkill(self) -> None:
@@ -1615,6 +1674,7 @@ class ResilienceNetnsLab(NAT.X0xNetnsLab):  # type: ignore[misc]
         relay_service_enabled: bool | None = None,
         gossip_relay: bool | None = None,
         peer_relay: dict[str, Any] | None = None,
+        history_enabled: bool | None = None,
         sentinel: bool = False,
         ephemeral: bool = False,
         segment: str = "wan",
@@ -1631,6 +1691,7 @@ class ResilienceNetnsLab(NAT.X0xNetnsLab):  # type: ignore[misc]
             relay_service_enabled=relay_service_enabled,
             gossip_relay=gossip_relay,
             peer_relay=peer_relay,
+            history_enabled=history_enabled,
         )
         log_path = self.artifacts_dir / "logs" / f"{name}.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2253,9 +2314,23 @@ def render_result_md(summary: dict[str, Any]) -> str:
                 "",
             ]
         )
-        for label, _pat, desc in DEFAULT_ERROR_ALLOWLIST:
+        for label, _pat, desc in default_allowlist_entries(summary.get("scenario")):
             lines.append(f"- `{label}`: {desc}")
         lines.append("")
+
+    log_archives_dir = summary.get("log_archives_dir")
+    log_archives_files = summary.get("log_archives_files")
+    if log_archives_dir:
+        archive_count = len(log_archives_files) if isinstance(log_archives_files, list) else 0
+        lines.extend(
+            [
+                "## Log Archives",
+                "",
+                f"- **Path:** `{log_archives_dir}` ({archive_count} archive file(s))",
+                "- **Preservation:** Periodic rotations and final lab snapshots (including R2 Cycle C `r2c` sub-lab logs) are rotated into `log_archives/*.log.gz` and retained without truncating active `logs/*.log` before evidence is written.",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 
@@ -2350,7 +2425,9 @@ class ResilienceSoakRunner:
         self.binary: Path = args.binary.resolve()
         self.default_allowlist_enabled = not bool(getattr(args, "no_default_allowlist", False))
         self.allowlist = load_error_allowlist(
-            args.allowlist, include_default=self.default_allowlist_enabled
+            args.allowlist,
+            include_default=self.default_allowlist_enabled,
+            scenario=self.scenario,
         )
         self.baseline: dict[str, Any] | None = None
         if args.baseline and args.baseline.is_file():
@@ -2401,6 +2478,7 @@ class ResilienceSoakRunner:
         self.sigterm_unclean_stops = 0
         self.ephemeral_misses = 0
         self._active_lab: ResilienceNetnsLab | None = None
+        self._final_archived_labs: set[int] = set()
         self._k6_proc: subprocess.Popen[Any] | None = None
         self._tearing_down = False
         self._sealed_kv_group_id: str | None = None
@@ -2487,7 +2565,20 @@ class ResilienceSoakRunner:
                         tx_b if tx_b is not None else "", rx_b if rx_b is not None else "",
                     ]
                 )
-        self.rotator.maybe_rotate(log_paths)
+        self.rotator.maybe_rotate(log_paths, truncate=(lab.scenario != "r2c"))
+
+    def _archive_lab_logs_preserve_active(self, lab: ResilienceNetnsLab) -> int:
+        """Archive lab daemon logs into log_archives/ without truncating active logs."""
+        lab_key = id(lab)
+        if lab_key in self._final_archived_labs:
+            return 0
+        self._final_archived_labs.add(lab_key)
+        for d in lab.daemons:
+            if hasattr(d, "read_new_log_lines"):
+                self._scan_daemon_logs(d)
+        return self.rotator.maybe_rotate(
+            [d.log_path for d in lab.daemons], force=True, truncate=False
+        )
 
     def _scan_daemon_logs(self, d: ResilienceDaemon) -> None:
         for line in d.read_new_log_lines():
@@ -2527,7 +2618,13 @@ class ResilienceSoakRunner:
                     bind_address="0.0.0.0:5483",
                     bootstrap_peers=[],
                     relay_service_enabled=False,
-                    peer_relay={"enabled": True, "require_contact_to_relay": False, "fail_threshold": 3, "candidates": []},
+                    peer_relay={
+                        "enabled": True,
+                        "require_contact_to_relay": False,
+                        "fail_threshold": 3,
+                        "fail_window_ms": NAT.X7_PEER_RELAY_FAIL_WINDOW_MS,
+                        "candidates": [],
+                    },
                 ),
                 encoding="utf-8",
             )
@@ -2628,7 +2725,13 @@ class ResilienceSoakRunner:
         c0, b0_body = rel1.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
         base_b = int(((b0_body.get("relay") or {}) if c0 == 200 else {}).get("bytes_forwarded") or 0)
         for attempt in range(1, 4):
-            self._send_dm_timed(da, db, f"{phase}-rel1-precond-{attempt}-" + ("R" * 512), ack_ms=5000)
+            self._send_dm_timed(
+                da,
+                db,
+                f"{phase}-rel1-precond-{attempt}-" + ("R" * 512),
+                ack_ms=5000,
+                stop_fallback_on_raw_error=True,
+            )
             c1, b1_body = rel1.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
             cur_b = int(((b1_body.get("relay") or {}) if c1 == 200 else {}).get("bytes_forwarded") or 0)
             delta = cur_b - base_b
@@ -3267,25 +3370,103 @@ class ResilienceSoakRunner:
         return False, round(time.monotonic() - t0, 3)
 
     def _send_dm_timed(
-        self, sender: ResilienceDaemon, target: ResilienceDaemon, payload: str, *, ack_ms: int = 8000
+        self,
+        sender: ResilienceDaemon,
+        target: ResilienceDaemon,
+        payload: str,
+        *,
+        ack_ms: int = 8000,
+        stop_fallback_on_raw_error: bool = False,
+        timeout_s: float | None = None,
     ) -> tuple[bool, float, str]:
         t0 = time.monotonic()
         b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        req_body: dict[str, Any] = {
+            "agent_id": target.agent_id,
+            "payload": b64,
+            "require_durable_app_ack": False,
+            "prefer_raw_quic_if_connected": True,
+            "raw_quic_receive_ack_ms": ack_ms,
+        }
+        if stop_fallback_on_raw_error:
+            req_body["stop_fallback_on_raw_error"] = True
+        req_timeout = (
+            float(timeout_s)
+            if timeout_s is not None
+            else max(12.0, ack_ms / 1000.0 + 4.0)
+        )
         code, body = sender.api_req_raw(
             "POST",
             "/direct/send",
-            {
-                "agent_id": target.agent_id,
-                "payload": b64,
-                "require_durable_app_ack": False,
-                "prefer_raw_quic_if_connected": True,
-                "raw_quic_receive_ack_ms": ack_ms,
-            },
-            timeout=max(12.0, ack_ms / 1000.0 + 4.0),
+            req_body,
+            timeout=req_timeout,
         )
         lat = round(time.monotonic() - t0, 3)
         ok = code == 200 and bool(body.get("ok"))
         return ok, lat, str(body.get("path", body.get("error", f"http_{code}")))
+
+    def _wait_dm_v2_advert(
+        self,
+        sender: ResilienceDaemon,
+        target: ResilienceDaemon,
+        *,
+        timeout_s: float = 45.0,
+        interval_s: float = 1.0,
+    ) -> dict[str, Any]:
+        """Wait until sender holds target's v2 durable capability advert (max_protocol_version >= 2).
+
+        Uses /diagnostics/dm (checking base_advert.max_protocol_version when exposed) and
+        verifies the strict durable-ACK gate via a require_durable_app_ack=True probe, which
+        only passes once sender holds target's v2 advert and also triggers ADR 0030 refresh.
+        """
+        h_code, h_body = target.api_req_raw("GET", "/diagnostics/history", timeout=5.0)
+        if h_code == 200 and isinstance(h_body, dict) and h_body.get("enabled") is False:
+            raise AssertionFailure(
+                f"{target.name} reports [history] enabled=false via /diagnostics/history; "
+                "cannot publish v2 capability advert for durable outbox"
+            )
+        deadline = time.monotonic() + timeout_s
+        step = 0
+        last_retained = False
+        last_probe: dict[str, Any] | None = None
+        while time.monotonic() < deadline and not self.stop_requested:
+            diag = sender.dm_diag(target.agent_id)
+            if dm_v2_advert_ready(diag, target.agent_id):
+                return {
+                    "verified_via": "dm_diag_max_protocol_version",
+                    "capability_retained": True,
+                }
+            last_retained = NAT.dm_capability_retained(diag, target.agent_id)
+            if last_retained or (step % 3 == 1):
+                p_code, p_body = sender.api_req_raw(
+                    "POST",
+                    "/direct/send",
+                    {
+                        "agent_id": target.agent_id,
+                        "payload": base64.b64encode(b"x0x-v2-advert-probe").decode("ascii"),
+                        "require_durable_app_ack": True,
+                        "prefer_raw_quic_if_connected": False,
+                    },
+                    timeout=20.0,
+                )
+                last_probe = {
+                    "http_code": p_code,
+                    "ok": bool(p_body.get("ok")) if isinstance(p_body, dict) else False,
+                    "path": p_body.get("path") if isinstance(p_body, dict) else None,
+                    "error": p_body.get("error") if isinstance(p_body, dict) else None,
+                }
+                if p_code == 200 and isinstance(p_body, dict) and p_body.get("ok"):
+                    return {
+                        "verified_via": "durable_v2_probe",
+                        "capability_retained": last_retained,
+                        "path": p_body.get("path"),
+                    }
+            step += 1
+            time.sleep(interval_s)
+        raise AssertionFailure(
+            f"{sender.name} did not observe {target.name} v2 capability advert within {timeout_s:.0f}s "
+            f"(retained={last_retained}, last_probe={last_probe})"
+        )
 
     def _compute_role_bandwidth_mib_per_h(
         self, *, phase_prefix: str | None = None, phase_suffix: str | None = None
@@ -3750,6 +3931,17 @@ class ResilienceSoakRunner:
             # Cycle B x6 (3x SIGKILL rel1, 3x nft blackhole w_rel1)
             # Ensure direct path is blocked even if Stage 4 unblocked it at the end of Cycle A.
             lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
+            try:
+                v2_info = self._wait_dm_v2_advert(da, db, timeout_s=45.0)
+                self.record_event("cycle_b_v2_advert", "r2_cycle_b", "peer_a->peer_b", "PASS", v2_info)
+            except AssertionFailure as exc:
+                self.record_event(
+                    "cycle_b_v2_advert",
+                    "r2_cycle_b",
+                    "peer_a->peer_b",
+                    "TIMEOUT",
+                    redact_bearer_tokens(str(exc)),
+                )
             bg_stop = threading.Event()
             bg_blackout = threading.Event()
             bg_lock = threading.Lock()
@@ -3791,7 +3983,6 @@ class ResilienceSoakRunner:
                         break
                     win_end = time.monotonic() + float(w["duration_s"])
                     self.sample_telemetry(lab, w["name"])
-                    mode = w["params"]["fault_mode"]
 
                     if rel1.offline:
                         self.record_event(
@@ -3801,83 +3992,34 @@ class ResilienceSoakRunner:
                         _hold_window(w["name"], win_end, send_steady_dms=False)
                         continue
 
-                    # Verify traffic is actively relayed via rel1 BEFORE injecting the rel1 fault.
-                    pre_ok, _ = self._verify_rel1_relay_precondition(da, db, rel1, w["name"])
-                    if not pre_ok:
-                        cb_precond_misses += 1
-
-                    # Record rel2 baseline bytes before fault so failover usage is observable.
-                    r2c0, r2b0 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
-                    rel2_bytes_before = int(((r2b0.get("relay") or {}) if r2c0 == 200 else {}).get("bytes_forwarded") or 0)
-
-                    self.record_event("cycle_b_inject", w["name"], "rel1", mode)
-                    bg_blackout.set()
-                    t_fault = time.monotonic()
-                    if mode == "sigkill":
-                        rel1.kill_sigkill()
-                    else:
-                        lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b), blackhole_ip=rel1_ip)
-
-                    # Enqueue an outbox DM across the blackout window per PLAN.md R2.
-                    lid = f"r2-cb-ob-{w['name']}"
                     cb_outbox_tot += 1
-                    da.api_req_raw(
-                        "POST",
-                        "/direct/send",
-                        {
-                            "agent_id": db.agent_id,
-                            "payload": base64.b64encode(lid.encode()).decode(),
-                            "logical_id": lid,
-                            "deliver_until_ms": int((time.time() + 300) * 1000),
-                        },
+                    cb_res = self._run_r2_cycle_b_window(
+                        lab,
+                        w,
+                        wan_a=wan_a,
+                        wan_b=wan_b,
+                        rel1_ip=rel1_ip,
+                        da=da,
+                        db=db,
+                        rel1=rel1,
+                        rel2=rel2,
+                        bg_blackout=bg_blackout,
                     )
-                    try:
-                        def _rel2_ok() -> bool:
-                            ok, _, _ = self._send_dm_timed(da, db, f"{w['name']}-probe", ack_ms=4000)
-                            return ok
-
-                        NAT.wait_until(_rel2_ok, 25.0, interval_s=0.5, desc=f"{w['name']} failover to rel2")
-                        fo_s = round(time.monotonic() - t_fault, 3)
-                        cb_times.append(fo_s)
-                        if fo_s <= 20.0:
-                            cb_pass += 1
-                        r2c1, r2b1 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
-                        rel2_delta = int(((r2b1.get("relay") or {}) if r2c1 == 200 else {}).get("bytes_forwarded") or 0) - rel2_bytes_before
-                        self.record_event(
-                            "cycle_b_failover",
-                            w["name"],
-                            "rel2",
-                            "PASS" if fo_s <= 20.0 else "SLOW",
-                            {"failover_s": fo_s, "rel2_bytes_delta": rel2_delta, "precondition_ok": pre_ok},
-                        )
-                    except (AssertionFailure, InfraError) as exc:
-                        self.record_event("cycle_b_failover", w["name"], "rel2", "FAIL", str(exc))
-                    finally:
-                        bg_blackout.clear()
-                        if mode == "sigkill":
-                            rj_ok, rj_s = self._safe_restart(
-                                rel1, w["name"], "r2_rel1", timeout_s=45.0, wait_peers=True
-                            )
-                            if rj_ok:
-                                self.record_event("r2_rel1_restart", w["name"], "rel1", "restarted", {"rejoin_s": rj_s})
-                        else:
-                            lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
-
-                    # Verify blackout outbox DM settled after failover.
-                    q = urllib.parse.urlencode({"agent_id": db.agent_id})
-                    ob_deadline = time.monotonic() + 30.0
-                    while time.monotonic() < ob_deadline and not self.stop_requested:
-                        rc_code, rc_body = da.api_req_raw("GET", f"/direct/receipts/{lid}?{q}", timeout=6.0)
-                        if rc_code == 200 and rc_body.get("status") in ("delivered", "delivered_late"):
-                            cb_outbox_ok += 1
-                            break
-                        time.sleep(1.0)
+                    if not cb_res["precondition_ok"]:
+                        cb_precond_misses += 1
+                    if cb_res["failover_s"] is not None:
+                        cb_times.append(float(cb_res["failover_s"]))
+                    if cb_res["failover_ok"]:
+                        cb_pass += 1
+                    if cb_res["outbox_settled"]:
+                        cb_outbox_ok += 1
 
                     # Hold the remainder of the scheduled Cycle B window while bg_thr drives 1 Hz steady DMs.
                     _hold_window(w["name"], win_end, send_steady_dms=False)
             finally:
                 bg_stop.set()
                 bg_thr.join(timeout=5.0)
+                self._archive_lab_logs_preserve_active(lab)
 
         # Cycle C x6: PeerRelay 0x11 with MASQUE disabled (separate clean sub-lab).
         # SKIP ONLY when x0xd --check genuinely reports [peer_relay] unsupported; other failures = FAIL.
@@ -3923,61 +4065,295 @@ class ResilienceSoakRunner:
             }
         )
 
+    def _run_r2_cycle_b_window(
+        self,
+        lab: ResilienceNetnsLab,
+        w: dict[str, Any],
+        *,
+        wan_a: str,
+        wan_b: str,
+        rel1_ip: str,
+        da: ResilienceDaemon,
+        db: ResilienceDaemon,
+        rel1: ResilienceDaemon,
+        rel2: ResilienceDaemon,
+        bg_blackout: threading.Event,
+        failover_timeout_s: float = 25.0,
+        outbox_poll_timeout_s: float = CYCLE_B_OUTBOX_POLL_TIMEOUT_S,
+        outbox_poll_interval_s: float = 1.0,
+    ) -> dict[str, Any]:
+        mode = str(w["params"]["fault_mode"])
+        pre_ok, _ = self._verify_rel1_relay_precondition(da, db, rel1, w["name"])
+
+        r2c0, r2b0 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+        rel2_bytes_before = int(((r2b0.get("relay") or {}) if r2c0 == 200 else {}).get("bytes_forwarded") or 0)
+
+        self.record_event("cycle_b_inject", w["name"], "rel1", mode)
+        bg_blackout.set()
+        t_fault = time.monotonic()
+        if mode == "sigkill":
+            rel1.kill_sigkill()
+        else:
+            lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b), blackhole_ip=rel1_ip)
+
+        lid = f"r2-cb-ob-{w['name']}"
+        enq_code = 0
+        enq_outcome: str | None = None
+        enq_ok = False
+        fo_s: float | None = None
+        fo_ok = False
+        fo_err: str | None = None
+        rel2_delta = 0
+        probe_paths: list[str] = []
+        try:
+            enq_code, enq_body = da.api_req_raw(
+                "POST",
+                "/direct/send",
+                {
+                    "agent_id": db.agent_id,
+                    "payload": base64.b64encode(lid.encode()).decode(),
+                    "logical_id": lid,
+                    "deliver_until_ms": int((time.time() + 300) * 1000),
+                },
+            )
+            enq_outcome = str(enq_body.get("outcome")) if isinstance(enq_body, dict) and enq_body.get("outcome") is not None else None
+            enq_ok = enq_code == 202 and enq_outcome == "queued"
+            if not enq_ok:
+                raise AssertionFailure(
+                    f"{w['name']} outbox enqueue expected HTTP 202 outcome='queued', "
+                    f"got http={enq_code} body={enq_body}"
+                )
+
+            def _rel2_ok() -> bool:
+                ok, _, path = self._send_dm_timed(
+                    da,
+                    db,
+                    f"{w['name']}-probe-" + ("R" * 512),
+                    ack_ms=4000,
+                    stop_fallback_on_raw_error=True,
+                )
+                probe_paths.append(path)
+                return ok and path in DIRECT_OR_MASQUE_PATHS
+
+            NAT.wait_until(_rel2_ok, failover_timeout_s, interval_s=0.5, desc=f"{w['name']} failover to rel2")
+            fo_s = round(time.monotonic() - t_fault, 3)
+            r2c1, r2b1 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+            rel2_delta = int(((r2b1.get("relay") or {}) if r2c1 == 200 else {}).get("bytes_forwarded") or 0) - rel2_bytes_before
+            if rel2_delta <= 0:
+                raise AssertionFailure(
+                    f"{w['name']} failover probe succeeded via {probe_paths[-1] if probe_paths else 'unknown'} "
+                    f"but rel2 forwarded 0 bytes (rel2_bytes_delta={rel2_delta})"
+                )
+            fo_ok = fo_s <= 20.0
+        except (AssertionFailure, InfraError) as exc:
+            fo_err = redact_bearer_tokens(str(exc))
+        finally:
+            bg_blackout.clear()
+            if mode == "sigkill":
+                rj_ok, rj_s = self._safe_restart(
+                    rel1, w["name"], "r2_rel1", timeout_s=45.0, wait_peers=True
+                )
+                if rj_ok:
+                    self.record_event("r2_rel1_restart", w["name"], "rel1", "restarted", {"rejoin_s": rj_s})
+            else:
+                lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
+
+        outbox_settled = False
+        last_receipt_status: str | None = None
+        last_receipt_error: str | None = None
+        if enq_ok:
+            q = urllib.parse.urlencode({"agent_id": db.agent_id})
+            ob_deadline = time.monotonic() + outbox_poll_timeout_s
+            while time.monotonic() < ob_deadline and not self.stop_requested:
+                rc_code, rc_body = da.api_req_raw("GET", f"/direct/receipts/{lid}?{q}", timeout=6.0)
+                if rc_code == 200 and isinstance(rc_body, dict):
+                    raw_status = rc_body.get("status")
+                    last_receipt_status = str(raw_status) if raw_status is not None else None
+                    raw_err = rc_body.get("error")
+                    last_receipt_error = str(raw_err) if raw_err is not None else None
+                    if last_receipt_status in ("delivered", "delivered_late"):
+                        outbox_settled = True
+                        break
+                    if last_receipt_status in ("failed", "expired", "cancelled"):
+                        break
+                else:
+                    last_receipt_status = f"http_{rc_code}"
+                time.sleep(outbox_poll_interval_s)
+        else:
+            last_receipt_status = f"enqueue_failed_http_{enq_code}"
+
+        fo_event_status = "FAIL" if fo_err is not None else ("PASS" if fo_ok else "SLOW")
+        fo_detail: dict[str, Any] = {
+            "failover_s": fo_s,
+            "path": probe_paths[-1] if probe_paths else None,
+            "probe_paths": probe_paths,
+            "rel2_bytes_delta": rel2_delta,
+            "precondition_ok": pre_ok,
+            "outbox_enqueue_http": enq_code,
+            "outbox_enqueue_outcome": enq_outcome,
+            "outbox_settled": outbox_settled,
+            "last_receipt_status": last_receipt_status,
+        }
+        if last_receipt_error is not None:
+            fo_detail["last_receipt_error"] = last_receipt_error
+        if fo_err is not None:
+            fo_detail["error"] = fo_err
+        self.record_event("cycle_b_failover", w["name"], "rel2", fo_event_status, fo_detail)
+        return {
+            "precondition_ok": pre_ok,
+            "failover_ok": fo_ok and fo_err is None,
+            "failover_s": fo_s,
+            "outbox_settled": outbox_settled,
+            "rel2_bytes_delta": rel2_delta,
+            "last_receipt_status": last_receipt_status,
+            "path": probe_paths[-1] if probe_paths else None,
+            "probe_paths": probe_paths,
+        }
+
     def _run_r2_cycle_c(self) -> tuple[str, str]:
         cc_wins = [w for w in self.schedule["windows"] if w["kind"] == "r2_cycle_c"]
         passed = 0
+        cc_ack_ms = 4000
+        cc_timeout_s = NAT.x7_send_dm_budget(cc_ack_ms)
         with ResilienceNetnsLab(
             "r2c", self.binary, self.out_dir, data_root=self.args.data_root, on_signal=self._on_signal_cb
         ) as lab:
             self._active_lab = lab
-            wan = lab.add_ns("wan")
-            lab.enable_forwarding(wan, ipv4=True, ipv6=False)
-            lab.wan_core_namespaces.add(wan)
-            ch_ns, ch_ip, _ = lab.add_wan_host(wan, "charlie", 8)
-            _, pa_ns, wan_a, _ = lab.add_nat_peer_slot(wan, "ca", "port_restricted", 4, 1, allow_relay_dnat=False)
-            _, pb_ns, wan_b, _ = lab.add_nat_peer_slot(wan, "cb", "port_restricted", 5, 2, allow_relay_dnat=False)
-            verify_lab_isolation(lab.namespaces, wan_core_namespaces=lab.wan_core_namespaces)
+            try:
+                wan = lab.add_ns("wan")
+                lab.enable_forwarding(wan, ipv4=True, ipv6=False)
+                lab.wan_core_namespaces.add(wan)
+                ch_ns, ch_ip, _ = lab.add_wan_host(wan, "charlie", 8)
+                _, pa_ns, wan_a, _ = lab.add_nat_peer_slot(wan, "ca", "port_restricted", 4, 1, allow_relay_dnat=False)
+                _, pb_ns, wan_b, _ = lab.add_nat_peer_slot(wan, "cb", "port_restricted", 5, 2, allow_relay_dnat=False)
+                verify_lab_isolation(lab.namespaces, wan_core_namespaces=lab.wan_core_namespaces)
 
-            charlie = lab.start_resilience_daemon(
-                "charlie", "peer_relay", ch_ns, bind_address="0.0.0.0:5483", bootstrap_peers=[],
-                relay_service_enabled=False,
-                peer_relay={"enabled": True, "require_contact_to_relay": False, "fail_threshold": 3, "candidates": []},
-            )
-            pr_cfg = {"enabled": True, "require_contact_to_relay": False, "fail_threshold": 3, "candidates": [charlie.agent_id]}
-            da = lab.start_resilience_daemon("pr_a", "leaf_pr", pa_ns, bind_address="0.0.0.0:5483", bootstrap_peers=[f"{ch_ip}:5483"], relay_service_enabled=False, peer_relay=pr_cfg)
-            db = lab.start_resilience_daemon("pr_b", "leaf_pr", pb_ns, bind_address="0.0.0.0:5483", bootstrap_peers=[f"{ch_ip}:5483"], relay_service_enabled=False, peer_relay=pr_cfg)
-            NAT._wait_gossip_discover(da, db, timeout_s=60.0)
-            NAT._wait_gossip_discover(db, da, timeout_s=60.0)
-
-            for w in cc_wins:
-                if self.stop_requested:
-                    break
-                win_end = time.monotonic() + float(w["duration_s"])
-                self.sample_telemetry(lab, w["name"])
+                charlie_pr_cfg = {
+                    "enabled": True,
+                    "require_contact_to_relay": False,
+                    "fail_threshold": 3,
+                    "fail_window_ms": NAT.X7_PEER_RELAY_FAIL_WINDOW_MS,
+                    "candidates": [],
+                }
+                charlie = lab.start_resilience_daemon(
+                    "charlie",
+                    "peer_relay",
+                    ch_ns,
+                    bind_address="0.0.0.0:5483",
+                    bootstrap_peers=[],
+                    relay_service_enabled=False,
+                    peer_relay=charlie_pr_cfg,
+                )
+                # Mirror nat-matrix X7: block direct before booting pr_a/pr_b concurrently.
                 lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
-                relayed_ok = False
-                for attempt in range(1, 6):
-                    ok, _, path = self._send_dm_timed(da, db, f"{w['name']}-pr-{attempt}", ack_ms=4000)
-                    if ok and path == "relayed":
-                        relayed_ok = True
+                pr_cfg = {
+                    "enabled": True,
+                    "require_contact_to_relay": False,
+                    "fail_threshold": 3,
+                    "fail_window_ms": NAT.X7_PEER_RELAY_FAIL_WINDOW_MS,
+                    "candidates": [charlie.agent_id],
+                }
+                da = lab.start_resilience_daemon(
+                    "pr_a",
+                    "leaf_pr",
+                    pa_ns,
+                    bind_address="0.0.0.0:5483",
+                    bootstrap_peers=[f"{ch_ip}:5483"],
+                    relay_service_enabled=False,
+                    peer_relay=pr_cfg,
+                    wait_ready=False,
+                )
+                db = lab.start_resilience_daemon(
+                    "pr_b",
+                    "leaf_pr",
+                    pb_ns,
+                    bind_address="0.0.0.0:5483",
+                    bootstrap_peers=[f"{ch_ip}:5483"],
+                    relay_service_enabled=False,
+                    peer_relay=pr_cfg,
+                    wait_ready=False,
+                )
+                da.wait_ready()
+                db.wait_ready()
+
+                NAT.wait_until(
+                    lambda: NAT.peer_transport_generation(charlie.diag(), da.machine_id) is not None
+                    and NAT.peer_transport_generation(charlie.diag(), db.machine_id) is not None,
+                    20.0,
+                    interval_s=0.5,
+                    desc="r2 cycle_c charlie connected to pr_a and pr_b",
+                )
+                NAT._wait_gossip_discover(da, db, timeout_s=NAT.X7_RELAYED_DISCOVERY_TIMEOUT_S)
+                NAT._wait_gossip_discover(db, da, timeout_s=NAT.X7_RELAYED_DISCOVERY_TIMEOUT_S)
+                NAT._wait_gossip_discover(da, charlie, timeout_s=20.0)
+                NAT._wait_gossip_discover(charlie, db, timeout_s=25.0)
+                NAT._wait_gossip_discover(db, charlie, timeout_s=20.0)
+                NAT._wait_dm_capability_retained(da, db, timeout_s=30.0)
+
+                for w in cc_wins:
+                    if self.stop_requested:
                         break
-                lab.set_bridge_policy()
-                da.api_req_raw("POST", "/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
-                dir_ok, _, _ = self._send_dm_timed(da, db, f"{w['name']}-direct", ack_ms=5000)
-                if relayed_ok and dir_ok:
-                    passed += 1
-                self.record_event("cycle_c", w["name"], "peer_relay", "PASS" if (relayed_ok and dir_ok) else "FAIL", {"relayed": relayed_ok, "direct": dir_ok})
-                # Hold scheduled Cycle C window duration with periodic sampling + steady DMs.
-                next_sample = time.monotonic() + self.args.sample_interval_secs
-                hold_seq = 0
-                while time.monotonic() < win_end and not self.stop_requested:
-                    if time.monotonic() >= next_sample:
-                        self.sample_telemetry(lab, w["name"])
-                        next_sample = time.monotonic() + self.args.sample_interval_secs
-                    hold_seq += 1
-                    self._send_dm_timed(da, db, f"{w['name']}-hold-{hold_seq}", ack_ms=4000)
-                    time.sleep(min(2.0, max(0.05, win_end - time.monotonic())))
-                self.sample_telemetry(lab, w["name"])
+                    win_end = time.monotonic() + float(w["duration_s"])
+                    self.sample_telemetry(lab, w["name"])
+                    lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
+                    relayed_ok = False
+                    relayed_attempts: list[dict[str, Any]] = []
+                    for attempt in range(1, 6):
+                        ok, lat_s, path = self._send_dm_timed(
+                            da,
+                            db,
+                            f"{w['name']}-pr-{attempt}",
+                            ack_ms=cc_ack_ms,
+                            stop_fallback_on_raw_error=True,
+                            timeout_s=cc_timeout_s,
+                        )
+                        relayed_attempts.append(
+                            {"attempt": attempt, "ok": ok, "path": path, "lat_s": lat_s}
+                        )
+                        if ok and path == "relayed":
+                            relayed_ok = True
+                            break
+                    lab.set_bridge_policy()
+                    da.api_req_raw("POST", "/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
+                    dir_raw_ok, dir_lat_s, dir_path = self._send_dm_timed(
+                        da,
+                        db,
+                        f"{w['name']}-direct",
+                        ack_ms=5000,
+                        stop_fallback_on_raw_error=True,
+                        timeout_s=NAT.x7_send_dm_budget(5000),
+                    )
+                    dir_ok = dir_raw_ok and dir_path in DIRECT_OR_MASQUE_PATHS
+                    if relayed_ok and dir_ok:
+                        passed += 1
+                    self.record_event(
+                        "cycle_c",
+                        w["name"],
+                        "peer_relay",
+                        "PASS" if (relayed_ok and dir_ok) else "FAIL",
+                        {
+                            "relayed": relayed_ok,
+                            "direct": dir_ok,
+                            "relayed_paths": [a["path"] for a in relayed_attempts],
+                            "relayed_attempts": relayed_attempts,
+                            "direct_path": dir_path,
+                            "direct_raw_ok": dir_raw_ok,
+                            "direct_lat_s": dir_lat_s,
+                        },
+                    )
+                    # Hold scheduled Cycle C window duration with periodic sampling + steady DMs.
+                    next_sample = time.monotonic() + self.args.sample_interval_secs
+                    hold_seq = 0
+                    while time.monotonic() < win_end and not self.stop_requested:
+                        if time.monotonic() >= next_sample:
+                            self.sample_telemetry(lab, w["name"])
+                            next_sample = time.monotonic() + self.args.sample_interval_secs
+                        hold_seq += 1
+                        self._send_dm_timed(da, db, f"{w['name']}-hold-{hold_seq}", ack_ms=4000)
+                        time.sleep(min(2.0, max(0.05, win_end - time.monotonic())))
+                    self.sample_telemetry(lab, w["name"])
+            finally:
+                self._archive_lab_logs_preserve_active(lab)
         return ("PASS" if passed == len(cc_wins) else "FAIL"), f"{passed}/{len(cc_wins)} PeerRelay 0x11 cycles ok"
 
     # ------------------------------------------------------------------
@@ -4238,7 +4614,13 @@ class ResilienceSoakRunner:
                     rel1.kill_sigkill()
                     self.record_event("rel1_sigkill", wname, "rel1", "killed", {"precondition_ok": pre_ok})
                     try:
-                        NAT.wait_until(lambda: self._send_dm_timed(p1, p2, f"{wname}-fo", ack_ms=4000)[0], 25.0, interval_s=0.5, desc="rel1 failover")
+                        def _r6_rel2_ok() -> bool:
+                            ok, _, path = self._send_dm_timed(
+                                p1, p2, f"{wname}-fo", ack_ms=4000, stop_fallback_on_raw_error=True
+                            )
+                            return ok and path in DIRECT_OR_MASQUE_PATHS
+
+                        NAT.wait_until(_r6_rel2_ok, 25.0, interval_s=0.5, desc="rel1 failover")
                         fo_s = round(time.monotonic() - t_kill, 3)
                         rk_times.append(fo_s)
                         if fo_s <= 20.0:
@@ -4614,7 +4996,7 @@ class ResilienceSoakRunner:
                     pass
             if self._active_lab is not None:
                 try:
-                    self.rotator.maybe_rotate([d.log_path for d in self._active_lab.daemons], force=True)
+                    self._archive_lab_logs_preserve_active(self._active_lab)
                 except Exception:
                     pass
                 try:
@@ -4668,6 +5050,10 @@ class ResilienceSoakRunner:
             "ant_quic_source": self.aq_src,
             "stage4_remigration_supported": self.stage4_ok,
             "default_allowlist_enabled": self.default_allowlist_enabled,
+            "log_archives_dir": str(self.rotator.archive_dir),
+            "log_archives_files": sorted(
+                p.name for p in self.rotator.archive_dir.glob("*.log.gz") if p.is_file()
+            ),
             "abort_reason": self.abort_reason,
             "infra_error": infra_err,
             "unexpected_exception": unexpected_exc,
