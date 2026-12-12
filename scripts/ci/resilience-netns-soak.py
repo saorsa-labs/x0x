@@ -81,6 +81,9 @@ STAGE4_MIN_ANT_QUIC: tuple[int, int, int] = (0, 37, 4)
 STAGE4_SKIP_REASON = (
     "ant-quic < 0.37.4, relay->direct re-arm after 0x50C7 rollback not implemented (ant-quic issue)"
 )
+PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE = (
+    "known gap: plain signed stores have no post-bootstrap anti-entropy (saorsa-labs/x0x#2502)"
+)
 NETWORK_ID_PREFIX = "x0x.resilience."
 EXTERNAL_PROBE_IP = "65.21.157.229"
 
@@ -1674,9 +1677,15 @@ def classify_restart_failure(exc: BaseException, *, proc_rc: int | None = None) 
 
 
 def _mk_check(
-    cid: str, name: str, threshold: str, observed: str, status: str
+    cid: str,
+    name: str,
+    threshold: str,
+    observed: str,
+    status: str,
+    *,
+    note: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    chk: dict[str, Any] = {
         "id": cid,
         "name": name,
         "threshold": threshold,
@@ -1684,6 +1693,9 @@ def _mk_check(
         "status": status,
         "passed": status in ("PASS", "SKIP", "no-baseline", "REPORT-ONLY"),
     }
+    if note is not None:
+        chk["note"] = note
+    return chk
 
 
 def evaluate_gates(
@@ -1836,13 +1848,26 @@ def evaluate_gates(
             and metrics.get("r4_conv_p95_s") is not None
             and metrics.get("r5a_dm_pct") is not None
         )
+        r0b_obs = (
+            f"r1_dm={metrics.get('r1_dm_pct')}%, "
+            f"r4_p95={metrics.get('r4_conv_p95_s')}s, "
+            f"r5a_dm={metrics.get('r5a_dm_pct')}%"
+        )
+        r0b_note = (
+            PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
+            if metrics.get("kv_store_policy", "signed") == "signed"
+            else None
+        )
+        if r0b_note:
+            r0b_obs = f"{r0b_obs}; {r0b_note}"
         checks.append(
             _mk_check(
                 "r0b_calibration_complete",
                 "R0b calibration metrics populated",
                 "R1-lite, R4 convergence, R5a netem measured",
-                f"r1_dm={metrics.get('r1_dm_pct')}%, r4_p95={metrics.get('r4_conv_p95_s')}s, r5a_dm={metrics.get('r5a_dm_pct')}%",
+                r0b_obs,
                 "PASS" if has_cal else "FAIL",
+                note=r0b_note,
             )
         )
 
@@ -2034,15 +2059,24 @@ def evaluate_gates(
         part_ok_cnt = int(metrics.get("partition_converged", 0))
         part_total = int(metrics.get("partition_total", 0))
         part_p95 = metrics.get("partition_conv_p95_s")
+        part_obs = f"{part_ok_cnt}/{part_total} converged, p95={part_p95}s"
+        part_note = (
+            PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
+            if metrics.get("kv_store_policy", "signed") == "signed"
+            else None
+        )
+        if part_note:
+            part_obs = f"{part_obs}; {part_note}"
         checks.append(
             _mk_check(
                 "partition_convergence",
                 "Partition cycles convergence (symmetric + asymmetric)",
                 "100% converge, p95 <= 30.0s",
-                f"{part_ok_cnt}/{part_total} converged, p95={part_p95}s",
+                part_obs,
                 "PASS"
                 if (part_total > 0 and part_ok_cnt == part_total and part_p95 is not None and float(part_p95) <= 30.0)
                 else "FAIL",
+                note=part_note,
             )
         )
         base_conv = (baseline or {}).get("convergence_s", {}).get("p95") if isinstance(baseline, dict) else None
@@ -2145,6 +2179,22 @@ def render_result_md(summary: dict[str, Any]) -> str:
     for chk in summary.get("checks", []):
         lines.append(f"| {chk['name']} | {chk['threshold']} | {chk['observed']} | **{chk['status']}** |")
     lines.append("")
+
+    part_note = summary.get("partition_convergence_note")
+    if not part_note:
+        for chk in summary.get("checks", []):
+            if chk.get("id") in ("partition_convergence", "r0b_calibration_complete") and chk.get("note"):
+                part_note = str(chk["note"])
+                break
+    if part_note:
+        lines.extend(
+            [
+                "## Partition Convergence Note",
+                "",
+                f"> **Note:** {part_note}",
+                "",
+            ]
+        )
 
     report_only = [c for c in summary.get("checks", []) if c.get("status") == "REPORT-ONLY"]
     if report_only:
@@ -2602,6 +2652,54 @@ class ResilienceSoakRunner:
     # Shared KV Convergence & Traffic Helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _assert_kv_2xx(
+        node: ResilienceDaemon,
+        action: str,
+        method: str,
+        path: str,
+        code: Any,
+        body: Any,
+    ) -> None:
+        if not (isinstance(code, int) and not isinstance(code, bool) and 200 <= code < 300):
+            raise InfraError(
+                redact_bearer_tokens(
+                    f"{node.name}: KV {action} failed ({method} {path}, http={code}, body={body})"
+                )
+            )
+
+    def _kv_put(self, node: ResilienceDaemon, store_id: str, key: str, value_b64: str) -> None:
+        path = f"/stores/{urllib.parse.quote(store_id, safe='')}/{key}"
+        code, body = node.api_req_raw("PUT", path, {"value": value_b64})
+        self._assert_kv_2xx(node, f"put {store_id}/{key}", "PUT", path, code, body)
+
+    def _write_partition_kv_batch(
+        self,
+        west_owner: ResilienceDaemon,
+        east_owner: ResilienceDaemon,
+        store_ids: list[str],
+        *,
+        count: int,
+        kv_seq: int,
+        west_prefix: str,
+        east_prefix: str,
+        value_prefix: str,
+    ) -> int:
+        written = 0
+        for k in range(count):
+            next_seq = kv_seq + 1
+            val = base64.b64encode(f"{value_prefix}-{k}".encode()).decode()
+            try:
+                self._kv_put(west_owner, store_ids[0], f"{west_prefix}{next_seq}", val)
+                self._kv_put(east_owner, store_ids[1], f"{east_prefix}{next_seq}", val)
+            except InfraError as exc:
+                exc.kv_seq = kv_seq  # type: ignore[attr-defined]
+                exc.written_pairs = written  # type: ignore[attr-defined]
+                raise
+            kv_seq = next_seq
+            written += 1
+        return kv_seq
+
     def _setup_dual_kv_stores(
         self, west_owner: ResilienceDaemon, east_owner: ResilienceDaemon, all_nodes: list[ResilienceDaemon]
     ) -> list[str]:
@@ -2611,13 +2709,123 @@ class ResilienceSoakRunner:
         ]
         store_ids: list[str] = []
         for owner, topic in stores:
-            owner.api_req_raw("POST", "/stores", {"name": topic.rsplit(".", 1)[-1], "topic": topic, "policy": "signed"})
+            c_create, b_create = owner.api_req_raw(
+                "POST", "/stores", {"name": topic.rsplit(".", 1)[-1], "topic": topic, "policy": "signed"}
+            )
+            self._assert_kv_2xx(owner, f"create store {topic}", "POST", "/stores", c_create, b_create)
             enc = urllib.parse.quote(topic, safe="")
             for node in all_nodes:
                 if node.name != owner.name and not node.offline:
-                    node.api_req_raw("POST", f"/stores/{enc}/join", {"expected_owner": owner.agent_id})
+                    join_path = f"/stores/{enc}/join"
+                    c_join, b_join = node.api_req_raw("POST", join_path, {"expected_owner": owner.agent_id})
+                    self._assert_kv_2xx(node, f"join store {topic}", "POST", join_path, c_join, b_join)
             store_ids.append(topic)
         return store_ids
+
+    def _collect_kv_timeout_detail(
+        self,
+        nodes: list[ResilienceDaemon],
+        store_ids: list[str],
+        *,
+        expected_prefix_counts: dict[str, int] | None = None,
+    ) -> dict[str, Any]:
+        expected_prefixes = dict(expected_prefix_counts or {})
+        per_node: dict[str, Any] = {}
+        for n in nodes:
+            if n.offline:
+                per_node[n.name] = {"offline": True}
+                continue
+            stores_info: dict[str, dict[str, Any]] = {}
+            present_keys: list[str] = []
+            for sid in sorted(store_ids):
+                enc = urllib.parse.quote(sid, safe="")
+                code, body = n.api_req_raw("GET", f"/stores/{enc}/keys", timeout=6.0)
+                if (
+                    isinstance(code, int)
+                    and not isinstance(code, bool)
+                    and 200 <= code < 300
+                    and isinstance(body, dict)
+                ):
+                    raw_keys = body.get("keys", [])
+                    keys_list = raw_keys if isinstance(raw_keys, list) else []
+                    items: list[tuple[str, str, str]] = []
+                    for entry in keys_list:
+                        if isinstance(entry, dict):
+                            k_str = str(entry.get("key", ""))
+                            present_keys.append(k_str)
+                            items.append((sid, k_str, str(entry.get("content_hash", ""))))
+                    items.sort()
+                    store_hash = hashlib.sha256(json.dumps(items).encode("utf-8")).hexdigest()
+                    stores_info[sid] = {"key_count": len(items), "hash": store_hash}
+                else:
+                    stores_info[sid] = {"key_count": None, "hash": None, "http_code": code}
+
+            prefixes_to_count = list(expected_prefixes.keys()) if expected_prefixes else ["k_w_", "k_e_"]
+            prefix_counts = {
+                pfx: sum(1 for k in present_keys if k.startswith(pfx))
+                for pfx in prefixes_to_count
+            }
+            missing_prefixes = {
+                pfx: max(0, expected_prefixes[pfx] - prefix_counts[pfx])
+                for pfx in expected_prefixes
+            }
+            per_node[n.name] = {
+                "stores": stores_info,
+                "prefix_counts": prefix_counts,
+                "missing_prefixes": missing_prefixes,
+            }
+
+        detail: dict[str, Any] = {"nodes": per_node}
+        if expected_prefixes:
+            detail["expected_keys"] = sum(expected_prefixes.values())
+            detail["expected_per_prefix"] = expected_prefixes
+        return detail
+
+    def _run_r4_partition_cycle(
+        self,
+        lab: ResilienceNetnsLab,
+        idx: int,
+        *,
+        cut_s: float,
+        heal_s: float,
+        seed_w: ResilienceDaemon,
+        seed_e: ResilienceDaemon,
+        all_nodes: list[ResilienceDaemon],
+        store_ids: list[str],
+        kv_seq: int,
+    ) -> tuple[bool, float, int]:
+        self.record_event("partition_inject", f"r4_{idx}", "wan_bridge", "symmetric", {"cut_s": cut_s})
+        lab.set_bridge_policy(partition="symmetric")
+        split_end = time.monotonic() + cut_s
+        kv_seq = self._write_partition_kv_batch(
+            seed_w,
+            seed_e,
+            store_ids,
+            count=10,
+            kv_seq=kv_seq,
+            west_prefix="k_w_",
+            east_prefix="k_e_",
+            value_prefix=f"w-{idx}",
+        )
+        while time.monotonic() < split_end and not self.stop_requested:
+            self.sample_telemetry(lab, f"r4_{idx}_split")
+            time.sleep(min(self.args.sample_interval_secs, max(0.2, split_end - time.monotonic())))
+        lab.set_bridge_policy(partition="none")
+        self.record_event("partition_heal", f"r4_{idx}", "wan_bridge", "healed")
+        conv_ok, conv_s = self._wait_kv_convergence(
+            all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s)
+        )
+        conv_detail: dict[str, Any] = {"secs": conv_s}
+        if not conv_ok:
+            conv_detail.update(
+                self._collect_kv_timeout_detail(
+                    all_nodes,
+                    store_ids,
+                    expected_prefix_counts={"k_w_": kv_seq, "k_e_": kv_seq},
+                )
+            )
+        self.record_event("partition_converge", f"r4_{idx}", "cluster", "ok" if conv_ok else "timeout", conv_detail)
+        return conv_ok, conv_s, kv_seq
 
     def _kv_state_hash(self, node: ResilienceDaemon, store_ids: list[str]) -> str | None:
         items: list[tuple[str, str, str]] = []
@@ -2809,23 +3017,17 @@ class ResilienceSoakRunner:
             for idx, win in enumerate(self.schedule["windows"][1:3], start=1):
                 if self.stop_requested:
                     break
-                cut_s = float(win["params"]["cut_s"])
-                heal_s = float(win["params"]["heal_s"])
-                self.record_event("partition_inject", f"r4_{idx}", "wan_bridge", "symmetric", {"cut_s": cut_s})
-                lab.set_bridge_policy(partition="symmetric")
-                split_end = time.monotonic() + cut_s
-                for k in range(10):
-                    kv_seq += 1
-                    val = base64.b64encode(f"w-{idx}-{k}".encode()).decode()
-                    seed_w.api_req_raw("PUT", f"/stores/{urllib.parse.quote(store_ids[0], safe='')}/k_w_{kv_seq}", {"value": val})
-                    seed_e.api_req_raw("PUT", f"/stores/{urllib.parse.quote(store_ids[1], safe='')}/k_e_{kv_seq}", {"value": val})
-                while time.monotonic() < split_end and not self.stop_requested:
-                    self.sample_telemetry(lab, f"r4_{idx}_split")
-                    time.sleep(min(self.args.sample_interval_secs, max(0.2, split_end - time.monotonic())))
-                lab.set_bridge_policy(partition="none")
-                self.record_event("partition_heal", f"r4_{idx}", "wan_bridge", "healed")
-                conv_ok, conv_s = self._wait_kv_convergence(all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s))
-                self.record_event("partition_converge", f"r4_{idx}", "cluster", "ok" if conv_ok else "timeout", {"secs": conv_s})
+                conv_ok, conv_s, kv_seq = self._run_r4_partition_cycle(
+                    lab,
+                    idx,
+                    cut_s=float(win["params"]["cut_s"]),
+                    heal_s=float(win["params"]["heal_s"]),
+                    seed_w=seed_w,
+                    seed_e=seed_e,
+                    all_nodes=all_nodes,
+                    store_ids=store_ids,
+                    kv_seq=kv_seq,
+                )
                 if conv_ok:
                     conv_times.append(conv_s)
 
@@ -2867,6 +3069,7 @@ class ResilienceSoakRunner:
                     "p95": percentile(conv_times, 95.0),
                     "max": max(conv_times) if conv_times else None,
                     "samples": conv_times,
+                    "note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
                 },
                 "rejoin_s": {
                     "p50": percentile(rejoin_times, 50.0),
@@ -2887,6 +3090,8 @@ class ResilienceSoakRunner:
             (self.out_dir / "baseline-0621.json").write_text(json.dumps(baseline_doc, indent=2) + "\n", encoding="utf-8")
             self.metrics.update(
                 {
+                    "kv_store_policy": "signed",
+                    "partition_convergence_note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
                     "r1_dm_pct": r1_dm_pct,
                     "r1_gossip_pct": r1_g_pct,
                     "r4_conv_p95_s": percentile(conv_times, 95.0),
@@ -3630,33 +3835,71 @@ class ResilienceSoakRunner:
                     cut_mode = str(win["params"]["cut_mode"])
                     cut_s = float(win["params"]["cut_s"])
                     heal_s = float(win["params"]["heal_s"])
-                    lab.set_bridge_policy(partition=cut_mode)
-                    self.record_event("partition_inject", wname, "wan_bridge", cut_mode)
-                    for k in range(5):
-                        kv_seq += 1
-                        val = base64.b64encode(f"{wname}-{k}".encode()).decode()
-                        seed_w.api_req_raw("PUT", f"/stores/{urllib.parse.quote(store_ids[0], safe='')}/r6w_{kv_seq}", {"value": val})
-                        seed_e.api_req_raw("PUT", f"/stores/{urllib.parse.quote(store_ids[1], safe='')}/r6e_{kv_seq}", {"value": val})
-                    # Enqueue cross-half outbox DM
+                    kv_write_err: str | None = None
                     lid = f"r6-ob-{wname}"
-                    outbox_tot += 1
-                    seed_w.api_req_raw(
-                        "POST", "/direct/send",
-                        {
-                            "agent_id": seed_e.agent_id,
-                            "payload": base64.b64encode(lid.encode()).decode(),
-                            "logical_id": lid,
-                            "deliver_until_ms": int((time.time() + 1500) * 1000),
-                        },
-                    )
-                    # Restrict synchronous DMs to intra-half pairs during partition per PLAN.md.
-                    drive_loaded_window(f"{wname}_cut", cut_s, intra_segment_only=True)
-                    lab.set_bridge_policy(partition="none")
-                    self.record_event("partition_heal", wname, "wan_bridge", "healed")
-                    c_ok, c_s = self._wait_kv_convergence(all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s))
-                    if c_ok:
-                        part_ok += 1
-                        part_times.append(c_s)
+                    lab.set_bridge_policy(partition=cut_mode)
+                    try:
+                        self.record_event("partition_inject", wname, "wan_bridge", cut_mode)
+                        try:
+                            kv_seq = self._write_partition_kv_batch(
+                                seed_w,
+                                seed_e,
+                                store_ids,
+                                count=5,
+                                kv_seq=kv_seq,
+                                west_prefix="r6w_",
+                                east_prefix="r6e_",
+                                value_prefix=wname,
+                            )
+                        except InfraError as exc:
+                            kv_seq = getattr(exc, "kv_seq", kv_seq)
+                            kv_write_err = redact_bearer_tokens(str(exc))
+                            self.record_event(
+                                "partition_kv_write",
+                                wname,
+                                "cluster",
+                                "INFRA_ERROR",
+                                {
+                                    "error": kv_write_err,
+                                    "written_pairs": getattr(exc, "written_pairs", 0),
+                                    "kv_seq": kv_seq,
+                                },
+                            )
+                        # Enqueue cross-half outbox DM
+                        outbox_tot += 1
+                        seed_w.api_req_raw(
+                            "POST", "/direct/send",
+                            {
+                                "agent_id": seed_e.agent_id,
+                                "payload": base64.b64encode(lid.encode()).decode(),
+                                "logical_id": lid,
+                                "deliver_until_ms": int((time.time() + 1500) * 1000),
+                            },
+                        )
+                        # Restrict synchronous DMs to intra-half pairs during partition per PLAN.md.
+                        drive_loaded_window(f"{wname}_cut", cut_s, intra_segment_only=True)
+                    finally:
+                        lab.set_bridge_policy(partition="none")
+                        self.record_event("partition_heal", wname, "wan_bridge", "healed")
+                    c_ok = False
+                    if kv_write_err is None:
+                        c_ok, c_s = self._wait_kv_convergence(
+                            all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s)
+                        )
+                        part_detail: dict[str, Any] = {"secs": c_s}
+                        if c_ok:
+                            part_ok += 1
+                            part_times.append(c_s)
+                        else:
+                            part_detail.update(
+                                self._collect_kv_timeout_detail(
+                                    all_nodes,
+                                    store_ids,
+                                    expected_prefix_counts={"r6w_": kv_seq, "r6e_": kv_seq},
+                                )
+                            )
+                    else:
+                        part_detail = {"error": kv_write_err, "kv_seq": kv_seq}
                     # Poll outbox receipt up to 90 s to cover post-partition retry backoff.
                     q = urllib.parse.urlencode({"agent_id": seed_e.agent_id})
                     ob_deadline = time.monotonic() + 90.0
@@ -3666,7 +3909,8 @@ class ResilienceSoakRunner:
                             outbox_ok += 1
                             break
                         time.sleep(1.0)
-                    self.record_event("partition_result", wname, "cluster", "ok" if c_ok else "timeout", {"secs": c_s})
+                    result_outcome = "INFRA_ERROR" if kv_write_err is not None else ("ok" if c_ok else "timeout")
+                    self.record_event("partition_result", wname, "cluster", result_outcome, part_detail)
                 elif kind == "r6_impaired_pmtu":
                     pm_tot += 1
                     p = win["params"]
@@ -3854,6 +4098,8 @@ class ResilienceSoakRunner:
                     "overall_gossip_pct": overall_g_pub_pct,
                     "overall_dm_pct": round(100.0 * all_d[0] / max(1, all_d[1]), 3),
                     "outbox_settlement_pct": round(100.0 * outbox_ok / max(1, outbox_tot), 3) if outbox_tot else 100.0,
+                    "kv_store_policy": "signed",
+                    "partition_convergence_note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
                     "partition_converged": part_ok,
                     "partition_total": part_tot,
                     "partition_conv_p95_s": percentile(part_times, 95.0),
@@ -3974,6 +4220,8 @@ class ResilienceSoakRunner:
             "checks": checks,
             "schedule": self.schedule,
         }
+        if self.scenario in ("r0b", "r6"):
+            summary["partition_convergence_note"] = PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
         (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (self.out_dir / "RESULT.md").write_text(render_result_md(summary), encoding="utf-8")
         if exit_override is not None:
