@@ -5,7 +5,7 @@ These five real, separate-peer lib selectors form one component candidate. They 
 | Exact selector under `legacy_bus_interop_tests::` | Required evidence |
 |---|---|
 | `bus_only_interop_default_positive_and_optout_negative` | D typed decrypt/trust positive; O bounded300ms non-observation after its separate bus publish; same O inner ciphertext succeeds targeted |
-| `optout_sender_bus_fallback_reaches_bus_only_receiver` | L2 targeted subscription absent before/after; actual typed decrypt; same-request production fallback trace; v1 ACK |
+| `default_sender_bus_fallback_reaches_bus_only_receiver` (an opt-out sender never falls back to the bus since #2487) | L2 targeted subscription absent before/after; actual typed decrypt; same-request production fallback trace; v1 ACK |
 | `optout_receiver_still_receives_modern_targeted_dm` | O3 verified typed delivery through signed targeted gossip while its bus subscription stays absent |
 | `default_keeps_bus_subscription_and_optout_does_not` | Real Agent post-join default/opt-out subscription states |
 | `paired_controlled_load_bus_eager_attempts_default_vs_optout` | Four-node fresh topology, literal lifetime universe, raw t0/t1, fixed200×4096-byte generator workload, positive/default and zero/opt-out attempt oracles |

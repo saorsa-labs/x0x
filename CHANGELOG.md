@@ -7,6 +7,9 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - **Wave 2 and hop-local control diagnostics (#2487):** `GET /diagnostics/gossip` adds `wave2`, the saorsa-gossip Wave 2 counters (unsigned control batches, ops and bytes sent and received, PRUNE/GRAFT/IDONTWANT, `v3_egress_skipped_legacy`), and `inbound_hop_local_control.{frames,bytes}`, which counts the SG hop-local control frames that `inbound_by_topic` skips. Existing fields are unchanged. Diagnostics only: no behaviour or wire change.
+### Fixed
+
+- **Legacy DM bus flood (#2487, A06 amendment of 12 Dec 2026):** a Full relay sends each leaf-filter push (`X0XFLT`) over raw QUIC only, with no retry and no DM inbox or `x0x/dm/v1/bus` fallback. A Leaf with no live direct connection is skipped and counted in the new `leaf_protocol.push_skipped_no_direct` on `GET /diagnostics/gossip`; it recovers through gossip repair. `leaf_push_tap` never copies bus or DM inbox frames, so a push is never re-wrapped. A node with `skip_legacy_dm_bus = true` drops bus frames in every participation mode instead of delivering or forwarding them (new `relay_fanout.legacy_dm_bus_dropped`), and its DM sends never publish on the bus, also when the inbox publish fails. `x0x/dm/v1/bus` admission priority is `Normal` (was `Critical`); DM inbox topics stay `Critical`. Defaults are unchanged (`skip_legacy_dm_bus = false`, plain-Leaf `byte_policy = observe_only`). Adds `Agent::send_leaf_filter_push` and `leaf_protocol::LeafPushSendOutcome`. No wire change.
 
 ## [0.63.0] - 2026-12-11
 
