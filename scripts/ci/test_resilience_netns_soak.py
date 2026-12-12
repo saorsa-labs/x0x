@@ -2584,6 +2584,316 @@ class TestR2HarnessFixes(unittest.TestCase):
             self.assertIn("log_archives", md)
             self.assertIn(str(runner.rotator.archive_dir), md)
 
+    def test_raw_only_failover_probes_pass_x6_stage5_dm_timeout(self) -> None:
+        min_timeout = MOD.NAT.X6_STAGE5_DM_TIMEOUT_S
+        self.assertGreaterEqual(min_timeout, 20.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) _verify_rel1_relay_precondition + _run_r2_cycle_b_window.
+            runner_r2 = self._make_runner(tmp, "r2")
+            lab = mock.MagicMock()
+            da = mock.MagicMock()
+            da.name = "peer_a"
+            da.agent_id = "aa" * 32
+            db = mock.MagicMock()
+            db.name = "peer_b"
+            db.agent_id = "bb" * 32
+            rel1 = mock.MagicMock()
+            rel1.name = "rel1"
+            rel1.offline = False
+            rel2 = mock.MagicMock()
+            rel2.name = "rel2"
+
+            rel1_bytes = iter([100, 700])
+            rel1.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel1_bytes)}})
+            rel2_bytes = iter([200, 900])
+            rel2.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel2_bytes)}})
+
+            r2_raw_probe_timeouts: list[float] = []
+
+            def da_req(method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                if method == "POST" and path == "/direct/send":
+                    assert body is not None
+                    if "deliver_until_ms" in body:
+                        return 202, {"ok": True, "outcome": "queued", "logical_id": body["logical_id"]}
+                    self.assertIs(body.get("stop_fallback_on_raw_error"), True)
+                    r2_raw_probe_timeouts.append(timeout)
+                    return 200, {"ok": True, "path": "raw_quic_acked"}
+                if method == "GET" and path.startswith("/direct/receipts/"):
+                    return 200, {"status": "delivered"}
+                return 200, {"ok": True}
+
+            da.api_req_raw.side_effect = da_req
+            res = runner_r2._run_r2_cycle_b_window(
+                lab,
+                {"name": "cycle_b_01", "params": {"fault_mode": "nft_blackhole"}},
+                wan_a="198.52.4.10",
+                wan_b="198.52.5.10",
+                rel1_ip="198.52.3.10",
+                da=da,
+                db=db,
+                rel1=rel1,
+                rel2=rel2,
+                bg_blackout=threading.Event(),
+                failover_timeout_s=5.0,
+                outbox_poll_timeout_s=5.0,
+                outbox_poll_interval_s=0.01,
+            )
+            self.assertTrue(res["failover_ok"])
+            # 1 precondition probe + 1 failover probe.
+            self.assertEqual(len(r2_raw_probe_timeouts), 2)
+            for t in r2_raw_probe_timeouts:
+                self.assertGreaterEqual(t, min_timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2) R6 r6_rel1_sigkill precondition + failover probes.
+            root = Path(tmp)
+            fake_bin = root / "x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            args = MOD.build_arg_parser().parse_args(
+                ["r6", "--binary", str(fake_bin), "--out", str(root / "out"), "--nodes", "6", "--cycles", "1"]
+            )
+            args.scenario = "r6"
+            runner_r6 = MOD.ResilienceSoakRunner(args)
+            runner_r6.schedule["windows"] = [
+                {
+                    "index": 0,
+                    "name": "c01_rel1_sigkill",
+                    "kind": "r6_rel1_sigkill",
+                    "cycle": 1,
+                    "start_s": 0.0,
+                    "end_s": 0.0,
+                    "duration_s": 0.0,
+                    "params": {"restart_after_s": 0.0},
+                },
+            ]
+
+            r6_raw_probe_timeouts: list[float] = []
+            rel1_bytes_r6 = iter([100, 600])
+
+            class FakeR6Lab:
+                def __init__(self, *_a: object, **_kw: object) -> None:
+                    self.namespaces: list[str] = []
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: dict[str, object] = {}
+
+                def __enter__(self) -> FakeR6Lab:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def build_two_segment_wan(self, mtu: int = 1500) -> dict[str, str]:
+                    return {"wan_west": "wan_w", "wan_bridge": "wan_br", "wan_east": "wan_e"}
+
+                def add_wan_host(
+                    self, _w: str, name: str, octet: int, enable_v6: bool = False, **_kw: object
+                ) -> tuple[str, str, str | None]:
+                    ns = f"ns_{name}"
+                    self.namespaces.append(ns)
+                    return ns, f"198.52.10.{octet}", ("3fff:100::10" if enable_v6 else None)
+
+                def set_netem_impaired(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_mtu(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_policy(self, **_kw: object) -> None:
+                    return None
+
+                def start_resilience_daemon(
+                    self, name: str, role: str, ns: str, *, segment: str = "west", sentinel: bool = False, **_kw: object
+                ) -> object:
+                    def api_fn(
+                        method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0
+                    ) -> tuple[int, dict[str, object]]:
+                        if name == "rel1" and method == "GET" and path == "/diagnostics/connectivity":
+                            return 200, {"relay": {"bytes_forwarded": next(rel1_bytes_r6, 600)}}
+                        if name == "seed_w" and method == "POST" and path == "/direct/send":
+                            assert body is not None
+                            if body.get("stop_fallback_on_raw_error") is True:
+                                r6_raw_probe_timeouts.append(timeout)
+                            return 200, {"ok": True, "path": "raw_quic_acked"}
+                        return 200, {"ok": True}
+
+                    node = TestKvStoreHardeningAndEvidence._make_node(name, f"ag_{name}", api_fn)
+                    node.role = role
+                    node.ns = ns
+                    node.segment = segment
+                    node.sentinel = sentinel
+                    node.kill_sigkill = mock.MagicMock()
+                    self.daemons[name] = node
+                    return node
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeR6Lab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(runner_r6, "sample_telemetry"),
+                mock.patch.object(runner_r6, "_setup_dual_kv_stores", return_value=["kv_w", "kv_e"]),
+                mock.patch.object(runner_r6, "_setup_plain_signed_obs_stores", return_value=(["obs_w", "obs_e"], None)),
+                mock.patch.object(runner_r6, "_safe_restart", return_value=(True, 1.0)),
+                mock.patch.object(runner_r6, "_archive_lab_logs_preserve_active"),
+            ):
+                runner_r6._run_r6()
+
+            self.assertEqual(len(r6_raw_probe_timeouts), 2)
+            for t in r6_raw_probe_timeouts:
+                self.assertGreaterEqual(t, min_timeout)
+            self.assertEqual(runner_r6.metrics["rel1_kill_passed"], 1)
+            self.assertEqual(runner_r6.metrics["rel1_kill_total"], 1)
+
+    def test_cycle_c_setup_assertion_failure_returns_fail_archives_logs_and_preserves_r2_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            runner.schedule["windows"] = [
+                {"name": "cycle_c_01", "kind": "r2_cycle_c", "duration_s": 0.0, "params": {}},
+            ]
+            created_daemons: list[object] = []
+
+            class FakeCycleCSetupFailDaemon:
+                def __init__(self, name: str, agent_id: str, machine_id: str, log_path: Path) -> None:
+                    self.name = name
+                    self.agent_id = agent_id
+                    self.machine_id = machine_id
+                    self.log_path = log_path
+                    self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.log_path.write_text(f"2026-12-12T22:00:00Z INFO {name}: setup log line\n", encoding="utf-8")
+
+                def wait_ready(self) -> None:
+                    return None
+
+                def diag(self) -> dict[str, object]:
+                    return {
+                        "per_peer_transport": [
+                            {"peer_id": "11" * 32, "connected": True, "generation": 1},
+                            {"peer_id": "22" * 32, "connected": True, "generation": 1},
+                        ]
+                    }
+
+                def read_new_log_lines(self) -> list[str]:
+                    return []
+
+            class FakeCycleCSetupFailLab:
+                def __init__(self, scenario: str, binary: Path, out_dir: Path, **_kw: object) -> None:
+                    self.scenario = scenario
+                    self.out_dir = out_dir
+                    self.namespaces: dict[str, object] = {}
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: list[FakeCycleCSetupFailDaemon] = []
+
+                def __enter__(self) -> FakeCycleCSetupFailLab:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def add_ns(self, name: str) -> str:
+                    return f"ns_{name}"
+
+                def enable_forwarding(self, *_a: object, **_k: object) -> None:
+                    return None
+
+                def add_wan_host(self, _wan: str, name: str, _oct: int) -> tuple[str, str, None]:
+                    return f"ns_{name}", "198.52.8.10", None
+
+                def add_nat_peer_slot(self, _wan: str, name: str, *_a: object, **_k: object) -> tuple[str, str, str, None]:
+                    ip = "198.52.4.10" if name == "ca" else "198.52.5.10"
+                    return f"r_{name}", f"ns_{name}", ip, None
+
+                def set_bridge_policy(self, **_kw: object) -> None:
+                    return None
+
+                def start_resilience_daemon(self, name: str, _role: str, _ns: str, **_kw: object) -> FakeCycleCSetupFailDaemon:
+                    ids = {
+                        "charlie": ("00" * 32, "00" * 32),
+                        "pr_a": ("aa" * 32, "11" * 32),
+                        "pr_b": ("bb" * 32, "22" * 32),
+                    }
+                    aid, mid = ids[name]
+                    d = FakeCycleCSetupFailDaemon(name, aid, mid, self.out_dir / "logs" / f"{name}.log")
+                    self.daemons.append(d)
+                    created_daemons.append(d)
+                    return d
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeCycleCSetupFailLab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(MOD.NAT, "_wait_gossip_discover"),
+                mock.patch.object(
+                    MOD.NAT,
+                    "_wait_dm_capability_retained",
+                    side_effect=MOD.AssertionFailure(
+                        "dm capability advert timed out Authorization: Bearer secret-cycle-c-tok"
+                    ),
+                ),
+            ):
+                status, detail = runner._run_r2_cycle_c()
+
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(
+                detail,
+                "setup failed: dm capability advert timed out Authorization: Bearer <REDACTED>",
+            )
+            self.assertNotIn("secret-cycle-c-tok", detail)
+
+            events = [json.loads(ln) for ln in runner.events_jsonl.read_text(encoding="utf-8").splitlines() if ln]
+            setup_evs = [ev for ev in events if ev["event"] == "cycle_c_setup"]
+            self.assertEqual(len(setup_evs), 1)
+            self.assertEqual(setup_evs[0]["phase"], "r2_cycle_c")
+            self.assertEqual(setup_evs[0]["target"], "peer_relay")
+            self.assertEqual(setup_evs[0]["outcome"], "FAIL")
+            self.assertIn("Authorization: Bearer <REDACTED>", str(setup_evs[0]["detail"]))
+            self.assertNotIn("secret-cycle-c-tok", str(setup_evs[0]["detail"]))
+
+            # Logs are still archived without truncating active log files.
+            archives = sorted((runner.out_dir / "log_archives").glob("*.log.gz"))
+            self.assertEqual(len(archives), 3)
+            for d in created_daemons:
+                self.assertGreater(d.log_path.stat().st_size, 0)
+
+            # Verify R2 gates preserve Cycle A/B PASS while failing only r2_cycle_c (not INFRA_ERROR).
+            r2_metrics = {
+                "isolation_verified": True,
+                "unexpected_exits": 0,
+                "panic_lines": 0,
+                "sqlite_errors": 0,
+                "agent_id_drifts": 0,
+                "unallowlisted_error_classes": 0,
+                "cycle_a_passed": 6,
+                "cycle_a_total": 6,
+                "cycle_a_product_failures": 0,
+                "cycle_a_generation_preserved": True,
+                "cycle_a_failover_p95_s": 1.2,
+                "cycle_a_stage4_status": "SKIP",
+                "cycle_a_stage4_detail": MOD.STAGE4_SKIP_REASON,
+                "cycle_b_passed": 6,
+                "cycle_b_total": 6,
+                "cycle_b_failover_max_s": 12.0,
+                "cycle_b_dm_pct": 100.0,
+                "cycle_b_outbox_pct": 100.0,
+                "cycle_c_status": status,
+                "cycle_c_detail": detail,
+                "max_rss_mb": 120.0,
+                "rss_slope_mb_per_h": 0.5,
+            }
+            checks, overall = MOD.evaluate_gates("r2", r2_metrics)
+            self.assertEqual(overall, "FAIL")
+            by_id = {c["id"]: c for c in checks}
+            self.assertEqual(by_id["r2_cycle_a"]["status"], "PASS")
+            self.assertEqual(by_id["r2_cycle_b"]["status"], "PASS")
+            self.assertEqual(by_id["r2_cycle_c"]["status"], "FAIL")
+            self.assertEqual(by_id["r2_cycle_c"]["observed"], detail)
+
+            # InfraError (e.g. isolation violation) in Cycle C setup must still propagate.
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeCycleCSetupFailLab),
+                mock.patch.object(MOD, "verify_lab_isolation", side_effect=MOD.InfraError("isolation leaked")),
+            ):
+                with self.assertRaises(MOD.InfraError):
+                    runner._run_r2_cycle_c()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2731,6 +2731,7 @@ class ResilienceSoakRunner:
                 f"{phase}-rel1-precond-{attempt}-" + ("R" * 512),
                 ack_ms=5000,
                 stop_fallback_on_raw_error=True,
+                timeout_s=NAT.X6_STAGE5_DM_TIMEOUT_S,
             )
             c1, b1_body = rel1.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
             cur_b = int(((b1_body.get("relay") or {}) if c1 == 200 else {}).get("bytes_forwarded") or 0)
@@ -4131,6 +4132,7 @@ class ResilienceSoakRunner:
                     f"{w['name']}-probe-" + ("R" * 512),
                     ack_ms=4000,
                     stop_fallback_on_raw_error=True,
+                    timeout_s=NAT.X6_STAGE5_DM_TIMEOUT_S,
                 )
                 probe_paths.append(path)
                 return ok and path in DIRECT_OR_MASQUE_PATHS
@@ -4352,6 +4354,10 @@ class ResilienceSoakRunner:
                         self._send_dm_timed(da, db, f"{w['name']}-hold-{hold_seq}", ack_ms=4000)
                         time.sleep(min(2.0, max(0.05, win_end - time.monotonic())))
                     self.sample_telemetry(lab, w["name"])
+            except AssertionFailure as exc:
+                err = redact_bearer_tokens(str(exc))
+                self.record_event("cycle_c_setup", "r2_cycle_c", "peer_relay", "FAIL", err)
+                return "FAIL", f"setup failed: {err}"
             finally:
                 self._archive_lab_logs_preserve_active(lab)
         return ("PASS" if passed == len(cc_wins) else "FAIL"), f"{passed}/{len(cc_wins)} PeerRelay 0x11 cycles ok"
@@ -4616,7 +4622,12 @@ class ResilienceSoakRunner:
                     try:
                         def _r6_rel2_ok() -> bool:
                             ok, _, path = self._send_dm_timed(
-                                p1, p2, f"{wname}-fo", ack_ms=4000, stop_fallback_on_raw_error=True
+                                p1,
+                                p2,
+                                f"{wname}-fo",
+                                ack_ms=4000,
+                                stop_fallback_on_raw_error=True,
+                                timeout_s=NAT.X6_STAGE5_DM_TIMEOUT_S,
                             )
                             return ok and path in DIRECT_OR_MASQUE_PATHS
 
