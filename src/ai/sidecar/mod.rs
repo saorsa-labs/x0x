@@ -12,11 +12,14 @@ mod supervisor;
 
 use std::path::PathBuf;
 
-pub use fetch::{fetch_sidecar, ByteStream, ReqwestSidecarFetcher, SidecarFetcher};
+pub use fetch::{
+    fetch_sidecar, sha256_file_hex, ByteStream, InstalledSidecar, ReqwestSidecarFetcher,
+    SidecarFetcher, VerifiedSidecarFile,
+};
 pub use manifest::{
     sidecar_manifest_signing_payload, verify_signed_sidecar_manifest,
-    verify_signed_sidecar_manifest_with_release_key, ArchiveFormat, SidecarArtifact,
-    SidecarManifest, SIDECAR_MANIFEST_SCHEMA, SIDECAR_MANIFEST_SIGNING_DOMAIN,
+    verify_signed_sidecar_manifest_with_release_key, ArchiveFormat, SidecarArtifact, SidecarFile,
+    SidecarFileKind, SidecarManifest, SIDECAR_MANIFEST_SCHEMA, SIDECAR_MANIFEST_SIGNING_DOMAIN,
 };
 pub use pidfile::{
     read_pidfile, reclaim_orphan, remove_pidfile, write_pidfile, OrphanReclaimOutcome,
@@ -85,9 +88,28 @@ pub enum SidecarError {
         target: String,
     },
 
-    /// `binary_path_in_archive` failed relative-path validation.
-    #[error("invalid binary_path_in_archive {0:?}")]
-    InvalidBinaryPath(String),
+    /// File path in the manifest failed relative-path validation.
+    #[error("invalid path_in_archive {0:?}")]
+    InvalidFilePath(String),
+
+    /// Shared library entry in the manifest has a disallowed filename.
+    #[error("invalid shared library filename {0:?}: must match lib*.dylib or lib*.so[.N]")]
+    InvalidSharedLibraryName(String),
+
+    /// Manifest artifact does not contain exactly one executable file entry.
+    #[error("sidecar artifact must declare exactly one executable file, found {count}")]
+    InvalidExecutableCount {
+        /// Number of executable entries declared in the artifact.
+        count: usize,
+    },
+
+    /// Two file entries in a manifest artifact share the same archive path.
+    #[error("duplicate path_in_archive in sidecar artifact: {0:?}")]
+    DuplicateFilePath(String),
+
+    /// Two file entries in a manifest artifact map to the same installed filename.
+    #[error("duplicate installed filename in sidecar artifact: {0:?}")]
+    DuplicateInstalledFileName(String),
 
     /// Requested target triple is not present in the verified manifest.
     #[error("target {target:?} not found in sidecar manifest")]
@@ -125,6 +147,28 @@ pub enum SidecarError {
         actual: String,
     },
 
+    /// Extracted or installed sidecar file SHA-256 does not match the signed manifest.
+    #[error("sidecar file SHA-256 mismatch for {}: expected {expected}, got {actual}", path.display())]
+    BinarySha256Mismatch {
+        /// Path to the extracted archive entry or installed file.
+        path: PathBuf,
+        /// Expected lowercase hex SHA-256 from the manifest.
+        expected: String,
+        /// Computed lowercase hex SHA-256.
+        actual: String,
+    },
+
+    /// Managed sidecar spawn requested without verified expected file hashes.
+    #[error("managed sidecar requires verified file hashes in configuration")]
+    MissingExpectedBinaryHash,
+
+    /// Unexpected unlisted file found in a managed per-release installation directory.
+    #[error("unexpected unlisted file in sidecar install directory: {}", path.display())]
+    UnexpectedFileInInstallDir {
+        /// Path to the unexpected file or directory entry.
+        path: PathBuf,
+    },
+
     /// Archive contains an entry with an unsafe or traversing path.
     #[error("unsafe path in sidecar archive: {path:?}")]
     ArchivePathTraversal {
@@ -148,10 +192,10 @@ pub enum SidecarError {
         path: String,
     },
 
-    /// Pinned binary path was not found in the archive.
-    #[error("binary {path:?} not found in sidecar archive")]
-    MissingBinaryInArchive {
-        /// Expected relative binary path.
+    /// Pinned file path was not found in the archive.
+    #[error("pinned file {path:?} not found in sidecar archive")]
+    MissingFileInArchive {
+        /// Expected relative file path.
         path: String,
     },
 

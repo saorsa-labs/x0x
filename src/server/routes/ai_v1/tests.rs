@@ -840,6 +840,14 @@ async fn v1_auth_owner_rider_scope_and_unauthenticated() {
     );
     let (status, _) = send(&app, request("GET", "/status", Some(&rider), None)).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "infer:use opens only /v1");
+
+    let session = state.sessions.issue();
+    let (status, _) = send(&app, request("GET", "/v1/models", Some(&session), None)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GUI session tokens remain accepted on /v1"
+    );
 }
 
 #[tokio::test]
@@ -1202,4 +1210,308 @@ fn anthropic_empty_stop_sequences_are_dropped() {
     }))
     .expect("request");
     assert_eq!(anthropic_to_chat(request).expect("chat").stop, None);
+}
+
+#[tokio::test]
+async fn v1_messages_tool_choice_maps_valid_values_and_rejects_malformed_with_400() {
+    let mock = Mock::new(1, Behaviour::Normal);
+    let (state, _dir) = state_with(Some(Arc::clone(&mock)), GateLimits::default()).await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let valid_cases = [
+        (json!({"type": "auto"}), json!("auto")),
+        (json!({"type": "any"}), json!("required")),
+        (json!({"type": "none"}), json!("none")),
+        (
+            json!({"type": "tool", "name": "get_weather"}),
+            json!({"type": "function", "function": {"name": "get_weather"}}),
+        ),
+    ];
+    for (input, expected) in &valid_cases {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": input
+        });
+        let (status, _) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "valid tool_choice {input}");
+        let recorded = mock.requests.lock().expect("requests");
+        assert_eq!(
+            recorded.last().and_then(|r| r.tool_choice.as_ref()),
+            Some(expected),
+            "mapped tool_choice for {input}"
+        );
+    }
+
+    let valid_count = mock.requests.lock().expect("requests").len();
+    assert_eq!(valid_count, valid_cases.len());
+
+    let invalid_cases = [
+        json!({"type": "tool"}),
+        json!({"type": "tool", "name": ""}),
+        json!({"type": "tool", "name": "   "}),
+        json!({"type": "tool", "name": 123}),
+        json!({"type": "tool", "name": null}),
+        json!({"type": "unknown"}),
+        json!({}),
+        json!({"type": 42}),
+        json!("auto"),
+        json!(123),
+        json!(["auto"]),
+        json!(true),
+    ];
+    for bad in invalid_cases {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": bad
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "malformed tool_choice {bad} must return 400"
+        );
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+    }
+
+    let long_choice = "x".repeat(120);
+    let odd_choice = "bad\"choice\n<x>/é 1_2-3";
+    for (raw, expected) in [
+        (long_choice.as_str(), "x".repeat(64)),
+        (odd_choice, "bad?choice??x????1_2-3".to_string()),
+    ] {
+        let body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": raw}
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        assert_eq!(
+            err["error"]["message"].as_str(),
+            Some(format!("unsupported tool_choice type \"{expected}\"").as_str())
+        );
+    }
+
+    assert_eq!(
+        mock.requests.lock().expect("requests").len(),
+        valid_count,
+        "malformed tool_choice requests must never reach the backend"
+    );
+}
+
+#[tokio::test]
+async fn v1_messages_rejects_unsupported_content_blocks_naming_sanitized_type() {
+    let mock = Mock::new(1, Behaviour::Normal);
+    let (state, _dir) = state_with(Some(Arc::clone(&mock)), GateLimits::default()).await;
+    let app = router(&state);
+    let token = state.api_token.clone();
+
+    let secret = "TOP_SECRET_PAYLOAD_DO_NOT_ECHO";
+    let long_type = "a".repeat(100);
+    let long_expected = "a".repeat(64);
+    let odd_type = "bad\"type\n<x>/é 1_2-3";
+    let odd_expected = "bad?type??x????1_2-3";
+
+    let message_cases = [
+        (
+            "user",
+            json!({"type": "image", "source": {"type": "base64", "data": secret}}),
+            "image",
+        ),
+        (
+            "assistant",
+            json!({"type": "thinking", "thinking": secret, "signature": "sig"}),
+            "thinking",
+        ),
+        (
+            "assistant",
+            json!({"type": "redacted_thinking", "data": secret}),
+            "redacted_thinking",
+        ),
+        (
+            "user",
+            json!({"type": long_type, "secret": secret}),
+            long_expected.as_str(),
+        ),
+        (
+            "user",
+            json!({"type": odd_type, "secret": secret}),
+            odd_expected,
+        ),
+    ];
+
+    for (role, block, expected_type) in message_cases {
+        let body = messages_body(false, json!([{"role": role, "content": [block]}]));
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(body)),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {expected_type}"
+        );
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported by this gateway (text, tool_use and tool_result only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+    }
+
+    let nested_cases = [
+        (
+            json!({"type": "image", "source": {"data": secret}}),
+            "image",
+        ),
+        (json!({"type": "thinking", "thinking": secret}), "thinking"),
+        (
+            json!({"type": "redacted_thinking", "data": secret}),
+            "redacted_thinking",
+        ),
+        (
+            json!({"type": long_type, "secret": secret}),
+            long_expected.as_str(),
+        ),
+        (json!({"type": odd_type, "secret": secret}), odd_expected),
+    ];
+
+    for (block, expected_type) in &nested_cases {
+        let system_body = json!({
+            "model": "mock-model",
+            "max_tokens": 32,
+            "system": [block],
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(system_body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported in system (text only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+
+        let tool_result_body = messages_body(
+            false,
+            json!([{
+                "role": "user",
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": [block]
+                }]
+            }]),
+        );
+        let (status, response) = send(
+            &app,
+            request("POST", "/v1/messages", Some(&token), Some(tool_result_body)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let err = json_body(response).await;
+        assert_eq!(err["type"], "error", "{err}");
+        assert_eq!(err["error"]["code"], "invalid_request", "{err}");
+        let msg = err["error"]["message"].as_str().expect("message");
+        assert_eq!(
+            msg,
+            format!(
+                "content block type \"{expected_type}\" is not supported in tool_result content (text only)"
+            )
+        );
+        assert!(!msg.contains(secret), "message leaked block content: {msg}");
+    }
+
+    let missing_or_non_string_type_blocks = [
+        json!({"secret": secret}),
+        json!({"type": 42, "secret": secret}),
+        json!({"type": null, "secret": secret}),
+        json!({"type": true, "secret": secret}),
+    ];
+    for block in &missing_or_non_string_type_blocks {
+        let requests = [
+            messages_body(false, json!([{"role": "user", "content": [block]}])),
+            json!({
+                "model": "mock-model",
+                "max_tokens": 32,
+                "system": [block],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            messages_body(
+                false,
+                json!([{
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "call_1",
+                        "content": [block]
+                    }]
+                }]),
+            ),
+        ];
+        for body in requests {
+            let (status, response) = send(
+                &app,
+                request("POST", "/v1/messages", Some(&token), Some(body)),
+            )
+            .await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "block with missing/non-string type must return 400: {block}"
+            );
+            let err = json_body(response).await;
+            assert_eq!(err["type"], "error", "{err}");
+            assert_eq!(err["error"]["type"], "invalid_request_error", "{err}");
+            assert_eq!(err["error"]["code"], "invalid_json", "{err}");
+            let msg = err["error"]["message"].as_str().expect("message");
+            assert!(!msg.contains(secret), "message leaked block content: {msg}");
+        }
+    }
+
+    assert!(
+        mock.requests.lock().expect("requests").is_empty(),
+        "unsupported or malformed content blocks must never reach the backend"
+    );
 }
