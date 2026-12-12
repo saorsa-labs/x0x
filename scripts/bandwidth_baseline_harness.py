@@ -33,6 +33,34 @@ import bandwidth_baseline_analyze as analyzer  # noqa: E402
 
 NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+# Diagnostics fields added after v0.62.1 (mirrors soak063.py's compat list).
+V062_TOLERATED_MISSING_DIAG_FIELDS: tuple[str, ...] = (
+    "dm_bus_payload_kinds",
+    "outbound_by_topic_named",
+    "subscribed_topics",
+    "leaf_egress",
+    "identity_authority",
+    "egress_budget.auto_promoted_budget",
+    "participation.auto_promoted",
+    "participation.auto_promote_public",
+    "participation.auto_promote_blocked_reason",
+    "participation.reason",
+)
+
+
+def _is_v062_or_older(version: Any) -> bool:
+    if not isinstance(version, str) or not version.strip():
+        return False
+    parts = version.strip().lstrip("v").split(".")
+    if len(parts) < 2:
+        return False
+    try:
+        major = int(parts[0])
+        minor = int(parts[1].split("-", 1)[0])
+    except ValueError:
+        return False
+    return (major, minor) <= (0, 62)
+
 
 def alloc_port(kind: int) -> int:
     with socket.socket(socket.AF_INET, kind) as sock:
@@ -105,6 +133,8 @@ class LocalDaemon:
             f'api_address = "127.0.0.1:{self.api_port}"\n'
             f'bind_address = "127.0.0.1:{self.quic_port}"\n'
             f'log_level = "{self.log_level}"\n'
+            "mdns_enabled = false\n"
+            "port_mapping_enabled = false\n"
             f"bootstrap_peers = [{peers}]\n"
             "\n"
             "[gossip]\n"
@@ -125,6 +155,7 @@ class LocalDaemon:
             str(self.config_path),
             "--no-hard-coded-bootstrap",
             "--skip-update-check",
+            "--no-port-mapping",
         ]
 
     def start(self) -> None:
@@ -258,8 +289,8 @@ def build_cluster(
 ) -> list[LocalDaemon]:
     if seed_count < 1:
         raise ValueError("--seeds must be >= 1")
-    if auto_promote_count < 1:
-        raise ValueError("--auto-promote must be >= 1")
+    if auto_promote_count < 0:
+        raise ValueError("--auto-promote must be >= 0")
     if seed_count + auto_promote_count >= total_nodes:
         raise ValueError("--nodes must exceed --seeds + --auto-promote so Leaf nodes exist")
 
@@ -391,11 +422,22 @@ def wait_for_mesh_and_promotion(
         time.sleep(min(poll_interval_secs, max(0.01, extra_deadline - time.monotonic())))
 
 
-def validate_harness_report(report: dict[str, Any]) -> list[str]:
+def validate_harness_report(
+    report: dict[str, Any],
+    *,
+    require_auto_promote: bool | None = None,
+) -> list[str]:
     errors: list[str] = []
     nodes = report.get("nodes")
     if not isinstance(nodes, dict) or not nodes:
         return ["report contains no nodes"]
+
+    if require_auto_promote is None:
+        cfg = report.get("config")
+        if isinstance(cfg, dict) and cfg.get("auto_promote") is not None:
+            require_auto_promote = int(cfg["auto_promote"]) > 0
+        else:
+            require_auto_promote = True
 
     cluster_upload_bytes = 0
     cluster_topic_msgs = 0
@@ -436,11 +478,27 @@ def validate_harness_report(report: dict[str, Any]) -> list[str]:
                     f"auto_promoted={auto_promoted_end!r}"
                 )
         elif role == "leaf":
-            if (
-                mode_end != "leaf"
-                or reason_end != "default_leaf"
-                or auto_promoted_end is True
-            ):
+            tolerate_missing_d5 = (not require_auto_promote) or _is_v062_or_older(
+                entry.get("version")
+            )
+            reason_bad = (
+                reason_end is not None and reason_end != "default_leaf"
+                if (
+                    tolerate_missing_d5
+                    and "participation.reason" in V062_TOLERATED_MISSING_DIAG_FIELDS
+                )
+                else reason_end != "default_leaf"
+            )
+            auto_promoted_bad = (
+                auto_promoted_end is True
+                if (
+                    tolerate_missing_d5
+                    and "participation.auto_promoted"
+                    in V062_TOLERATED_MISSING_DIAG_FIELDS
+                )
+                else auto_promoted_end is not False
+            )
+            if mode_end != "leaf" or reason_bad or auto_promoted_bad:
                 errors.append(
                     f"{name}: expected leaf mode='leaf', reason='default_leaf', "
                     f"and auto_promoted=False, got mode={mode_end!r}, "
@@ -471,7 +529,12 @@ def validate_harness_report(report: dict[str, Any]) -> list[str]:
         ):
             errors.append(f"{name}: no traffic counters moved during window")
 
-    for required_role in ("seed_full", "auto_promote", "leaf"):
+    required_roles = (
+        ("seed_full", "auto_promote", "leaf")
+        if require_auto_promote
+        else ("seed_full", "leaf")
+    )
+    for required_role in required_roles:
         if role_counts.get(required_role, 0) < 1:
             errors.append(f"missing required role in report: {required_role}")
 
@@ -521,7 +584,7 @@ def run_harness(args: argparse.Namespace) -> dict[str, Any]:
         wait_for_mesh_and_promotion(
             daemons,
             args.warmup_secs,
-            require_auto_promote=True,
+            require_auto_promote=(args.auto_promote > 0),
         )
 
         sample_count = max(2, int(args.window_secs // args.sample_interval_secs) + 1)
@@ -681,7 +744,10 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         sys.stderr.write(f"a0 baseline harness failed: {exc}\n")
         return 1
-    errors = validate_harness_report(report)
+    errors = validate_harness_report(
+        report,
+        require_auto_promote=(args.auto_promote > 0),
+    )
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out is not None:
         args.out.parent.mkdir(parents=True, exist_ok=True)
