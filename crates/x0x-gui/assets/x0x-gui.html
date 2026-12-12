@@ -7086,6 +7086,17 @@ async function renderSpaceDetail(el,data){
       </div>`;
     return;
   }
+  if(g.membership_state==='awaiting_keys'){
+    const js=await api('/groups/'+encSeg(data.groupId)+'/join-status').catch(()=>null);
+    const outcome=js&&js.last_join_outcome&&js.last_join_outcome.outcome?('Last outcome: '+esc(js.last_join_outcome.outcome)+(js.last_join_outcome.reason?' ('+esc(js.last_join_outcome.reason)+')':'')):'';
+    el.innerHTML=`<div class="detail-header"><h3>Waiting for group keys</h3><button class="detail-close" onclick="hideDetail()">&#10005;</button></div>
+      <div class="detail-body" style="color:var(--tx3)">
+        <p>You are a member, but this device has not received the group's encryption keys yet. Messages and stores open once they arrive. If this persists, ask an admin to remove and re-invite you.</p>
+        ${outcome?'<div class="card mb" style="font-size:11px">'+outcome+'</div>':''}
+        <div class="mt2"><button class="danger" onclick="if(confirm('Leave this space?'))leaveSpace('${escJs(data.groupId)}')">Leave</button></div>
+      </div>`;
+    return;
+  }
   const tagsHtml=Array.isArray(g.tags)&&g.tags.length
     ?`<div class="tags" style="margin-top:8px">${g.tags.map(t=>'<span class="tag">#'+esc(t)+'</span>').join('')}</div>`:'';
   let statusBanner='';

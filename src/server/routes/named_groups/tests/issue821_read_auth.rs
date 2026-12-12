@@ -102,6 +102,7 @@ async fn named_group_reads_enforce_session_membership_through_auth_middleware() 
             "ok": true,
             "group_id": group_id,
             "membership_state": "pending_authority_commit",
+            "keys_state": "not_applicable",
         })
     );
     let (status, body) = read(&app, &members, Some(&session)).await?;

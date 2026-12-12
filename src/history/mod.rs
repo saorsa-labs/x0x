@@ -32,6 +32,7 @@ pub use policy::{
     TopicRecording, TopicRule, MAX_POLICY_RULES, MAX_TOPIC_PREFIX_BYTES,
 };
 pub use record::{Direction, HistoryRecord, MessageClass, Provenance, Scope};
+pub(crate) use record::{DmDeliveryState, OutboundDmInsert, OutboundDmWrite};
 pub use store::{
     HistoryQuery, HistoryStats, InsertOutcome, PinnedScopes, RetainOutcome, RetentionPolicy,
     ScopeLimit, ScopeSummary, Store, StoredRecord, HISTORY_QUARANTINE_PIN_ABSOLUTE_DIVISOR,
@@ -299,6 +300,60 @@ impl HistoryHandle {
             return Err(HistoryError::PolicySuppressed);
         }
         self.writer.record_committed(record).await
+    }
+
+    /// Enqueue a locally-sent DM row at send time under the wire
+    /// `request_id` (#2454); `write` decides its state. The policy check of
+    /// [`Self::record`] applies: a suppressed DM writes no row and so never
+    /// carries a state.
+    pub(crate) fn record_outbound_dm(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) {
+        if self.suppressed_by_policy(&record) {
+            return;
+        }
+        self.writer.record_outbound_dm(record, request_id, write);
+    }
+
+    /// Write the row of a queued send and wait for the commit (#2454). A new
+    /// row is `pending`; an existing row keeps its state. `None` when the
+    /// policy suppresses the row.
+    ///
+    /// # Errors
+    /// The writer's error when the row could not be committed.
+    pub(crate) async fn record_queued_dm(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+    ) -> HistoryResult<Option<OutboundDmInsert>> {
+        if self.suppressed_by_policy(&record) {
+            return Ok(None);
+        }
+        self.writer
+            .record_outbound_dm_committed(record, request_id, OutboundDmWrite::Queue)
+            .await
+            .map(Some)
+    }
+
+    /// Remove a locally-sent DM row whose send the queue refused (#2454).
+    pub(crate) fn remove_outbound_dm(&self, msg_id: [u8; 32]) {
+        self.writer.remove_outbound_dm(msg_id);
+    }
+
+    /// The one place a delivery outcome reaches history (#2454): the send
+    /// funnel, the DM receipt ledger and the queued-send outbox all report
+    /// here, and the rows sent under `request_id` (or only row `only`) move
+    /// as [`DmDeliveryState::advance`] allows.
+    pub(crate) fn mirror_dm_delivery(
+        &self,
+        request_id: [u8; 16],
+        only: Option<[u8; 32]>,
+        state: DmDeliveryState,
+    ) {
+        self.writer.mirror_dm_delivery(request_id, only, state);
     }
 
     /// ADR 0116 §3, the shared write boundary: does the local policy keep
@@ -783,6 +838,9 @@ impl HistoryService {
 /// schema-4 fixture (slice F).
 #[cfg(test)]
 mod fixture_v0466_tests;
+
+#[cfg(test)]
+mod dm_delivery_tests;
 
 #[cfg(test)]
 mod tests {

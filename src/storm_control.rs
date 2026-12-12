@@ -710,6 +710,15 @@ pub(crate) fn register_announce_validators<T>(
 ) where
     T: saorsa_gossip_transport::GossipTransport + Send + Sync + 'static,
 {
+    register_announce_validators_with(plumtree, fanout);
+}
+
+fn register_announce_validators_with<R>(
+    registry: &R,
+    fanout: &std::sync::Arc<crate::gossip::relay_fanout::RelayFanout>,
+) where
+    R: crate::gossip::relay_fanout::ValidatorRegistry + ?Sized,
+{
     use saorsa_gossip_pubsub::ValidationAction;
     use saorsa_gossip_types::TopicId;
 
@@ -742,7 +751,7 @@ pub(crate) fn register_announce_validators<T>(
     };
     let identity_topic = TopicId::from_entity(crate::IDENTITY_ANNOUNCE_TOPIC.as_bytes());
     fanout.register_base(identity_topic, identity_validator);
-    fanout.ensure_registered(plumtree, identity_topic);
+    fanout.ensure_registered(registry, identity_topic);
 
     let machine_rate = std::sync::Arc::new(std::sync::Mutex::new(AuthorRate::default()));
     let machine_validator: saorsa_gossip_pubsub::TopicValidator = {
@@ -757,7 +766,7 @@ pub(crate) fn register_announce_validators<T>(
     };
     let machine_topic = TopicId::from_entity(crate::MACHINE_ANNOUNCE_TOPIC.as_bytes());
     fanout.register_base(machine_topic, machine_validator);
-    fanout.ensure_registered(plumtree, machine_topic);
+    fanout.ensure_registered(registry, machine_topic);
 
     // #1964: machine announce v3 — stale age, one forward per machine per
     // window plus one content change, deliver-only otherwise.
@@ -779,7 +788,7 @@ pub(crate) fn register_announce_validators<T>(
     };
     let machine_v3_topic = TopicId::from_entity(crate::MACHINE_ANNOUNCE_V3_TOPIC.as_bytes());
     fanout.register_base(machine_v3_topic, machine_v3_validator);
-    fanout.ensure_registered(plumtree, machine_v3_topic);
+    fanout.ensure_registered(registry, machine_v3_topic);
 
     // Broadcast topics with no per-format timestamp semantics get the
     // generic guard: inner-payload replay dedupe + per-author rate limit.
@@ -790,6 +799,7 @@ pub(crate) fn register_announce_validators<T>(
     let empty_set_statement = crate::revocation::encode_empty_set_statement().ok();
     for (topic, statement) in [
         (crate::REVOCATION_TOPIC, empty_set_statement.clone()),
+        (crate::REVOCATION_V2_TOPIC, empty_set_statement.clone()),
         (crate::REVOCATION_V3_TOPIC, empty_set_statement),
         ("x0x.discovery.groups", None),
     ] {
@@ -811,7 +821,7 @@ pub(crate) fn register_announce_validators<T>(
         };
         let topic_id = TopicId::from_entity(topic.as_bytes());
         fanout.register_base(topic_id, validator);
-        fanout.ensure_registered(plumtree, topic_id);
+        fanout.ensure_registered(registry, topic_id);
     }
 }
 
@@ -1927,6 +1937,142 @@ mod tests {
             crate::wire_compat::decode_machine_announcement_v4_wire(&future),
             Err(crate::wire_compat::WireDecodeError::UnknownVariant { .. })
         ));
+    }
+
+    #[derive(Default)]
+    struct RecordingValidatorRegistry {
+        installed: std::sync::Mutex<std::collections::HashSet<saorsa_gossip_types::TopicId>>,
+    }
+
+    impl crate::gossip::relay_fanout::ValidatorRegistry for RecordingValidatorRegistry {
+        fn install_topic_validator(
+            &self,
+            topic: saorsa_gossip_types::TopicId,
+            _validator: saorsa_gossip_pubsub::TopicValidator,
+        ) {
+            self.installed.lock().unwrap().insert(topic);
+        }
+
+        fn clear_topic_validator(&self, topic: saorsa_gossip_types::TopicId) {
+            self.installed.lock().unwrap().remove(&topic);
+        }
+    }
+
+    #[test]
+    fn revocation_v2_guard_row_is_registered_and_matches_v1_v3() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use saorsa_gossip_pubsub::ValidationAction;
+        use saorsa_gossip_types::TopicId;
+
+        let v1_id = TopicId::from_entity(crate::REVOCATION_TOPIC.as_bytes());
+        let v2_id = TopicId::from_entity(crate::REVOCATION_V2_TOPIC.as_bytes());
+        let v3_id = TopicId::from_entity(crate::REVOCATION_V3_TOPIC.as_bytes());
+        let subscribed =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([
+                v1_id, v2_id, v3_id,
+            ])));
+        let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
+        let registry = RecordingValidatorRegistry::default();
+        register_announce_validators_with(&registry, &fanout);
+
+        let installed = registry.installed.lock().unwrap();
+        assert!(installed.contains(&v1_id), "v1 guard row must exist");
+        assert!(installed.contains(&v2_id), "v2 guard row must exist");
+        assert!(installed.contains(&v3_id), "v3 guard row must exist");
+        drop(installed);
+
+        let statement = bytes::Bytes::from(statement_1867());
+        let untrusted = signing_context();
+        let trusted = signing_context();
+
+        for (topic_name, topic_id) in [
+            (crate::REVOCATION_TOPIC, v1_id),
+            (crate::REVOCATION_V2_TOPIC, v2_id),
+            (crate::REVOCATION_V3_TOPIC, v3_id),
+        ] {
+            let untrusted_stmt = signed_inner_v2(&untrusted, topic_name, &statement);
+            let trusted_stmt = signed_inner_v2(&trusted, topic_name, &statement);
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &untrusted_stmt),
+                ValidationAction::ForwardAndDeliver,
+                "{topic_name}: first empty-set statement passes"
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &untrusted_stmt),
+                ValidationAction::Drop,
+                "{topic_name}: same author's repeat empty-set statement drops"
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &trusted_stmt),
+                ValidationAction::ForwardAndDeliver,
+                "{topic_name}: untrusted author's empty-set statement must not suppress trusted authority"
+            );
+
+            let distinct_a =
+                signed_inner_v2(&trusted, topic_name, &bytes::Bytes::from_static(b"set-a"));
+            let distinct_b =
+                signed_inner_v2(&trusted, topic_name, &bytes::Bytes::from_static(b"set-b"));
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &distinct_a),
+                ValidationAction::DeliverOnly,
+                "{topic_name}: second payload from same author inside window is DeliverOnly"
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &distinct_a),
+                ValidationAction::Drop,
+                "{topic_name}: identical inner payload replay drops"
+            );
+            assert_eq!(
+                fanout.verdict_for_test(&topic_id, &distinct_b),
+                ValidationAction::DeliverOnly,
+                "{topic_name}: further distinct payload inside window stays DeliverOnly"
+            );
+        }
+    }
+
+    #[test]
+    fn revocation_v2_forged_and_cross_topic_statements_drop_1877() {
+        use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+        use saorsa_gossip_pubsub::ValidationAction;
+        use saorsa_gossip_types::TopicId;
+
+        let v2_id = TopicId::from_entity(crate::REVOCATION_V2_TOPIC.as_bytes());
+        let subscribed =
+            std::sync::Arc::new(std::sync::RwLock::new(std::collections::HashSet::from([
+                v2_id,
+            ])));
+        let fanout = crate::gossip::relay_fanout::RelayFanout::new(subscribed);
+        let registry = RecordingValidatorRegistry::default();
+        register_announce_validators_with(&registry, &fanout);
+
+        let statement = bytes::Bytes::from(statement_1867());
+        let authority = signing_context();
+        let genuine_v2 = signed_inner_v2(&authority, crate::REVOCATION_V2_TOPIC, &statement);
+        let forged_v2 = forged_copy_1877(&genuine_v2);
+
+        assert_eq!(
+            fanout.verdict_for_test(&v2_id, &forged_v2),
+            ValidationAction::Drop,
+            "forged v2 statement must Drop"
+        );
+        for other_topic in [crate::REVOCATION_TOPIC, crate::REVOCATION_V3_TOPIC] {
+            let copied = signed_inner_v2(&authority, other_topic, &statement);
+            assert_eq!(
+                fanout.verdict_for_test(&v2_id, &copied),
+                ValidationAction::Drop,
+                "statement signed for {other_topic} must Drop on v2"
+            );
+        }
+        assert_eq!(
+            fanout.verdict_for_test(&v2_id, &genuine_v2),
+            ValidationAction::ForwardAndDeliver,
+            "genuine v2 statement must still forward after forged and cross-topic drops"
+        );
+        assert_eq!(
+            fanout.verdict_for_test(&v2_id, &genuine_v2),
+            ValidationAction::Drop,
+            "replay of genuine v2 statement must Drop"
+        );
     }
 }
 

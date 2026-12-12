@@ -1974,7 +1974,7 @@ fn wa_assert_recovered(ctx: &str, r: &WaJoin) {
 }
 
 /// Characterization of #1150 (known limitation in v0.46.0): after a
-/// timed-out join left the device keyless `active`, a fresh invite ALONE
+/// timed-out join left the device keyless (`awaiting_keys`), a fresh invite ALONE
 /// does not give it keys — the owner device rejects the re-join
 /// MemberJoined (the device is already an Active member) and stages no
 /// Welcome. ADR 0107 S8 (a) does NOT flip this test: its round trip clears
@@ -1990,9 +1990,9 @@ async fn d39_1150_fresh_invite_alone_leaves_keyless_device_keyless() -> Result<(
         r.new_attempt
             && !r.authority_accepted
             && !r.staged
-            && r.final_state == "active"
+            && r.final_state == "awaiting_keys"
             && !r.treekem,
-        "#1150: expected keyless active with the re-join rejected: {r}"
+        "#1150: expected keyless awaiting_keys with the re-join rejected: {r}"
     );
     Ok(())
 }
@@ -2302,16 +2302,17 @@ async fn d39_r2_join_with_pre_ban_seated_invite(
 
 /// Characterization (Codex r2, PRE-EXISTING since eb4c6b7, tracked as
 /// #1149): a device with NO local row that joins with a stale invite whose
-/// base seats it reports local `active` from the snapshot alone, although
-/// the owner device banned it since. Stays unchanged in ADR 0107 S8 (a);
-/// flip when the separate no-row #1149 reporting limitation is fixed.
+/// base seats it reports its snapshot seat, although the owner device
+/// banned it since. Without a local ratchet that seat is `awaiting_keys`,
+/// never `active`. Flip when the separate no-row #1149 reporting
+/// limitation is fixed.
 #[tokio::test]
-async fn d39_r2_preexisting_seated_invite_without_row_reports_active() -> Result<()> {
+async fn d39_r2_preexisting_seated_invite_without_row_reports_awaiting_keys() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let s = build_back_to_back(dir.path()).await?;
     assert_eq!(
         d39_r2_join_with_pre_ban_seated_invite(&s, false).await?,
-        "active"
+        "awaiting_keys"
     );
     Ok(())
 }
@@ -2320,11 +2321,12 @@ async fn d39_r2_preexisting_seated_invite_without_row_reports_active() -> Result
 /// with the carry test): a join that timed out with NO carry leaves no row —
 /// the finalizer removed the stub — so S8 (a) has nothing to re-arm. A fresh
 /// base-seated invite keeps the known #1150 limitation: the
-/// ordinary (non-re-armed) path reports the snapshot `active`, with no keys
-/// and no key recovery claimed. On the SAME device, without a restart, the
+/// ordinary (non-re-armed) path reports the snapshot seat as
+/// `awaiting_keys`, with no keys and no key recovery claimed. On the SAME device, without a restart, the
 /// operator exit — owner remove-member + re-invite — restores membership
-/// WITH keys (#1191). Cover a timeout that loses to the snapshot seat and
-/// a poll superseded by removal before its deadline.
+/// WITH keys (#1191). Cover a timeout of the keyless snapshot seat (it ends
+/// typed: a seat without keys never wins) and a poll superseded by removal
+/// before its deadline.
 #[tokio::test]
 async fn s8a_shape_b_no_carry_is_not_rearmed_and_remove_reinvite_restores_keys() -> Result<()> {
     for timeout_before_removal in [true, false] {
@@ -2346,7 +2348,7 @@ async fn shape_b_remove_reinvite_without_restart(timeout_before_removal: bool) -
         r.new_attempt
             && !r.authority_accepted
             && !r.staged
-            && r.final_state == "active"
+            && r.final_state == "awaiting_keys"
             && !r.treekem,
         "Shape B keeps the known limitation, with no re-arm and no key recovery: {r}"
     );
@@ -2376,7 +2378,7 @@ async fn shape_b_remove_reinvite_without_restart(timeout_before_removal: bool) -
                 super::super::JoinFinalizeGuard::Owned(lock.lock().await),
             )
             .await,
-            super::super::JoinFinalizeDisposition::NotApplicable
+            super::super::JoinFinalizeDisposition::Finalized
         );
         assert!(
             !s.j2
@@ -2384,16 +2386,20 @@ async fn shape_b_remove_reinvite_without_restart(timeout_before_removal: bool) -
                 .lock()
                 .expect("attempt registry")
                 .contains_key(&key),
-            "#1191: NotApplicable must retire the matching attempt before removal"
+            "#1191: the timeout retires the matching attempt before removal"
         );
-        assert_eq!(wa_state(&s.j2, &s.group_key).await, "active");
-        assert!(
-            !s.j2
-                .last_join_outcomes
+        assert_eq!(wa_state(&s.j2, &s.group_key).await, "no_row");
+        let outcome =
+            s.j2.last_join_outcomes
                 .lock()
                 .expect("outcomes")
-                .contains_key(&s.group_key),
-            "the snapshot seat must not acquire a timeout outcome"
+                .get(&s.group_key)
+                .cloned()
+                .expect("a keyless snapshot seat ends with a typed timeout");
+        assert_eq!(outcome.outcome, "timed_out");
+        assert_eq!(
+            outcome.reason,
+            Some(super::super::JOIN_WELCOME_UNDELIVERABLE_REASON)
         );
     }
     let after_removal = wa_owner_removes_j2(&s, true).await?;
@@ -2453,7 +2459,7 @@ async fn issue1191_stale_finalizer_and_poll_preserve_new_attempt() -> Result<()>
     assert_eq!(d39_timed_out_without_carry(&s).await, "no_row");
     let r = wa_fresh_invite_round_trip(&s).await?;
     assert!(
-        r.new_attempt && r.final_state == "active" && !r.treekem,
+        r.new_attempt && r.final_state == "awaiting_keys" && !r.treekem,
         "{r}"
     );
     let member = hex::encode(s.j2.agent.agent_id().as_bytes());
@@ -2522,7 +2528,7 @@ async fn issue1191_stale_finalizer_and_poll_preserve_new_attempt() -> Result<()>
     assert_eq!(super::super::expected_join_result_inviter(&s.j2, &key), pin);
     tokio::task::yield_now().await;
     assert!(!handle.is_finished(), "the newer attempt's task survives");
-    assert_eq!(wa_state(&s.j2, &s.group_key).await, "active");
+    assert_eq!(wa_state(&s.j2, &s.group_key).await, "awaiting_keys");
     assert!(!s
         .j2
         .last_join_outcomes
@@ -2667,6 +2673,7 @@ async fn d39_r2_recovered_remnant_takes_the_same_seated_invite_path() -> Result<
                 &s.stable_group_id,
                 &j2_hex,
                 bytes,
+                0,
             )
             .await;
             let id = reference.welcome_id.clone();
