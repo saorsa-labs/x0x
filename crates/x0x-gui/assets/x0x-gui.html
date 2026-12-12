@@ -1224,9 +1224,41 @@ function navigate(view,data){
   renderView();
   updateSidebarActive();
   document.getElementById('sidebar').classList.remove('open');
+  syncHash(view,data);
 }
 function navigateSpace(id,app){navigate('space',{spaceId:id,spaceApp:app||'chat'})}
 function navigateDm(agentId){navigate('dm',{dmTarget:agentId})}
+// #2389: keep location.hash in step with the view so Back/forward, reload and
+// shared links work. Only hashes applyHashRoute can parse are written; any
+// other view leaves the hash alone instead of toasting "Unknown GUI view link".
+function hashForView(view,data){
+  const hex=s=>/^[0-9a-f]{16,128}$/i.test(s||'');
+  if(view==='space'){
+    const id=(data&&data.spaceId)||S.spaceId;
+    const app=(data&&data.spaceApp)||S.spaceApp||'chat';
+    return hex(id)&&HASH_SPACE_APPS.includes(app)?'#/groups/'+id.toLowerCase()+'/'+app:null;
+  }
+  if(view==='dm'){
+    const id=(data&&data.dmTarget)||S.dmTarget;
+    return hex(id)?'#/dm/'+id.toLowerCase():null;
+  }
+  return HASH_VIEWS.includes(view)?'#/'+view:null;
+}
+let hashWriteEcho='';
+let routingFromHash=false;
+function syncHash(view,data){
+  const h=hashForView(view,data);
+  if(!h||location.hash===h)return;
+  if(routingFromHash){
+    // Reached from applyHashRoute: the current hash is an accepted but
+    // non-canonical form. replaceState rewrites it in place — no history
+    // entry for Back to get trapped on, and no hashchange to re-enter.
+    history.replaceState(null,'',location.pathname+location.search+h);
+    return;
+  }
+  hashWriteEcho=h;
+  location.hash=h;
+}
 // #893 deep links: `/gui#/dm/<agent_id>`, `#/groups/<group_id>[/<app>]`,
 // `#/scratch/<group_id>` (#1094: alias of `#/groups/<group_id>/scratch`),
 // or a top-level view (`#/people`, `#/network`, …). Ids must be hex:
@@ -1235,6 +1267,10 @@ function navigateDm(agentId){navigate('dm',{dmTarget:agentId})}
 const HASH_VIEWS=['home','homespace','discover','people','network','presence','mls','admin','settings','constitution','about'];
 const HASH_SPACE_APPS=['chat','board','files','swarm','feed','wiki','web','scratch'];
 function applyHashRoute(){
+  routingFromHash=true;
+  try{return applyHashRouteInner()}finally{routingFromHash=false}
+}
+function applyHashRouteInner(){
   const p=String(location.hash||'').replace(/^#\/?/,'').split('/').filter(Boolean);
   const hex=s=>/^[0-9a-f]{16,128}$/i.test(s||'');
   if(p[0]==='dm'&&p.length===2&&hex(p[1])){navigateDm(p[1].toLowerCase());return true}
@@ -7606,7 +7642,13 @@ async function startGui(){
   startGuiActive();
 }
 startGui();
-window.onhashchange=applyHashRoute;
+window.onhashchange=function(){
+  // Our own hash write echoes back here; re-entering applyHashRoute would
+  // re-render (and re-subscribe) the view we just navigated to. The echo is
+  // cleared only once the event matches, so two quick writes can't leak it.
+  if(hashWriteEcho&&hashWriteEcho===location.hash){hashWriteEcho='';return}
+  applyHashRoute();
+};
 setInterval(maybeRefreshSession,30000);
 document.addEventListener('visibilitychange',async()=>{
   if(document.visibilityState==='visible')noteUserActivity();
