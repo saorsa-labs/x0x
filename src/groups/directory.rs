@@ -201,7 +201,6 @@ impl CardVerdict {
     /// Map a refusal verdict to the HTTP 409 `detail` string.
     #[must_use]
     pub fn conflict_detail(&self) -> &'static str {
-        debug_assert!(matches!(self.replacement, CardReplacement::Refused(_)));
         match self.replacement {
             CardReplacement::Refused(CardRefusal::Delegation) => self
                 .delegation_failure
@@ -631,10 +630,13 @@ struct PersistedFloorRegisterFile {
 /// normalised lowercase `(group_id, owner_agent_id)`.
 ///
 /// Decoupled from the 24 h card cache so cache pruning cannot resurrect a
-/// demoted admin. Entries for groups held locally in `named_groups`
-/// (memberships and stubs) are pinned against LRU eviction; unpinned entries
-/// (including cards present only in the discovery cache) are bounded both
-/// globally and per normalised `owner_agent_id`.
+/// demoted admin. Entries for `(group_id, owner_agent_id)` pairs held locally
+/// in `named_groups` (memberships and stubs) are pinned against both per-owner
+/// and global LRU eviction; non-expired `OwnerSigned` and `Delegated` pairs in
+/// the live group card cache are additionally pinned against global LRU
+/// eviction only (bounded by the card cache cap) while still counting against
+/// the per-owner cap and unpinned reseed limits. Remaining unpinned entries are
+/// bounded both globally and per normalised `owner_agent_id`.
 #[derive(Debug, Clone)]
 pub struct DelegationFloorRegister {
     entries: BTreeMap<(String, String), DelegationFloorEntry>,
@@ -815,6 +817,25 @@ impl DelegationFloorRegister {
         now_ms: u64,
         is_pinned: impl Fn(&str, &str) -> bool,
     ) -> bool {
+        self.record_with_global_pin(
+            group_id,
+            owner_agent_id,
+            floor,
+            now_ms,
+            &is_pinned,
+            |_, _| false,
+        )
+    }
+
+    pub fn record_with_global_pin(
+        &mut self,
+        group_id: &str,
+        owner_agent_id: &str,
+        floor: u64,
+        now_ms: u64,
+        is_pinned: impl Fn(&str, &str) -> bool,
+        is_global_pinned: impl Fn(&str, &str) -> bool,
+    ) -> bool {
         if floor == 0 || group_id.is_empty() || owner_agent_id.is_empty() {
             return false;
         }
@@ -860,7 +881,7 @@ impl DelegationFloorRegister {
         );
 
         self.enforce_per_owner_cap(&owner_norm, &is_pinned);
-        self.enforce_global_cap(&is_pinned);
+        self.enforce_global_cap(&|g, o| is_pinned(g, o) || is_global_pinned(g, o));
         self.mutation_gen = self.mutation_gen.saturating_add(1);
         true
     }
@@ -875,6 +896,28 @@ impl DelegationFloorRegister {
         stub_genesis_owner_matches: bool,
         now_ms: u64,
         is_pinned: impl Fn(&str, &str) -> bool,
+    ) -> bool {
+        self.record_from_verified_card_with_global_pin(
+            card,
+            was_admitted_replace,
+            cached_owner_matches,
+            stub_genesis_owner_matches,
+            now_ms,
+            &is_pinned,
+            |_, _| false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_from_verified_card_with_global_pin(
+        &mut self,
+        card: &GroupCard,
+        was_admitted_replace: bool,
+        cached_owner_matches: bool,
+        stub_genesis_owner_matches: bool,
+        now_ms: u64,
+        is_pinned: impl Fn(&str, &str) -> bool,
+        is_global_pinned: impl Fn(&str, &str) -> bool,
     ) -> bool {
         if card.revision == u64::MAX
             || card.owner_agent_id.is_empty()
@@ -891,12 +934,13 @@ impl DelegationFloorRegister {
             if floor == 0 || floor > card.revision {
                 return false;
             }
-            return self.record(
+            return self.record_with_global_pin(
                 &card.group_id,
                 &card.owner_agent_id,
                 floor,
                 now_ms,
                 is_pinned,
+                is_global_pinned,
             );
         }
         let fail_closed_cleared = self.maybe_clear_expired_fail_closed(now_ms);
@@ -3839,6 +3883,65 @@ mod tests {
         assert_eq!(
             floors.get_at(&held_group, &real_owner, TEST_NOW_MS),
             Some(9)
+        );
+    }
+
+    #[test]
+    fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood() {
+        let global_cap = 32;
+        let per_owner_cap = 4;
+        let mut floors = DelegationFloorRegister::new(global_cap, per_owner_cap);
+        let cached_group = "f2".repeat(32);
+        let cached_owner = "e2".repeat(32);
+        let mut cache_pinned = BTreeSet::from([(cached_group.clone(), cached_owner.clone())]);
+
+        assert!(floors.record_with_global_pin(
+            &cached_group,
+            &cached_owner,
+            11,
+            TEST_NOW_MS,
+            |_, _| false,
+            |g, o| cache_pinned.contains(&(g.to_owned(), o.to_owned())),
+        ));
+
+        for owner_idx in 0..64u64 {
+            let fresh_owner = format!("{:064x}", 0x3000 + owner_idx);
+            for j in 0..2u64 {
+                let bogus_group = format!("{:064x}", 0x30_0000 + owner_idx * 10 + j);
+                floors.record_with_global_pin(
+                    &bogus_group,
+                    &fresh_owner,
+                    1 + j,
+                    TEST_NOW_MS + 1 + owner_idx * 10 + j,
+                    |_, _| false,
+                    |g, o| cache_pinned.contains(&(g.to_owned(), o.to_owned())),
+                );
+            }
+        }
+
+        assert_eq!(
+            floors.get_at(&cached_group, &cached_owner, TEST_NOW_MS),
+            Some(11)
+        );
+        assert!(floors.len() <= global_cap + 1, "len = {}", floors.len());
+
+        let single_stranger = "d2".repeat(32);
+        for j in 0..12u64 {
+            let bogus_group = format!("{:064x}", 0x40_0000 + j);
+            cache_pinned.insert((bogus_group.clone(), single_stranger.clone()));
+            floors.record_with_global_pin(
+                &bogus_group,
+                &single_stranger,
+                1 + j,
+                TEST_NOW_MS + 10_000 + j,
+                |_, _| false,
+                |g, o| cache_pinned.contains(&(g.to_owned(), o.to_owned())),
+            );
+        }
+        assert_eq!(floors.owner_entry_count(&single_stranger), per_owner_cap);
+        assert_eq!(
+            floors.get_at(&cached_group, &cached_owner, TEST_NOW_MS),
+            Some(11)
         );
     }
 

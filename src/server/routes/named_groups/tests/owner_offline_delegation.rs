@@ -1615,3 +1615,204 @@ async fn owner_offline_delegation_periodic_remint_tick_mints_pre_upgrade_admins(
         .is_empty());
     Ok(())
 }
+
+#[tokio::test]
+async fn owner_offline_delegation_stub_withdrawal_requires_genesis_owner_signer() -> Result<()> {
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (rogue, _rogue_dir) = secure_endpoint_test_state().await?;
+    let (visitor, _visitor_dir) = secure_endpoint_test_state().await?;
+
+    let gid = install_request_access_group(&owner, b"stub-withdrawal-gate", &[]).await;
+    let owner_hex = agent_hex(&owner);
+    let owner_card = signed_card_from(&owner, &gid).await;
+
+    let (status, body) = import_card_response(&visitor, owner_card.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let initial_stub_rev = visitor
+        .named_groups
+        .read()
+        .await
+        .get(&gid)
+        .expect("stub exists")
+        .state_revision;
+
+    visitor.group_card_cache.write().await.clear();
+    visitor.group_card_trust.write().await.clear();
+    assert_eq!(
+        visitor.delegation_floors.read().await.get(&gid, &owner_hex),
+        None
+    );
+
+    let now_ms = now_millis_u64();
+    let mut rogue_withdrawn = owner_card.clone();
+    rogue_withdrawn.owner_agent_id = owner_hex.clone();
+    rogue_withdrawn.withdrawn = true;
+    rogue_withdrawn.delegation = None;
+    rogue_withdrawn.revision = initial_stub_rev.saturating_add(1);
+    rogue_withdrawn.issued_at = now_ms;
+    rogue_withdrawn.expires_at = now_ms + 86_400_000;
+    rogue_withdrawn.sign(rogue.agent.identity().agent_keypair())?;
+
+    let _ = import_card_response(&visitor, rogue_withdrawn).await;
+    {
+        let groups = visitor.named_groups.read().await;
+        let stub = groups.get(&gid).expect("stub preserved");
+        assert!(!stub.withdrawn);
+        assert_eq!(stub.state_revision, initial_stub_rev);
+    }
+
+    let mut owner_withdrawn = owner_card;
+    owner_withdrawn.owner_agent_id = owner_hex;
+    owner_withdrawn.withdrawn = true;
+    owner_withdrawn.delegation = None;
+    owner_withdrawn.revision = initial_stub_rev.saturating_add(1);
+    owner_withdrawn.issued_at = now_ms + 1;
+    owner_withdrawn.expires_at = now_ms + 86_400_000;
+    owner_withdrawn.sign(owner.agent.identity().agent_keypair())?;
+
+    let (status, body) = import_card_response(&visitor, owner_withdrawn).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let groups = visitor.named_groups.read().await;
+        let stub = groups.get(&gid).expect("tombstone retained");
+        assert!(stub.withdrawn);
+        assert_eq!(stub.state_revision, initial_stub_rev.saturating_add(1));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood() -> Result<()> {
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (admin_a, _a_dir) = secure_endpoint_test_state().await?;
+    let (admin_c, _c_dir) = secure_endpoint_test_state().await?;
+    let (visitor, _visitor_dir) = secure_endpoint_test_state().await?;
+
+    let global_cap = 8;
+    let per_owner_cap = 4;
+    *visitor.delegation_floors.write().await =
+        x0x::groups::DelegationFloorRegister::new(global_cap, per_owner_cap);
+
+    let owner_hex = agent_hex(&owner);
+    let a_hex = agent_hex(&admin_a);
+    let c_hex = agent_hex(&admin_c);
+    let gid = install_request_access_group(
+        &owner,
+        b"live-cache-global-pin",
+        &[a_hex.clone(), c_hex.clone()],
+    )
+    .await;
+    let now_ms = now_millis_u64();
+
+    let del_a = x0x::groups::CardDelegation::mint(
+        owner.agent.identity().agent_keypair(),
+        &gid,
+        &a_hex,
+        1,
+        now_ms,
+        x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+    )?;
+    let del_c = x0x::groups::CardDelegation::mint(
+        owner.agent.identity().agent_keypair(),
+        &gid,
+        &c_hex,
+        3,
+        now_ms + 2,
+        x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+    )?;
+
+    let mut owner_floored = signed_card_from(&owner, &gid).await;
+    owner_floored.revision = 3;
+    owner_floored.delegation_floor = Some(3);
+    owner_floored.issued_at = now_ms + 1;
+    owner_floored.expires_at = now_ms + 86_400_000;
+    owner_floored.sign(owner.agent.identity().agent_keypair())?;
+    apply_global_discovery_payload(&visitor, &discovery_event_bytes(&owner_floored)).await;
+
+    let mut c_card = owner_floored.clone();
+    c_card.revision = 4;
+    c_card.delegation_floor = None;
+    c_card.delegation = Some(del_c);
+    c_card.issued_at = now_ms + 3;
+    c_card.expires_at = now_ms + 86_400_000;
+    c_card.sign(admin_c.agent.identity().agent_keypair())?;
+    apply_global_discovery_payload(&visitor, &discovery_event_bytes(&c_card)).await;
+
+    assert!(visitor.named_groups.read().await.get(&gid).is_none());
+
+    let expired_gid = hex::encode(blake3::hash(b"expired-cache-entry").as_bytes());
+    let mut expired_card = owner_floored.clone();
+    expired_card.group_id = expired_gid.clone();
+    expired_card.issued_at = now_ms.saturating_sub(100_000);
+    expired_card.expires_at = now_ms.saturating_sub(1_000);
+    let unproven_gid = hex::encode(blake3::hash(b"unproven-cache-entry").as_bytes());
+    let mut unproven_card = owner_floored.clone();
+    unproven_card.group_id = unproven_gid.clone();
+    {
+        let mut cache = visitor.group_card_cache.write().await;
+        let mut trust = visitor.group_card_trust.write().await;
+        cache.insert(expired_gid.clone(), expired_card);
+        trust.insert(
+            expired_gid.clone(),
+            x0x::groups::CachedCardTrust::OwnerSigned,
+        );
+        cache.insert(unproven_gid.clone(), unproven_card);
+        trust.insert(unproven_gid.clone(), x0x::groups::CachedCardTrust::Unproven);
+    }
+
+    let pinned = collect_pinned_floor_keys(&visitor, now_ms + 5).await;
+    assert!(!pinned.held.contains(&(gid.clone(), owner_hex.clone())));
+    assert!(pinned
+        .live_cache
+        .contains(&(gid.clone(), owner_hex.clone())));
+    assert!(!pinned
+        .live_cache
+        .contains(&(expired_gid, owner_hex.clone())));
+    assert!(!pinned
+        .live_cache
+        .contains(&(unproven_gid, owner_hex.clone())));
+
+    for idx in 0..24u64 {
+        let fresh_kp = x0x::identity::AgentKeypair::generate()?;
+        let fresh_owner = hex::encode(fresh_kp.agent_id().as_bytes());
+        let mut flood_card = owner_floored.clone();
+        flood_card.group_id =
+            hex::encode(blake3::hash(&format!("multi-key-flood-{idx}").into_bytes()).as_bytes());
+        flood_card.owner_agent_id = fresh_owner;
+        flood_card.revision = 1;
+        flood_card.delegation_floor = Some(1);
+        flood_card.issued_at = now_ms + 10 + idx;
+        flood_card.expires_at = now_ms + 86_400_000;
+        flood_card.sign(&fresh_kp)?;
+        maybe_record_floor_from_card(
+            &visitor,
+            &flood_card,
+            true,
+            false,
+            false,
+            now_ms + 10 + idx,
+            false,
+        )
+        .await;
+    }
+
+    {
+        let floors = visitor.delegation_floors.read().await;
+        assert_eq!(floors.get(&gid, &owner_hex), Some(3));
+        assert!(floors.len() <= global_cap + 1, "len = {}", floors.len());
+    }
+
+    let mut demoted_a_card = owner_floored;
+    demoted_a_card.revision = 5;
+    demoted_a_card.delegation_floor = None;
+    demoted_a_card.delegation = Some(del_a);
+    demoted_a_card.issued_at = now_ms + 50;
+    demoted_a_card.expires_at = now_ms + 86_400_000;
+    demoted_a_card.sign(admin_a.agent.identity().agent_keypair())?;
+
+    let (status, body) = import_card_response(&visitor, demoted_a_card).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["detail"], "delegation_floored");
+    Ok(())
+}

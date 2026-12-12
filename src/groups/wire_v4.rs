@@ -111,7 +111,7 @@ pub enum GroupWireV4Error {
     UnsupportedMessageKind(u8),
 
     /// Card carries delegation or delegation_floor, which X0XGC4 cannot encode
-    /// without stripping; use JSON (`GroupCard::encode_wire`).
+    /// without stripping; use JSON (`serde_json`).
     #[error("group card with delegation or delegation_floor must be encoded as JSON")]
     RequiresJsonEncoding,
 }

@@ -429,28 +429,62 @@ async fn stub_delegate_provenance_is_live(
 /// worker and on shutdown.
 const DELEGATION_FLOORS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Normalised `(group_id, owner_agent_id)` pairs whose floors are pinned: only
-/// the held card owner or the stub's genesis owner of each locally held group.
-/// Any other owner key under a held group id counts against the unpinned caps.
-async fn collect_pinned_floor_keys(state: &AppState) -> HashSet<(String, String)> {
-    let mut pinned = HashSet::new();
-    let groups = state.named_groups.read().await;
-    for (key, info) in groups.iter() {
-        let group_ids = [
-            key.to_ascii_lowercase(),
-            info.stable_group_id().to_ascii_lowercase(),
-        ];
-        let owners = [
-            info.card_owner_agent_id().to_ascii_lowercase(),
-            stub_genesis_owner(info).to_ascii_lowercase(),
-        ];
-        for g in &group_ids {
-            for o in owners.iter().filter(|o| !o.is_empty()) {
-                pinned.insert((g.clone(), o.clone()));
+struct PinnedFloorKeys {
+    held: HashSet<(String, String)>,
+    live_cache: HashSet<(String, String)>,
+}
+
+async fn collect_pinned_floor_keys(state: &AppState, now_ms: u64) -> PinnedFloorKeys {
+    let mut held = HashSet::new();
+    {
+        let groups = state.named_groups.read().await;
+        for (key, info) in groups.iter() {
+            let group_ids = [
+                key.to_ascii_lowercase(),
+                info.stable_group_id().to_ascii_lowercase(),
+            ];
+            let owners = [
+                info.card_owner_agent_id().to_ascii_lowercase(),
+                stub_genesis_owner(info).to_ascii_lowercase(),
+            ];
+            for g in &group_ids {
+                for o in owners.iter().filter(|o| !o.is_empty()) {
+                    held.insert((g.clone(), o.clone()));
+                }
             }
         }
     }
-    pinned
+    let mut live_cache = HashSet::new();
+    {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        for (key, card) in cache.iter() {
+            if live_cache.len() >= GROUP_CARD_CACHE_CAP {
+                break;
+            }
+            if group_card_is_expired(card, now_ms)
+                || card.group_id.is_empty()
+                || card.owner_agent_id.is_empty()
+            {
+                continue;
+            }
+            let effective_trust = trust
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| x0x::groups::CachedCardTrust::inferred_without_delegation(card));
+            if matches!(
+                effective_trust,
+                x0x::groups::CachedCardTrust::OwnerSigned
+                    | x0x::groups::CachedCardTrust::Delegated { .. }
+            ) {
+                live_cache.insert((
+                    card.group_id.to_ascii_lowercase(),
+                    card.owner_agent_id.to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+    PinnedFloorKeys { held, live_cache }
 }
 
 async fn persist_delegation_floors(state: &AppState, target_gen: Option<u64>, immediate: bool) {
@@ -523,20 +557,21 @@ async fn maybe_record_floor_from_card(
     if card.delegation_floor.is_none() && !state.delegation_floors.read().await.is_fail_closed() {
         return;
     }
-    let pinned = collect_pinned_floor_keys(state).await;
-    let is_group_pinned = pinned.contains(&(
+    let pinned = collect_pinned_floor_keys(state, now_ms).await;
+    let is_group_pinned = pinned.held.contains(&(
         card.group_id.to_ascii_lowercase(),
         card.owner_agent_id.to_ascii_lowercase(),
     ));
     let target_gen = {
         let mut floors = state.delegation_floors.write().await;
-        let changed = floors.record_from_verified_card(
+        let changed = floors.record_from_verified_card_with_global_pin(
             card,
             was_admitted_replace,
             cached_owner_matches,
             stub_genesis_owner_matches,
             now_ms,
-            |g, o| pinned.contains(&(g.to_owned(), o.to_owned())),
+            |g, o| pinned.held.contains(&(g.to_owned(), o.to_owned())),
+            |g, o| pinned.live_cache.contains(&(g.to_owned(), o.to_owned())),
         );
         if !changed {
             return;
@@ -42656,7 +42691,11 @@ pub(in crate::server) async fn import_group_card(
         };
         if let Some((key, info, aliases)) = local {
             let is_non_member_stub = !info.has_active_member(&local_agent_hex);
-            let allowed_on_stub = !is_non_member_stub || stub_matches_genesis_owner(&info, &card);
+            let allowed_on_stub = !is_non_member_stub
+                || (stub_matches_genesis_owner(&info, &card)
+                    && card
+                        .authority_agent_id
+                        .eq_ignore_ascii_case(&stub_genesis_owner(&info)));
             let protects_keyed_local_group =
                 local_group_has_protected_crypto_material(state.as_ref(), &info, &aliases).await;
             if allowed_on_stub
