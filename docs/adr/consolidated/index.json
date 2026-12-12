@@ -54,7 +54,7 @@
       "revision": 1,
       "path": "A07-r01-messages-receipts-history-and-retry.md",
       "title": "Messages Receipts History and Retry",
-      "sha256": "fdad097f9e6a2029d58c5896c5e74272cdfeae720aa1d5e56ad80fade3e46e3d"
+      "sha256": "22deface36c852cc56b31a67b2b7a054f0e1e9873cd161c9e38896d96ce34521"
     },
     {
       "id": "A08",
@@ -75,7 +75,7 @@
       "revision": 1,
       "path": "A10-r01-shared-data-files-and-synchronization.md",
       "title": "Shared Data Files and Synchronization",
-      "sha256": "10613e0214006c9691f483e396b2812e0877aa900b8b9bd082e0fcd56bfb8d47"
+      "sha256": "f07f0e68adb5d1d2f97a108f328137b7f31e3259c80ae63a721f18b9e1d6bbe1"
     },
     {
       "id": "A11",
