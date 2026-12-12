@@ -12444,6 +12444,32 @@ impl Agent {
             .await
     }
 
+    /// Send one encoded leaf-filter push frame to a Leaf over raw QUIC only
+    /// (#2487).
+    ///
+    /// A Leaf with no live direct connection is skipped, and a raw-QUIC
+    /// failure is final: a push never falls back to the DM inbox or the
+    /// legacy bus. The Leaf recovers missed frames through gossip repair.
+    pub async fn send_leaf_filter_push(
+        &self,
+        to: &identity::AgentId,
+        frame: Vec<u8>,
+    ) -> leaf_protocol::LeafPushSendOutcome {
+        if !self.has_live_direct_connection(to).await {
+            return leaf_protocol::LeafPushSendOutcome::NoDirectConnection;
+        }
+        let config = dm::DmSendConfig {
+            max_retries: 0,
+            stop_fallback_on_raw_error: true,
+            require_gossip_ack: false,
+            ..dm::DmSendConfig::default()
+        };
+        match self.send_direct_with_config(to, frame, config).await {
+            Ok(_) => leaf_protocol::LeafPushSendOutcome::Sent,
+            Err(_) => leaf_protocol::LeafPushSendOutcome::Failed,
+        }
+    }
+
     async fn dm_peer_rtt_ms(&self, agent_id: &identity::AgentId) -> Option<u32> {
         let registry_machine_id = self.direct_messaging.get_machine_id(agent_id).await;
         let cached_machine_id = {
@@ -41646,6 +41672,69 @@ mod tests {
         );
         assert_eq!(deliveries[0].0, recipient);
         assert_eq!(deliveries[0].2, b"dialled".to_vec());
+    }
+
+    /// #2487: a leaf-filter push reaches a Leaf over raw QUIC or not at
+    /// all. With no live connection it is skipped before any send: no raw
+    /// dial, no DM inbox publish, no bus. With a live connection it goes
+    /// over raw QUIC and still never touches the inbox.
+    #[tokio::test]
+    async fn issue2487_leaf_push_is_raw_quic_only_and_skips_unconnected_leaves() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+        assert!(agent.network.is_none());
+        agent.set_pinned_standin_strict_resolution_for_testing(true);
+        agent.set_inbox_standin_for_testing(true);
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[],
+            true,
+        ));
+        let leaf = identity::AgentId([0x6c; 32]);
+        let machine = identity::MachineId([0x6d; 32]);
+        agent.capability_store.insert(
+            leaf,
+            machine,
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        );
+        agent
+            .record_authenticated_binding_for_testing(leaf, machine, 1)
+            .await;
+        agent.direct_messaging().mark_connected(leaf, machine).await;
+
+        assert_eq!(
+            agent.send_leaf_filter_push(&leaf, b"push".to_vec()).await,
+            leaf_protocol::LeafPushSendOutcome::NoDirectConnection
+        );
+        assert!(agent
+            .general_raw_standin_deliveries_for_testing()
+            .is_empty());
+        assert!(agent.inbox_standin_egress_for_testing().is_empty());
+        assert!(
+            !agent.has_live_direct_connection(&leaf).await,
+            "a skipped push must not dial"
+        );
+
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[machine],
+            false,
+        ));
+        assert_eq!(
+            agent.send_leaf_filter_push(&leaf, b"live".to_vec()).await,
+            leaf_protocol::LeafPushSendOutcome::Sent
+        );
+        let deliveries = agent.general_raw_standin_deliveries_for_testing();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].2, b"live".to_vec());
+        assert!(agent.inbox_standin_egress_for_testing().is_empty());
+        agent.set_inbox_standin_for_testing(false);
     }
 
     #[tokio::test]

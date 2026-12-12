@@ -140,6 +140,9 @@ pub(crate) struct RelayFanout {
     forward_msgs: AtomicU64,
     byte_budget_lazy_msgs: AtomicU64,
     unsigned_inner_v1_dropped: AtomicU64,
+    dm_bus_topic: TopicId,
+    skip_legacy_dm_bus: std::sync::atomic::AtomicBool,
+    legacy_dm_bus_dropped: AtomicU64,
     #[allow(clippy::type_complexity)]
     leaf_push_tap: std::sync::Mutex<
         Option<(
@@ -157,6 +160,31 @@ fn is_unsigned_inner_v1(payload: &[u8]) -> bool {
     let topic_len = usize::from(u16::from_be_bytes([*high, *low]));
     rest.get(..topic_len)
         .is_some_and(|topic| std::str::from_utf8(topic).is_ok())
+}
+
+/// The topic name inside a signed V2/V3 inner envelope
+/// (`version, agent_id[32], lp(pubkey), lp(sig), lp(topic), payload`).
+fn signed_inner_topic_name(payload: &[u8]) -> Option<&[u8]> {
+    let mut rest = payload.get(33..)?;
+    let mut take = || {
+        let (len, tail) = rest.split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*len));
+        let field = tail.get(..len)?;
+        rest = tail.get(len..)?;
+        Some(field)
+    };
+    take()?;
+    take()?;
+    take()
+}
+
+/// #2487: the DM bus and DM inbox topics never feed `leaf_push_tap`. A
+/// push wrapping a DM frame is itself sent as a DM, so tapping DM topics
+/// re-wraps frames and floods the bus.
+fn is_dm_topic_frame(payload: &[u8]) -> bool {
+    signed_inner_topic_name(payload).is_some_and(|name| {
+        name == crate::dm_inbox::DM_BUS_TOPIC.as_bytes() || name.starts_with(b"x0x/dm/v1/inbox/")
+    })
 }
 
 fn read_unpoisoned<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -192,6 +220,9 @@ impl RelayFanout {
             forward_msgs: AtomicU64::new(0),
             byte_budget_lazy_msgs: AtomicU64::new(0),
             unsigned_inner_v1_dropped: AtomicU64::new(0),
+            dm_bus_topic: TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes()),
+            skip_legacy_dm_bus: std::sync::atomic::AtomicBool::new(false),
+            legacy_dm_bus_dropped: AtomicU64::new(0),
             leaf_push_tap: std::sync::Mutex::new(None),
         })
     }
@@ -214,6 +245,18 @@ impl RelayFanout {
 
     pub(crate) fn byte_budget_lazy_msgs(&self) -> u64 {
         self.byte_budget_lazy_msgs.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_skip_legacy_dm_bus(&self, skip: bool) {
+        self.skip_legacy_dm_bus.store(skip, Ordering::Release);
+    }
+
+    pub(crate) fn skip_legacy_dm_bus(&self) -> bool {
+        self.skip_legacy_dm_bus.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn legacy_dm_bus_dropped(&self) -> u64 {
+        self.legacy_dm_bus_dropped.load(Ordering::Relaxed)
     }
 
     pub(crate) fn install_leaf_push_tap(
@@ -333,6 +376,12 @@ impl RelayFanout {
     }
 
     fn verdict(&self, topic: &TopicId, payload: &[u8]) -> ValidationAction {
+        // #2487: a node that opted out of the legacy bus neither delivers nor
+        // forwards it, whatever its participation mode.
+        if *topic == self.dm_bus_topic && self.skip_legacy_dm_bus() {
+            self.legacy_dm_bus_dropped.fetch_add(1, Ordering::Relaxed);
+            return ValidationAction::Drop;
+        }
         // #1226: the machine's valid outer signature cannot authorize an
         // unsigned author payload. SG applies this composite after outer
         // verification, including key-cache replay, and marks Drop entries
@@ -349,7 +398,10 @@ impl RelayFanout {
                 return action;
             }
         }
-        if matches!(payload.first(), Some(0x02 | 0x03)) {
+        if matches!(payload.first(), Some(0x02 | 0x03))
+            && *topic != self.dm_bus_topic
+            && !is_dm_topic_frame(payload)
+        {
             if let Some((tap, dropped, has_subscribers)) = self
                 .leaf_push_tap
                 .lock()
@@ -990,5 +1042,83 @@ mod tests {
         assert_eq!(tid, *unsubscribed_topic.as_bytes());
         assert_eq!(payload.as_ref(), v2_frame.as_slice());
         assert!(exclude.is_none());
+    }
+
+    fn signed_inner(version: u8, topic: &str) -> Vec<u8> {
+        let mut frame = vec![version];
+        frame.extend_from_slice(&[0x11; 32]);
+        for field in [&[0x22; 4][..], &[0x33; 3][..], topic.as_bytes()] {
+            frame.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+            frame.extend_from_slice(field);
+        }
+        frame.extend_from_slice(b"body");
+        frame
+    }
+
+    #[test]
+    fn issue2487_leaf_push_tap_excludes_dm_bus_and_inbox_frames() {
+        let fanout = RelayFanout::new(subscriber_set());
+        let dropped = Arc::new(AtomicU64::new(0));
+        let has_subscribers = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        fanout.install_leaf_push_tap(tx, Arc::clone(&dropped), has_subscribers);
+
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let inbox = crate::dm::dm_inbox_topic(&crate::identity::AgentId([0x44; 32]));
+        let inbox_name = format!("x0x/dm/v1/inbox/{}", hex::encode([0x44; 32]));
+        for (topic, frame) in [
+            (bus, signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC)),
+            (bus, vec![0x03, 0xAA]),
+            (inbox, signed_inner(0x02, &inbox_name)),
+            (inbox, signed_inner(0x03, &inbox_name)),
+        ] {
+            assert_eq!(
+                fanout.verdict(&topic, &frame),
+                ValidationAction::LazyForward
+            );
+            assert!(rx.try_recv().is_err(), "DM frame reached the leaf push tap");
+        }
+
+        let app = TopicId::from_entity(b"x0x.leaf.only.topic");
+        let app_frame = signed_inner(0x02, "x0x.leaf.only.topic");
+        fanout.verdict(&app, &app_frame);
+        let (tid, payload, _) = rx.try_recv().expect("non-DM signed frame is tapped");
+        assert_eq!(tid, *app.as_bytes());
+        assert_eq!(payload.as_ref(), app_frame.as_slice());
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn issue2487_skip_node_drops_the_legacy_dm_bus_only() {
+        let subscribed = subscriber_set();
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let inbox = TopicId::from_entity(b"x0x/dm/v1/inbox/skip-node");
+        subscribed
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend([bus, inbox]);
+        let fanout = RelayFanout::new(subscribed);
+        let frame = signed_inner(0x02, crate::dm_inbox::DM_BUS_TOPIC);
+
+        assert_eq!(
+            fanout.verdict(&bus, &frame),
+            ValidationAction::ForwardAndDeliver,
+            "the default node still carries the bus"
+        );
+
+        fanout.set_skip_legacy_dm_bus(true);
+        assert_eq!(fanout.verdict(&bus, &frame), ValidationAction::Drop);
+        assert_eq!(fanout.legacy_dm_bus_dropped(), 1);
+        assert_eq!(
+            fanout.verdict(&inbox, &signed_inner(0x02, "x0x/dm/v1/inbox/skip-node")),
+            ValidationAction::ForwardAndDeliver,
+            "a skip-node still carries DM inbox topics"
+        );
+
+        fanout.set_skip_legacy_dm_bus(false);
+        assert_eq!(
+            fanout.verdict(&bus, &frame),
+            ValidationAction::ForwardAndDeliver
+        );
     }
 }

@@ -5148,7 +5148,7 @@ impl InboxPipeline {
                 .pubsub
                 .publish_topic_id(topic, dm_inbox_topic(&to), Bytes::from(encoded.clone()))
                 .await;
-            let legacy = if ack_legacy_bus {
+            let legacy = if ack_legacy_bus && !self.pubsub.skip_legacy_dm_bus() {
                 self.dm
                     .record_bus_ack_publish(crate::direct::AckBusHedgeReason::ArrivedOnBus);
                 let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
