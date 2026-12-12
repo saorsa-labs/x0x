@@ -6,10 +6,15 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
+import os
 import tempfile
+import tomllib
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "nat-matrix-x0x.py"
 SPEC = importlib.util.spec_from_file_location("nat_matrix_x0x", SCRIPT_PATH)
@@ -60,8 +65,308 @@ class TestNatMatrixX0x(unittest.TestCase):
         sample = 'ip saddr 198.52.4.10 counter packets 12 bytes 14400 accept comment "direct_allow_ab"\n'
         self.assertEqual(MOD.parse_nft_counter(sample, "direct_allow"), (12, 14400))
 
-    def test_all_four_scenarios_registered(self) -> None:
-        self.assertEqual(list(MOD.SCENARIOS.keys()), ["x1", "x2", "x3", "x4"])
+    def test_all_seven_scenarios_registered(self) -> None:
+        self.assertEqual(list(MOD.SCENARIOS.keys()), ["x1", "x2", "x3", "x4", "x5", "x6", "x7"])
+
+    def test_render_config_peer_relay_section_parses_as_valid_toml(self) -> None:
+        cfg = MOD.render_x0xd_config(
+            data_dir=Path("/tmp/peer-a"),
+            identity_dir=Path("/tmp/peer-a/id"),
+            bind_address="0.0.0.0:5483",
+            network_id="test-net",
+            bootstrap_peers=["198.52.3.10:5483"],
+            relay_service_enabled=False,
+            peer_relay={
+                "enabled": True,
+                "require_contact_to_relay": False,
+                "fail_threshold": 3,
+                "fail_window_ms": 120000,
+                "candidates": ["aa" * 32],
+            },
+        )
+        parsed = tomllib.loads(cfg)
+        self.assertIs(parsed["relay_service_enabled"], False)
+        self.assertEqual(
+            parsed["peer_relay"],
+            {
+                "enabled": True,
+                "require_contact_to_relay": False,
+                "fail_threshold": 3,
+                "fail_window_ms": 120000,
+                "candidates": ["aa" * 32],
+            },
+        )
+
+    def test_build_nat_router_ruleset_full_cone_and_multi_relay_dnat(self) -> None:
+        fc = MOD.build_nat_router_ruleset("full_cone", "198.52.4.10", "10.10.1.2", 1)
+        self.assertIn('comment "full_cone_dnat"', fc)
+        self.assertIn('comment "full_cone_snat"', fc)
+        self.assertIn('comment "full_cone_inbound"', fc)
+        self.assertIn("dnat to 10.10.1.2:5483", fc)
+        self.assertIn("snat to 198.52.4.10:5483", fc)
+
+        dual_rel = MOD.build_nat_router_ruleset(
+            "port_restricted",
+            "198.52.4.10",
+            "10.10.1.2",
+            1,
+            allow_relay_dnat=True,
+            relay_ips=("198.52.3.10", "198.52.7.10"),
+        )
+        self.assertIn("ip saddr 198.52.3.10 ip daddr 198.52.4.10 udp dport 5483", dual_rel)
+        self.assertIn("ip saddr 198.52.7.10 ip daddr 198.52.4.10 udp dport 5483", dual_rel)
+        self.assertIn('ip saddr 198.52.7.10 counter accept comment "relay_forward"', dual_rel)
+
+        sym = MOD.build_nat_router_ruleset("random_edm", "198.52.6.10", "10.10.3.2", 3)
+        self.assertIn("masquerade fully-random", sym)
+        self.assertNotIn("full_cone_dnat", sym)
+
+        with self.assertRaises(ValueError):
+            MOD.build_nat_router_ruleset("unknown_mode", "198.52.4.10", "10.10.1.2", 1)
+
+    def test_plan_ci_shards_pull_request_schedule_and_workflow_dispatch(self) -> None:
+        pr_expected = [
+            {"name": "cone-migration-bridge-x1-x3-x4", "scenarios": "x1,x3,x4"},
+            {"name": "autopromote-hard-1280-x2", "scenarios": "x2"},
+        ]
+        nightly_expected = pr_expected + [
+            {"name": "full-cone-mixed-nat-x5", "scenarios": "x5"},
+            {"name": "standby-relay-remigration-x6", "scenarios": "x6"},
+            {"name": "peer-relay-0x11-x7", "scenarios": "x7"},
+        ]
+
+        self.assertEqual(MOD.plan_ci_shards("pull_request", ""), pr_expected)
+        self.assertEqual(MOD.plan_ci_shards("pull_request", "nightly"), pr_expected)
+        self.assertEqual(MOD.plan_ci_shards("schedule", ""), nightly_expected)
+        self.assertEqual(MOD.plan_ci_shards("workflow_dispatch", ""), pr_expected)
+        self.assertEqual(MOD.plan_ci_shards("workflow_dispatch", "all"), pr_expected)
+        self.assertEqual(MOD.plan_ci_shards("workflow_dispatch", "ALL"), pr_expected)
+        self.assertEqual(MOD.plan_ci_shards("workflow_dispatch", "nightly"), nightly_expected)
+        self.assertEqual(MOD.plan_ci_shards("workflow_dispatch", " NIGHTLY "), nightly_expected)
+        self.assertEqual(
+            MOD.plan_ci_shards("workflow_dispatch", "x5"),
+            [{"name": "custom", "scenarios": "x5"}],
+        )
+        self.assertEqual(
+            MOD.plan_ci_shards("workflow_dispatch", "X1, x6, x7"),
+            [{"name": "custom", "scenarios": "x1,x6,x7"}],
+        )
+        for bad in ("x0", "x8", "x1,x8", "x1,", ",x2", "foo", "x5;true"):
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad!r}"):
+                MOD.plan_ci_shards("workflow_dispatch", bad)
+
+    def test_cli_plan_shards_writes_github_output(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_out = Path(tmp) / "github_output.txt"
+            buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"GITHUB_OUTPUT": str(gh_out), "EVENT_NAME": "schedule", "INPUT_SCENARIOS": ""},
+                clear=False,
+            ):
+                with redirect_stdout(buf):
+                    rc = MOD.main(["--plan-shards"])
+            self.assertEqual(rc, 0)
+            line = gh_out.read_text(encoding="utf-8").strip()
+            self.assertTrue(line.startswith("matrix="))
+            payload = json.loads(line.removeprefix("matrix="))
+            self.assertEqual(
+                [s["scenarios"] for s in payload["shard"]],
+                ["x1,x3,x4", "x2", "x5", "x6", "x7"],
+            )
+
+            err_buf = io.StringIO()
+            with mock.patch.dict(
+                os.environ,
+                {"EVENT_NAME": "workflow_dispatch", "INPUT_SCENARIOS": "x9"},
+                clear=False,
+            ):
+                with redirect_stderr(err_buf):
+                    rc_bad = MOD.main(["--plan-shards"])
+            self.assertEqual(rc_bad, 1)
+            self.assertIn("invalid scenarios input", err_buf.getvalue())
+
+    def test_parse_scenarios_arg(self) -> None:
+        self.assertEqual(MOD.parse_scenarios_arg("all"), ["x1", "x2", "x3", "x4"])
+        self.assertEqual(MOD.parse_scenarios_arg("nightly"), ["x1", "x2", "x3", "x4", "x5", "x6", "x7"])
+        self.assertEqual(MOD.parse_scenarios_arg("x5, x6, x7"), ["x5", "x6", "x7"])
+        with self.assertRaises(ValueError):
+            MOD.parse_scenarios_arg("x1,x9")
+        with self.assertRaises(ValueError):
+            MOD.parse_scenarios_arg("")
+
+    def test_ant_quic_version_resolution_and_x6_skip_gate(self) -> None:
+        # Repo Cargo.lock currently pins x0x -> ant-quic 0.37.2 (alongside transitive 0.28.0).
+        repo_lock = SCRIPT_PATH.parents[2] / "Cargo.lock"
+        resolved = MOD.resolve_ant_quic_version(repo_lock)
+        self.assertIsNotNone(resolved)
+        self.assertNotEqual(resolved, "0.28.0")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_old = Path(tmp) / "Cargo.old.lock"
+            lock_old.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.28.0"\n\n'
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.2"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.62.1"\ndependencies = [\n "ant-quic 0.37.2",\n]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.resolve_ant_quic_version(lock_old), "0.37.2")
+            with self.assertRaises(MOD.ScenarioSkipped) as ctx:
+                MOD.check_x6_ant_quic_version(lock_old)
+            self.assertIn("0.37.3", ctx.exception.reason)
+            self.assertIn("0.37.2", ctx.exception.reason)
+            self.assertEqual(ctx.exception.detail["resolved_ant_quic"], "0.37.2")
+
+            # Calling run_x6 directly skips immediately before touching Linux netns.
+            with self.assertRaises(MOD.ScenarioSkipped):
+                MOD.run_x6_standby_relay_kill_and_remigration(
+                    Path("/nonexistent/x0xd"), Path(tmp), cargo_lock=lock_old
+                )
+
+            lock_new = Path(tmp) / "Cargo.new.lock"
+            lock_new.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.28.0"\n\n'
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.3"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.63.1"\ndependencies = [\n "ant-quic 0.37.3 (git+https://github.com/saorsa-labs/ant-quic)",\n]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.resolve_ant_quic_version(lock_new), "0.37.3")
+            self.assertEqual(MOD.check_x6_ant_quic_version(lock_new), "0.37.3")
+
+            lock_single = Path(tmp) / "Cargo.single.lock"
+            lock_single.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.38.0"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.64.0"\ndependencies = [\n "ant-quic",\n]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.resolve_ant_quic_version(lock_single), "0.38.0")
+            self.assertEqual(MOD.check_x6_ant_quic_version(lock_single), "0.38.0")
+
+            with self.assertRaises(MOD.ScenarioSkipped):
+                MOD.check_x6_ant_quic_version(Path(tmp) / "missing.lock")
+
+    def test_x6_and_x7_helpers(self) -> None:
+        MOD.assert_dm_relayed({"ok": True, "path": "relayed"}, "ok-relayed")
+        with self.assertRaises(MOD.AssertionFailure):
+            MOD.assert_dm_relayed({"ok": True, "path": "raw_quic_acked"}, "wrong-path")
+        with self.assertRaises(MOD.AssertionFailure):
+            MOD.assert_dm_relayed({"ok": False, "path": "relayed"}, "not-ok")
+
+        self.assertIsNone(
+            MOD.migration_advanced_side(
+                {"migration": {"successful": 1}},
+                {"migration": {"successful": 0}},
+                1,
+                0,
+            )
+        )
+        self.assertEqual(
+            MOD.migration_advanced_side(
+                {"migration": {"successful": 2}},
+                {"migration": {"successful": 0}},
+                1,
+                0,
+            ),
+            "a",
+        )
+        self.assertEqual(
+            MOD.migration_advanced_side(
+                {"migration": {"successful": 1}},
+                {"migration": {"successful": 1}},
+                1,
+                0,
+            ),
+            "b",
+        )
+
+        self.assertEqual(MOD.select_active_relay({"rel1": 4000, "rel2": 100}), ("rel1", "rel2"))
+        self.assertEqual(MOD.select_active_relay({"rel1": 100, "rel2": 4000}), ("rel2", "rel1"))
+        self.assertEqual(MOD.select_active_relay({"rel1": 0, "rel2": 0}), ("rel1", "rel2"))
+
+        bob_id = "bb" * 32
+        self.assertFalse(MOD.dm_capability_retained({"per_peer_digest": {"rows": []}}, bob_id))
+        self.assertFalse(
+            MOD.dm_capability_retained(
+                {
+                    "per_peer_digest": {
+                        "rows": [
+                            {"agent_id": bob_id, "capability_record_state": "absent_unknown_history", "base_advert": None}
+                        ]
+                    }
+                },
+                bob_id,
+            )
+        )
+        self.assertTrue(
+            MOD.dm_capability_retained(
+                {
+                    "per_peer_digest": {
+                        "rows": [
+                            {
+                                "agent_id": bob_id,
+                                "capability_record_state": "retained",
+                                "base_advert": {"state": "fresh"},
+                            }
+                        ]
+                    }
+                },
+                bob_id,
+            )
+        )
+
+    def test_main_records_x6_skip_as_exit_zero_with_notice_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "x0xd"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            lock_old = Path(tmp) / "Cargo.lock"
+            lock_old.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.2"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.62.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+            report_path = Path(tmp) / "report.json"
+            out_buf = io.StringIO()
+            fake_uname = mock.Mock(stdout="6.8.0-test\n")
+            with (
+                mock.patch.object(MOD.sys, "platform", "linux"),
+                mock.patch.object(MOD, "run_cmd", return_value=fake_uname),
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                redirect_stdout(out_buf),
+            ):
+                rc = MOD.main(
+                    [
+                        "--binary",
+                        str(fake_bin),
+                        "--cargo-lock",
+                        str(lock_old),
+                        "--scenarios",
+                        "x6",
+                        "--artifacts-dir",
+                        str(Path(tmp) / "artifacts"),
+                        "--json-report",
+                        str(report_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout = out_buf.getvalue()
+            self.assertIn("[X6] SKIP", stdout)
+            self.assertIn("::notice title=x6 skipped::", stdout)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["passed"], 0)
+            self.assertEqual(report["skipped"], 1)
+            self.assertEqual(report["failed"], 0)
+            self.assertEqual(report["total"], 1)
+            self.assertEqual(report["results"][0]["status"], "SKIP")
+            self.assertEqual(report["results"][0]["detail"]["resolved_ant_quic"], "0.37.2")
+
+    def test_workflow_yml_delegates_to_plan_shards_and_allows_x1_x7(self) -> None:
+        wf_path = SCRIPT_PATH.parents[2] / ".github" / "workflows" / "nat-matrix.yml"
+        wf_text = wf_path.read_text(encoding="utf-8")
+        self.assertIn("scripts/ci/nat-matrix-x0x.py --plan-shards", wf_text)
+        self.assertIn("x1..x7", wf_text)
+        self.assertIn("nightly", wf_text)
+        self.assertIn("timeout-minutes: 30", wf_text)
+        self.assertIn("--cargo-lock Cargo.lock", wf_text)
 
     def test_assert_dm_raw_quic_rejects_gossip_inbox_fallback(self) -> None:
         MOD.assert_dm_raw_quic({"ok": True, "path": "raw_quic_acked"}, "ok-case")

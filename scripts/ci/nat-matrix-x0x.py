@@ -7,6 +7,9 @@ isolated kernel network namespaces, verifying:
   - x2: PublicAutoPromoteTracker community MASQUE relay auto-promotion + Hard <-> Hard 1,280 B MTU
   - x3: Live MASQUE Hybrid Relay -> Direct (0x50C6) -> Direct Blackhole Standby Failover (0x50C7)
   - x4: IPv4-Only <-> IPv6-Only dual-stack MASQUE relay bridging via x0xd
+  - x5: Full-Cone + mixed NAT pairs (full-cone<->port-restricted, full-cone<->symmetric, symmetric<->port-restricted)
+  - x6: Standby relay kill + back-and-forth relay<->direct re-migration (requires ant-quic >= 0.37.3)
+  - x7: PeerRelay (0x11) relayed delivery when direct is blocked + relay loss/recovery
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import tempfile
 import textwrap
 import time
 from datetime import datetime, timezone
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +39,131 @@ class InfraError(RuntimeError):
 
 class AssertionFailure(RuntimeError):
     """x0xd product invariant failure."""
+
+
+class ScenarioSkipped(Exception):
+    """Expected precondition skip (e.g., Cargo.lock ant-quic version below floor)."""
+
+    def __init__(self, reason: str, *, detail: dict[str, Any] | None = None) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.detail = detail or {}
+
+
+X6_MIN_ANT_QUIC_VERSION: tuple[int, int, int] = (0, 37, 3)
+DEFAULT_CARGO_LOCK: Path = Path(__file__).resolve().parents[2] / "Cargo.lock"
+
+PR_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4")
+NIGHTLY_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4", "x5", "x6", "x7")
+
+PR_SHARDS: tuple[dict[str, str], ...] = (
+    {"name": "cone-migration-bridge-x1-x3-x4", "scenarios": "x1,x3,x4"},
+    {"name": "autopromote-hard-1280-x2", "scenarios": "x2"},
+)
+
+NIGHTLY_EXTRA_SHARDS: tuple[dict[str, str], ...] = (
+    {"name": "full-cone-mixed-nat-x5", "scenarios": "x5"},
+    {"name": "standby-relay-remigration-x6", "scenarios": "x6"},
+    {"name": "peer-relay-0x11-x7", "scenarios": "x7"},
+)
+
+NAT_ROUTER_SLOTS: dict[str, tuple[int, int]] = {
+    "a": (4, 1),
+    "b": (5, 2),
+    "c": (6, 3),
+    "d": (8, 4),
+}
+
+
+def plan_ci_shards(event_name: str, input_scenarios: str = "") -> list[dict[str, str]]:
+    """Plan GitHub Actions shards for pull_request, schedule (nightly), and workflow_dispatch."""
+    event = event_name.strip().lower()
+    custom = input_scenarios.strip().lower().replace(" ", "")
+    if event == "schedule":
+        return [dict(s) for s in (*PR_SHARDS, *NIGHTLY_EXTRA_SHARDS)]
+    if event == "workflow_dispatch":
+        if custom == "nightly":
+            return [dict(s) for s in (*PR_SHARDS, *NIGHTLY_EXTRA_SHARDS)]
+        if custom and custom != "all":
+            if not re.fullmatch(r"x[1-7](,x[1-7])*", custom):
+                raise ValueError(f"invalid scenarios input: {custom!r}")
+            return [{"name": "custom", "scenarios": custom}]
+    return [dict(s) for s in PR_SHARDS]
+
+
+def parse_scenarios_arg(raw: str) -> list[str]:
+    """Resolve CLI --scenarios value ('all', 'nightly', or comma-separated x1..x7)."""
+    norm = raw.strip().lower().replace(" ", "")
+    if norm == "all":
+        return list(PR_SCENARIO_KEYS)
+    if norm == "nightly":
+        return list(NIGHTLY_SCENARIO_KEYS)
+    selected = [s for s in norm.split(",") if s]
+    if not selected:
+        raise ValueError("empty --scenarios argument")
+    unknown = [s for s in selected if s not in SCENARIOS]
+    if unknown:
+        raise ValueError(f"unknown scenarios: {unknown} (valid: {list(SCENARIOS.keys())})")
+    return selected
+
+
+def parse_semver_tuple(version: str) -> tuple[int, int, int] | None:
+    """Parse leading major.minor.patch from a Cargo version string."""
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", version.strip())
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def resolve_ant_quic_version(cargo_lock_path: Path) -> str | None:
+    """Resolve the ant-quic version pinned for x0x in Cargo.lock."""
+    if not cargo_lock_path.is_file():
+        return None
+    data = tomllib.loads(cargo_lock_path.read_text(encoding="utf-8"))
+    packages = data.get("package", [])
+    ant_quic_versions = [
+        str(pkg["version"])
+        for pkg in packages
+        if pkg.get("name") == "ant-quic" and "version" in pkg
+    ]
+    x0x_pkg = next((pkg for pkg in packages if pkg.get("name") == "x0x"), None)
+    if x0x_pkg is not None:
+        for dep in x0x_pkg.get("dependencies", []):
+            dep_str = str(dep).strip()
+            if dep_str == "ant-quic":
+                if len(ant_quic_versions) == 1:
+                    return ant_quic_versions[0]
+                break
+            if dep_str.startswith("ant-quic "):
+                parts = dep_str.split()
+                if len(parts) >= 2:
+                    return parts[1]
+    if not ant_quic_versions:
+        return None
+    return max(ant_quic_versions, key=lambda v: parse_semver_tuple(v) or (0, 0, 0))
+
+
+def check_x6_ant_quic_version(
+    cargo_lock_path: Path = DEFAULT_CARGO_LOCK,
+    *,
+    min_version: tuple[int, int, int] = X6_MIN_ANT_QUIC_VERSION,
+) -> str:
+    """Require ant-quic >= 0.37.3 for x6; otherwise raise ScenarioSkipped."""
+    ver_str = resolve_ant_quic_version(cargo_lock_path)
+    parsed = parse_semver_tuple(ver_str) if ver_str else None
+    min_str = ".".join(str(part) for part in min_version)
+    if parsed is None or parsed < min_version:
+        raise ScenarioSkipped(
+            f"x6 requires ant-quic >= {min_str} (#443/#444/#446), "
+            f"Cargo.lock resolves {ver_str or 'unknown'}; skipping until #2486 lands",
+            detail={
+                "required_ant_quic": min_str,
+                "resolved_ant_quic": ver_str,
+                "cargo_lock": str(cargo_lock_path),
+            },
+        )
+    assert ver_str is not None
+    return ver_str
 
 
 def run_cmd(
@@ -91,6 +220,7 @@ def render_x0xd_config(
     network_id: str,
     bootstrap_peers: list[str],
     relay_service_enabled: bool | None = None,
+    peer_relay: dict[str, Any] | None = None,
     api_address: str = "127.0.0.1:12700",
 ) -> str:
     """Render an isolated x0xd TOML config exercising Phase 3 default-on traversal."""
@@ -114,13 +244,111 @@ def render_x0xd_config(
             "enabled = false",
         ]
     )
+    if peer_relay is not None:
+        lines.append("[peer_relay]")
+        for key, value in peer_relay.items():
+            if isinstance(value, bool):
+                lines.append(f"{key} = {'true' if value else 'false'}")
+            elif isinstance(value, int):
+                lines.append(f"{key} = {value}")
+            elif isinstance(value, list):
+                items = ", ".join(json.dumps(str(v)) for v in value)
+                lines.append(f"{key} = [{items}]")
+            else:
+                lines.append(f"{key} = {json.dumps(value)}")
     return "\n".join(lines) + "\n"
+
+
+def build_nat_router_ruleset(
+    nat_mode: str,
+    wan_ip: str,
+    peer_ip: str,
+    lan_idx: int,
+    *,
+    allow_relay_dnat: bool = False,
+    relay_ips: tuple[str, ...] = ("198.52.3.10",),
+) -> str:
+    """Build an nftables NAT + filter ruleset for full_cone, port_restricted, or random_edm."""
+    if nat_mode not in ("port_restricted", "random_edm", "full_cone"):
+        raise ValueError(f"unsupported nat_mode: {nat_mode!r}")
+
+    if nat_mode == "full_cone":
+        # Endpoint-Independent Mapping (fixed SNAT on 5483) + Endpoint-Independent
+        # Filtering (prerouting DNAT + forward accept from any external source IP:port).
+        dnat_block = textwrap.dedent(
+            f"""\
+                chain prerouting {{
+                    type nat hook prerouting priority -100; policy accept;
+                    iifname "wan0" ip daddr {wan_ip} udp dport 5483 counter dnat to {peer_ip}:5483 comment "full_cone_dnat"
+                }}
+            """
+        )
+        postrouting_rules = (
+            f'        oifname "wan0" ip saddr {peer_ip} udp sport 5483 counter snat to {wan_ip}:5483 comment "full_cone_snat"\n'
+            f'        oifname "wan0" ip saddr 10.10.{lan_idx}.0/24 meta l4proto udp counter masquerade comment "nat_masq"\n'
+        )
+        extra_fwd = (
+            f'        iifname "wan0" oifname "lan0" ip daddr {peer_ip} udp dport 5483 counter accept comment "full_cone_inbound"\n'
+        )
+    else:
+        masq_expr = "masquerade fully-random" if nat_mode == "random_edm" else "masquerade"
+        dnat_block = ""
+        extra_fwd = ""
+        if allow_relay_dnat:
+            dnat_lines = "\n".join(
+                f'        iifname "wan0" ip saddr {rip} ip daddr {wan_ip} udp dport 5483 counter dnat to {peer_ip}:5483 comment "relay_dnat"'
+                for rip in relay_ips
+            )
+            dnat_block = (
+                "    chain prerouting {\n"
+                "        type nat hook prerouting priority -100; policy accept;\n"
+                f"{dnat_lines}\n"
+                "    }\n"
+            )
+            extra_fwd = "".join(
+                f'        iifname "wan0" oifname "lan0" ip saddr {rip} counter accept comment "relay_forward"\n'
+                for rip in relay_ips
+            )
+        postrouting_rules = (
+            f'        oifname "wan0" ip saddr 10.10.{lan_idx}.0/24 meta l4proto udp counter {masq_expr} comment "nat_masq"\n'
+        )
+
+    return (
+        "flush ruleset\n"
+        "table ip nat {\n"
+        f"{dnat_block}"
+        "    chain postrouting {\n"
+        "        type nat hook postrouting priority 100; policy accept;\n"
+        f"{postrouting_rules}"
+        "    }\n"
+        "}\n"
+        "table ip filter {\n"
+        "    chain input {\n"
+        "        type filter hook input priority 0; policy drop;\n"
+        '        iif "lo" accept\n'
+        '        iifname "wan0" meta l4proto udp counter drop comment "nat_unsolicited_drop"\n'
+        "    }\n"
+        "    chain forward {\n"
+        "        type filter hook forward priority 0; policy drop;\n"
+        '        iifname "lan0" oifname "wan0" counter accept comment "nat_outbound"\n'
+        f"{extra_fwd}"
+        '        iifname "wan0" oifname "lan0" ct state established,related counter accept comment "nat_established"\n'
+        '        iifname "wan0" oifname "lan0" counter drop comment "nat_unsolicited_drop"\n'
+        "    }\n"
+        "}\n"
+    )
 
 
 def assert_dm_raw_quic(resp: dict[str, Any], label: str) -> None:
     """Require a DM response to succeed specifically over raw QUIC (never gossip_inbox fallback)."""
     if not resp.get("ok") or resp.get("path") != "raw_quic_acked":
         raise AssertionFailure(f"{label} did not succeed over raw_quic_acked: {resp}")
+
+
+def assert_dm_relayed(resp: dict[str, Any], label: str) -> None:
+    """Require a DM response to succeed specifically over PeerRelay (path == 'relayed')."""
+    if not resp.get("ok") or resp.get("path") != "relayed":
+        raise AssertionFailure(f"{label} did not succeed over PeerRelay ('relayed'): {resp}")
 
 
 def assert_connect_ok(resp: dict[str, Any], label: str) -> None:
@@ -190,6 +418,7 @@ class X0xdHandle:
     ) -> None:
         self.name = name
         self.ns = ns
+        self.binary = binary
         self.work_dir = work_dir
         self.data_dir = work_dir / "data"
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -198,23 +427,32 @@ class X0xdHandle:
         self.config_path = work_dir / "config.toml"
         self.config_path.write_text(config_text, encoding="utf-8")
         self.log_path = log_path
+        self._log_fp: Any = None
+        self.proc: subprocess.Popen[Any]
+        self._spawn(log_path)
+        self.token = ""
+        self.agent_id = ""
+        self.machine_id = ""
+
+    def _spawn(self, log_path: Path) -> None:
+        self.log_path = log_path
         self._log_fp = open(log_path, "w", encoding="utf-8")
 
         env = os.environ.copy()
-        env["HOME"] = str(work_dir)
-        env["XDG_DATA_HOME"] = str(work_dir / "xdg-data")
-        env["XDG_CONFIG_HOME"] = str(work_dir / "xdg-config")
+        env["HOME"] = str(self.work_dir)
+        env["XDG_DATA_HOME"] = str(self.work_dir / "xdg-data")
+        env["XDG_CONFIG_HOME"] = str(self.work_dir / "xdg-config")
         env["RUST_LOG"] = env.get(
             "X0X_NAT_MATRIX_LOG",
-            "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,ant_quic::relay_punch=debug",
+            "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,ant_quic::relay_punch=debug,x0x::relay=debug",
         )
         prefix = ["sudo", "-n", "-E"] if os.geteuid() != 0 else []
         cmd = prefix + [
             "ip",
             "netns",
             "exec",
-            ns,
-            str(binary),
+            self.ns,
+            str(self.binary),
             "--config",
             str(self.config_path),
             "--no-hard-coded-bootstrap",
@@ -227,9 +465,6 @@ class X0xdHandle:
             stderr=subprocess.STDOUT,
             env=env,
         )
-        self.token = ""
-        self.agent_id = ""
-        self.machine_id = ""
 
     def wait_ready(self, timeout_s: float = 25.0) -> None:
         self._wait_health(timeout_s=timeout_s)
@@ -294,6 +529,41 @@ class X0xdHandle:
         )
         return json.loads(res.stdout)
 
+    def api_post_raw(self, path: str, body: dict[str, Any], timeout: float = 25.0) -> tuple[int, dict[str, Any]]:
+        """POST JSON and return (http_status, body_dict) without failing on 4xx/5xx."""
+        res = netns_exec(
+            self.ns,
+            [
+                "curl",
+                "-sS",
+                "--max-time",
+                str(int(timeout)),
+                "-w",
+                "\n%{http_code}",
+                "-X",
+                "POST",
+                "-H",
+                f"Authorization: Bearer {self.token}",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                json.dumps(body),
+                f"http://127.0.0.1:12700{path}",
+            ],
+            timeout=timeout + 5.0,
+        )
+        raw_out = res.stdout.rstrip("\n")
+        body_text, sep, status_str = raw_out.rpartition("\n")
+        if not sep:
+            status_str = raw_out
+            body_text = ""
+        http_status = int(status_str.strip())
+        try:
+            parsed = json.loads(body_text) if body_text.strip() else {}
+        except json.JSONDecodeError:
+            parsed = {"raw": body_text}
+        return http_status, parsed
+
     def announce(self) -> None:
         self.api_post("/announce", {"include_user_identity": False, "human_consent": False})
 
@@ -302,6 +572,10 @@ class X0xdHandle:
 
     def gossip_diag(self) -> dict[str, Any]:
         return self.api_get("/diagnostics/gossip")
+
+    def dm_diag(self, agent: str | None = None) -> dict[str, Any]:
+        path = f"/diagnostics/dm?agent={agent}" if agent else "/diagnostics/dm"
+        return self.api_get(path)
 
     def send_dm(self, to_agent: str, msg: str, *, raw_ack_ms: int = 5000) -> dict[str, Any]:
         b64 = base64.b64encode(msg.encode("utf-8")).decode("ascii")
@@ -318,6 +592,41 @@ class X0xdHandle:
             timeout=(raw_ack_ms / 1000.0) + 10.0,
         )
 
+    def send_dm_raw(
+        self, to_agent: str, msg: str, *, raw_ack_ms: int = 4000, timeout: float = 30.0
+    ) -> tuple[int, dict[str, Any]]:
+        b64 = base64.b64encode(msg.encode("utf-8")).decode("ascii")
+        return self.api_post_raw(
+            "/direct/send",
+            {
+                "agent_id": to_agent,
+                "payload": b64,
+                "require_durable_app_ack": False,
+                "prefer_raw_quic_if_connected": True,
+                "raw_quic_receive_ack_ms": raw_ack_ms,
+                "stop_fallback_on_raw_error": True,
+            },
+            timeout=max(timeout, (raw_ack_ms / 1000.0) + 15.0),
+        )
+
+    def kill(self) -> None:
+        """Abruptly terminate x0xd with SIGKILL (simulates relay crash)."""
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait(timeout=4.0)
+        if self._log_fp is not None and not self._log_fp.closed:
+            self._log_fp.close()
+
+    def restart(
+        self, *, log_path: Path | None = None, wait_ready: bool = True, timeout_s: float = 25.0
+    ) -> None:
+        """Restart x0xd in-place with the same work_dir/identity_dir/config.toml."""
+        self.stop()
+        next_log = log_path or self.log_path.with_name(f"{self.log_path.stem}_restarted{self.log_path.suffix}")
+        self._spawn(next_log)
+        if wait_ready:
+            self.wait_ready(timeout_s=timeout_s)
+
     def stop(self) -> None:
         if self.proc.poll() is None:
             self.proc.terminate()
@@ -326,7 +635,8 @@ class X0xdHandle:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=2.0)
-        self._log_fp.close()
+        if self._log_fp is not None and not self._log_fp.closed:
+            self._log_fp.close()
 
 
 class X0xNetnsLab:
@@ -433,6 +743,7 @@ class X0xNetnsLab:
         *,
         include_o1: bool = False,
         include_o2: bool = False,
+        include_rel2: bool = False,
         rel_v6: bool = False,
         mtu: int = 1500,
     ) -> dict[str, str]:
@@ -476,6 +787,27 @@ class X0xNetnsLab:
         else:
             netns_exec(rel, ["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1"])
         out["rel"] = rel
+
+        if include_rel2:
+            rel2 = self.add_ns("rel2")
+            self.link_veth(
+                wan,
+                "w_rel2",
+                rel2,
+                "v_rel2",
+                v4_a="198.52.7.1/24",
+                v4_b="198.52.7.10/24",
+                v6_a="3fff:100:7::1/64" if rel_v6 else None,
+                v6_b="3fff:100:7::10/64" if rel_v6 else None,
+                mtu=mtu,
+            )
+            netns_exec(rel2, ["ip", "-4", "route", "add", "default", "via", "198.52.7.1"])
+            if rel_v6:
+                netns_exec(rel2, ["ip", "-6", "route", "add", "default", "via", "3fff:100:7::1"])
+            else:
+                netns_exec(rel2, ["sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1"])
+            out["rel2"] = rel2
+
         return out
 
     def add_nat_peer(
@@ -485,11 +817,13 @@ class X0xNetnsLab:
         nat_mode: str,
         *,
         allow_relay_dnat: bool = False,
+        relay_ips: tuple[str, ...] = ("198.52.3.10",),
         mtu: int = 1500,
         netem: bool = False,
     ) -> tuple[str, str, str, str]:
-        idx = 4 if side == "a" else 5
-        lan_idx = 1 if side == "a" else 2
+        if side not in NAT_ROUTER_SLOTS:
+            raise ValueError(f"unsupported NAT peer side: {side!r} (valid: {sorted(NAT_ROUTER_SLOTS)})")
+        idx, lan_idx = NAT_ROUTER_SLOTS[side]
         router_ns = self.add_ns(f"r{side}")
         peer_ns = self.add_ns(f"p{side}")
         self.enable_forwarding(router_ns, ipv4=True, ipv6=False)
@@ -507,43 +841,13 @@ class X0xNetnsLab:
         netns_exec(router_ns, ["ip", "-4", "route", "add", "default", "via", f"198.52.{idx}.1"])
         netns_exec(peer_ns, ["ip", "-4", "route", "add", "default", "via", f"10.10.{lan_idx}.1"])
 
-        masq_expr = "masquerade fully-random" if nat_mode == "random_edm" else "masquerade"
-        dnat_block = ""
-        relay_fwd = ""
-        if allow_relay_dnat:
-            dnat_block = textwrap.dedent(
-                f"""\
-                    chain prerouting {{
-                        type nat hook prerouting priority -100; policy accept;
-                        iifname "wan0" ip saddr 198.52.3.10 ip daddr {wan_ip} udp dport 5483 counter dnat to {peer_ip}:5483 comment "relay_dnat"
-                    }}
-                """
-            )
-            relay_fwd = '        iifname "wan0" oifname "lan0" ip saddr 198.52.3.10 counter accept comment "relay_forward"\n'
-
-        ruleset = (
-            "flush ruleset\n"
-            "table ip nat {\n"
-            f"{dnat_block}"
-            "    chain postrouting {\n"
-            "        type nat hook postrouting priority 100; policy accept;\n"
-            f'        oifname "wan0" ip saddr 10.10.{lan_idx}.0/24 meta l4proto udp counter {masq_expr} comment "nat_masq"\n'
-            "    }\n"
-            "}\n"
-            "table ip filter {\n"
-            "    chain input {\n"
-            "        type filter hook input priority 0; policy drop;\n"
-            '        iif "lo" accept\n'
-            '        iifname "wan0" meta l4proto udp counter drop comment "nat_unsolicited_drop"\n'
-            "    }\n"
-            "    chain forward {\n"
-            "        type filter hook forward priority 0; policy drop;\n"
-            '        iifname "lan0" oifname "wan0" counter accept comment "nat_outbound"\n'
-            f"{relay_fwd}"
-            '        iifname "wan0" oifname "lan0" ct state established,related counter accept comment "nat_established"\n'
-            '        iifname "wan0" oifname "lan0" counter drop comment "nat_unsolicited_drop"\n'
-            "    }\n"
-            "}\n"
+        ruleset = build_nat_router_ruleset(
+            nat_mode,
+            wan_ip,
+            peer_ip,
+            lan_idx,
+            allow_relay_dnat=allow_relay_dnat,
+            relay_ips=relay_ips,
         )
         self.apply_nft(router_ns, ruleset)
         if netem:
@@ -558,6 +862,7 @@ class X0xNetnsLab:
         bind_address: str,
         bootstrap_peers: list[str],
         relay_service_enabled: bool | None = None,
+        peer_relay: dict[str, Any] | None = None,
         wait_ready: bool = True,
     ) -> X0xdHandle:
         work_dir = self.temp_root / name
@@ -569,6 +874,7 @@ class X0xNetnsLab:
             network_id=self.network_id,
             bootstrap_peers=bootstrap_peers,
             relay_service_enabled=relay_service_enabled,
+            peer_relay=peer_relay,
         )
         log_path = self.artifacts_dir / f"{self.scenario}_{name}.log"
         handle = X0xdHandle(name, ns_name, self.binary, cfg, work_dir, log_path)
@@ -645,6 +951,41 @@ def migration_successful_side(diag_a: dict[str, Any], diag_b: dict[str, Any]) ->
     if int(diag_b.get("migration", {}).get("successful") or 0) >= 1:
         return "b"
     return None
+
+
+def migration_advanced_side(
+    diag_a: dict[str, Any],
+    diag_b: dict[str, Any],
+    baseline_a: int,
+    baseline_b: int,
+) -> str | None:
+    if int(diag_a.get("migration", {}).get("successful") or 0) > baseline_a:
+        return "a"
+    if int(diag_b.get("migration", {}).get("successful") or 0) > baseline_b:
+        return "b"
+    return None
+
+
+def select_active_relay(deltas: dict[str, int]) -> tuple[str, str]:
+    """Given two relay byte-delta entries, return (active_name, standby_name)."""
+    if len(deltas) != 2:
+        raise ValueError(f"expected exactly 2 relays, got {list(deltas.keys())}")
+    names = list(deltas.keys())
+    if deltas[names[1]] > deltas[names[0]]:
+        return names[1], names[0]
+    return names[0], names[1]
+
+
+def dm_capability_retained(dm_diag: dict[str, Any], target_agent_id: str) -> bool:
+    """Return True when /diagnostics/dm reports a retained capability advert for target_agent_id."""
+    rows = dm_diag.get("per_peer_digest", {}).get("rows", [])
+    for row in rows:
+        if row.get("agent_id") == target_agent_id:
+            return (
+                row.get("capability_record_state") == "retained"
+                and row.get("base_advert") is not None
+            )
+    return False
 
 
 def stage3_failover_order(migrated_side: str) -> tuple[str, str]:
@@ -1371,18 +1712,690 @@ def run_x4_v4_only_to_v6_only_bridge(binary: Path, artifacts: Path) -> dict[str,
         }
 
 
+def run_x5_full_cone_and_mixed_nat(binary: Path, artifacts: Path) -> dict[str, Any]:
+    """X5: Full-Cone + mixed NAT pairs (full-cone<->port-restricted, full-cone<->symmetric, symmetric<->port-restricted)."""
+    with X0xNetnsLab("x5", binary, artifacts) as lab:
+        core = lab.build_wan(include_o1=False, include_o2=False, rel_v6=False)
+        rfc_ns, pfc_ns, wan_fc, _ = lab.add_nat_peer(core["wan"], "a", "full_cone", netem=True)
+        _, pprc_ns, wan_prc, _ = lab.add_nat_peer(core["wan"], "b", "port_restricted", netem=True)
+        _, psym_ns, wan_sym, _ = lab.add_nat_peer(core["wan"], "c", "random_edm", netem=True)
+
+        # Passive WAN counters per NAT pair make direct vs relayed forwarding observable.
+        lab.apply_nft(
+            core["wan"],
+            textwrap.dedent(
+                f"""\
+                flush ruleset
+                table ip x5_acct {{
+                    chain forward {{
+                        type filter hook forward priority 0; policy accept;
+                        ip saddr {wan_fc} ip daddr {wan_prc} counter accept comment "pair_fc_prc"
+                        ip saddr {wan_prc} ip daddr {wan_fc} counter accept comment "pair_fc_prc"
+                        ip saddr {wan_fc} ip daddr {wan_sym} counter accept comment "pair_fc_sym"
+                        ip saddr {wan_sym} ip daddr {wan_fc} counter accept comment "pair_fc_sym"
+                        ip saddr {wan_sym} ip daddr {wan_prc} counter accept comment "pair_sym_prc"
+                        ip saddr {wan_prc} ip daddr {wan_sym} counter accept comment "pair_sym_prc"
+                    }}
+                }}
+                """
+            ),
+        )
+
+        rel = lab.start_daemon(
+            "relay", core["rel"], bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=True
+        )
+        dfc = lab.start_daemon(
+            "peer_fc",
+            pfc_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            wait_ready=False,
+        )
+        dprc = lab.start_daemon(
+            "peer_prc",
+            pprc_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            wait_ready=False,
+        )
+        dsym = lab.start_daemon(
+            "peer_sym",
+            psym_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            wait_ready=False,
+        )
+        dfc.wait_ready()
+        dprc.wait_ready()
+        dsym.wait_ready()
+
+        _wait_external_addr(dfc, wan_fc)
+        _wait_external_addr(dprc, wan_prc)
+        _wait_external_addr(dsym, wan_sym)
+
+        _wait_gossip_discover(dprc, dfc, timeout_s=35.0, required_addr_prefix=f"{wan_fc}:")
+        _wait_gossip_discover(dfc, dprc, timeout_s=20.0, required_addr_prefix=f"{wan_prc}:")
+        _wait_gossip_discover(dsym, dfc, timeout_s=25.0, required_addr_prefix=f"{wan_fc}:")
+        _wait_gossip_discover(dfc, dsym, timeout_s=20.0)
+        _wait_gossip_discover(dsym, dprc, timeout_s=25.0)
+        _wait_gossip_discover(dprc, dsym, timeout_s=20.0)
+
+        def exercise_pair(
+            pair_name: str,
+            dialer: X0xdHandle,
+            target: X0xdHandle,
+            acct_token: str,
+            *,
+            require_direct: bool = False,
+        ) -> dict[str, Any]:
+            conn_resp = dialer.api_post("/agents/connect", {"agent_id": target.agent_id}, timeout=35.0)
+            assert_connect_ok(conn_resp, f"X5 {pair_name}")
+            wait_until(
+                lambda: any(
+                    p.get("peer_id") == target.machine_id and p.get("connected")
+                    for p in dialer.diag().get("per_peer_transport", [])
+                ),
+                25.0,
+                desc=f"x5 {pair_name} connection {dialer.name} -> {target.name}",
+            )
+
+            wan_before = lab.dump_nft(core["wan"])
+            pkts_before, bytes_before = parse_nft_counter(wan_before, acct_token)
+            rel_before = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
+
+            for idx in range(1, 3):
+                assert_dm_raw_quic(
+                    dialer.send_dm(target.agent_id, f"x5-{pair_name}-fwd-{idx}-" + ("M" * 1024)),
+                    f"X5 {pair_name} DM {dialer.name}->{target.name} #{idx}",
+                )
+                assert_dm_raw_quic(
+                    target.send_dm(dialer.agent_id, f"x5-{pair_name}-rev-{idx}-" + ("M" * 1024)),
+                    f"X5 {pair_name} DM {target.name}->{dialer.name} #{idx}",
+                )
+
+            wan_after = lab.dump_nft(core["wan"])
+            pkts_after, bytes_after = parse_nft_counter(wan_after, acct_token)
+            rel_after = int(rel.diag().get("relay", {}).get("bytes_forwarded", 0))
+            direct_pkts_delta = pkts_after - pkts_before
+            direct_bytes_delta = bytes_after - bytes_before
+            relay_bytes_delta = rel_after - rel_before
+
+            peer_row = assert_peer_mtu_healthy(dialer.diag(), target.machine_id, max_mtu=1500, label=f"X5 {pair_name}")
+            if require_direct:
+                if direct_pkts_delta < 2 or direct_bytes_delta <= relay_bytes_delta:
+                    raise AssertionFailure(
+                        f"X5 {pair_name} expected direct path: direct_pkts_delta={direct_pkts_delta}, "
+                        f"direct_bytes_delta={direct_bytes_delta}, relay_bytes_delta={relay_bytes_delta}"
+                    )
+            elif direct_bytes_delta <= 0 and relay_bytes_delta <= 0:
+                raise AssertionFailure(
+                    f"X5 {pair_name} recorded 0 direct and 0 relay bytes during 4 DMs"
+                )
+
+            return {
+                "connect_outcome": conn_resp.get("outcome"),
+                "direct_pkts_delta": direct_pkts_delta,
+                "direct_bytes_delta": direct_bytes_delta,
+                "relay_bytes_delta": relay_bytes_delta,
+                "current_mtu": peer_row.get("current_mtu"),
+                "black_holes_detected": peer_row.get("black_holes_detected"),
+            }
+
+        res_fc_prc = exercise_pair("fc_prc", dprc, dfc, "pair_fc_prc", require_direct=True)
+        fc_dnat_pkts, _ = parse_nft_counter(lab.dump_nft(rfc_ns), "full_cone_dnat")
+        if fc_dnat_pkts <= 0:
+            raise AssertionFailure(f"X5 full_cone_dnat counter did not increment on r_fc (pkts={fc_dnat_pkts})")
+
+        res_fc_sym = exercise_pair("fc_sym", dsym, dfc, "pair_fc_sym", require_direct=False)
+        res_sym_prc = exercise_pair("sym_prc", dsym, dprc, "pair_sym_prc", require_direct=False)
+
+        return {
+            "full_cone_dnat_pkts": fc_dnat_pkts,
+            "fc_prc": res_fc_prc,
+            "fc_sym": res_fc_sym,
+            "sym_prc": res_sym_prc,
+        }
+
+
+def run_x6_standby_relay_kill_and_remigration(
+    binary: Path, artifacts: Path, *, cargo_lock: Path = DEFAULT_CARGO_LOCK
+) -> dict[str, Any]:
+    """X6: Standby relay kill + back-and-forth relay<->direct re-migration (requires ant-quic >= 0.37.3)."""
+    ant_quic_ver = check_x6_ant_quic_version(cargo_lock)
+
+    with X0xNetnsLab("x6", binary, artifacts) as lab:
+        core = lab.build_wan(include_o1=False, include_o2=False, include_rel2=True, rel_v6=False, mtu=1280)
+        relay_ips = ("198.52.3.10", "198.52.7.10")
+        _, pa_ns, wan_a, _ = lab.add_nat_peer(
+            core["wan"], "a", "port_restricted", allow_relay_dnat=True, relay_ips=relay_ips, mtu=1280, netem=True
+        )
+        _, pb_ns, wan_b, _ = lab.add_nat_peer(
+            core["wan"], "b", "port_restricted", allow_relay_dnat=True, relay_ips=relay_ips, mtu=1280, netem=True
+        )
+
+        def set_direct_block(blocked: bool) -> None:
+            action = "drop" if blocked else "accept"
+            tag = "direct_block" if blocked else "direct_allow"
+            lab.apply_nft(
+                core["wan"],
+                textwrap.dedent(
+                    f"""\
+                    flush ruleset
+                    table ip x6_gate {{
+                        chain forward {{
+                            type filter hook forward priority 0; policy accept;
+                            ip saddr {wan_a} ip daddr {wan_b} counter {action} comment "{tag}_ab"
+                            ip saddr {wan_b} ip daddr {wan_a} counter {action} comment "{tag}_ba"
+                        }}
+                    }}
+                    """
+                ),
+            )
+
+        set_direct_block(True)
+
+        rel1 = lab.start_daemon(
+            "rel1", core["rel"], bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=True
+        )
+        rel2 = lab.start_daemon(
+            "rel2",
+            core["rel2"],
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            relay_service_enabled=True,
+        )
+        relays: dict[str, X0xdHandle] = {"rel1": rel1, "rel2": rel2}
+
+        da = lab.start_daemon(
+            "peer_a",
+            pa_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483", "198.52.7.10:5483"],
+            wait_ready=False,
+        )
+        db = lab.start_daemon(
+            "peer_b",
+            pb_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483", "198.52.7.10:5483"],
+            wait_ready=False,
+        )
+        da.wait_ready()
+        db.wait_ready()
+
+        _wait_external_addr(da, wan_a)
+        _wait_external_addr(db, wan_b)
+        _wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
+        _wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
+
+        def combined_relay_diag() -> dict[str, Any]:
+            sessions = 0
+            bytes_forwarded = 0
+            for handle in relays.values():
+                if handle.proc.poll() is not None:
+                    continue
+                r = handle.diag().get("relay", {})
+                sessions += int(r.get("sessions") or 0)
+                bytes_forwarded += int(r.get("bytes_forwarded") or 0)
+            return {"relay": {"sessions": sessions, "bytes_forwarded": bytes_forwarded}}
+
+        def relay_bytes_snapshot() -> dict[str, int]:
+            return {
+                name: int(handle.diag().get("relay", {}).get("bytes_forwarded") or 0)
+                for name, handle in relays.items()
+                if handle.proc.poll() is None
+            }
+
+        def fallback_connect() -> None:
+            resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
+            assert_connect_ok(resp, "X6")
+
+        wait_x3_stage1_settled(
+            lambda: (da.diag(), db.diag(), combined_relay_diag()),
+            da.machine_id,
+            db.machine_id,
+            fallback_connect,
+        )
+        assert_connect_ok(da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0), "X6")
+
+        s1_before = combined_relay_diag()["relay"]["bytes_forwarded"]
+        assert_dm_raw_quic(da.send_dm(db.agent_id, "x6-s1-ab-" + ("R" * 512)), "X6 Stage 1 DM A->B")
+        assert_dm_raw_quic(db.send_dm(da.agent_id, "x6-s1-ba-" + ("R" * 512)), "X6 Stage 1 DM B->A")
+        s1_relay_delta = combined_relay_diag()["relay"]["bytes_forwarded"] - s1_before
+        if s1_relay_delta <= 0:
+            raise AssertionFailure("X6 Stage 1 relays forwarded 0 bytes during relayed DMs")
+        gen_a_s1 = peer_transport_generation(da.diag(), db.machine_id)
+        if gen_a_s1 is None:
+            raise AssertionFailure("X6 Stage 1 peer_a generation for peer_b was None")
+
+        def verify_direct_window(stage_label: str) -> tuple[int, int]:
+            wait_until(
+                lambda: parse_nft_counter(lab.dump_nft(core["wan"]), "direct_allow_ab")[0] >= 2
+                and parse_nft_counter(lab.dump_nft(core["wan"]), "direct_allow_ba")[0] >= 2,
+                8.0,
+                interval_s=0.1,
+                desc=f"{stage_label} direct WAN path activation",
+            )
+            wan_before = lab.dump_nft(core["wan"])
+            ab_before, ab_bytes_before = parse_nft_counter(wan_before, "direct_allow_ab")
+            ba_before, ba_bytes_before = parse_nft_counter(wan_before, "direct_allow_ba")
+            rel_before = combined_relay_diag()["relay"]["bytes_forwarded"]
+            for i in range(1, 3):
+                assert_dm_raw_quic(
+                    da.send_dm(db.agent_id, f"{stage_label}-ab-{i}-" + ("D" * 1500)),
+                    f"{stage_label} DM A->B #{i}",
+                )
+                assert_dm_raw_quic(
+                    db.send_dm(da.agent_id, f"{stage_label}-ba-{i}-" + ("D" * 1500)),
+                    f"{stage_label} DM B->A #{i}",
+                )
+            wan_after = lab.dump_nft(core["wan"])
+            ab_after, ab_bytes_after = parse_nft_counter(wan_after, "direct_allow_ab")
+            ba_after, ba_bytes_after = parse_nft_counter(wan_after, "direct_allow_ba")
+            direct_ab_delta = ab_after - ab_before
+            direct_ba_delta = ba_after - ba_before
+            direct_bytes_delta = (ab_bytes_after - ab_bytes_before) + (ba_bytes_after - ba_bytes_before)
+            rel_bytes_delta = combined_relay_diag()["relay"]["bytes_forwarded"] - rel_before
+            if direct_ab_delta < 2 or direct_ba_delta < 2 or direct_bytes_delta < 5000:
+                raise AssertionFailure(
+                    f"{stage_label} DMs did not traverse direct WAN path: "
+                    f"ab_delta={direct_ab_delta}, ba_delta={direct_ba_delta}, "
+                    f"direct_bytes_delta={direct_bytes_delta}, rel_bytes_delta={rel_bytes_delta}"
+                )
+            if rel_bytes_delta >= direct_bytes_delta:
+                raise AssertionFailure(
+                    f"{stage_label} DMs still dominated by relay: "
+                    f"direct_bytes_delta={direct_bytes_delta}, rel_bytes_delta={rel_bytes_delta}"
+                )
+            return direct_bytes_delta, rel_bytes_delta
+
+        set_direct_block(False)
+        migrated_side = wait_until(
+            lambda: migration_successful_side(da.diag(), db.diag()),
+            35.0,
+            interval_s=0.5,
+            desc="x6 Stage 2 AQPM 0x50C6 first relay->direct migration",
+        )
+        s2_direct_bytes, s2_relay_bytes = verify_direct_window("X6 Stage 2")
+        gen_a_s2 = peer_transport_generation(da.diag(), db.machine_id)
+        assert_generation_preserved(gen_a_s1, gen_a_s2, "X6 Stage 2 first migration")
+        mig_a_s2 = int(da.diag().get("migration", {}).get("successful") or 0)
+        mig_b_s2 = int(db.diag().get("migration", {}).get("successful") or 0)
+
+        set_direct_block(True)
+        s3_before = combined_relay_diag()["relay"]["bytes_forwarded"]
+        block_before = parse_nft_counter(lab.dump_nft(core["wan"]), "direct_block")[0]
+        first_side, second_side = stage3_failover_order(migrated_side)
+        peers_by_side = {"a": (da, db, "ab", "A->B"), "b": (db, da, "ba", "B->A")}
+        for i in range(1, 4):
+            for side in (first_side, second_side):
+                sender, receiver, tag, label = peers_by_side[side]
+                resp = sender.send_dm(receiver.agent_id, f"x6-s3-{tag}-{i}-" + ("F" * 768), raw_ack_ms=6000)
+                assert_dm_raw_quic(resp, f"X6 Stage 3 failover DM {label} #{i}")
+        s3_block_delta = parse_nft_counter(lab.dump_nft(core["wan"]), "direct_block")[0] - block_before
+        s3_relay_delta = combined_relay_diag()["relay"]["bytes_forwarded"] - s3_before
+        if s3_block_delta <= 0 or s3_relay_delta <= 0:
+            raise AssertionFailure(
+                f"X6 Stage 3 failover failed accounting: block_delta={s3_block_delta}, relay_delta={s3_relay_delta}"
+            )
+        gen_a_s3 = peer_transport_generation(da.diag(), db.machine_id)
+        assert_generation_preserved(gen_a_s1, gen_a_s3, "X6 Stage 3 standby failover")
+
+        set_direct_block(False)
+        remigrated_side = wait_until(
+            lambda: migration_advanced_side(da.diag(), db.diag(), mig_a_s2, mig_b_s2),
+            40.0,
+            interval_s=0.5,
+            desc="x6 Stage 4 back-and-forth relay->direct re-migration",
+        )
+        s4_direct_bytes, s4_relay_bytes = verify_direct_window("X6 Stage 4")
+        gen_a_s4 = peer_transport_generation(da.diag(), db.machine_id)
+        assert_generation_preserved(gen_a_s1, gen_a_s4, "X6 Stage 4 back-and-forth re-migration")
+
+        set_direct_block(True)
+        pre_kill_snap = relay_bytes_snapshot()
+        r_first, r_second = stage3_failover_order(remigrated_side)
+        for i in range(1, 3):
+            for side in (r_first, r_second):
+                sender, receiver, tag, label = peers_by_side[side]
+                assert_dm_raw_quic(
+                    sender.send_dm(receiver.agent_id, f"x6-s5-prekill-{tag}-{i}-" + ("K" * 768), raw_ack_ms=6000),
+                    f"X6 Stage 5 pre-kill DM {label} #{i}",
+                )
+        post_prekill_snap = relay_bytes_snapshot()
+        prekill_deltas = {name: post_prekill_snap[name] - pre_kill_snap[name] for name in ("rel1", "rel2")}
+        active_name, survivor_name = select_active_relay(prekill_deltas)
+        active_rel = relays[active_name]
+        survivor_rel = relays[survivor_name]
+
+        survivor_before_kill = int(survivor_rel.diag().get("relay", {}).get("bytes_forwarded") or 0)
+        kill_t0 = time.monotonic()
+        active_rel.kill()
+
+        def try_recover_via_survivor() -> bool:
+            s_diag = survivor_rel.diag()
+            if peer_transport_generation(s_diag, da.machine_id) is None:
+                da.api_post_raw("/agents/connect", {"agent_id": survivor_rel.agent_id}, timeout=10.0)
+            if peer_transport_generation(s_diag, db.machine_id) is None:
+                db.api_post_raw("/agents/connect", {"agent_id": survivor_rel.agent_id}, timeout=10.0)
+            status_ab, resp_ab = da.send_dm_raw(db.agent_id, "x6-s5-recover-ab-" + ("S" * 512), raw_ack_ms=5000, timeout=15.0)
+            if status_ab == 200 and resp_ab.get("ok") and resp_ab.get("path") == "raw_quic_acked":
+                status_ba, resp_ba = db.send_dm_raw(
+                    da.agent_id, "x6-s5-recover-ba-" + ("S" * 512), raw_ack_ms=5000, timeout=15.0
+                )
+                if status_ba == 200 and resp_ba.get("ok") and resp_ba.get("path") == "raw_quic_acked":
+                    return True
+            da.api_post_raw("/agents/connect", {"agent_id": db.agent_id}, timeout=15.0)
+            return False
+
+        wait_until(
+            try_recover_via_survivor,
+            45.0,
+            interval_s=1.5,
+            desc=f"x6 Stage 5 recovery via surviving relay {survivor_name} after killing {active_name}",
+        )
+        relay_kill_recovery_s = round(time.monotonic() - kill_t0, 2)
+
+        assert_dm_raw_quic(
+            da.send_dm(db.agent_id, "x6-s5-postkill-ab-" + ("S" * 1024), raw_ack_ms=6000),
+            "X6 Stage 5 post-kill DM A->B",
+        )
+        assert_dm_raw_quic(
+            db.send_dm(da.agent_id, "x6-s5-postkill-ba-" + ("S" * 1024), raw_ack_ms=6000),
+            "X6 Stage 5 post-kill DM B->A",
+        )
+        survivor_bytes_delta = (
+            int(survivor_rel.diag().get("relay", {}).get("bytes_forwarded") or 0) - survivor_before_kill
+        )
+        if survivor_bytes_delta <= 0:
+            raise AssertionFailure(
+                f"X6 Stage 5 surviving relay {survivor_name} forwarded 0 bytes after killing {active_name}"
+            )
+        peer_row = assert_peer_mtu_healthy(da.diag(), db.machine_id, max_mtu=1280, label="X6 post-relay-kill")
+
+        return {
+            "ant_quic_version": ant_quic_ver,
+            "gen_a_s1": gen_a_s1,
+            "gen_a_s2": gen_a_s2,
+            "gen_a_s3": gen_a_s3,
+            "gen_a_s4": gen_a_s4,
+            "remigration_generation_preserved": True,
+            "migrated_side": migrated_side,
+            "remigrated_side": remigrated_side,
+            "stage1_relay_bytes_delta": s1_relay_delta,
+            "stage2_direct_bytes_delta": s2_direct_bytes,
+            "stage2_relay_bytes_delta": s2_relay_bytes,
+            "stage3_relay_bytes_delta": s3_relay_delta,
+            "stage4_direct_bytes_delta": s4_direct_bytes,
+            "stage4_relay_bytes_delta": s4_relay_bytes,
+            "killed_relay": active_name,
+            "survivor_relay": survivor_name,
+            "relay_kill_recovery_s": relay_kill_recovery_s,
+            "survivor_relay_bytes_delta": survivor_bytes_delta,
+            "current_mtu": peer_row.get("current_mtu"),
+            "black_holes_detected": peer_row.get("black_holes_detected"),
+        }
+
+
+def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[str, Any]:
+    """X7: PeerRelay (0x11) relayed path when direct is blocked + relay loss/recovery."""
+    with X0xNetnsLab("x7", binary, artifacts) as lab:
+        core = lab.build_wan(include_o1=False, include_o2=False, rel_v6=False)
+        _, pa_ns, wan_a, _ = lab.add_nat_peer(core["wan"], "a", "port_restricted", allow_relay_dnat=False)
+        _, pb_ns, wan_b, _ = lab.add_nat_peer(core["wan"], "b", "port_restricted", allow_relay_dnat=False)
+
+        def set_direct_block(blocked: bool) -> None:
+            action = "drop" if blocked else "accept"
+            tag = "direct_block" if blocked else "direct_allow"
+            lab.apply_nft(
+                core["wan"],
+                textwrap.dedent(
+                    f"""\
+                    flush ruleset
+                    table ip x7_gate {{
+                        chain forward {{
+                            type filter hook forward priority 0; policy accept;
+                            ip saddr {wan_a} ip daddr {wan_b} counter {action} comment "{tag}_ab"
+                            ip saddr {wan_b} ip daddr {wan_a} counter {action} comment "{tag}_ba"
+                        }}
+                    }}
+                    """
+                ),
+            )
+
+        # Charlie disables MASQUE (relay_service_enabled=False) and enables x0x PeerRelay (0x11).
+        charlie = lab.start_daemon(
+            "charlie",
+            core["rel"],
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=[],
+            relay_service_enabled=False,
+            peer_relay={
+                "enabled": True,
+                "require_contact_to_relay": False,
+                "fail_threshold": 3,
+                "fail_window_ms": 120_000,
+                "candidates": [],
+            },
+        )
+        charlie_agent_id = charlie.agent_id
+        charlie_machine_id = charlie.machine_id
+
+        set_direct_block(True)
+
+        peer_relay_cfg = {
+            "enabled": True,
+            "require_contact_to_relay": False,
+            "fail_threshold": 3,
+            "fail_window_ms": 120_000,
+            "candidates": [charlie_agent_id],
+        }
+        da = lab.start_daemon(
+            "peer_a",
+            pa_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            relay_service_enabled=False,
+            peer_relay=peer_relay_cfg,
+            wait_ready=False,
+        )
+        db = lab.start_daemon(
+            "peer_b",
+            pb_ns,
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.3.10:5483"],
+            relay_service_enabled=False,
+            peer_relay=peer_relay_cfg,
+            wait_ready=False,
+        )
+        da.wait_ready()
+        db.wait_ready()
+
+        _wait_gossip_discover(da, db, timeout_s=35.0)
+        _wait_gossip_discover(db, da, timeout_s=20.0)
+        _wait_gossip_discover(da, charlie, timeout_s=20.0)
+        _wait_gossip_discover(charlie, db, timeout_s=25.0)
+        _wait_gossip_discover(db, charlie, timeout_s=20.0)
+
+        # PeerRelay needs peer_b's ML-KEM-768 capability advert retained on peer_a to seal RelayedDm.
+        def check_cap_retained() -> bool:
+            if dm_capability_retained(da.dm_diag(db.agent_id), db.agent_id):
+                return True
+            db.announce()
+            return False
+
+        wait_until(
+            check_cap_retained,
+            30.0,
+            interval_s=1.0,
+            desc="x7 peer_a retained peer_b DM capability advert",
+        )
+        wait_until(
+            lambda: peer_transport_generation(charlie.diag(), da.machine_id) is not None
+            and peer_transport_generation(charlie.diag(), db.machine_id) is not None,
+            20.0,
+            interval_s=0.5,
+            desc="x7 charlie connected to peer_a and peer_b",
+        )
+
+        relayed_before = int(da.dm_diag().get("stats", {}).get("outgoing_path_relayed", 0))
+        bob_recv_before = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0))
+
+        stage1_failures = 0
+        first_relayed_resp: dict[str, Any] | None = None
+        for attempt in range(1, 5):
+            status, resp = da.send_dm_raw(db.agent_id, f"x7-stage1-attempt-{attempt}", raw_ack_ms=3500, timeout=30.0)
+            if status == 200 and resp.get("ok") and resp.get("path") == "relayed":
+                first_relayed_resp = resp
+                break
+            if status == 200 and resp.get("ok"):
+                raise AssertionFailure(f"X7 Stage 1 attempt {attempt} unexpectedly succeeded without PeerRelay: {resp}")
+            stage1_failures += 1
+        if first_relayed_resp is None:
+            raise AssertionFailure(f"X7 Stage 1 PeerRelay did not engage after {stage1_failures} direct failures")
+        if stage1_failures < 2:
+            raise AssertionFailure(
+                f"X7 Stage 1 expected >=2 direct failures before fail_threshold=3 engaged, got {stage1_failures}"
+            )
+
+        status2, resp2 = da.send_dm_raw(db.agent_id, "x7-stage1-relayed-2", raw_ack_ms=3500, timeout=30.0)
+        if status2 != 200:
+            raise AssertionFailure(f"X7 Stage 1 second relayed DM returned HTTP {status2}: {resp2}")
+        assert_dm_relayed(resp2, "X7 Stage 1 second relayed DM")
+
+        relayed_s1_delta = int(da.dm_diag().get("stats", {}).get("outgoing_path_relayed", 0)) - relayed_before
+        if relayed_s1_delta < 2:
+            raise AssertionFailure(f"X7 Stage 1 outgoing_path_relayed delta < 2: {relayed_s1_delta}")
+
+        wait_until(
+            lambda: int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0)) - bob_recv_before >= 2,
+            15.0,
+            interval_s=0.5,
+            desc="x7 Stage 1 peer_b received 2 forwarded PeerRelay envelopes",
+        )
+        bob_recv_s1_delta = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0)) - bob_recv_before
+        charlie_masque_s1 = int(charlie.diag().get("relay", {}).get("bytes_forwarded", 0))
+        if charlie_masque_s1 != 0:
+            raise AssertionFailure(f"X7 Stage 1 MASQUE relay unexpectedly forwarded {charlie_masque_s1} bytes")
+
+        charlie.kill()
+        down_status, down_resp = da.send_dm_raw(db.agent_id, "x7-during-relay-loss", raw_ack_ms=3000, timeout=25.0)
+        if down_status == 200 and down_resp.get("ok"):
+            raise AssertionFailure(f"X7 Stage 2 DM unexpectedly succeeded while direct blocked and charlie killed: {down_resp}")
+        da.diag()
+        db.diag()
+
+        recover_t0 = time.monotonic()
+        charlie.restart(log_path=artifacts / "x7_charlie_restarted.log")
+        if charlie.agent_id != charlie_agent_id or charlie.machine_id != charlie_machine_id:
+            raise AssertionFailure(
+                f"X7 Stage 2 restarted charlie identity drifted: "
+                f"agent {charlie_agent_id}->{charlie.agent_id}, machine {charlie_machine_id}->{charlie.machine_id}"
+            )
+
+        def reconnect_to_charlie() -> bool:
+            c_diag = charlie.diag()
+            a_ok = peer_transport_generation(c_diag, da.machine_id) is not None
+            b_ok = peer_transport_generation(c_diag, db.machine_id) is not None
+            if a_ok and b_ok:
+                return True
+            if not a_ok:
+                da.api_post_raw("/agents/connect", {"agent_id": charlie_agent_id}, timeout=10.0)
+            if not b_ok:
+                db.api_post_raw("/agents/connect", {"agent_id": charlie_agent_id}, timeout=10.0)
+            return False
+
+        wait_until(
+            reconnect_to_charlie,
+            40.0,
+            interval_s=1.0,
+            desc="x7 Stage 2 peer_a and peer_b reconnected to restarted charlie",
+        )
+        _wait_gossip_discover(charlie, db, timeout_s=25.0)
+        _wait_gossip_discover(da, charlie, timeout_s=15.0)
+        _wait_gossip_discover(db, charlie, timeout_s=15.0)
+
+        relayed_mid = int(da.dm_diag().get("stats", {}).get("outgoing_path_relayed", 0))
+        bob_recv_mid = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0))
+
+        recovered_resp: dict[str, Any] | None = None
+        for attempt in range(1, 5):
+            st, rp = da.send_dm_raw(db.agent_id, f"x7-stage2-recovered-{attempt}", raw_ack_ms=3500, timeout=30.0)
+            if st == 200 and rp.get("ok") and rp.get("path") == "relayed":
+                recovered_resp = rp
+                break
+        if recovered_resp is None:
+            raise AssertionFailure("X7 Stage 2 PeerRelay did not recover after charlie restart")
+        relay_recovery_s = round(time.monotonic() - recover_t0, 2)
+
+        relayed_s2_delta = int(da.dm_diag().get("stats", {}).get("outgoing_path_relayed", 0)) - relayed_mid
+        if relayed_s2_delta < 1:
+            raise AssertionFailure(f"X7 Stage 2 outgoing_path_relayed did not advance after recovery: {relayed_s2_delta}")
+        wait_until(
+            lambda: int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0)) > bob_recv_mid,
+            15.0,
+            interval_s=0.5,
+            desc="x7 Stage 2 peer_b received post-recovery PeerRelay envelope",
+        )
+        bob_recv_s2_delta = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0)) - bob_recv_mid
+        charlie_masque_s2 = int(charlie.diag().get("relay", {}).get("bytes_forwarded", 0))
+        if charlie_masque_s2 != 0:
+            raise AssertionFailure(f"X7 Stage 2 MASQUE relay unexpectedly forwarded {charlie_masque_s2} bytes")
+
+        set_direct_block(False)
+        assert_connect_ok(da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0), "X7 Stage 3")
+        wait_until(
+            lambda: peer_transport_generation(da.diag(), db.machine_id) is not None,
+            20.0,
+            interval_s=0.5,
+            desc="x7 Stage 3 direct connection peer_a -> peer_b",
+        )
+        dm_direct_ab = da.send_dm(db.agent_id, "x7-direct-recovery-ab")
+        dm_direct_ba = db.send_dm(da.agent_id, "x7-direct-recovery-ba")
+        assert_dm_raw_quic(dm_direct_ab, "X7 Stage 3 direct DM A->B")
+        assert_dm_raw_quic(dm_direct_ba, "X7 Stage 3 direct DM B->A")
+        peer_row = assert_peer_mtu_healthy(da.diag(), db.machine_id, max_mtu=1500, label="X7 Stage 3 direct")
+
+        return {
+            "stage1_direct_failures_before_relay": stage1_failures,
+            "stage1_outgoing_path_relayed_delta": relayed_s1_delta,
+            "stage1_bob_incoming_delta": bob_recv_s1_delta,
+            "stage2_outage_http_status": down_status,
+            "stage2_relay_recovery_s": relay_recovery_s,
+            "stage2_outgoing_path_relayed_delta": relayed_s2_delta,
+            "stage2_bob_incoming_delta": bob_recv_s2_delta,
+            "stage3_direct_ab_path": dm_direct_ab.get("path"),
+            "stage3_direct_ba_path": dm_direct_ba.get("path"),
+            "charlie_masque_bytes_forwarded": charlie_masque_s2,
+            "current_mtu": peer_row.get("current_mtu"),
+        }
+
+
 SCENARIOS = {
     "x1": ("x0xd Cone <-> Cone Direct Punch + Diagnostics", run_x1_cone_to_cone_direct),
     "x2": ("x0xd Community Relay Auto-Promotion + Hard <-> Hard 1280B MTU", run_x2_auto_promote_and_hard_to_hard),
     "x3": ("x0xd Live Relay -> Direct (0x50C6) -> Standby Failover (0x50C7)", run_x3_relay_to_direct_and_failover),
     "x4": ("x0xd IPv4-Only <-> IPv6-Only Dual-Stack MASQUE Bridge", run_x4_v4_only_to_v6_only_bridge),
+    "x5": ("x0xd Full-Cone + Mixed NAT Pairs", run_x5_full_cone_and_mixed_nat),
+    "x6": ("x0xd Standby Relay Kill + Back-and-Forth Relay<->Direct Re-Migration", run_x6_standby_relay_kill_and_remigration),
+    "x7": ("x0xd PeerRelay (0x11) Relayed Path + Relay Loss/Recovery", run_x7_peer_relay_path_and_recovery),
 }
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="x0x Phase 4 Linux netns daemon NAT-matrix runner")
-    parser.add_argument("--binary", type=Path, required=True, help="Path to compiled x0xd binary")
-    parser.add_argument("--scenarios", default="all", help="Comma-separated x1..x4 or 'all'")
+    parser.add_argument("--binary", type=Path, default=None, help="Path to compiled x0xd binary")
+    parser.add_argument(
+        "--scenarios",
+        default="all",
+        help="Comma-separated x1..x7, 'all' (x1..x4), or 'nightly' (x1..x7)",
+    )
+    parser.add_argument(
+        "--cargo-lock",
+        type=Path,
+        default=DEFAULT_CARGO_LOCK,
+        help="Path to Cargo.lock used for scenario version preconditions (e.g., x6 ant-quic >= 0.37.3)",
+    )
     parser.add_argument(
         "--artifacts-dir",
         type=Path,
@@ -1390,8 +2403,44 @@ def main() -> int:
         help="Directory for daemon logs and diagnostics",
     )
     parser.add_argument("--json-report", type=Path, default=None, help="Optional JSON report path")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--plan-shards",
+        action="store_true",
+        help="Print CI shard matrix JSON (and write GITHUB_OUTPUT when set) instead of running netns tests",
+    )
+    parser.add_argument(
+        "--event-name",
+        default=None,
+        help="Override EVENT_NAME when used with --plan-shards",
+    )
+    parser.add_argument(
+        "--input-scenarios",
+        default=None,
+        help="Override INPUT_SCENARIOS when used with --plan-shards",
+    )
+    args = parser.parse_args(argv)
 
+    if args.plan_shards:
+        event_name = args.event_name if args.event_name is not None else os.environ.get("EVENT_NAME", "")
+        input_scenarios = (
+            args.input_scenarios if args.input_scenarios is not None else os.environ.get("INPUT_SCENARIOS", "")
+        )
+        try:
+            shards = plan_ci_shards(event_name, input_scenarios)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        out = json.dumps({"shard": shards}, separators=(",", ":"))
+        github_output = os.environ.get("GITHUB_OUTPUT")
+        if github_output:
+            with open(github_output, "a", encoding="utf-8") as fh:
+                fh.write(f"matrix={out}\n")
+        print(f"Planned x0xd NAT matrix shards: {out}")
+        return 0
+
+    if args.binary is None:
+        print("ERROR: --binary is required unless --plan-shards is specified", file=sys.stderr)
+        return 2
     if sys.platform != "linux":
         print("ERROR: x0x NAT-matrix harness requires Linux network namespaces", file=sys.stderr)
         return 2
@@ -1399,14 +2448,11 @@ def main() -> int:
         print(f"ERROR: x0xd binary not found at {args.binary}", file=sys.stderr)
         return 2
 
-    if args.scenarios.strip().lower() == "all":
-        selected = list(SCENARIOS.keys())
-    else:
-        selected = [s.strip().lower() for s in args.scenarios.split(",") if s.strip()]
-        unknown = [s for s in selected if s not in SCENARIOS]
-        if unknown:
-            print(f"ERROR: unknown scenarios: {unknown} (valid: {list(SCENARIOS.keys())})", file=sys.stderr)
-            return 2
+    try:
+        selected = parse_scenarios_arg(args.scenarios)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
     kernel = run_cmd(["uname", "-r"]).stdout.strip()
     print(f"=== x0x Phase 4 Daemon NAT Matrix (kernel={kernel}, scenarios={selected}) ===", flush=True)
@@ -1419,10 +2465,28 @@ def main() -> int:
         t0 = time.monotonic()
         print(f"\n[{key.upper()}] {title} ...", flush=True)
         try:
-            detail = fn(args.binary, args.artifacts_dir)
+            if key == "x6":
+                detail = fn(args.binary, args.artifacts_dir, cargo_lock=args.cargo_lock)
+            else:
+                detail = fn(args.binary, args.artifacts_dir)
             elapsed = round(time.monotonic() - t0, 2)
             print(f"[{key.upper()}] PASS ({elapsed}s): {json.dumps(detail)}", flush=True)
             results.append({"scenario": key, "title": title, "status": "PASS", "elapsed_s": elapsed, "detail": detail})
+        except ScenarioSkipped as exc:
+            elapsed = round(time.monotonic() - t0, 2)
+            print(f"[{key.upper()}] SKIP ({elapsed}s): {exc.reason}", flush=True)
+            if os.environ.get("GITHUB_ACTIONS"):
+                print(f"::notice title={key} skipped::{exc.reason}", flush=True)
+            results.append(
+                {
+                    "scenario": key,
+                    "title": title,
+                    "status": "SKIP",
+                    "elapsed_s": elapsed,
+                    "reason": exc.reason,
+                    "detail": exc.detail,
+                }
+            )
         except InfraError as exc:
             elapsed = round(time.monotonic() - t0, 2)
             any_failed = True
@@ -1437,7 +2501,8 @@ def main() -> int:
     report = {
         "kernel": kernel,
         "passed": sum(1 for r in results if r["status"] == "PASS"),
-        "failed": sum(1 for r in results if r["status"] != "PASS"),
+        "skipped": sum(1 for r in results if r["status"] == "SKIP"),
+        "failed": sum(1 for r in results if r["status"] not in ("PASS", "SKIP")),
         "total": len(results),
         "results": results,
     }
@@ -1445,7 +2510,11 @@ def main() -> int:
         args.json_report.parent.mkdir(parents=True, exist_ok=True)
         args.json_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
-    print(f"\n=== SUMMARY: {report['passed']}/{report['total']} PASSED ===", flush=True)
+    print(
+        f"\n=== SUMMARY: {report['passed']}/{report['total']} PASSED, "
+        f"{report['skipped']} SKIPPED, {report['failed']} FAILED ===",
+        flush=True,
+    )
     return 1 if any_failed else 0
 
 
