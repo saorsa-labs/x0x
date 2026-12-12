@@ -60,7 +60,7 @@ jobs:
           cargo test --all-features --test api_coverage --no-run
           python3 scripts/ci/isolated-runtime.py cargo test --offline --locked --all-features --test api_coverage
 
-  # ── Property tests (every PR, ~2min) ──────────────────────────────────
+  # ── Property tests (every PR; ~13-30min build, ~1-5s test run) ─────────
   proptest:
     name: Property Tests
     if: *run-unless-member-draft
@@ -78,39 +78,56 @@ jobs:
           ln -sf "$(pwd)/.deps/saorsa-gossip" ../saorsa-gossip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Separate from the legacy `target/debug` cache so old debuginfo
+          # artifacts (~5.8 GiB) are not restored alongside `target/ci-hosted`
+          # (~2.8 GiB) and the 12 GB build swap file.
+          key: ci-hosted
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
+      # The x0x library test crate (`--lib`) is a single rustc unit whose peak
+      # RSS still exceeds a 16 GiB hosted runner's RAM even under `ci-hosted`
+      # (17.13 GiB max RSS / 16.98 GiB single rustc measured on rustc 1.95.0;
+      # baseline `test` + line-tables-only was 17.61 GiB / 17.47 GiB). Mirror
+      # `Test Suite` (ci.yml) and `integration-core`: pair `--cargo-profile
+      # ci-hosted` with 12 GB of swap so the runner is neither SIGTERM'd
+      # (exit 143) nor swap-starved past its heartbeat timeout.
+      - name: Add build swap
+        shell: bash
+        run: |
+          sudo fallocate -l 12G /x0x-build.swap
+          sudo chmod 600 /x0x-build.swap
+          sudo mkswap /x0x-build.swap
+          sudo swapon /x0x-build.swap
+          free -m
+          df -h /
       - name: Run property tests
         # Scope compilation to ONLY the targets that host property tests
         # (--lib + the eight tests/proptest_*.rs binaries) instead of the
         # whole workspace. The full-workspace build links ~72 debug binaries
-        # in parallel, which OOM-kills the runner at ~4m45s; this caps it to
-        # ~9 targets and is several times faster.
+        # in parallel, which OOM-kills the runner; this caps it to 9 targets.
         #
         # The filter is binary-scoped on purpose: the tests/proptest_*.rs
         # suites name their test functions descriptively (e.g.
         # `blocked_overrides_all`), NOT `proptest_*`, so a name filter like
-        # `test(/proptest/)` silently matched only the 2 proptest-named tests
-        # in src/presence.rs and skipped all 58 integration-file property
-        # tests. `test(/^proptest_/) | test(/proptest/)` is kept to pull in
-        # those presence lib tests; the eight `binary(...)` clauses cover the
-        # rest. (60 tests total vs the prior 2.)
-        # --build-jobs 1: one rustc/linker at a time. Each proptest binary
-        # links the (large) x0x crate, and with two running at once the
-        # build is this job's peak-memory high-water mark. Run 40530790509
-        # (27 Oct 2026, head e89d8124) was killed by an external SIGTERM
-        # (exit 143) 9m50s into the `cargo nextest list` build — before any
-        # test ran — on runner image 20261025.353.1, the first wave of the
-        # kernel 6.17→7.0-azure bump, while every Property Tests run that
-        # passed the same afternoon (including this branch on 25 Oct and
-        # sibling jobs of the same run) drew the older 20261012.334.1
-        # image. A tree-identical earlier head passed with a 14-minute
-        # build, so the kill is environmental, under build load.
-        # Serialising the build halves the peak; the job's default
-        # 360-minute ceiling absorbs the few extra minutes.
+        # `test(/proptest/)` silently matched only the proptest-named tests
+        # in src/presence.rs and skipped the integration-file property tests.
+        # `test(/^proptest_/) | test(/proptest/)` pulls in those lib tests;
+        # the eight `binary(...)` clauses cover the rest (63 tests total).
+        #
+        # Build memory & profile (`--build-jobs 1 --cargo-profile ci-hosted`):
+        # Serialising the build prevents concurrent rustc/linker peaks, and
+        # `ci-hosted` (debug=0, lto=off, x0x opt-level=0, codegen-units=256)
+        # cuts `target/` disk usage by 51.8% (5,974 -> 2,879 MiB), cold wall
+        # time by 10.5% (873 -> 781 s), and peak RSS by ~494 MiB (18,038 ->
+        # 17,543 MiB; peak single `rustc` on `x0x` lib test 17,894 -> 17,383
+        # MiB, measured on rustc 1.95.0 with CARGO_INCREMENTAL=0). Combined
+        # with the 12 GB build swap step above, the single-rustc peak on
+        # `x0x (lib test)` stays well inside RAM + swap on 16 GiB runners
+        # instead of failing ~6-11% of runs with SIGTERM (143) or lost runner.
         run: |
-          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --lib \
+          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --cargo-profile ci-hosted --lib \
             --test proptest_connectivity --test proptest_crdt --test proptest_files \
             --test proptest_groups --test proptest_kv --test proptest_mls \
             --test proptest_presence --test proptest_trust \
