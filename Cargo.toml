@@ -317,6 +317,6 @@ split-debuginfo = "off"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 # Proof-only pin for X3 (draft): ant-quic 0.37 with the #437 respawn and GSO
-# MIN_PACKET_SPACE fixes (saorsa-labs/ant-quic#443, #444). Replace with 0.37.3.
+# MIN_PACKET_SPACE fixes (saorsa-labs/ant-quic#443, #444, #445). Replace with 0.37.3.
 [patch.crates-io]
-ant-quic = { git = "https://github.com/saorsa-labs/ant-quic", rev = "bab34f59eae04ad79854d4ae36322510e0b3b6e3" }
+ant-quic = { git = "https://github.com/saorsa-labs/ant-quic", rev = "0dca423eff400fde5f79f8a58b85a06aa4b7a8c7" }
