@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! #2454: the delivery state of locally-sent DM rows.
 
 use super::*;
