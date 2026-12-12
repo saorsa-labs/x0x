@@ -60,6 +60,10 @@ X6_STAGE5_RECOVERY_TIMEOUT_S: float = 90.0
 # before returning a raw-dial failure or engaging PeerRelay.
 X0XD_RAW_DIAL_BUDGET_S: float = 55.0
 X7_PEER_RELAY_FAIL_WINDOW_MS: int = 300_000
+# storm_control::PER_AUTHOR_FORWARD_WINDOW is 60s on x0x.identity.announce.v2; if a peer's
+# join-time announce hits charlie before charlie's 1s refresh_topic_peers tick adds the other
+# peer to its eager set, charlie classifies re-announces as DeliverOnly until t0 + 60s.
+X7_RELAYED_DISCOVERY_TIMEOUT_S: float = 75.0
 
 PR_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4")
 NIGHTLY_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4", "x5", "x6", "x7")
@@ -2382,8 +2386,9 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             "fail_window_ms": X7_PEER_RELAY_FAIL_WINDOW_MS,
             "candidates": [charlie_agent_id],
         }
-        # Start peer_a first and wait for charlie <-> peer_a mesh readiness before starting peer_b so
-        # peer_b's initial L3 capability advert propagates to peer_a; targeted refresh covers any miss.
+        # Boot peer_a and peer_b concurrently so neither spends its 60s storm_control
+        # PER_AUTHOR_FORWARD_WINDOW slot on charlie before the other has joined.
+        # _wait_dm_capability_retained below drives ADR 0030 targeted refresh if needed.
         da = lab.start_daemon(
             "peer_a",
             pa_ns,
@@ -2391,13 +2396,7 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             bootstrap_peers=["198.52.3.10:5483"],
             relay_service_enabled=False,
             peer_relay=peer_relay_cfg,
-            wait_ready=True,
-        )
-        wait_until(
-            lambda: peer_transport_generation(charlie.diag(), da.machine_id) is not None,
-            20.0,
-            interval_s=0.5,
-            desc="x7 charlie connected to peer_a before peer_b startup",
+            wait_ready=False,
         )
         db = lab.start_daemon(
             "peer_b",
@@ -2406,14 +2405,10 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             bootstrap_peers=["198.52.3.10:5483"],
             relay_service_enabled=False,
             peer_relay=peer_relay_cfg,
-            wait_ready=True,
+            wait_ready=False,
         )
-
-        _wait_gossip_discover(da, db, timeout_s=35.0)
-        _wait_gossip_discover(db, da, timeout_s=20.0)
-        _wait_gossip_discover(da, charlie, timeout_s=20.0)
-        _wait_gossip_discover(charlie, db, timeout_s=25.0)
-        _wait_gossip_discover(db, charlie, timeout_s=20.0)
+        da.wait_ready()
+        db.wait_ready()
 
         wait_until(
             lambda: peer_transport_generation(charlie.diag(), da.machine_id) is not None
@@ -2422,6 +2417,12 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             interval_s=0.5,
             desc="x7 charlie connected to peer_a and peer_b",
         )
+
+        _wait_gossip_discover(da, db, timeout_s=X7_RELAYED_DISCOVERY_TIMEOUT_S)
+        _wait_gossip_discover(db, da, timeout_s=X7_RELAYED_DISCOVERY_TIMEOUT_S)
+        _wait_gossip_discover(da, charlie, timeout_s=20.0)
+        _wait_gossip_discover(charlie, db, timeout_s=25.0)
+        _wait_gossip_discover(db, charlie, timeout_s=20.0)
         # PeerRelay needs peer_b's ML-KEM-768 capability advert retained on peer_a to seal RelayedDm.
         _wait_dm_capability_retained(da, db, timeout_s=30.0)
 

@@ -1521,6 +1521,145 @@ class TestNatMatrixX0x(unittest.TestCase):
         self.assertIn("after_hold=4", str(ctx.exception))
         self.assertEqual(events, ["block:True", "stale_hold"])
 
+    def test_x6_stale_handshake_hold_covers_art3_dual_round_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_a = Path(tmp) / "x6_peer_a.log"
+            log_b = Path(tmp) / "x6_peer_b.log"
+            log_a.write_text(
+                "2026-12-12T16:46:51.945463Z  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([59])\n"
+                "2026-12-12T16:46:53.003802Z  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.5.10:5483 for peer PeerId([59])\n",
+                encoding="utf-8",
+            )
+            log_b.write_text(
+                "2026-12-12T16:46:51.946009Z  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.4.10:5483 for peer PeerId([168])\n"
+                "2026-12-12T16:46:53.004779Z  INFO ant_quic::nat_traversal_api: "
+                "Establishing connection to validated candidate 198.52.4.10:5483 for peer PeerId([168])\n",
+                encoding="utf-8",
+            )
+            ts_last = datetime.fromisoformat("2026-12-12T16:46:53.004779+00:00").timestamp()
+            self.assertAlmostEqual(MOD.parse_last_direct_handshake_wallclock([log_a, log_b]), ts_last, places=6)
+            # Run 48998832040 unblocked at ~16:47:07.6Z (14.6s after last handshake); hold must wait past +32s.
+            unblock_attempt_wall = datetime.fromisoformat("2026-12-12T16:47:07.600000+00:00").timestamp()
+            mono = {"t": 18.0}
+            wall = {"t": unblock_attempt_wall}
+
+            def advance(dt: float) -> None:
+                mono["t"] += dt
+                wall["t"] += dt
+
+            waited, source = MOD.wait_x3_stale_handshakes_expired(
+                1.4,
+                log_paths=[log_a, log_b],
+                interval_s=0.5,
+                now_fn=lambda: mono["t"],
+                wall_now_fn=lambda: wall["t"],
+                sleep_fn=advance,
+            )
+            self.assertEqual(source, "log")
+            self.assertAlmostEqual(wall["t"], ts_last + 32.0, places=6)
+            self.assertGreater(waited, 17.0)
+
+    def test_x7_boots_peers_concurrently_and_covers_storm_control_window(self) -> None:
+        self.assertGreaterEqual(MOD.X7_RELAYED_DISCOVERY_TIMEOUT_S, 75.0)
+        events: list[tuple[object, ...]] = []
+        discover_calls: list[tuple[str, str, float]] = []
+
+        class FakeX7Daemon:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.agent_id = f"{name}-agent"
+                self.machine_id = f"{name}-machine"
+
+            def wait_ready(self) -> None:
+                events.append(("wait_ready", self.name))
+
+            def diag(self) -> dict:
+                if self.name == "charlie":
+                    return {
+                        "per_peer_transport": [
+                            {"peer_id": "peer_a-machine", "connected": True, "generation": 1},
+                            {"peer_id": "peer_b-machine", "connected": True, "generation": 2},
+                        ],
+                        "relay": {"bytes_forwarded": 0},
+                    }
+                return {"per_peer_transport": []}
+
+        class FakeX7Lab:
+            def __init__(self, *_args: object, **_kwargs: object) -> None:
+                return None
+
+            def __enter__(self) -> FakeX7Lab:
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def build_wan(self, **_kwargs: object) -> dict[str, str]:
+                return {"wan": "wan", "rel": "rel"}
+
+            def add_nat_peer(self, _wan: str, slot: str, *_args: object, **_kwargs: object) -> tuple[str, str, str, str]:
+                ip = "198.52.4.10" if slot == "a" else "198.52.5.10"
+                return (f"r{slot}", f"p{slot}", ip, f"10.10.{1 if slot == 'a' else 2}.2")
+
+            def apply_nft(self, _ns: str, _ruleset: str) -> None:
+                return None
+
+            def start_daemon(self, name: str, *_args: object, wait_ready: bool = True, **_kwargs: object) -> FakeX7Daemon:
+                events.append(("start", name, wait_ready))
+                d = FakeX7Daemon(name)
+                if wait_ready:
+                    d.wait_ready()
+                return d
+
+        class StopAfterSetup(Exception):
+            pass
+
+        def spy_wait_until(predicate: object, timeout_s: float, *, interval_s: float = 0.5, desc: str = "condition") -> object:
+            events.append(("wait_until", desc))
+            res = predicate()  # type: ignore[operator]
+            self.assertTrue(res, f"expected {desc} predicate to succeed")
+            return res
+
+        def spy_discover(src: FakeX7Daemon, target: FakeX7Daemon, timeout_s: float = 35.0, **_kw: object) -> None:
+            events.append(("discover", src.name, target.name, timeout_s))
+            discover_calls.append((src.name, target.name, timeout_s))
+
+        def stop_at_cap(_src: object, _target: object, **_kw: object) -> None:
+            raise StopAfterSetup()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(MOD, "X0xNetnsLab", FakeX7Lab),
+                mock.patch.object(MOD, "wait_until", side_effect=spy_wait_until),
+                mock.patch.object(MOD, "_wait_gossip_discover", side_effect=spy_discover),
+                mock.patch.object(MOD, "_wait_dm_capability_retained", side_effect=stop_at_cap),
+            ):
+                with self.assertRaises(StopAfterSetup):
+                    MOD.run_x7_peer_relay_path_and_recovery(Path(tmp) / "x0xd", Path(tmp) / "art")
+
+        self.assertEqual(
+            events[:7],
+            [
+                ("start", "charlie", True),
+                ("wait_ready", "charlie"),
+                ("start", "peer_a", False),
+                ("start", "peer_b", False),
+                ("wait_ready", "peer_a"),
+                ("wait_ready", "peer_b"),
+                ("wait_until", "x7 charlie connected to peer_a and peer_b"),
+            ],
+        )
+        self.assertEqual(
+            discover_calls[:2],
+            [
+                ("peer_a", "peer_b", MOD.X7_RELAYED_DISCOVERY_TIMEOUT_S),
+                ("peer_b", "peer_a", MOD.X7_RELAYED_DISCOVERY_TIMEOUT_S),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
