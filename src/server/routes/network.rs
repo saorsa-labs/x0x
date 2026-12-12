@@ -784,6 +784,11 @@ pub(in crate::server) async fn gossip_diagnostics(
                     .agent
                     .gossip_inbound_by_topic()
                     .unwrap_or_default(),
+                "inbound_hop_local_control": state
+                    .agent
+                    .gossip_inbound_hop_local_control()
+                    .unwrap_or_default(),
+                "wave2": state.agent.gossip_wave2_stats().unwrap_or_default(),
                 "relay_fanout": state.agent.gossip_relay_fanout().unwrap_or_default(),
                 "dispatcher": state.agent.gossip_dispatch_stats(),
                 "inner_envelope_verify": x0x::gossip::inner_verify_stats(),
@@ -1148,6 +1153,22 @@ mod participation_diagnostics_tests {
             ] {
                 assert!(key_cache[field].is_u64(), "key_cache.{field} is u64");
             }
+            // #2487: additive Wave 2 and hop-local control witnesses.
+            let wave2 = &body["wave2"];
+            for field in [
+                "unsigned_control_batches_sent",
+                "unsigned_control_batches_received",
+                "unsigned_control_ops_sent",
+                "unsigned_control_ops_received",
+                "unsigned_control_bytes_sent",
+                "unsigned_control_bytes_received",
+                "v3_egress_skipped_legacy",
+            ] {
+                assert!(wave2[field].is_u64(), "wave2.{field} is u64");
+            }
+            let hop_local = &body["inbound_hop_local_control"];
+            assert!(hop_local["frames"].is_u64(), "hop-local frames is u64");
+            assert!(hop_local["bytes"].is_u64(), "hop-local bytes is u64");
             // #288 soak: cumulative counters are integrals, so the same
             // response must carry the daemon clock, the inner-envelope verify
             // cost (verify/s replaces co-tenant %CPU, #656) and the sub-second

@@ -26,8 +26,9 @@ pub use per_kind::{
     PerKindInterval, PER_KIND_BUS_SHARE_THRESHOLD, PER_KIND_ROLLING_WINDOW,
 };
 pub use pubsub::{
-    inner_verify_stats, InboundByTopicSnapshot, InnerVerifyStats, InnerVerifyStatsSnapshot,
-    PubSubManager, PubSubMessage, PubSubStats, PubSubStatsSnapshot, SigningContext, Subscription,
+    inner_verify_stats, HopLocalControlSnapshot, InboundByTopicSnapshot, InnerVerifyStats,
+    InnerVerifyStatsSnapshot, PubSubManager, PubSubMessage, PubSubStats, PubSubStatsSnapshot,
+    SigningContext, Subscription,
 };
 pub use runtime::{
     DispatchQueueDepthSnapshot, DispatchQueueStatsSnapshot, DispatchStreamStats,
