@@ -86,7 +86,7 @@ log_level = "warn"
 $bootstrap
 TOML
 
-    "$BINARY" --config "$config" --name "$name" &
+    "$BINARY" --config "$config" --name "$name" >"$TMPDIR/$name.log" 2>&1 &
     local pid=$!
     PIDS+=("$pid")
 
