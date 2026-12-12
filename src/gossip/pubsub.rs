@@ -127,6 +127,30 @@ fn auto_promoted_egress_plan(config: &GossipConfig) -> PromotedEgressPlan {
     }
 }
 
+/// Topics a Leaf keeps: subscribed, or published inside the IWANT window.
+fn leaf_accepts_topic(
+    subscribed: &std::sync::RwLock<HashSet<TopicId>>,
+    published: &super::participation::PublisherTopics,
+    topic: &TopicId,
+) -> bool {
+    subscribed
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(topic)
+        || published.allows_iwant(topic, Instant::now())
+}
+
+/// `leaf_accepts` is `Some` only on a Leaf, which refuses every topic it does
+/// not accept.
+fn refused_topic(
+    topic: &TopicId,
+    dm_bus: &TopicId,
+    skip_dm_bus: bool,
+    leaf_accepts: Option<&dyn Fn(&TopicId) -> bool>,
+) -> bool {
+    (skip_dm_bus && topic == dm_bus) || leaf_accepts.is_some_and(|accepts| !accepts(topic))
+}
+
 fn same_leaf_egress_config(a: Option<LeafEgressConfig>, b: Option<LeafEgressConfig>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -168,6 +192,15 @@ pub struct InnerVerifyStatsSnapshot {
     pub failed: u64,
     /// Cumulative wall-clock time inside the verify call, in nanoseconds.
     pub total_ns: u64,
+}
+
+/// sg refused-topic counters (#2487), cumulative since startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RefusedTopicStats {
+    /// Wire PRUNEs sent to EAGER senders of a refused topic (rate-limited).
+    pub prune_sent: u64,
+    /// Inbound frames for a refused topic dropped before verification.
+    pub dropped: u64,
 }
 
 impl InnerVerifyStats {
@@ -1514,7 +1547,7 @@ pub struct PubSubManager {
         std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     subscribed_topic_ids: Arc<std::sync::RwLock<HashSet<TopicId>>>,
     relay_fanout: Arc<super::relay_fanout::RelayFanout>,
-    skip_legacy_dm_bus: AtomicBool,
+    skip_legacy_dm_bus: Arc<AtomicBool>,
     unsubscribed_refused_frames: AtomicU64,
     unsubscribed_refused_bytes: AtomicU64,
     unsubscribed_refused_graft_equiv: AtomicU64,
@@ -2404,6 +2437,7 @@ impl PubSubManager {
     }
 
     fn install_inbound_topic_filter(&self) {
+        self.install_refused_topic_filter();
         if self.participation().forwards_passthrough() {
             self.plumtree.set_inbound_topic_filter(None);
             return;
@@ -2412,11 +2446,37 @@ impl PubSubManager {
         let published = Arc::clone(&self.publisher_topics);
         self.plumtree
             .set_inbound_topic_filter(Some(Arc::new(move |topic| {
-                subscribed
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(topic)
-                    || published.allows_iwant(topic, Instant::now())
+                leaf_accepts_topic(&subscribed, &published, topic)
+            })));
+    }
+
+    /// Topics sg drops pre-verify and answers with a rate-limited wire PRUNE
+    /// (#2487). The closure reads the skip flag and the subscribed set live;
+    /// participation changes re-install it through
+    /// `install_inbound_topic_filter`.
+    fn install_refused_topic_filter(&self) {
+        let dm_bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let skip_bus = Arc::clone(&self.skip_legacy_dm_bus);
+        let leaf = (!self.participation().forwards_passthrough()).then(|| {
+            (
+                Arc::clone(&self.subscribed_topic_ids),
+                Arc::clone(&self.publisher_topics),
+            )
+        });
+        self.plumtree
+            .set_refused_topic_filter(Some(Arc::new(move |topic| {
+                let accepts = |t: &TopicId| {
+                    leaf.as_ref().is_some_and(|(subscribed, published)| {
+                        leaf_accepts_topic(subscribed, published, t)
+                    })
+                };
+                refused_topic(
+                    topic,
+                    &dm_bus,
+                    skip_bus.load(Ordering::Acquire),
+                    leaf.is_some()
+                        .then_some(&accepts as &dyn Fn(&TopicId) -> bool),
+                )
             })));
     }
 
@@ -2560,7 +2620,7 @@ impl PubSubManager {
             register_after_roster_read_pause: std::sync::Mutex::new(None),
             subscribed_topic_ids,
             relay_fanout,
-            skip_legacy_dm_bus: AtomicBool::new(false),
+            skip_legacy_dm_bus: Arc::new(AtomicBool::new(false)),
             unsubscribed_refused_frames: AtomicU64::new(0),
             unsubscribed_refused_bytes: AtomicU64::new(0),
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
@@ -3933,6 +3993,22 @@ impl PubSubManager {
             self.inbound_by_topic.record(header, data.len() as u64);
         }
         if self.refuse_leaf_unsubscribed_passthrough(ordinary_frame, &data) {
+            // sg refuses the same topic and sends the rate-limited PRUNE that
+            // stops the sender's EAGER push (#2487). A topic in the publisher
+            // window is not refused in sg, so it must not reach sg here.
+            if ordinary_frame.is_some_and(|header| {
+                header.kind == MessageKind::Eager
+                    && !self
+                        .publisher_topics
+                        .allows_iwant(&header.topic, Instant::now())
+            }) {
+                if let Err(e) = self.dispatch_inbound(peer, session, data).await {
+                    tracing::debug!(
+                        "refused EAGER dispatch from {}: {e}",
+                        crate::logging::LogPeerId::from(peer)
+                    );
+                }
+            }
             return;
         }
         // #674 C2/C3: first sight of a topic id on the inbound path
@@ -4433,6 +4509,21 @@ impl PubSubManager {
 
     pub(crate) fn skip_legacy_dm_bus(&self) -> bool {
         self.skip_legacy_dm_bus.load(Ordering::Acquire)
+    }
+
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn refused_topic_stats(&self) -> RefusedTopicStats {
+        let wave2 = self.plumtree.wave2_stats();
+        RefusedTopicStats {
+            prune_sent: wave2.refused_topic_prune_sent,
+            dropped: wave2.refused_topic_dropped,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wire_prune_received_for_test(&self) -> u64 {
+        self.plumtree.wave2_stats().wire_prune_received
     }
 
     #[cfg(test)]
@@ -9889,6 +9980,30 @@ mod tests {
             snap.relay_bytes_semantics, RELAY_BYTES_SEMANTICS,
             "relay_bytes means non-subscribed forward"
         );
+    }
+
+    #[test]
+    fn refused_topic_covers_skipped_bus_and_leaf_unsubscribed_only() {
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let mine = TopicId::from_entity(b"x0x/caps/v1");
+        let other = TopicId::from_entity(b"x0x.groups.public.v1");
+        let published = TopicId::from_entity(b"x0x/dm/v1/inbox/peer");
+        let subscribed = std::sync::RwLock::new(HashSet::from([mine, bus]));
+        let publisher = super::super::participation::PublisherTopics::default();
+        publisher.record(published, Instant::now());
+        let accepts = |t: &TopicId| leaf_accepts_topic(&subscribed, &publisher, t);
+        let leaf: Option<&dyn Fn(&TopicId) -> bool> = Some(&accepts);
+
+        assert!(!refused_topic(&bus, &bus, false, None));
+        assert!(!refused_topic(&other, &bus, false, None));
+        assert!(refused_topic(&bus, &bus, true, None));
+        assert!(!refused_topic(&other, &bus, true, None));
+
+        assert!(!refused_topic(&mine, &bus, true, leaf));
+        assert!(!refused_topic(&bus, &bus, false, leaf));
+        assert!(refused_topic(&bus, &bus, true, leaf));
+        assert!(refused_topic(&other, &bus, false, leaf));
+        assert!(!refused_topic(&published, &bus, false, leaf));
     }
 
     #[tokio::test]

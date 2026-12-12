@@ -27,6 +27,10 @@ KEY_CACHE_CONTROL_TOPIC = "saorsa-gossip/key-cache-control/v1"
 CONTROL = "87f4025bf2b9a4ad"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX16 = re.compile(r"[0-9a-f]{16}\Z")
+# crates.io 0.7.11 (refused-topic PRUNE, #2487): the record_outbound meter is
+# unchanged; the refused-topic filter is new, a retained lazy IHAVE may go out
+# as an unsigned control batch (still metered as IHAVE on its topic), and
+# unsigned_control_bytes_sent sums the actual per-peer frames.
 # crates.io 0.7.10 (ant-quic 0.37.2 Phase 4 linear-delta symmetric spray fixes, #163):
 # crates/pubsub/src/ is byte-identical to 0.7.9 (git diff v0.7.9..v0.7.10 = 0);
 # its manifest moves only workspace and ant-quic pins.
@@ -107,9 +111,9 @@ HEX16 = re.compile(r"[0-9a-f]{16}\Z")
 # wire_bytes_for_peer and key_cache CONTROL_DOMAIN retain the reviewed
 # accounting semantics. Refused replays and claim changes can move attempt
 # counts without changing the meter.
-REGISTRY_PUBSUB_VERSION = "0.7.10"
+REGISTRY_PUBSUB_VERSION = "0.7.11"
 REGISTRY_PUBSUB_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-REGISTRY_PUBSUB_SHA = "05eec269fce46e79741510b30edcf4dc87e711b6ad9a948e5a07bf5c1d94560d"
+REGISTRY_PUBSUB_SHA = "64632b933bab2dea51f7ecc3d098eaf95261703373fe4348540b318f9bd97156"
 GIT_PUBSUB_VERSION = "0.5.85"
 GIT_PUBSUB_URL = "https://github.com/saorsa-labs/saorsa-gossip.git"
 # SG 997abc75: per-peer wire-byte accounting via wire_bytes_for_peer;
