@@ -1582,7 +1582,6 @@ pub struct PubSubManager {
         std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     subscribed_topic_ids: Arc<std::sync::RwLock<HashSet<TopicId>>>,
     relay_fanout: Arc<super::relay_fanout::RelayFanout>,
-    skip_legacy_dm_bus: Arc<AtomicBool>,
     unsubscribed_refused_frames: AtomicU64,
     unsubscribed_refused_bytes: AtomicU64,
     unsubscribed_refused_graft_equiv: AtomicU64,
@@ -2512,7 +2511,7 @@ impl PubSubManager {
     /// `install_inbound_topic_filter`.
     fn install_refused_topic_filter(&self) {
         let dm_bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
-        let skip_bus = Arc::clone(&self.skip_legacy_dm_bus);
+        let relay_fanout = Arc::clone(&self.relay_fanout);
         let leaf = (!self.participation().forwards_passthrough()).then(|| {
             (
                 Arc::clone(&self.subscribed_topic_ids),
@@ -2529,7 +2528,7 @@ impl PubSubManager {
                 refused_topic(
                     topic,
                     &dm_bus,
-                    skip_bus.load(Ordering::Acquire),
+                    relay_fanout.skip_legacy_dm_bus(),
                     leaf.is_some()
                         .then_some(&accepts as &dyn Fn(&TopicId) -> bool),
                 )
@@ -2678,7 +2677,6 @@ impl PubSubManager {
             register_after_roster_read_pause: std::sync::Mutex::new(None),
             subscribed_topic_ids,
             relay_fanout,
-            skip_legacy_dm_bus: Arc::new(AtomicBool::new(false)),
             unsubscribed_refused_frames: AtomicU64::new(0),
             unsubscribed_refused_bytes: AtomicU64::new(0),
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
@@ -2951,6 +2949,7 @@ impl PubSubManager {
             "topics": self.relay_fanout.registered_topics(),
             "forward_msgs": self.relay_fanout.forward_msgs(),
             "unsigned_inner_v1_dropped": self.relay_fanout.unsigned_inner_v1_dropped(),
+            "legacy_dm_bus_dropped": self.relay_fanout.legacy_dm_bus_dropped(),
             "lazy_msgs": stages.validator.lazy_forward,
             "withheld_eager_peers": stages.lazy_ihave_withheld_peers,
             "lazy_msgs_by_topic": lazy_by_topic,
@@ -4578,11 +4577,11 @@ impl PubSubManager {
     }
 
     pub(crate) fn set_skip_legacy_dm_bus(&self, skip: bool) {
-        self.skip_legacy_dm_bus.store(skip, Ordering::Release);
+        self.relay_fanout.set_skip_legacy_dm_bus(skip);
     }
 
     pub(crate) fn skip_legacy_dm_bus(&self) -> bool {
-        self.skip_legacy_dm_bus.load(Ordering::Acquire)
+        self.relay_fanout.skip_legacy_dm_bus()
     }
 
     /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
@@ -4947,24 +4946,26 @@ async fn decode_for_delivery(
 /// applications pass to `PubSubManager::publish` / `subscribe`, before
 /// `TopicId::from_entity` hashes it). x0x's production topic set mixes
 /// two naming conventions:
-///   - **Slash-separated** (path style): `x0x/dm/v1/bus`, `x0x/release`,
-///     `x0x/caps/v1`. Used for DM bus, release manifests, capability
-///     adverts.
+///   - **Slash-separated** (path style): `x0x/dm/v1/inbox/<hash>`,
+///     `x0x/release`, `x0x/caps/v1`. Used for DM inboxes, release
+///     manifests, capability adverts.
 ///   - **Dot-separated**: `x0x.identity.shard.v2.<u16>`, `x0x.discovery.groups`,
 ///     etc. Used for identity/machine/user anti-entropy + discovery
 ///     shards.
 ///
 /// Both shapes are listed below so the classifier matches what x0x
 /// actually publishes. A previous version of this classifier had only
-/// the dot-style prefixes, which caused DM bus and release manifests to
+/// the dot-style prefixes, which caused DM inboxes and release manifests to
 /// silently fall through to Normal in production (reviewer P1.2,
 /// 2026-05-12).
 const CRITICAL_TOPIC_PREFIXES: &[&str] = &[
-    "x0x/dm/v1/", // DM bus + DM inbox (slash style — x0x/dm/v1/bus, x0x/dm/v1/inbox/...)
-    "x0x.dm.",    // Reserved for any future dot-style DM topics
+    // Only the per-recipient inbox. The legacy bus `x0x/dm/v1/bus` is a
+    // whole-mesh broadcast and stays Normal, so it can be shed (#2487).
+    "x0x/dm/v1/inbox/",
+    "x0x.dm.",                  // Reserved for any future dot-style DM topics
     "x0x.identity.announce.v2", // Identity announce — control-plane
-    "x0x.test.discover.v1", // Test orchestrator discover (X0X-0076 harness)
-    "x0x.test.control.v1", // Test orchestrator control commands
+    "x0x.test.discover.v1",     // Test orchestrator discover (X0X-0076 harness)
+    "x0x.test.control.v1",      // Test orchestrator control commands
     // ADR 0030 strict-send capability refresh. These share the `x0x/caps/v1`
     // prefix with the Bulk steady advert topic, so they rely on Critical being
     // matched first: a strict send has a three-second convergence window and
@@ -5043,11 +5044,7 @@ fn register_x0x_topic_priorities(
 ) {
     use saorsa_gossip_types::TopicId;
 
-    // Critical — DM bus + control plane + test orchestrator
-    registry.register(
-        TopicId::from_entity("x0x/dm/v1/bus".as_bytes()),
-        TopicPriority::Critical,
-    );
+    // Critical — control plane + test orchestrator
     registry.register(
         TopicId::from_entity("x0x.identity.announce.v2".as_bytes()),
         TopicPriority::Critical,
@@ -5084,7 +5081,7 @@ fn register_x0x_topic_priorities(
     // Per-recipient DM inbox topics (`x0x/dm/v1/inbox/<hash>`) are
     // dynamic — they're registered through `register_dynamic_topic_priority`
     // when the runtime subscribes to its own inbox. The prefix
-    // `x0x/dm/v1/` in CRITICAL_TOPIC_PREFIXES catches them.
+    // `x0x/dm/v1/inbox/` in CRITICAL_TOPIC_PREFIXES catches them.
 
     // Bulk — fleet-wide anti-entropy + manifests + capability adverts
     registry.register(
@@ -5668,24 +5665,35 @@ mod tests {
     }
 
     #[test]
-    fn classify_x0x_topic_routes_dm_bus_to_critical() {
-        // Why: x0x's DM bus is the canonical Critical class — never drop
-        // on admission load. The production topic uses slash-style
-        // naming (`x0x/dm/v1/bus`), and a previous classifier with only
-        // `x0x.dm.` dot-style prefix silently routed DM to Normal in
-        // production (reviewer P1.2, 2026-05-12).
+    fn classify_x0x_topic_routes_legacy_dm_bus_to_normal() {
+        // #2487: the legacy bus is a whole-mesh broadcast that carried
+        // leaf-filter push floods. Normal lets admission and ShedNormal
+        // shed it; the per-recipient inbox carries the DM.
         assert_eq!(
-            classify_x0x_topic("x0x/dm/v1/bus"),
-            TopicPriority::Critical,
-            "DM_BUS_TOPIC string from src/dm_inbox.rs must classify as Critical"
+            classify_x0x_topic(crate::dm_inbox::DM_BUS_TOPIC),
+            TopicPriority::Normal
+        );
+        assert_eq!(classify_x0x_topic("x0x/dm/v1/other"), TopicPriority::Normal);
+    }
+
+    #[test]
+    fn register_x0x_topic_priorities_does_not_seed_the_legacy_dm_bus_critical() {
+        let registry = saorsa_gossip_pubsub::admission::TopicPriorityRegistry::default();
+        register_x0x_topic_priorities(&registry);
+        assert_eq!(
+            registry.priority_for(&TopicId::from_entity(
+                crate::dm_inbox::DM_BUS_TOPIC.as_bytes()
+            )),
+            TopicPriority::Normal
+        );
+        assert_eq!(
+            registry.priority_for(&TopicId::from_entity(b"x0x.identity.announce.v2")),
+            TopicPriority::Critical
         );
     }
 
     #[test]
     fn classify_x0x_topic_routes_dm_inbox_hash_to_critical() {
-        // Why: per-recipient DM inbox topics use the slash-prefix
-        // `x0x/dm/v1/inbox/<hash>`. The classifier prefix `x0x/dm/v1/`
-        // catches both the bus and per-recipient inbox topics.
         assert_eq!(
             classify_x0x_topic("x0x/dm/v1/inbox/abc123"),
             TopicPriority::Critical
@@ -6763,7 +6771,7 @@ mod tests {
     #[tokio::test]
     async fn slice1_named_meters_repair_and_thresholds_do_not_shed() {
         let manager = slice1_manager(2, false).await;
-        let name = "x0x/dm/v1/bus";
+        let name = "x0x/dm/v1/inbox/slice1-named-meters";
         let topic = TopicId::from_entity(name.as_bytes());
         let mut sub = manager.subscribe(name.into()).await;
         let cached_before = eager_outbound_attempt_msgs(&manager);
@@ -6797,7 +6805,7 @@ mod tests {
         assert_eq!(before["subscribed_topics"][0]["name"], name);
         assert_eq!(
             before["subscribed_topics"][0]["topic_id_hex8"],
-            "a746d680e31732d1"
+            topic.to_string()
         );
         assert_eq!(before["outbound_by_topic_named"][0]["name"], name);
         assert_eq!(
@@ -7017,9 +7025,9 @@ mod tests {
     #[tokio::test]
     async fn slice1_pinned_sg_concurrent_publishers_after_maintenance_timers() {
         let manager = slice1_manager(2, false).await;
-        // The measured DM bus is Critical and queues concurrent sends. Normal
+        // A DM inbox is Critical and queues concurrent sends. Normal
         // topics intentionally shed when their single sg send slot is occupied.
-        let name = "x0x/dm/v1/bus";
+        let name = "x0x/dm/v1/inbox/slice1-concurrent";
         let topic = TopicId::from_entity(name.as_bytes());
         let mut sub = manager.subscribe(name.into()).await;
         // Exercise two actual maintenance periods (including startup jitter).
