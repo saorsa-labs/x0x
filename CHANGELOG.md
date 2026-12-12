@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Wave 2 and hop-local control diagnostics (#2487):** `GET /diagnostics/gossip` adds `wave2`, the saorsa-gossip Wave 2 counters (unsigned control batches, ops and bytes sent and received, PRUNE/GRAFT/IDONTWANT, `v3_egress_skipped_legacy`), and `inbound_hop_local_control.{frames,bytes}`, which counts the SG hop-local control frames that `inbound_by_topic` skips. Existing fields are unchanged. Diagnostics only: no behaviour or wire change.
+
 ## [0.63.0] - 2026-12-11
 
 ### Added
@@ -58,8 +62,6 @@ All notable changes to this project will be documented in this file.
   - Names Saorsa Labs Ltd as copyright holder and restores full canonical Apache-2.0 text in `LICENSE-APACHE` (#2306).
   - Bumps `saorsa-webrtc-core` and `saorsa-webrtc-codecs` to `0.7.0` (`MIT OR Apache-2.0`, #2311).
   - Updates yanked `serde` (`1.0.229` → `1.0.230`) and `pin-project-lite` (`0.2.17` → `0.2.19`) pins in `Cargo.lock` and date-boxes the `.cargo/audit.toml` `RUSTSEC-2026-0620` ignore (#2353).
-- **Wave 2 and hop-local control diagnostics (#2487):** `GET /diagnostics/gossip` adds `wave2`, the saorsa-gossip Wave 2 counters (unsigned control batches, ops and bytes sent and received, PRUNE/GRAFT/IDONTWANT, `v3_egress_skipped_legacy`), and `inbound_hop_local_control.{frames,bytes}`, which counts the SG hop-local control frames that `inbound_by_topic` skips. Existing fields are unchanged. Diagnostics only: no behaviour or wire change.
-- **Outbound DM `delivery_state` in history (#2454):** an outbound DM row is written to durable history when the send starts or is queued (`deliver_until_ms`), not only when `/direct/send` returns `200`, so a `504` (`ack_unknown`) or a queued send has a row. `GET /history`, `GET /history/message/:msg_id` and `GET /history/search` add `delivery_state` to rows this daemon sent: `pending`, `ack_unknown`, `delivered`, `expired`, `failed`, or `null` when none is recorded. The state changes in place on ACK, late ACK, expiry and failure, and a retry with the same `logical_id` updates the same row. `delivered` needs proof (a durable receipt, or loopback); a send that returns without one reads `ack_unknown`. A reuse of a `logical_id` with other bytes, or a queued send that `/direct/send` refuses, writes no row. A cancelled queued send reads `failed` (its receipt keeps `cancelled`). Inbound and other rows are unchanged. The state is kept in a new side table, `history_dm_delivery`, created by the first outbound DM; the history schema version stays 4, so an older daemon still opens the database. No wire change.
 
 ### Fixed
 
