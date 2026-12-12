@@ -633,6 +633,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 #     "enabled": true,
 #     "max_upload_mbps": 3.0,
 #     "cap_bytes_per_sec": 375000,
+#     "site_max_upload_mbps": 8.0,
+#     "site_peer_count": 1,
+#     "site_cap_active": false,
 #     "forwarded_gossip_degraded": false,
 #     "sent_bytes": { "total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0 },
 #     "rate_bytes_per_sec_60s": { "total": 0.0, "never_wait": 0.0, "brief_wait": 0.0, "forwarded_gossip": 0.0, "hold_back": 0.0 },
@@ -699,10 +702,20 @@ result stays. The first sample back under the budget clears the field. Full node
 warning does not change `status`. `GET /diagnostics/gossip` reports the
 same object as `egress_budget.sustained_hard_exceeded`.
 
-`upload_cap` and `upload_cap_fault` (#2152) report the outbound byte cap
+`upload_cap` and `upload_cap_fault` (#2152, #2366) report the outbound byte cap
 configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
 daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
-any mode, and positive values must be within `0.01..=100000.0` Mbps).
+any mode, and positive values must be within `0.01..=100000.0` Mbps) and
+per-site sharing configured by `[network] site_max_upload_mbps` (default
+`8.0` Mbps on Leaf, `0.0` disables; live-updated every 30 s to
+`min(node_cap, max(site_max / N_site, 1.0))`, never lowering an explicit
+`max_upload_mbps` and leaving Full untouched; reported via additive
+`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`) and
+`[network] site_observed_ip` (`"auto"` | `"always"` | `"off"`, default
+`"auto"`, controlling post-grace secondary observed-IP corroboration:
+`"auto"` activates only when `!browsing || !advertising` after a 2-tick / 60 s
+startup grace, `"always"` ignores mDNS flags post-grace for silent multicast
+blackholes such as AP isolation or split VLANs, and `"off"` disables it).
 Outbound frames are divided into four classes: `never_wait` (membership,
 revocation carriers, and group-control commits — never waits, still
 counted), `brief_wait` (own direct messages and own publishes — bounded
@@ -1825,8 +1838,8 @@ or an illegal placement; `501` ceremony disabled.
   decimal places).
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
-`relay_forward_mode`, `auto_migrate`, `standby_relay_failover`,
-`nat64_synthesis`, and `keep_alive_policy`) is documented in
+`site_max_upload_mbps`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
+`standby_relay_failover`, `nat64_synthesis`, and `keep_alive_policy`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
 [docs/skill/operations.md](skill/operations.md).
 
@@ -3948,6 +3961,36 @@ are none). `rider_provenance` is `null`, or
 a rider sent the message. Rows that ingested under fork quarantine also carry
 `fork_quarantined_at_ingest: true`.
 
+Outbound DM rows this daemon sent (`direction: "Outbound"`,
+`provenance: "LocalSend"`) also carry `delivery_state` (#2454), in the rows
+of `GET /history`, in `record` of `GET /history/message/:msg_id`, and in the
+rows of `GET /history/search`. Other rows do not have the field. The row is
+written when the send starts, or before a queued send is stored, and its
+state changes in place:
+
+| `delivery_state` | Meaning |
+|---|---|
+| `pending` | Sent or queued; no ACK yet |
+| `ack_unknown` | The send ended without proof of delivery: the ACK window passed (the `504` with `outcome: "ack_unknown"`), a send without a durable receipt (`require_durable_app_ack: false`) returned, or the send was abandoned; delivery is not known |
+| `delivered` | A durable ACK arrived, in time or late (`delivered_late` in `GET /direct/receipts`), or the DM went to this agent (loopback) |
+| `expired` | A queued send passed `deliver_until_ms` |
+| `failed` | Refused before publish, a hard error, or a queued send that was cancelled (`DELETE /direct/receipts/{logical_id}` or `x0x direct cancel`; the receipt keeps `status: "cancelled"`) |
+| `null` | No state is recorded (rows written before v0.64 or by an older daemon) |
+
+`pending` can become any other state, and `ack_unknown` can become
+`delivered` or `expired`. A late ACK changes `expired` or `failed` to
+`delivered`, and `delivered` never changes. A retry with the same
+`logical_id` updates the same row and sets it to `pending` again, unless it
+is already `delivered`. Queuing a send again does not change the state of
+its row. A send that reuses a `logical_id` with other bytes writes no row
+and does not change the row of the original send, and a queued send that
+`/direct/send` refuses (for example `409` or `429`) leaves no row. A
+cancelled queued send reads `failed`. The receipt ledger and the
+queued-send outbox stay the sources of truth; the state is a copy of them,
+and a daemon that stops between a send's outcome and its copy can leave the
+row `pending`. `GET /direct/receipts/{logical_id}` is authoritative while it
+holds a record.
+
 ### Scope discovery — `GET /history/scopes` (issue #275)
 
 Answers "what can I query?" for a caller that does not already hold a scope
@@ -5042,7 +5085,7 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 |---|---|---|---|
 | GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport, and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; reason string when auto-promotion failed closed because the promoted `shed_normal` egress budget or community relay could not be installed), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, and `budget_stage`), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |

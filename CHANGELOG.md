@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Outbound DM `delivery_state` in history (#2454):** an outbound DM row is written to durable history when the send starts or is queued (`deliver_until_ms`), not only when `/direct/send` returns `200`, so a `504` (`ack_unknown`) or a queued send has a row. `GET /history`, `GET /history/message/:msg_id` and `GET /history/search` add `delivery_state` to rows this daemon sent: `pending`, `ack_unknown`, `delivered`, `expired`, `failed`, or `null` when none is recorded. The state changes in place on ACK, late ACK, expiry and failure, and a retry with the same `logical_id` updates the same row. `delivered` needs proof (a durable receipt, or loopback); a send that returns without one reads `ack_unknown`. A reuse of a `logical_id` with other bytes, or a queued send that `/direct/send` refuses, writes no row. A cancelled queued send reads `failed` (its receipt keeps `cancelled`). Inbound and other rows are unchanged. The state is kept in a new side table, `history_dm_delivery`, created by the first outbound DM; the history schema version stays 4, so an older daemon still opens the database. No wire change.
+
 ### Fixed
 
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.
