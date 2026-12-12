@@ -186,6 +186,23 @@ durable API token and rider tokens are **never** valid in a query string
 (#127/WS1.6 — no long-lived secret in URLs), and query tokens are rejected
 everywhere else.
 
+**WebSocket authentication (#2417).** `/ws` and `/ws/direct` accept an
+`Authorization: Bearer` header, like every other route. The header accepts
+the durable API token or a session token. `POST /auth/session` exchanges the
+durable token for a session token. A session token lasts 10 minutes; see the
+token table above for refresh and idle rules. A browser cannot set a header
+on a WebSocket upgrade, so `?token=` exists for that case. `?token=` accepts
+a session token only. It never accepts the durable API token. Use the header
+when your client can set one.
+
+```bash
+SESSION=$(curl -s -X POST "http://$API/auth/session" -H "Authorization: Bearer $TOKEN" | jq -r .session_token)
+websocat -H "Authorization: Bearer $SESSION" "ws://$API/ws"
+```
+
+A browser cannot set the header, so it must use
+`ws://$API/ws?token=$SESSION`.
+
 ## Changed in v0.41 (pre-release)
 
 The Home Suite campaign (ADRs 0036–0043, plus the 0044–0058 backfills) added:
@@ -761,6 +778,42 @@ names `human_name`, `display_name` and `machine_name`.
   `AUTONOMI_PEER_ID_V2:` followed by these key bytes. This is the value that
   `POST /owner/agents/issue` takes as `agent_public_key`.
 - `kem_public_key_b64` — the agent's ML-KEM-768 public key in base64.
+
+### Identifier URIs (#2417)
+
+x0x has two official identifier URIs. Each carries a base64url-encoded JSON
+payload. Each accepting command takes the full link or the raw base64.
+
+| Form | Carries | Produced by | Accepted by |
+|---|---|---|---|
+| `x0x://agent/<base64url(json AgentCard)>` | A signed agent card | `GET /agent/card`, `x0x agent card` | `POST /agent/card/import`, `x0x agent import` |
+| `x0x://invite/<base64url(json SignedInvite)>` | A signed group invite | `POST /groups/:id/invite`, `x0x group invite` | `POST /groups/join`, `x0x group join` |
+
+Import rejects a signed card whose signature does not verify. A legacy
+unsigned card still imports, unauthenticated. An invite link carries a one-time
+bearer secret: anyone who holds the link can use it once. Share an invite
+link only with the intended joiner.
+
+No user-id URI exists today. A DID method is deferred.
+
+### Agent or human: the trusted signal (#2417)
+
+A human-backed agent shows two things together: a consented `user_id` on its
+announce and a verified `AgentCertificate`. The owner records consent with
+`POST /announce` and `include_user_identity: true` plus `human_consent: true`.
+A receiver accepts the pair only when the certificate verifies, names the
+announcing agent, and names the same user. A `user_id` without a certificate
+is rejected. A certificate without a `user_id` is rejected.
+`GET /agents/discovered` then reports the `user_id`. `POST /names/resolve`
+reports `owner_user_id` only for an agent whose valid, unexpired, unrevoked
+`AgentCertificate` chains to the owner. A name that nothing claims returns
+`unknown_name` (404). A name that is claimed but not verified returns
+`unverified_owner` (422).
+
+There is no `is_agent` flag. Such a flag would be self-asserted, so x0x does
+not add one. Human identity is opt-in and never auto-generated. A missing
+`user_id` means only that the sender discloses no human identity. It does not
+mean that the sender is an agent.
 
 ### Revocation listing
 
