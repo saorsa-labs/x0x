@@ -633,6 +633,15 @@ pub struct DaemonNetworkConfig {
     /// `seed_addr`, `managed_binary`, `operator_relay`) are never affected.
     #[serde(default = "default_auto_promote_public")]
     pub auto_promote_public: bool,
+
+    /// Explicit operator opt-in to advertise relay/coordinator capability and
+    /// qualify as plausibly public without verified global reachability
+    /// (`[network] force_advertise_public`, default `false`).
+    ///
+    /// Use on manually port-forwarded hosts or operator-trusted edges without
+    /// forcing `Full` gossip participation.
+    #[serde(default)]
+    pub force_advertise_public: bool,
 }
 
 impl DaemonNetworkConfig {
@@ -697,6 +706,7 @@ impl Default for DaemonNetworkConfig {
             nat64_synthesis: true,
             keep_alive_policy: None,
             auto_promote_public: true,
+            force_advertise_public: false,
         }
     }
 }
@@ -1070,6 +1080,13 @@ impl Default for DaemonConfig {
     }
 }
 
+/// Persistence coalescing and debounce state for [`AppState::delegation_floors`].
+#[derive(Debug, Default)]
+pub(super) struct DelegationFloorsPersistenceState {
+    pub(super) persisted_gen: u64,
+    pub(super) last_save_at: Option<std::time::Instant>,
+}
+
 /// Shared state accessible from all route handlers.
 pub(super) struct AppState {
     pub(super) agent: Arc<Agent>,
@@ -1160,6 +1177,16 @@ pub(super) struct AppState {
     pub(super) group_metadata_tasks: RwLock<HashMap<String, ListenerRegistration>>,
     /// Cached group cards discovered via gossip or imported from peers.
     pub(super) group_card_cache: RwLock<HashMap<String, x0x::groups::GroupCard>>,
+    /// Local trust provenance paired with each entry in `group_card_cache`.
+    pub(super) group_card_trust: RwLock<HashMap<String, x0x::groups::CachedCardTrust>>,
+    /// Persistent monotonic register of owner-signed delegation floors,
+    /// decoupled from the 24 h card cache.
+    pub(super) delegation_floors: RwLock<x0x::groups::DelegationFloorRegister>,
+    /// Disk location for `delegation_floors` persistence.
+    pub(super) delegation_floors_path: PathBuf,
+    /// Serialises durable saves of `delegation_floors`, tracking the highest
+    /// persisted `mutation_gen` and last successful save time for debouncing.
+    pub(super) delegation_floors_persistence_lock: Mutex<DelegationFloorsPersistenceState>,
     /// Phase C.2: per-shard cache of signed cards received via
     /// `x0x.directory.{tag|name|id}.{N}` gossip topics.
     pub(super) directory_cache: RwLock<x0x::groups::DirectoryShardCache>,
@@ -2742,6 +2769,31 @@ abort_on_stall = true
         let cfg: super::DaemonConfig =
             toml::from_str("[network]\nauto_migrate = true\n").expect("parses");
         assert!(cfg.network.auto_promote_public);
+    }
+
+    #[test]
+    fn force_advertise_public_defaults_false_and_parses_without_ignored_keys() {
+        assert!(!super::DaemonNetworkConfig::default().force_advertise_public);
+        assert!(
+            !super::DaemonConfig::default()
+                .network
+                .force_advertise_public
+        );
+
+        let empty: super::DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert!(!empty.network.force_advertise_public);
+
+        let partial: super::DaemonConfig =
+            toml::from_str("[network]\nauto_migrate = true\n").expect("partial parses");
+        assert!(!partial.network.force_advertise_public);
+
+        let (opted_in, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nforce_advertise_public = true\n",
+        )
+        .expect("opt-in config parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert!(opted_in.network.force_advertise_public);
+        assert!(opted_in.network.validate().is_ok());
     }
 
     #[test]

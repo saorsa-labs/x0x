@@ -14264,6 +14264,8 @@ pub(crate) mod tests {
             authority_public_key: hex::encode(co_member.public_key().as_bytes()),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         };
         let mut ltc_frame = crate::history::classify::LTC_CARD_FRAME_PREFIX.to_vec();
         ltc_frame.extend_from_slice(&serde_json::to_vec(&ltc_card).expect("card json"));

@@ -542,6 +542,7 @@ async fn demotion_of_the_designated_admin_rekeys() -> Result<()> {
         agent_id: lower_hex,
         role: x0x::groups::GroupRole::Member,
         commit: Some(commit),
+        card_delegation: None,
     };
     let role_applied =
         apply_named_group_metadata_event(&fixture.state, role_event, admin_id, true, None).await;

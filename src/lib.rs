@@ -5459,36 +5459,29 @@ struct AnnouncementAssistSnapshot {
 }
 
 impl AnnouncementAssistSnapshot {
-    fn from_node_status(status: &ant_quic::NodeStatus) -> Self {
-        // #398 announcement honesty: relay/coordinator capability is only
-        // advertised when OTHER nodes could plausibly reach us to use it.
-        // `relay_service_enabled` merely says the local MASQUE server /
-        // coordination logic is running — only Full-mode daemons (or an
-        // explicit `relay_service_enabled = true`) do —
-        // so gating on it alone made every NATed desktop advertise
-        // is_coordinator=true / is_relay=true, and coordinator/relay
-        // selection then picked nodes that cannot serve third parties.
-        //
-        // A node is plausibly publicly reachable when either:
-        // (a) inbound direct reachability was PEER-VERIFIED at global scope
-        //     (`direct_reachability_scope == Some(Global)` — an OBSERVED
-        //     reflexive address alone is NOT proof; it sets
-        //     has_global_address, which we deliberately do not trust), or
-        // (b) a router port mapping is active (UPnP/IGD listener-bound
-        //     external address), or
-        // (c) the operator explicitly opted in via X0X_RELAY_OPT_IN=1 /
-        //     --relay (the escape hatch for nodes that know better than we
-        //     do, e.g. a manually port-forwarded box).
-        let plausibly_public = status
-            .direct_reachability_scope
-            .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global))
-            || status.port_mapping_active
-            || relay_opt_in_explicit();
+    fn from_node_status(
+        status: &ant_quic::NodeStatus,
+        participation_mode: gossip::ParticipationMode,
+        auto_promoted: bool,
+        explicit_opt_in: bool,
+    ) -> Self {
+        // `port_mapping_active` and `has_global_address` are excluded: UPnP/PCP
+        // mappings succeed behind CGNAT and reflexive addresses do not prove
+        // inbound reachability. Coordinator duty also requires Full mode,
+        // auto-promotion, or explicit operator opt-in so ordinary Leaf nodes
+        // do not advertise coordinator capability.
+        let plausibly_public = network::is_plausibly_public(status, explicit_opt_in);
+        let coordinator_role_eligible =
+            matches!(participation_mode, gossip::ParticipationMode::Full)
+                || auto_promoted
+                || explicit_opt_in;
         Self {
             nat_type: Some(status.nat_type.to_string()),
             can_receive_direct: Some(status.can_receive_direct),
             relay_capable: Some(status.relay_service_enabled && plausibly_public),
-            coordinator_capable: Some(status.coordinator_service_enabled && plausibly_public),
+            coordinator_capable: Some(
+                status.coordinator_service_enabled && plausibly_public && coordinator_role_eligible,
+            ),
             relay_active: Some(status.is_relaying),
             coordinator_active: Some(status.is_coordinating),
         }
@@ -7806,11 +7799,21 @@ impl HeartbeatContext {
         // Query reachability plus stable relay/coordinator capability from
         // the network layer. Runtime activity is logged separately so we do
         // not conflate "can help" with "is currently busy helping".
+        let participation = self.runtime.pubsub().participation_snapshot();
+        let explicit_opt_in =
+            self.network.config().force_advertise_public || relay_opt_in_explicit();
         let assist_snapshot = self
             .network
             .node_status()
             .await
-            .map(|status| AnnouncementAssistSnapshot::from_node_status(&status))
+            .map(|status| {
+                AnnouncementAssistSnapshot::from_node_status(
+                    &status,
+                    participation.mode,
+                    participation.auto_promoted,
+                    explicit_opt_in,
+                )
+            })
             .unwrap_or_default();
         let nat_type = assist_snapshot.nat_type.clone();
         let can_receive_direct = assist_snapshot.can_receive_direct;
@@ -10502,6 +10505,14 @@ impl Agent {
             .map(|rt| rt.pubsub().participation_snapshot())
     }
 
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn gossip_refused_topic_stats(&self) -> Option<gossip::RefusedTopicStats> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().refused_topic_stats())
+    }
+
     /// #1964: `Some` while the Leaf hard egress budget has stayed exceeded
     /// for [`gossip::SUSTAINED_EGRESS_EXCEED_SECS`]; `None` without a gossip
     /// runtime or while the budget holds.
@@ -10719,6 +10730,21 @@ impl Agent {
         self.gossip_runtime
             .as_ref()
             .map(|rt| rt.pubsub().inbound_by_topic_snapshot())
+    }
+
+    /// Inbound SG hop-local control frames/bytes (Wave 2 unsigned control
+    /// batches and key-cache control). `None` without a gossip runtime.
+    pub fn gossip_inbound_hop_local_control(&self) -> Option<gossip::HopLocalControlSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().inbound_hop_local_control_snapshot())
+    }
+
+    /// SG Wave 2 protocol counters. `None` without a gossip runtime.
+    pub fn gossip_wave2_stats(&self) -> Option<saorsa_gossip_pubsub::Wave2StatsSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().wave2_stats())
     }
 
     /// #674 C2/C3 relay fan-out snapshot (`topics` / `forward_msgs` /
@@ -17252,9 +17278,22 @@ impl Agent {
         } else {
             None
         };
+        let participation = runtime.pubsub().participation_snapshot();
+        let explicit_opt_in = self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.config().force_advertise_public)
+            || relay_opt_in_explicit();
         let assist_snapshot = network_status
             .as_ref()
-            .map(AnnouncementAssistSnapshot::from_node_status)
+            .map(|status| {
+                AnnouncementAssistSnapshot::from_node_status(
+                    status,
+                    participation.mode,
+                    participation.auto_promoted,
+                    explicit_opt_in,
+                )
+            })
             .unwrap_or_default();
 
         // Include ALL routable addresses (IPv4 and IPv6).
@@ -19985,10 +20024,11 @@ impl Agent {
         if self.shutdown_token.is_cancelled() {
             return Ok(());
         }
-        match announce_blob::spawn_blob_responder(
+        match announce_blob::spawn_blob_responder_with_consent(
             std::sync::Arc::clone(runtime.pubsub()),
             std::sync::Arc::clone(&self.announce_blob_cache),
             std::sync::Arc::clone(&self.own_cert_pair),
+            std::sync::Arc::clone(&self.user_identity_consented),
         )
         .await
         {
@@ -34013,91 +34053,293 @@ mod tests {
 
     mod announcement_role_honesty {
         use super::*;
+        use crate::gossip::{AutoPromoteTransition, ParticipationMode, PublicAutoPromoteTracker};
+        use ant_quic::ReachabilityScope;
 
-        /// #398: a NATed desktop's DEFAULT announcement must not claim
-        /// relay/coordinator capability. `relay_service_enabled` is true on
-        /// every default daemon (the local MASQUE server always runs), so
-        /// gating on it alone advertised is_coordinator/is_relay = true for
-        /// nodes that cannot serve third parties — coordinator/relay
-        /// selection then picked NATed desktops. An OBSERVED reflexive
-        /// address alone (`has_global_address = true`, scope LocalNetwork)
-        /// must NOT flip the flags.
-        #[test]
-        fn nat_default_daemon_does_not_advertise_relay_or_coordinator() {
-            let status = ant_quic::NodeStatus {
-                // OBSERVED_ADDRESS reflexive candidate exists — address
-                // property, NOT verified inbound reachability.
-                has_global_address: true,
-                // No peer-verified inbound evidence at global scope.
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::LocalNetwork),
-                can_receive_direct: false,
-                port_mapping_active: false,
-                // Services running (they always are).
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
-                ..ant_quic::NodeStatus::default()
-            };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(
-                snapshot.relay_capable,
-                Some(false),
-                "NATed default must not advertise relay capability"
-            );
-            assert_eq!(
-                snapshot.coordinator_capable,
-                Some(false),
-                "NATed default must not advertise coordinator capability"
-            );
+        struct PredicateCase {
+            name: &'static str,
+            scope: Option<ReachabilityScope>,
+            port_mapping_active: bool,
+            has_global_address: bool,
+            relay_service_enabled: bool,
+            coordinator_service_enabled: bool,
+            mode: ParticipationMode,
+            auto_promoted: bool,
+            opt_in: bool,
+            expect_relay: bool,
+            expect_coordinator: bool,
         }
 
-        /// #398: peer-verified inbound reachability at GLOBAL scope is the
-        /// primary honest signal — a public node (VPS) may advertise both.
         #[test]
-        fn globally_verified_node_advertises_capabilities() {
-            let status = ant_quic::NodeStatus {
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::Global),
-                can_receive_direct: true,
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
-                ..ant_quic::NodeStatus::default()
-            };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(true));
-            assert_eq!(snapshot.coordinator_capable, Some(true));
+        fn announcement_assist_predicate_table() {
+            let cases = [
+                PredicateCase {
+                    name: "nat_local_leaf_default",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "port_mapping_only_leaf_does_not_qualify",
+                    scope: None,
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "port_mapping_only_full_does_not_qualify",
+                    scope: None,
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_leaf_relay_true_coordinator_false",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_leaf_relay_service_off_advertises_nothing",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: false,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_full_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "global_auto_promoted_leaf_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: true,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "global_leaf_explicit_opt_in_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "local_network_full_without_opt_in_false",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "loopback_auto_promoted_without_opt_in_false",
+                    scope: Some(ReachabilityScope::Loopback),
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: true,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "none_scope_with_opt_in_advertises_both",
+                    scope: None,
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "local_scope_with_opt_in_advertises_both",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "services_disabled_never_advertised_even_with_global_full_opt_in",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: false,
+                    coordinator_service_enabled: false,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: true,
+                    opt_in: true,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+            ];
+
+            for case in cases {
+                let status = ant_quic::NodeStatus {
+                    has_global_address: case.has_global_address,
+                    direct_reachability_scope: case.scope,
+                    can_receive_direct: case.scope.is_some(),
+                    port_mapping_active: case.port_mapping_active,
+                    relay_service_enabled: case.relay_service_enabled,
+                    coordinator_service_enabled: case.coordinator_service_enabled,
+                    ..ant_quic::NodeStatus::default()
+                };
+                let snapshot = AnnouncementAssistSnapshot::from_node_status(
+                    &status,
+                    case.mode,
+                    case.auto_promoted,
+                    case.opt_in,
+                );
+                assert_eq!(
+                    snapshot.relay_capable,
+                    Some(case.expect_relay),
+                    "case {}: relay_capable mismatch",
+                    case.name
+                );
+                assert_eq!(
+                    snapshot.coordinator_capable,
+                    Some(case.expect_coordinator),
+                    "case {}: coordinator_capable mismatch",
+                    case.name
+                );
+            }
         }
 
-        /// #398: an active router port mapping (UPnP listener-bound
-        /// external address) is plausibly publicly reachable — may
-        /// advertise even without peer-verified scope.
         #[test]
-        fn port_mapped_node_advertises_capabilities() {
-            let status = ant_quic::NodeStatus {
+        fn auto_promote_tracker_rejects_port_mapping_only_and_honours_opt_in() {
+            use crate::gossip::participation::{
+                AUTO_PROMOTE_NEGATIVE_THRESHOLD, AUTO_PROMOTE_POSITIVE_THRESHOLD,
+            };
+
+            let port_mapped_only = ant_quic::NodeStatus {
                 direct_reachability_scope: None,
                 can_receive_direct: false,
                 port_mapping_active: true,
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
+                has_global_address: true,
                 ..ant_quic::NodeStatus::default()
             };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(true));
-            assert_eq!(snapshot.coordinator_capable, Some(true));
-        }
-
-        /// #398: capability still requires the service — reachability
-        /// alone is not enough when the service is off.
-        #[test]
-        fn reachable_node_without_service_advertises_nothing() {
-            let status = ant_quic::NodeStatus {
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::Global),
+            let global_verified = ant_quic::NodeStatus {
+                direct_reachability_scope: Some(ReachabilityScope::Global),
                 can_receive_direct: true,
-                relay_service_enabled: false,
-                coordinator_service_enabled: false,
+                port_mapping_active: false,
+                has_global_address: true,
                 ..ant_quic::NodeStatus::default()
             };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(false));
-            assert_eq!(snapshot.coordinator_capable, Some(false));
+
+            let mut tracker = PublicAutoPromoteTracker::new(true, false);
+            for _ in 0..=AUTO_PROMOTE_POSITIVE_THRESHOLD {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert!(!tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&global_verified, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&global_verified, false)),
+                AutoPromoteTransition::Promote
+            );
+            assert!(tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                AutoPromoteTransition::Demote
+            );
+            assert!(!tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
+                AutoPromoteTransition::Promote
+            );
+            assert!(tracker.is_promoted());
         }
     }
 
@@ -49768,7 +50010,12 @@ mod tests {
             ..Default::default()
         };
 
-        let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
+        let snapshot = AnnouncementAssistSnapshot::from_node_status(
+            &status,
+            gossip::ParticipationMode::Full,
+            false,
+            false,
+        );
         assert_eq!(snapshot.nat_type.as_deref(), Some("Full Cone"));
         assert_eq!(snapshot.can_receive_direct, Some(true));
         assert_eq!(snapshot.relay_capable, Some(true));
@@ -55274,5 +55521,273 @@ mod bootstrap_happy_eyeballs_tests {
 
         let _ = client.shutdown().await;
         let _ = seed_net.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod announce_blob_consent_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn response_count(counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>, digest: &[u8; 32]) -> usize {
+        counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(digest)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn wait_for_decoded(agent: &Agent, expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded
+            < expected
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent blob responder did not decode request (expected >= {expected})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_response_count(
+        counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>,
+        digest: &[u8; 32],
+        expected: usize,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while response_count(counts, digest) < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} agent blob response(s)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_startup_blob_responder_tracks_live_consent_and_cert_renewal() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert_v1 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("initial cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert_v1, dir.path().join("agent.cert"))
+            .await
+            .expect("save initial cert");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-consent-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config)
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        assert!(!agent.user_identity_consented());
+        assert_eq!(agent.agent_certificate(), Some(&cert_v1));
+        let user_id = Some(user_kp.user_id());
+        let digest_v1 = announce_v3::cert_digest(&user_id, &Some(cert_v1));
+
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let mut sub = pubsub
+            .subscribe(announce_blob::ANNOUNCE_BLOB_TOPIC.to_string())
+            .await;
+        let counts = Arc::new(Mutex::new(HashMap::<[u8; 32], usize>::new()));
+        let task_counts = Arc::clone(&counts);
+        let observer = tokio::spawn(async move {
+            while let Some(message) = sub.recv().await {
+                let Some(payload) = message
+                    .payload
+                    .strip_prefix(announce_blob::ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                else {
+                    continue;
+                };
+                let Some(response) = announce_blob::decode_blob_response(payload) else {
+                    continue;
+                };
+                let digest: [u8; 32] = blake3::hash(&response.announcement_bytes).into();
+                *task_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(digest)
+                    .or_insert(0) += 1;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let requester = identity::AgentKeypair::generate()
+            .expect("requester keypair")
+            .agent_id();
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish never-consented request");
+        wait_for_decoded(&agent, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            0,
+            "never-consented agent must not serve its cert blob"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish consented request");
+        wait_for_response_count(&counts, &digest_v1, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "consented agent must serve its cert blob"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        agent
+            .withdraw_user_identity_consent()
+            .await
+            .expect("withdraw consent");
+        assert!(!agent.user_identity_consented());
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-withdrawal request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "agent must not serve after withdraw_user_identity_consent"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("re-consent announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-reconsent request");
+        wait_for_response_count(&counts, &digest_v1, 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "agent must serve again after re-consent"
+        );
+
+        let cert_v2 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 7_200))
+                .expect("renewed cert");
+        let digest_v2 = announce_v3::cert_digest(&user_id, &Some(cert_v2.clone()));
+        assert_ne!(digest_v1, digest_v2);
+        let adopted = agent
+            .adopt_own_certificate_renewal(&cert_v2)
+            .await
+            .expect("adopt cert renewal");
+        assert_eq!(adopted, CertificateRenewalAdoption::Adopted);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish pre-renewal digest request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "pre-renewal digest must get no reply after cert renewal"
+        );
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v2, &requester)),
+            )
+            .await
+            .expect("publish renewed digest request");
+        wait_for_response_count(&counts, &digest_v2, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v2),
+            1,
+            "renewed digest must be served while consented"
+        );
+
+        observer.abort();
+        agent.shutdown().await;
     }
 }

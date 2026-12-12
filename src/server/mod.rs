@@ -591,6 +591,102 @@ where
     Box::pin(build())
 }
 
+pub(in crate::server) async fn load_delegation_floors_for_data_dir(
+    data_dir: &std::path::Path,
+) -> (PathBuf, x0x::groups::DelegationFloorRegister) {
+    let path = data_dir.join("delegation-floors.json");
+    let floors = x0x::groups::DelegationFloorRegister::load_from(&path).await;
+    (path, floors)
+}
+
+pub(in crate::server) async fn remint_expiring_card_delegations_step(
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let remint_ids: Vec<String> = {
+        let groups = state.named_groups.read().await;
+        routes::named_groups::group_ids_eligible_for_card_delegation_remint(&groups, &caller_hex)
+    };
+    for id in remint_ids {
+        if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+            return false;
+        }
+        let step_state = Arc::clone(state);
+        if state
+            .run_shielded(async move {
+                routes::named_groups::remint_expiring_card_delegations(&step_state, &id).await;
+            })
+            .await
+            .is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(in crate::server) async fn flush_delegation_floors_step(
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
+) -> bool {
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let step_state = Arc::clone(state);
+    state
+        .run_shielded(async move {
+            routes::named_groups::flush_delegation_floors_if_dirty(&step_state).await;
+        })
+        .await
+        .is_some()
+}
+
+pub(in crate::server) async fn run_group_card_republish_and_remint_step(
+    state: &Arc<AppState>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if !remint_expiring_card_delegations_step(state, shutdown).await {
+        return false;
+    }
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let current_ids: Vec<String> = {
+        let groups = state.named_groups.read().await;
+        groups
+            .iter()
+            .filter(|(_, info)| {
+                info.policy.discoverability != x0x::groups::GroupDiscoverability::Hidden
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    };
+    for id in current_ids {
+        if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+            return false;
+        }
+        tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return false,
+            _ = shutdown.changed() => return false,
+            () = publish_group_card_to_discovery(state, &id) => {}
+        }
+    }
+    flush_delegation_floors_step(state, shutdown).await
+}
+
+/// One tick of the periodic group-card republish, delegation auto-remint,
+/// and floor-register persistence flush worker.
+#[cfg(test)]
+pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &Arc<AppState>) {
+    let mut shutdown = state.shutdown_notify.subscribe();
+    run_group_card_republish_and_remint_step(state, &mut shutdown).await;
+}
+
 /// Start the x0x server in-process with explicit runtime options.
 ///
 /// All synchronous, fallible startup (data-dir create, identity load/gen,
@@ -816,6 +912,7 @@ async fn serve_with_options_inner(
         standby_relay_failover: config.network.standby_relay_failover,
         nat64_synthesis: config.network.nat64_synthesis,
         keep_alive_policy,
+        force_advertise_public: config.network.force_advertise_public,
     };
 
     let contacts_path = config.data_dir.join("contacts.json");
@@ -1332,6 +1429,8 @@ async fn serve_with_options_inner(
         None
     };
 
+    let (delegation_floors_path, delegation_floors) =
+        load_delegation_floors_for_data_dir(&config.data_dir).await;
     let state = Arc::new(AppState {
         agent: Arc::clone(&agent),
         inference: std::sync::RwLock::new(None),
@@ -1368,6 +1467,12 @@ async fn serve_with_options_inner(
         join_sequencer: Mutex::new(Default::default()),
         group_metadata_tasks: RwLock::new(HashMap::new()),
         group_card_cache: RwLock::new(HashMap::new()),
+        group_card_trust: RwLock::new(HashMap::new()),
+        delegation_floors: RwLock::new(delegation_floors),
+        delegation_floors_path,
+        delegation_floors_persistence_lock: Mutex::new(
+            state::DelegationFloorsPersistenceState::default(),
+        ),
         directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
         directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
         directory_subscriptions_path: config.data_dir.join("directory-subscriptions.json"),
@@ -2215,31 +2320,13 @@ async fn serve_with_options_inner(
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 loop {
-                    if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
+                    if !run_group_card_republish_and_remint_step(
+                        &state_for_republish,
+                        &mut shutdown,
+                    )
+                    .await
+                    {
                         break;
-                    }
-                    let current_ids: Vec<String> = {
-                        let groups = state_for_republish.named_groups.read().await;
-                        groups
-                            .iter()
-                            .filter(|(_, info)| {
-                                info.policy.discoverability
-                                    != x0x::groups::GroupDiscoverability::Hidden
-                            })
-                            .map(|(id, _)| id.clone())
-                            .collect()
-                    };
-                    for id in current_ids {
-                        if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled()
-                        {
-                            return;
-                        }
-                        tokio::select! {
-                            biased;
-                            () = state_for_republish.shutdown_started.cancelled() => return,
-                            _ = shutdown.changed() => return,
-                            () = publish_group_card_to_discovery(&state_for_republish, &id) => {}
-                        }
                     }
                     tokio::select! {
                         biased;
@@ -2611,6 +2698,7 @@ async fn serve_with_options_inner(
 
     {
         let auto_promote_enabled = config.network.auto_promote_public;
+        let force_advertise_public = config.network.force_advertise_public;
         let participation_mode = participation.mode;
         let static_backbone = participation_mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
@@ -2796,11 +2884,9 @@ async fn serve_with_options_inner(
                 let Some(ns) = ns else {
                     continue;
                 };
-                let is_global_direct = (ns.can_receive_direct
-                    && ns
-                        .direct_reachability_scope
-                        .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global)))
-                    || (loopback_auto_promote && ns.connected_peers > 0);
+                let is_global_direct =
+                    x0x::network::is_plausibly_public(&ns, force_advertise_public)
+                        || (loopback_auto_promote && ns.connected_peers > 0);
                 let transition = tracker.tick(is_global_direct && census.site_promoter_elected);
                 if !pubsub
                     .apply_auto_promote_transition(
@@ -5007,6 +5093,7 @@ async fn drain_server_tasks_labeled(
     // a daemon restarted on this data dir must not see a late write land
     // over its own state. The issuance journal writer runs each write in
     // its own task too; wait for one in flight from any other caller.
+    routes::named_groups::flush_delegation_floors_if_dirty(state).await;
     if let Some(sync) = state.owner_sync.as_ref() {
         sync.store().release_write_custody().await;
     }

@@ -127,6 +127,30 @@ fn auto_promoted_egress_plan(config: &GossipConfig) -> PromotedEgressPlan {
     }
 }
 
+/// Topics a Leaf keeps: subscribed, or published inside the IWANT window.
+fn leaf_accepts_topic(
+    subscribed: &std::sync::RwLock<HashSet<TopicId>>,
+    published: &super::participation::PublisherTopics,
+    topic: &TopicId,
+) -> bool {
+    subscribed
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(topic)
+        || published.allows_iwant(topic, Instant::now())
+}
+
+/// `leaf_accepts` is `Some` only on a Leaf, which refuses every topic it does
+/// not accept.
+fn refused_topic(
+    topic: &TopicId,
+    dm_bus: &TopicId,
+    skip_dm_bus: bool,
+    leaf_accepts: Option<&dyn Fn(&TopicId) -> bool>,
+) -> bool {
+    (skip_dm_bus && topic == dm_bus) || leaf_accepts.is_some_and(|accepts| !accepts(topic))
+}
+
 fn same_leaf_egress_config(a: Option<LeafEgressConfig>, b: Option<LeafEgressConfig>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -168,6 +192,15 @@ pub struct InnerVerifyStatsSnapshot {
     pub failed: u64,
     /// Cumulative wall-clock time inside the verify call, in nanoseconds.
     pub total_ns: u64,
+}
+
+/// sg refused-topic counters (#2487), cumulative since startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RefusedTopicStats {
+    /// Wire PRUNEs sent to EAGER senders of a refused topic (rate-limited).
+    pub prune_sent: u64,
+    /// Inbound frames for a refused topic dropped before verification.
+    pub dropped: u64,
 }
 
 impl InnerVerifyStats {
@@ -465,6 +498,39 @@ impl InboundByTopicStats {
                 .insert(kind, InboundKindCounters { frames, bytes });
         }
         InboundByTopicSnapshot(classes)
+    }
+}
+
+/// Inbound SG hop-local control frames: Wave 2 unsigned control batches
+/// and key-cache control frames. `inbound_by_topic` excludes them because
+/// they carry no application topic. Exposed as `inbound_hop_local_control`
+/// on the `GET /diagnostics/gossip` snapshot.
+#[derive(Debug, Default)]
+pub struct HopLocalControlStats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// Snapshot of [`HopLocalControlStats`] for JSON serialization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HopLocalControlSnapshot {
+    /// Hop-local control frames received whose header decoded.
+    pub frames: u64,
+    /// Wire bytes of those frames.
+    pub bytes: u64,
+}
+
+impl HopLocalControlStats {
+    fn record(&self, frame_len: u64) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(frame_len, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> HopLocalControlSnapshot {
+        HopLocalControlSnapshot {
+            frames: self.frames.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1464,6 +1530,7 @@ pub struct PubSubManager {
         Arc<std::sync::OnceLock<Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>>>,
     stats: Arc<PubSubStats>,
     inbound_by_topic: InboundByTopicStats,
+    inbound_hop_local_control: HopLocalControlStats,
     local_topics: Arc<RwLock<HashMap<String, Vec<mpsc::Sender<PubSubNotification>>>>>,
     topic_deliveries: Arc<TopicDeliveryMap>,
     topic_producers: Arc<Mutex<HashMap<TopicId, Arc<AtomicUsize>>>>,
@@ -1515,7 +1582,7 @@ pub struct PubSubManager {
         std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     subscribed_topic_ids: Arc<std::sync::RwLock<HashSet<TopicId>>>,
     relay_fanout: Arc<super::relay_fanout::RelayFanout>,
-    skip_legacy_dm_bus: AtomicBool,
+    skip_legacy_dm_bus: Arc<AtomicBool>,
     unsubscribed_refused_frames: AtomicU64,
     unsubscribed_refused_bytes: AtomicU64,
     unsubscribed_refused_graft_equiv: AtomicU64,
@@ -2426,6 +2493,7 @@ impl PubSubManager {
     }
 
     fn install_inbound_topic_filter(&self) {
+        self.install_refused_topic_filter();
         if self.participation().forwards_passthrough() {
             self.plumtree.set_inbound_topic_filter(None);
             return;
@@ -2434,11 +2502,37 @@ impl PubSubManager {
         let published = Arc::clone(&self.publisher_topics);
         self.plumtree
             .set_inbound_topic_filter(Some(Arc::new(move |topic| {
-                subscribed
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(topic)
-                    || published.allows_iwant(topic, Instant::now())
+                leaf_accepts_topic(&subscribed, &published, topic)
+            })));
+    }
+
+    /// Topics sg drops pre-verify and answers with a rate-limited wire PRUNE
+    /// (#2487). The closure reads the skip flag and the subscribed set live;
+    /// participation changes re-install it through
+    /// `install_inbound_topic_filter`.
+    fn install_refused_topic_filter(&self) {
+        let dm_bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let skip_bus = Arc::clone(&self.skip_legacy_dm_bus);
+        let leaf = (!self.participation().forwards_passthrough()).then(|| {
+            (
+                Arc::clone(&self.subscribed_topic_ids),
+                Arc::clone(&self.publisher_topics),
+            )
+        });
+        self.plumtree
+            .set_refused_topic_filter(Some(Arc::new(move |topic| {
+                let accepts = |t: &TopicId| {
+                    leaf.as_ref().is_some_and(|(subscribed, published)| {
+                        leaf_accepts_topic(subscribed, published, t)
+                    })
+                };
+                refused_topic(
+                    topic,
+                    &dm_bus,
+                    skip_bus.load(Ordering::Acquire),
+                    leaf.is_some()
+                        .then_some(&accepts as &dyn Fn(&TopicId) -> bool),
+                )
             })));
     }
 
@@ -2538,6 +2632,7 @@ impl PubSubManager {
             revocation_set: Arc::new(std::sync::OnceLock::new()),
             stats: Arc::new(PubSubStats::default()),
             inbound_by_topic: InboundByTopicStats::default(),
+            inbound_hop_local_control: HopLocalControlStats::default(),
             local_topics: Arc::new(RwLock::new(HashMap::new())),
             topic_deliveries: Arc::new(Mutex::new(HashMap::new())),
             topic_producers: Arc::new(Mutex::new(HashMap::new())),
@@ -2583,7 +2678,7 @@ impl PubSubManager {
             register_after_roster_read_pause: std::sync::Mutex::new(None),
             subscribed_topic_ids,
             relay_fanout,
-            skip_legacy_dm_bus: AtomicBool::new(false),
+            skip_legacy_dm_bus: Arc::new(AtomicBool::new(false)),
             unsubscribed_refused_frames: AtomicU64::new(0),
             unsubscribed_refused_bytes: AtomicU64::new(0),
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
@@ -3147,6 +3242,19 @@ impl PubSubManager {
     #[must_use]
     pub fn inbound_by_topic_snapshot(&self) -> InboundByTopicSnapshot {
         self.inbound_by_topic.snapshot()
+    }
+
+    /// Snapshot of inbound SG hop-local control frames/bytes.
+    #[must_use]
+    pub fn inbound_hop_local_control_snapshot(&self) -> HopLocalControlSnapshot {
+        self.inbound_hop_local_control.snapshot()
+    }
+
+    /// Snapshot of SG Wave 2 counters (unsigned control batches, PRUNE,
+    /// GRAFT, IDONTWANT, v3 content-bound).
+    #[must_use]
+    pub fn wave2_stats(&self) -> saorsa_gossip_pubsub::Wave2StatsSnapshot {
+        self.plumtree.wave2_stats()
     }
 
     /// Attach a contact store for trust-based message filtering.
@@ -3955,8 +4063,26 @@ impl PubSubManager {
             .filter(|header| !header.hop_local_control);
         if let Some(header) = ordinary_frame {
             self.inbound_by_topic.record(header, data.len() as u64);
+        } else if inspected.is_some() {
+            self.inbound_hop_local_control.record(data.len() as u64);
         }
         if self.refuse_leaf_unsubscribed_passthrough(ordinary_frame, &data) {
+            // sg refuses the same topic and sends the rate-limited PRUNE that
+            // stops the sender's EAGER push (#2487). A topic in the publisher
+            // window is not refused in sg, so it must not reach sg here.
+            if ordinary_frame.is_some_and(|header| {
+                header.kind == MessageKind::Eager
+                    && !self
+                        .publisher_topics
+                        .allows_iwant(&header.topic, Instant::now())
+            }) {
+                if let Err(e) = self.dispatch_inbound(peer, session, data).await {
+                    tracing::debug!(
+                        "refused EAGER dispatch from {}: {e}",
+                        crate::logging::LogPeerId::from(peer)
+                    );
+                }
+            }
             return;
         }
         // #674 C2/C3: first sight of a topic id on the inbound path
@@ -4457,6 +4583,21 @@ impl PubSubManager {
 
     pub(crate) fn skip_legacy_dm_bus(&self) -> bool {
         self.skip_legacy_dm_bus.load(Ordering::Acquire)
+    }
+
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn refused_topic_stats(&self) -> RefusedTopicStats {
+        let wave2 = self.plumtree.wave2_stats();
+        RefusedTopicStats {
+            prune_sent: wave2.refused_topic_prune_sent,
+            dropped: wave2.refused_topic_dropped,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wire_prune_received_for_test(&self) -> u64 {
+        self.plumtree.wave2_stats().wire_prune_received
     }
 
     #[cfg(test)]
@@ -9915,6 +10056,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn refused_topic_covers_skipped_bus_and_leaf_unsubscribed_only() {
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let mine = TopicId::from_entity(b"x0x/caps/v1");
+        let other = TopicId::from_entity(b"x0x.groups.public.v1");
+        let published = TopicId::from_entity(b"x0x/dm/v1/inbox/peer");
+        let subscribed = std::sync::RwLock::new(HashSet::from([mine, bus]));
+        let publisher = super::super::participation::PublisherTopics::default();
+        publisher.record(published, Instant::now());
+        let accepts = |t: &TopicId| leaf_accepts_topic(&subscribed, &publisher, t);
+        let leaf: Option<&dyn Fn(&TopicId) -> bool> = Some(&accepts);
+
+        assert!(!refused_topic(&bus, &bus, false, None));
+        assert!(!refused_topic(&other, &bus, false, None));
+        assert!(refused_topic(&bus, &bus, true, None));
+        assert!(!refused_topic(&other, &bus, true, None));
+
+        assert!(!refused_topic(&mine, &bus, true, leaf));
+        assert!(!refused_topic(&bus, &bus, false, leaf));
+        assert!(refused_topic(&bus, &bus, true, leaf));
+        assert!(refused_topic(&other, &bus, false, leaf));
+        assert!(!refused_topic(&published, &bus, false, leaf));
+    }
+
     #[tokio::test]
     async fn leaf_still_accepts_subscribed_topic_passthrough_frames() {
         let node = test_node().await;
@@ -10283,6 +10448,76 @@ mod tests {
             eager_msgs_2 - eager_msgs_1 >= N,
             "each of the N messages must have been served on IWANT at least once"
         );
+    }
+
+    #[tokio::test]
+    async fn hop_local_control_batch_counts_outside_inbound_by_topic() {
+        // #2487: Wave 2 unsigned control batches are hop-local, so
+        // inbound_by_topic skips them; their own counter must move.
+        #[derive(serde::Serialize)]
+        enum MirrorHopControlOp {
+            IHave {
+                topic: TopicId,
+                msg_ids: Vec<[u8; 32]>,
+            },
+        }
+        #[derive(serde::Serialize)]
+        struct MirrorUnsignedControlBatch {
+            ops: Vec<MirrorHopControlOp>,
+        }
+
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+        assert_eq!(
+            manager.inbound_hop_local_control_snapshot(),
+            HopLocalControlSnapshot::default()
+        );
+
+        let mut wire = Vec::from(crate::network::upload_cap::SG_CONTROL_BATCH_MARKER);
+        wire.extend_from_slice(
+            &postcard::to_stdvec(&MirrorUnsignedControlBatch {
+                ops: vec![MirrorHopControlOp::IHave {
+                    topic: TopicId::from_entity(b"x0x.wave2.counter"),
+                    msg_ids: vec![[0xCD; 32]],
+                }],
+            })
+            .expect("batch encodes"),
+        );
+        let frame = Bytes::from(wire);
+        let frame_len = frame.len() as u64;
+        assert!(
+            saorsa_gossip_pubsub::inspect_message_header(&frame)
+                .expect("control batch must be inspectable")
+                .hop_local_control
+        );
+
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, frame)
+            .await;
+
+        assert_eq!(
+            manager.inbound_hop_local_control_snapshot(),
+            HopLocalControlSnapshot {
+                frames: 1,
+                bytes: frame_len,
+            }
+        );
+        let by_topic = serde_json::to_value(manager.inbound_by_topic_snapshot()).unwrap();
+        assert_eq!(
+            by_topic,
+            serde_json::json!({}),
+            "inbound_by_topic unchanged"
+        );
+        let wave2 = serde_json::to_value(manager.wave2_stats()).unwrap();
+        for field in [
+            "unsigned_control_batches_sent",
+            "unsigned_control_batches_received",
+            "unsigned_control_bytes_sent",
+            "unsigned_control_bytes_received",
+            "v3_egress_skipped_legacy",
+        ] {
+            assert!(wave2[field].is_u64(), "wave2.{field} is u64: {wave2}");
+        }
     }
 
     #[tokio::test]

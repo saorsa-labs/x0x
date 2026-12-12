@@ -11,7 +11,7 @@ documentation = "https://docs.rs/x0x-identity"
 authors = ["Saorsa Labs Ltd", "David Irvine <david@saorsalabs.com>"]
 
 [dependencies]
-ant-quic = "=0.37.2"
+ant-quic = "=0.37.3"
 base64 = "0.22"
 bincode = "1.3"
 blake3 = "1.5"
