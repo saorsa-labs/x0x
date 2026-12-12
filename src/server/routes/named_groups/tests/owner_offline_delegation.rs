@@ -1816,3 +1816,155 @@ async fn owner_offline_delegation_live_cache_pin_survives_multi_key_global_flood
     assert_eq!(body["detail"], "delegation_floored");
     Ok(())
 }
+
+#[tokio::test]
+async fn owner_offline_delegation_gossip_card_preserves_stub_roster_and_commit_head() -> Result<()>
+{
+    let (owner, _owner_dir) = secure_endpoint_test_state().await?;
+    let (bob, _bob_dir) = secure_endpoint_test_state().await?;
+    let (charlie, _charlie_dir) = secure_endpoint_test_state().await?;
+    let (dave, _dave_dir) = secure_endpoint_test_state().await?;
+
+    let owner_hex = agent_hex(&owner);
+    let bob_hex = agent_hex(&bob);
+    let charlie_hex = agent_hex(&charlie);
+    let gid = install_request_access_group(&owner, b"gossip-card-stub-preserve", &[]).await;
+    let initial_card = signed_card_from(&owner, &gid).await;
+
+    for visitor in [&bob, &charlie, &dave] {
+        let (status, body) = import_card_response(visitor, initial_card.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        visitor
+            .named_group_test_recorders
+            .metadata_publish_force_ok
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    let (status, body) = response_json(
+        create_join_request(State(Arc::clone(&bob)), Path(gid.clone()), None)
+            .await
+            .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let bob_req_id = body["request_id"].as_str().unwrap().to_string();
+    let bob_stub = bob.named_groups.read().await.get(&gid).unwrap().clone();
+    let bob_req = bob_stub.join_requests.get(&bob_req_id).unwrap().clone();
+    let bob_commit = bob_stub.commit_log.last().unwrap().commit.clone();
+    let bob_request_event = NamedGroupMetadataEvent::JoinRequestCreated {
+        group_id: gid.clone(),
+        request_id: bob_req_id.clone(),
+        requester_agent_id: bob_hex.clone(),
+        message: bob_req.message.clone(),
+        ts: bob_req.created_at,
+        requester_kem_public_key_b64: None,
+        treekem_key_package_b64: None,
+        commit: Some(bob_commit),
+    };
+
+    for node in [&owner, &charlie, &dave] {
+        let res = apply_named_group_metadata_event(
+            node,
+            bob_request_event.clone(),
+            bob.agent.agent_id(),
+            true,
+            None,
+        )
+        .await;
+        assert!(res.accepted);
+    }
+
+    let owner_after_bob_req = owner.named_groups.read().await.get(&gid).unwrap().clone();
+    let bob_approval_event = build_signed_approval_for_stub(
+        &owner_after_bob_req,
+        owner.agent.identity().agent_keypair(),
+        &bob_req_id,
+        &bob_hex,
+        now_millis_u64(),
+    );
+    let owner_approved = apply_named_group_metadata_event(
+        &owner,
+        bob_approval_event.clone(),
+        owner.agent.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    assert!(owner_approved.accepted);
+    let owner_card_after_bob = signed_card_from(&owner, &gid).await;
+
+    let charlie_applied_approval = apply_named_group_metadata_event(
+        &charlie,
+        bob_approval_event.clone(),
+        owner.agent.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    assert!(charlie_applied_approval.accepted);
+
+    apply_global_discovery_payload(&charlie, &discovery_event_bytes(&owner_card_after_bob)).await;
+    {
+        let groups = charlie.named_groups.read().await;
+        let stub = groups.get(&gid).unwrap();
+        assert!(stub.members_v2.contains_key(&owner_hex));
+        assert!(stub.members_v2.contains_key(&bob_hex));
+        assert_eq!(stub.state_revision, owner_card_after_bob.revision);
+        assert_eq!(stub.state_hash, owner_card_after_bob.state_hash);
+    }
+
+    let (status, body) = response_json(
+        create_join_request(State(Arc::clone(&charlie)), Path(gid.clone()), None)
+            .await
+            .into_response(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let charlie_req_id = body["request_id"].as_str().unwrap().to_string();
+    let charlie_stub = charlie.named_groups.read().await.get(&gid).unwrap().clone();
+    let charlie_req = charlie_stub
+        .join_requests
+        .get(&charlie_req_id)
+        .unwrap()
+        .clone();
+    let charlie_commit = charlie_stub.commit_log.last().unwrap().commit.clone();
+    let charlie_request_event = NamedGroupMetadataEvent::JoinRequestCreated {
+        group_id: gid.clone(),
+        request_id: charlie_req_id,
+        requester_agent_id: charlie_hex,
+        message: charlie_req.message,
+        ts: charlie_req.created_at,
+        requester_kem_public_key_b64: None,
+        treekem_key_package_b64: None,
+        commit: Some(charlie_commit),
+    };
+    let owner_accepted_charlie = apply_named_group_metadata_event(
+        &owner,
+        charlie_request_event,
+        charlie.agent.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    assert!(owner_accepted_charlie.accepted);
+
+    apply_global_discovery_payload(&dave, &discovery_event_bytes(&owner_card_after_bob)).await;
+    let dave_applied_approval = apply_named_group_metadata_event(
+        &dave,
+        bob_approval_event,
+        owner.agent.agent_id(),
+        true,
+        None,
+    )
+    .await;
+    assert!(dave_applied_approval.accepted);
+    {
+        let groups = dave.named_groups.read().await;
+        let stub = groups.get(&gid).unwrap();
+        assert!(stub.members_v2.contains_key(&bob_hex));
+        assert_eq!(stub.state_revision, owner_card_after_bob.revision);
+        assert_eq!(stub.state_hash, owner_card_after_bob.state_hash);
+    }
+
+    Ok(())
+}

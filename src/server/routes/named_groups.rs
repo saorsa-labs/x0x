@@ -785,24 +785,42 @@ async fn withdraw_remote_group_card_for_state(
     (verdict, existed)
 }
 
+fn stub_delegated_authority_from_trust(
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) -> Option<x0x::groups::StubDelegatedAuthority> {
+    match admitted_trust {
+        Some(x0x::groups::CachedCardTrust::Delegated {
+            delegate,
+            granted_at_revision,
+            expires_at,
+        }) => Some(x0x::groups::StubDelegatedAuthority {
+            delegate_agent_id: delegate.clone(),
+            granted_at_revision: *granted_at_revision,
+            expires_at: *expires_at,
+        }),
+        _ => None,
+    }
+}
+
 async fn refresh_existing_stub_from_gossip_card(
     state: &AppState,
     card: &x0x::groups::GroupCard,
     admitted_trust: Option<&x0x::groups::CachedCardTrust>,
 ) {
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let next_authority = stub_delegated_authority_from_trust(admitted_trust);
     let has_matching_stub = {
         let groups = state.named_groups.read().await;
         groups.get(&card.group_id).is_some_and(|info| {
             !info.withdrawn
                 && !info.has_active_member(&local_agent_hex)
                 && stub_matches_genesis_owner(info, card)
+                && info.stub_delegated_authority != next_authority
         })
     };
     if !has_matching_stub {
         return;
     }
-    let policy = x0x::groups::GroupPolicy::from(&card.policy_summary);
     let _ = persist_named_groups_mutation(state, |groups| {
         let Some(existing) = groups.get_mut(&card.group_id) else {
             return false;
@@ -810,22 +828,46 @@ async fn refresh_existing_stub_from_gossip_card(
         if existing.withdrawn
             || existing.has_active_member(&local_agent_hex)
             || !stub_matches_genesis_owner(existing, card)
+            || existing.stub_delegated_authority == next_authority
         {
             return false;
         }
-        existing.name = card.name.clone();
-        existing.description = card.description.clone();
-        existing.policy = policy.clone();
-        existing.updated_at = card.updated_at;
-        if let Some(metadata_topic) = card.metadata_topic.clone() {
-            existing.metadata_topic = metadata_topic;
+        if let Some(prev) = existing.stub_delegated_authority.take() {
+            let kept = next_authority.as_ref().is_some_and(|next| {
+                next.delegate_agent_id
+                    .eq_ignore_ascii_case(&prev.delegate_agent_id)
+            });
+            if !kept
+                && !prev
+                    .delegate_agent_id
+                    .eq_ignore_ascii_case(&card.owner_agent_id)
+            {
+                existing
+                    .members_v2
+                    .retain(|k, _| !k.eq_ignore_ascii_case(&prev.delegate_agent_id));
+            }
         }
-        existing.state_revision = card.revision;
-        if !card.state_hash.is_empty() {
-            existing.state_hash = card.state_hash.clone();
+        existing
+            .members_v2
+            .entry(card.owner_agent_id.clone())
+            .or_insert_with(|| {
+                x0x::groups::GroupMember::new_admin(
+                    card.owner_agent_id.clone(),
+                    None,
+                    card.created_at,
+                )
+            });
+        if let Some(next) = next_authority.clone() {
+            existing.members_v2.insert(
+                next.delegate_agent_id.clone(),
+                x0x::groups::GroupMember::new_admin(
+                    next.delegate_agent_id.clone(),
+                    None,
+                    card.created_at,
+                ),
+            );
+            existing.stub_delegated_authority = Some(next);
         }
-        existing.prev_state_hash = card.prev_state_hash.clone();
-        rebuild_stub_members_from_card(existing, card, admitted_trust);
         true
     })
     .await;
