@@ -315,3 +315,8 @@ split-debuginfo = "off"
 # This line only names that cfg for the unexpected_cfgs lint (#1245).
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
+
+# Proof-only pin for X3 (draft): ant-quic 0.37 with the #437 respawn and GSO
+# MIN_PACKET_SPACE fixes (saorsa-labs/ant-quic#443, #444). Replace with 0.37.3.
+[patch.crates-io]
+ant-quic = { git = "https://github.com/saorsa-labs/ant-quic", rev = "bab34f59eae04ad79854d4ae36322510e0b3b6e3" }
