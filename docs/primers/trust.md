@@ -122,6 +122,8 @@ curl -X POST "http://$API/trust/evaluate" \
 - Gossip events include `verified` and `trust_level`.
 - Blocked gossip senders are dropped before they become normal app events.
 - Direct-message events do not currently include `trust_level`; they include `sender` and `machine_id`.
+- Direct messages from a blocked contact, or from a machine that fails the contact's pin, are dropped before any consumer sees them. Every other sender is delivered.
+- File offers from a blocked contact are dropped. Any other offer is held as pending, and no bytes move until the receiver accepts it.
 
 If your agent takes action on direct messages, resolve the sender and machine against `/contacts`, `/contacts/:agent_id/machines`, or `/trust/evaluate` before acting.
 

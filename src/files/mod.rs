@@ -1,8 +1,9 @@
 //! File transfer protocol for agent-to-agent file sharing.
 //!
 //! Transfers use direct messaging (QUIC streams) with chunked transfer
-//! and SHA-256 integrity verification. Only accepted from trusted contacts
-//! by default.
+//! and SHA-256 integrity verification. An offer from a `Blocked` contact is
+//! dropped. Any other offer waits as pending, and no bytes move until the
+//! receiver accepts it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
