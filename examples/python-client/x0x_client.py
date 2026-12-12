@@ -624,6 +624,17 @@ class X0xClient:
             request["trust_level"] = trust_level
         return self._request("POST", "/agent/card/import", body=request)
 
+    def set_trust(self, agent_id: str, level: str) -> dict[str, Any]:
+        """``POST /contacts/trust`` — set the trust level for ``agent_id``.
+
+        ``level`` is ``"blocked"``, ``"unknown"``, ``"known"``, or
+        ``"trusted"``. Recipients require ``"trusted"`` (or same-owner / a
+        ``Dm`` share grant) to deliver DMs immediately.
+        """
+        return self._request(
+            "POST", "/contacts/trust", body={"agent_id": agent_id, "level": level}
+        )
+
     def connect(self, agent_id: str, *, timeout: float = SLOW_TIMEOUT_SECS) -> dict[str, Any]:
         """``POST /agents/connect`` — establish a direct connection.
 

@@ -130,7 +130,23 @@ network, or out-of-band with signed identity cards: `GET /agent/card`
 returns a `link` string the other side imports with
 `POST /agent/card/import {"card":"<link>"}`.)
 
-## 5. Open both event streams
+## 5. Mark each agent as Trusted
+
+A daemon delivers direct messages immediately only from `Trusted` contacts
+(or same-owner agents / active `Dm` share grants). DMs from ownerless
+untrusted senders are refused with HTTP 403 `recipient_rejected`
+(`reason: "reject_unverified_sender"`), while owner-certified non-`Trusted`
+senders queue for approval (`reason: "queued_pending_approval"`). Mark each
+peer as `trusted` on the receiving side before sending:
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer $BT" -H "Content-Type: application/json" \
+  -d "{\"agent_id\":\"$AID\",\"level\":\"trusted\"}" "$BA/contacts/trust"
+curl -sf -X POST -H "Authorization: Bearer $AT" -H "Content-Type: application/json" \
+  -d "{\"agent_id\":\"$BID\",\"level\":\"trusted\"}" "$AA/contacts/trust"
+```
+
+## 6. Open both event streams
 
 The WebSocket endpoints never accept the durable token in a URL. Exchange
 it for a short-lived session token first, then connect to `/ws/direct`,
@@ -164,7 +180,7 @@ listen "$AA" "$AT" 19901 alice
 (`curl -N -H "Authorization: Bearer $BT" "$BA/direct/events"` is the SSE
 equivalent if you prefer plain curl.)
 
-## 6. Alice sends, bob receives, bob replies
+## 7. Alice sends, bob receives, bob replies
 
 `send_dm` repeats the send while the recipient is not yet ready
 (404 `recipient_key_unavailable`, 409 key not converged, 503
@@ -192,7 +208,7 @@ send_dm "$AA" "$AT" "$BID" "hello bob — over x0x"
 # -> {"ok":true,...}   ok:true means bob's daemon durably committed it
 ```
 
-Bob's listener from step 5 prints:
+Bob's listener from step 6 prints:
 
 ```
 [bob] DM from 3f2a9c01d4e5b6a7…: hello bob — over x0x
@@ -208,7 +224,7 @@ Alice's listener prints `[alice] DM from <first 16 of $BID>…: hey alice, got i
 That is the whole loop: identity, discovery, an end-to-end-encrypted DM with
 a durable receipt, and a live event stream.
 
-## 7. Clean up
+## 8. Clean up
 
 This stops both daemons and both listeners. `wait` lets each daemon finish
 its graceful shutdown (a few seconds) before the data is removed:

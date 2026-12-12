@@ -1799,3 +1799,100 @@ async fn grant_access_denies_grant_that_expired_during_contact_lock_wait() {
         "grant that expired during contact-lock wait must not admit: {access:?}"
     );
 }
+
+#[tokio::test]
+async fn is_owner_trusted_returns_busy_when_evidence_not_ready_now() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let owner = UserKeypair::generate().expect("owner");
+    let sender = AgentKeypair::generate().expect("sender");
+    let machine = MachineKeypair::generate().expect("machine");
+    let now_secs = unix_now_secs();
+    let now_ms = now_secs.saturating_mul(1000);
+
+    let devices = Arc::new(
+        OwnerSyncStore::load(dir.path())
+            .await
+            .expect("owner sync store"),
+    );
+    let enrollment = crate::owner_sync::OwnerEnrollment::sign(
+        machine.machine_id(),
+        &owner,
+        now_ms.saturating_sub(1_000),
+        None,
+    )
+    .expect("enrollment");
+    devices.enroll(enrollment).await.expect("enroll");
+
+    let bindings = Arc::new(RwLock::new(
+        crate::dm_inbox::AuthenticatedMachineBindingCache::default(),
+    ));
+    let trust = OwnerTrust::new(Some(owner.user_id()), Arc::clone(&bindings));
+    trust.install_device_store(devices);
+    let contacts = Arc::new(RwLock::new(ContactStore::new(
+        dir.path().join("contacts.json"),
+    )));
+    let cache: Arc<RwLock<HashMap<AgentId, DiscoveredAgent>>> =
+        Arc::new(RwLock::new(HashMap::new()));
+    let revocations = Arc::new(RwLock::new(RevocationSet::new()));
+
+    let cert = AgentCertificate::issue(&owner, &sender).expect("cert");
+    let mut rec = crate::peer_evidence::record_for_test(&sender, &machine, now_ms, now_ms);
+    rec.certificate = Some(cert.to_storage_bytes().expect("cert bytes"));
+    let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+        AgentId([0xAA; 32]),
+        trust.clone(),
+        Arc::clone(&revocations),
+    ));
+    policy.set_groups(Arc::new(|_| Some(true)));
+    let evidence_store = Arc::new(
+        crate::peer_evidence::PeerEvidenceStore::open(
+            dir.path(),
+            crate::peer_evidence::EvidenceConfig::default(),
+            policy,
+            now_ms,
+        )
+        .expect("open evidence store"),
+    );
+    evidence_store
+        .ingest(rec, crate::peer_evidence::IngestSource::Hello, now_ms)
+        .expect("ingest");
+
+    let (runtime, ready) =
+        crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+    trust.install_evidence(&runtime);
+
+    // While `!runtime.ready_now()`, nonblocking evaluation must return Busy
+    // rather than Unknown.
+    let before = trust
+        .evaluate_pair_with_origin_eval(
+            &contacts,
+            &cache,
+            &revocations,
+            &sender.agent_id(),
+            &machine.machine_id(),
+            true,
+        )
+        .await;
+    assert_eq!(before, NonblockingEval::Busy);
+
+    // Once startup load finishes (`ready.cancel()`), the evidence-backed
+    // same-owner cert resolves to Accept with owner_trusted=true.
+    ready.cancel();
+    let after = trust
+        .evaluate_pair_with_origin_eval(
+            &contacts,
+            &cache,
+            &revocations,
+            &sender.agent_id(),
+            &machine.machine_id(),
+            true,
+        )
+        .await;
+    assert_eq!(
+        after,
+        NonblockingEval::Done(PairTrust {
+            decision: TrustDecision::Accept,
+            owner_trusted: true,
+        })
+    );
+}
