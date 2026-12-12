@@ -4829,7 +4829,7 @@ impl KvStoreSync {
             let sync_topic = self.state_sync_topic();
             // Weak: the requester must not keep the store alive on its own.
             // (Belt-and-braces — the sibling loops hold strong Arcs, so the
-            // authoritative kill switch is the `stopped` flag below.)
+            // authoritative kill switch is `stopped` + `bootstrap_cancel` below.)
             let requester_store = Arc::downgrade(&self.store);
             let stopped = Arc::clone(&self.stopped);
             let bootstrap_cancel = self.bootstrap_cancel.clone();
@@ -16895,6 +16895,8 @@ mod tests {
         );
     }
 
+    /// Exercises `BeaconWakeGate` damping on repeated owner-attributed beacons
+    /// injected via `deliver_terminal_local` (bypasses PubSub signature verification).
     #[tokio::test(start_paused = true)]
     async fn plain_signed_replayed_owner_beacons_are_damped_by_wake_gate() {
         let kp_w = AgentKeypair::generate().expect("kp_w");
@@ -16986,7 +16988,7 @@ mod tests {
         .await
         .expect("initial convergence");
         tokio::time::sleep(Duration::from_secs(120)).await;
-        // Partition owner away so only our replayed owner-signed beacons arrive.
+        // Partition owner away so only our injected owner-attributed beacons arrive.
         partitioned.store(true, Ordering::Relaxed);
 
         let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
@@ -17017,7 +17019,7 @@ mod tests {
         };
 
         let before = replica.state_sync_snapshot();
-        // 1) Replay the same captured old genuine owner beacon 10 times (past the 16 s
+        // 1) Inject the same old owner digest 10 times (past the 16 s
         //    per-author cap, still inside the 300 s pair-suppression window).
         let old_digest = [0x11; 32];
         for i in 0..10u64 {
@@ -17036,7 +17038,7 @@ mod tests {
             "repeated identical replayed beacons must be deferred"
         );
 
-        // 2) Rotate 6 distinct old genuine owner digests inside one 16 s window:
+        // 2) Rotate 6 distinct old owner digests inside one 16 s window:
         //    defeats pair damping, but per-author 1/16 s cap allows at most 1 wake.
         let before_rotate = replica.state_sync_snapshot();
         for i in 0..6u64 {
@@ -17110,7 +17112,7 @@ mod tests {
         let mut sub = pubsub_w.subscribe(side).await;
         owner.start().await.expect("start owner");
 
-        // Capture a genuine beacon published by the new owner.
+        let unknown_before = crate::wire_compat::unknown_variant_count("KvSyncMessage");
         let payload = tokio::time::timeout(Duration::from_secs(40), async {
             loop {
                 let msg = sub.recv().await.expect("sub msg");
@@ -17127,10 +17129,13 @@ mod tests {
         .await
         .expect("new owner must emit a StateDigestBeacon");
 
-        // Old receiver (v0.62/v0.63) decodes cleanly via decode_bincode and drops
-        // any StateDigestBeacon on a non-sealed store into rejected_unauthorized_control.
         let decoded: KvSyncMessage = crate::wire_compat::decode_bincode("KvSyncMessage", &payload)
             .expect("v0.62/v0.63 decode_bincode must succeed without unknown-variant error");
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("KvSyncMessage"),
+            unknown_before,
+            "decoding a plain-store StateDigestBeacon must not increment wire_compat unknown-variant counter"
+        );
         match decoded {
             KvSyncMessage::StateDigestBeacon {
                 digest,
@@ -17143,25 +17148,6 @@ mod tests {
             }
             other => panic!("expected StateDigestBeacon, got {other:?}"),
         }
-
-        let legacy_store = KvStore::new_replica(
-            store_id(232),
-            String::new(),
-            Some(id_w),
-            crate::kv::store::AnchorChannel::RestParam,
-        );
-        let digest_before = legacy_store.served_digest();
-        let legacy_counters = StateSyncCounters::default();
-        let responder_is_sealed = false;
-        if !responder_is_sealed {
-            legacy_counters
-                .rejected_unauthorized_control
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        let snap = legacy_counters.snapshot();
-        assert_eq!(snap.rejected_unauthorized_control, 1);
-        assert_eq!(snap.digest_beacon_divergences, 0);
-        assert_eq!(legacy_store.served_digest(), digest_before);
 
         owner.stop().await.expect("stop owner");
     }
