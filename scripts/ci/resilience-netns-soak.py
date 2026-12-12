@@ -84,6 +84,14 @@ STAGE4_SKIP_REASON = (
 PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE = (
     "known gap: plain signed stores have no post-bootstrap anti-entropy (saorsa-labs/x0x#2502)"
 )
+SEALED_KV_GROUP_PRESET = "private_secure"
+SEALED_KV_STORE_NAMES: tuple[str, str] = ("west", "east")
+SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S = 90.0
+SEALED_KV_PARTITION_NOTE = (
+    "gating partition convergence runs on sealed private_secure (TreeKEM) group KV stores "
+    "(StateDigestBeacon 30 s anti-entropy; routes verified on both v0.62.1 and main); "
+    "plain signed stores are recorded as a separate non-gating observation (known gap #2502)"
+)
 NETWORK_ID_PREFIX = "x0x.resilience."
 EXTERNAL_PROBE_IP = "65.21.157.229"
 
@@ -2196,6 +2204,32 @@ def render_result_md(summary: dict[str, Any]) -> str:
             ]
         )
 
+    plain_obs = summary.get("plain_signed_kv_observation")
+    if not isinstance(plain_obs, dict) and isinstance(summary.get("metrics"), dict):
+        maybe_obs = summary["metrics"].get("plain_signed_kv_observation")
+        if isinstance(maybe_obs, dict):
+            plain_obs = maybe_obs
+    if isinstance(plain_obs, dict):
+        obs_note = str(plain_obs.get("note") or PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE)
+        obs_conv = plain_obs.get("converged", 0)
+        obs_tot = plain_obs.get("total", 0)
+        obs_err = plain_obs.get("setup_error")
+        obs_status = (
+            f"setup skipped/error (`{obs_err}`)"
+            if obs_err
+            else f"`{obs_conv}/{obs_tot}` cycles converged after heal"
+        )
+        lines.extend(
+            [
+                "## Non-Gating Observation: Plain Signed KV (#2502)",
+                "",
+                "- **Scope:** Non-gating observation only (never affects PASS/FAIL verdict).",
+                f"- **Known gap:** {obs_note}",
+                f"- **Observed:** {obs_status}",
+                "",
+            ]
+        )
+
     report_only = [c for c in summary.get("checks", []) if c.get("status") == "REPORT-ONLY"]
     if report_only:
         lines.extend(
@@ -2369,6 +2403,7 @@ class ResilienceSoakRunner:
         self._active_lab: ResilienceNetnsLab | None = None
         self._k6_proc: subprocess.Popen[Any] | None = None
         self._tearing_down = False
+        self._sealed_kv_group_id: str | None = None
 
     def _init_outputs(self) -> None:
         with self.samples_csv.open("w", newline="", encoding="utf-8") as fh:
@@ -2669,7 +2704,7 @@ class ResilienceSoakRunner:
             )
 
     def _kv_put(self, node: ResilienceDaemon, store_id: str, key: str, value_b64: str) -> None:
-        path = f"/stores/{urllib.parse.quote(store_id, safe='')}/{key}"
+        path = f"/stores/{urllib.parse.quote(store_id, safe='')}/{urllib.parse.quote(key, safe='')}"
         code, body = node.api_req_raw("PUT", path, {"value": value_b64})
         self._assert_kv_2xx(node, f"put {store_id}/{key}", "PUT", path, code, body)
 
@@ -2700,27 +2735,354 @@ class ResilienceSoakRunner:
             written += 1
         return kv_seq
 
+    def _wait_group_member_ready(
+        self,
+        owner: ResilienceDaemon,
+        member: ResilienceDaemon,
+        group_id: str,
+        *,
+        timeout_s: float = 60.0,
+    ) -> None:
+        enc_gid = urllib.parse.quote(group_id, safe="")
+        members_path = f"/groups/{enc_gid}/members"
+        status_path = f"/groups/{enc_gid}/join-status"
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        last_owner: tuple[Any, Any] = (None, None)
+        last_member: tuple[Any, Any] = (None, None)
+        member_id_lc = str(member.agent_id).lower()
+        while True:
+            c_mem, b_mem = owner.api_req_raw("GET", members_path, timeout=10.0)
+            last_owner = (c_mem, b_mem)
+            owner_active = False
+            if isinstance(c_mem, int) and not isinstance(c_mem, bool) and 200 <= c_mem < 300 and isinstance(b_mem, dict):
+                rows = b_mem.get("members", [])
+                if isinstance(rows, list):
+                    for row in rows:
+                        if not isinstance(row, dict):
+                            continue
+                        if str(row.get("agent_id", "")).lower() != member_id_lc:
+                            continue
+                        if "state" not in row or str(row.get("state", "")).lower() == "active":
+                            owner_active = True
+                            break
+
+            c_js, b_js = member.api_req_raw("GET", status_path, timeout=10.0)
+            last_member = (c_js, b_js)
+            if c_js == 404 and isinstance(b_js, dict) and b_js.get("last_join_outcome"):
+                raise InfraError(
+                    redact_bearer_tokens(
+                        f"{member.name}: KV sealed group join refused/timed out "
+                        f"(GET {status_path}, http=404, outcome={b_js.get('last_join_outcome')})"
+                    )
+                )
+            join_settled = False
+            if isinstance(c_js, int) and not isinstance(c_js, bool) and 200 <= c_js < 300 and isinstance(b_js, dict):
+                jstate = str(b_js.get("join_state", "")).lower()
+                # keys_state is present on main (absent on v0.62.1); awaiting_keys means Welcome not applied yet.
+                kstate = str(b_js.get("keys_state", "")).lower()
+                join_settled = jstate not in ("pending_authority_commit", "awaiting_keys") and kstate != "awaiting_keys"
+
+            if owner_active and join_settled:
+                return
+            if time.monotonic() >= deadline or self.stop_requested:
+                raise InfraError(
+                    redact_bearer_tokens(
+                        f"{member.name}: KV sealed group member did not settle within {timeout_s}s "
+                        f"(owner_members={last_owner}, join_status={last_member})"
+                    )
+                )
+            time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+
+    def _wait_group_state_converged(
+        self,
+        owner: ResilienceDaemon,
+        members: list[ResilienceDaemon],
+        group_id: str,
+        *,
+        timeout_s: float = 60.0,
+    ) -> None:
+        enc_gid = urllib.parse.quote(group_id, safe="")
+        state_path = f"/groups/{enc_gid}/state"
+        c_own, b_own = owner.api_req_raw("GET", state_path, timeout=10.0)
+        self._assert_kv_2xx(owner, f"read sealed group state {group_id}", "GET", state_path, c_own, b_own)
+        target_rev = b_own.get("state_revision") if isinstance(b_own, dict) else None
+        target_binding = b_own.get("security_binding") if isinstance(b_own, dict) else None
+        if target_rev is None and target_binding is None:
+            return
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        for member in members:
+            if member.name == owner.name or member.offline:
+                continue
+            last_st: tuple[Any, Any] = (None, None)
+            while True:
+                c_m, b_m = member.api_req_raw("GET", state_path, timeout=10.0)
+                last_st = (c_m, b_m)
+                if isinstance(c_m, int) and not isinstance(c_m, bool) and 200 <= c_m < 300 and isinstance(b_m, dict):
+                    rev_ok = target_rev is None or b_m.get("state_revision") == target_rev
+                    bind_ok = target_binding is None or b_m.get("security_binding") == target_binding
+                    if rev_ok and bind_ok:
+                        break
+                if time.monotonic() >= deadline or self.stop_requested:
+                    raise InfraError(
+                        redact_bearer_tokens(
+                            f"{member.name}: KV sealed group state did not converge to owner "
+                            f"(want rev={target_rev}, binding={target_binding!r}; got={last_st})"
+                        )
+                    )
+                time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+
+    def _open_sealed_group_store(
+        self,
+        node: ResilienceDaemon,
+        group_id: str,
+        store_name: str,
+        *,
+        expected_topic: str | None = None,
+        retry_transient_s: float = 0.0,
+    ) -> str:
+        enc_gid = urllib.parse.quote(group_id, safe="")
+        path = f"/groups/{enc_gid}/stores"
+        deadline = time.monotonic() + max(0.0, retry_transient_s)
+        while True:
+            code, body = node.api_req_raw("POST", path, {"name": store_name})
+            if isinstance(code, int) and not isinstance(code, bool) and 200 <= code < 300:
+                topic = (body.get("id") or body.get("topic")) if isinstance(body, dict) else None
+                if not isinstance(topic, str) or not topic.strip():
+                    raise InfraError(
+                        redact_bearer_tokens(
+                            f"{node.name}: KV open sealed store {store_name} returned no store id/topic "
+                            f"(POST {path}, http={code}, body={body})"
+                        )
+                    )
+                policy = body.get("policy") if isinstance(body, dict) else None
+                if policy is not None and policy != "encrypted":
+                    raise InfraError(
+                        redact_bearer_tokens(
+                            f"{node.name}: KV sealed store {store_name} returned non-sealed policy={policy!r}"
+                        )
+                    )
+                if expected_topic is not None and topic != expected_topic:
+                    raise InfraError(
+                        redact_bearer_tokens(
+                            f"{node.name}: KV sealed store {store_name} topic mismatch "
+                            f"({topic!r} != {expected_topic!r})"
+                        )
+                    )
+                return topic
+            # On v0.62.1 join-status omits keys_state, so a member can briefly return 403/404/409
+            # while its TreeKEM Welcome finishes installing. Non-transient codes fail immediately.
+            if (
+                retry_transient_s > 0.0
+                and code in (403, 404, 409)
+                and time.monotonic() < deadline
+                and not self.stop_requested
+            ):
+                time.sleep(min(1.0, max(0.05, deadline - time.monotonic())))
+                continue
+            self._assert_kv_2xx(node, f"open sealed store {store_name}", "POST", path, code, body)
+
     def _setup_dual_kv_stores(
-        self, west_owner: ResilienceDaemon, east_owner: ResilienceDaemon, all_nodes: list[ResilienceDaemon]
+        self,
+        west_owner: ResilienceDaemon,
+        east_owner: ResilienceDaemon,
+        all_nodes: list[ResilienceDaemon],
+        *,
+        join_timeout_s: float = 60.0,
     ) -> list[str]:
-        stores = [
-            (west_owner, f"{NETWORK_ID_PREFIX}{self.scenario}.kv.west"),
-            (east_owner, f"{NETWORK_ID_PREFIX}{self.scenario}.kv.east"),
-        ]
-        store_ids: list[str] = []
-        for owner, topic in stores:
-            c_create, b_create = owner.api_req_raw(
-                "POST", "/stores", {"name": topic.rsplit(".", 1)[-1], "topic": topic, "policy": "signed"}
+        """Create a sealed private_secure (TreeKEM) group, admit all nodes, and open west/east group stores."""
+        group_name = f"{NETWORK_ID_PREFIX}{self.scenario}.sealed"
+        c_grp, b_grp = west_owner.api_req_raw(
+            "POST", "/groups", {"name": group_name, "preset": SEALED_KV_GROUP_PRESET}
+        )
+        self._assert_kv_2xx(west_owner, f"create sealed group {group_name}", "POST", "/groups", c_grp, b_grp)
+        group_id = (
+            (b_grp.get("group_id") or (b_grp.get("group") or {}).get("id"))
+            if isinstance(b_grp, dict)
+            else None
+        )
+        if not isinstance(group_id, str) or not group_id.strip():
+            raise InfraError(
+                redact_bearer_tokens(
+                    f"{west_owner.name}: KV create sealed group {group_name} returned no group_id (body={b_grp})"
+                )
             )
-            self._assert_kv_2xx(owner, f"create store {topic}", "POST", "/stores", c_create, b_create)
-            enc = urllib.parse.quote(topic, safe="")
-            for node in all_nodes:
-                if node.name != owner.name and not node.offline:
-                    join_path = f"/stores/{enc}/join"
-                    c_join, b_join = node.api_req_raw("POST", join_path, {"expected_owner": owner.agent_id})
-                    self._assert_kv_2xx(node, f"join store {topic}", "POST", join_path, c_join, b_join)
-            store_ids.append(topic)
+        self._sealed_kv_group_id = group_id
+        enc_gid = urllib.parse.quote(group_id, safe="")
+        invite_path = f"/groups/{enc_gid}/invite"
+
+        seen: set[str] = {west_owner.name}
+        joiners: list[ResilienceDaemon] = []
+        for candidate in list(all_nodes) + [east_owner]:
+            if candidate.name not in seen and not candidate.offline:
+                seen.add(candidate.name)
+                joiners.append(candidate)
+
+        for node in joiners:
+            c_inv, b_inv = west_owner.api_req_raw("POST", invite_path, {})
+            self._assert_kv_2xx(
+                west_owner, f"create invite for {node.name}", "POST", invite_path, c_inv, b_inv
+            )
+            invite_link = (
+                (b_inv.get("invite_link") or b_inv.get("invite")) if isinstance(b_inv, dict) else None
+            )
+            if not isinstance(invite_link, str) or not invite_link.strip():
+                raise InfraError(
+                    redact_bearer_tokens(
+                        f"{west_owner.name}: KV create invite for {node.name} returned no invite_link (body={b_inv})"
+                    )
+                )
+            c_join, b_join = node.api_req_raw(
+                "POST", "/groups/join", {"invite": invite_link, "display_name": node.name}
+            )
+            self._assert_kv_2xx(node, f"join sealed group {group_id}", "POST", "/groups/join", c_join, b_join)
+            self._wait_group_member_ready(west_owner, node, group_id, timeout_s=join_timeout_s)
+
+        self._wait_group_state_converged(west_owner, joiners, group_id, timeout_s=join_timeout_s)
+
+        west_topic = self._open_sealed_group_store(west_owner, group_id, SEALED_KV_STORE_NAMES[0])
+        east_topic = self._open_sealed_group_store(west_owner, group_id, SEALED_KV_STORE_NAMES[1])
+        store_ids = [west_topic, east_topic]
+        for node in joiners:
+            self._open_sealed_group_store(
+                node,
+                group_id,
+                SEALED_KV_STORE_NAMES[0],
+                expected_topic=west_topic,
+                retry_transient_s=join_timeout_s,
+            )
+            self._open_sealed_group_store(
+                node,
+                group_id,
+                SEALED_KV_STORE_NAMES[1],
+                expected_topic=east_topic,
+                retry_transient_s=join_timeout_s,
+            )
         return store_ids
+
+    def _setup_plain_signed_obs_stores(
+        self,
+        west_owner: ResilienceDaemon,
+        east_owner: ResilienceDaemon,
+        all_nodes: list[ResilienceDaemon],
+    ) -> tuple[list[str], str | None]:
+        """Best-effort setup of a non-gating plain signed store pair for #2502 observation."""
+        stores = [
+            (west_owner, f"{NETWORK_ID_PREFIX}{self.scenario}.kv.obs_plain.west"),
+            (east_owner, f"{NETWORK_ID_PREFIX}{self.scenario}.kv.obs_plain.east"),
+        ]
+        obs_ids: list[str] = []
+        try:
+            for owner, topic in stores:
+                c_create, b_create = owner.api_req_raw(
+                    "POST", "/stores", {"name": topic.rsplit(".", 1)[-1], "topic": topic, "policy": "signed"}
+                )
+                if not (isinstance(c_create, int) and not isinstance(c_create, bool) and 200 <= c_create < 300):
+                    return [], redact_bearer_tokens(
+                        f"{owner.name}: plain obs create {topic} failed (http={c_create}, body={b_create})"
+                    )
+                enc = urllib.parse.quote(topic, safe="")
+                for node in all_nodes:
+                    if node.name != owner.name and not node.offline:
+                        c_join, b_join = node.api_req_raw(
+                            "POST", f"/stores/{enc}/join", {"expected_owner": owner.agent_id}
+                        )
+                        if not (isinstance(c_join, int) and not isinstance(c_join, bool) and 200 <= c_join < 300):
+                            return [], redact_bearer_tokens(
+                                f"{node.name}: plain obs join {topic} failed (http={c_join}, body={b_join})"
+                            )
+                obs_ids.append(topic)
+        except Exception as exc:
+            return [], redact_bearer_tokens(f"{type(exc).__name__}: {exc}")
+        return obs_ids, None
+
+    def _write_plain_signed_obs_pair(
+        self,
+        west_owner: ResilienceDaemon,
+        east_owner: ResilienceDaemon,
+        obs_store_ids: list[str],
+        seq: int,
+        value_prefix: str,
+    ) -> bool:
+        if len(obs_store_ids) < 2:
+            return False
+        val = base64.b64encode(f"plain-obs-{value_prefix}-{seq}".encode()).decode()
+        try:
+            cw, _ = west_owner.api_req_raw(
+                "PUT",
+                f"/stores/{urllib.parse.quote(obs_store_ids[0], safe='')}/obs_w_{seq}",
+                {"value": val},
+            )
+            ce, _ = east_owner.api_req_raw(
+                "PUT",
+                f"/stores/{urllib.parse.quote(obs_store_ids[1], safe='')}/obs_e_{seq}",
+                {"value": val},
+            )
+            return (
+                isinstance(cw, int)
+                and not isinstance(cw, bool)
+                and 200 <= cw < 300
+                and isinstance(ce, int)
+                and not isinstance(ce, bool)
+                and 200 <= ce < 300
+            )
+        except Exception:
+            return False
+
+    def _observe_plain_signed_stores(
+        self,
+        nodes: list[ResilienceDaemon],
+        obs_store_ids: list[str],
+        *,
+        min_keys: int,
+    ) -> dict[str, Any]:
+        """Single post-heal snapshot of the non-gating plain signed pair (zero extra wait)."""
+        hashes: set[str] = set()
+        key_counts: list[int] = []
+        read_errors = 0
+        for n in nodes:
+            if n.offline:
+                continue
+            snap = self._kv_state_snapshot(n, obs_store_ids)
+            if snap is None:
+                read_errors += 1
+                continue
+            h, count = snap
+            hashes.add(h)
+            key_counts.append(count)
+        converged = (
+            read_errors == 0
+            and len(key_counts) > 0
+            and len(hashes) == 1
+            and min(key_counts) >= min_keys
+        )
+        return {
+            "gating": False,
+            "converged": converged,
+            "distinct_hashes": len(hashes),
+            "read_errors": read_errors,
+            "min_keys": min(key_counts) if key_counts else None,
+            "max_keys": max(key_counts) if key_counts else None,
+            "expected_min_keys": min_keys,
+            "note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+        }
+
+    @staticmethod
+    def _summarize_plain_signed_obs(
+        cycles: list[dict[str, Any]],
+        *,
+        store_ids: list[str],
+        setup_error: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "gating": False,
+            "policy": "signed",
+            "note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+            "store_ids": list(store_ids),
+            "setup_error": setup_error,
+            "converged": sum(1 for c in cycles if c.get("converged")),
+            "total": len(cycles),
+            "cycles": list(cycles),
+        }
 
     def _collect_kv_timeout_detail(
         self,
@@ -2793,6 +3155,8 @@ class ResilienceSoakRunner:
         all_nodes: list[ResilienceDaemon],
         store_ids: list[str],
         kv_seq: int,
+        obs_plain_store_ids: list[str] | None = None,
+        obs_plain_cycles: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, float, int]:
         self.record_event("partition_inject", f"r4_{idx}", "wan_bridge", "symmetric", {"cut_s": cut_s})
         lab.set_bridge_policy(partition="symmetric")
@@ -2807,13 +3171,21 @@ class ResilienceSoakRunner:
             east_prefix="k_e_",
             value_prefix=f"w-{idx}",
         )
+        obs_written = False
+        if obs_plain_store_ids:
+            obs_written = self._write_plain_signed_obs_pair(
+                seed_w, seed_e, obs_plain_store_ids, idx, f"r4-{idx}"
+            )
         while time.monotonic() < split_end and not self.stop_requested:
             self.sample_telemetry(lab, f"r4_{idx}_split")
             time.sleep(min(self.args.sample_interval_secs, max(0.2, split_end - time.monotonic())))
         lab.set_bridge_policy(partition="none")
         self.record_event("partition_heal", f"r4_{idx}", "wan_bridge", "healed")
         conv_ok, conv_s = self._wait_kv_convergence(
-            all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s)
+            all_nodes,
+            store_ids,
+            min_keys=kv_seq * 2,
+            timeout_s=max(SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S, heal_s),
         )
         conv_detail: dict[str, Any] = {"secs": conv_s}
         if not conv_ok:
@@ -2824,23 +3196,53 @@ class ResilienceSoakRunner:
                     expected_prefix_counts={"k_w_": kv_seq, "k_e_": kv_seq},
                 )
             )
+        if obs_plain_store_ids:
+            obs_snap = self._observe_plain_signed_stores(
+                all_nodes,
+                obs_plain_store_ids,
+                min_keys=(idx * 2) if obs_written else 0,
+            )
+            obs_snap["cycle"] = idx
+            obs_snap["write_ok"] = obs_written
+            self.record_event(
+                "plain_signed_kv_obs",
+                f"r4_{idx}",
+                "cluster",
+                "converged" if obs_snap["converged"] else "diverged",
+                obs_snap,
+            )
+            if obs_plain_cycles is not None:
+                obs_plain_cycles.append(obs_snap)
         self.record_event("partition_converge", f"r4_{idx}", "cluster", "ok" if conv_ok else "timeout", conv_detail)
         return conv_ok, conv_s, kv_seq
 
-    def _kv_state_hash(self, node: ResilienceDaemon, store_ids: list[str]) -> str | None:
+    def _kv_state_snapshot(self, node: ResilienceDaemon, store_ids: list[str]) -> tuple[str, int] | None:
         items: list[tuple[str, str, str]] = []
         for sid in sorted(store_ids):
             enc = urllib.parse.quote(sid, safe="")
             code, body = node.api_req_raw("GET", f"/stores/{enc}/keys", timeout=6.0)
-            if code != 200:
+            if code != 200 or not isinstance(body, dict):
                 return None
-            for k in body.get("keys", []):
-                items.append((sid, str(k.get("key", "")), str(k.get("content_hash", ""))))
+            raw_keys = body.get("keys", [])
+            if not isinstance(raw_keys, list):
+                return None
+            for k in raw_keys:
+                if isinstance(k, dict):
+                    items.append((sid, str(k.get("key", "")), str(k.get("content_hash", ""))))
         items.sort()
-        return hashlib.sha256(json.dumps(items).encode("utf-8")).hexdigest()
+        return hashlib.sha256(json.dumps(items).encode("utf-8")).hexdigest(), len(items)
+
+    def _kv_state_hash(self, node: ResilienceDaemon, store_ids: list[str]) -> str | None:
+        snap = self._kv_state_snapshot(node, store_ids)
+        return snap[0] if snap is not None else None
 
     def _wait_kv_convergence(
-        self, nodes: list[ResilienceDaemon], store_ids: list[str], *, min_keys: int, timeout_s: float = 60.0
+        self,
+        nodes: list[ResilienceDaemon],
+        store_ids: list[str],
+        *,
+        min_keys: int,
+        timeout_s: float = SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S,
     ) -> tuple[bool, float]:
         t0 = time.monotonic()
         deadline = t0 + timeout_s
@@ -2850,16 +3252,11 @@ class ResilienceSoakRunner:
             for n in nodes:
                 if n.offline:
                     continue
-                h = self._kv_state_hash(n, store_ids)
-                if h is None:
+                snap = self._kv_state_snapshot(n, store_ids)
+                if snap is None:
                     ok = False
                     break
-                # Ensure minimum key count reached before declaring convergence.
-                total_k = 0
-                for sid in store_ids:
-                    c, b = n.api_req_raw("GET", f"/stores/{urllib.parse.quote(sid, safe='')}/keys", timeout=5.0)
-                    if c == 200:
-                        total_k += len(b.get("keys", []))
+                h, total_k = snap
                 if total_k < min_keys:
                     ok = False
                     break
@@ -2965,6 +3362,10 @@ class ResilienceSoakRunner:
             for n in all_nodes:
                 n.api_req_raw("POST", "/subscribe", {"topic": topic})
             store_ids = self._setup_dual_kv_stores(seed_w, seed_e, all_nodes)
+            obs_plain_store_ids, obs_plain_setup_err = self._setup_plain_signed_obs_stores(
+                seed_w, seed_e, all_nodes
+            )
+            plain_obs_cycles: list[dict[str, Any]] = []
 
             topic_hex8_r0b: str | None = None
 
@@ -3027,6 +3428,8 @@ class ResilienceSoakRunner:
                     all_nodes=all_nodes,
                     store_ids=store_ids,
                     kv_seq=kv_seq,
+                    obs_plain_store_ids=obs_plain_store_ids,
+                    obs_plain_cycles=plain_obs_cycles,
                 )
                 if conv_ok:
                     conv_times.append(conv_s)
@@ -3052,6 +3455,11 @@ class ResilienceSoakRunner:
 
             bw_clean = self._compute_role_bandwidth_mib_per_h(phase_prefix="r1_lite")
             bw_netem = self._compute_role_bandwidth_mib_per_h(phase_prefix="r5a_netem")
+            plain_obs_summary = self._summarize_plain_signed_obs(
+                plain_obs_cycles,
+                store_ids=obs_plain_store_ids,
+                setup_error=obs_plain_setup_err,
+            )
             baseline_doc = {
                 "schema_version": 1,
                 "created_utc": utc_now_iso(),
@@ -3069,7 +3477,11 @@ class ResilienceSoakRunner:
                     "p95": percentile(conv_times, 95.0),
                     "max": max(conv_times) if conv_times else None,
                     "samples": conv_times,
-                    "note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+                    "kv_store_policy": "encrypted",
+                    "kv_store_preset": SEALED_KV_GROUP_PRESET,
+                    "sealed_group_id": self._sealed_kv_group_id,
+                    "note": SEALED_KV_PARTITION_NOTE,
+                    "plain_signed_observation": plain_obs_summary,
                 },
                 "rejoin_s": {
                     "p50": percentile(rejoin_times, 50.0),
@@ -3090,8 +3502,12 @@ class ResilienceSoakRunner:
             (self.out_dir / "baseline-0621.json").write_text(json.dumps(baseline_doc, indent=2) + "\n", encoding="utf-8")
             self.metrics.update(
                 {
-                    "kv_store_policy": "signed",
-                    "partition_convergence_note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+                    "kv_store_policy": "encrypted",
+                    "kv_store_preset": SEALED_KV_GROUP_PRESET,
+                    "sealed_kv_group_id": self._sealed_kv_group_id,
+                    "sealed_kv_store_ids": store_ids,
+                    "partition_convergence_note": SEALED_KV_PARTITION_NOTE,
+                    "plain_signed_kv_observation": plain_obs_summary,
                     "r1_dm_pct": r1_dm_pct,
                     "r1_gossip_pct": r1_g_pct,
                     "r4_conv_p95_s": percentile(conv_times, 95.0),
@@ -3651,6 +4067,11 @@ class ResilienceSoakRunner:
             for n in all_nodes:
                 n.api_req_raw("POST", "/subscribe", {"topic": topic})
             store_ids = self._setup_dual_kv_stores(seed_w, seed_e, all_nodes)
+            obs_plain_store_ids, obs_plain_setup_err = self._setup_plain_signed_obs_stores(
+                seed_w, seed_e, all_nodes
+            )
+            plain_obs_cycles: list[dict[str, Any]] = []
+            obs_plain_written = 0
 
             # Optional k6 against first sentinel
             k6_ran = False
@@ -3865,6 +4286,13 @@ class ResilienceSoakRunner:
                                     "kv_seq": kv_seq,
                                 },
                             )
+                        obs_cycle_written = False
+                        if obs_plain_store_ids:
+                            obs_cycle_written = self._write_plain_signed_obs_pair(
+                                seed_w, seed_e, obs_plain_store_ids, part_tot, wname
+                            )
+                            if obs_cycle_written:
+                                obs_plain_written += 1
                         # Enqueue cross-half outbox DM
                         outbox_tot += 1
                         seed_w.api_req_raw(
@@ -3884,7 +4312,10 @@ class ResilienceSoakRunner:
                     c_ok = False
                     if kv_write_err is None:
                         c_ok, c_s = self._wait_kv_convergence(
-                            all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s)
+                            all_nodes,
+                            store_ids,
+                            min_keys=kv_seq * 2,
+                            timeout_s=max(SEALED_KV_CONVERGENCE_MIN_TIMEOUT_S, heal_s),
                         )
                         part_detail: dict[str, Any] = {"secs": c_s}
                         if c_ok:
@@ -3900,6 +4331,23 @@ class ResilienceSoakRunner:
                             )
                     else:
                         part_detail = {"error": kv_write_err, "kv_seq": kv_seq}
+                    if obs_plain_store_ids:
+                        obs_snap = self._observe_plain_signed_stores(
+                            all_nodes,
+                            obs_plain_store_ids,
+                            min_keys=obs_plain_written * 2,
+                        )
+                        obs_snap["cycle"] = part_tot
+                        obs_snap["phase"] = wname
+                        obs_snap["write_ok"] = obs_cycle_written
+                        self.record_event(
+                            "plain_signed_kv_obs",
+                            wname,
+                            "cluster",
+                            "converged" if obs_snap["converged"] else "diverged",
+                            obs_snap,
+                        )
+                        plain_obs_cycles.append(obs_snap)
                     # Poll outbox receipt up to 90 s to cover post-partition retry backoff.
                     q = urllib.parse.urlencode({"agent_id": seed_e.agent_id})
                     ob_deadline = time.monotonic() + 90.0
@@ -4098,8 +4546,16 @@ class ResilienceSoakRunner:
                     "overall_gossip_pct": overall_g_pub_pct,
                     "overall_dm_pct": round(100.0 * all_d[0] / max(1, all_d[1]), 3),
                     "outbox_settlement_pct": round(100.0 * outbox_ok / max(1, outbox_tot), 3) if outbox_tot else 100.0,
-                    "kv_store_policy": "signed",
-                    "partition_convergence_note": PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE,
+                    "kv_store_policy": "encrypted",
+                    "kv_store_preset": SEALED_KV_GROUP_PRESET,
+                    "sealed_kv_group_id": self._sealed_kv_group_id,
+                    "sealed_kv_store_ids": store_ids,
+                    "partition_convergence_note": SEALED_KV_PARTITION_NOTE,
+                    "plain_signed_kv_observation": self._summarize_plain_signed_obs(
+                        plain_obs_cycles,
+                        store_ids=obs_plain_store_ids,
+                        setup_error=obs_plain_setup_err,
+                    ),
                     "partition_converged": part_ok,
                     "partition_total": part_tot,
                     "partition_conv_p95_s": percentile(part_times, 95.0),
@@ -4221,7 +4677,11 @@ class ResilienceSoakRunner:
             "schedule": self.schedule,
         }
         if self.scenario in ("r0b", "r6"):
-            summary["partition_convergence_note"] = PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
+            summary["partition_convergence_note"] = str(
+                self.metrics.get("partition_convergence_note") or SEALED_KV_PARTITION_NOTE
+            )
+            if isinstance(self.metrics.get("plain_signed_kv_observation"), dict):
+                summary["plain_signed_kv_observation"] = self.metrics["plain_signed_kv_observation"]
         (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (self.out_dir / "RESULT.md").write_text(render_result_md(summary), encoding="utf-8")
         if exit_override is not None:
