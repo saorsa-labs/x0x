@@ -259,6 +259,7 @@ def render_x0xd_config(
     relay_service_enabled: bool | None = None,
     peer_relay: dict[str, Any] | None = None,
     api_address: str = "127.0.0.1:12700",
+    history_enabled: bool = False,
 ) -> str:
     """Render an isolated x0xd TOML config exercising Phase 3 default-on traversal."""
     peers_toml = ", ".join(json.dumps(p) for p in bootstrap_peers)
@@ -276,7 +277,7 @@ def render_x0xd_config(
     lines.extend(
         [
             "[history]",
-            "enabled = false",
+            f"enabled = {'true' if history_enabled else 'false'}",
             "[update]",
             "enabled = false",
         ]

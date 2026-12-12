@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
+import tomllib
 import types
 import unittest
 from pathlib import Path
@@ -2021,6 +2023,876 @@ class TestDryRunEndToEnd(unittest.TestCase):
                 self.assertFalse(doc["stage4_remigration_supported"])
             if expected_scenario == "r6":
                 self.assertAlmostEqual(doc["total_duration_s"], (3600.0 + 6 * 7200.0) * 0.05, places=2)
+
+
+class TestR2HarnessFixes(unittest.TestCase):
+    def _make_runner(self, tmp: str, scenario: str = "r2") -> MOD.ResilienceSoakRunner:
+        out_dir = Path(tmp) / "out"
+        fake_bin = Path(tmp) / "fake-x0xd"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        args = MOD.build_arg_parser().parse_args(
+            [
+                "--scenario",
+                scenario,
+                "--binary",
+                str(fake_bin),
+                "--out",
+                str(out_dir),
+                "--duration-scale",
+                "0.001",
+                "--sample-interval-secs",
+                "60",
+            ]
+        )
+        return MOD.ResilienceSoakRunner(args)
+
+    def test_fail1_scenario_scoped_nat_hole_punch_allowlist(self) -> None:
+        sample = (
+            "2026-12-12T21:33:24.064890Z ERROR ant_quic::nat_traversal_api: "
+            "NAT traversal failed for peer PeerId([208, 154, 100, 77, 27, 156, 97, 235, "
+            "252, 24, 199, 186, 145, 171, 52, 231, 86, 108, 227, 84, 250, 3, 121, 151, "
+            "46, 98, 91, 33, 26, 122, 229, 51]) after 3 attempts"
+        )
+        norm = MOD.normalize_error_class(sample)
+        self.assertIn("PeerId([<N>,", norm)
+        self.assertTrue(norm.endswith("after <N> attempts"), msg=f"normalized truncated: {norm!r}")
+
+        al_r2 = MOD.load_error_allowlist(None, include_default=True, scenario="r2")
+        al_r6 = MOD.load_error_allowlist(None, include_default=True, scenario="r6")
+        al_r0b = MOD.load_error_allowlist(None, include_default=True, scenario="r0b")
+        al_none = MOD.load_error_allowlist(None, include_default=True, scenario=None)
+        al_disabled = MOD.load_error_allowlist(None, include_default=False, scenario="r2")
+
+        for label, al in (("r2", al_r2), ("r6", al_r6)):
+            self.assertTrue(any(p.search(sample) for _, p in al), msg=f"raw sample must match for {label}")
+            self.assertTrue(any(p.search(norm) for _, p in al), msg=f"normalized sample must match for {label}")
+
+        for label, al in (("r0b", al_r0b), ("none", al_none), ("disabled", al_disabled)):
+            self.assertFalse(any(p.search(sample) for _, p in al), msg=f"raw sample must NOT match for {label}")
+            self.assertFalse(any(p.search(norm) for _, p in al), msg=f"normalized sample must NOT match for {label}")
+
+        other_nat_errors = (
+            "2026-12-12T21:33:24Z ERROR ant_quic::nat_traversal_api: internal state machine panic",
+            "2026-12-12T21:33:24Z ERROR ant_quic::nat_traversal_api: NAT traversal failed for peer PeerId([1, 2]) after 3 attempts: unexpected panic",
+            "2026-12-12T21:33:24Z ERROR ant_quic::nat_traversal_api: NAT traversal failed for peer PeerId([bad]) after 3 attempts",
+            "2026-12-12T21:33:24Z ERROR ant_quic::nat_traversal_api: failed to allocate relay socket",
+        )
+        for bad_line in other_nat_errors:
+            bad_norm = MOD.normalize_error_class(bad_line)
+            for label, al in (("r2", al_r2), ("r6", al_r6)):
+                self.assertFalse(
+                    any(p.search(bad_line) or p.search(bad_norm) for _, p in al),
+                    msg=f"{label} allowlist must reject {bad_line!r}",
+                )
+
+        # Verify RESULT.md documents the scenario-scoped allowlist entry for r2/r6 only.
+        base_summary = {
+            "scenario": "r2",
+            "overall": "PASS",
+            "start_utc": "2026-12-12T00:00:00Z",
+            "end_utc": "2026-12-12T01:00:00Z",
+            "wall_clock_s": 3600.0,
+            "default_allowlist_enabled": True,
+            "checks": [],
+        }
+        self.assertIn("default:ant_quic_nat_hole_punch_exhausted", MOD.render_result_md(base_summary))
+        self.assertNotIn(
+            "default:ant_quic_nat_hole_punch_exhausted",
+            MOD.render_result_md({**base_summary, "scenario": "r0b"}),
+        )
+
+    def test_fail2_render_daemon_config_enables_history_for_r2_and_r6_not_r0b(self) -> None:
+        for sc, expected in (("r2", True), ("r2c", True), ("r6", True), ("r0b", False)):
+            cfg = MOD.render_daemon_config(
+                scenario=sc,
+                data_dir=Path(f"/var/tmp/x0x/{sc}/data"),
+                identity_dir=Path(f"/var/tmp/x0x/{sc}/id"),
+                bind_address="0.0.0.0:5483",
+                bootstrap_peers=["198.52.3.10:5483"],
+            )
+            parsed = tomllib.loads(cfg)
+            self.assertIs(parsed["history"]["enabled"], expected, msg=f"scenario={sc}")
+
+        # Explicit override still works.
+        cfg_override = MOD.render_daemon_config(
+            scenario="r0b",
+            data_dir=Path("/var/tmp/x0x/r0b/data"),
+            identity_dir=Path("/var/tmp/x0x/r0b/id"),
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=[],
+            history_enabled=True,
+        )
+        self.assertIs(tomllib.loads(cfg_override)["history"]["enabled"], True)
+
+    def test_fail2_wait_dm_v2_advert_checks_history_dm_diag_and_durable_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+
+            # Case 1: target reports [history] enabled=false -> fast fail.
+            sender = mock.MagicMock(name="peer_a")
+            sender.name = "peer_a"
+            target = mock.MagicMock(name="peer_b")
+            target.name = "peer_b"
+            target.agent_id = "bb" * 32
+            target.api_req_raw.return_value = (200, {"ok": True, "enabled": False})
+            with self.assertRaises(MOD.AssertionFailure) as ctx:
+                runner._wait_dm_v2_advert(sender, target, timeout_s=5.0, interval_s=0.01)
+            self.assertIn("enabled=false", str(ctx.exception))
+
+            # Case 2: /diagnostics/dm directly reports max_protocol_version >= 2.
+            target.api_req_raw.return_value = (200, {"ok": True, "enabled": True})
+            sender.dm_diag.return_value = {
+                "per_peer_digest": {
+                    "rows": [
+                        {
+                            "agent_id": target.agent_id,
+                            "capability_record_state": "retained",
+                            "base_advert": {"max_protocol_version": 2, "state": "fresh"},
+                        }
+                    ]
+                }
+            }
+            info = runner._wait_dm_v2_advert(sender, target, timeout_s=5.0, interval_s=0.01)
+            self.assertEqual(info["verified_via"], "dm_diag_max_protocol_version")
+
+            # Case 3: /diagnostics/dm has retained advert without max_protocol_version ->
+            # retries durable probe past 409 recipient_ack_semantics_unavailable until 200 ok.
+            sender.dm_diag.return_value = {
+                "per_peer_digest": {
+                    "rows": [
+                        {
+                            "agent_id": target.agent_id,
+                            "capability_record_state": "retained",
+                            "base_advert": {"digest_support": True, "state": "fresh"},
+                        }
+                    ]
+                }
+            }
+            probe_calls: list[dict[str, object]] = []
+
+            def fake_sender_req(method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                if method == "POST" and path == "/direct/send":
+                    assert body is not None
+                    probe_calls.append(dict(body))
+                    if len(probe_calls) == 1:
+                        return 409, {"ok": False, "error": "recipient_ack_semantics_unavailable"}
+                    return 200, {"ok": True, "path": "gossip_inbox"}
+                return 200, {"ok": True}
+
+            sender.api_req_raw.side_effect = fake_sender_req
+            info2 = runner._wait_dm_v2_advert(sender, target, timeout_s=5.0, interval_s=0.01)
+            self.assertEqual(info2["verified_via"], "durable_v2_probe")
+            self.assertEqual(len(probe_calls), 2)
+            self.assertTrue(probe_calls[0]["require_durable_app_ack"])
+            self.assertFalse(probe_calls[0]["prefer_raw_quic_if_connected"])
+
+    def test_fail2_cycle_b_window_outbox_enqueue_202_rel2_masque_and_receipt_recording(self) -> None:
+        self.assertGreaterEqual(MOD.CYCLE_B_OUTBOX_POLL_TIMEOUT_S, 90.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            lab = mock.MagicMock()
+            da = mock.MagicMock()
+            da.name = "peer_a"
+            da.agent_id = "aa" * 32
+            db = mock.MagicMock()
+            db.name = "peer_b"
+            db.agent_id = "bb" * 32
+            rel1 = mock.MagicMock()
+            rel1.name = "rel1"
+            rel1.offline = False
+            rel2 = mock.MagicMock()
+            rel2.name = "rel2"
+
+            # rel1 precondition sees bytes_forwarded jump from 100 -> 600.
+            rel1_bytes = iter([100, 600])
+            rel1.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel1_bytes)}})
+            # rel2 sees bytes_forwarded jump from 200 -> 1200 after failover.
+            rel2_bytes = iter([200, 1200])
+            rel2.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel2_bytes)}})
+
+            send_bodies: list[dict[str, object]] = []
+            probe_replies = iter(
+                [
+                    (200, {"ok": True, "path": "gossip_inbox"}),  # must NOT pass rel2 MASQUE check
+                    (200, {"ok": True, "path": "raw_quic_acked"}),
+                ]
+            )
+            receipt_replies = iter(
+                [
+                    (200, {"status": "queued"}),
+                    (200, {"status": "delivered"}),
+                ]
+            )
+
+            def da_req(method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                if method == "POST" and path == "/direct/send":
+                    assert body is not None
+                    send_bodies.append(dict(body))
+                    if "deliver_until_ms" in body:
+                        return 202, {"ok": True, "outcome": "queued", "logical_id": body["logical_id"]}
+                    payload = str(body.get("payload", ""))
+                    # Precondition probe vs Cycle B failover probe:
+                    if len(send_bodies) == 1:
+                        return 200, {"ok": True, "path": "raw_quic_acked"}
+                    return next(probe_replies)
+                if method == "GET" and path.startswith("/direct/receipts/"):
+                    return next(receipt_replies)
+                return 200, {"ok": True}
+
+            da.api_req_raw.side_effect = da_req
+            bg_blackout = threading.Event()
+            win = {"name": "cycle_b_01", "params": {"fault_mode": "nft_blackhole"}}
+            res = runner._run_r2_cycle_b_window(
+                lab,
+                win,
+                wan_a="198.52.4.10",
+                wan_b="198.52.5.10",
+                rel1_ip="198.52.3.10",
+                da=da,
+                db=db,
+                rel1=rel1,
+                rel2=rel2,
+                bg_blackout=bg_blackout,
+                failover_timeout_s=5.0,
+                outbox_poll_timeout_s=5.0,
+                outbox_poll_interval_s=0.01,
+            )
+            self.assertFalse(bg_blackout.is_set())
+            self.assertTrue(res["failover_ok"])
+            self.assertTrue(res["outbox_settled"])
+            self.assertEqual(res["rel2_bytes_delta"], 1000)
+            self.assertEqual(res["last_receipt_status"], "delivered")
+            self.assertEqual(res["probe_paths"], ["gossip_inbox", "raw_quic_acked"])
+            # Failover probes must send stop_fallback_on_raw_error=True.
+            failover_sends = [b for b in send_bodies[2:] if "deliver_until_ms" not in b]
+            self.assertEqual(len(failover_sends), 2)
+            self.assertTrue(all(b.get("stop_fallback_on_raw_error") is True for b in failover_sends))
+
+            events = [json.loads(ln) for ln in runner.events_jsonl.read_text(encoding="utf-8").splitlines() if ln]
+            fo_ev = next(ev for ev in events if ev["event"] == "cycle_b_failover")
+            self.assertEqual(fo_ev["outcome"], "PASS")
+            self.assertEqual(fo_ev["detail"]["path"], "raw_quic_acked")
+            self.assertEqual(fo_ev["detail"]["probe_paths"], ["gossip_inbox", "raw_quic_acked"])
+            self.assertEqual(fo_ev["detail"]["rel2_bytes_delta"], 1000)
+            self.assertEqual(fo_ev["detail"]["outbox_enqueue_http"], 202)
+            self.assertEqual(fo_ev["detail"]["outbox_enqueue_outcome"], "queued")
+            self.assertEqual(fo_ev["detail"]["last_receipt_status"], "delivered")
+
+    def test_fail2_cycle_b_window_rejects_zero_rel2_bytes_and_bad_enqueue_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            lab = mock.MagicMock()
+            da = mock.MagicMock()
+            da.name = "peer_a"
+            da.agent_id = "aa" * 32
+            db = mock.MagicMock()
+            db.name = "peer_b"
+            db.agent_id = "bb" * 32
+            rel1 = mock.MagicMock()
+            rel1.name = "rel1"
+            rel1.offline = False
+            rel2 = mock.MagicMock()
+            rel2.name = "rel2"
+
+            # Subcase A: probe succeeds raw_quic_acked, but rel2_bytes_delta == 0 -> FAIL.
+            rel1_bytes = iter([100, 600])
+            rel1.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel1_bytes)}})
+            rel2.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": 500}})
+
+            def da_req_zero(_method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                if path == "/direct/send" and body and "deliver_until_ms" in body:
+                    return 202, {"ok": True, "outcome": "queued"}
+                if path == "/direct/send":
+                    return 200, {"ok": True, "path": "raw_quic_acked"}
+                if path.startswith("/direct/receipts/"):
+                    return 200, {"status": "queued"}
+                return 200, {"ok": True}
+
+            da.api_req_raw.side_effect = da_req_zero
+            res_zero = runner._run_r2_cycle_b_window(
+                lab,
+                {"name": "cycle_b_02", "params": {"fault_mode": "nft_blackhole"}},
+                wan_a="198.52.4.10",
+                wan_b="198.52.5.10",
+                rel1_ip="198.52.3.10",
+                da=da,
+                db=db,
+                rel1=rel1,
+                rel2=rel2,
+                bg_blackout=threading.Event(),
+                failover_timeout_s=2.0,
+                outbox_poll_timeout_s=0.05,
+                outbox_poll_interval_s=0.01,
+            )
+            self.assertFalse(res_zero["failover_ok"])
+            self.assertEqual(res_zero["rel2_bytes_delta"], 0)
+            self.assertEqual(res_zero["last_receipt_status"], "queued")
+            self.assertFalse(res_zero["outbox_settled"])
+
+            # Subcase B: enqueue returns 409 instead of 202 queued -> FAIL, rel1 still restarted.
+            rel1_bytes2 = iter([100, 600])
+            rel1.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel1_bytes2)}})
+            da.api_req_raw.side_effect = lambda _m, p, b=None, **_k: (
+                (409, {"ok": False, "error": "recipient_ack_semantics_unavailable"})
+                if (p == "/direct/send" and b and "deliver_until_ms" in b)
+                else (200, {"ok": True, "path": "raw_quic_acked"})
+            )
+            bg_blackout = threading.Event()
+            with mock.patch.object(runner, "_safe_restart", return_value=(True, 1.2)) as mock_restart:
+                res_enq = runner._run_r2_cycle_b_window(
+                    lab,
+                    {"name": "cycle_b_03", "params": {"fault_mode": "sigkill"}},
+                    wan_a="198.52.4.10",
+                    wan_b="198.52.5.10",
+                    rel1_ip="198.52.3.10",
+                    da=da,
+                    db=db,
+                    rel1=rel1,
+                    rel2=rel2,
+                    bg_blackout=bg_blackout,
+                    failover_timeout_s=2.0,
+                    outbox_poll_timeout_s=0.05,
+                    outbox_poll_interval_s=0.01,
+                )
+            self.assertFalse(bg_blackout.is_set())
+            self.assertTrue(mock_restart.called)
+            self.assertFalse(res_enq["failover_ok"])
+            self.assertEqual(res_enq["last_receipt_status"], "enqueue_failed_http_409")
+
+    def test_fail3_send_dm_timed_options_and_dm_diag_agent_query(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            calls: list[tuple[str, str, dict[str, object] | None, float]] = []
+            sender = mock.MagicMock()
+            target = mock.MagicMock()
+            target.agent_id = "cc" * 32
+
+            def fake_req(method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                calls.append((method, path, dict(body) if body else None, timeout))
+                return 200, {"ok": True, "path": "relayed"}
+
+            sender.api_req_raw.side_effect = fake_req
+            ok1, _, p1 = runner._send_dm_timed(sender, target, "m1", ack_ms=4000)
+            self.assertTrue(ok1)
+            self.assertEqual(p1, "relayed")
+            self.assertNotIn("stop_fallback_on_raw_error", calls[0][2] or {})
+            self.assertEqual(calls[0][3], 12.0)
+
+            x7_budget = MOD.NAT.x7_send_dm_budget(4000)
+            self.assertGreaterEqual(x7_budget, 65.0)
+            ok2, _, p2 = runner._send_dm_timed(
+                sender,
+                target,
+                "m2",
+                ack_ms=4000,
+                stop_fallback_on_raw_error=True,
+                timeout_s=x7_budget,
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(p2, "relayed")
+            assert calls[1][2] is not None
+            self.assertIs(calls[1][2]["stop_fallback_on_raw_error"], True)
+            self.assertGreaterEqual(calls[1][3], 65.0)
+
+            # Verify ResilienceDaemon.dm_diag passes ?agent=... for NAT._wait_dm_capability_retained.
+            d = object.__new__(MOD.ResilienceDaemon)
+            d.api_req_raw = mock.MagicMock(return_value=(200, {"ok": True}))  # type: ignore[method-assign]
+            d.dm_diag("deadbeef")
+            d.api_req_raw.assert_called_once_with("GET", "/diagnostics/dm?agent=deadbeef", timeout=10.0)
+
+    def test_fail3_cycle_c_x7_setup_send_body_paths_and_log_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            # Keep 2 Cycle C windows with 0s hold so the test runs instantaneously.
+            runner.schedule["windows"] = [
+                {"name": "cycle_c_01", "kind": "r2_cycle_c", "duration_s": 0.0, "params": {}},
+                {"name": "cycle_c_02", "kind": "r2_cycle_c", "duration_s": 0.0, "params": {}},
+            ]
+            started_cfgs: dict[str, dict[str, object]] = {}
+            send_calls: list[tuple[dict[str, object], float]] = []
+            policy_calls: list[object] = []
+            events_order: list[str] = []
+
+            class FakeCycleCDaemon:
+                def __init__(self, name: str, agent_id: str, machine_id: str, log_path: Path) -> None:
+                    self.name = name
+                    self.agent_id = agent_id
+                    self.machine_id = machine_id
+                    self.log_path = log_path
+                    self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.log_path.write_text(f"2026-12-12T22:00:00Z INFO {name}: cycle c evidence line\n", encoding="utf-8")
+
+                def wait_ready(self) -> None:
+                    events_order.append(f"wait_ready:{self.name}")
+
+                def diag(self) -> dict[str, object]:
+                    return {
+                        "per_peer_transport": [
+                            {"peer_id": "11" * 32, "connected": True, "generation": 1},
+                            {"peer_id": "22" * 32, "connected": True, "generation": 1},
+                        ]
+                    }
+
+                def read_new_log_lines(self) -> list[str]:
+                    return []
+
+                def api_req_raw(self, method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                    if method == "POST" and path == "/direct/send":
+                        assert body is not None
+                        send_calls.append((dict(body), timeout))
+                        return next(reply_iter)
+                    return 200, {"ok": True}
+
+            # Window 1: 2 direct failures -> relayed; then direct recovers with raw_quic_acked -> PASS.
+            # Window 2: 5x gossip_inbox (must NOT count as relayed) -> then direct returns gossip_inbox (must NOT count as direct) -> FAIL.
+            reply_iter = iter(
+                [
+                    (504, {"ok": False, "error": "timeout"}),
+                    (504, {"ok": False, "error": "timeout"}),
+                    (200, {"ok": True, "path": "relayed"}),
+                    (200, {"ok": True, "path": "raw_quic_acked"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                    (200, {"ok": True, "path": "gossip_inbox"}),
+                ]
+            )
+
+            created_daemons: list[FakeCycleCDaemon] = []
+
+            class FakeCycleCLab:
+                def __init__(self, scenario: str, binary: Path, out_dir: Path, **_kw: object) -> None:
+                    self.scenario = scenario
+                    self.out_dir = out_dir
+                    self.namespaces: dict[str, object] = {}
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: list[FakeCycleCDaemon] = []
+
+                def __enter__(self) -> FakeCycleCLab:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def add_ns(self, name: str) -> str:
+                    return f"ns_{name}"
+
+                def enable_forwarding(self, *_a: object, **_k: object) -> None:
+                    return None
+
+                def add_wan_host(self, _wan: str, name: str, _oct: int) -> tuple[str, str, None]:
+                    return f"ns_{name}", "198.52.8.10", None
+
+                def add_nat_peer_slot(self, _wan: str, name: str, *_a: object, **_k: object) -> tuple[str, str, str, None]:
+                    ip = "198.52.4.10" if name == "ca" else "198.52.5.10"
+                    return f"r_{name}", f"ns_{name}", ip, None
+
+                def set_bridge_policy(self, **kw: object) -> None:
+                    policy_calls.append(kw)
+                    events_order.append(f"policy:{'block' if kw.get('direct_block_pair') else 'clear'}")
+
+                def start_resilience_daemon(self, name: str, _role: str, _ns: str, **kw: object) -> FakeCycleCDaemon:
+                    started_cfgs[name] = dict(kw)
+                    events_order.append(f"start:{name}:wait_ready={kw.get('wait_ready', True)}")
+                    ids = {
+                        "charlie": ("00" * 32, "00" * 32),
+                        "pr_a": ("aa" * 32, "11" * 32),
+                        "pr_b": ("bb" * 32, "22" * 32),
+                    }
+                    aid, mid = ids[name]
+                    d = FakeCycleCDaemon(name, aid, mid, self.out_dir / "logs" / f"{name}.log")
+                    self.daemons.append(d)
+                    created_daemons.append(d)
+                    return d
+
+            cap_waits: list[tuple[str, str]] = []
+            discover_waits: list[tuple[str, str]] = []
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeCycleCLab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(runner, "sample_telemetry"),
+                mock.patch.object(
+                    MOD.NAT,
+                    "_wait_gossip_discover",
+                    side_effect=lambda s, t, **_k: discover_waits.append((s.name, t.name)),
+                ),
+                mock.patch.object(
+                    MOD.NAT,
+                    "_wait_dm_capability_retained",
+                    side_effect=lambda s, t, **_k: cap_waits.append((s.name, t.name)),
+                ),
+            ):
+                status, detail = runner._run_r2_cycle_c()
+
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(detail, "1/2 PeerRelay 0x11 cycles ok")
+
+            # Verify fail_window_ms in charlie and pr_a/pr_b configs.
+            for node_name in ("charlie", "pr_a", "pr_b"):
+                pr_cfg = started_cfgs[node_name]["peer_relay"]
+                assert isinstance(pr_cfg, dict)
+                self.assertEqual(pr_cfg["fail_window_ms"], MOD.NAT.X7_PEER_RELAY_FAIL_WINDOW_MS)
+
+            # Verify direct block precedes pr_a/pr_b boot and X7 readiness waits ran.
+            self.assertLess(events_order.index("policy:block"), events_order.index("start:pr_a:wait_ready=False"))
+            self.assertEqual(cap_waits, [("pr_a", "pr_b")])
+            self.assertIn(("pr_a", "charlie"), discover_waits)
+            self.assertIn(("charlie", "pr_b"), discover_waits)
+
+            # Every Cycle C send must pass stop_fallback_on_raw_error=True and >= 65s HTTP budget.
+            self.assertEqual(len(send_calls), 10)
+            for body, timeout in send_calls:
+                self.assertIs(body.get("stop_fallback_on_raw_error"), True)
+                self.assertGreaterEqual(timeout, 65.0)
+
+            # Verify event details record per-attempt paths and reject gossip_inbox for both relayed and direct.
+            events = [json.loads(ln) for ln in runner.events_jsonl.read_text(encoding="utf-8").splitlines() if ln]
+            cc_events = [ev for ev in events if ev["event"] == "cycle_c"]
+            self.assertEqual(len(cc_events), 2)
+            self.assertEqual(cc_events[0]["outcome"], "PASS")
+            self.assertTrue(cc_events[0]["detail"]["relayed"])
+            self.assertTrue(cc_events[0]["detail"]["direct"])
+            self.assertEqual(cc_events[0]["detail"]["relayed_paths"], ["timeout", "timeout", "relayed"])
+            self.assertEqual(cc_events[0]["detail"]["direct_path"], "raw_quic_acked")
+            self.assertEqual(cc_events[1]["outcome"], "FAIL")
+            self.assertFalse(cc_events[1]["detail"]["relayed"])
+            self.assertFalse(cc_events[1]["detail"]["direct"])
+            self.assertEqual(cc_events[1]["detail"]["relayed_paths"], ["gossip_inbox"] * 5)
+            self.assertEqual(cc_events[1]["detail"]["direct_path"], "gossip_inbox")
+
+            # Verify Cycle C logs were rotated into log_archives/ AND NOT truncated in logs/.
+            archives = sorted((runner.out_dir / "log_archives").glob("*.log.gz"))
+            self.assertEqual(len(archives), 3)
+            for d in created_daemons:
+                self.assertGreater(d.log_path.stat().st_size, 0, msg=f"{d.log_path} must not be truncated")
+            md = MOD.render_result_md(
+                {
+                    "scenario": "r2",
+                    "overall": "PASS",
+                    "start_utc": "2026-12-12T00:00:00Z",
+                    "end_utc": "2026-12-12T02:00:00Z",
+                    "wall_clock_s": 7200.0,
+                    "log_archives_dir": str(runner.rotator.archive_dir),
+                    "log_archives_files": [p.name for p in archives],
+                    "checks": [],
+                }
+            )
+            self.assertIn("log_archives", md)
+            self.assertIn(str(runner.rotator.archive_dir), md)
+
+    def test_raw_only_failover_probes_pass_x6_stage5_dm_timeout(self) -> None:
+        min_timeout = MOD.NAT.X6_STAGE5_DM_TIMEOUT_S
+        self.assertGreaterEqual(min_timeout, 20.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) _verify_rel1_relay_precondition + _run_r2_cycle_b_window.
+            runner_r2 = self._make_runner(tmp, "r2")
+            lab = mock.MagicMock()
+            da = mock.MagicMock()
+            da.name = "peer_a"
+            da.agent_id = "aa" * 32
+            db = mock.MagicMock()
+            db.name = "peer_b"
+            db.agent_id = "bb" * 32
+            rel1 = mock.MagicMock()
+            rel1.name = "rel1"
+            rel1.offline = False
+            rel2 = mock.MagicMock()
+            rel2.name = "rel2"
+
+            rel1_bytes = iter([100, 700])
+            rel1.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel1_bytes)}})
+            rel2_bytes = iter([200, 900])
+            rel2.api_req_raw.side_effect = lambda *_a, **_k: (200, {"relay": {"bytes_forwarded": next(rel2_bytes)}})
+
+            r2_raw_probe_timeouts: list[float] = []
+
+            def da_req(method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0):
+                if method == "POST" and path == "/direct/send":
+                    assert body is not None
+                    if "deliver_until_ms" in body:
+                        return 202, {"ok": True, "outcome": "queued", "logical_id": body["logical_id"]}
+                    self.assertIs(body.get("stop_fallback_on_raw_error"), True)
+                    r2_raw_probe_timeouts.append(timeout)
+                    return 200, {"ok": True, "path": "raw_quic_acked"}
+                if method == "GET" and path.startswith("/direct/receipts/"):
+                    return 200, {"status": "delivered"}
+                return 200, {"ok": True}
+
+            da.api_req_raw.side_effect = da_req
+            res = runner_r2._run_r2_cycle_b_window(
+                lab,
+                {"name": "cycle_b_01", "params": {"fault_mode": "nft_blackhole"}},
+                wan_a="198.52.4.10",
+                wan_b="198.52.5.10",
+                rel1_ip="198.52.3.10",
+                da=da,
+                db=db,
+                rel1=rel1,
+                rel2=rel2,
+                bg_blackout=threading.Event(),
+                failover_timeout_s=5.0,
+                outbox_poll_timeout_s=5.0,
+                outbox_poll_interval_s=0.01,
+            )
+            self.assertTrue(res["failover_ok"])
+            # 1 precondition probe + 1 failover probe.
+            self.assertEqual(len(r2_raw_probe_timeouts), 2)
+            for t in r2_raw_probe_timeouts:
+                self.assertGreaterEqual(t, min_timeout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2) R6 r6_rel1_sigkill precondition + failover probes.
+            root = Path(tmp)
+            fake_bin = root / "x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            args = MOD.build_arg_parser().parse_args(
+                ["r6", "--binary", str(fake_bin), "--out", str(root / "out"), "--nodes", "6", "--cycles", "1"]
+            )
+            args.scenario = "r6"
+            runner_r6 = MOD.ResilienceSoakRunner(args)
+            runner_r6.schedule["windows"] = [
+                {
+                    "index": 0,
+                    "name": "c01_rel1_sigkill",
+                    "kind": "r6_rel1_sigkill",
+                    "cycle": 1,
+                    "start_s": 0.0,
+                    "end_s": 0.0,
+                    "duration_s": 0.0,
+                    "params": {"restart_after_s": 0.0},
+                },
+            ]
+
+            r6_raw_probe_timeouts: list[float] = []
+            rel1_bytes_r6 = iter([100, 600])
+
+            class FakeR6Lab:
+                def __init__(self, *_a: object, **_kw: object) -> None:
+                    self.namespaces: list[str] = []
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: dict[str, object] = {}
+
+                def __enter__(self) -> FakeR6Lab:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def build_two_segment_wan(self, mtu: int = 1500) -> dict[str, str]:
+                    return {"wan_west": "wan_w", "wan_bridge": "wan_br", "wan_east": "wan_e"}
+
+                def add_wan_host(
+                    self, _w: str, name: str, octet: int, enable_v6: bool = False, **_kw: object
+                ) -> tuple[str, str, str | None]:
+                    ns = f"ns_{name}"
+                    self.namespaces.append(ns)
+                    return ns, f"198.52.10.{octet}", ("3fff:100::10" if enable_v6 else None)
+
+                def set_netem_impaired(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_mtu(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_policy(self, **_kw: object) -> None:
+                    return None
+
+                def start_resilience_daemon(
+                    self, name: str, role: str, ns: str, *, segment: str = "west", sentinel: bool = False, **_kw: object
+                ) -> object:
+                    def api_fn(
+                        method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0
+                    ) -> tuple[int, dict[str, object]]:
+                        if name == "rel1" and method == "GET" and path == "/diagnostics/connectivity":
+                            return 200, {"relay": {"bytes_forwarded": next(rel1_bytes_r6, 600)}}
+                        if name == "seed_w" and method == "POST" and path == "/direct/send":
+                            assert body is not None
+                            if body.get("stop_fallback_on_raw_error") is True:
+                                r6_raw_probe_timeouts.append(timeout)
+                            return 200, {"ok": True, "path": "raw_quic_acked"}
+                        return 200, {"ok": True}
+
+                    node = TestKvStoreHardeningAndEvidence._make_node(name, f"ag_{name}", api_fn)
+                    node.role = role
+                    node.ns = ns
+                    node.segment = segment
+                    node.sentinel = sentinel
+                    node.kill_sigkill = mock.MagicMock()
+                    self.daemons[name] = node
+                    return node
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeR6Lab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(runner_r6, "sample_telemetry"),
+                mock.patch.object(runner_r6, "_setup_dual_kv_stores", return_value=["kv_w", "kv_e"]),
+                mock.patch.object(runner_r6, "_setup_plain_signed_obs_stores", return_value=(["obs_w", "obs_e"], None)),
+                mock.patch.object(runner_r6, "_safe_restart", return_value=(True, 1.0)),
+                mock.patch.object(runner_r6, "_archive_lab_logs_preserve_active"),
+            ):
+                runner_r6._run_r6()
+
+            self.assertEqual(len(r6_raw_probe_timeouts), 2)
+            for t in r6_raw_probe_timeouts:
+                self.assertGreaterEqual(t, min_timeout)
+            self.assertEqual(runner_r6.metrics["rel1_kill_passed"], 1)
+            self.assertEqual(runner_r6.metrics["rel1_kill_total"], 1)
+
+    def test_cycle_c_setup_assertion_failure_returns_fail_archives_logs_and_preserves_r2_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(tmp, "r2")
+            runner.schedule["windows"] = [
+                {"name": "cycle_c_01", "kind": "r2_cycle_c", "duration_s": 0.0, "params": {}},
+            ]
+            created_daemons: list[object] = []
+
+            class FakeCycleCSetupFailDaemon:
+                def __init__(self, name: str, agent_id: str, machine_id: str, log_path: Path) -> None:
+                    self.name = name
+                    self.agent_id = agent_id
+                    self.machine_id = machine_id
+                    self.log_path = log_path
+                    self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                    self.log_path.write_text(f"2026-12-12T22:00:00Z INFO {name}: setup log line\n", encoding="utf-8")
+
+                def wait_ready(self) -> None:
+                    return None
+
+                def diag(self) -> dict[str, object]:
+                    return {
+                        "per_peer_transport": [
+                            {"peer_id": "11" * 32, "connected": True, "generation": 1},
+                            {"peer_id": "22" * 32, "connected": True, "generation": 1},
+                        ]
+                    }
+
+                def read_new_log_lines(self) -> list[str]:
+                    return []
+
+            class FakeCycleCSetupFailLab:
+                def __init__(self, scenario: str, binary: Path, out_dir: Path, **_kw: object) -> None:
+                    self.scenario = scenario
+                    self.out_dir = out_dir
+                    self.namespaces: dict[str, object] = {}
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: list[FakeCycleCSetupFailDaemon] = []
+
+                def __enter__(self) -> FakeCycleCSetupFailLab:
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def add_ns(self, name: str) -> str:
+                    return f"ns_{name}"
+
+                def enable_forwarding(self, *_a: object, **_k: object) -> None:
+                    return None
+
+                def add_wan_host(self, _wan: str, name: str, _oct: int) -> tuple[str, str, None]:
+                    return f"ns_{name}", "198.52.8.10", None
+
+                def add_nat_peer_slot(self, _wan: str, name: str, *_a: object, **_k: object) -> tuple[str, str, str, None]:
+                    ip = "198.52.4.10" if name == "ca" else "198.52.5.10"
+                    return f"r_{name}", f"ns_{name}", ip, None
+
+                def set_bridge_policy(self, **_kw: object) -> None:
+                    return None
+
+                def start_resilience_daemon(self, name: str, _role: str, _ns: str, **_kw: object) -> FakeCycleCSetupFailDaemon:
+                    ids = {
+                        "charlie": ("00" * 32, "00" * 32),
+                        "pr_a": ("aa" * 32, "11" * 32),
+                        "pr_b": ("bb" * 32, "22" * 32),
+                    }
+                    aid, mid = ids[name]
+                    d = FakeCycleCSetupFailDaemon(name, aid, mid, self.out_dir / "logs" / f"{name}.log")
+                    self.daemons.append(d)
+                    created_daemons.append(d)
+                    return d
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeCycleCSetupFailLab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(MOD.NAT, "_wait_gossip_discover"),
+                mock.patch.object(
+                    MOD.NAT,
+                    "_wait_dm_capability_retained",
+                    side_effect=MOD.AssertionFailure(
+                        "dm capability advert timed out Authorization: Bearer secret-cycle-c-tok"
+                    ),
+                ),
+            ):
+                status, detail = runner._run_r2_cycle_c()
+
+            self.assertEqual(status, "FAIL")
+            self.assertEqual(
+                detail,
+                "setup failed: dm capability advert timed out Authorization: Bearer <REDACTED>",
+            )
+            self.assertNotIn("secret-cycle-c-tok", detail)
+
+            events = [json.loads(ln) for ln in runner.events_jsonl.read_text(encoding="utf-8").splitlines() if ln]
+            setup_evs = [ev for ev in events if ev["event"] == "cycle_c_setup"]
+            self.assertEqual(len(setup_evs), 1)
+            self.assertEqual(setup_evs[0]["phase"], "r2_cycle_c")
+            self.assertEqual(setup_evs[0]["target"], "peer_relay")
+            self.assertEqual(setup_evs[0]["outcome"], "FAIL")
+            self.assertIn("Authorization: Bearer <REDACTED>", str(setup_evs[0]["detail"]))
+            self.assertNotIn("secret-cycle-c-tok", str(setup_evs[0]["detail"]))
+
+            # Logs are still archived without truncating active log files.
+            archives = sorted((runner.out_dir / "log_archives").glob("*.log.gz"))
+            self.assertEqual(len(archives), 3)
+            for d in created_daemons:
+                self.assertGreater(d.log_path.stat().st_size, 0)
+
+            # Verify R2 gates preserve Cycle A/B PASS while failing only r2_cycle_c (not INFRA_ERROR).
+            r2_metrics = {
+                "isolation_verified": True,
+                "unexpected_exits": 0,
+                "panic_lines": 0,
+                "sqlite_errors": 0,
+                "agent_id_drifts": 0,
+                "unallowlisted_error_classes": 0,
+                "cycle_a_passed": 6,
+                "cycle_a_total": 6,
+                "cycle_a_product_failures": 0,
+                "cycle_a_generation_preserved": True,
+                "cycle_a_failover_p95_s": 1.2,
+                "cycle_a_stage4_status": "SKIP",
+                "cycle_a_stage4_detail": MOD.STAGE4_SKIP_REASON,
+                "cycle_b_passed": 6,
+                "cycle_b_total": 6,
+                "cycle_b_failover_max_s": 12.0,
+                "cycle_b_dm_pct": 100.0,
+                "cycle_b_outbox_pct": 100.0,
+                "cycle_c_status": status,
+                "cycle_c_detail": detail,
+                "max_rss_mb": 120.0,
+                "rss_slope_mb_per_h": 0.5,
+            }
+            checks, overall = MOD.evaluate_gates("r2", r2_metrics)
+            self.assertEqual(overall, "FAIL")
+            by_id = {c["id"]: c for c in checks}
+            self.assertEqual(by_id["r2_cycle_a"]["status"], "PASS")
+            self.assertEqual(by_id["r2_cycle_b"]["status"], "PASS")
+            self.assertEqual(by_id["r2_cycle_c"]["status"], "FAIL")
+            self.assertEqual(by_id["r2_cycle_c"]["observed"], detail)
+
+            # InfraError (e.g. isolation violation) in Cycle C setup must still propagate.
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeCycleCSetupFailLab),
+                mock.patch.object(MOD, "verify_lab_isolation", side_effect=MOD.InfraError("isolation leaked")),
+            ):
+                with self.assertRaises(MOD.InfraError):
+                    runner._run_r2_cycle_c()
 
 
 if __name__ == "__main__":
