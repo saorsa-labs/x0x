@@ -478,8 +478,9 @@ def validate_harness_report(
                     f"auto_promoted={auto_promoted_end!r}"
                 )
         elif role == "leaf":
-            tolerate_missing_d5 = (not require_auto_promote) or _is_v062_or_older(
-                entry.get("version")
+            ver = entry.get("version")
+            tolerate_missing_d5 = _is_v062_or_older(ver) or (
+                not require_auto_promote and not ver
             )
             reason_bad = (
                 reason_end is not None and reason_end != "default_leaf"

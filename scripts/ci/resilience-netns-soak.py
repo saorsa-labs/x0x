@@ -14,11 +14,21 @@ Scenarios (``--scenario`` or positional subcommand):
   - ``r6``:  Combined chaos endurance (default 1 h warm-up + 6 x 2 h chaos cycles = 13 h,
              16 nodes across 22 netns, every 3rd cycle asymmetric partition, silent PMTU blackhole,
              rolling SIGKILL/SIGTERM churn + ephemerals, trailing-4h anon RSS slope grading).
+
+Defaults & Operational Notes:
+  - ``--out`` defaults to ``/var/tmp/x0x-resilience`` (ext4, never tmpfs ``/tmp``).
+  - ``--cargo-lock`` optionally points to the ``Cargo.lock`` of the binary under test;
+    when omitted and ``--binary`` is supplied, ``ant-quic`` is probed from the binary
+    rather than assuming the checkout's ``Cargo.lock``.
+  - A narrow default ERROR allowlist (``DEFAULT_ERROR_ALLOWLIST``) is enabled for known
+    SIGTERM/SIGKILL churn teardown lines (disable with ``--no-default-allowlist`` or
+    extend with ``--allowlist <file>``).
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import csv
 import datetime as dt
@@ -40,6 +50,7 @@ import threading
 import time
 import tomllib
 import urllib.parse
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -61,6 +72,7 @@ NAT = load_nat_matrix_module()
 InfraError = NAT.InfraError
 AssertionFailure = NAT.AssertionFailure
 
+DEFAULT_OUT_DIR = Path("/var/tmp/x0x-resilience")
 DEFAULT_DATA_ROOT = Path("/var/tmp/x0x-resilience")
 DEFAULT_CARGO_LOCK = Path(__file__).resolve().parents[2] / "Cargo.lock"
 DEFAULT_LOG_CAP_BYTES = 5 * 1024 * 1024 * 1024  # 5 GiB
@@ -70,6 +82,27 @@ STAGE4_SKIP_REASON = (
     "ant-quic < 0.37.4, relay->direct re-arm after 0x50C7 rollback not implemented (ant-quic issue)"
 )
 NETWORK_ID_PREFIX = "x0x.resilience."
+EXTERNAL_PROBE_IP = "65.21.157.229"
+
+# Shipped default ERROR allowlist for expected SIGTERM/SIGKILL churn teardown lines.
+# Kept narrow so genuine runtime errors during load still fail log_cleanliness.
+DEFAULT_ERROR_ALLOWLIST: tuple[tuple[str, str, str], ...] = (
+    (
+        "default:ant_quic_nat_teardown",
+        r"ant_quic::nat_traversal_api.*(?:shutdown|closed|closing|cancelled|canceled|stopped|endpoint)",
+        "Known ant-quic NAT traversal teardown ERROR emitted during SIGTERM stop (PLAN.md §2, 0.63.0 L1)",
+    ),
+    (
+        "default:daemon_sigterm_drain",
+        r"(?:graceful shutdown|shutting down|shutdown signal).*(?:channel closed|broken pipe|connection reset|endpoint closed)",
+        "Expected daemon shutdown-drain teardown line during intentional SIGTERM churn",
+    ),
+    (
+        "default:quic_transport_shutdown",
+        r"(?:quinn_proto|ant_quic::(?:connection|endpoint)).*(?:LocallyClosed|ApplicationClosed|ConnectionLost).*shutdown",
+        "Expected QUIC endpoint/connection close ERROR during intentional SIGTERM churn",
+    ),
+)
 
 LAB_V4_NETS = (
     ipaddress.ip_network("198.52.0.0/16"),
@@ -141,14 +174,24 @@ def resolve_ant_quic_from_cargo_lock(cargo_lock: Path | None) -> str | None:
 
 def detect_ant_quic_version(
     *,
-    cargo_lock: Path | None = DEFAULT_CARGO_LOCK,
+    cargo_lock: Path | None = None,
     binary: Path | None = None,
     diag: dict[str, Any] | None = None,
+    fallback_cargo_lock: Path | None = DEFAULT_CARGO_LOCK,
 ) -> tuple[str | None, str]:
-    """Detect ant-quic version from Cargo.lock, diagnostics, or binary --version."""
-    ver = resolve_ant_quic_from_cargo_lock(cargo_lock)
-    if ver:
-        return ver, f"cargo_lock:{cargo_lock}"
+    """Detect ant-quic version for the binary under test.
+
+    Priority:
+      1. Explicit ``cargo_lock`` (``--cargo-lock`` for the binary under test).
+      2. Live diagnostics dict (``ant_quic_version`` / ``transport_version``).
+      3. ``binary --version`` output when ``--binary`` is supplied.
+      4. Checkout ``fallback_cargo_lock`` ONLY when neither ``--cargo-lock`` nor
+         ``--binary`` was supplied (e.g. ``--dry-run`` against the current checkout).
+    """
+    if cargo_lock is not None:
+        ver = resolve_ant_quic_from_cargo_lock(cargo_lock)
+        if ver:
+            return ver, f"cargo_lock:{cargo_lock}"
     if isinstance(diag, dict):
         for key in ("ant_quic_version", "transport_version"):
             val = diag.get(key)
@@ -164,6 +207,11 @@ def detect_ant_quic_version(
                 return m.group(1), "binary_version"
         except (OSError, subprocess.SubprocessError):
             pass
+        return None, "binary_version_unavailable (pass --cargo-lock)"
+    if cargo_lock is None and binary is None and fallback_cargo_lock is not None:
+        ver = resolve_ant_quic_from_cargo_lock(fallback_cargo_lock)
+        if ver:
+            return ver, f"cargo_lock:{fallback_cargo_lock}"
     return None, "unknown"
 
 
@@ -243,17 +291,30 @@ def normalize_error_class(line: str) -> str:
     return clean[:240]
 
 
-def load_error_allowlist(path: Path | None) -> list[tuple[str, re.Pattern[str]]]:
-    if path is None or not path.is_file():
-        return []
+def redact_bearer_tokens(text: str) -> str:
+    return re.sub(
+        r"(Authorization:\s*Bearer\s+)[^\s'\"\\]+",
+        r"\1<REDACTED>",
+        text,
+        flags=re.IGNORECASE,
+    )
+
+
+def load_error_allowlist(
+    path: Path | None, *, include_default: bool = True
+) -> list[tuple[str, re.Pattern[str]]]:
     out: list[tuple[str, re.Pattern[str]]] = []
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        pat_str = line.split("  #", 1)[0].strip()
-        if pat_str:
-            out.append((line, re.compile(pat_str)))
+    if include_default:
+        for label, pat_str, _desc in DEFAULT_ERROR_ALLOWLIST:
+            out.append((label, re.compile(pat_str, re.IGNORECASE)))
+    if path is not None and path.is_file():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            pat_str = line.split("  #", 1)[0].strip()
+            if pat_str:
+                out.append((line, re.compile(pat_str)))
     return out
 
 
@@ -351,6 +412,51 @@ def render_daemon_config(
     return "\n".join(lines) + "\n"
 
 
+def audit_host_links(
+    host_links: list[dict[str, Any]], lab_namespaces: set[str]
+) -> list[str]:
+    """Fail-closed check on host interfaces: no host link may peer into any lab netns."""
+    violations: list[str] = []
+    for link in host_links:
+        ifname = str(link.get("ifname", ""))
+        peer_ns = link.get("link_netns")
+        if isinstance(peer_ns, str) and peer_ns in lab_namespaces:
+            violations.append(
+                f"host interface {ifname} peers into lab namespace {peer_ns!r}"
+            )
+    return violations
+
+
+def audit_external_route_probe(
+    ns_name: str,
+    probe_ip: str,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    *,
+    is_wan_core: bool = False,
+) -> list[str]:
+    """Audit active `ip route get <external_ip>` output for a lab namespace.
+
+    WAN cores have no default route so `ip route get` MUST return non-zero (unreachable).
+    Leaf/router namespaces either return non-zero or resolve strictly via a lab gateway
+    whose upstream WAN core is proven unreachable.
+    """
+    if returncode != 0:
+        return []
+    summary = (stdout or stderr).strip().splitlines()[0] if (stdout or stderr).strip() else ""
+    if is_wan_core:
+        return [
+            f"{ns_name}: WAN core resolved route to external IP {probe_ip}: {summary}"
+        ]
+    via_match = re.search(r"\bvia\s+(\S+)", stdout)
+    if not via_match or not _ip_in_lab(via_match.group(1)):
+        return [
+            f"{ns_name}: external IP {probe_ip} resolved outside lab gateway: {summary}"
+        ]
+    return []
+
+
 def audit_namespace_isolation(
     ns_name: str,
     routes_v4: list[dict[str, Any]],
@@ -359,8 +465,9 @@ def audit_namespace_isolation(
     *,
     is_wan_core: bool = False,
     host_ifindices: set[int] | None = None,
+    lab_namespaces: set[str] | None = None,
 ) -> list[str]:
-    """Pure isolation checker for a lab namespace's routes and links."""
+    """Pure fail-closed isolation checker for a lab namespace's routes and links."""
     violations: list[str] = []
     for family, rows in (("v4", routes_v4), ("v6", routes_v6)):
         for row in rows:
@@ -385,9 +492,24 @@ def audit_namespace_isolation(
         ifname = str(link.get("ifname", ""))
         if ifname == "lo":
             continue
+        link_netns = link.get("link_netns")
         link_netnsid = link.get("link_netnsid")
         peer_idx = link.get("link_index")
-        if link_netnsid == 0 and (not host_ids or peer_idx in host_ids):
+        linkinfo = link.get("linkinfo")
+        info_kind = linkinfo.get("info_kind") if isinstance(linkinfo, dict) else None
+        is_veth = (
+            info_kind == "veth"
+            or "link_index" in link
+            or "link_netns" in link
+            or "link_netnsid" in link
+        )
+        if lab_namespaces is not None:
+            if is_veth and (not isinstance(link_netns, str) or link_netns not in lab_namespaces):
+                violations.append(
+                    f"{ns_name}: interface {ifname} peer netns {link_netns!r} not in lab namespaces "
+                    f"(fail-closed host-veth check; link_netnsid={link_netnsid}, link_index={peer_idx})"
+                )
+        elif link_netnsid == 0 and (not host_ids or peer_idx in host_ids):
             violations.append(
                 f"{ns_name}: interface {ifname} peers into host netns (link_netnsid=0, link_index={peer_idx})"
             )
@@ -395,18 +517,28 @@ def audit_namespace_isolation(
 
 
 def verify_lab_isolation(
-    namespaces: list[str], *, wan_core_namespaces: set[str] | None = None
+    namespaces: list[str],
+    *,
+    wan_core_namespaces: set[str] | None = None,
+    all_lab_namespaces: set[str] | None = None,
 ) -> None:
     """Run live pre-flight isolation checks across every lab namespace; raise InfraError on leak."""
     wan_cores = wan_core_namespaces or set()
+    lab_ns_set = set(all_lab_namespaces) if all_lab_namespaces is not None else set(namespaces)
     host_links_raw = NAT.run_cmd(["ip", "-j", "link", "show"]).stdout
+    host_links = json.loads(host_links_raw or "[]")
     host_ifindices = {
-        int(row["ifindex"]) for row in json.loads(host_links_raw or "[]") if "ifindex" in row
+        int(row["ifindex"]) for row in host_links if isinstance(row, dict) and "ifindex" in row
     }
-    violations: list[str] = []
+    violations: list[str] = audit_host_links(host_links, lab_ns_set)
     for ns_name in namespaces:
-        v4 = json.loads(NAT.netns_exec(ns_name, ["ip", "-4", "-j", "route", "show", "table", "all"]).stdout or "[]")
-        v6 = json.loads(NAT.netns_exec(ns_name, ["ip", "-6", "-j", "route", "show", "table", "all"]).stdout or "[]")
+        is_wan_core = ns_name in wan_cores
+        v4 = json.loads(
+            NAT.netns_exec(ns_name, ["ip", "-4", "-j", "route", "show", "table", "all"]).stdout or "[]"
+        )
+        v6 = json.loads(
+            NAT.netns_exec(ns_name, ["ip", "-6", "-j", "route", "show", "table", "all"]).stdout or "[]"
+        )
         links = json.loads(NAT.netns_exec(ns_name, ["ip", "-j", "link", "show"]).stdout or "[]")
         violations.extend(
             audit_namespace_isolation(
@@ -414,8 +546,22 @@ def verify_lab_isolation(
                 v4,
                 v6,
                 links,
-                is_wan_core=(ns_name in wan_cores),
+                is_wan_core=is_wan_core,
                 host_ifindices=host_ifindices,
+                lab_namespaces=lab_ns_set,
+            )
+        )
+        probe = NAT.netns_exec(
+            ns_name, ["ip", "route", "get", EXTERNAL_PROBE_IP], check=False, timeout=5.0
+        )
+        violations.extend(
+            audit_external_route_probe(
+                ns_name,
+                EXTERNAL_PROBE_IP,
+                probe.returncode,
+                probe.stdout,
+                probe.stderr,
+                is_wan_core=is_wan_core,
             )
         )
     if violations:
@@ -556,7 +702,12 @@ def build_schedule(
                 "r6_rolling_churn",
                 1500.0,
                 cycle=c,
-                params={"sigkill_ratio": 0.5, "core_restarts": 1, "ephemeral_peers": 2},
+                params={
+                    "sigkill_ratio": 0.5,
+                    "leaf_churn_interval_s": round(600.0 * duration_scale, 3),
+                    "core_restarts": 1,
+                    "ephemeral_peers": 2,
+                },
             )
             add_win(f"c{c:02d}_quiet_tail", "r6_quiet_tail", 1200.0, cycle=c, params={"clean_smaps_sampling": True})
 
@@ -625,25 +776,201 @@ def sample_proc_stats(pid: int) -> tuple[float | None, float | None, int | None,
     return rss_mb, anon_mb, fd_count, threads
 
 
+def plan_rolling_churn_offsets(
+    dur_s: float,
+    leaf_count: int,
+    *,
+    interval_s: float,
+    start_leaf_idx: int = 0,
+) -> list[tuple[float, int, str]]:
+    """Plan leaf churn events spaced one leaf every ``interval_s`` (10 min unscaled)."""
+    if leaf_count <= 0 or dur_s <= 0.0:
+        return []
+    step = max(1.0, float(interval_s))
+    events: list[tuple[float, int, str]] = []
+    t = 0.0
+    idx = start_leaf_idx
+    while t < dur_s - 1e-6:
+        sig_lbl = "SIGKILL" if (idx % 2 == 0) else "SIGTERM"
+        events.append((round(t, 3), idx % leaf_count, sig_lbl))
+        idx += 1
+        t += step
+    return events
+
+
+def classify_peer_relay_probe(returncode: int, stdout: str, stderr: str) -> tuple[str, str]:
+    """Classify `x0xd --check` on a `[peer_relay]` config.
+
+    Returns ("SUPPORTED", detail), ("UNSUPPORTED", detail), or ("ERROR", detail).
+    Only ("UNSUPPORTED", ...) permits Cycle C to SKIP; any other failure is FAIL.
+    """
+    combined = f"{stdout}\n{stderr}".strip()
+    snippet = combined[:200]
+    if returncode == 0:
+        return "SUPPORTED", "x0xd --check accepted [peer_relay]"
+    unsupported_pat = re.compile(
+        r"(?:peer_relay.*(?:not a recogni[sz]ed|ignored|unknown|unsupported)"
+        r"|unknown (?:field|section|table).*peer_relay)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    if unsupported_pat.search(combined):
+        return "UNSUPPORTED", f"binary does not support [peer_relay] (rc={returncode}): {snippet}"
+    return "ERROR", f"peer_relay probe failed unexpectedly (rc={returncode}): {snippet}"
+
+
+def detect_migration_advance(
+    diag_a: dict[str, Any],
+    diag_b: dict[str, Any],
+    mig_a0: int,
+    mig_b0: int,
+) -> str | None:
+    """Strictly detect a new migration.successful increment (no cumulative fallback)."""
+    mig_a = int((diag_a.get("migration") or {}).get("successful") or 0)
+    if mig_a > mig_a0:
+        return "a"
+    mig_b = int((diag_b.get("migration") or {}).get("successful") or 0)
+    if mig_b > mig_b0:
+        return "b"
+    return None
+
+
+def extract_status_bandwidth(status_body: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Read cumulative transport bytes from GET /status bandwidth.{sent,received}_bytes.total."""
+    if not isinstance(status_body, dict):
+        return None, None
+    bw = status_body.get("bandwidth")
+    if not isinstance(bw, dict):
+        return None, None
+    sent = bw.get("sent_bytes")
+    recv = bw.get("received_bytes")
+    tx_b = int(sent["total"]) if isinstance(sent, dict) and sent.get("total") is not None else None
+    rx_b = int(recv["total"]) if isinstance(recv, dict) and recv.get("total") is not None else None
+    return tx_b, rx_b
+
+
+def extract_gossip_topic_hex8(gossip_diag: dict[str, Any], topic_name: str) -> str | None:
+    """Resolve `topic_id_hex8` for `topic_name` from /diagnostics/gossip outbound_by_topic_named."""
+    if not isinstance(gossip_diag, dict):
+        return None
+    named = gossip_diag.get("outbound_by_topic_named")
+    if not isinstance(named, list):
+        return None
+    for row in named:
+        if isinstance(row, dict) and row.get("name") == topic_name:
+            hex8 = row.get("topic_id_hex8")
+            if isinstance(hex8, str) and hex8:
+                return hex8
+    return None
+
+
+def extract_gossip_topic_accepted_unique(
+    gossip_diag: dict[str, Any], topic_hex8: str
+) -> int | None:
+    """Read pubsub_stages.ingress_by_topic[topic_hex8].accepted_unique."""
+    if not isinstance(gossip_diag, dict) or not topic_hex8:
+        return None
+    ps = gossip_diag.get("pubsub_stages")
+    if not isinstance(ps, dict):
+        return None
+    ingress = ps.get("ingress_by_topic")
+    if not isinstance(ingress, dict):
+        return None
+    entry = ingress.get(topic_hex8)
+    if not isinstance(entry, dict) or entry.get("accepted_unique") is None:
+        return None
+    return int(entry["accepted_unique"])
+
+
+def compute_gossip_subscriber_receipt_pct(
+    before_counts: dict[str, int],
+    after_counts: dict[str, int],
+    published_by_node: dict[str, int],
+) -> tuple[float | None, int, int]:
+    """Compute subscriber receipt % from per-node ingress accepted_unique deltas.
+
+    Each non-restarted subscriber present in both ``before_counts`` and ``after_counts``
+    is expected to receive every message published by every OTHER node in the window.
+    """
+    total_pub = sum(max(0, int(v)) for v in published_by_node.values())
+    if total_pub <= 0:
+        return None, 0, 0
+    total_rx = 0
+    total_exp = 0
+    for node, after_v in after_counts.items():
+        if node not in before_counts:
+            continue
+        before_v = before_counts[node]
+        if after_v < before_v:
+            continue
+        exp = total_pub - max(0, int(published_by_node.get(node, 0)))
+        if exp <= 0:
+            continue
+        delta = after_v - before_v
+        total_rx += min(exp, delta)
+        total_exp += exp
+    if total_exp <= 0:
+        return None, 0, 0
+    return round(100.0 * total_rx / total_exp, 3), total_rx, total_exp
+
+
+def select_dm_pair(
+    online_nodes: list[Any], seq: int, *, intra_segment_only: bool = False
+) -> tuple[Any, Any] | None:
+    """Select a (sender, receiver) pair; when intra_segment_only=True, stay within one segment."""
+    if len(online_nodes) < 2:
+        return None
+    if not intra_segment_only:
+        return online_nodes[seq % len(online_nodes)], online_nodes[(seq + 1) % len(online_nodes)]
+    by_seg: dict[str, list[Any]] = {}
+    for node in online_nodes:
+        by_seg.setdefault(str(getattr(node, "segment", "wan")), []).append(node)
+    pairs: list[tuple[Any, Any]] = []
+    for seg_nodes in by_seg.values():
+        if len(seg_nodes) >= 2:
+            for i in range(len(seg_nodes)):
+                pairs.append((seg_nodes[i], seg_nodes[(i + 1) % len(seg_nodes)]))
+    if not pairs:
+        return None
+    return pairs[seq % len(pairs)]
+
+
 class LogRotator:
-    """Hourly copytruncate gzip rotation of daemon logs with a strict byte cap."""
+    """Hourly copytruncate gzip rotation of daemon logs with a strict full-directory byte cap."""
 
     def __init__(
         self,
         archive_dir: Path,
         *,
+        monitor_dir: Path | None = None,
         interval_secs: float = LOG_ROTATE_INTERVAL_SECS,
         cap_bytes: int = DEFAULT_LOG_CAP_BYTES,
     ) -> None:
         self.archive_dir = archive_dir
         self.archive_dir.mkdir(parents=True, exist_ok=True)
+        self.monitor_dir = monitor_dir if monitor_dir is not None else archive_dir
         self.interval_secs = interval_secs
         self.cap_bytes = cap_bytes
         self._last_rotate_mono = time.monotonic()
         self.rotations = 0
         self.pruned_files = 0
+        self.truncated_active_logs = 0
 
-    def maybe_rotate(self, log_paths: list[Path], *, now_mono: float | None = None, force: bool = False) -> int:
+    @staticmethod
+    def _dir_size_bytes(root: Path) -> int:
+        if not root.exists():
+            return 0
+        total = 0
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fname in filenames:
+                try:
+                    total += (Path(dirpath) / fname).stat().st_size
+                except OSError:
+                    continue
+        return total
+
+    def maybe_rotate(
+        self, log_paths: list[Path], *, now_mono: float | None = None, force: bool = False
+    ) -> int:
         now = time.monotonic() if now_mono is None else now_mono
         if not force and (now - self._last_rotate_mono) < self.interval_secs:
             return 0
@@ -666,15 +993,15 @@ class LogRotator:
                 self.rotations += 1
             except OSError:
                 continue
-        self._enforce_cap()
+        self._enforce_cap(active_logs=log_paths)
         return rotated
 
-    def _enforce_cap(self) -> None:
+    def _enforce_cap(self, *, active_logs: list[Path] | None = None) -> None:
         archives = sorted(
             (p for p in self.archive_dir.glob("*.log.gz") if p.is_file()),
             key=lambda p: p.stat().st_mtime,
         )
-        total = sum(p.stat().st_size for p in archives)
+        total = self._dir_size_bytes(self.monitor_dir)
         while total > self.cap_bytes and archives:
             oldest = archives.pop(0)
             try:
@@ -684,6 +1011,25 @@ class LogRotator:
                 self.pruned_files += 1
             except OSError:
                 break
+        if total > self.cap_bytes and active_logs:
+            existing = sorted(
+                (p for p in active_logs if p.is_file()),
+                key=lambda p: p.stat().st_size,
+                reverse=True,
+            )
+            for log_path in existing:
+                if total <= self.cap_bytes:
+                    break
+                try:
+                    sz = log_path.stat().st_size
+                    if sz <= 0:
+                        continue
+                    with log_path.open("r+b") as fh:
+                        fh.truncate(0)
+                    total -= sz
+                    self.truncated_active_logs += 1
+                except OSError:
+                    continue
 
 
 # ---------------------------------------------------------------------------
@@ -776,18 +1122,63 @@ class ResilienceDaemon(NAT.X0xdHandle):  # type: ignore[misc]
         ephemeral: bool = False,
         segment: str = "wan",
     ) -> None:
+        self.name = name
         self.role = role
+        self.ns = ns
         self.sentinel = sentinel
         self.ephemeral = ephemeral
         self.segment = segment
         self.binary = binary
+        self.work_dir = work_dir
+        self.data_dir = work_dir / "data"
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.identity_dir = work_dir / "identity"
+        self.identity_dir.mkdir(parents=True, exist_ok=True)
+        self.config_path = work_dir / "config.toml"
+        self.config_path.write_text(config_text, encoding="utf-8")
+        self.log_path = log_path
         self.generation = 1
         self.offline = False
         self.initial_agent_id = ""
         self.log_scan_offset = 0
         self.down_windows: list[tuple[float, float]] = []
         self._down_start: float | None = None
-        super().__init__(name, ns, binary, config_text, work_dir, log_path)
+        self.token = ""
+        self.agent_id = ""
+        self.machine_id = ""
+        # Open initial log FD with O_APPEND ("a", NOT X0xdHandle's "w") so hourly
+        # copytruncate does not leave x0xd writing at the old EOF and creating sparse NUL files.
+        self._log_fp = open(log_path, "a", encoding="utf-8")
+        self.proc = self._spawn_process()
+
+    def _spawn_process(self) -> subprocess.Popen[Any]:
+        env = os.environ.copy()
+        env["HOME"] = str(self.work_dir)
+        env["XDG_DATA_HOME"] = str(self.work_dir / "xdg-data")
+        env["XDG_CONFIG_HOME"] = str(self.work_dir / "xdg-config")
+        env["RUST_LOG"] = env.get(
+            "X0X_RESILIENCE_LOG",
+            "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,x0x::relay=debug",
+        )
+        prefix = ["sudo", "-n", "-E"] if os.geteuid() != 0 else []
+        cmd = prefix + ["ip", "netns", "exec", self.ns] + daemon_cli_args(self.binary, self.config_path)
+        return subprocess.Popen(cmd, stdout=self._log_fp, stderr=subprocess.STDOUT, env=env)
+
+    def api_get(self, path: str, timeout: float = 10.0) -> dict[str, Any]:
+        code, body = self.api_req_raw("GET", path, timeout=timeout)
+        if code != 200:
+            raise InfraError(
+                redact_bearer_tokens(f"{self.name}: GET {path} failed (http={code}, body={body})")
+            )
+        return body
+
+    def api_post(self, path: str, body: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+        code, resp = self.api_req_raw("POST", path, body=body, timeout=timeout)
+        if code != 200:
+            raise InfraError(
+                redact_bearer_tokens(f"{self.name}: POST {path} failed (http={code}, body={resp})")
+            )
+        return resp
 
     def wait_ready(self, timeout_s: float = 30.0) -> None:
         super().wait_ready(timeout_s=timeout_s)
@@ -881,17 +1272,7 @@ class ResilienceDaemon(NAT.X0xdHandle):  # type: ignore[misc]
         self.generation += 1
         t0 = time.monotonic()
         self._log_fp = open(self.log_path, "a", encoding="utf-8")
-        env = os.environ.copy()
-        env["HOME"] = str(self.work_dir)
-        env["XDG_DATA_HOME"] = str(self.work_dir / "xdg-data")
-        env["XDG_CONFIG_HOME"] = str(self.work_dir / "xdg-config")
-        env["RUST_LOG"] = env.get(
-            "X0X_RESILIENCE_LOG",
-            "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,x0x::relay=debug",
-        )
-        prefix = ["sudo", "-n", "-E"] if os.geteuid() != 0 else []
-        cmd = prefix + ["ip", "netns", "exec", self.ns] + daemon_cli_args(self.binary, self.config_path)
-        self.proc = subprocess.Popen(cmd, stdout=self._log_fp, stderr=subprocess.STDOUT, env=env)
+        self.proc = self._spawn_process()
         self.wait_ready(timeout_s=timeout_s)
         return round(time.monotonic() - t0, 3)
 
@@ -907,7 +1288,11 @@ class ResilienceDaemon(NAT.X0xdHandle):  # type: ignore[misc]
                 fh.seek(self.log_scan_offset)
                 chunk = fh.read()
                 self.log_scan_offset = fh.tell()
-            return chunk.decode("utf-8", errors="replace").splitlines() if chunk else []
+            if not chunk:
+                return []
+            if b"\x00" in chunk:
+                chunk = chunk.replace(b"\x00", b"")
+            return chunk.decode("utf-8", errors="replace").splitlines()
         except OSError:
             return []
 
@@ -922,6 +1307,7 @@ class ResilienceNetnsLab(NAT.X0xNetnsLab):  # type: ignore[misc]
         artifacts_dir: Path,
         *,
         data_root: Path = DEFAULT_DATA_ROOT,
+        on_signal: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(scenario, binary, artifacts_dir)
         # Replace default /tmp temp_root with ext4 data_root (/var/tmp/x0x-resilience/<run>).
@@ -934,6 +1320,25 @@ class ResilienceNetnsLab(NAT.X0xNetnsLab):  # type: ignore[misc]
         self.ephemeral_daemons: list[ResilienceDaemon] = []
         self._bridge_ns: str | None = None
         self._veth_seq = 0
+        self._on_signal = on_signal
+        self._sig_count = 0
+
+    def __enter__(self) -> ResilienceNetnsLab:
+        self._prev_sigterm = signal.getsignal(signal.SIGTERM)
+        self._prev_sigint = signal.getsignal(signal.SIGINT)
+
+        def _handle_sig(signum: int, _frame: Any) -> None:
+            self._sig_count += 1
+            if self._on_signal is not None and self._sig_count == 1:
+                self._on_signal(signum)
+                return
+            self.cleanup()
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _handle_sig)
+        signal.signal(signal.SIGINT, _handle_sig)
+        atexit.register(self.cleanup)
+        return self
 
     def build_two_segment_wan(self, *, mtu: int = 1500) -> dict[str, str]:
         """Create wan_west <-> wan_bridge <-> wan_east routed segments (IPv4 + IPv6)."""
@@ -1235,38 +1640,30 @@ def evaluate_gates(
         )
     )
 
-    def add_bw_gate(obs_bw: float | None, label: str = "Bandwidth vs v0.62.1 baseline") -> None:
-        base_bw = None
+    def add_bw_gate(
+        obs_by_role: dict[str, Any] | None,
+        obs_avg: float | None,
+        label: str = "Bandwidth per role (REPORT-ONLY vs R0a)",
+    ) -> None:
+        if isinstance(obs_by_role, dict) and obs_by_role:
+            role_str = ", ".join(f"{k}={v:.2f}" for k, v in sorted(obs_by_role.items()))
+        elif obs_avg is not None:
+            role_str = f"mean={float(obs_avg):.2f}"
+        else:
+            role_str = "no samples"
+        base_note = ""
         if isinstance(baseline, dict):
             bmap = baseline.get("bytes_per_node_per_hour")
             if isinstance(bmap, dict) and bmap:
-                vals = [float(v) for v in bmap.values() if isinstance(v, (int, float)) and v > 0]
-                if vals:
-                    base_bw = statistics.fmean(vals)
-        if base_bw is None:
-            checks.append(
-                _mk_check(
-                    "bandwidth_vs_baseline",
-                    label,
-                    "<= 1.15x baseline-0621.json",
-                    f"observed={obs_bw} MiB/node/h (no baseline supplied)",
-                    "no-baseline",
-                )
-            )
-            return
-        if obs_bw is None:
-            checks.append(
-                _mk_check("bandwidth_vs_baseline", label, f"<= {1.15 * base_bw:.2f} MiB/node/h", "no samples", "FAIL")
-            )
-            return
-        limit = max(1.15 * base_bw, base_bw + 1.8)
+                bstr = ", ".join(f"{k}={float(v):.2f}" for k, v in sorted(bmap.items()))
+                base_note = f"; baseline_ref=[{bstr}]"
         checks.append(
             _mk_check(
                 "bandwidth_vs_baseline",
                 label,
-                f"<= {limit:.2f} MiB/node/h (1.15x of {base_bw:.2f})",
-                f"{obs_bw:.2f} MiB/node/h",
-                "PASS" if obs_bw <= limit else "FAIL",
+                "REPORT-ONLY (per-role loaded MiB/node/h; R0a is idle loopback and not yet role-matched)",
+                f"{role_str} MiB/node/h{base_note}",
+                "REPORT-ONLY",
             )
         )
 
@@ -1342,18 +1739,26 @@ def evaluate_gates(
         cb_total = int(metrics.get("cycle_b_total", 6))
         cb_max = metrics.get("cycle_b_failover_max_s")
         cb_dm = metrics.get("cycle_b_dm_pct")
+        cb_ob = metrics.get("cycle_b_outbox_pct")
+        cb_precond_miss = int(metrics.get("cycle_b_precondition_misses", 0))
+        cb_ob_ok = cb_ob is None or float(cb_ob) >= 100.0
         cb_ok = (
             cb_total > 0
             and cb_pass == cb_total
             and (cb_max is not None and float(cb_max) <= 20.0)
             and (cb_dm is not None and float(cb_dm) >= 97.0)
+            and cb_ob_ok
+        )
+        cb_obs = (
+            f"{cb_pass}/{cb_total}, max_failover={cb_max}s, steady_dm={cb_dm}%, "
+            f"outbox={cb_ob if cb_ob is not None else 'n/a'}%, precond_misses={cb_precond_miss}"
         )
         checks.append(
             _mk_check(
                 "r2_cycle_b",
                 "R2 Cycle B: rel1 SIGKILL/blackhole -> rel2 failover",
-                f"{cb_total}/{cb_total} <= 20s, DM >= 97.0%",
-                f"{cb_pass}/{cb_total}, max_failover={cb_max}s, dm={cb_dm}%",
+                f"{cb_total}/{cb_total} <= 20s, steady DM >= 97.0% (excl. blackout), outbox == 100%",
+                cb_obs,
                 "PASS" if cb_ok else "FAIL",
             )
         )
@@ -1364,7 +1769,7 @@ def evaluate_gates(
             _mk_check(
                 "r2_cycle_c",
                 "R2 Cycle C: PeerRelay 0x11 fallback (MASQUE disabled)",
-                "100% RelayedDm + direct recovery (or SKIP if unsupported)",
+                "100% RelayedDm + direct recovery (SKIP only if binary rejects [peer_relay])",
                 cc_detail or cc_status,
                 cc_status if cc_status in ("PASS", "FAIL", "SKIP") else "FAIL",
             )
@@ -1380,7 +1785,11 @@ def evaluate_gates(
                 "PASS" if (max_rss is not None and float(max_rss) <= 512.0) else "FAIL",
             )
         )
-        add_bw_gate(metrics.get("bandwidth_mib_per_node_h"))
+        add_bw_gate(
+            metrics.get("bandwidth_by_role_mib_per_h"),
+            metrics.get("bandwidth_mib_per_node_h"),
+            "Bandwidth per role (REPORT-ONLY vs R0a)",
+        )
 
     elif scenario == "r6":
         anon_slope = metrics.get("sentinel_max_trailing4h_anon_slope_mb_per_h")
@@ -1414,36 +1823,64 @@ def evaluate_gates(
                     "PASS" if float(churn_drift) <= 10.0 else "FAIL",
                 )
             )
-        cg = metrics.get("clean_gossip_pct")
         cd = metrics.get("clean_dm_pct")
         checks.append(
             _mk_check(
-                "clean_window_delivery",
-                "Clean-window delivery (gossip & DM)",
-                "gossip >= 99.5%, DM >= 99.0%",
-                f"gossip={cg}%, DM={cd}%",
-                "PASS" if (cg is not None and cd is not None and float(cg) >= 99.5 and float(cd) >= 99.0) else "FAIL",
+                "clean_window_dm",
+                "Clean-window DM delivery (raw QUIC ACK <= 10 s)",
+                "DM >= 99.0%",
+                f"DM={cd}%",
+                "PASS" if (cd is not None and float(cd) >= 99.0) else "FAIL",
             )
         )
-        og = metrics.get("overall_gossip_pct")
+        cg_rx = metrics.get("clean_gossip_receipt_pct")
+        cg_pub = metrics.get("clean_gossip_publish_acceptance_pct", metrics.get("clean_gossip_pct"))
+        if cg_rx is not None:
+            checks.append(
+                _mk_check(
+                    "clean_window_gossip",
+                    "Clean-window gossip subscriber receipt (ingress accepted_unique)",
+                    "receipt >= 99.5%",
+                    f"receipt={cg_rx}% (publish_acceptance={cg_pub}%)",
+                    "PASS" if float(cg_rx) >= 99.5 else "FAIL",
+                )
+            )
+        else:
+            checks.append(
+                _mk_check(
+                    "clean_window_gossip",
+                    "Clean-window gossip publish acceptance (REPORT-ONLY; no subscriber receipt)",
+                    "REPORT-ONLY (HTTP 200 /publish acceptance, not subscriber receipt)",
+                    f"publish_acceptance={cg_pub}%",
+                    "REPORT-ONLY",
+                )
+            )
         od = metrics.get("overall_dm_pct")
         ob = metrics.get("outbox_settlement_pct")
         checks.append(
             _mk_check(
                 "chaos_delivery",
-                "Chaos-inclusive delivery (gossip, DM, outbox)",
-                "gossip >= 98.5%, DM >= 97.5%, outbox == 100.0%",
-                f"gossip={og}%, DM={od}%, outbox={ob}%",
+                "Chaos-inclusive DM & outbox settlement",
+                "DM >= 97.5% (intra-half during partition), outbox == 100.0%",
+                f"DM={od}%, outbox={ob}%",
                 "PASS"
                 if (
-                    og is not None
-                    and od is not None
+                    od is not None
                     and ob is not None
-                    and float(og) >= 98.5
                     and float(od) >= 97.5
                     and float(ob) >= 100.0
                 )
                 else "FAIL",
+            )
+        )
+        og_pub = metrics.get("overall_gossip_publish_acceptance_pct", metrics.get("overall_gossip_pct"))
+        checks.append(
+            _mk_check(
+                "chaos_gossip",
+                "Chaos-inclusive gossip publish acceptance (REPORT-ONLY)",
+                "REPORT-ONLY (HTTP 200 /publish acceptance; subscriber receipt uncalibrated under churn/partition)",
+                f"publish_acceptance={og_pub}%",
+                "REPORT-ONLY",
             )
         )
         part_ok_cnt = int(metrics.get("partition_converged", 0))
@@ -1495,12 +1932,13 @@ def evaluate_gates(
         rk_ok = int(metrics.get("rel1_kill_passed", 0))
         rk_tot = int(metrics.get("rel1_kill_total", 0))
         rk_max = metrics.get("rel1_kill_max_s")
+        rk_precond_miss = int(metrics.get("rel1_kill_precondition_misses", 0))
         checks.append(
             _mk_check(
                 "rel1_crash_failover",
                 "Primary relay rel1 SIGKILL failover",
                 "100% <= 20.0s",
-                f"{rk_ok}/{rk_tot}, max={rk_max}s",
+                f"{rk_ok}/{rk_tot}, max={rk_max}s, precond_misses={rk_precond_miss}",
                 "PASS" if (rk_tot > 0 and rk_ok == rk_tot and rk_max is not None and float(rk_max) <= 20.0) else "FAIL",
             )
         )
@@ -1516,7 +1954,21 @@ def evaluate_gates(
                 "PASS" if (pm_tot > 0 and pm_ok == pm_tot and pm_max is not None and float(pm_max) <= 30.0) else "FAIL",
             )
         )
-        add_bw_gate(metrics.get("clean_bandwidth_mib_per_node_h"), "Clean-window bandwidth vs v0.62.1 baseline")
+        add_bw_gate(
+            metrics.get("clean_bandwidth_by_role_mib_per_h"),
+            metrics.get("clean_bandwidth_mib_per_node_h"),
+            "Clean-window bandwidth per role (REPORT-ONLY vs R0a)",
+        )
+        if metrics.get("k6_ran") is False:
+            checks.append(
+                _mk_check(
+                    "k6_ws_hygiene",
+                    "k6 HTTP/WS mixed workload & leaked-WS gate (REPORT-ONLY)",
+                    "REPORT-ONLY (k6 binary or tests/load/mixed_workload.js not present)",
+                    str(metrics.get("k6_skip_reason") or "k6 not executed"),
+                    "REPORT-ONLY",
+                )
+            )
 
     overall = "PASS" if all(c["passed"] for c in checks) and not metrics.get("abort_reason") else "FAIL"
     return checks, overall
@@ -1545,6 +1997,33 @@ def render_result_md(summary: dict[str, Any]) -> str:
     for chk in summary.get("checks", []):
         lines.append(f"| {chk['name']} | {chk['threshold']} | {chk['observed']} | **{chk['status']}** |")
     lines.append("")
+
+    report_only = [c for c in summary.get("checks", []) if c.get("status") == "REPORT-ONLY"]
+    if report_only:
+        lines.extend(
+            [
+                "## Report-Only Gates (Not Graded PASS/FAIL)",
+                "",
+                "The following checks are intentionally reported without a PASS/FAIL verdict rather than producing a miscalibrated or misleading grade:",
+                "",
+            ]
+        )
+        for chk in report_only:
+            lines.append(f"- **{chk['name']}**: {chk['threshold']} — observed `{chk['observed']}`")
+        lines.append("")
+
+    if summary.get("default_allowlist_enabled", True):
+        lines.extend(
+            [
+                "## Shipped Default ERROR Allowlist (SIGTERM Churn Teardown)",
+                "",
+                "Narrow teardown-only ERROR patterns active unless `--no-default-allowlist` is passed:",
+                "",
+            ]
+        )
+        for label, _pat, desc in DEFAULT_ERROR_ALLOWLIST:
+            lines.append(f"- `{label}`: {desc}")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -1570,6 +2049,64 @@ class SamplePoint:
     rx_bytes: int | None
 
 
+def compute_role_bandwidth_mib_per_h(
+    samples: list[SamplePoint],
+    *,
+    phase_prefix: str | None = None,
+    phase_suffix: str | None = None,
+) -> dict[str, float]:
+    """Compute per-role MiB/node/h strictly per (node, phase, generation) window.
+
+    Grouping by ``(node, phase, generation)`` prevents summing fault-window bytes
+    across disjoint clean windows and avoids clamping to 0 across daemon restarts.
+    """
+    by_seg: dict[tuple[str, str, int], list[SamplePoint]] = {}
+    node_roles: dict[str, str] = {}
+    for s in samples:
+        if phase_prefix and not s.phase.startswith(phase_prefix):
+            continue
+        if phase_suffix and not s.phase.endswith(phase_suffix):
+            continue
+        if s.tx_bytes is None and s.rx_bytes is None:
+            continue
+        node_roles[s.node] = s.role
+        by_seg.setdefault((s.node, s.phase, s.generation), []).append(s)
+
+    node_totals: dict[str, tuple[float, float]] = {}  # node -> (delta_bytes, dt_hours)
+    for (node, _phase, _gen), pts in by_seg.items():
+        if len(pts) < 2:
+            continue
+        ordered = sorted(pts, key=lambda p: p.elapsed_s)
+        seg_bytes = 0.0
+        seg_dt_h = 0.0
+        for prev, curr in zip(ordered, ordered[1:]):
+            dt_h = (curr.elapsed_s - prev.elapsed_s) / 3600.0
+            if dt_h <= 0.0:
+                continue
+            d_tx = 0
+            d_rx = 0
+            if prev.tx_bytes is not None and curr.tx_bytes is not None:
+                if curr.tx_bytes < prev.tx_bytes:
+                    continue
+                d_tx = curr.tx_bytes - prev.tx_bytes
+            if prev.rx_bytes is not None and curr.rx_bytes is not None:
+                if curr.rx_bytes < prev.rx_bytes:
+                    continue
+                d_rx = curr.rx_bytes - prev.rx_bytes
+            seg_bytes += float(d_tx + d_rx)
+            seg_dt_h += dt_h
+        if seg_dt_h > 0.0:
+            prev_b, prev_h = node_totals.get(node, (0.0, 0.0))
+            node_totals[node] = (prev_b + seg_bytes, prev_h + seg_dt_h)
+
+    by_role: dict[str, list[float]] = {}
+    for node, (tot_b, tot_h) in node_totals.items():
+        if tot_h <= 0.0:
+            continue
+        by_role.setdefault(node_roles[node], []).append((tot_b / (1024.0 * 1024.0)) / tot_h)
+    return {role: round(statistics.fmean(vals), 4) for role, vals in by_role.items() if vals}
+
+
 class ResilienceSoakRunner:
     """Executes r0b, r2, or r6 against real x0xd daemons inside isolated netns."""
 
@@ -1579,7 +2116,10 @@ class ResilienceSoakRunner:
         self.out_dir: Path = args.out.resolve()
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self.binary: Path = args.binary.resolve()
-        self.allowlist = load_error_allowlist(args.allowlist)
+        self.default_allowlist_enabled = not bool(getattr(args, "no_default_allowlist", False))
+        self.allowlist = load_error_allowlist(
+            args.allowlist, include_default=self.default_allowlist_enabled
+        )
         self.baseline: dict[str, Any] | None = None
         if args.baseline and args.baseline.is_file():
             self.baseline = json.loads(args.baseline.read_text(encoding="utf-8"))
@@ -1608,7 +2148,7 @@ class ResilienceSoakRunner:
         self.events_jsonl = self.out_dir / "events.jsonl"
         self._csv_lock = threading.Lock()
         self._init_outputs()
-        self.rotator = LogRotator(self.out_dir / "log_archives")
+        self.rotator = LogRotator(self.out_dir / "log_archives", monitor_dir=self.out_dir)
 
         self.samples: list[SamplePoint] = []
         self.t60_anchors: dict[str, dict[str, float | None]] = {}
@@ -1618,6 +2158,11 @@ class ResilienceSoakRunner:
         self.agent_id_drifts: list[dict[str, Any]] = []
         self.error_classes: dict[str, dict[str, Any]] = {}
         self.metrics: dict[str, Any] = {}
+        self.rejoin_attempts = 0
+        self.rejoin_successes = 0
+        self.rejoin_misses = 0
+        self.sigterm_unclean_stops = 0
+        self.ephemeral_misses = 0
         self._active_lab: ResilienceNetnsLab | None = None
         self._k6_proc: subprocess.Popen[Any] | None = None
         self._tearing_down = False
@@ -1655,10 +2200,13 @@ class ResilienceSoakRunner:
             self.abort_reason = self.abort_reason or reason
             self.stop_requested = True
 
+    def _on_signal_cb(self, signum: int) -> None:
+        self.stop_requested = True
+        self.abort_reason = self.abort_reason or f"signal {signum}"
+
     def _install_signals(self) -> None:
         def _on_sig(signum: int, _frame: Any) -> None:
-            self.stop_requested = True
-            self.abort_reason = self.abort_reason or f"signal {signum}"
+            self._on_signal_cb(signum)
 
         signal.signal(signal.SIGINT, _on_sig)
         signal.signal(signal.SIGTERM, _on_sig)
@@ -1682,17 +2230,12 @@ class ResilienceSoakRunner:
             rx_b: int | None = None
             if pid is not None:
                 hc, hb = d.api_req_raw("GET", "/health", timeout=4.0)
-                if hc == 200:
+                if hc == 200 and isinstance(hb, dict):
                     health_ok = 1
                     peers = int(hb.get("peers", 0) or 0)
-                cc, cb = d.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
-                if cc == 200:
-                    tx_b = int(cb.get("relay", {}).get("bytes_forwarded", 0) or 0)
-                    rx_b = int(cb.get("bytes_received", 0) or 0)
-                    gc, gb = d.api_req_raw("GET", "/diagnostics/gossip", timeout=5.0)
-                    if gc == 200:
-                        tx_b = int(gb.get("total_outbound_bytes", tx_b) or tx_b or 0)
-                        rx_b = int(gb.get("total_inbound_bytes", rx_b) or rx_b or 0)
+                sc, sb = d.api_req_raw("GET", "/status", timeout=5.0)
+                if sc == 200 and isinstance(sb, dict):
+                    tx_b, rx_b = extract_status_bandwidth(sb)
             pt = SamplePoint(elapsed, phase, d.name, d.role, d.sentinel, d.generation, rss, anon, fds, thr, peers, tx_b, rx_b)
             self.samples.append(pt)
             with self._csv_lock, self.samples_csv.open("a", newline="", encoding="utf-8") as fh:
@@ -1734,7 +2277,8 @@ class ResilienceSoakRunner:
                 "threads": statistics.median([r.threads for r in tail if r.threads is not None]) if any(r.threads is not None for r in tail) else None,
             }
 
-    def _probe_peer_relay_support(self) -> tuple[bool, str]:
+    def _probe_peer_relay_support(self) -> tuple[str, str]:
+        """Return ("SUPPORTED"|"UNSUPPORTED"|"ERROR", detail) for [peer_relay] config support."""
         tmp_cfg = self.out_dir / "_probe_peer_relay.toml"
         try:
             tmp_cfg.write_text(
@@ -1753,13 +2297,114 @@ class ResilienceSoakRunner:
                 [str(self.binary), "--config", str(tmp_cfg), "--check"],
                 text=True, capture_output=True, timeout=10.0, check=False,
             )
-            if proc.returncode != 0:
-                return False, f"x0xd --check rejected [peer_relay] config (rc={proc.returncode}): {proc.stderr.strip()[:160]}"
-            return True, "supported"
+            return classify_peer_relay_probe(proc.returncode, proc.stdout, proc.stderr)
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, f"peer_relay probe failed: {exc}"
+            return "ERROR", f"peer_relay probe execution error: {exc}"
         finally:
             tmp_cfg.unlink(missing_ok=True)
+
+    def _safe_restart(
+        self,
+        node: ResilienceDaemon,
+        phase: str,
+        kind: str,
+        *,
+        timeout_s: float = 45.0,
+        wait_peers: bool = False,
+        retries: int = 1,
+    ) -> tuple[bool, float | None]:
+        """Restart a daemon without aborting the entire run on a transient InfraError."""
+        self.rejoin_attempts += 1
+        last_err: str | None = None
+        for attempt in range(retries + 1):
+            t0 = time.monotonic()
+            try:
+                r_s = node.restart(timeout_s=timeout_s)
+                if wait_peers:
+                    deadline = time.monotonic() + 30.0
+                    while time.monotonic() < deadline and not self.stop_requested:
+                        hc, hb = node.api_req_raw("GET", "/health", timeout=4.0)
+                        if hc == 200 and int((hb or {}).get("peers", 0) or 0) >= 1:
+                            break
+                        time.sleep(0.5)
+                    r_s = round(time.monotonic() - t0, 3)
+                if node.initial_agent_id and node.agent_id != node.initial_agent_id:
+                    self.agent_id_drifts.append(
+                        {"node": node.name, "expected": node.initial_agent_id, "got": node.agent_id}
+                    )
+                self.rejoin_successes += 1
+                return True, r_s
+            except (InfraError, OSError, subprocess.SubprocessError) as exc:
+                last_err = redact_bearer_tokens(str(exc))
+                if attempt < retries and not self.stop_requested:
+                    self.record_event(f"{kind}_restart_retry", phase, node.name, "RETRY", last_err)
+                    time.sleep(1.0)
+        self.rejoin_misses += 1
+        node.offline = True
+        self.record_event(f"{kind}_restart_miss", phase, node.name, "MISS", last_err)
+        return False, None
+
+    def _verify_rel1_relay_precondition(
+        self,
+        da: ResilienceDaemon,
+        db: ResilienceDaemon,
+        rel1: ResilienceDaemon,
+        phase: str,
+    ) -> tuple[bool, int]:
+        """Verify traffic between da and db is actively relayed via rel1 before killing rel1."""
+        c0, b0_body = rel1.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+        base_b = int(((b0_body.get("relay") or {}) if c0 == 200 else {}).get("bytes_forwarded") or 0)
+        for attempt in range(1, 4):
+            self._send_dm_timed(da, db, f"{phase}-rel1-precond-{attempt}-" + ("R" * 512), ack_ms=5000)
+            c1, b1_body = rel1.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+            cur_b = int(((b1_body.get("relay") or {}) if c1 == 200 else {}).get("bytes_forwarded") or 0)
+            delta = cur_b - base_b
+            if delta > 0:
+                self.record_event("rel1_precondition", phase, rel1.name, "OK", {"bytes_delta": delta, "attempt": attempt})
+                return True, delta
+            time.sleep(0.5)
+        self.record_event("rel1_precondition", phase, rel1.name, "PRECONDITION_MISS", {"bytes_delta": 0})
+        return False, 0
+
+    def _snapshot_gossip_receipts(
+        self, nodes: list[ResilienceDaemon], topic_name: str, topic_hex8: str | None
+    ) -> tuple[str | None, dict[str, int]]:
+        """Resolve topic_hex8 (if unknown) and snapshot accepted_unique across online nodes."""
+        resolved_hex = topic_hex8
+        counts: dict[str, int] = {}
+        for n in nodes:
+            if n.offline or n.proc.poll() is not None:
+                continue
+            gc, gb = n.api_req_raw("GET", "/diagnostics/gossip", timeout=5.0)
+            if gc != 200 or not isinstance(gb, dict):
+                continue
+            if resolved_hex is None:
+                resolved_hex = extract_gossip_topic_hex8(gb, topic_name)
+            if resolved_hex is not None:
+                val = extract_gossip_topic_accepted_unique(gb, resolved_hex)
+                if val is not None:
+                    counts[n.name] = val
+        return resolved_hex, counts
+
+    def _reset_migration_pair(
+        self,
+        da: ResilienceDaemon,
+        db: ResilienceDaemon,
+        wan_a: str,
+        wan_b: str,
+        phase: str,
+    ) -> None:
+        """Restart migration pair while direct traffic is already blocked so ant-quic arms fresh relay->direct."""
+        da.stop_sigterm()
+        db.stop_sigterm()
+        ok_a, _ = self._safe_restart(da, phase, "mig_pair", timeout_s=35.0)
+        ok_b, _ = self._safe_restart(db, phase, "mig_pair", timeout_s=35.0)
+        if not (ok_a and ok_b):
+            raise InfraError(f"{phase}: failed to restart migration pair ({da.name}={ok_a}, {db.name}={ok_b})")
+        NAT._wait_external_addr(da, wan_a)
+        NAT._wait_external_addr(db, wan_b)
+        NAT._wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
+        NAT._wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
 
     # ------------------------------------------------------------------
     # Shared KV Convergence & Traffic Helpers
@@ -1848,26 +2493,9 @@ class ResilienceSoakRunner:
     def _compute_role_bandwidth_mib_per_h(
         self, *, phase_prefix: str | None = None, phase_suffix: str | None = None
     ) -> dict[str, float]:
-        by_node: dict[str, list[SamplePoint]] = {}
-        for s in self.samples:
-            if phase_prefix and not s.phase.startswith(phase_prefix):
-                continue
-            if phase_suffix and not s.phase.endswith(phase_suffix):
-                continue
-            if s.tx_bytes is not None:
-                by_node.setdefault(s.node, []).append(s)
-        by_role: dict[str, list[float]] = {}
-        for pts in by_node.values():
-            if len(pts) < 2:
-                continue
-            dt_h = (pts[-1].elapsed_s - pts[0].elapsed_s) / 3600.0
-            if dt_h <= 0:
-                continue
-            delta_b = max(0, (pts[-1].tx_bytes or 0) - (pts[0].tx_bytes or 0)) + max(
-                0, (pts[-1].rx_bytes or 0) - (pts[0].rx_bytes or 0)
-            )
-            by_role.setdefault(pts[0].role, []).append((delta_b / (1024.0 * 1024.0)) / dt_h)
-        return {role: round(statistics.fmean(vals), 4) for role, vals in by_role.items() if vals}
+        return compute_role_bandwidth_mib_per_h(
+            self.samples, phase_prefix=phase_prefix, phase_suffix=phase_suffix
+        )
 
     def _compute_resource_drifts(self) -> tuple[float | None, float | None, float | None, float | None]:
         max_fd: float | None = None
@@ -1908,7 +2536,9 @@ class ResilienceSoakRunner:
     # ------------------------------------------------------------------
 
     def _run_r0b(self) -> None:
-        with ResilienceNetnsLab("r0b", self.binary, self.out_dir, data_root=self.args.data_root) as lab:
+        with ResilienceNetnsLab(
+            "r0b", self.binary, self.out_dir, data_root=self.args.data_root, on_signal=self._on_signal_cb
+        ) as lab:
             self._active_lab = lab
             segs = lab.build_two_segment_wan(mtu=1500)
             seed_w_ns, seed_w_ip, _ = lab.add_wan_host(segs["wan_west"], "seed_w", 10)
@@ -1936,7 +2566,12 @@ class ResilienceSoakRunner:
                 n.api_req_raw("POST", "/subscribe", {"topic": topic})
             store_ids = self._setup_dual_kv_stores(seed_w, seed_e, all_nodes)
 
-            def run_traffic_phase(phase_name: str, dur_s: float) -> tuple[float, float]:
+            topic_hex8_r0b: str | None = None
+
+            def run_traffic_phase(phase_name: str, dur_s: float) -> tuple[float, float, float | None]:
+                nonlocal topic_hex8_r0b
+                topic_hex8_r0b, rx_before = self._snapshot_gossip_receipts(all_nodes, topic, topic_hex8_r0b)
+                published_by_node: dict[str, int] = {}
                 end_m = time.monotonic() + dur_s
                 next_sample = time.monotonic()
                 dm_ok = 0
@@ -1959,15 +2594,21 @@ class ResilienceSoakRunner:
                     g_tot += 1
                     if gc == 200:
                         g_ok += 1
+                        published_by_node[pub.name] = published_by_node.get(pub.name, 0) + 1
                     seq += 1
                     time.sleep(min(5.0, max(0.1, end_m - time.monotonic())))
+                rx_pct: float | None = None
+                if published_by_node:
+                    time.sleep(min(2.0, max(0.2, self.args.duration_scale * 2.0)))
+                    topic_hex8_r0b, rx_after = self._snapshot_gossip_receipts(all_nodes, topic, topic_hex8_r0b)
+                    rx_pct, _, _ = compute_gossip_subscriber_receipt_pct(rx_before, rx_after, published_by_node)
                 self.sample_telemetry(lab, phase_name)
-                return (round(100.0 * dm_ok / max(1, dm_tot), 3), round(100.0 * g_ok / max(1, g_tot), 3))
+                return (round(100.0 * dm_ok / max(1, dm_tot), 3), round(100.0 * g_ok / max(1, g_tot), 3), rx_pct)
 
             # Phase 1: R1-lite steady traffic
             w0 = self.schedule["windows"][0]
             self.record_event("phase_start", "r1_lite", "cluster", "start", w0)
-            r1_dm_pct, r1_g_pct = run_traffic_phase("r1_lite", w0["duration_s"])
+            r1_dm_pct, r1_g_pct, r1_g_rx_pct = run_traffic_phase("r1_lite", w0["duration_s"])
             self._capture_loaded_anchor(lab, "r1_lite")
 
             # Phase 2: R4 2 x 5 min symmetric partition/heal
@@ -1996,12 +2637,13 @@ class ResilienceSoakRunner:
                 if conv_ok:
                     conv_times.append(conv_s)
 
-            # Rejoin calibration sample on prc_a
+            # Rejoin calibration sample on prc_a (health 200 + peers >= 1 per PLAN.md §2)
             rejoin_times: list[float] = []
             if not self.stop_requested:
-                rejoin_s = prc_a.restart()
-                rejoin_times.append(rejoin_s)
-                self.record_event("rejoin_cal", "r0b", "prc_a", "ok", {"rejoin_s": rejoin_s})
+                rj_ok, rejoin_s = self._safe_restart(prc_a, "r0b", "rejoin_cal", wait_peers=True)
+                if rj_ok and rejoin_s is not None:
+                    rejoin_times.append(rejoin_s)
+                    self.record_event("rejoin_cal", "r0b", "prc_a", "ok", {"rejoin_s": rejoin_s})
 
             # Phase 3: R5a netem (80ms 25ms loss 2% 25% reorder 5% 50%)
             w3 = self.schedule["windows"][3]
@@ -2010,7 +2652,7 @@ class ResilienceSoakRunner:
                     segs["wan_bridge"], dev, delay_ms=80, jitter_ms=25, loss_pct=2.0, loss_corr_pct=25.0, reorder_pct=5.0, reorder_corr_pct=50.0
                 )
             self.record_event("netem_inject", "r5a_netem", "wan_bridge", "active", w3["params"])
-            r5a_dm_pct, r5a_g_pct = run_traffic_phase("r5a_netem", w3["duration_s"])
+            r5a_dm_pct, r5a_g_pct, r5a_g_rx_pct = run_traffic_phase("r5a_netem", w3["duration_s"])
             for dev in ("br_west", "br_east"):
                 lab.clear_netem(segs["wan_bridge"], dev)
 
@@ -2020,8 +2662,13 @@ class ResilienceSoakRunner:
                 "schema_version": 1,
                 "created_utc": utc_now_iso(),
                 "binary": str(self.binary),
+                "ant_quic_version": self.aq_ver,
+                "ant_quic_source": self.aq_src,
                 "duration_scale": self.args.duration_scale,
-                "gossip_delivery_pct": r1_g_pct,
+                "gossip_metric_kind": "subscriber_receipt" if r1_g_rx_pct is not None else "publish_acceptance",
+                "gossip_delivery_pct": r1_g_rx_pct if r1_g_rx_pct is not None else r1_g_pct,
+                "gossip_publish_acceptance_pct": r1_g_pct,
+                "gossip_subscriber_receipt_pct": r1_g_rx_pct,
                 "dm_ack_10s_pct": r1_dm_pct,
                 "convergence_s": {
                     "p50": percentile(conv_times, 50.0),
@@ -2037,7 +2684,10 @@ class ResilienceSoakRunner:
                 },
                 "bytes_per_node_per_hour": bw_clean,
                 "netem_r5a": {
-                    "gossip_delivery_pct": r5a_g_pct,
+                    "gossip_metric_kind": "subscriber_receipt" if r5a_g_rx_pct is not None else "publish_acceptance",
+                    "gossip_delivery_pct": r5a_g_rx_pct if r5a_g_rx_pct is not None else r5a_g_pct,
+                    "gossip_publish_acceptance_pct": r5a_g_pct,
+                    "gossip_subscriber_receipt_pct": r5a_g_rx_pct,
                     "dm_ack_10s_pct": r5a_dm_pct,
                     "bytes_per_node_per_hour": bw_netem,
                 },
@@ -2067,6 +2717,8 @@ class ResilienceSoakRunner:
         db: ResilienceDaemon,
         relays: list[ResilienceDaemon],
         tag: str,
+        *,
+        prepare_fresh_relayed: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Run one Cycle A iteration: block -> relayed -> unblock -> 0x50C6 -> re-block -> 0x50C7 -> optional Stage 4."""
 
@@ -2090,9 +2742,16 @@ class ResilienceSoakRunner:
             )
 
         def combined_rel_bytes() -> int:
-            return sum(int(r.diag().get("relay", {}).get("bytes_forwarded", 0) or 0) for r in relays if not r.offline and r.proc.poll() is None)
+            total = 0
+            for r in relays:
+                if not r.offline and r.proc.poll() is None:
+                    diag = r.diag()
+                    total += int((diag.get("relay") or {}).get("bytes_forwarded") or 0)
+            return total
 
         set_block(True)
+        if prepare_fresh_relayed is not None:
+            prepare_fresh_relayed()
         last_trig = time.monotonic()
         da.api_req_raw("POST", "/agents/connect", {"agent_id": db.agent_id}, timeout=25.0)
         NAT.wait_until(
@@ -2108,17 +2767,13 @@ class ResilienceSoakRunner:
         gen_before = NAT.peer_transport_generation(da.diag(), db.machine_id)
         NAT.wait_x3_stale_handshakes_expired(last_trig, log_paths=[da.log_path, db.log_path])
 
-        # Stage 2: unblock -> 0x50C6 direct upgrade
-        mig_a0 = int(da.diag().get("migration", {}).get("successful") or 0)
-        mig_b0 = int(db.diag().get("migration", {}).get("successful") or 0)
+        # Stage 2: unblock -> 0x50C6 direct upgrade (strict delta check, no cumulative fallback)
+        mig_a0 = int((da.diag().get("migration") or {}).get("successful") or 0)
+        mig_b0 = int((db.diag().get("migration") or {}).get("successful") or 0)
         set_block(False)
 
         def migrated_advanced() -> str | None:
-            if int(da.diag().get("migration", {}).get("successful") or 0) > mig_a0:
-                return "a"
-            if int(db.diag().get("migration", {}).get("successful") or 0) > mig_b0:
-                return "b"
-            return NAT.migration_successful_side(da.diag(), db.diag())
+            return detect_migration_advance(da.diag(), db.diag(), mig_a0, mig_b0)
 
         migrated_side = NAT.wait_until(migrated_advanced, 35.0, interval_s=0.5, desc=f"{tag} 0x50C6 direct upgrade")
         migrated_at = time.monotonic()
@@ -2159,12 +2814,11 @@ class ResilienceSoakRunner:
 
         # Stage 4: re-migrate to direct after 0x50C7 rollback (ant-quic >= 0.37.4 only)
         if self.stage4_ok:
-            mig_a3 = int(da.diag().get("migration", {}).get("successful") or 0)
-            mig_b3 = int(db.diag().get("migration", {}).get("successful") or 0)
+            mig_a3 = int((da.diag().get("migration") or {}).get("successful") or 0)
+            mig_b3 = int((db.diag().get("migration") or {}).get("successful") or 0)
             set_block(False)
             NAT.wait_until(
-                lambda: int(da.diag().get("migration", {}).get("successful") or 0) > mig_a3
-                or int(db.diag().get("migration", {}).get("successful") or 0) > mig_b3,
+                lambda: detect_migration_advance(da.diag(), db.diag(), mig_a3, mig_b3) is not None,
                 40.0,
                 interval_s=0.5,
                 desc=f"{tag} Stage 4 re-migration",
@@ -2183,7 +2837,9 @@ class ResilienceSoakRunner:
         }
 
     def _run_r2(self) -> None:
-        with ResilienceNetnsLab("r2", self.binary, self.out_dir, data_root=self.args.data_root) as lab:
+        with ResilienceNetnsLab(
+            "r2", self.binary, self.out_dir, data_root=self.args.data_root, on_signal=self._on_signal_cb
+        ) as lab:
             self._active_lab = lab
             wan = lab.add_ns("wan")
             lab.enable_forwarding(wan, ipv4=True, ipv6=False)
@@ -2197,6 +2853,10 @@ class ResilienceSoakRunner:
             verify_lab_isolation(lab.namespaces, wan_core_namespaces=lab.wan_core_namespaces)
             self.isolation_verified = True
 
+            # Block direct wan_a <-> wan_b BEFORE starting peer_a / peer_b so Cycle A iter 1
+            # forms a fresh relayed connection with relay->direct migration armed.
+            lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
+
             rel1 = lab.start_resilience_daemon("rel1", "relay", rel1_ns, bind_address="0.0.0.0:5483", bootstrap_peers=[], relay_service_enabled=True)
             rel2 = lab.start_resilience_daemon("rel2", "relay", rel2_ns, bind_address="0.0.0.0:5483", bootstrap_peers=[f"{rel1_ip}:5483"], relay_service_enabled=True)
             boots = [f"{rel1_ip}:5483", f"{rel2_ip}:5483"]
@@ -2206,34 +2866,23 @@ class ResilienceSoakRunner:
             NAT._wait_external_addr(db, wan_b)
             NAT._wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
             NAT._wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
-            self.sample_telemetry(lab, "r2_init")
-            self._capture_loaded_anchor(lab, "r2_init")
 
-            # Background 1 DM/s thread during active windows
-            bg_stop = threading.Event()
-            bg_stats = {"ok": 0, "tot": 0, "cycle_b_ok": 0, "cycle_b_tot": 0, "phase": "cycle_a"}
-
-            def _dm_loop() -> None:
+            def _hold_window(phase: str, win_end: float, *, send_steady_dms: bool = False) -> None:
+                next_sample = time.monotonic()
                 seq = 0
-                while not bg_stop.is_set() and not self.stop_requested:
-                    seq += 1
-                    try:
-                        ok, _, _ = self._send_dm_timed(da, db, f"r2-bg-{seq}", ack_ms=5000)
-                    except Exception:
-                        ok = False
-                    bg_stats["tot"] += 1
-                    if ok:
-                        bg_stats["ok"] += 1
-                    if bg_stats["phase"] == "cycle_b":
-                        bg_stats["cycle_b_tot"] += 1
-                        if ok:
-                            bg_stats["cycle_b_ok"] += 1
-                    bg_stop.wait(1.0)
+                while time.monotonic() < win_end and not self.stop_requested:
+                    if time.monotonic() >= next_sample:
+                        self.sample_telemetry(lab, phase)
+                        next_sample = time.monotonic() + self.args.sample_interval_secs
+                    if send_steady_dms:
+                        seq += 1
+                        self._send_dm_timed(da, db, f"{phase}-hold-{seq}", ack_ms=5000)
+                        time.sleep(min(1.0, max(0.05, win_end - time.monotonic())))
+                    else:
+                        time.sleep(min(2.0, max(0.05, win_end - time.monotonic())))
+                self.sample_telemetry(lab, phase)
 
-            bg_thr = threading.Thread(target=_dm_loop, name="r2-dm-1hz", daemon=True)
-            bg_thr.start()
-
-            # Cycle A x12
+            # Cycle A x12 (no background DM thread colliding with Stage 1/2/3 handshakes)
             ca_pass = 0
             ca_prod_fail = 0
             ca_infra_reruns = 0
@@ -2241,12 +2890,24 @@ class ResilienceSoakRunner:
             fo_lats: list[float] = []
             s4_statuses: list[str] = []
             ca_wins = [w for w in self.schedule["windows"] if w["kind"] == "r2_cycle_a"]
-            for w in ca_wins:
+            anchor_captured = False
+            for win_idx, w in enumerate(ca_wins):
                 if self.stop_requested:
                     break
+                win_end = time.monotonic() + float(w["duration_s"])
+                self.sample_telemetry(lab, w["name"])
                 for attempt in range(2):
+                    need_reset = (win_idx > 0) or (attempt > 0)
+                    prep_cb = (
+                        (lambda wn=w["name"]: self._reset_migration_pair(da, db, wan_a, wan_b, wn))
+                        if need_reset
+                        else None
+                    )
                     try:
-                        res = self._run_migration_iteration(lab, wan, wan_a, wan_b, da, db, [rel1, rel2], w["name"])
+                        res = self._run_migration_iteration(
+                            lab, wan, wan_a, wan_b, da, db, [rel1, rel2], w["name"],
+                            prepare_fresh_relayed=prep_cb,
+                        )
                         ca_pass += 1
                         fo_lats.extend(res["failover_latencies_s"])
                         s4_statuses.append(res["stage4"])
@@ -2266,58 +2927,150 @@ class ResilienceSoakRunner:
                         ca_gen_ok = False
                         self.record_event("cycle_a", w["name"], "peer_a<->peer_b", "FAIL", str(exc))
                         break
-                self.sample_telemetry(lab, w["name"])
+                if not anchor_captured:
+                    self.sample_telemetry(lab, w["name"])
+                    self._capture_loaded_anchor(lab, w["name"])
+                    anchor_captured = True
+                # Hold scheduled Cycle A window duration with steady traffic after Stage 3/4 completes.
+                _hold_window(w["name"], win_end, send_steady_dms=True)
 
             # Cycle B x6 (3x SIGKILL rel1, 3x nft blackhole w_rel1)
             # Ensure direct path is blocked even if Stage 4 unblocked it at the end of Cycle A.
             lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
-            bg_stats["phase"] = "cycle_b"
+            bg_stop = threading.Event()
+            bg_blackout = threading.Event()
+            bg_lock = threading.Lock()
+            bg_stats = {"steady_ok": 0, "steady_tot": 0, "blackout_ok": 0, "blackout_tot": 0}
+
+            def _dm_loop() -> None:
+                seq = 0
+                while not bg_stop.is_set() and not self.stop_requested:
+                    seq += 1
+                    in_blackout = bg_blackout.is_set()
+                    try:
+                        ok, _, _ = self._send_dm_timed(da, db, f"r2-cb-bg-{seq}", ack_ms=5000)
+                    except Exception:
+                        ok = False
+                    in_blackout = in_blackout or bg_blackout.is_set()
+                    with bg_lock:
+                        if in_blackout:
+                            bg_stats["blackout_tot"] += 1
+                            if ok:
+                                bg_stats["blackout_ok"] += 1
+                        else:
+                            bg_stats["steady_tot"] += 1
+                            if ok:
+                                bg_stats["steady_ok"] += 1
+                    bg_stop.wait(1.0)
+
+            bg_thr = threading.Thread(target=_dm_loop, name="r2-cycle-b-dm-1hz", daemon=True)
             cb_pass = 0
+            cb_precond_misses = 0
+            cb_outbox_ok = 0
+            cb_outbox_tot = 0
             cb_times: list[float] = []
             cb_wins = [w for w in self.schedule["windows"] if w["kind"] == "r2_cycle_b"]
-            for w in cb_wins:
-                if self.stop_requested:
-                    break
-                mode = w["params"]["fault_mode"]
-                self.record_event("cycle_b_inject", w["name"], "rel1", mode)
-                t_fault = time.monotonic()
-                if mode == "sigkill":
-                    rel1.kill_sigkill()
-                else:
-                    lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b), blackhole_ip=rel1_ip)
-                try:
-                    def _rel2_ok() -> bool:
-                        ok, _, _ = self._send_dm_timed(da, db, f"{w['name']}-probe", ack_ms=4000)
-                        return ok
 
-                    NAT.wait_until(_rel2_ok, 25.0, interval_s=0.5, desc=f"{w['name']} failover to rel2")
-                    fo_s = round(time.monotonic() - t_fault, 3)
-                    cb_times.append(fo_s)
-                    if fo_s <= 20.0:
-                        cb_pass += 1
-                    self.record_event("cycle_b_failover", w["name"], "rel2", "PASS" if fo_s <= 20.0 else "SLOW", {"failover_s": fo_s})
-                except AssertionFailure as exc:
-                    self.record_event("cycle_b_failover", w["name"], "rel2", "FAIL", str(exc))
-                finally:
+            bg_thr.start()
+            try:
+                for w in cb_wins:
+                    if self.stop_requested:
+                        break
+                    win_end = time.monotonic() + float(w["duration_s"])
+                    self.sample_telemetry(lab, w["name"])
+                    mode = w["params"]["fault_mode"]
+
+                    # Verify traffic is actively relayed via rel1 BEFORE injecting the rel1 fault.
+                    pre_ok, _ = self._verify_rel1_relay_precondition(da, db, rel1, w["name"])
+                    if not pre_ok:
+                        cb_precond_misses += 1
+
+                    # Record rel2 baseline bytes before fault so failover usage is observable.
+                    r2c0, r2b0 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+                    rel2_bytes_before = int(((r2b0.get("relay") or {}) if r2c0 == 200 else {}).get("bytes_forwarded") or 0)
+
+                    self.record_event("cycle_b_inject", w["name"], "rel1", mode)
+                    bg_blackout.set()
+                    t_fault = time.monotonic()
                     if mode == "sigkill":
-                        rel1.restart()
+                        rel1.kill_sigkill()
                     else:
-                        lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
-                self.sample_telemetry(lab, w["name"])
+                        lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b), blackhole_ip=rel1_ip)
 
-            bg_stop.set()
-            bg_thr.join(timeout=5.0)
+                    # Enqueue an outbox DM across the blackout window per PLAN.md R2.
+                    lid = f"r2-cb-ob-{w['name']}"
+                    cb_outbox_tot += 1
+                    da.api_req_raw(
+                        "POST",
+                        "/direct/send",
+                        {
+                            "agent_id": db.agent_id,
+                            "payload": base64.b64encode(lid.encode()).decode(),
+                            "logical_id": lid,
+                            "deliver_until_ms": int((time.time() + 300) * 1000),
+                        },
+                    )
+                    try:
+                        def _rel2_ok() -> bool:
+                            ok, _, _ = self._send_dm_timed(da, db, f"{w['name']}-probe", ack_ms=4000)
+                            return ok
 
-        # Cycle C x6: PeerRelay 0x11 with MASQUE disabled (separate clean sub-lab)
-        pr_ok, pr_reason = self._probe_peer_relay_support()
-        if not pr_ok:
+                        NAT.wait_until(_rel2_ok, 25.0, interval_s=0.5, desc=f"{w['name']} failover to rel2")
+                        fo_s = round(time.monotonic() - t_fault, 3)
+                        cb_times.append(fo_s)
+                        if fo_s <= 20.0:
+                            cb_pass += 1
+                        r2c1, r2b1 = rel2.api_req_raw("GET", "/diagnostics/connectivity", timeout=5.0)
+                        rel2_delta = int(((r2b1.get("relay") or {}) if r2c1 == 200 else {}).get("bytes_forwarded") or 0) - rel2_bytes_before
+                        self.record_event(
+                            "cycle_b_failover",
+                            w["name"],
+                            "rel2",
+                            "PASS" if fo_s <= 20.0 else "SLOW",
+                            {"failover_s": fo_s, "rel2_bytes_delta": rel2_delta, "precondition_ok": pre_ok},
+                        )
+                    except (AssertionFailure, InfraError) as exc:
+                        self.record_event("cycle_b_failover", w["name"], "rel2", "FAIL", str(exc))
+                    finally:
+                        bg_blackout.clear()
+                        if mode == "sigkill":
+                            self._safe_restart(rel1, w["name"], "r2_rel1", timeout_s=45.0)
+                        else:
+                            lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
+
+                    # Verify blackout outbox DM settled after failover.
+                    q = urllib.parse.urlencode({"agent_id": db.agent_id})
+                    ob_deadline = time.monotonic() + 30.0
+                    while time.monotonic() < ob_deadline and not self.stop_requested:
+                        rc_code, rc_body = da.api_req_raw("GET", f"/direct/receipts/{lid}?{q}", timeout=6.0)
+                        if rc_code == 200 and rc_body.get("status") in ("delivered", "delivered_late"):
+                            cb_outbox_ok += 1
+                            break
+                        time.sleep(1.0)
+
+                    # Hold the remainder of the scheduled Cycle B window while bg_thr drives 1 Hz steady DMs.
+                    _hold_window(w["name"], win_end, send_steady_dms=False)
+            finally:
+                bg_stop.set()
+                bg_thr.join(timeout=5.0)
+
+        # Cycle C x6: PeerRelay 0x11 with MASQUE disabled (separate clean sub-lab).
+        # SKIP ONLY when x0xd --check genuinely reports [peer_relay] unsupported; other failures = FAIL.
+        pr_state, pr_reason = self._probe_peer_relay_support()
+        if pr_state == "UNSUPPORTED":
             cc_status, cc_detail = "SKIP", pr_reason
             self.record_event("cycle_c_skip", "r2_cycle_c", "peer_relay", "SKIP", pr_reason)
+        elif pr_state == "ERROR":
+            cc_status, cc_detail = "FAIL", pr_reason
+            self.record_event("cycle_c_probe_error", "r2_cycle_c", "peer_relay", "FAIL", pr_reason)
         else:
             cc_status, cc_detail = self._run_r2_cycle_c()
 
         max_fd, max_thr, max_rss, slope = self._compute_resource_drifts()
         bw_roles = self._compute_role_bandwidth_mib_per_h()
+        with bg_lock:
+            cb_steady_ok = bg_stats["steady_ok"]
+            cb_steady_tot = bg_stats["steady_tot"]
         self.metrics.update(
             {
                 "cycle_a_passed": ca_pass,
@@ -2331,13 +3084,16 @@ class ResilienceSoakRunner:
                 "cycle_b_passed": cb_pass,
                 "cycle_b_total": len(cb_wins),
                 "cycle_b_failover_max_s": max(cb_times) if cb_times else None,
-                "cycle_b_dm_pct": round(100.0 * bg_stats["cycle_b_ok"] / max(1, bg_stats["cycle_b_tot"]), 3),
+                "cycle_b_dm_pct": round(100.0 * cb_steady_ok / max(1, cb_steady_tot), 3) if cb_steady_tot else None,
+                "cycle_b_outbox_pct": round(100.0 * cb_outbox_ok / max(1, cb_outbox_tot), 3) if cb_outbox_tot else 100.0,
+                "cycle_b_precondition_misses": cb_precond_misses,
                 "cycle_c_status": cc_status,
                 "cycle_c_detail": cc_detail,
                 "max_fd_drift_pct": max_fd,
                 "max_thread_drift_pct": max_thr,
                 "max_rss_mb": max_rss,
                 "rss_slope_mb_per_h": slope,
+                "bandwidth_by_role_mib_per_h": bw_roles,
                 "bandwidth_mib_per_node_h": statistics.fmean(bw_roles.values()) if bw_roles else None,
             }
         )
@@ -2345,7 +3101,9 @@ class ResilienceSoakRunner:
     def _run_r2_cycle_c(self) -> tuple[str, str]:
         cc_wins = [w for w in self.schedule["windows"] if w["kind"] == "r2_cycle_c"]
         passed = 0
-        with ResilienceNetnsLab("r2c", self.binary, self.out_dir, data_root=self.args.data_root) as lab:
+        with ResilienceNetnsLab(
+            "r2c", self.binary, self.out_dir, data_root=self.args.data_root, on_signal=self._on_signal_cb
+        ) as lab:
             self._active_lab = lab
             wan = lab.add_ns("wan")
             lab.enable_forwarding(wan, ipv4=True, ipv6=False)
@@ -2369,6 +3127,8 @@ class ResilienceSoakRunner:
             for w in cc_wins:
                 if self.stop_requested:
                     break
+                win_end = time.monotonic() + float(w["duration_s"])
+                self.sample_telemetry(lab, w["name"])
                 lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
                 relayed_ok = False
                 for attempt in range(1, 6):
@@ -2382,6 +3142,16 @@ class ResilienceSoakRunner:
                 if relayed_ok and dir_ok:
                     passed += 1
                 self.record_event("cycle_c", w["name"], "peer_relay", "PASS" if (relayed_ok and dir_ok) else "FAIL", {"relayed": relayed_ok, "direct": dir_ok})
+                # Hold scheduled Cycle C window duration with periodic sampling + steady DMs.
+                next_sample = time.monotonic() + self.args.sample_interval_secs
+                hold_seq = 0
+                while time.monotonic() < win_end and not self.stop_requested:
+                    if time.monotonic() >= next_sample:
+                        self.sample_telemetry(lab, w["name"])
+                        next_sample = time.monotonic() + self.args.sample_interval_secs
+                    hold_seq += 1
+                    self._send_dm_timed(da, db, f"{w['name']}-hold-{hold_seq}", ack_ms=4000)
+                    time.sleep(min(2.0, max(0.05, win_end - time.monotonic())))
                 self.sample_telemetry(lab, w["name"])
         return ("PASS" if passed == len(cc_wins) else "FAIL"), f"{passed}/{len(cc_wins)} PeerRelay 0x11 cycles ok"
 
@@ -2390,7 +3160,9 @@ class ResilienceSoakRunner:
     # ------------------------------------------------------------------
 
     def _run_r6(self) -> None:
-        with ResilienceNetnsLab("r6", self.binary, self.out_dir, data_root=self.args.data_root) as lab:
+        with ResilienceNetnsLab(
+            "r6", self.binary, self.out_dir, data_root=self.args.data_root, on_signal=self._on_signal_cb
+        ) as lab:
             self._active_lab = lab
             segs = lab.build_two_segment_wan(mtu=1500)
             wan_w, wan_br, wan_e = segs["wan_west"], segs["wan_bridge"], segs["wan_east"]
@@ -2472,6 +3244,8 @@ class ResilienceSoakRunner:
             store_ids = self._setup_dual_kv_stores(seed_w, seed_e, all_nodes)
 
             # Optional k6 against first sentinel
+            k6_ran = False
+            k6_skip_reason = "k6 binary not passed (--k6)"
             if self.args.k6 and self.args.k6.is_file():
                 k6_script = Path(__file__).resolve().parents[2] / "tests" / "load" / "mixed_workload.js"
                 if k6_script.is_file():
@@ -2479,10 +3253,15 @@ class ResilienceSoakRunner:
                         ["ip", "netns", "exec", sentinels[0].ns, str(self.args.k6), "run", "--vus", "2", "--duration", f"{int(self.schedule['total_duration_s'])}s", str(k6_script)],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     )
+                    k6_ran = True
+                    k6_skip_reason = ""
                     self.record_event("k6_start", "warmup", sentinels[0].name, "started", str(k6_script))
+                else:
+                    k6_skip_reason = f"k6 script missing ({k6_script})"
 
             # Metrics accumulators
             clean_g = [0, 0]
+            clean_g_rx_totals = [0, 0]  # [received, expected] from ingress_by_topic accepted_unique
             clean_d = [0, 0]
             all_g = [0, 0]
             all_d = [0, 0]
@@ -2495,17 +3274,33 @@ class ResilienceSoakRunner:
             mig_tot = 0
             rk_ok = 0
             rk_tot = 0
+            rk_precond_misses = 0
             rk_times: list[float] = []
             pm_ok = 0
             pm_tot = 0
             pm_times: list[float] = []
             kv_seq = 0
+            churn_cursor = 0
+            topic_hex8: str | None = None
 
             def set_baseline_netem() -> None:
                 for dev in ("br_west", "br_east"):
                     lab.set_netem_impaired(wan_br, dev, delay_ms=25, jitter_ms=5, loss_pct=0.5)
 
-            def drive_loaded_window(phase: str, dur_s: float, *, is_clean: bool = False) -> None:
+            def drive_loaded_window(
+                phase: str,
+                dur_s: float,
+                *,
+                is_clean: bool = False,
+                intra_segment_only: bool = False,
+            ) -> None:
+                nonlocal topic_hex8
+                if dur_s <= 0.0:
+                    return
+                rx_before: dict[str, int] = {}
+                published_by_node: dict[str, int] = {}
+                if is_clean:
+                    topic_hex8, rx_before = self._snapshot_gossip_receipts(all_nodes, topic, topic_hex8)
                 end_m = time.monotonic() + dur_s
                 next_s = time.monotonic()
                 seq = 0
@@ -2514,9 +3309,9 @@ class ResilienceSoakRunner:
                         self.sample_telemetry(lab, phase)
                         next_s = time.monotonic() + self.args.sample_interval_secs
                     online = [d for d in all_nodes if not d.offline]
-                    if len(online) >= 2:
-                        snd = online[seq % len(online)]
-                        rcv = online[(seq + 1) % len(online)]
+                    pair = select_dm_pair(online, seq, intra_segment_only=intra_segment_only)
+                    if pair is not None:
+                        snd, rcv = pair
                         ok, lat, _ = self._send_dm_timed(snd, rcv, f"r6-{phase}-{seq}")
                         all_d[1] += 1
                         if ok and lat <= 10.0:
@@ -2529,12 +3324,21 @@ class ResilienceSoakRunner:
                         all_g[1] += 1
                         if gc == 200:
                             all_g[0] += 1
+                            published_by_node[snd.name] = published_by_node.get(snd.name, 0) + 1
                         if is_clean:
                             clean_g[1] += 1
                             if gc == 200:
                                 clean_g[0] += 1
                     seq += 1
                     time.sleep(min(5.0, max(0.1, end_m - time.monotonic())))
+                if is_clean and published_by_node:
+                    time.sleep(min(2.0, max(0.2, self.args.duration_scale * 2.0)))
+                    topic_hex8, rx_after = self._snapshot_gossip_receipts(all_nodes, topic, topic_hex8)
+                    _pct, rx_got, rx_exp = compute_gossip_subscriber_receipt_pct(
+                        rx_before, rx_after, published_by_node
+                    )
+                    clean_g_rx_totals[0] += rx_got
+                    clean_g_rx_totals[1] += rx_exp
                 self.sample_telemetry(lab, phase)
 
             set_baseline_netem()
@@ -2557,40 +3361,59 @@ class ResilienceSoakRunner:
                     drive_loaded_window(wname, dur_s, is_clean=True)
                 elif kind == "r6_relay_migration":
                     mig_tot += 1
-                    p1 = edge_daemons.get("prc_sent_1")
-                    p2 = edge_daemons.get("prc_sent_2")
+                    t_mig = time.monotonic()
+                    # Prefer churned PRC pair so sentinels are never restarted; reset pair with direct
+                    # blocked so every chaos cycle arms a fresh relay->direct migration on ant-quic 0.37.3.
+                    p1_name = "prc_churn_1" if "prc_churn_1" in edge_daemons else "prc_sent_1"
+                    p2_name = "prc_churn_2" if "prc_churn_2" in edge_daemons else "prc_sent_2"
+                    p1 = edge_daemons.get(p1_name)
+                    p2 = edge_daemons.get(p2_name)
                     if p1 and p2:
-                        w1_ip = edge_ns_map["prc_sent_1"][1]
-                        w2_ip = edge_ns_map["prc_sent_2"][1]
+                        w1_ip = edge_ns_map[p1_name][1]
+                        w2_ip = edge_ns_map[p2_name][1]
+                        prep_cb = (
+                            (lambda: self._reset_migration_pair(p1, p2, w1_ip, w2_ip, wname))
+                            if (not p1.sentinel and not p2.sentinel)
+                            else None
+                        )
                         try:
-                            self._run_migration_iteration(lab, wan_br, w1_ip, w2_ip, p1, p2, [rel1, rel2], wname)
+                            self._run_migration_iteration(
+                                lab, wan_br, w1_ip, w2_ip, p1, p2, [rel1, rel2], wname,
+                                prepare_fresh_relayed=prep_cb,
+                            )
                             mig_ok += 1
                         except (AssertionFailure, InfraError) as exc:
-                            self.record_event("r6_migration", wname, "prc_sent", "FAIL", str(exc))
+                            self.record_event("r6_migration", wname, f"{p1_name}<->{p2_name}", "FAIL", str(exc))
                         lab.set_bridge_policy()
-                    self.sample_telemetry(lab, wname)
+                    rem = max(0.0, dur_s - (time.monotonic() - t_mig))
+                    if rem > 0:
+                        drive_loaded_window(wname, rem)
+                    else:
+                        self.sample_telemetry(lab, wname)
                 elif kind == "r6_rel1_sigkill":
                     rk_tot += 1
-                    t_kill = time.monotonic()
-                    rel1.kill_sigkill()
-                    self.record_event("rel1_sigkill", wname, "rel1", "killed")
                     p1 = edge_daemons.get("sym_sent_1", seed_w)
                     p2 = edge_daemons.get("sym_sent_2", seed_e)
+                    pre_ok, _ = self._verify_rel1_relay_precondition(p1, p2, rel1, wname)
+                    if not pre_ok:
+                        rk_precond_misses += 1
+                    t_kill = time.monotonic()
+                    rel1.kill_sigkill()
+                    self.record_event("rel1_sigkill", wname, "rel1", "killed", {"precondition_ok": pre_ok})
                     try:
                         NAT.wait_until(lambda: self._send_dm_timed(p1, p2, f"{wname}-fo", ack_ms=4000)[0], 25.0, interval_s=0.5, desc="rel1 failover")
                         fo_s = round(time.monotonic() - t_kill, 3)
                         rk_times.append(fo_s)
                         if fo_s <= 20.0:
                             rk_ok += 1
-                    except AssertionFailure as exc:
+                    except (AssertionFailure, InfraError) as exc:
                         self.record_event("rel1_failover", wname, "rel2", "FAIL", str(exc))
                     rem = max(0.0, float(win["params"]["restart_after_s"]) - (time.monotonic() - t_kill))
                     if rem > 0:
                         drive_loaded_window(wname, rem)
-                    rel1.restart()
-                    if rel1.agent_id != rel1.initial_agent_id:
-                        self.agent_id_drifts.append({"node": rel1.name})
-                    self.record_event("rel1_restart", wname, "rel1", "restarted")
+                    rj_ok, rj_s = self._safe_restart(rel1, wname, "r6_rel1", timeout_s=45.0)
+                    if rj_ok:
+                        self.record_event("rel1_restart", wname, "rel1", "restarted", {"rejoin_s": rj_s})
                 elif kind == "r6_partition":
                     part_tot += 1
                     cut_mode = str(win["params"]["cut_mode"])
@@ -2615,16 +3438,17 @@ class ResilienceSoakRunner:
                             "deliver_until_ms": int((time.time() + 1500) * 1000),
                         },
                     )
-                    drive_loaded_window(f"{wname}_cut", cut_s)
+                    # Restrict synchronous DMs to intra-half pairs during partition per PLAN.md.
+                    drive_loaded_window(f"{wname}_cut", cut_s, intra_segment_only=True)
                     lab.set_bridge_policy(partition="none")
                     self.record_event("partition_heal", wname, "wan_bridge", "healed")
                     c_ok, c_s = self._wait_kv_convergence(all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s))
                     if c_ok:
                         part_ok += 1
                         part_times.append(c_s)
-                    # Poll outbox receipt up to 15 s for post-heal settlement
+                    # Poll outbox receipt up to 90 s to cover post-partition retry backoff.
                     q = urllib.parse.urlencode({"agent_id": seed_e.agent_id})
-                    ob_deadline = time.monotonic() + 15.0
+                    ob_deadline = time.monotonic() + 90.0
                     while time.monotonic() < ob_deadline and not self.stop_requested:
                         rc_code, rc_body = seed_w.api_req_raw("GET", f"/direct/receipts/{lid}?{q}", timeout=6.0)
                         if rc_code == 200 and rc_body.get("status") in ("delivered", "delivered_late"):
@@ -2663,7 +3487,7 @@ class ResilienceSoakRunner:
                         pm_times.append(pm_s)
                         if pm_s <= 30.0:
                             pm_ok += 1
-                    except AssertionFailure as exc:
+                    except (AssertionFailure, InfraError) as exc:
                         self.record_event("pmtu_blackhole", wname, "wan_bridge", "FAIL", str(exc))
                     drive_loaded_window(wname, max(1.0, dur_s - (time.monotonic() - t_pm)))
                     lab.set_bridge_mtu(1500)
@@ -2671,40 +3495,91 @@ class ResilienceSoakRunner:
                     set_baseline_netem()
                     self.record_event("pmtu_blackhole_clear", wname, "wan_bridge", "cleared")
                 elif kind == "r6_rolling_churn":
-                    end_m = time.monotonic() + dur_s
-                    for idx, leaf in enumerate(churn_leaves):
-                        if time.monotonic() >= end_m or self.stop_requested:
-                            break
-                        if idx % 2 == 0:
-                            leaf.kill_sigkill()
-                            sig_lbl = "SIGKILL"
-                        else:
-                            leaf.stop_sigterm()
-                            sig_lbl = "SIGTERM"
-                        r_s = leaf.restart()
-                        if leaf.agent_id != leaf.initial_agent_id:
-                            self.agent_id_drifts.append({"node": leaf.name})
-                        self.record_event("leaf_churn", wname, leaf.name, sig_lbl, {"rejoin_s": r_s})
+                    t_churn0 = time.monotonic()
+                    end_m = t_churn0 + dur_s
+                    leaf_interval_s = float(win["params"].get("leaf_churn_interval_s", 600.0 * self.args.duration_scale))
+                    leaf_plan = plan_rolling_churn_offsets(
+                        dur_s, len(churn_leaves), interval_s=leaf_interval_s, start_leaf_idx=churn_cursor
+                    )
+                    churn_cursor += len(leaf_plan)
+
                     # 1 core restart per cycle
                     core_target = comm1 if win["cycle"] % 2 == 1 else comm2
-                    core_target.stop_sigterm()
-                    core_target.restart()
-                    if core_target.agent_id != core_target.initial_agent_id:
-                        self.agent_id_drifts.append({"node": core_target.name})
-                    # 2 ephemeral peers per cycle (throwaway identity + immediate namespace teardown)
+                    core_clean, core_stop_s = core_target.stop_sigterm()
+                    if not core_clean:
+                        self.sigterm_unclean_stops += 1
+                    core_ok, core_rj_s = self._safe_restart(core_target, wname, "core_churn", timeout_s=45.0)
+                    self.record_event(
+                        "core_churn",
+                        wname,
+                        core_target.name,
+                        "OK" if core_ok else "MISS",
+                        {"sigterm_clean": core_clean, "stop_s": core_stop_s, "rejoin_s": core_rj_s},
+                    )
+
+                    # 2 ephemeral peers per cycle (throwaway identity + isolation re-audit + guaranteed teardown)
                     for ei in range(2):
                         if self.stop_requested:
                             break
                         ep_name = f"eph_c{win['cycle']}_{ei}"
-                        ep_ns, _, _ = lab.add_wan_host(wan_w, ep_name, 90 + ei)
-                        ep = lab.start_resilience_daemon(ep_name, "ephemeral", ep_ns, bind_address="0.0.0.0:5483", bootstrap_peers=boots_w, ephemeral=True)
-                        ep.api_req_raw("POST", "/publish", {"topic": topic, "payload": base64.b64encode(ep_name.encode()).decode()})
-                        ep.kill_sigkill()
-                        NAT.sudo_cmd(["ip", "netns", "del", ep_ns], check=False)
-                        NAT.sudo_cmd(["rm", "-rf", f"/etc/netns/{ep_ns}"], check=False)
-                        if ep_ns in lab.namespaces:
-                            lab.namespaces.remove(ep_ns)
-                        self.record_event("ephemeral_churn", wname, ep_name, "SIGKILL")
+                        ep_ns: str | None = None
+                        ep: ResilienceDaemon | None = None
+                        try:
+                            ep_ns, _, _ = lab.add_wan_host(wan_w, ep_name, 90 + ei)
+                            verify_lab_isolation(
+                                [ep_ns],
+                                wan_core_namespaces=lab.wan_core_namespaces,
+                                all_lab_namespaces=set(lab.namespaces),
+                            )
+                            ep = lab.start_resilience_daemon(
+                                ep_name, "ephemeral", ep_ns,
+                                bind_address="0.0.0.0:5483", bootstrap_peers=boots_w, ephemeral=True,
+                            )
+                            ep.api_req_raw("POST", "/publish", {"topic": topic, "payload": base64.b64encode(ep_name.encode()).decode()})
+                            self.record_event("ephemeral_churn", wname, ep_name, "SIGKILL")
+                        except (InfraError, OSError, subprocess.SubprocessError) as exc:
+                            self.ephemeral_misses += 1
+                            self.record_event("ephemeral_churn_miss", wname, ep_name, "MISS", redact_bearer_tokens(str(exc)))
+                        finally:
+                            if ep is not None:
+                                try:
+                                    ep.kill_sigkill()
+                                except Exception:
+                                    pass
+                            if ep_ns is not None:
+                                NAT.sudo_cmd(["ip", "netns", "del", ep_ns], check=False)
+                                NAT.sudo_cmd(["rm", "-rf", f"/etc/netns/{ep_ns}"], check=False)
+                                if ep_ns in lab.namespaces:
+                                    lab.namespaces.remove(ep_ns)
+
+                    # Spread leaf churn: one leaf every 10 min (scaled), driving loaded traffic between restarts.
+                    for offset_s, leaf_idx, sig_lbl in leaf_plan:
+                        if self.stop_requested:
+                            break
+                        target_t = t_churn0 + offset_s
+                        wait_s = target_t - time.monotonic()
+                        if wait_s > 0.5:
+                            drive_loaded_window(wname, min(wait_s, max(0.0, end_m - time.monotonic())))
+                        if time.monotonic() >= end_m or self.stop_requested:
+                            break
+                        leaf = churn_leaves[leaf_idx]
+                        sig_clean: bool | None = None
+                        stop_s: float | None = None
+                        if sig_lbl == "SIGKILL":
+                            leaf.kill_sigkill()
+                        else:
+                            sig_clean, stop_s = leaf.stop_sigterm()
+                            if not sig_clean:
+                                self.sigterm_unclean_stops += 1
+                        rj_ok, r_s = self._safe_restart(leaf, wname, "leaf_churn", timeout_s=45.0)
+                        self.record_event(
+                            "leaf_churn",
+                            wname,
+                            leaf.name,
+                            sig_lbl if rj_ok else f"{sig_lbl}_MISS",
+                            {"rejoin_s": r_s, "sigterm_clean": sig_clean, "stop_s": stop_s},
+                        )
+
                     rem = max(0.0, end_m - time.monotonic())
                     if rem > 0:
                         drive_loaded_window(wname, rem)
@@ -2741,6 +3616,13 @@ class ResilienceSoakRunner:
 
             max_fd, max_thr, max_rss, _ = self._compute_resource_drifts()
             bw_clean = self._compute_role_bandwidth_mib_per_h(phase_suffix="_clean")
+            clean_g_pub_pct = round(100.0 * clean_g[0] / max(1, clean_g[1]), 3)
+            overall_g_pub_pct = round(100.0 * all_g[0] / max(1, all_g[1]), 3)
+            clean_g_rx_pct = (
+                round(100.0 * clean_g_rx_totals[0] / clean_g_rx_totals[1], 3)
+                if clean_g_rx_totals[1] > 0
+                else None
+            )
             self.metrics.update(
                 {
                     "sentinel_max_trailing4h_anon_slope_mb_per_h": round(max(anon_slopes), 3) if anon_slopes else None,
@@ -2749,9 +3631,12 @@ class ResilienceSoakRunner:
                     "max_fd_drift_pct": max_fd,
                     "max_thread_drift_pct": max_thr,
                     "max_rss_mb": max_rss,
-                    "clean_gossip_pct": round(100.0 * clean_g[0] / max(1, clean_g[1]), 3),
+                    "clean_gossip_receipt_pct": clean_g_rx_pct,
+                    "clean_gossip_publish_acceptance_pct": clean_g_pub_pct,
+                    "clean_gossip_pct": clean_g_rx_pct if clean_g_rx_pct is not None else clean_g_pub_pct,
                     "clean_dm_pct": round(100.0 * clean_d[0] / max(1, clean_d[1]), 3),
-                    "overall_gossip_pct": round(100.0 * all_g[0] / max(1, all_g[1]), 3),
+                    "overall_gossip_publish_acceptance_pct": overall_g_pub_pct,
+                    "overall_gossip_pct": overall_g_pub_pct,
                     "overall_dm_pct": round(100.0 * all_d[0] / max(1, all_d[1]), 3),
                     "outbox_settlement_pct": round(100.0 * outbox_ok / max(1, outbox_tot), 3) if outbox_tot else 100.0,
                     "partition_converged": part_ok,
@@ -2762,16 +3647,22 @@ class ResilienceSoakRunner:
                     "rel1_kill_passed": rk_ok,
                     "rel1_kill_total": rk_tot,
                     "rel1_kill_max_s": max(rk_times) if rk_times else None,
+                    "rel1_kill_precondition_misses": rk_precond_misses,
                     "pmtu_recovered": pm_ok,
                     "pmtu_total": pm_tot,
                     "pmtu_recovery_max_s": max(pm_times) if pm_times else None,
+                    "clean_bandwidth_by_role_mib_per_h": bw_clean,
                     "clean_bandwidth_mib_per_node_h": statistics.fmean(bw_clean.values()) if bw_clean else None,
+                    "k6_ran": k6_ran,
+                    "k6_skip_reason": k6_skip_reason,
                 }
             )
 
     def run(self) -> int:
         self._install_signals()
         infra_err: str | None = None
+        unexpected_exc: str | None = None
+        exit_override: int | None = None
         try:
             if self.scenario == "r0b":
                 self._run_r0b()
@@ -2780,22 +3671,43 @@ class ResilienceSoakRunner:
             elif self.scenario == "r6":
                 self._run_r6()
         except InfraError as exc:
-            infra_err = str(exc)
-            self.abort_reason = self.abort_reason or f"InfraError: {exc}"
+            infra_err = redact_bearer_tokens(str(exc))
+            self.abort_reason = self.abort_reason or f"InfraError: {infra_err}"
             self.record_event("infra_error", self.scenario, "runner", "INFRA_ERROR", infra_err)
+        except KeyboardInterrupt:
+            self.abort_reason = self.abort_reason or "KeyboardInterrupt"
+            self.record_event("signal_abort", self.scenario, "runner", "INTERRUPTED", self.abort_reason)
+            exit_override = 130
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+            self.abort_reason = self.abort_reason or f"SystemExit({code})"
+            self.record_event("signal_abort", self.scenario, "runner", "SYSTEM_EXIT", self.abort_reason)
+            exit_override = code if code != 0 else 1
+        except BaseException as exc:
+            unexpected_exc = redact_bearer_tokens(f"{type(exc).__name__}: {exc}")
+            infra_err = unexpected_exc
+            self.abort_reason = self.abort_reason or f"Unhandled {unexpected_exc}"
+            self.record_event("unhandled_exception", self.scenario, "runner", "INFRA_ERROR", unexpected_exc)
         finally:
             self._tearing_down = True
             if self._k6_proc is not None and self._k6_proc.poll() is None:
-                self._k6_proc.terminate()
+                try:
+                    self._k6_proc.terminate()
+                except Exception:
+                    pass
             if self._active_lab is not None:
                 try:
                     self.rotator.maybe_rotate([d.log_path for d in self._active_lab.daemons], force=True)
                 except Exception:
                     pass
-                self._active_lab.cleanup()
+                try:
+                    self._active_lab.cleanup()
+                except Exception:
+                    pass
             self.end_utc = utc_now_iso()
 
         unallow = sum(1 for v in self.error_classes.values() if not v["allowed"])
+        allow_cnt = sum(1 for v in self.error_classes.values() if v["allowed"])
         self.metrics.update(
             {
                 "isolation_verified": self.isolation_verified,
@@ -2804,6 +3716,12 @@ class ResilienceSoakRunner:
                 "sqlite_errors": len(self.sqlite_errors),
                 "agent_id_drifts": len(self.agent_id_drifts),
                 "unallowlisted_error_classes": unallow,
+                "allowlisted_error_classes": allow_cnt,
+                "rejoin_attempts": self.rejoin_attempts,
+                "rejoin_successes": self.rejoin_successes,
+                "rejoin_misses": self.rejoin_misses,
+                "sigterm_unclean_stops": self.sigterm_unclean_stops,
+                "ephemeral_misses": self.ephemeral_misses,
                 "abort_reason": self.abort_reason,
             }
         )
@@ -2821,14 +3739,19 @@ class ResilienceSoakRunner:
             "ant_quic_version": self.aq_ver,
             "ant_quic_source": self.aq_src,
             "stage4_remigration_supported": self.stage4_ok,
+            "default_allowlist_enabled": self.default_allowlist_enabled,
             "abort_reason": self.abort_reason,
             "infra_error": infra_err,
+            "unexpected_exception": unexpected_exc,
+            "error_classes": self.error_classes,
             "metrics": self.metrics,
             "checks": checks,
             "schedule": self.schedule,
         }
         (self.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         (self.out_dir / "RESULT.md").write_text(render_result_md(summary), encoding="utf-8")
+        if exit_override is not None:
+            return exit_override
         if infra_err:
             print(f"INFRA_ERROR: {infra_err}", file=sys.stderr)
             return 2
@@ -2845,7 +3768,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("scenario_pos", nargs="?", choices=("r0b", "r2", "r6"), help="Scenario subcommand (r0b, r2, r6)")
     p.add_argument("--scenario", choices=("r0b", "r2", "r6"), default=None, help="Scenario to run (r0b, r2, r6)")
     p.add_argument("--binary", type=Path, default=None, help="Path to x0xd binary")
-    p.add_argument("--out", type=Path, default=Path("/tmp/x0x-resilience-out"), help="Output directory")
+    p.add_argument(
+        "--out",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory (default {DEFAULT_OUT_DIR}, ext4)",
+    )
     p.add_argument("--baseline", type=Path, default=None, help="Optional baseline-0621.json path")
     p.add_argument("--duration-scale", type=float, default=1.0, help="Scale factor for all window durations (e.g. 0.05)")
     p.add_argument("--dry-run", action="store_true", help="Print the full timed schedule as JSON and exit (no root needed)")
@@ -2854,9 +3782,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cycles", type=int, default=6, help="Number of 2 h chaos cycles for r6 (default 6 = 12 h)")
     p.add_argument("--nodes", type=int, default=16, help="Total x0xd nodes for r6 (default 16)")
     p.add_argument("--k6", type=Path, default=None, help="Optional path to k6 binary (skipped if absent)")
-    p.add_argument("--cargo-lock", type=Path, default=DEFAULT_CARGO_LOCK, help="Cargo.lock path for ant-quic version detection")
+    p.add_argument(
+        "--cargo-lock",
+        type=Path,
+        default=None,
+        help="Optional Cargo.lock path for the binary under test (when omitted with --binary, probes binary --version instead of checkout Cargo.lock)",
+    )
     p.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT, help="Ext4 root dir for daemon data (default /var/tmp/x0x-resilience)")
-    p.add_argument("--allowlist", type=Path, default=None, help="Optional ERROR allowlist regex file")
+    p.add_argument("--allowlist", type=Path, default=None, help="Optional extra ERROR allowlist regex file (extends shipped default SIGTERM-churn allowlist)")
+    p.add_argument(
+        "--no-default-allowlist",
+        action="store_true",
+        help="Disable the shipped default SIGTERM-churn teardown ERROR allowlist",
+    )
     p.add_argument("--sample-interval-secs", type=float, default=30.0, help="Telemetry sample interval (default 30s)")
     return p
 

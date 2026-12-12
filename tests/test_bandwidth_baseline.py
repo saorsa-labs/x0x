@@ -566,6 +566,20 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
         errors = harness.validate_harness_report(report)
         self.assertTrue(any("leaf-0" in err for err in errors), errors)
 
+    def test_validate_auto_promote_zero_still_strict_for_063_leaf(self) -> None:
+        report = _canned_valid_report()
+        report["config"] = {"nodes": 3, "seeds": 1, "auto_promote": 0, "leaf": 2}
+        report["nodes"].pop("autopromote-0")
+        report["nodes"]["seed-0"]["version"] = "0.63.1"
+        report["nodes"]["leaf-0"]["version"] = "0.63.1"
+        report["nodes"]["leaf-1"]["version"] = "0.63.1"
+        report["nodes"]["leaf-0"]["summary"]["participation"] = {
+            "mode_start": "leaf",
+            "mode_end": "leaf",
+        }
+        errors = harness.validate_harness_report(report, require_auto_promote=False)
+        self.assertTrue(any("leaf-0" in err for err in errors), errors)
+
     def test_wait_for_promotion_skips_when_not_required(self) -> None:
         class _NeverPolledDaemon:
             name = "leaf-0"

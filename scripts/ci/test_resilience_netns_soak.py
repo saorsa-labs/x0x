@@ -3,15 +3,19 @@
 
 from __future__ import annotations
 
+import fcntl
 import gzip
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import textwrap
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "resilience-netns-soak.py"
 SPEC = importlib.util.spec_from_file_location("resilience_netns_soak", SCRIPT_PATH)
@@ -80,6 +84,9 @@ class TestSchedules(unittest.TestCase):
         pmtu_wins = [w for w in sched["windows"] if w["kind"] == "r6_impaired_pmtu"]
         self.assertEqual(len(pmtu_wins), 6)
         self.assertTrue(all(w["params"]["bridge_mtu"] == 1280 and w["params"]["drop_pmtu_icmp"] for w in pmtu_wins))
+        churn_wins = [w for w in sched["windows"] if w["kind"] == "r6_rolling_churn"]
+        self.assertEqual(len(churn_wins), 6)
+        self.assertTrue(all(w["params"]["leaf_churn_interval_s"] == 600.0 for w in churn_wins))
 
         # 9-cycle check + duration-scale compression
         sched9 = MOD.build_schedule("r6", duration_scale=0.05, warmup_secs=3600, cycles=9, nodes=10)
@@ -87,6 +94,12 @@ class TestSchedules(unittest.TestCase):
         asym_cycles = [w["cycle"] for w in sched9["windows"] if w["kind"] == "r6_partition" and w["params"]["cut_mode"] == "asymmetric_w2e"]
         self.assertEqual(asym_cycles, [3, 6, 9])
         self.assertAlmostEqual(sched9["warmup_secs"], 180.0, places=3)
+
+    def test_plan_rolling_churn_spreads_one_leaf_every_10_min(self) -> None:
+        plan_c1 = MOD.plan_rolling_churn_offsets(1500.0, 4, interval_s=600.0, start_leaf_idx=0)
+        self.assertEqual(plan_c1, [(0.0, 0, "SIGKILL"), (600.0, 1, "SIGTERM"), (1200.0, 2, "SIGKILL")])
+        plan_c2 = MOD.plan_rolling_churn_offsets(1500.0, 4, interval_s=600.0, start_leaf_idx=3)
+        self.assertEqual(plan_c2, [(0.0, 3, "SIGTERM"), (600.0, 0, "SIGKILL"), (1200.0, 1, "SIGTERM")])
 
 
 class TestAntQuicVersionGating(unittest.TestCase):
@@ -139,6 +152,25 @@ class TestAntQuicVersionGating(unittest.TestCase):
             ver2, src2 = MOD.detect_ant_quic_version(cargo_lock=Path("/nonexistent/Cargo.lock"), binary=fake_bin)
             self.assertEqual(ver2, "0.37.4")
             self.assertEqual(src2, "binary_version")
+
+            # A --binary without ant-quic in --version must NOT inherit checkout Cargo.lock's 0.37.3.
+            fake_v062 = Path(tmp) / "fake-v062-x0xd"
+            fake_v062.write_text("#!/bin/sh\necho 'x0xd 0.62.1'\n", encoding="utf-8")
+            fake_v062.chmod(0o755)
+            ver3, src3 = MOD.detect_ant_quic_version(cargo_lock=None, binary=fake_v062)
+            self.assertIsNone(ver3)
+            self.assertIn("pass --cargo-lock", src3)
+
+            # Passing explicit --cargo-lock for the binary under test resolves its exact version.
+            v062_lock = Path(tmp) / "v062.Cargo.lock"
+            v062_lock.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.2"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.62.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+            ver4, src4 = MOD.detect_ant_quic_version(cargo_lock=v062_lock, binary=fake_v062)
+            self.assertEqual(ver4, "0.37.2")
+            self.assertTrue(src4.startswith("cargo_lock:"))
 
 
 class TestMathAndTelemetry(unittest.TestCase):
@@ -197,6 +229,147 @@ class TestMathAndTelemetry(unittest.TestCase):
             self.assertLessEqual(total_sz, 200)
             self.assertGreater(rot.pruned_files, 0)
 
+    def test_log_rotator_enforces_cap_across_full_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            logs_dir = out_dir / "logs"
+            logs_dir.mkdir()
+            active_log = logs_dir / "node1.log"
+            (out_dir / "samples.csv").write_bytes(b"X" * 150)
+            active_log.write_bytes(b"B" * 400)
+            rot = MOD.LogRotator(
+                out_dir / "log_archives", monitor_dir=out_dir, interval_secs=3600.0, cap_bytes=200
+            )
+            rot.maybe_rotate([active_log], force=True)
+            # Active log was rotated and truncated; archives must be pruned because samples.csv+archive > 200.
+            self.assertLessEqual(MOD.LogRotator._dir_size_bytes(out_dir), 200)
+
+            # Even if an active log itself exceeds cap with no archives, _enforce_cap truncates it.
+            active_log.write_bytes(b"Z" * 500)
+            rot._enforce_cap(active_logs=[active_log])
+            self.assertEqual(active_log.stat().st_size, 0)
+            self.assertGreaterEqual(rot.truncated_active_logs, 1)
+
+    def test_resilience_daemon_opens_log_with_o_append_no_sparse_nuls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "logs" / "n1.log"
+            log_path.parent.mkdir()
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            with mock.patch.object(MOD.ResilienceDaemon, "_spawn_process", return_value=fake_proc):
+                d = MOD.ResilienceDaemon(
+                    "n1", "leaf_prc", "ns1", Path("/bin/true"), "network_id = 'x'\n", root / "work", log_path
+                )
+            try:
+                flags = fcntl.fcntl(d._log_fp.fileno(), fcntl.F_GETFL)
+                self.assertTrue(bool(flags & os.O_APPEND), "initial log FD must have O_APPEND")
+                d._log_fp.write("line-before-rotate\n")
+                d._log_fp.flush()
+                rot = MOD.LogRotator(root / "archives", monitor_dir=root)
+                self.assertEqual(rot.maybe_rotate([log_path], force=True), 1)
+                self.assertEqual(log_path.stat().st_size, 0)
+                d._log_fp.write("line-after-rotate\n")
+                d._log_fp.flush()
+                raw = log_path.read_bytes()
+                self.assertNotIn(b"\x00", raw)
+                self.assertEqual(raw, b"line-after-rotate\n")
+                self.assertEqual(d.read_new_log_lines(), ["line-after-rotate"])
+            finally:
+                d._log_fp.close()
+
+    def test_extract_status_bandwidth_and_per_window_generation_deltas(self) -> None:
+        tx, rx = MOD.extract_status_bandwidth(
+            {"bandwidth": {"sent_bytes": {"total": 1000}, "received_bytes": {"total": 2500}}}
+        )
+        self.assertEqual((tx, rx), (1000, 2500))
+        self.assertEqual(MOD.extract_status_bandwidth({"bandwidth": None}), (None, None))
+        self.assertEqual(MOD.extract_status_bandwidth({}), (None, None))
+
+        mib = 1024 * 1024
+        # Clean window 1 (0..3600s, gen 1): +2 MiB tx, +1 MiB rx -> 3 MiB/h.
+        # Fault window (3600..7200s): huge +500 MiB spike (must NOT leak into _clean!).
+        # Restart into gen 2 before clean window 2 (7200..10800s): counters reset to 0 -> +2 MiB tx, +1 MiB rx -> 3 MiB/h.
+        samples = [
+            MOD.SamplePoint(0.0, "c01_clean", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 10 * mib, 5 * mib),
+            MOD.SamplePoint(3600.0, "c01_clean", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 12 * mib, 6 * mib),
+            MOD.SamplePoint(5400.0, "c01_impaired", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 512 * mib, 506 * mib),
+            MOD.SamplePoint(7200.0, "c02_clean", "rel1", "relay", False, 2, 80.0, 40.0, 20, 10, 5, 0, 0),
+            MOD.SamplePoint(10800.0, "c02_clean", "rel1", "relay", False, 2, 80.0, 40.0, 20, 10, 5, 2 * mib, 1 * mib),
+        ]
+        by_role = MOD.compute_role_bandwidth_mib_per_h(samples, phase_suffix="_clean")
+        self.assertAlmostEqual(by_role["relay"], 3.0, places=4)
+
+    def test_gossip_subscriber_receipt_computation(self) -> None:
+        diag_before = {
+            "outbound_by_topic_named": [{"name": "x0x.resilience.r6.gossip", "topic_id_hex8": "deadbeef12345678"}],
+            "pubsub_stages": {"ingress_by_topic": {"deadbeef12345678": {"accepted_unique": 10}}},
+        }
+        hex8 = MOD.extract_gossip_topic_hex8(diag_before, "x0x.resilience.r6.gossip")
+        self.assertEqual(hex8, "deadbeef12345678")
+        self.assertEqual(MOD.extract_gossip_topic_accepted_unique(diag_before, hex8), 10)
+        pct, got, exp = MOD.compute_gossip_subscriber_receipt_pct(
+            {"n1": 10, "n2": 20, "n3": 30},
+            {"n1": 16, "n2": 27, "n3": 37},
+            {"n1": 4, "n2": 3, "n3": 3},
+        )
+        # total_pub=10; n1 expects 6 (got 6), n2 expects 7 (got 7), n3 expects 7 (got 7) -> 20/20 = 100%
+        self.assertEqual((pct, got, exp), (100.0, 20, 20))
+
+    def test_detect_migration_advance_and_intra_segment_dm_pairs(self) -> None:
+        # Cumulative successful == 1 from prior iteration must NOT short-circuit when mig_a0 == 1.
+        self.assertIsNone(
+            MOD.detect_migration_advance({"migration": {"successful": 1}}, {"migration": None}, 1, 0)
+        )
+        self.assertEqual(
+            MOD.detect_migration_advance({"migration": {"successful": 2}}, {"migration": {"successful": 0}}, 1, 0),
+            "a",
+        )
+        self.assertEqual(
+            MOD.detect_migration_advance({"migration": {"successful": 1}}, {"migration": {"successful": 1}}, 1, 0),
+            "b",
+        )
+
+        nodes = [
+            types.SimpleNamespace(name="w1", segment="west"),
+            types.SimpleNamespace(name="e1", segment="east"),
+            types.SimpleNamespace(name="w2", segment="west"),
+            types.SimpleNamespace(name="e2", segment="east"),
+        ]
+        for seq in range(12):
+            pair = MOD.select_dm_pair(nodes, seq, intra_segment_only=True)
+            assert pair is not None
+            self.assertEqual(pair[0].segment, pair[1].segment)
+            self.assertNotEqual(pair[0].name, pair[1].name)
+
+    def test_classify_peer_relay_probe_and_default_allowlist(self) -> None:
+        self.assertEqual(MOD.classify_peer_relay_probe(0, "Configuration is valid", "")[0], "SUPPORTED")
+        self.assertEqual(
+            MOD.classify_peer_relay_probe(
+                1,
+                "FINDING  config key `peer_relay` is not a recognised setting and is ignored",
+                "Error: configuration has 1 finding(s)",
+            )[0],
+            "UNSUPPORTED",
+        )
+        self.assertEqual(
+            MOD.classify_peer_relay_probe(1, "", "error: failed to load exec ACL: permission denied")[0],
+            "ERROR",
+        )
+        self.assertEqual(MOD.classify_peer_relay_probe(-11, "", "")[0], "ERROR")
+
+        default_al = MOD.load_error_allowlist(None, include_default=True)
+        self.assertGreaterEqual(len(default_al), 3)
+        teardown_line = "2026-12-12T00:00:00Z ERROR ant_quic::nat_traversal_api: endpoint closed during shutdown"
+        real_err_line = "2026-12-12T00:00:00Z ERROR x0x::kv: failed to apply delta: corrupted state"
+        self.assertTrue(any(p.search(teardown_line) for _, p in default_al))
+        self.assertFalse(any(p.search(real_err_line) for _, p in default_al))
+        self.assertEqual(MOD.load_error_allowlist(None, include_default=False), [])
+        self.assertEqual(
+            MOD.redact_bearer_tokens("curl -H 'Authorization: Bearer secret-tok-123' http://127.0.0.1"),
+            "curl -H 'Authorization: Bearer <REDACTED>' http://127.0.0.1",
+        )
+
 
 class TestGateEvaluation(unittest.TestCase):
     def _r6_passing_metrics(self) -> dict[str, object]:
@@ -212,8 +385,11 @@ class TestGateEvaluation(unittest.TestCase):
             "sentinel_max_trailing4h_anon_slope_mb_per_h": 1.1,
             "sentinel_max_final_over_t60": 1.18,
             "churn_max_gen_drift_pct": 4.5,
+            "clean_gossip_receipt_pct": 99.9,
+            "clean_gossip_publish_acceptance_pct": 100.0,
             "clean_gossip_pct": 99.9,
             "clean_dm_pct": 99.6,
+            "overall_gossip_publish_acceptance_pct": 99.1,
             "overall_gossip_pct": 99.1,
             "overall_dm_pct": 98.4,
             "outbox_settlement_pct": 100.0,
@@ -225,34 +401,50 @@ class TestGateEvaluation(unittest.TestCase):
             "rel1_kill_passed": 6,
             "rel1_kill_total": 6,
             "rel1_kill_max_s": 9.2,
+            "rel1_kill_precondition_misses": 0,
             "pmtu_recovered": 6,
             "pmtu_total": 6,
             "pmtu_recovery_max_s": 14.0,
+            "clean_bandwidth_by_role_mib_per_h": {"seed_full": 5.1, "leaf_prc": 3.3},
             "clean_bandwidth_mib_per_node_h": 4.2,
+            "k6_ran": False,
+            "k6_skip_reason": "k6 binary not passed (--k6)",
         }
 
     def test_r6_gates_pass_with_no_baseline(self) -> None:
         checks, overall = MOD.evaluate_gates("r6", self._r6_passing_metrics(), baseline=None)
         self.assertEqual(overall, "PASS")
         by_id = {c["id"]: c for c in checks}
-        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "no-baseline")
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
         self.assertEqual(by_id["convergence_vs_baseline"]["status"], "no-baseline")
+        self.assertEqual(by_id["clean_window_gossip"]["status"], "PASS")
+        self.assertEqual(by_id["chaos_gossip"]["status"], "REPORT-ONLY")
+        self.assertEqual(by_id["k6_ws_hygiene"]["status"], "REPORT-ONLY")
         self.assertTrue(by_id["bandwidth_vs_baseline"]["passed"])
         self.assertTrue(by_id["convergence_vs_baseline"]["passed"])
+
+    def test_r6_gossip_falls_back_to_report_only_without_subscriber_receipt(self) -> None:
+        m = self._r6_passing_metrics()
+        m.pop("clean_gossip_receipt_pct")
+        checks, overall = MOD.evaluate_gates("r6", m, baseline=None)
+        self.assertEqual(overall, "PASS")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["clean_window_gossip"]["status"], "REPORT-ONLY")
+        self.assertIn("publish acceptance", by_id["clean_window_gossip"]["name"])
 
     def test_r6_gates_fail_on_anon_slope_ratio_and_baseline_regression(self) -> None:
         m = self._r6_passing_metrics()
         m["sentinel_max_trailing4h_anon_slope_mb_per_h"] = 2.4
         m["sentinel_max_final_over_t60"] = 1.45
-        m["clean_bandwidth_mib_per_node_h"] = 12.0
+        m["partition_conv_p95_s"] = 18.0
         baseline = {"bytes_per_node_per_hour": {"leaf": 5.0}, "convergence_s": {"p95": 8.0}}
         checks, overall = MOD.evaluate_gates("r6", m, baseline=baseline)
         self.assertEqual(overall, "FAIL")
         by_id = {c["id"]: c for c in checks}
         self.assertEqual(by_id["sentinel_trailing4h_anon_slope"]["status"], "FAIL")
         self.assertEqual(by_id["sentinel_rss_ratio_t60"]["status"], "FAIL")
-        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "FAIL")
-        self.assertEqual(by_id["convergence_vs_baseline"]["status"], "PASS")  # 12.5 <= max(10, 13)
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
+        self.assertEqual(by_id["convergence_vs_baseline"]["status"], "FAIL")  # 18.0 > max(10, 13)
 
     def test_r2_gates_allow_stage4_skip_and_one_infra_rerun(self) -> None:
         m = {
@@ -278,8 +470,11 @@ class TestGateEvaluation(unittest.TestCase):
             "cycle_b_total": 6,
             "cycle_b_failover_max_s": 11.4,
             "cycle_b_dm_pct": 98.5,
+            "cycle_b_outbox_pct": 100.0,
+            "cycle_b_precondition_misses": 1,
             "cycle_c_status": "SKIP",
             "cycle_c_detail": "binary lacks peer_relay support",
+            "bandwidth_by_role_mib_per_h": {"relay": 4.0, "leaf_prc": 2.0},
             "bandwidth_mib_per_node_h": 3.0,
         }
         checks, overall = MOD.evaluate_gates("r2", m, baseline=None)
@@ -288,7 +483,14 @@ class TestGateEvaluation(unittest.TestCase):
         self.assertEqual(by_id["r2_cycle_a"]["status"], "PASS")
         self.assertEqual(by_id["r2_cycle_a_stage4"]["status"], "SKIP")
         self.assertEqual(by_id["r2_cycle_c"]["status"], "SKIP")
-        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "no-baseline")
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
+        self.assertIn("precond_misses=1", by_id["r2_cycle_b"]["observed"])
+
+        # Outbox settlement < 100% must FAIL Cycle B
+        m_bad_ob = dict(m, cycle_b_outbox_pct=83.3)
+        checks_ob, overall_ob = MOD.evaluate_gates("r2", m_bad_ob, baseline=None)
+        self.assertEqual(overall_ob, "FAIL")
+        self.assertEqual({c["id"]: c for c in checks_ob}["r2_cycle_b"]["status"], "FAIL")
 
         # 2 infra reruns must FAIL Cycle A
         m["cycle_a_infra_reruns"] = 2
@@ -356,6 +558,42 @@ class TestConfigAndIsolation(unittest.TestCase):
         v_host = MOD.audit_namespace_isolation("p_a", [], [], host_veth, host_ifindices={1, 2})
         self.assertTrue(any("peers into host netns" in msg for msg in v_host))
 
+        # Fail-closed check: veth with link_netns=None and link_netnsid=None (Linux default for host netns)
+        host_veth_no_nsid = [{"ifname": "eth0", "linkinfo": {"info_kind": "veth"}, "link_index": 2}]
+        v_fc = MOD.audit_namespace_isolation(
+            "p_a", [], [], host_veth_no_nsid, lab_namespaces={"p_a", "r_a", "wan"}
+        )
+        self.assertTrue(any("fail-closed host-veth check" in msg for msg in v_fc))
+
+        # Valid lab-peered veth passes fail-closed check
+        lab_veth = [{"ifname": "lo"}, {"ifname": "eth0", "link_netns": "r_a", "link_index": 5}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation("p_a", clean_v4, [], lab_veth, lab_namespaces={"p_a", "r_a", "wan"}),
+            [],
+        )
+
+        # Host link peering into a lab namespace must fail
+        host_links = [{"ifname": "veth_leak", "link_netns": "wan"}, {"ifname": "eth0"}]
+        self.assertTrue(
+            any("veth_leak" in msg for msg in MOD.audit_host_links(host_links, {"wan", "p_a"}))
+        )
+
+        # Active `ip route get 65.21.157.229` probe audit
+        self.assertEqual(
+            MOD.audit_external_route_probe("wan_br", "65.21.157.229", 2, "", "RTNETLINK answers: Network is unreachable", is_wan_core=True),
+            [],
+        )
+        self.assertTrue(
+            MOD.audit_external_route_probe("wan_br", "65.21.157.229", 0, "65.21.157.229 via 192.168.1.1 dev eth0", "", is_wan_core=True)
+        )
+        self.assertEqual(
+            MOD.audit_external_route_probe("p_a", "65.21.157.229", 0, "65.21.157.229 via 10.10.1.1 dev eth0 src 10.10.1.2", "", is_wan_core=False),
+            [],
+        )
+        self.assertTrue(
+            MOD.audit_external_route_probe("p_a", "65.21.157.229", 0, "65.21.157.229 via 172.16.0.1 dev eth0", "", is_wan_core=False)
+        )
+
     def test_ipv6_hemisphere_routing_prefixes_and_result_md(self) -> None:
         import ipaddress
 
@@ -377,13 +615,68 @@ class TestConfigAndIsolation(unittest.TestCase):
                 "ant_quic_source": "cargo_lock",
                 "duration_scale": 1.0,
                 "baseline_path": None,
+                "default_allowlist_enabled": True,
                 "checks": [
-                    {"name": "Bandwidth", "threshold": "<= 1.15x", "observed": "4.2", "status": "no-baseline"},
+                    {"name": "Bandwidth", "threshold": "REPORT-ONLY", "observed": "leaf=4.2", "status": "REPORT-ONLY"},
                 ],
             }
         )
         self.assertIn("**PASS**", md)
-        self.assertIn("**no-baseline**", md)
+        self.assertIn("**REPORT-ONLY**", md)
+        self.assertIn("Report-Only Gates", md)
+        self.assertIn("Shipped Default ERROR Allowlist", md)
+
+
+class TestRunnerResilienceAndDefaults(unittest.TestCase):
+    def test_cli_defaults_out_ext4_and_cargo_lock_none(self) -> None:
+        args = MOD.build_arg_parser().parse_args(["r2"])
+        self.assertEqual(args.out, Path("/var/tmp/x0x-resilience"))
+        self.assertIsNone(args.cargo_lock)
+        self.assertFalse(args.no_default_allowlist)
+
+    def test_runner_writes_summary_on_unhandled_exception_and_system_exit(self) -> None:
+        for exc_obj, expected_rc in ((RuntimeError("boom"), 2), (SystemExit(143), 143)):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_bin = root / "x0xd"
+                fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                args = MOD.build_arg_parser().parse_args(
+                    ["r2", "--binary", str(fake_bin), "--out", str(root / "out")]
+                )
+                args.scenario = "r2"
+                runner = MOD.ResilienceSoakRunner(args)
+                with mock.patch.object(runner, "_run_r2", side_effect=exc_obj):
+                    rc = runner.run()
+                self.assertEqual(rc, expected_rc)
+                summary_path = root / "out" / "summary.json"
+                result_md = root / "out" / "RESULT.md"
+                self.assertTrue(summary_path.is_file())
+                self.assertTrue(result_md.is_file())
+                doc = json.loads(summary_path.read_text(encoding="utf-8"))
+                self.assertTrue(doc["abort_reason"])
+
+    def test_safe_restart_records_miss_without_aborting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            args = MOD.build_arg_parser().parse_args(
+                ["r6", "--binary", str(fake_bin), "--out", str(root / "out")]
+            )
+            args.scenario = "r6"
+            runner = MOD.ResilienceSoakRunner(args)
+            node = mock.MagicMock()
+            node.name = "prc_churn_1"
+            node.offline = False
+            node.restart.side_effect = MOD.InfraError("failed health check within 45s")
+            ok, r_s = runner._safe_restart(node, "c01_rolling_churn", "leaf_churn", retries=0)
+            self.assertFalse(ok)
+            self.assertIsNone(r_s)
+            self.assertEqual(runner.rejoin_attempts, 1)
+            self.assertEqual(runner.rejoin_misses, 1)
+            self.assertTrue(node.offline)
 
 
 class TestDryRunEndToEnd(unittest.TestCase):
