@@ -131,13 +131,14 @@ enabled = true                        # db at <data_dir>/history.db
 [gossip]                              # overlay tuning
 
 [network]                             # transport limits and NAT/relay tuning
-auto_promote_public = true            # bounded relay after 15 min reachability, gossip stays Leaf (false opts out)
+auto_promote_public = true            # 1 promoter/site after 15 min reachability, gossip stays Leaf
 # max_upload_mbps = 3.0               # unset: 3.0 Leaf / off Full; 0.0 off; 0.01..=100000.0
+# site_max_upload_mbps = 8.0          # shared Leaf site cap (1.0 floor; 0.0 off)
 # relay_forward_mode = "hybrid"       # "hybrid" (default) or "stream"
-# auto_migrate = true                 # relay-to-direct migration (false opts out)
-# standby_relay_failover = true       # standby relay failover (false opts out)
-# nat64_synthesis = true              # PREF64/NAT64 synthesis (false opts out)
-# keep_alive_policy = "path_adaptive" # "path_adaptive" (default) or "fixed"
+# auto_migrate = true                 # relay-to-direct migration
+# standby_relay_failover = true       # standby relay failover
+# nat64_synthesis = true              # PREF64/NAT64 synthesis
+# keep_alive_policy = "path_adaptive" # "path_adaptive" or "fixed"
 
 [peer_relay]                          # DM relay fallback (opt-in)
 enabled = false

@@ -33,6 +33,8 @@ use self::bandwidth::{BandwidthCounters, BandwidthKind};
 pub mod upload_cap;
 use self::upload_cap::{UploadCap, UploadClass};
 mod link;
+/// Per-site upload budget sharing and single-promoter election (`[network] site_max_upload_mbps`).
+pub mod site_budget;
 use self::link::LinkNode;
 mod stream;
 pub use self::stream::{StreamRecv, StreamSend};
@@ -7710,6 +7712,16 @@ impl NetworkNode {
                 .collect(),
             None => Vec::new(),
         }
+    }
+
+    /// Snapshot of the endpoint's mDNS browsing/advertising state and
+    /// discovered LAN peers (`ant-quic` 0.37.2).
+    ///
+    /// Returns `None` when the network node is not yet initialised or runs on
+    /// an in-memory simulation link.
+    pub async fn mdns_snapshot(&self) -> Option<ant_quic::mdns::MdnsSnapshot> {
+        let node = self.node.read().await.as_ref().cloned()?;
+        Some(node.quic()?.inner_endpoint().mdns_snapshot())
     }
 
     /// Connected peers with the locally observed origin of each connection
