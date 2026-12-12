@@ -1681,7 +1681,29 @@ async fn withdrawn_card_supersedes_keyless_discovery_stub() {
         .unwrap();
     assert_eq!(import_live.status(), StatusCode::OK);
 
-    let withdrawn_card = signed_test_card(&group_id, &owner, &outsider, 2, true);
+    let outsider_withdrawn = signed_test_card(&group_id, &owner, &outsider, 2, true);
+    let import_outsider = authed_client(&d)
+        .post(d.url("/groups/cards/import"))
+        .json(&outsider_withdrawn)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(import_outsider.status(), StatusCode::OK);
+
+    let state_after_outsider: Value = authed_client(&d)
+        .get(d.url(&format!("/groups/{group_id}/state")))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        state_after_outsider["withdrawn"], false,
+        "outsider-signed withdrawn card must not withdraw stub: {state_after_outsider:?}"
+    );
+
+    let withdrawn_card = signed_test_card(&group_id, &owner, &owner, 3, true);
     let import_withdrawn = authed_client(&d)
         .post(d.url("/groups/cards/import"))
         .json(&withdrawn_card)
