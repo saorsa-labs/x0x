@@ -243,6 +243,13 @@ class TestNatMatrixX0x(unittest.TestCase):
             self.assertEqual(MOD.resolve_ant_quic_version(lock_single), "0.38.0")
             self.assertEqual(MOD.check_x6_ant_quic_version(lock_single), "0.38.0")
 
+            self.assertFalse(MOD.x6_stage4_supported("0.37.2"))
+            self.assertFalse(MOD.x6_stage4_supported("0.37.3"))
+            self.assertTrue(MOD.x6_stage4_supported("0.37.4"))
+            self.assertTrue(MOD.x6_stage4_supported("0.37.4-rc.1"))
+            self.assertTrue(MOD.x6_stage4_supported("0.38.0"))
+            self.assertFalse(MOD.x6_stage4_supported("not-a-semver"))
+
             self.assertIsNone(MOD.resolve_ant_quic_version(Path(tmp) / "missing.lock"))
             with self.assertRaises(MOD.InfraError):
                 MOD.check_x6_ant_quic_version(Path(tmp) / "missing.lock")
@@ -1241,10 +1248,16 @@ class TestNatMatrixX0x(unittest.TestCase):
     def _run_mocked_x6(
         self,
         *,
+        ant_quic_version: str = "0.37.3",
+        active_relay: str = "rel1",
         drift_gen_during_hold: bool = False,
+        fail_stage3_zero_relay: bool = False,
+        fail_stage5_zero_survivor: bool = False,
+        github_actions: bool = False,
         events_out: list[str] | None = None,
-    ) -> tuple[dict, list[str], dict]:
+    ) -> tuple[dict, list[str], dict, str]:
         events: list[str] = events_out if events_out is not None else []
+        survivor_relay = "rel2" if active_relay == "rel1" else "rel1"
         observed: dict = {
             "hold_log_paths": None,
             "standby_waits": 0,
@@ -1267,6 +1280,7 @@ class TestNatMatrixX0x(unittest.TestCase):
             "rel1_bytes": 0,
             "rel2_bytes": 0,
             "rel1_alive": True,
+            "rel2_alive": True,
             "stage5_recover_attempt": 0,
         }
 
@@ -1275,7 +1289,7 @@ class TestNatMatrixX0x(unittest.TestCase):
                 self._name = name
 
             def poll(self) -> int | None:
-                if self._name == "rel1" and not state["rel1_alive"]:
+                if self._name in ("rel1", "rel2") and not state[f"{self._name}_alive"]:
                     return -9
                 return None
 
@@ -1293,8 +1307,8 @@ class TestNatMatrixX0x(unittest.TestCase):
 
             def kill(self) -> None:
                 events.append(f"kill:{self.name}")
-                if self.name == "rel1":
-                    state["rel1_alive"] = False
+                if self.name in ("rel1", "rel2"):
+                    state[f"{self.name}_alive"] = False
 
             def diag(self) -> dict:
                 if self.name == "rel1":
@@ -1351,10 +1365,12 @@ class TestNatMatrixX0x(unittest.TestCase):
             def send_dm(self, to_agent: str, msg: str, *, raw_ack_ms: int = 5000) -> dict:
                 if state["blocked"]:
                     state["block_pkts"] += 2
-                    if state["rel1_alive"]:
-                        state["rel1_bytes"] += 1200
-                    else:
-                        state["rel2_bytes"] += 1200
+                    if fail_stage3_zero_relay and msg.startswith("x6-s3-"):
+                        return {"ok": True, "path": "raw_quic_acked"}
+                    if state[f"{active_relay}_alive"]:
+                        state[f"{active_relay}_bytes"] += 1200
+                    elif not fail_stage5_zero_survivor:
+                        state[f"{survivor_relay}_bytes"] += 1200
                 else:
                     state["direct_ab_pkts"] += 2
                     state["direct_ba_pkts"] += 2
@@ -1369,14 +1385,15 @@ class TestNatMatrixX0x(unittest.TestCase):
                 state["stage5_recover_attempt"] += 1
                 if state["stage5_recover_attempt"] == 1:
                     return 502, {"ok": False, "error": "relay_dead"}
-                state["rel2_bytes"] += 1000
+                if not fail_stage5_zero_survivor:
+                    state[f"{survivor_relay}_bytes"] += 1000
                 return 200, {"ok": True, "path": "raw_quic_acked"}
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             lock_path = tmp_dir / "Cargo.lock"
             lock_path.write_text(
-                '[[package]]\nname = "ant-quic"\nversion = "0.37.3"\n\n'
+                f'[[package]]\nname = "ant-quic"\nversion = "{ant_quic_version}"\n\n'
                 '[[package]]\nname = "x0x"\nversion = "0.63.1"\ndependencies = ["ant-quic"]\n',
                 encoding="utf-8",
             )
@@ -1464,7 +1481,10 @@ class TestNatMatrixX0x(unittest.TestCase):
                     observed["stage5_wait_timeout"] = timeout_s
                 return real_wait_until(predicate, timeout_s, interval_s=0.0, desc=desc)
 
+            env_patch = {"GITHUB_ACTIONS": "true"} if github_actions else {"GITHUB_ACTIONS": ""}
+            out_buf = io.StringIO()
             with (
+                mock.patch.dict(os.environ, env_patch, clear=False),
                 mock.patch.object(MOD, "X0xNetnsLab", FakeLab),
                 mock.patch.object(MOD, "_wait_external_addr", return_value="198.52.4.10:5483"),
                 mock.patch.object(MOD, "_wait_gossip_discover", return_value=None),
@@ -1472,14 +1492,62 @@ class TestNatMatrixX0x(unittest.TestCase):
                 mock.patch.object(MOD, "wait_x3_stale_handshakes_expired", side_effect=fake_stale_hold),
                 mock.patch.object(MOD, "wait_x3_standby_armed", side_effect=fake_standby_arm),
                 mock.patch.object(MOD, "wait_until", side_effect=spy_wait_until),
+                redirect_stdout(out_buf),
             ):
                 result = MOD.run_x6_standby_relay_kill_and_remigration(
                     tmp_dir / "x0xd", tmp_dir / "art", cargo_lock=lock_path
                 )
-            return result, events, observed
+            return result, events, observed, out_buf.getvalue()
 
-    def test_x6_holds_stale_handshakes_and_arms_standby_before_unblock_and_blackhole(self) -> None:
-        result, events, observed = self._run_mocked_x6()
+    def test_x6_on_0373_skips_only_stage4_and_runs_stage5_after_stage3(self) -> None:
+        result, events, observed, stdout = self._run_mocked_x6(
+            ant_quic_version="0.37.3", active_relay="rel2", github_actions=True
+        )
+        self.assertEqual(
+            events,
+            [
+                "block:True",
+                "stale_hold",
+                "block:False",
+                "standby_arm:1",
+                "block:True",
+                "kill:rel2",
+            ],
+        )
+        self.assertEqual(len(observed["hold_log_paths"]), 2)
+        self.assertEqual(observed["standby_waits"], 1)
+        self.assertEqual(observed["stage4_polls"], 0)
+        self.assertEqual(observed["stage5_wait_timeout"], MOD.X6_STAGE5_RECOVERY_TIMEOUT_S)
+        self.assertTrue(observed["stage5_dm_calls"])
+        self.assertEqual(
+            observed["stage5_dm_calls"][0][1:],
+            (MOD.X6_STAGE5_DM_RAW_ACK_MS, MOD.X6_STAGE5_DM_TIMEOUT_S),
+        )
+        self.assertEqual(len(observed["stage5_connect_calls"]), 1)
+        self.assertEqual(observed["stage5_connect_calls"][0][3], MOD.X6_STAGE5_CONNECT_TIMEOUT_S)
+        self.assertEqual(result["ant_quic_version"], "0.37.3")
+        self.assertEqual(result["stage4"], MOD.X6_STAGE4_SKIP_REASON)
+        self.assertTrue(result["stage4"].startswith("SKIP: ant-quic < 0.37.4"))
+        self.assertIsNone(result["gen_a_s4"])
+        self.assertIsNone(result["remigration_generation_preserved"])
+        self.assertIsNone(result["remigrated_side"])
+        self.assertIsNone(result["stage4_direct_bytes_delta"])
+        self.assertIsNone(result["stage4_relay_bytes_delta"])
+        self.assertIsNone(result["stage5_standby_arm_wait_s"])
+        self.assertEqual(result["stage1_stale_handshake_hold_s"], 32.0)
+        self.assertEqual(result["stage1_hold_source"], "log")
+        self.assertEqual(result["stage3_standby_arm_wait_s"], 3.5)
+        self.assertEqual(result["stage3_per_relay_bytes_delta"], {"rel1": 0, "rel2": 7200})
+        self.assertEqual(result["prekill_relay_bytes_delta"], {"rel1": 0, "rel2": 7200})
+        self.assertEqual(result["killed_relay"], "rel2")
+        self.assertEqual(result["survivor_relay"], "rel1")
+        self.assertGreater(result["survivor_relay_bytes_delta"], 0)
+        self.assertIn(f"::notice title=x6 stage4 skipped::{MOD.X6_STAGE4_SKIP_REASON}", stdout)
+
+    def test_x6_on_0374_runs_full_stages_1_to_5_including_stage4_remigration(self) -> None:
+        result, events, observed, stdout = self._run_mocked_x6(
+            ant_quic_version="0.37.4", active_relay="rel1", github_actions=True
+        )
         self.assertEqual(
             events,
             [
@@ -1495,22 +1563,125 @@ class TestNatMatrixX0x(unittest.TestCase):
             ],
         )
         self.assertEqual(len(observed["hold_log_paths"]), 2)
+        self.assertEqual(observed["standby_waits"], 2)
         self.assertEqual(observed["stage4_polls"], 2)
         self.assertEqual(observed["stage5_wait_timeout"], MOD.X6_STAGE5_RECOVERY_TIMEOUT_S)
-        self.assertTrue(observed["stage5_dm_calls"])
-        self.assertEqual(
-            observed["stage5_dm_calls"][0][1:],
-            (MOD.X6_STAGE5_DM_RAW_ACK_MS, MOD.X6_STAGE5_DM_TIMEOUT_S),
-        )
-        self.assertEqual(len(observed["stage5_connect_calls"]), 1)
-        self.assertEqual(observed["stage5_connect_calls"][0][3], MOD.X6_STAGE5_CONNECT_TIMEOUT_S)
-        self.assertEqual(result["stage1_stale_handshake_hold_s"], 32.0)
-        self.assertEqual(result["stage1_hold_source"], "log")
-        self.assertEqual(result["stage3_standby_arm_wait_s"], 3.5)
+        self.assertEqual(result["ant_quic_version"], "0.37.4")
+        self.assertEqual(result["stage4"], "PASS")
+        self.assertEqual(result["gen_a_s4"], 3)
+        self.assertTrue(result["remigration_generation_preserved"])
+        self.assertEqual(result["remigrated_side"], "a")
+        self.assertGreater(result["stage4_direct_bytes_delta"], 0)
         self.assertEqual(result["stage5_standby_arm_wait_s"], 3.5)
         self.assertEqual(result["killed_relay"], "rel1")
         self.assertEqual(result["survivor_relay"], "rel2")
-        self.assertTrue(result["remigration_generation_preserved"])
+        self.assertNotIn("::notice title=x6 stage4 skipped::", stdout)
+
+    def test_x6_on_0373_still_fails_on_stage3_or_stage5_failure(self) -> None:
+        with self.assertRaises(MOD.AssertionFailure) as ctx_s3:
+            self._run_mocked_x6(ant_quic_version="0.37.3", fail_stage3_zero_relay=True)
+        self.assertIn("X6 Stage 3 failover failed accounting", str(ctx_s3.exception))
+
+        with self.assertRaises(MOD.AssertionFailure) as ctx_s5:
+            self._run_mocked_x6(ant_quic_version="0.37.3", fail_stage5_zero_survivor=True)
+        self.assertIn("X6 Stage 5 surviving relay rel2 forwarded 0 bytes", str(ctx_s5.exception))
+
+    def test_main_records_x6_stage4_skip_in_report_json_and_fails_on_stage5_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "x0xd"
+            fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+            lock_0373 = Path(tmp) / "Cargo.lock"
+            lock_0373.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.3"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.63.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+            report_path = Path(tmp) / "report.json"
+            out_buf = io.StringIO()
+            fake_uname = mock.Mock(stdout="6.8.0-test\n")
+
+            def run_real_x6_via_mocks(
+                _binary: Path, _artifacts: Path, *, cargo_lock: Path = MOD.DEFAULT_CARGO_LOCK
+            ) -> dict:
+                ver = MOD.check_x6_ant_quic_version(cargo_lock)
+                result, _events, _observed, inner_out = self._run_mocked_x6(
+                    ant_quic_version=ver, github_actions=bool(os.environ.get("GITHUB_ACTIONS"))
+                )
+                print(inner_out, end="", flush=True)
+                return result
+
+            with (
+                mock.patch.object(MOD.sys, "platform", "linux"),
+                mock.patch.object(MOD, "run_cmd", return_value=fake_uname),
+                mock.patch.dict(MOD.SCENARIOS, {"x6": (MOD.SCENARIOS["x6"][0], run_real_x6_via_mocks)}),
+                mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=False),
+                redirect_stdout(out_buf),
+            ):
+                rc = MOD.main(
+                    [
+                        "--binary",
+                        str(fake_bin),
+                        "--cargo-lock",
+                        str(lock_0373),
+                        "--scenarios",
+                        "x6",
+                        "--artifacts-dir",
+                        str(Path(tmp) / "artifacts"),
+                        "--json-report",
+                        str(report_path),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            stdout = out_buf.getvalue()
+            self.assertIn(f"::notice title=x6 stage4 skipped::{MOD.X6_STAGE4_SKIP_REASON}", stdout)
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            self.assertEqual(report["passed"], 1)
+            self.assertEqual(report["skipped"], 0)
+            self.assertEqual(report["failed"], 0)
+            self.assertEqual(report["results"][0]["status"], "PASS")
+            self.assertEqual(report["results"][0]["detail"]["stage4"], MOD.X6_STAGE4_SKIP_REASON)
+            self.assertEqual(report["results"][0]["detail"]["killed_relay"], "rel1")
+            self.assertEqual(report["results"][0]["detail"]["survivor_relay"], "rel2")
+
+            fail_report_path = Path(tmp) / "report-fail.json"
+            err_buf = io.StringIO()
+
+            def run_real_x6_stage5_fail(
+                _binary: Path, _artifacts: Path, *, cargo_lock: Path = MOD.DEFAULT_CARGO_LOCK
+            ) -> dict:
+                ver = MOD.check_x6_ant_quic_version(cargo_lock)
+                result, _events, _observed, _inner_out = self._run_mocked_x6(
+                    ant_quic_version=ver, fail_stage5_zero_survivor=True
+                )
+                return result
+
+            with (
+                mock.patch.object(MOD.sys, "platform", "linux"),
+                mock.patch.object(MOD, "run_cmd", return_value=fake_uname),
+                mock.patch.dict(MOD.SCENARIOS, {"x6": (MOD.SCENARIOS["x6"][0], run_real_x6_stage5_fail)}),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(err_buf),
+            ):
+                rc_fail = MOD.main(
+                    [
+                        "--binary",
+                        str(fake_bin),
+                        "--cargo-lock",
+                        str(lock_0373),
+                        "--scenarios",
+                        "x6",
+                        "--artifacts-dir",
+                        str(Path(tmp) / "artifacts-fail"),
+                        "--json-report",
+                        str(fail_report_path),
+                    ]
+                )
+            self.assertEqual(rc_fail, 1)
+            fail_report = json.loads(fail_report_path.read_text(encoding="utf-8"))
+            self.assertEqual(fail_report["passed"], 0)
+            self.assertEqual(fail_report["failed"], 1)
+            self.assertEqual(fail_report["results"][0]["status"], "FAIL")
+            self.assertIn("Stage 5 surviving relay", fail_report["results"][0]["error"])
 
     def test_x6_fails_if_generation_changes_during_stale_handshake_hold(self) -> None:
         events: list[str] = []
