@@ -348,8 +348,8 @@ attempted, sent, deferred and dropped bytes/messages per topic, priority,
 origin and reason before enabling any shed hook.
 
 Bulk-only shedding cannot cover the leading suspects. `classify_x0x_topic`
-currently classifies `x0x.identity.announce.v2` and `x0x/dm/v1/bus` as
-**Critical**, while `x0x.groups.public.v1` and `x0x.machine.announce.v3` are
+currently classifies `x0x.identity.announce.v2` as **Critical** (`x0x/dm/v1/bus`
+is **Normal** since #2487), while `x0x.groups.public.v1` and `x0x.machine.announce.v3` are
 **Normal**. Shards, directory, caps and release include Bulk topics; do not
 generalize that to all announcements. Shedding the top measured topics may
 therefore require an explicit Critical/Normal forwarding policy, with its
