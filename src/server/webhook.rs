@@ -2282,6 +2282,12 @@ async fn run_dm_source(
                 let Some(msg) = maybe_msg else {
                     break;
                 };
+                if msg
+                    .trust_decision
+                    .is_some_and(|d| d != x0x::trust::TrustDecision::Accept)
+                {
+                    continue;
+                }
                 if !msg.verified {
                     continue;
                 }

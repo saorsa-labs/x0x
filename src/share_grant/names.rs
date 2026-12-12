@@ -330,6 +330,7 @@ where
             owner_trusted,
             verified_hosts,
             &payload,
+            is_stranger,
         )
         .await
     };
@@ -351,6 +352,7 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_v2_bytes<F, Fut, H, HFut>(
     store: Option<&super::ShareGrantStore>,
     revocations: Option<&tokio::sync::RwLock<crate::revocation::RevocationSet>>,
@@ -359,6 +361,7 @@ async fn handle_v2_bytes<F, Fut, H, HFut>(
     owner_trusted: F,
     verified_hosts: H,
     payload: &[u8],
+    from_stranger: bool,
 ) -> crate::dm_inbox::DmTypedPayloadCompletionResult
 where
     F: FnOnce(UserId) -> Fut,
@@ -382,7 +385,11 @@ where
     envelope.verify().map_err(|e| e.to_string())?;
     let owner = envelope.grant.owner;
     let outcome = store
-        .accept_reporting(envelope.grant.clone(), super::unix_now_secs())
+        .accept_reporting_with_class(
+            envelope.grant.clone(),
+            super::unix_now_secs(),
+            from_stranger,
+        )
         .await
         .map_err(|refusal| refusal.error.to_string())?;
     // ADR 0079 §2/§3: the names go only into the grantee's name store. The

@@ -87,6 +87,10 @@ pub const MAX_GRANT_PORTS: usize = 64;
 pub const MAX_STORED_GRANTS: usize = 1024;
 /// Maximum received grants retained per foreign grantor (`grant.owner`).
 pub const MAX_RECEIVED_GRANTS_PER_OWNER: usize = 32;
+/// Maximum stranger-origin received grants retained across all foreign
+/// grantors inside [`MAX_STORED_GRANTS`], reserving the remaining capacity
+/// for accepted/trusted grantors.
+pub const MAX_STRANGER_RECEIVED_GRANTS: usize = 256;
 
 /// Maximum byte length of a `Data` capability's `group` or `store` field.
 pub const MAX_GRANT_DATA_FIELD_BYTES: usize = 128;
@@ -635,6 +639,7 @@ struct StoreFile {
 struct StoreState {
     issued: BTreeMap<[u8; 32], ShareGrant>,
     received: BTreeMap<[u8; 32], ShareGrant>,
+    stranger_received_ids: std::collections::HashSet<[u8; 32]>,
 }
 
 impl StoreState {
@@ -877,7 +882,9 @@ impl ShareGrantStore {
         })
     }
 
-    /// A live grant edge, not merely two peers with unrelated grants.
+    /// A live issued grant edge, not merely two peers with unrelated grants.
+    /// Received grants are excluded until explicit owner consent exists so an
+    /// unsolicited foreign grant cannot widen evidence-lookup disclosure.
     pub(crate) fn evidence_context(
         &self,
         a: AgentId,
@@ -897,16 +904,12 @@ impl ShareGrantStore {
                 }
             };
         let state = self.read_state();
-        state
-            .issued
-            .values()
-            .chain(state.received.values())
-            .any(|g| {
-                g.is_active_at(now)
-                    && !revoked.is_share_grant_revoked(&g.grant_id, &g.owner)
-                    && ((g.agents.contains(&a) && matches(&g.grantee, b, b_cert))
-                        || (g.agents.contains(&b) && matches(&g.grantee, a, a_cert)))
-            })
+        state.issued.values().any(|g| {
+            g.is_active_at(now)
+                && !revoked.is_share_grant_revoked(&g.grant_id, &g.owner)
+                && ((g.agents.contains(&a) && matches(&g.grantee, b, b_cert))
+                    || (g.agents.contains(&b) && matches(&g.grantee, a, a_cert)))
+        })
     }
 
     /// One issued grant by id.
@@ -1020,6 +1023,16 @@ impl ShareGrantStore {
         grant: ShareGrant,
         now_unix: u64,
     ) -> Result<DmTypedPayloadCompletion, WriteRefusal<ShareGrantError>> {
+        self.accept_reporting_with_class(grant, now_unix, false)
+            .await
+    }
+
+    pub(crate) async fn accept_reporting_with_class(
+        &self,
+        grant: ShareGrant,
+        now_unix: u64,
+        from_stranger: bool,
+    ) -> Result<DmTypedPayloadCompletion, WriteRefusal<ShareGrantError>> {
         grant.verify()?;
         grant.check_lifetime()?;
         grant.check_start(now_unix)?;
@@ -1049,34 +1062,100 @@ impl ShareGrantStore {
         }
         {
             let mut state = self.write_state();
-            let map = state.role_mut(role);
-            if let Some(held) = map.get(&grant.grant_id) {
-                return if *held == grant {
-                    Ok(DmTypedPayloadCompletion::Duplicate)
-                } else {
-                    Err(ShareGrantError::Conflict.into())
-                };
-            }
             if role == GrantRole::Received {
-                let owner_count = map.values().filter(|g| g.owner == grant.owner).count();
-                if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
-                    map.retain(|_, g| g.owner != grant.owner || now_unix < g.expiry);
+                let held_state = &mut *state;
+                if let Some(held) = held_state.received.get(&grant.grant_id) {
+                    return if *held == grant {
+                        if !from_stranger {
+                            held_state.stranger_received_ids.remove(&grant.grant_id);
+                        }
+                        Ok(DmTypedPayloadCompletion::Duplicate)
+                    } else {
+                        Err(ShareGrantError::Conflict.into())
+                    };
                 }
-                let owner_count = map.values().filter(|g| g.owner == grant.owner).count();
+                let owner_count = held_state
+                    .received
+                    .values()
+                    .filter(|g| g.owner == grant.owner)
+                    .count();
+                if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
+                    held_state
+                        .received
+                        .retain(|_, g| g.owner != grant.owner || now_unix < g.expiry);
+                    held_state
+                        .stranger_received_ids
+                        .retain(|id| held_state.received.contains_key(id));
+                }
+                let owner_count = held_state
+                    .received
+                    .values()
+                    .filter(|g| g.owner == grant.owner)
+                    .count();
                 if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
                     return Err(ShareGrantError::Store(
                         "received grant cap per owner reached".into(),
                     )
                     .into());
                 }
+                if from_stranger {
+                    held_state
+                        .stranger_received_ids
+                        .retain(|id| held_state.received.contains_key(id));
+                    if held_state.stranger_received_ids.len() >= MAX_STRANGER_RECEIVED_GRANTS {
+                        let expired_ids: Vec<[u8; 32]> = held_state
+                            .stranger_received_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                held_state
+                                    .received
+                                    .get(id)
+                                    .is_some_and(|g| now_unix >= g.expiry)
+                            })
+                            .collect();
+                        for id in expired_ids {
+                            held_state.received.remove(&id);
+                            held_state.stranger_received_ids.remove(&id);
+                        }
+                    }
+                    if held_state.stranger_received_ids.len() >= MAX_STRANGER_RECEIVED_GRANTS {
+                        return Err(ShareGrantError::Store(
+                            "stranger received grant cap reached".into(),
+                        )
+                        .into());
+                    }
+                }
+                if held_state.received.len() >= MAX_STORED_GRANTS {
+                    held_state.received.retain(|_, g| now_unix < g.expiry);
+                    held_state
+                        .stranger_received_ids
+                        .retain(|id| held_state.received.contains_key(id));
+                }
+                if held_state.received.len() >= MAX_STORED_GRANTS {
+                    return Err(ShareGrantError::Store("grant store is full".into()).into());
+                }
+                held_state.received.insert(grant.grant_id, grant.clone());
+                if from_stranger {
+                    held_state.stranger_received_ids.insert(grant.grant_id);
+                }
+            } else {
+                let map = state.role_mut(role);
+                if let Some(held) = map.get(&grant.grant_id) {
+                    return if *held == grant {
+                        Ok(DmTypedPayloadCompletion::Duplicate)
+                    } else {
+                        Err(ShareGrantError::Conflict.into())
+                    };
+                }
+                if map.len() >= MAX_STORED_GRANTS {
+                    map.retain(|_, g| now_unix < g.expiry);
+                }
+                if map.len() >= MAX_STORED_GRANTS {
+                    return Err(ShareGrantError::Store("grant store is full".into()).into());
+                }
+                map.insert(grant.grant_id, grant.clone());
             }
-            if map.len() >= MAX_STORED_GRANTS {
-                map.retain(|_, g| now_unix < g.expiry);
-            }
-            if map.len() >= MAX_STORED_GRANTS {
-                return Err(ShareGrantError::Store("grant store is full".into()).into());
-            }
-            map.insert(grant.grant_id, grant.clone());
         }
         match self.persist().await {
             Ok(()) => {}
@@ -1098,7 +1177,11 @@ impl ShareGrantStore {
             Err(e) => {
                 // Roll back: a grant that is not durable must not be
                 // reported as stored (the durable ACK would be a lie).
-                self.write_state().role_mut(role).remove(&grant.grant_id);
+                let mut state = self.write_state();
+                state.role_mut(role).remove(&grant.grant_id);
+                if role == GrantRole::Received {
+                    state.stranger_received_ids.remove(&grant.grant_id);
+                }
                 return Err(ShareGrantError::Store(format!("write {e}")).into());
             }
         }
@@ -1614,7 +1697,7 @@ pub async fn handle_share_grant_dm_checked(
                     Err("share grant is revoked; not stored".to_string())
                 } else {
                     store
-                        .accept_reporting(grant, unix_now_secs())
+                        .accept_reporting_with_class(grant, unix_now_secs(), is_stranger)
                         .await
                         .map_err(|refusal| {
                             held = refusal.held;

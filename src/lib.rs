@@ -816,12 +816,15 @@ pub struct Agent {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     /// Direct messaging infrastructure for point-to-point communication.
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
-    /// Local SQLite requests queue for verified non-trusted DMs (#2470).
+    /// Local SQLite requests queue for verified non-trusted DMs.
     dm_requests:
         std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
     /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
-    /// gossip DM inbox and raw-QUIC direct listener (#2470).
+    /// gossip DM inbox and raw-QUIC direct listener.
     stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
+    /// Optional daemon-level strict decoder for server-owned internal plumbing frames.
+    plumbing_validator:
+        std::sync::Arc<std::sync::RwLock<Option<dm_inbox::InternalPlumbingValidator>>>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
@@ -9223,7 +9226,7 @@ fn raw_delivery_from_ingress(
     }
 }
 
-/// Phase B policy context for the raw-QUIC direct listener (#2470 parity with
+/// Policy context for the raw-QUIC direct listener (parity with
 /// `dm_inbox::InboxPipeline`).
 struct RawDirectPolicyGate<'a> {
     owner_trust: &'a owner_trust::OwnerTrust,
@@ -9231,6 +9234,7 @@ struct RawDirectPolicyGate<'a> {
         &'a tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
     revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
     dm_requests: Option<&'a std::sync::Arc<dm_requests::DmRequestsStore>>,
+    plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
 }
 
 #[cfg(test)]
@@ -9371,33 +9375,40 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
-    // #2470 raw-QUIC Phase B parity: typed routes ran above for every
-    // non-blocked verified sender. For non-typed payloads, only `Accept`
-    // (same-owner, Trusted/pinned, or current issued Dm ShareGrant) and the
-    // fixed const list of internal plumbing frames reach history.db and
-    // DirectMessaging fan-out. Every other verified sender with a valid owner
-    // certificate goes to `dm_requests.db`; ownerless or unverified senders
-    // are refused.
     if let Some(gate) = policy {
-        if trust_decision != Some(trust::TrustDecision::Accept)
-            && !dm_inbox::is_internal_plumbing_payload(&data)
-        {
+        let is_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
+            || gate
+                .plumbing_validator
+                .is_some_and(|validator| validator(&data));
+        if trust_decision != Some(trust::TrustDecision::Accept) && !is_plumbing {
             if verified {
-                if let (Some(sender_user_id), Some(requests)) = (
-                    gate.owner_trust
-                        .verified_sender_owner(
-                            gate.discovery_cache,
-                            gate.revocation_set,
-                            &sender,
-                            &machine_id,
-                        )
-                        .await,
-                    gate.dm_requests,
-                ) {
+                let verified_owner = match gate
+                    .owner_trust
+                    .try_verified_sender_owner(
+                        gate.discovery_cache,
+                        gate.revocation_set,
+                        &sender,
+                        &machine_id,
+                    )
+                    .await
+                {
+                    owner_trust::NonblockingEval::Done(owner) => owner,
+                    owner_trust::NonblockingEval::Busy => {
+                        tracing::debug!(
+                            target: "x0x::direct",
+                            stage = "recv_evidence_busy_dropped",
+                            sender = %network::hex_prefix(&sender.0, 4),
+                            "raw direct message dropped while evidence runtime is busy"
+                        );
+                        return route_outcome;
+                    }
+                };
+                if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
                     if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
-                        let hash = blake3::hash(&data);
+                        // Raw QUIC carries no wire request_id; assign a fresh id per
+                        // stream delivery so identical messages are not collapsed.
                         let mut request_id = [0u8; 16];
-                        request_id.copy_from_slice(&hash.as_bytes()[..16]);
+                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
                         let content_type =
                             match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
                                 history::classify::classify_ordinary_dm_payload(&data)
@@ -9480,19 +9491,25 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         }
     }
 
-    if let (Some(history), Some(record)) = (
-        history_handle,
-        raw_dm_history_record(
-            sender,
-            machine_id,
-            &data,
-            verified,
-            trust_decision,
-            i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX),
-            route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix,
-        ),
-    ) {
-        history.record(record);
+    // Never record non-`Accept` plumbing frames into `history.db` when the
+    // policy gate is active; SSE/WS/webhooks filter them on the live bus.
+    let record_in_history =
+        policy.is_none() || trust_decision == Some(trust::TrustDecision::Accept);
+    if record_in_history {
+        if let (Some(history), Some(record)) = (
+            history_handle,
+            raw_dm_history_record(
+                sender,
+                machine_id,
+                &data,
+                verified,
+                trust_decision,
+                i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX),
+                route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix,
+            ),
+        ) {
+            history.record(record);
+        }
     }
 
     let payload_bytes = data.len();
@@ -12501,10 +12518,29 @@ impl Agent {
             .clone()
     }
 
-    /// Shared pre-decrypt / pre-dispatch stranger rate limiter (#2470).
+    /// Shared pre-decrypt / pre-dispatch stranger rate limiter.
     #[must_use]
     pub fn stranger_rate_limiter(&self) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
         std::sync::Arc::clone(&self.stranger_rate_limiter)
+    }
+
+    /// Install a daemon-level strict decoder for server-owned internal protocol
+    /// plumbing frames shared by the gossip DM inbox and raw-QUIC listener.
+    pub fn set_plumbing_validator(&self, validator: dm_inbox::InternalPlumbingValidator) {
+        let mut guard = self
+            .plumbing_validator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(validator);
+    }
+
+    /// Current daemon-level internal plumbing validator, if installed.
+    #[must_use]
+    pub fn plumbing_validator(&self) -> Option<dm_inbox::InternalPlumbingValidator> {
+        self.plumbing_validator
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     // === Direct Messaging ===
@@ -19807,6 +19843,9 @@ impl Agent {
         if let Some(requests) = self.dm_requests_store() {
             config = config.with_dm_requests(requests);
         }
+        if let Some(validator) = self.plumbing_validator() {
+            config = config.with_plumbing_validator(validator);
+        }
         let service = dm_inbox::DmInboxService::spawn_with_hedge_options(
             std::sync::Arc::clone(runtime.pubsub()),
             signing,
@@ -23855,6 +23894,7 @@ impl Agent {
         );
         let dm_requests_slot = std::sync::Arc::clone(&self.dm_requests);
         let stranger_rate_limiter = std::sync::Arc::clone(&self.stranger_rate_limiter);
+        let plumbing_validator_slot = std::sync::Arc::clone(&self.plumbing_validator);
         let token = self.shutdown_token.clone();
         let observed_prefix_enabled = self.observed_prefix_enabled;
         let dm_inbox_service = std::sync::Arc::clone(&self.dm_inbox_service);
@@ -24237,9 +24277,8 @@ impl Agent {
                     }
                 }
 
-                // Phase A (#2470 raw-QUIC parity): contact-store explicit denials
-                // and pre-dispatch stranger rate limit (exempt only Trusted,
-                // pinned, or cached same-owner; grant holders spend a token).
+                // Explicit denials and pre-dispatch stranger rate limit run
+                // before post-dispatch allowlist evaluation.
                 let base_decision = {
                     let contacts = contact_store.read().await;
                     let evaluator = trust::TrustEvaluator::new(&contacts);
@@ -24264,7 +24303,14 @@ impl Agent {
                     );
                     continue;
                 }
-                let rate_exempt = base_decision == trust::TrustDecision::Accept
+                let rate_exempt = matches!(
+                    base_decision,
+                    trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
+                ) || dm_inbox::is_relationship_peer_in(
+                    &authenticated_machine_bindings,
+                    sender,
+                )
+                .await
                     || owner_trust
                         .is_cached_same_owner(
                             &discovery_cache,
@@ -24285,10 +24331,8 @@ impl Agent {
                     continue;
                 }
 
-                // Phase B (#2470 raw-QUIC parity): evaluate trust with
-                // `with_owner_trust` and current issued `Dm` ShareGrant.
-                let mut evaluated_decision = owner_trust
-                    .evaluate_pair_with_origin(
+                let mut evaluated_decision = match owner_trust
+                    .evaluate_pair_with_origin_eval(
                         &contact_store,
                         &discovery_cache,
                         &revocation_set,
@@ -24297,7 +24341,18 @@ impl Agent {
                         verified,
                     )
                     .await
-                    .decision;
+                {
+                    owner_trust::NonblockingEval::Done(pair) => pair.decision,
+                    owner_trust::NonblockingEval::Busy => {
+                        tracing::debug!(
+                            target: "x0x::direct",
+                            stage = "recv_evidence_busy_dropped",
+                            sender_prefix = %network::hex_prefix(&sender.0, 4),
+                            "raw direct message dropped while evidence runtime is busy"
+                        );
+                        continue;
+                    }
+                };
                 if matches!(
                     evaluated_decision,
                     trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
@@ -24372,11 +24427,16 @@ impl Agent {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
+                let plumbing_validator_snapshot = plumbing_validator_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
                 let policy_gate = RawDirectPolicyGate {
                     owner_trust: &owner_trust,
                     discovery_cache: &discovery_cache,
                     revocation_set: &revocation_set,
                     dm_requests: dm_requests_snapshot.as_ref(),
+                    plumbing_validator: plumbing_validator_snapshot.as_ref(),
                 };
                 dispatch_raw_direct_after_gates_with_policy(
                     &dm,
@@ -29304,6 +29364,7 @@ impl AgentBuilder {
             stranger_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
             ),
+            plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
             revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
                 RevocationSnapshotGate::new(std::time::Instant::now()),
@@ -34565,6 +34626,7 @@ mod tests {
             discovery_cache: &discovery_cache,
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
         };
 
         // 1. Verified stranger with valid owner cert -> queued in dm_requests.db,
@@ -34592,6 +34654,33 @@ mod tests {
         );
         assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
 
+        // 1b. Malformed binary prefix or bare JSON tag smuggling MUST be queued,
+        //     never exempted.
+        for smuggled in [
+            b"X0XEVH1 stranger spam text".to_vec(),
+            br#"{"type":"offer","text":"stranger spam"}"#.to_vec(),
+            br#"{"type":"file-offer","filename":"spam.txt"}"#.to_vec(),
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                RawDirectDelivery {
+                    sender: verified_stranger.agent_id(),
+                    machine_id: machine_v,
+                    digest: direct::dm_payload_digest_hex(&smuggled),
+                    data: smuggled,
+                    verified: true,
+                    trust_decision: Some(trust::TrustDecision::Unknown),
+                    observed_origin: None,
+                },
+                Some(&policy),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
+
         // 2. Ownerless stranger -> refused, neither queued nor delivered.
         let msg_o = b"raw-quic hello from ownerless stranger".to_vec();
         dispatch_raw_direct_after_gates_with_policy(
@@ -34611,7 +34700,7 @@ mod tests {
         )
         .await;
         assert!(generic.try_recv().is_none());
-        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
         assert!(
             history_handle
                 .store()
@@ -34621,8 +34710,18 @@ mod tests {
             "neither queued nor refused raw DMs enter history.db"
         );
 
-        // 3. Internal plumbing frame from non-Trusted peer skips queue/refuse.
-        let plumbing = br#"{"message_type":"treekem_catchup_request","group_id":"g1"}"#.to_vec();
+        // 3. Valid decoded internal plumbing frame from non-Trusted peer skips
+        //    queue/refuse and NEVER enters history.db.
+        let handoff = groups::eviction::EvictionHandoffV1 {
+            stable_group_id: "g1".to_string(),
+            target: [1; 32],
+            observed_parent_head: "h1".to_string(),
+            revocation_records: Vec::new(),
+            self_leave_commit: Some("h1".to_string()),
+            expired_certificate: None,
+            renewed_certificate: None,
+        };
+        let plumbing = groups::eviction::encode_handoff(&handoff).expect("encode handoff");
         dispatch_raw_direct_after_gates_with_policy(
             &dm,
             Some(&history_handle),
@@ -34641,9 +34740,21 @@ mod tests {
         .await;
         let delivered = generic
             .try_recv()
-            .expect("plumbing frame delivered on raw QUIC");
+            .expect("decoded plumbing frame delivered on raw QUIC");
         assert_eq!(delivered.payload, plumbing);
-        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
+        assert_eq!(
+            delivered.trust_decision,
+            Some(trust::TrustDecision::Unknown)
+        );
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "non-Accept plumbing frame must never enter history.db"
+        );
     }
 
     #[tokio::test]

@@ -473,8 +473,8 @@ mod tests {
         });
         assert_eq!(
             grantor_party,
-            Some(true),
-            "the verified grantor is protected"
+            Some(false),
+            "an unaccepted received grant must not self-promote its grantor's attribution standing"
         );
         let busy_revocation = answer(AttributionProbeInput {
             groups: Some(&empty),

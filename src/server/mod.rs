@@ -1484,6 +1484,9 @@ async fn serve_with_options_inner(
                 .map_err(|e| anyhow::anyhow!("failed to open dm_requests store: {e}"))?,
             );
             agent.set_dm_requests_store(Arc::clone(&store));
+            agent.set_plumbing_validator(Arc::new(
+                routes::named_groups::is_server_internal_plumbing_payload,
+            ));
             store
         },
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),

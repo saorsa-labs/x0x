@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -368,6 +369,7 @@ pub enum EnqueueOutcome {
 /// Persistent SQLite store for pending inbound DM requests.
 pub struct DmRequestsStore {
     conn: Mutex<Connection>,
+    #[cfg(test)]
     fail_writes: AtomicBool,
 }
 
@@ -408,6 +410,7 @@ impl DmRequestsStore {
             .map_err(|e| format!("init dm_requests.db schema: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
     }
@@ -423,6 +426,7 @@ impl DmRequestsStore {
             .map_err(|e| format!("init in-memory dm_requests schema: {e}"))?;
         Ok(Self {
             conn: Mutex::new(conn),
+            #[cfg(test)]
             fail_writes: AtomicBool::new(false),
         })
     }
@@ -450,6 +454,7 @@ impl DmRequestsStore {
         if req.payload.len() > MAX_REQUEST_PAYLOAD_BYTES {
             return Ok(EnqueueOutcome::PayloadTooLarge);
         }
+        #[cfg(test)]
         if self.fail_writes.load(Ordering::SeqCst) {
             return Err("simulated dm_requests.db write failure".to_string());
         }
@@ -514,9 +519,44 @@ impl DmRequestsStore {
 
         let total_count: usize = query_count(&tx, "SELECT COUNT(*) FROM dm_requests", [])?;
         if total_count >= MAX_TOTAL_REQUESTS {
-            tx.commit()
-                .map_err(|e| format!("commit global-cap dm_request tx: {e}"))?;
-            return Ok(EnqueueOutcome::DroppedAtCap);
+            // Prevent queue starvation by throwaway owners filling the global
+            // cap: evict the oldest row of the owner holding strictly more rows
+            // than the incoming owner. If no owner holds more, drop silently.
+            let largest_owner: Option<(String, usize)> = tx
+                .query_row(
+                    "SELECT sender_user_id, COUNT(*) AS cnt
+                     FROM dm_requests
+                     GROUP BY sender_user_id
+                     ORDER BY cnt DESC, MIN(received_at_ms) ASC, MIN(rowid) ASC
+                     LIMIT 1",
+                    [],
+                    |row| {
+                        let owner: String = row.get(0)?;
+                        let cnt: i64 = row.get(1)?;
+                        Ok((owner, usize::try_from(cnt).unwrap_or(0)))
+                    },
+                )
+                .optional()
+                .map_err(|e| format!("query largest dm_requests owner: {e}"))?;
+            match largest_owner {
+                Some((evict_owner, max_cnt)) if max_cnt > owner_count => {
+                    tx.execute(
+                        "DELETE FROM dm_requests WHERE id IN (
+                            SELECT id FROM dm_requests
+                            WHERE sender_user_id = ?1
+                            ORDER BY received_at_ms ASC, rowid ASC
+                            LIMIT 1
+                        )",
+                        params![evict_owner],
+                    )
+                    .map_err(|e| format!("evict oldest row of largest dm_requests owner: {e}"))?;
+                }
+                _ => {
+                    tx.commit()
+                        .map_err(|e| format!("commit global-cap dm_request tx: {e}"))?;
+                    return Ok(EnqueueOutcome::DroppedAtCap);
+                }
+            }
         }
 
         let id = random_request_row_id();
@@ -679,6 +719,113 @@ impl DmRequestsStore {
             out.push(row.map_err(|e| format!("decode dm_request row: {e}"))?);
         }
         Ok(out)
+    }
+
+    /// Atomically sweep expired rows, claim, and delete one pending request by
+    /// `id`. Prevents concurrent accept calls from replaying the same row twice.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails.
+    pub fn take_by_id(&self, id: &str, now_ms: u64) -> Result<Option<DmRequestEntry>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin take_by_id dm_request tx: {e}"))?;
+        tx.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep expired dm_requests: {e}"))?;
+        let existing = tx
+            .query_row(
+                "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                        origin_authenticated, sender_pubkey, payload, content_type,
+                        received_at_ms, expires_at_ms, protocol_version
+                 FROM dm_requests WHERE id = ?1",
+                params![id],
+                row_to_entry,
+            )
+            .optional()
+            .map_err(|e| format!("lookup take_by_id dm_request {id}: {e}"))?;
+        if existing.is_some() {
+            tx.execute("DELETE FROM dm_requests WHERE id = ?1", params![id])
+                .map_err(|e| format!("delete take_by_id dm_request {id}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit take_by_id dm_request tx: {e}"))?;
+        Ok(existing)
+    }
+
+    /// Atomically sweep expired rows, verify `id` is still present, and claim
+    /// + delete every non-expired request from that row's `sender_agent_id` in
+    ///   oldest-first order. Returns `None` if `id` does not exist or expired.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails.
+    pub fn take_for_sender_by_id(
+        &self,
+        id: &str,
+        now_ms: u64,
+    ) -> Result<Option<(DmRequestEntry, Vec<DmRequestEntry>)>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin take_for_sender_by_id tx: {e}"))?;
+        tx.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep expired dm_requests: {e}"))?;
+        let Some(target) = tx
+            .query_row(
+                "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                        origin_authenticated, sender_pubkey, payload, content_type,
+                        received_at_ms, expires_at_ms, protocol_version
+                 FROM dm_requests WHERE id = ?1",
+                params![id],
+                row_to_entry,
+            )
+            .optional()
+            .map_err(|e| format!("lookup take_for_sender_by_id {id}: {e}"))?
+        else {
+            tx.commit()
+                .map_err(|e| format!("commit missing take_for_sender_by_id tx: {e}"))?;
+            return Ok(None);
+        };
+        let entries = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                            origin_authenticated, sender_pubkey, payload, content_type,
+                            received_at_ms, expires_at_ms, protocol_version
+                     FROM dm_requests
+                     WHERE sender_agent_id = ?1
+                     ORDER BY received_at_ms ASC, rowid ASC",
+                )
+                .map_err(|e| format!("prepare take_for_sender_by_id: {e}"))?;
+            let rows = stmt
+                .query_map(params![target.sender_agent_id], row_to_entry)
+                .map_err(|e| format!("query take_for_sender_by_id: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| format!("decode dm_request row: {e}"))?);
+            }
+            out
+        };
+        tx.execute(
+            "DELETE FROM dm_requests WHERE sender_agent_id = ?1",
+            params![target.sender_agent_id],
+        )
+        .map_err(|e| format!("delete take_for_sender_by_id: {e}"))?;
+        tx.commit()
+            .map_err(|e| format!("commit take_for_sender_by_id tx: {e}"))?;
+        Ok(Some((target, entries)))
     }
 
     /// Delete one request by `id`, returning the removed row if present.
@@ -910,7 +1057,7 @@ mod tests {
     }
 
     #[test]
-    fn global_cap_drops_silently_at_512() {
+    fn global_cap_evicts_largest_owner_and_drops_at_parity() {
         let store = DmRequestsStore::open_in_memory().expect("open");
         let base = 1_700_000_000_000;
         // 8 owners * 4 senders * 16 requests = 512.
@@ -930,13 +1077,37 @@ mod tests {
             store.count(base + 50_000).expect("count"),
             MAX_TOTAL_REQUESTS
         );
-        let overflow = store
+        // A fresh owner (0 rows < 64) evicts the oldest row of the largest
+        // owner instead of being starved for the 7-day TTL.
+        let fresh = store
             .enqueue(sample_req(250, 250, 0, base + 60_000), base + 60_000)
-            .expect("overflow");
-        assert_eq!(overflow, EnqueueOutcome::DroppedAtCap);
+            .expect("fresh owner");
+        assert!(matches!(fresh, EnqueueOutcome::Inserted(_)));
         assert_eq!(
             store.count(base + 60_000).expect("count"),
             MAX_TOTAL_REQUESTS
+        );
+
+        // When 512 distinct owners each hold 1 row, an existing owner sending a
+        // 2nd row is at parity (1 == max 1) and drops silently at the global cap.
+        let parity_store = DmRequestsStore::open_in_memory().expect("open parity");
+        for i in 0..MAX_TOTAL_REQUESTS as u32 {
+            let mut req = sample_req(1, 1, i, base + u64::from(i));
+            let mut owner_bytes = [0u8; 32];
+            owner_bytes[..4].copy_from_slice(&i.to_be_bytes());
+            req.sender_user_id = hex::encode(owner_bytes);
+            req.sender_agent_id = hex::encode(owner_bytes);
+            let out = parity_store.enqueue(req, base + u64::from(i)).expect("enq");
+            assert!(matches!(out, EnqueueOutcome::Inserted(_)));
+        }
+        let mut second_from_owner0 = sample_req(1, 1, 999, base + 10_000);
+        second_from_owner0.sender_user_id = hex::encode([0u8; 32]);
+        second_from_owner0.sender_agent_id = hex::encode([0u8; 32]);
+        assert_eq!(
+            parity_store
+                .enqueue(second_from_owner0, base + 10_000)
+                .expect("parity drop"),
+            EnqueueOutcome::DroppedAtCap
         );
     }
 

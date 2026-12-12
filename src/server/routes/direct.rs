@@ -1151,6 +1151,15 @@ pub(in crate::server) async fn direct_requests_list(
     }
 }
 
+fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
+    body: &[u8],
+) -> Result<T, String> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(T::default());
+    }
+    serde_json::from_slice::<T>(body).map_err(|e| format!("invalid JSON request body: {e}"))
+}
+
 /// `POST /direct/requests/:id/accept` — approve a pending DM request,
 /// optionally promoting the sender to `Contact::Trusted`, committing the
 /// payload to `history.db`, and fanning it out to live DM subscribers
@@ -1161,7 +1170,7 @@ pub(in crate::server) async fn direct_requests_accept(
         crate::server::rider_auth::ActorContext,
     >,
     axum::extract::Path(id): axum::extract::Path<String>,
-    body: Option<Json<AcceptDirectRequestBody>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     if !actor.is_durable_owner() {
         return api_error(
@@ -1174,14 +1183,17 @@ pub(in crate::server) async fn direct_requests_accept(
         return api_error(StatusCode::BAD_REQUEST, "request id must be 32 hex chars")
             .into_response();
     }
+    let req = match parse_optional_json_body::<AcceptDirectRequestBody>(&body) {
+        Ok(req) => req,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err).into_response(),
+    };
     let id = id.to_ascii_lowercase();
-    let req = body.map(|Json(b)| b).unwrap_or_default();
     let trust_sender = req.trust_sender.unwrap_or(true);
     let now_ms = now_unix_ms();
 
     let store = Arc::clone(&state.dm_requests);
     let lookup_id = id.clone();
-    let target = match tokio::task::spawn_blocking(move || store.get(&lookup_id, now_ms)).await {
+    let peeked = match tokio::task::spawn_blocking(move || store.get(&lookup_id, now_ms)).await {
         Ok(Ok(Some(entry))) => entry,
         Ok(Ok(None)) => {
             return api_error(StatusCode::NOT_FOUND, "direct request not found").into_response();
@@ -1192,27 +1204,57 @@ pub(in crate::server) async fn direct_requests_accept(
         }
     };
 
-    let Ok(sender_agent_id) = parse_agent_id_hex(&target.sender_agent_id) else {
+    let Ok(sender_agent_id) = parse_agent_id_hex(&peeked.sender_agent_id) else {
         return api_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "stored request carries invalid sender_agent_id",
         )
         .into_response();
     };
+    let Ok(sender_machine_id) = parse_machine_id_hex(&peeked.sender_machine_id) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored request carries invalid sender_machine_id",
+        )
+        .into_response();
+    };
 
-    let entries = if req.accept_all_from_sender {
-        let store = Arc::clone(&state.dm_requests);
-        let sender_hex = target.sender_agent_id.clone();
-        match tokio::task::spawn_blocking(move || {
-            store.list_for_sender_oldest_first(&sender_hex, now_ms)
-        })
-        .await
+    {
+        let rev_arc = state.agent.revocation_set();
+        let revoked = rev_arc.read().await;
+        if revoked.is_agent_revoked(&sender_agent_id)
+            || revoked.is_machine_revoked(&sender_machine_id)
+            || revoked.is_binding_revoked(&sender_agent_id, &sender_machine_id)
         {
-            Ok(Ok(mut list)) => {
-                if !list.iter().any(|e| e.id == target.id) {
-                    list.push(target.clone());
-                }
-                list
+            return api_error(
+                StatusCode::FORBIDDEN,
+                "cannot accept request from a revoked sender or machine",
+            )
+            .into_response();
+        }
+    }
+    if !trust_sender
+        && state.contacts.read().await.trust_level(&sender_agent_id) == TrustLevel::Blocked
+    {
+        return api_error(
+            StatusCode::CONFLICT,
+            "sender is blocked; pass trust_sender=true to override or drop the request",
+        )
+        .into_response();
+    }
+
+    // Atomically claim and remove the pending row(s) before replaying so
+    // concurrent accept calls cannot double-deliver to SSE/WS/webhooks.
+    let (target, entries) = if req.accept_all_from_sender {
+        let store = Arc::clone(&state.dm_requests);
+        let claim_id = id.clone();
+        match tokio::task::spawn_blocking(move || store.take_for_sender_by_id(&claim_id, now_ms))
+            .await
+        {
+            Ok(Ok(Some(claimed))) => claimed,
+            Ok(Ok(None)) => {
+                return api_error(StatusCode::NOT_FOUND, "direct request not found")
+                    .into_response();
             }
             Ok(Err(err)) => {
                 return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
@@ -1223,7 +1265,22 @@ pub(in crate::server) async fn direct_requests_accept(
             }
         }
     } else {
-        vec![target.clone()]
+        let store = Arc::clone(&state.dm_requests);
+        let claim_id = id.clone();
+        match tokio::task::spawn_blocking(move || store.take_by_id(&claim_id, now_ms)).await {
+            Ok(Ok(Some(entry))) => (entry.clone(), vec![entry]),
+            Ok(Ok(None)) => {
+                return api_error(StatusCode::NOT_FOUND, "direct request not found")
+                    .into_response();
+            }
+            Ok(Err(err)) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            }
+            Err(err) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                    .into_response();
+            }
+        }
     };
 
     if trust_sender {
@@ -1236,11 +1293,20 @@ pub(in crate::server) async fn direct_requests_accept(
     }
 
     let mut accepted_ids = Vec::with_capacity(entries.len());
+    let mut failed_entries: Vec<serde_json::Value> = Vec::new();
     for entry in entries {
         let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "invalid sender_agent_id",
+            }));
             continue;
         };
         let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "invalid sender_machine_id",
+            }));
             continue;
         };
         if let Some(history) = state.agent.history() {
@@ -1268,11 +1334,11 @@ pub(in crate::server) async fn direct_requests_accept(
                     logical_request_id: Some(entry.request_id),
                 };
                 if let Err(err) = history.record_committed(record).await {
-                    return api_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("failed to commit accepted request to history: {err}"),
-                    )
-                    .into_response();
+                    failed_entries.push(serde_json::json!({
+                        "id": entry.id,
+                        "error": format!("failed to commit accepted request to history: {err}"),
+                    }));
+                    continue;
                 }
             }
         }
@@ -1288,16 +1354,23 @@ pub(in crate::server) async fn direct_requests_accept(
                 None,
             )
             .await;
-        let store = Arc::clone(&state.dm_requests);
-        let delete_id = entry.id.clone();
-        if let Err(err) = tokio::task::spawn_blocking(move || store.delete_by_id(&delete_id))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|r| r)
-        {
-            tracing::warn!(request_id = %entry.id, error = %err, "failed to delete accepted dm_request row");
-        }
         accepted_ids.push(entry.id);
+    }
+
+    if !failed_entries.is_empty() {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "one or more accepted requests failed to commit to history",
+                "accepted_ids": accepted_ids,
+                "accepted_count": accepted_ids.len(),
+                "failed": failed_entries,
+                "sender_agent_id": target.sender_agent_id,
+                "trusted_sender": trust_sender,
+            })),
+        )
+            .into_response();
     }
 
     (
@@ -1321,7 +1394,7 @@ pub(in crate::server) async fn direct_requests_drop(
         crate::server::rider_auth::ActorContext,
     >,
     axum::extract::Path(id): axum::extract::Path<String>,
-    body: Option<Json<DropDirectRequestBody>>,
+    body: axum::body::Bytes,
 ) -> axum::response::Response {
     if !actor.is_durable_owner() {
         return api_error(
@@ -1334,8 +1407,11 @@ pub(in crate::server) async fn direct_requests_drop(
         return api_error(StatusCode::BAD_REQUEST, "request id must be 32 hex chars")
             .into_response();
     }
+    let req = match parse_optional_json_body::<DropDirectRequestBody>(&body) {
+        Ok(req) => req,
+        Err(err) => return api_error(StatusCode::BAD_REQUEST, err).into_response(),
+    };
     let id = id.to_ascii_lowercase();
-    let req = body.map(|Json(b)| b).unwrap_or_default();
 
     let store = Arc::clone(&state.dm_requests);
     let delete_id = id.clone();
@@ -2395,7 +2471,7 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Extension(rider.clone()),
             axum::extract::Path(id1.clone()),
-            None,
+            axum::body::Bytes::new(),
         )
         .await;
         assert_eq!(r_accept.status(), StatusCode::FORBIDDEN);
@@ -2403,7 +2479,7 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Extension(rider),
             axum::extract::Path(id1.clone()),
-            None,
+            axum::body::Bytes::new(),
         )
         .await;
         assert_eq!(r_drop.status(), StatusCode::FORBIDDEN);
@@ -2455,7 +2531,7 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Extension(session_owner.clone()),
             axum::extract::Path(id1.clone()),
-            None,
+            axum::body::Bytes::new(),
         )
         .await;
         assert_eq!(s_accept.status(), StatusCode::FORBIDDEN);
@@ -2463,29 +2539,70 @@ mod tests {
             State(Arc::clone(&state)),
             axum::extract::Extension(session_owner),
             axum::extract::Path(id1.clone()),
-            None,
+            axum::body::Bytes::new(),
         )
         .await;
         assert_eq!(s_drop.status(), StatusCode::FORBIDDEN);
 
+        // 2b. Malformed JSON or unknown fields on accept/drop return 400 and never
+        //     silently fall back to trusting or dropping/blocking.
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let bad_accept = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            axum::body::Bytes::from_static(br#"{"trust_sender":false,"typo":1}"#),
+        )
+        .await;
+        assert_eq!(bad_accept.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .trust_level(&sender_kp.agent_id()),
+            TrustLevel::Unknown,
+            "malformed accept JSON must not promote sender to Trusted"
+        );
+        let bad_drop = direct_requests_drop(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            axum::body::Bytes::from_static(br#"{"block_sender":true,"typo":1}"#),
+        )
+        .await;
+        assert_eq!(bad_drop.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.dm_requests.count(now_unix_ms()).expect("count"), 2);
+
         // 3. Durable owner: list -> sees both rows; accept id1 -> replays to live
         //    subscriber, promotes sender to Trusted, removes id1 while keeping id2.
-        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
         let mut live_rx = state.agent.subscribe_direct();
         let accept_resp = direct_requests_accept(
             State(Arc::clone(&state)),
             axum::extract::Extension(durable_owner.clone()),
             axum::extract::Path(id1.clone()),
-            Some(Json(AcceptDirectRequestBody {
-                trust_sender: Some(true),
-                accept_all_from_sender: false,
-            })),
+            axum::body::Bytes::from_static(
+                br#"{"trust_sender":true,"accept_all_from_sender":false}"#,
+            ),
         )
         .await;
         assert_eq!(accept_resp.status(), StatusCode::OK);
+        // Second accept of already-claimed id1 returns 404 (no double delivery).
+        let dup_accept = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            axum::body::Bytes::new(),
+        )
+        .await;
+        assert_eq!(dup_accept.status(), StatusCode::NOT_FOUND);
         let replayed = live_rx
             .try_recv()
             .expect("accepted request must replay to live direct subscribers");
+        assert!(
+            live_rx.try_recv().is_none(),
+            "claimed request must not be delivered twice"
+        );
         assert_eq!(replayed.payload, b"first queued message");
         assert_eq!(
             replayed.trust_decision,
@@ -2517,9 +2634,9 @@ mod tests {
         // 4. Durable owner: drop id2 -> removes row without leaking to live subscribers or history.
         let drop_resp = direct_requests_drop(
             State(Arc::clone(&state)),
-            axum::extract::Extension(durable_owner),
+            axum::extract::Extension(durable_owner.clone()),
             axum::extract::Path(id2.clone()),
-            Some(Json(DropDirectRequestBody { block_sender: true })),
+            axum::body::Bytes::from_static(br#"{"block_sender":true}"#),
         )
         .await;
         assert_eq!(drop_resp.status(), StatusCode::OK);
@@ -2549,6 +2666,38 @@ mod tests {
             TrustLevel::Blocked
         );
 
+        // 4b. Accepting with trust_sender=false on a now-Blocked sender returns 409 without delivery.
+        let req3 = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0x33; 16],
+                    sender_agent_id: sender_hex,
+                    sender_machine_id: machine_hex,
+                    sender_user_id: owner_hex,
+                    origin_authenticated: true,
+                    sender_pubkey: sender_kp.public_key().0.to_vec(),
+                    payload: b"blocked sender queued row".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms + 20,
+                    protocol_version: 2,
+                },
+                now_ms + 20,
+            )
+            .expect("enqueue 3");
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id3) = req3 else {
+            panic!("expected Inserted");
+        };
+        let blocked_accept = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id3),
+            axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
+        )
+        .await;
+        assert_eq!(blocked_accept.status(), StatusCode::CONFLICT);
+        assert!(live_rx.try_recv().is_none());
+
         // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string.
         let queued_err = x0x::dm::DmError::RecipientRejected {
             reason: x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
@@ -2562,11 +2711,16 @@ mod tests {
 
     #[tokio::test]
     async fn issue2470_non_trusted_co_member_completes_welcome_commit_catchup_plumbing() {
-        // Fable MUST Finding 3: prove a non-Trusted group co-member's
-        // welcome_blob, control_blob, treekem_catchup, and direct_metadata
-        // commit frames decode cleanly and pass the internal plumbing prefix
-        // exemption, while an ordinary DM from the same co-member does NOT.
-        let welcome = serde_json::json!({
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let validator = state
+            .agent
+            .plumbing_validator()
+            .expect("daemon installs server plumbing validator");
+
+        let welcome_offer = serde_json::to_vec(&serde_json::json!({
             "type": "offer",
             "group_id": "group-2470",
             "welcome_id": "welcome-1",
@@ -2574,13 +2728,13 @@ mod tests {
             "chunk_size": 16,
             "total_chunks": 1,
             "blake3_hex": "00".repeat(32),
-        });
-        let welcome_bytes = serde_json::to_vec(&welcome).expect("welcome json");
-        assert!(x0x::dm_inbox::is_internal_plumbing_payload(&welcome_bytes));
+        }))
+        .expect("welcome offer json");
+        assert!(validator(&welcome_offer));
         let msg = x0x::direct::DirectMessage::new_verified(
             x0x::identity::AgentId([0x41; 32]),
             x0x::identity::MachineId([0x42; 32]),
-            welcome_bytes,
+            welcome_offer,
             true,
             Some(x0x::trust::TrustDecision::Unknown),
         );
@@ -2592,9 +2746,19 @@ mod tests {
         let catchup_bytes = serde_json::to_vec(&serde_json::json!({
             "message_type": "treekem_catchup_request",
             "group_id": "group-2470",
+            "requester_agent_id": "aa".repeat(32),
+            "from_revision": 0,
+            "from_treekem_epoch": 0,
+            "current_state_hash": "00".repeat(32),
+            "missing_prev_state_hash": null,
+            "limit": 10,
         }))
         .expect("catchup json");
-        assert!(x0x::dm_inbox::is_internal_plumbing_payload(&catchup_bytes));
+        assert!(validator(&catchup_bytes));
+        // Incomplete catchup JSON carrying only the message_type tag is rejected.
+        assert!(!validator(
+            br#"{"message_type":"treekem_catchup_request","group_id":"group-2470"}"#
+        ));
 
         let commit_event_bytes = serde_json::to_vec(&serde_json::json!({
             "event": "member_added",
@@ -2604,16 +2768,29 @@ mod tests {
             "agent_id": "bb".repeat(32),
         }))
         .expect("metadata json");
-        assert!(x0x::dm_inbox::is_internal_plumbing_payload(
-            &commit_event_bytes
-        ));
+        assert!(validator(&commit_event_bytes));
 
-        // Ordinary user messages from the same non-Trusted co-member are NOT exempt.
-        assert!(!x0x::dm_inbox::is_internal_plumbing_payload(
-            b"hello co-member plain text"
-        ));
-        assert!(!x0x::dm_inbox::is_internal_plumbing_payload(
-            br#"{"text":"hello json"}"#
-        ));
+        // Forged/bare tag smuggling, malformed binary prefixes, file offers, and
+        // reports MUST NEVER pass either library or server plumbing validation.
+        for rejected in [
+            b"hello co-member plain text".as_slice(),
+            br#"{"text":"hello json"}"#.as_slice(),
+            br#"{"type":"offer","text":"stranger spam"}"#.as_slice(),
+            br#"{"event":"member_added","text":"stranger spam"}"#.as_slice(),
+            br#"{"type":"file-offer","transfer_id":"t1","filename":"spam.txt","size":10}"#
+                .as_slice(),
+            br#"{"schema":"x0x-report-bundle","title":"spam"}"#.as_slice(),
+            b"X0XEVH1 arbitrary stranger text".as_slice(),
+            b"X0XCE1 arbitrary stranger text".as_slice(),
+            b"X0XKR1 arbitrary stranger text".as_slice(),
+            b"X0X-LTC-CARD-V1\n{\"anything\":1}".as_slice(),
+            b"x0x-voice-sig-v1\nnot-json".as_slice(),
+        ] {
+            assert!(
+                !x0x::dm_inbox::is_internal_plumbing_payload(rejected) && !validator(rejected),
+                "stranger payload must not bypass gate: {:?}",
+                String::from_utf8_lossy(rejected)
+            );
+        }
     }
 }

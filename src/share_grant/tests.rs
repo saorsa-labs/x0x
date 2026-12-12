@@ -969,6 +969,7 @@ async fn issue2470_unaccepted_received_grant_does_not_raise_standing_or_dm_allow
 
 #[tokio::test]
 async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
+    let now = unix_now_secs();
     let local_owner = UserKeypair::generate().expect("local owner");
     let foreign_owner = UserKeypair::generate().expect("foreign owner");
     let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
@@ -987,8 +988,8 @@ async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
             Grantee::Agent(local_agent),
             vec![stranger.agent_id()],
             vec![ShareCap::Dm],
-            NOW - 5,
-            NOW + 3_600,
+            now - 5,
+            now + 3_600,
         )
         .expect("sign");
         let typed = DmTypedPayload {
@@ -997,7 +998,7 @@ async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
             payload: g.to_dm_payload().expect("encode"),
             verified: true,
             trust_decision: Some(crate::trust::TrustDecision::Unknown),
-            received_at_unix_ms: NOW * 1000,
+            received_at_unix_ms: now * 1000,
             request_id: [i; 16],
             completion: None,
         };
@@ -1021,11 +1022,11 @@ async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
             Grantee::Agent(local_agent),
             vec![stranger.agent_id()],
             vec![ShareCap::Dm],
-            NOW - 5,
-            NOW + 3_600,
+            now - 5,
+            now + 3_600,
         )
         .expect("sign");
-        store2.accept(g, NOW).await.expect("accept within cap");
+        store2.accept(g, now).await.expect("accept within cap");
     }
     let overflow = ShareGrant::sign(
         &foreign_owner,
@@ -1033,12 +1034,73 @@ async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
         Grantee::Agent(local_agent),
         vec![stranger.agent_id()],
         vec![ShareCap::Dm],
-        NOW - 5,
-        NOW + 3_600,
+        now - 5,
+        now + 3_600,
     )
     .expect("overflow");
     assert!(
-        store2.accept(overflow, NOW).await.is_err(),
+        store2.accept(overflow, now).await.is_err(),
         "33rd received grant from same foreign owner must be rejected"
     );
+
+    // Stranger class cap (256) inside MAX_STORED_GRANTS (1024): 8 stranger
+    // owners x 32 grants fills the stranger budget, a 9th stranger owner is
+    // rejected, and an accepted/trusted grantor still fits in the reserved slots.
+    let store3 = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let owners_needed = MAX_STRANGER_RECEIVED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    for owner_idx in 0..owners_needed {
+        let owner = UserKeypair::generate().expect("stranger owner");
+        for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut grant_id = [0u8; 32];
+            grant_id[..4].copy_from_slice(&(owner_idx as u32).to_be_bytes());
+            grant_id[4..8].copy_from_slice(&(i as u32).to_be_bytes());
+            let g = ShareGrant::sign(
+                &owner,
+                grant_id,
+                Grantee::Agent(local_agent),
+                vec![stranger.agent_id()],
+                vec![ShareCap::Dm],
+                now - 5,
+                now + 3_600,
+            )
+            .expect("sign");
+            store3
+                .accept_reporting_with_class(g, now, true)
+                .await
+                .expect("accept within stranger class cap");
+        }
+    }
+    let extra_stranger_owner = UserKeypair::generate().expect("extra stranger owner");
+    let extra_stranger_grant = ShareGrant::sign(
+        &extra_stranger_owner,
+        [0xFE; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    assert!(
+        store3
+            .accept_reporting_with_class(extra_stranger_grant, now, true)
+            .await
+            .is_err(),
+        "stranger received grants must stop at MAX_STRANGER_RECEIVED_GRANTS"
+    );
+    let trusted_owner = UserKeypair::generate().expect("trusted owner");
+    let trusted_grant = ShareGrant::sign(
+        &trusted_owner,
+        [0xFD; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    store3
+        .accept_reporting_with_class(trusted_grant, now, false)
+        .await
+        .expect("trusted grantor must still fit after stranger class cap is full");
 }
