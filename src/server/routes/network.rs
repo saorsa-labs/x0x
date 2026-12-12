@@ -796,6 +796,9 @@ pub(in crate::server) async fn gossip_diagnostics(
                 // `last_completed` is the previous finished interval, returned
                 // to every reader. Per-kind verify CPU is not in this slice.
                 "per_kind": x0x::gossip::per_kind_gossip_stats(),
+                // #2487: sg refused-topic PRUNE (bus on skip nodes, unsubscribed
+                // topics on a Leaf).
+                "refused_topic": state.agent.gossip_refused_topic_stats().unwrap_or_default(),
                 "recv_pump": state.agent.recv_pump_diagnostics(),
                 "discovery_cache_entries": {
                     "agents": agents,
@@ -1185,6 +1188,12 @@ mod participation_diagnostics_tests {
                     body["dispatcher"][lane]["over_100ms_count"].as_u64(),
                     Some(0),
                     "{lane}"
+                );
+            }
+            for field in ["prune_sent", "dropped"] {
+                assert!(
+                    body["refused_topic"][field].is_u64(),
+                    "refused_topic.{field}"
                 );
             }
             let participation = &body["participation"];
