@@ -2685,11 +2685,19 @@ class ResilienceSoakRunner:
         east_prefix: str,
         value_prefix: str,
     ) -> int:
+        written = 0
         for k in range(count):
-            kv_seq += 1
+            next_seq = kv_seq + 1
             val = base64.b64encode(f"{value_prefix}-{k}".encode()).decode()
-            self._kv_put(west_owner, store_ids[0], f"{west_prefix}{kv_seq}", val)
-            self._kv_put(east_owner, store_ids[1], f"{east_prefix}{kv_seq}", val)
+            try:
+                self._kv_put(west_owner, store_ids[0], f"{west_prefix}{next_seq}", val)
+                self._kv_put(east_owner, store_ids[1], f"{east_prefix}{next_seq}", val)
+            except InfraError as exc:
+                exc.kv_seq = kv_seq  # type: ignore[attr-defined]
+                exc.written_pairs = written  # type: ignore[attr-defined]
+                raise
+            kv_seq = next_seq
+            written += 1
         return kv_seq
 
     def _setup_dual_kv_stores(
@@ -3827,47 +3835,71 @@ class ResilienceSoakRunner:
                     cut_mode = str(win["params"]["cut_mode"])
                     cut_s = float(win["params"]["cut_s"])
                     heal_s = float(win["params"]["heal_s"])
-                    lab.set_bridge_policy(partition=cut_mode)
-                    self.record_event("partition_inject", wname, "wan_bridge", cut_mode)
-                    kv_seq = self._write_partition_kv_batch(
-                        seed_w,
-                        seed_e,
-                        store_ids,
-                        count=5,
-                        kv_seq=kv_seq,
-                        west_prefix="r6w_",
-                        east_prefix="r6e_",
-                        value_prefix=wname,
-                    )
-                    # Enqueue cross-half outbox DM
+                    kv_write_err: str | None = None
                     lid = f"r6-ob-{wname}"
-                    outbox_tot += 1
-                    seed_w.api_req_raw(
-                        "POST", "/direct/send",
-                        {
-                            "agent_id": seed_e.agent_id,
-                            "payload": base64.b64encode(lid.encode()).decode(),
-                            "logical_id": lid,
-                            "deliver_until_ms": int((time.time() + 1500) * 1000),
-                        },
-                    )
-                    # Restrict synchronous DMs to intra-half pairs during partition per PLAN.md.
-                    drive_loaded_window(f"{wname}_cut", cut_s, intra_segment_only=True)
-                    lab.set_bridge_policy(partition="none")
-                    self.record_event("partition_heal", wname, "wan_bridge", "healed")
-                    c_ok, c_s = self._wait_kv_convergence(all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s))
-                    part_detail: dict[str, Any] = {"secs": c_s}
-                    if c_ok:
-                        part_ok += 1
-                        part_times.append(c_s)
-                    else:
-                        part_detail.update(
-                            self._collect_kv_timeout_detail(
-                                all_nodes,
+                    lab.set_bridge_policy(partition=cut_mode)
+                    try:
+                        self.record_event("partition_inject", wname, "wan_bridge", cut_mode)
+                        try:
+                            kv_seq = self._write_partition_kv_batch(
+                                seed_w,
+                                seed_e,
                                 store_ids,
-                                expected_prefix_counts={"r6w_": kv_seq, "r6e_": kv_seq},
+                                count=5,
+                                kv_seq=kv_seq,
+                                west_prefix="r6w_",
+                                east_prefix="r6e_",
+                                value_prefix=wname,
                             )
+                        except InfraError as exc:
+                            kv_seq = getattr(exc, "kv_seq", kv_seq)
+                            kv_write_err = redact_bearer_tokens(str(exc))
+                            self.record_event(
+                                "partition_kv_write",
+                                wname,
+                                "cluster",
+                                "INFRA_ERROR",
+                                {
+                                    "error": kv_write_err,
+                                    "written_pairs": getattr(exc, "written_pairs", 0),
+                                    "kv_seq": kv_seq,
+                                },
+                            )
+                        # Enqueue cross-half outbox DM
+                        outbox_tot += 1
+                        seed_w.api_req_raw(
+                            "POST", "/direct/send",
+                            {
+                                "agent_id": seed_e.agent_id,
+                                "payload": base64.b64encode(lid.encode()).decode(),
+                                "logical_id": lid,
+                                "deliver_until_ms": int((time.time() + 1500) * 1000),
+                            },
                         )
+                        # Restrict synchronous DMs to intra-half pairs during partition per PLAN.md.
+                        drive_loaded_window(f"{wname}_cut", cut_s, intra_segment_only=True)
+                    finally:
+                        lab.set_bridge_policy(partition="none")
+                        self.record_event("partition_heal", wname, "wan_bridge", "healed")
+                    c_ok = False
+                    if kv_write_err is None:
+                        c_ok, c_s = self._wait_kv_convergence(
+                            all_nodes, store_ids, min_keys=kv_seq * 2, timeout_s=max(60.0, heal_s)
+                        )
+                        part_detail: dict[str, Any] = {"secs": c_s}
+                        if c_ok:
+                            part_ok += 1
+                            part_times.append(c_s)
+                        else:
+                            part_detail.update(
+                                self._collect_kv_timeout_detail(
+                                    all_nodes,
+                                    store_ids,
+                                    expected_prefix_counts={"r6w_": kv_seq, "r6e_": kv_seq},
+                                )
+                            )
+                    else:
+                        part_detail = {"error": kv_write_err, "kv_seq": kv_seq}
                     # Poll outbox receipt up to 90 s to cover post-partition retry backoff.
                     q = urllib.parse.urlencode({"agent_id": seed_e.agent_id})
                     ob_deadline = time.monotonic() + 90.0
@@ -3877,7 +3909,8 @@ class ResilienceSoakRunner:
                             outbox_ok += 1
                             break
                         time.sleep(1.0)
-                    self.record_event("partition_result", wname, "cluster", "ok" if c_ok else "timeout", part_detail)
+                    result_outcome = "INFRA_ERROR" if kv_write_err is not None else ("ok" if c_ok else "timeout")
+                    self.record_event("partition_result", wname, "cluster", result_outcome, part_detail)
                 elif kind == "r6_impaired_pmtu":
                     pm_tot += 1
                     p = win["params"]
