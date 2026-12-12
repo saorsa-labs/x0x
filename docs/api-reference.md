@@ -2319,8 +2319,8 @@ token. A session token is refused before the body is read.
 | POST | `/groups/discover/subscribe` | `x0x group discover-subscribe` | **Phase C.2**: subscribe to a tag/name/id shard |
 | DELETE | `/groups/discover/subscribe/:kind/:shard` | `x0x group discover-unsubscribe` | **Phase C.2**: unsubscribe from a shard |
 | GET | `/groups/discover` | `x0x group discover` | **Phase C.2**: list locally known discoverable groups. A group whose durable store write is held back (#1570) is listed by its cached card only. If no card is cached, or the cached card has expired, the group is not listed until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set |
-| GET | `/groups/cards/:id` | `x0x group card <group_id>` | Fetch a single group card. For a group whose durable store write is held back (#1570), the cached card is served. If no card is cached, or the cached card has expired, the route answers 404 `card not found` until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set |
-| POST | `/groups/cards/import` | `x0x group card-import` | Import a group card into local cache |
+| GET | `/groups/cards/:id` | `x0x group card <group_id>` | Fetch a single group card. For a group whose durable store write is held back (#1570), the cached card is served. If no card is cached, or the cached card has expired, the route answers 404 `card not found` until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set. Optional fields: `delegation` (owner-signed `CardDelegation` proof authorising a non-owner admin to publish cards while the owner is offline; omitted on owner-signed, withdrawn, or `OwnerCertified` cards) and `delegation_floor` (owner-signed minimum `granted_at_revision` for delegations, `> 0` and `<= revision`, covered by the v3 card signature; omitted when no floor is active) |
+| POST | `/groups/cards/import` | `x0x group card-import` | Import a group card into local cache. Authority or revision conflicts answer `409` with `{"ok": false, "error": "card is not signed by an authority of the group already known to this node", "detail": "<reason>", "hint": "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin"}`, where `detail` is one of `authority_unknown`, `delegation_invalid`, `delegation_expired`, `delegation_floored`, `revision_step`, or `revision_ceiling` |
 | POST | `/groups/:id/secure/encrypt` | `x0x group secure-encrypt <group_id>` | Encrypt content with the group's shared secret (member-only) |
 | POST | `/groups/:id/secure/decrypt` | `x0x group secure-decrypt <group_id>` | Decrypt content with the group's shared secret (member-only, epoch must match) |
 | POST | `/groups/:id/secure/reseal` | `x0x group secure-reseal <group_id>` | Re-seal the current group shared secret to a named recipient (`SecureShareDelivered`-format envelope). The envelope is returned to the caller; this call delivers and installs nothing. A #1578 keyless survivor's hold ends only when a sealed share of the held epoch, or a later one, is delivered and installs on it — the S4 delivery's own re-seal (after the seat leaves and re-joins with a verified KEM binding) or the next rotation do that on their own |
@@ -3527,6 +3527,38 @@ Each named group maintains a signed commit chain:
   keyed terminality requires the signed terminal `GroupStateCommit` delivered via
   metadata/direct delete. Withdrawn cards can still supersede discovery
   stubs/listings that have no local key material to protect.
+
+#### Owner-offline card delegation and import conflicts
+
+A `GroupCard` served by `GET /groups/cards/:id` or accepted by
+`POST /groups/cards/import` carries two optional fields (omitted from JSON when
+`null`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `delegation` | `CardDelegation?` | Owner-signed proof that a non-owner admin may publish cards for this group while the owner is offline. Omitted on owner-signed, withdrawn, and `OwnerCertified` cards. Carries `version` (`1`), `group_id`, `owner_agent_id`, `owner_public_key`, `delegate_agent_id`, `granted_at_revision`, `issued_at`, `expires_at` (at most 30 days after `issued_at`), and `signature` (ML-DSA-65 over canonical v1 bytes). |
+| `delegation_floor` | `u64?` | Owner-signed minimum `granted_at_revision` that a non-member accepts for delegations of this `(group_id, owner_agent_id)`. Must be `> 0` and `<= revision`, and is valid only on owner-signed cards verified under the v3 card signature domain. Receivers persist floors monotonically in `delegation-floors.json`. |
+
+When `POST /groups/cards/import` refuses a card on authority, delegation, or
+revision grounds, it answers `409 Conflict`:
+
+```json
+{
+  "ok": false,
+  "error": "card is not signed by an authority of the group already known to this node",
+  "detail": "delegation_floored",
+  "hint": "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin"
+}
+```
+
+| `detail` | Meaning |
+|---|---|
+| `authority_unknown` | The signer is not a known authority for the cached card or active floor, and no delegation was supplied. |
+| `delegation_invalid` | The attached `delegation` failed structural, owner/group/delegate binding, policy-axis (`OwnerCertified`), time-sanity, revocation, or signature verification. |
+| `delegation_expired` | The attached `delegation` is past `expires_at`. |
+| `delegation_floored` | `delegation.granted_at_revision` is below the receiver's effective `delegation_floor` (or the floor register is in fail-closed recovery mode after a corrupt file). |
+| `revision_step` | The card's `revision` jumps by more than `MAX_CARD_REVISION_STEP` over the cached card. |
+| `revision_ceiling` | The card uses the reserved revision `u64::MAX`. |
 
 #### Retained commit history (issue #111)
 

@@ -288,6 +288,7 @@ async fn pre_welcome_page_applies_role_rename_and_removal_state_only() -> anyhow
             agent_id: agent(PROMOTED),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(role.clone()),
+            card_delegation: None,
         },
         NamedGroupMetadataEvent::GroupMetadataUpdated {
             group_id: stable,
@@ -1197,6 +1198,7 @@ async fn page_role_removal_rename(log_order: &[usize]) -> anyhow::Result<()> {
             agent_id: agent(PROMOTED),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(role.clone()),
+            card_delegation: None,
         },
         removal_event(&base, &owner_hex, &removal),
         NamedGroupMetadataEvent::GroupMetadataUpdated {
@@ -1653,6 +1655,7 @@ fn state_only_links(base: &GroupInfo, owner: &AgentKeypair) -> anyhow::Result<Ve
         agent_id: agent(PROMOTED),
         role: x0x::groups::GroupRole::Admin,
         commit: Some(role.clone()),
+        card_delegation: None,
     };
     links.push((before, role, event));
     let before = ahead.clone();
@@ -1858,6 +1861,7 @@ async fn parked_gossip_role_update_replayed_by_a_page_link_still_applies() -> an
         agent_id: agent(REQUESTER),
         role: x0x::groups::GroupRole::Admin,
         commit: Some(role.clone()),
+        card_delegation: None,
     };
     // The armed sequence holds the approval only, so rule (b) would refuse
     // the role update as a page link.
