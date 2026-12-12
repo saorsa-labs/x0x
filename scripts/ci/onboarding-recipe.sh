@@ -134,7 +134,19 @@ case "$OUTCOME" in
     *) echo "FAIL: connect did not succeed within ${CONNECT_DEADLINE}s; last body: $BODY" >&2; exit 1 ;;
 esac
 
-# ── Recipe step 5: each receiver's /ws/direct subscription ──────────────
+# ── Recipe step 5: mark each peer trusted before sending DMs ────────────
+trust_peer() { # trust_peer <receiver_name> <receiver_api> <receiver_token> <peer_agent_id>
+    local who=$1 api=$2 token=$3 peer=$4 body
+    body=$(curl -s -m 10 -X POST -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+        -d "{\"agent_id\":\"$peer\",\"level\":\"trusted\"}" "$api/contacts/trust" || true)
+    [ "$(printf '%s' "$body" | json "['ok']")" = True ] \
+        || { echo "FAIL: $who could not mark peer trusted: $body" >&2; return 1; }
+}
+trust_peer bob   "$BA" "$BT" "$AID"
+trust_peer alice "$AA" "$AT" "$BID"
+echo "PASS: alice and bob marked each other trusted"
+
+# ── Recipe step 6: each receiver's /ws/direct subscription ──────────────
 ws_listen() { # ws_listen <name> <api_port> <durable_token>
     local n=$1 port=$2 token=$3 body session
     body=$(curl -s -X POST -H "Authorization: Bearer $token" "http://127.0.0.1:$port/auth/session" || true)
@@ -160,7 +172,7 @@ ws_listen bob   19902 "$BT"
 ws_listen alice 19901 "$AT"
 echo "PASS: both /ws/direct listeners connected (session tokens)"
 
-# ── Recipe step 6: DM each way, assert on the receiver's stream ──────────
+# ── Recipe step 7: DM each way, assert on the receiver's stream ──────────
 # send_dm <sender_api> <sender_token> <recipient_id> <text>
 # Retries the transient refusals (404 recipient_key_unavailable, 409 key
 # not converged, 503 recipient_undiscovered) until SEND_DEADLINE.
@@ -261,10 +273,13 @@ echo "PASS: GET /onboard serves the recipe, inviter id and signed card link"
 # Carol follows the recipe's import + DM steps (REST spellings of
 # `x0x agent import` and `x0x direct send`).
 IMPORT=$(curl -s -m 10 -X POST -H "Authorization: Bearer $CT" -H "Content-Type: application/json" \
-    -d "{\"card\":\"$CARD_LINK\",\"trust_level\":\"known\"}" "$CA/agent/card/import")
+    -d "{\"card\":\"$CARD_LINK\",\"trust_level\":\"trusted\"}" "$CA/agent/card/import")
 [ "$(printf '%s' "$IMPORT" | json "['ok']")" = True ] \
     || { echo "FAIL: carol could not import the inviter card: $IMPORT" >&2; exit 1; }
 echo "PASS: carol imported the inviter's card from the onboard output"
+
+trust_peer alice "$AA" "$AT" "$CID"
+echo "PASS: alice marked carol trusted"
 
 MSG_CA="hello inviter — onboarded $$"
 send_dm "$CA" "$CT" "$AID" "$MSG_CA"

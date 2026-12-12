@@ -5,7 +5,8 @@ bootstrap peers, mDNS off, fixed loopback QUIC ports — the pattern from
 ``tests/e2e_local_mesh.sh``), then:
 
 1. reads each daemon's identity (``GET /agent``),
-2. exchanges signed agent cards so the two agents know each other,
+2. exchanges signed agent cards and marks each peer ``trusted``
+   (``POST /contacts/trust``),
 3. opens agent B's ``/ws/direct`` WebSocket subscription,
 4. sends a DM from agent A (``POST /direct/send``, durable receipt),
 5. proves delivery by receiving the DM on B's subscription.
@@ -233,7 +234,9 @@ def main() -> int:
         card_b = client_b.agent_card_link(include_local_addresses=True)
         client_a.import_agent_card(card_b)
         client_b.import_agent_card(card_a)
-        print("agent cards exchanged")
+        client_a.set_trust(identity_b.agent_id, "trusted")
+        client_b.set_trust(identity_a.agent_id, "trusted")
+        print("agent cards exchanged and peers marked trusted")
 
         # The gossip path still delivers without a live direct connection,
         # so a failed connect is reported, not fatal.

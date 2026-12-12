@@ -249,11 +249,12 @@ x0x mcp --as claude            # bundled stdio JSON-RPC 2.0 MCP server (rider to
 `x0x agent` prints your `agent_id`. `x0x agents list` prints peers in the discovery cache.
 
 ```bash
+x0x trust set <agent_id> trusted         # receiver trusts sender (POST /contacts/trust)
 x0x direct send <agent_id> "hello"       # POST /direct/send {"agent_id","payload":<base64>}
 x0x direct events                        # GET /direct/events — SSE, flat frames
 ```
 
-`ok: true` means the recipient daemon durably committed the message. An unknown recipient returns **404 `recipient_key_unavailable`**. A known recipient with no usable v2 advert returns **409 `recipient_ack_semantics_unavailable`**. There is no automatic fallback. Retry later, or resend with `"require_durable_app_ack": false`. Path labels and backfill are in [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
+`ok: true` means the recipient daemon durably committed the message. Untrusted senders get **403 `recipient_rejected`**. An unknown recipient returns **404 `recipient_key_unavailable`**. A known recipient with no usable v2 advert returns **409 `recipient_ack_semantics_unavailable`**. There is no automatic fallback. Retry later, or resend with `"require_durable_app_ack": false`. Path labels and backfill are in [Other agents](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/messaging.md).
 
 ### Join a group
 

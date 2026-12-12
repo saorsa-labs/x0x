@@ -4273,7 +4273,7 @@ struct TransportPair {
     _bob_dir: tempfile::TempDir,
 }
 
-async fn transport_pair(tag: &str) -> anyhow::Result<TransportPair> {
+async fn transport_pair_untrusted(tag: &str) -> anyhow::Result<TransportPair> {
     let plane = format!("adr0107-r5-{tag}-{}", rand::random::<u32>());
     let (alice, alice_dir) = super::networked_test_state(&plane).await?;
     let (bob, bob_dir) = super::networked_test_state(&plane).await?;
@@ -4285,6 +4285,15 @@ async fn transport_pair(tag: &str) -> anyhow::Result<TransportPair> {
         bob,
         _bob_dir: bob_dir,
     })
+}
+
+async fn transport_pair(tag: &str) -> anyhow::Result<TransportPair> {
+    let pair = transport_pair_untrusted(tag).await?;
+    pair.bob.contacts.write().await.set_trust(
+        &pair.alice.agent.agent_id(),
+        x0x::contacts::TrustLevel::Trusted,
+    );
+    Ok(pair)
 }
 
 /// An admission whose phases are counted; `pre` refuses in the pre-phase,
@@ -4505,6 +4514,105 @@ async fn s8a_r5_g13_real_deadline_cuts_a_stalled_exchange() -> anyhow::Result<()
         1
     );
     assert_eq!(seam2.load(std::sync::atomic::Ordering::SeqCst), 1);
+    pair.alice.agent.shutdown().await;
+    pair.bob.agent.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s8a_r5_g13_real_join_result_plumbing_from_ownerless_stranger_passes_gate(
+) -> anyhow::Result<()> {
+    let pair = transport_pair_untrusted("plumbing").await?;
+    assert!(
+        pair.alice.agent.identity().user_keypair().is_none(),
+        "sender must be ownerless"
+    );
+    assert!(
+        pair.bob
+            .contacts
+            .read()
+            .await
+            .get(&pair.alice.agent.agent_id())
+            .is_none(),
+        "receiver must hold no contact entry for the stranger sender"
+    );
+
+    let mut rx = pair.bob.agent.subscribe_direct();
+    let bob_id = pair.bob.agent.agent_id();
+
+    let non_plumbing = b"adr0107-r5-g13-stranger-marker".to_vec();
+    let (pre_blocked, seam_blocked) = (Arc::default(), Arc::default());
+    let admission_blocked = counted_admission(
+        Arc::clone(&pre_blocked),
+        Arc::clone(&seam_blocked),
+        true,
+        true,
+        None,
+    );
+    let sent_blocked = super::super::send_join_artifact(
+        &pair.alice,
+        &bob_id,
+        &non_plumbing,
+        "adr0107-r5-g13-plumbing",
+        "join_result",
+        admission_blocked,
+        Instant::now() + Duration::from_secs(10),
+        super::super::JoinArtifactDelivery::PinnedOnly,
+    )
+    .await;
+    assert!(
+        sent_blocked.is_ok(),
+        "pinned transport still writes non-plumbing bytes: {sent_blocked:?}"
+    );
+    assert_eq!(
+        bob_receives(&mut rx, &non_plumbing, Duration::from_secs(2)).await,
+        0,
+        "non-plumbing payload from an ownerless stranger must be refused by the raw gate"
+    );
+
+    let plumbing = serde_json::to_vec(&JoinResultMessage::FetchRequest {
+        group_id: "adr0107-r5-g13-plumbing".to_string(),
+        member_agent_id: hex_of(&pair.alice),
+        from_revision: None,
+        base_state_hash: None,
+        accepts_refusal: true,
+        accepts_control_blob_ref: true,
+        attempt_id: None,
+        accepts_pending_notice: false,
+        held_notice_hash: None,
+        notice_only: false,
+        attempt_evidence: None,
+    })?;
+    assert!(
+        super::super::is_server_internal_plumbing_payload(&plumbing),
+        "serialised JoinResultMessage must validate as server internal plumbing"
+    );
+
+    let (pre_ok, seam_ok) = (Arc::default(), Arc::default());
+    let admission_ok =
+        counted_admission(Arc::clone(&pre_ok), Arc::clone(&seam_ok), true, true, None);
+    let sent_ok = super::super::send_join_artifact(
+        &pair.alice,
+        &bob_id,
+        &plumbing,
+        "adr0107-r5-g13-plumbing",
+        "join_result",
+        admission_ok,
+        Instant::now() + Duration::from_secs(10),
+        super::super::JoinArtifactDelivery::PinnedOnly,
+    )
+    .await;
+    assert!(
+        sent_ok.is_ok(),
+        "real JoinResultMessage send must succeed: {sent_ok:?}"
+    );
+    assert_eq!(
+        bob_receives(&mut rx, &plumbing, Duration::from_secs(5)).await,
+        1,
+        "real JoinResultMessage from an ownerless stranger with no contact must pass the raw gate"
+    );
+    assert_eq!(seam_ok.load(std::sync::atomic::Ordering::SeqCst), 1);
+
     pair.alice.agent.shutdown().await;
     pair.bob.agent.shutdown().await;
     Ok(())
