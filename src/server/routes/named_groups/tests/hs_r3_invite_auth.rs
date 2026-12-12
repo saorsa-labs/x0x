@@ -2936,6 +2936,7 @@ async fn every_stateful_event_variant_routes_conflicts_through_the_wrapper() -> 
             agent_id: member_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(conflicting_commit(&state, &group_id, signer, false).await?),
+            card_delegation: None,
         };
         let result =
             apply_named_group_metadata_event(&state, event, authority_id, true, None).await;
