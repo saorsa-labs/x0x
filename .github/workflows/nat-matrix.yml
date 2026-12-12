@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       scenarios:
-        description: 'Comma-separated scenarios (x1..x4) or all'
+        description: 'Comma-separated scenarios (x1..x7), all (x1..x4), or nightly (x1..x7)'
         required: false
         default: 'all'
 
@@ -49,30 +49,12 @@ jobs:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
+      - uses: actions/checkout@v5
       - id: plan
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_SCENARIOS: ${{ github.event.inputs.scenarios }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, sys
-
-          event_name = os.environ.get("EVENT_NAME", "")
-          custom = os.environ.get("INPUT_SCENARIOS", "").strip().lower().replace(" ", "")
-          if event_name == "workflow_dispatch" and custom and custom != "all":
-              if not re.fullmatch(r"x[1-4](,x[1-4])*", custom):
-                  sys.exit(f"invalid scenarios input: {custom!r}")
-              shards = [{"name": "custom", "scenarios": custom}]
-          else:
-              shards = [
-                  {"name": "cone-migration-bridge-x1-x3-x4", "scenarios": "x1,x3,x4"},
-                  {"name": "autopromote-hard-1280-x2", "scenarios": "x2"},
-              ]
-          out = json.dumps({"shard": shards}, separators=(",", ":"))
-          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-              fh.write(f"matrix={out}\n")
-          print(f"Planned x0xd NAT matrix shards: {out}")
-          PY
+        run: python3 -B scripts/ci/nat-matrix-x0x.py --plan-shards
 
   helper-unit-tests:
     name: x0x NAT Matrix Helper Unit Tests
@@ -137,8 +119,9 @@ jobs:
           SHARD_SCENARIOS: ${{ matrix.shard.scenarios }}
           SHARD_NAME: ${{ matrix.shard.name }}
         run: |
-          sudo python3 -B scripts/ci/nat-matrix-x0x.py \
+          sudo GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" python3 -B scripts/ci/nat-matrix-x0x.py \
             --binary target/debug/x0xd \
+            --cargo-lock Cargo.lock \
             --scenarios "${SHARD_SCENARIOS}" \
             --artifacts-dir "x0x-nat-matrix-artifacts-${SHARD_NAME}" \
             --json-report "x0x-nat-matrix-artifacts-${SHARD_NAME}/report.json"
