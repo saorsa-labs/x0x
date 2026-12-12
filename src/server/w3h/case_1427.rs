@@ -24,15 +24,18 @@
 //!   off the fabric after V is back and connected to the signer, so the
 //!   first catch-up round reaches nobody. The single write gives one
 //!   observation, so that observation must move on to the signer.
-//! - silent: the plain nodes. After V is back the signer writes nothing
-//!   and V's traffic is not held: V, down past the last metadata resend,
-//!   must ask at its own start.
+//! - silent: the plain nodes. After V is back, V stays silent for a quiet
+//!   window with non-DM pubsub blocked and no writes (R5: no blind start
+//!   catch-up probe is sent), then a single later-epoch store write triggers
+//!   observed epoch-ahead catch-up.
 //! - silent after a signer restart: as silent, and the signer crash-restarts
-//!   while V is down, so its in-memory catch-up log is gone. Only what it
-//!   saved to disk can serve the removal.
+//!   while V is down, so its in-memory catch-up log is gone. After the quiet
+//!   window (R5: V stays at e with zero blind catch-up pages), a later-epoch
+//!   write triggers catch-up served from the signer's durable log on disk.
 //! - up through an outage: as silent, but V does not stop. It stays up and
 //!   off the fabric for the outage, with no connected peer, and then
-//!   connects again. Only its reconnect can move it.
+//!   connects again. After the quiet window (R5: reconnect skips the blind
+//!   probe and V stays at e), a later-epoch write moves V to the new epoch.
 //!
 //! From V's restart until the preconditions are witnessed, every
 //! application frame toward V is held (dropped). Only transport links form.
@@ -65,6 +68,9 @@ const SETUP: Duration = Duration::from_secs(180);
 /// V stays down this long. The issue reports ten minutes. The last metadata
 /// resend is 60 s after the removal (`GROUP_CONTROL_REDELIVERY_SCHEDULE`).
 const OFFLINE: Duration = Duration::from_secs(600);
+/// Quiet window after start/reconnect to verify R5 skips blind catch-up
+/// before later-epoch group traffic arrives (past isolation check + jitter).
+const QUIET_WINDOW: Duration = Duration::from_secs(20);
 /// Bound for V to reach the signer's epoch after it starts again.
 const CATCHUP: Duration = Duration::from_secs(120);
 /// Bound for each data-plane check after V caught up.
@@ -79,8 +85,8 @@ enum Arm {
     Plain,
     /// The three admins that rank before the signer are down.
     SignerAfterThreeOfflineAdmins,
-    /// The plain nodes. No later-epoch traffic is sent after V is back:
-    /// V must ask on its own.
+    /// The plain nodes. After V is back, a quiet window verifies R5 skips the
+    /// blind start probe before a later-epoch write triggers catch-up.
     Silent,
     /// As `Silent`, and the signer restarts while V is down.
     SilentAfterSignerRestart,
@@ -500,11 +506,10 @@ async fn scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result<()> 
         std::fs::write(&alive, last_up.to_string())?;
     }
     // Hold V's application traffic until the preconditions are witnessed,
-    // so nothing can move V past e before the deliberate write. The silent
-    // arm has no deliberate write: V's own start must move it.
+    // so nothing can move V past e before the deliberate write.
     hold.set(!silent);
-    // The silent arm: no later-epoch pubsub traffic reaches V until it has
-    // caught up, so only its own start can move it.
+    // In the silent arms, block non-DM pubsub during the R5 quiet window so
+    // no later-epoch traffic arrives before the blind-probe skip is checked.
     quiet.set(silent);
     if stays_up {
         let peers = connected_peer_count(sim, "V").await;
@@ -573,7 +578,7 @@ async fn scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result<()> 
         linked_at_start,
         "INFRA: V lost its link to the signer during the hold"
     );
-    let back = sim
+    let _ = sim
         .fabric()
         .mark_indexed("case: V is back at epoch e; the signer is at e+1");
     receipt.setup_done(at(sim));
@@ -597,16 +602,41 @@ async fn scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result<()> 
     }
 
     let served_before = served_pages(sim, signer)?;
-    // One later-epoch write, then silence: no further traffic restarts a
-    // catch-up request. The silent arm writes nothing.
-    let ticks = u32::from(!silent);
-    let written_at = at(sim);
-    if !silent {
-        put_value(sim, signer, &store, "w3h-1427-ahead", "e+1").await?;
+    if silent {
+        sim.within(
+            "R5 quiet window before later-epoch traffic",
+            QUIET_WINDOW.saturating_add(Duration::from_secs(2)),
+            async { tokio::time::sleep(QUIET_WINDOW).await },
+        )
+        .await?;
+        let served_during_quiet = served_pages(sim, signer)?.saturating_sub(served_before);
+        let v_after_quiet = epoch(sim, "V", &group).await?;
+        let quiet_dropped = quiet.dropped();
+        quiet.set(false);
+        let stayed_behind = match arm {
+            Arm::SilentAfterSignerRestart | Arm::StaysUpThroughOutage => v_after_quiet == e,
+            _ => true,
+        };
+        receipt.evidence(
+            "no_blind_catchup_probe_while_silent",
+            served_during_quiet == 0 && stayed_behind,
+            format!(
+                "V after quiet={v_after_quiet} e={e} pages served while quiet={served_during_quiet}"
+            ),
+            at(sim),
+        );
+        receipt.note(format!(
+            "pubsub frames toward V dropped during quiet window={quiet_dropped}; \
+             up-time record backdated (no shim)={backdated}"
+        ));
     }
+    let ticks: u32 = 1;
+    let write_mark = sim
+        .fabric()
+        .mark_indexed("case: signer writes later-epoch store entry");
+    let written_at = at(sim);
+    put_value(sim, signer, &store, "w3h-1427-ahead", "e+1").await?;
     let mut seen = Observations::default();
-    // The first poll at which V is past e: when, and which admins had
-    // served a page by then.
     let mut first_move: Option<String> = None;
     let waited = sim
         .until("V reaches the signer's epoch", CATCHUP, async |s: &Sim| {
@@ -641,14 +671,6 @@ async fn scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result<()> 
     let served = served_pages(sim, signer)?.saturating_sub(served_before);
     let caught_up = v_epoch == signer_epoch;
     receipt.note(first_move.unwrap_or_else(|| format!("V never moved past e={e}")));
-    let quiet_dropped = quiet.dropped();
-    quiet.set(false);
-    if silent {
-        receipt.note(format!(
-            "pubsub frames toward V dropped until the catch-up check={quiet_dropped}; \
-             up-time record backdated (no shim)={backdated}"
-        ));
-    }
 
     let mut data_ok = false;
     if caught_up {
@@ -689,34 +711,16 @@ async fn scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result<()> 
     let v_peer = sim.peer("V")?;
     let traffic = sim
         .fabric()
-        .delivered_writes_after(&signer_peer, &v_peer, back)
+        .delivered_writes_after(&signer_peer, &v_peer, write_mark)
         .into_iter()
         .filter(|(write, _)| write.lane.class == LaneClass::PubSub)
         .count();
-    if silent {
-        receipt.evidence(
-            "no_later_epoch_store_write_before_the_catch_up",
-            ticks == 0,
-            format!("signer writes={ticks} pubsub frames signer->V={traffic}"),
-            at(sim),
-        );
-        // The silent arm's only stimulus is V's start (or, when V stayed up,
-        // its reconnect) with a live link to the signer, witnessed before
-        // the wait.
-        receipt.request_delivered(
-            "returning_member_started_with_a_link_to_the_signer",
-            linked_at_start,
-            format!("V connected to {signer} after its start: {linked_at_start}"),
-            at(sim),
-        );
-    } else {
-        receipt.request_delivered(
-            "later_epoch_store_writes_reached_the_returning_member",
-            ticks > 0 && traffic > 0,
-            format!("signer writes={ticks} pubsub frames signer->V={traffic}"),
-            at(sim),
-        );
-    }
+    receipt.request_delivered(
+        "later_epoch_store_writes_reached_the_returning_member",
+        ticks > 0 && traffic > 0,
+        format!("signer writes={ticks} pubsub frames signer->V={traffic}"),
+        at(sim),
+    );
     receipt.note(format!(
         "metadata-topic frames toward V dropped={}",
         metadata.dropped()

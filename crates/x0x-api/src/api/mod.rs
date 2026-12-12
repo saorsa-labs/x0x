@@ -1299,7 +1299,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "direct events",
         description: "Stream direct messages",
         category: "direct",
-        request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("backfill", false),
+            RequestField::query("include_protocol", false),
+        ]),
     },
     // ── Exec ───────────────────────────────────────────────────────────
     EndpointDef {
@@ -2063,7 +2066,10 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "ws direct",
         description: "WebSocket session for direct messaging",
         category: "websocket",
-        request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query("backfill", false),
+            RequestField::query("include_protocol", false),
+        ]),
     },
     EndpointDef {
         method: Method::Get,

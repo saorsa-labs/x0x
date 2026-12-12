@@ -133,11 +133,14 @@ Direct-message events look like this:
   "sender": "<agent_id>",
   "machine_id": "<machine_id>",
   "payload": "Q2FuIHlvdSBoYW5kbGUgdGFzayA0Nz8=",
-  "received_at": 1774650000
+  "content_type": "chat",
+  "received_at": 1774650000,
+  "verified": true,
+  "trust_decision": "Accept"
 }
 ```
 
-Important: direct events do not currently include `verified` or `trust_level`. The transport authenticates the sending machine, but if your agent needs policy decisions it should resolve the sender through `/contacts`, `/contacts/:agent_id/machines`, or `/trust/evaluate` before acting.
+Daemon-internal protocol frames (`content_type` starting with `"protocol/"`) are filtered out by default on `/direct/events` and `/ws/direct`. Pass `?include_protocol=true` if you need to inspect them.
 
 ## WebSocket for apps
 

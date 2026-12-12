@@ -2770,4 +2770,12 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn bootstrap_dm_prefix_matches_history_classifier() {
+        assert_eq!(
+            PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
+            crate::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX
+        );
+    }
 }

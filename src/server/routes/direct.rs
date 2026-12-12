@@ -45,6 +45,17 @@ pub(in crate::server) fn direct_message_send_config() -> x0x::dm::DmSendConfig {
     }
 }
 
+/// Raw-QUIC-only send config for TreeKEM catch-up requests.
+///
+/// Any raw-QUIC error is terminal before the gossip-inbox / DM-bus stage so
+/// catch-up polling never falls back to `x0x/dm/v1/bus`.
+pub(in crate::server) fn treekem_catchup_send_config() -> x0x::dm::DmSendConfig {
+    x0x::dm::DmSendConfig {
+        stop_fallback_on_raw_error: true,
+        ..direct_message_send_config()
+    }
+}
+
 /// POST /agents/connect request body.
 #[derive(Debug, Deserialize)]
 pub(in crate::server) struct ConnectAgentRequest {
@@ -1107,6 +1118,19 @@ mod tests {
         // Raw-QUIC preference must be loss-detecting (receive-pipeline ACK), or
         // a send into a superseded connection reports Ok, the retry never
         // fires, and the recipient's app never sees the message.
+        assert_eq!(
+            config.raw_quic_receive_ack_timeout,
+            Some(Duration::from_secs(8))
+        );
+    }
+
+    #[test]
+    fn treekem_catchup_send_config_stops_fallback_on_raw_error() {
+        let config = treekem_catchup_send_config();
+        assert!(config.prefer_raw_quic_if_connected);
+        assert!(config.dial_for_raw_quic);
+        assert!(config.stop_fallback_on_raw_error);
+        assert!(!config.require_durable_app_ack);
         assert_eq!(
             config.raw_quic_receive_ack_timeout,
             Some(Duration::from_secs(8))
