@@ -3803,24 +3803,21 @@ async fn serve_with_options_inner(
                             let send_metrics = Arc::clone(&tap_metrics);
                             let frame = encoded.clone();
                             tokio::spawn(async move {
+                                use x0x::leaf_protocol::LeafPushSendOutcome;
                                 let _permit = permit;
-                                match tokio::time::timeout(
+                                let counter = match tokio::time::timeout(
                                     LEAF_DIRECT_SEND_TIMEOUT,
-                                    send_agent.send_direct(&leaf, frame),
+                                    send_agent.send_leaf_filter_push(&leaf, frame),
                                 )
                                 .await
                                 {
-                                    Ok(Ok(_)) => {
-                                        send_metrics
-                                            .push_forwarded
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    Ok(LeafPushSendOutcome::Sent) => &send_metrics.push_forwarded,
+                                    Ok(LeafPushSendOutcome::NoDirectConnection) => {
+                                        &send_metrics.push_skipped_no_direct
                                     }
-                                    Ok(Err(_)) | Err(_) => {
-                                        send_metrics
-                                            .push_send_failed
-                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                }
+                                    Ok(_) | Err(_) => &send_metrics.push_send_failed,
+                                };
+                                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             });
                         }
                     }

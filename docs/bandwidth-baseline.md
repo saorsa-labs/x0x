@@ -123,6 +123,10 @@ Supporting code path and uncommitted raw-capture observations:
      to gossip could trigger another Full relay holding a lease for the same
      Leaf to wrap it again (up to the 49,152 B cap). This amplification loop is
      inferred from the code path and has not yet been directly measured.
+   - **Fixed in #2487:** a Full relay now sends `X0XFLT` Push over raw QUIC
+     only (no inbox or bus fallback; a Leaf with no live connection is skipped
+     and counted in `leaf_protocol.push_skipped_no_direct`), and
+     `leaf_push_tap` never copies bus or DM inbox frames.
 
 ### Diagnostics counter (`dm_bus_payload_kinds`)
 
