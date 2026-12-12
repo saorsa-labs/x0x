@@ -361,6 +361,26 @@ impl HistoryRecord {
         *hasher.finalize().as_bytes()
     }
 
+    /// Dedupe id for an artifact-less inbound DM row salted by sender agent and
+    /// logical request id so identical payloads from distinct senders or
+    /// distinct accepted requests do not collapse on `UNIQUE(msg_id)`.
+    #[must_use]
+    pub fn compute_inbound_request_msg_id(
+        sender_agent: &str,
+        request_id: &[u8; 16],
+        payload: &[u8],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"x0x-history-inbound-request-v1");
+        let sender_bytes = sender_agent.as_bytes();
+        let sender_len = u32::try_from(sender_bytes.len()).unwrap_or(u32::MAX);
+        hasher.update(&sender_len.to_le_bytes());
+        hasher.update(sender_bytes);
+        hasher.update(request_id);
+        hasher.update(payload);
+        *hasher.finalize().as_bytes()
+    }
+
     /// Dedupe id for an unsigned MLS-plaintext row salted by group and epoch.
     ///
     /// `BLAKE3("x0x-history-mls-epoch-v2" ‖ u32_le(len(stable_id)) ‖
@@ -410,7 +430,16 @@ impl HistoryRecord {
             );
         if !opaque_unsigned {
             let expected = Self::compute_msg_id(self.signed_artifact.as_deref(), &self.payload);
-            if expected != self.msg_id {
+            let matches_inbound_request = self.signed_artifact.is_none()
+                && self
+                    .ingress_sender_agent
+                    .as_deref()
+                    .zip(self.logical_request_id.as_ref())
+                    .is_some_and(|(sender, req_id)| {
+                        self.msg_id
+                            == Self::compute_inbound_request_msg_id(sender, req_id, &self.payload)
+                    });
+            if expected != self.msg_id && !matches_inbound_request {
                 return Err(HistoryError::InvalidRecord(
                     "msg_id does not match signed_artifact/payload".into(),
                 ));

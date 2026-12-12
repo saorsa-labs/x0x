@@ -1897,6 +1897,47 @@ enum DirectSub {
         #[arg(long)]
         backfill: Option<usize>,
     },
+    /// Manage pending direct-message requests from verified non-trusted senders.
+    Requests {
+        #[command(subcommand)]
+        sub: DirectRequestsSub,
+    },
+}
+
+#[derive(Subcommand)]
+enum DirectRequestsSub {
+    /// List pending direct-message requests.
+    List {
+        /// Filter by sender agent ID (64 hex chars).
+        #[arg(long)]
+        sender_agent_id: Option<String>,
+        /// Filter by verified sender owner user ID (64 hex chars).
+        #[arg(long)]
+        sender_user_id: Option<String>,
+        /// Maximum number of requests to return (default 100, max 512).
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// Accept a pending direct-message request and replay it into history and events.
+    Accept {
+        /// Request ID (32 hex chars).
+        id: String,
+        /// Promote the sender to Trusted (defaults to true when omitted; pass
+        /// `--trust-sender false` to accept without trusting).
+        #[arg(long, value_name = "BOOL")]
+        trust_sender: Option<bool>,
+        /// Accept and replay all queued requests from the same sender.
+        #[arg(long)]
+        accept_all_from_sender: bool,
+    },
+    /// Drop a pending direct-message request without delivering it.
+    Drop {
+        /// Request ID (32 hex chars).
+        id: String,
+        /// Also block the sender and purge remaining requests from them.
+        #[arg(long)]
+        block_sender: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3533,6 +3574,37 @@ async fn run(
                 agent_id,
             } => commands::direct::cancel(&client, &logical_id, &agent_id).await,
             DirectSub::Events { backfill } => commands::direct::events(&client, backfill).await,
+            DirectSub::Requests { sub } => match sub {
+                DirectRequestsSub::List {
+                    sender_agent_id,
+                    sender_user_id,
+                    limit,
+                } => {
+                    commands::direct::requests_list(
+                        &client,
+                        sender_agent_id.as_deref(),
+                        sender_user_id.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+                DirectRequestsSub::Accept {
+                    id,
+                    trust_sender,
+                    accept_all_from_sender,
+                } => {
+                    commands::direct::requests_accept(
+                        &client,
+                        &id,
+                        trust_sender,
+                        accept_all_from_sender,
+                    )
+                    .await
+                }
+                DirectRequestsSub::Drop { id, block_sender } => {
+                    commands::direct::requests_drop(&client, &id, block_sender).await
+                }
+            },
         },
         Commands::Groups { sub } => match sub {
             None => commands::groups::list(&client).await,

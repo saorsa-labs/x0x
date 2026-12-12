@@ -722,6 +722,9 @@ struct DirectDiagnosticsCounters {
     incoming_decode_failed: AtomicU64,
     incoming_signature_failed: AtomicU64,
     incoming_trust_rejected: AtomicU64,
+    incoming_stranger_rate_limited: AtomicU64,
+    incoming_queued_requests: AtomicU64,
+    incoming_queue_dropped_cap: AtomicU64,
     incoming_dropped_revoked: AtomicU64,
     incoming_dropped_attribution_overflow: AtomicU64,
     incoming_dropped_expired: AtomicU64,
@@ -976,6 +979,15 @@ pub struct DmDiagnosticsStats {
     pub incoming_decode_failed: u64,
     pub incoming_signature_failed: u64,
     pub incoming_trust_rejected: u64,
+    /// DMs silently dropped pre-decrypt by the stranger rate limiter.
+    #[serde(default)]
+    pub incoming_stranger_rate_limited: u64,
+    /// DMs from cert-verified non-trusted senders persisted to `dm_requests.db`.
+    #[serde(default)]
+    pub incoming_queued_requests: u64,
+    /// DMs silently dropped because the requests queue hit per-owner or global cap.
+    #[serde(default)]
+    pub incoming_queue_dropped_cap: u64,
     /// DMs dropped because the sender's agent identity or an attributed
     /// machine has been revoked.
     /// Non-zero means a revoked peer is still attempting to communicate.
@@ -1666,6 +1678,27 @@ impl DirectMessaging {
         self.with_peer_diagnostics(agent_id, |_| {});
     }
 
+    /// Record a stranger DM silently dropped pre-decrypt by the rate limiter.
+    pub(crate) fn record_incoming_stranger_rate_limited(&self) {
+        self.diagnostics
+            .incoming_stranger_rate_limited
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a non-trusted DM queued in `dm_requests.db`.
+    pub(crate) fn record_incoming_queued_request(&self) {
+        self.diagnostics
+            .incoming_queued_requests
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record a non-trusted DM dropped silently because the requests queue hit cap.
+    pub(crate) fn record_incoming_queue_dropped_cap(&self) {
+        self.diagnostics
+            .incoming_queue_dropped_cap
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Record a typed-payload route hand-off dropped because the (bounded)
     /// route channel was full. These are best-effort, redundant gossip-DM
     /// fallback deliveries (group-public / KvStore-delta); dropping one is
@@ -1894,6 +1927,18 @@ impl DirectMessaging {
             incoming_trust_rejected: self
                 .diagnostics
                 .incoming_trust_rejected
+                .load(Ordering::Relaxed),
+            incoming_stranger_rate_limited: self
+                .diagnostics
+                .incoming_stranger_rate_limited
+                .load(Ordering::Relaxed),
+            incoming_queued_requests: self
+                .diagnostics
+                .incoming_queued_requests
+                .load(Ordering::Relaxed),
+            incoming_queue_dropped_cap: self
+                .diagnostics
+                .incoming_queue_dropped_cap
                 .load(Ordering::Relaxed),
             incoming_dropped_revoked: self
                 .diagnostics

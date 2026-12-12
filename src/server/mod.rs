@@ -86,7 +86,8 @@ use routes::{
     create_kv_store, create_mls_group, create_mls_welcome, create_named_group, create_task_list,
     daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
     delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
-    direct_send, discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
+    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send,
+    discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
     discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
     enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_run, exec_sessions,
     file_accept_handler, file_reject_handler, file_send_handler, file_transfer_status_handler,
@@ -1349,7 +1350,7 @@ async fn serve_with_options_inner(
         None
     };
 
-    agent.install_share_grant_store(Arc::new(
+    let share_grant_store = Arc::new(
         x0x::share_grant::ShareGrantStore::load(
             config
                 .data_dir
@@ -1358,7 +1359,25 @@ async fn serve_with_options_inner(
             agent.identity().user_keypair().map(|kp| kp.user_id()),
         )
         .await,
-    ));
+    );
+    {
+        let contacts_guard = contacts.read().await;
+        let discovery_arc = agent.identity_discovery_cache();
+        let revocations_arc = agent.revocation_set();
+        let discovery_guard = discovery_arc.read().await;
+        let revocations_guard = revocations_arc.read().await;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        share_grant_store.reclassify_stranger_received(
+            &contacts_guard,
+            &discovery_guard,
+            &revocations_guard,
+            now_secs,
+        );
+    }
+    agent.install_share_grant_store(share_grant_store);
     agent.install_share_grant_outbox(Arc::new(
         x0x::share_grant::outbox::GrantRedeliveryOutbox::load(
             config
@@ -1625,6 +1644,19 @@ async fn serve_with_options_inner(
             )
             .map_err(|e| anyhow::anyhow!("failed to open rider inbox store: {e}"))?,
         ),
+        dm_requests: {
+            let store = Arc::new(
+                x0x::dm_requests::DmRequestsStore::open(
+                    &config.data_dir.join(x0x::dm_requests::DM_REQUESTS_DB_FILE),
+                )
+                .map_err(|e| anyhow::anyhow!("failed to open dm_requests store: {e}"))?,
+            );
+            agent.set_dm_requests_store(Arc::clone(&store));
+            agent.set_plumbing_validator(Arc::new(
+                routes::named_groups::is_server_internal_plumbing_payload,
+            ));
+            store
+        },
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         rider_wake_tx: tokio::sync::broadcast::channel(256).0,
         harness_registry: Arc::new(tokio::sync::Mutex::new(
@@ -1973,6 +2005,18 @@ async fn serve_with_options_inner(
                 evidence: Some(evidence_for_probe.as_ref()),
                 now_secs: now,
             })
+        }),
+    )
+    .await;
+    let groups_for_authority_probe = std::sync::Arc::downgrade(&state);
+    crate::dm_inbox::install_rate_limit_group_authority_probe(
+        &agent.authenticated_machine_bindings(),
+        crate::dm_inbox::AttributionRelationshipProbe::from_answer(move |peer| {
+            let upgraded = groups_for_authority_probe.upgrade();
+            let groups = upgraded
+                .as_ref()
+                .and_then(|state| state.named_groups.try_read().ok());
+            attribution_probe::is_group_authority_for_rate_limit(groups.as_deref(), peer)
         }),
     )
     .await;
@@ -2954,6 +2998,26 @@ async fn serve_with_options_inner(
         "call_sweeper",
         tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(&state))),
     ));
+    {
+        let sweep_state = Arc::clone(&state);
+        bg_tasks.push((
+            "dm_requests_sweeper",
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(Duration::from_secs(600));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = sweep_state.shutdown_started.cancelled() => break,
+                        _ = interval.tick() => {}
+                    }
+                    let store = Arc::clone(&sweep_state.dm_requests);
+                    let now_ms = x0x::dm::now_unix_ms();
+                    let _ = tokio::task::spawn_blocking(move || store.sweep_expired(now_ms)).await;
+                }
+            }),
+        ));
+    }
 
     bg_tasks.push((
         "join_result_listener",
@@ -4476,6 +4540,9 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             get(direct_receipt).delete(direct_cancel),
         )
         .route("/direct/events", get(direct_events_sse))
+        .route("/direct/requests", get(direct_requests_list))
+        .route("/direct/requests/:id/accept", post(direct_requests_accept))
+        .route("/direct/requests/:id", delete(direct_requests_drop))
         .route("/mls/groups", post(create_mls_group))
         .route("/mls/groups", get(list_mls_groups))
         .route("/mls/groups/:id", get(get_mls_group))

@@ -781,7 +781,14 @@ impl OwnerTrust {
             }
         } else {
             match self
-                .is_owner_trusted_eval(discovery_cache, revocation_set, agent_id, machine_id, false)
+                .is_owner_trusted_eval(
+                    discovery_cache,
+                    revocation_set,
+                    agent_id,
+                    machine_id,
+                    false,
+                    false,
+                )
                 .await
             {
                 NonblockingEval::Done(trusted) => trusted,
@@ -798,8 +805,195 @@ impl OwnerTrust {
         agent_id: &AgentId,
         machine_id: &MachineId,
     ) -> NonblockingEval<bool> {
-        self.is_owner_trusted_eval(discovery_cache, revocation_set, agent_id, machine_id, true)
+        self.is_owner_trusted_eval(
+            discovery_cache,
+            revocation_set,
+            agent_id,
+            machine_id,
+            true,
+            false,
+        )
+        .await
+    }
+
+    /// Cheap in-memory check for whether `(agent_id, machine_id)` is a cached
+    /// same-owner peer (no blocking evidence read, no grant scan). Used on the
+    /// pre-decrypt DM rate-limit exemption path so same-owner traffic never
+    /// spends stranger tokens.
+    pub async fn is_cached_same_owner(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> bool {
+        let Some(owner) = self.local_owner else {
+            return false;
+        };
+        let Some(devices) = self.device_store() else {
+            return false;
+        };
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                _ => return false,
+            }
+        }
+        let cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        };
+        let Some(cert) = cert else {
+            return false;
+        };
+        let revoked = {
+            let revoked = revocation_set.read().await;
+            revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+        };
+        if !certificate_chains_to_owner(&owner, agent_id, &cert, revoked, self.now_unix_secs()) {
+            return false;
+        }
+        devices.is_enrolled(machine_id, &owner).await
+    }
+
+    /// Look up and verify the sender's `AgentCertificate` from
+    /// `discovery_cache`, falling back to `EvidenceRuntime::try_usable`
+    /// (non-blocking budget). Returns `NonblockingEval::Busy` when the
+    /// evidence runtime is contended so callers can withhold rather than
+    /// permanently refusing as unverified.
+    pub(crate) async fn try_verified_sender_owner(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> NonblockingEval<Option<UserId>> {
+        let now_secs = self.now_unix_secs();
+        let now_ms = now_secs.saturating_mul(1000);
+        let cert = {
+            let cache = discovery_cache.read().await;
+            cache
+                .get(agent_id)
+                .and_then(|entry| entry.agent_certificate.clone())
+        };
+        let cert = match cert {
+            Some(cert) => Some(cert),
+            None => match self.evidence() {
+                Some(runtime) if !runtime.ready_now() => return NonblockingEval::Busy,
+                Some(runtime) => match runtime.try_usable(*agent_id, *machine_id, now_ms) {
+                    Ok(Some(view)) => view.certificate.clone(),
+                    Ok(None) => None,
+                    Err(()) => return NonblockingEval::Busy,
+                },
+                None => None,
+            },
+        };
+        let Some(cert) = cert else {
+            return NonblockingEval::Done(None);
+        };
+        let Ok(cert_user) = cert.user_id() else {
+            return NonblockingEval::Done(None);
+        };
+        let revoked = {
+            let revoked = revocation_set.read().await;
+            revoked.is_agent_revoked(agent_id)
+                || revoked.is_machine_revoked(machine_id)
+                || revoked.is_binding_revoked(agent_id, machine_id)
+        };
+        if certificate_chains_to_owner(&cert_user, agent_id, &cert, revoked, now_secs) {
+            NonblockingEval::Done(Some(cert_user))
+        } else {
+            NonblockingEval::Done(None)
+        }
+    }
+
+    /// Convenience wrapper over `Self::try_verified_sender_owner` that maps
+    /// `Busy` to `None`.
+    pub async fn verified_sender_owner(
+        &self,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+    ) -> Option<UserId> {
+        match self
+            .try_verified_sender_owner(discovery_cache, revocation_set, agent_id, machine_id)
             .await
+        {
+            NonblockingEval::Done(owner) => owner,
+            NonblockingEval::Busy => None,
+        }
+    }
+
+    /// Like [`Self::evaluate_pair`], but when `origin_authenticated` is true
+    /// (a freshly attested DM envelope or verified raw-QUIC transport binding),
+    /// the authenticated origin satisfies the binding check even if the binding
+    /// cache has not yet recorded `(agent_id, machine_id)`. Propagates
+    /// [`NonblockingEval::Busy`] when the evidence runtime is contended.
+    pub(crate) async fn evaluate_pair_with_origin_eval(
+        &self,
+        contact_store: &RwLock<ContactStore>,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> NonblockingEval<PairTrust> {
+        self.evaluate_pair_eval(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            agent_id,
+            machine_id,
+            true,
+            origin_authenticated,
+        )
+        .await
+    }
+
+    /// Like `Self::evaluate_pair_with_origin_eval`, falling back to the
+    /// contact store on `Busy`.
+    pub async fn evaluate_pair_with_origin(
+        &self,
+        contact_store: &RwLock<ContactStore>,
+        discovery_cache: &RwLock<HashMap<AgentId, DiscoveredAgent>>,
+        revocation_set: &RwLock<RevocationSet>,
+        agent_id: &AgentId,
+        machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> PairTrust {
+        match self
+            .evaluate_pair_with_origin_eval(
+                contact_store,
+                discovery_cache,
+                revocation_set,
+                agent_id,
+                machine_id,
+                origin_authenticated,
+            )
+            .await
+        {
+            NonblockingEval::Done(pair) => pair,
+            NonblockingEval::Busy => {
+                let ctx = TrustContext {
+                    agent_id,
+                    machine_id,
+                };
+                let decision = {
+                    let contacts = contact_store.read().await;
+                    TrustEvaluator::new(&contacts).evaluate(&ctx)
+                };
+                PairTrust {
+                    decision,
+                    owner_trusted: false,
+                }
+            }
+        }
     }
 
     async fn is_owner_trusted_eval(
@@ -809,6 +1003,7 @@ impl OwnerTrust {
         agent_id: &AgentId,
         machine_id: &MachineId,
         nonblocking_evidence: bool,
+        origin_authenticated: bool,
     ) -> NonblockingEval<bool> {
         let Some(owner) = self.local_owner else {
             return NonblockingEval::Done(false);
@@ -823,6 +1018,9 @@ impl OwnerTrust {
         let usable_view =
             |runtime: &crate::peer_evidence::EvidenceRuntime| -> NonblockingEval<Option<_>> {
                 if nonblocking_evidence {
+                    if !runtime.ready_now() {
+                        return NonblockingEval::Busy;
+                    }
                     match runtime.try_usable(*agent_id, *machine_id, now_ms) {
                         Ok(view) => NonblockingEval::Done(view),
                         Err(()) => NonblockingEval::Busy,
@@ -831,15 +1029,17 @@ impl OwnerTrust {
                     NonblockingEval::Done(runtime.usable(*agent_id, *machine_id, now_ms))
                 }
             };
-        match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
-            Some(bound) if bound == *machine_id => {}
-            None => match self.evidence().map(|e| usable_view(&e)) {
-                None => return NonblockingEval::Done(false),
-                Some(NonblockingEval::Busy) => return NonblockingEval::Busy,
-                Some(NonblockingEval::Done(None)) => return NonblockingEval::Done(false),
-                Some(NonblockingEval::Done(Some(_))) => {}
-            },
-            _ => return NonblockingEval::Done(false),
+        if !origin_authenticated {
+            match crate::dm_inbox::authenticated_machine_binding(&self.bindings, agent_id).await {
+                Some(bound) if bound == *machine_id => {}
+                None => match self.evidence().map(|e| usable_view(&e)) {
+                    None => return NonblockingEval::Done(false),
+                    Some(NonblockingEval::Busy) => return NonblockingEval::Busy,
+                    Some(NonblockingEval::Done(None)) => return NonblockingEval::Done(false),
+                    Some(NonblockingEval::Done(Some(_))) => {}
+                },
+                _ => return NonblockingEval::Done(false),
+            }
         }
         let cert = {
             let cache = discovery_cache.read().await;
@@ -947,6 +1147,7 @@ impl OwnerTrust {
                     agent_id,
                     machine_id,
                     false,
+                    false,
                 )
                 .await
             {
@@ -975,10 +1176,12 @@ impl OwnerTrust {
             agent_id,
             machine_id,
             true,
+            false,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn evaluate_pair_eval(
         &self,
         contact_store: &RwLock<ContactStore>,
@@ -987,6 +1190,7 @@ impl OwnerTrust {
         agent_id: &AgentId,
         machine_id: &MachineId,
         nonblocking_evidence: bool,
+        origin_authenticated: bool,
     ) -> NonblockingEval<PairTrust> {
         let ctx = TrustContext {
             agent_id,
@@ -1012,6 +1216,7 @@ impl OwnerTrust {
                 agent_id,
                 machine_id,
                 nonblocking_evidence,
+                origin_authenticated,
             )
             .await
         {

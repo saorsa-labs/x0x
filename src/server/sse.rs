@@ -255,6 +255,12 @@ pub(super) async fn direct_events_sse(
                     let Some(msg) = maybe_msg else {
                         break;
                     };
+                    if msg
+                        .trust_decision
+                        .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
+                    {
+                        continue;
+                    }
                     // Drop live frames already replayed by backfill (each at
                     // most once); stop checking on first miss — the stream
                     // has passed the backfill horizon.

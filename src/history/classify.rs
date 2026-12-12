@@ -115,6 +115,7 @@ pub fn classify_dm_payload(payload: &[u8]) -> DmPayloadClass {
         || crate::groups::recovery::decode_message(payload).is_ok()
         || crate::groups::cert_rebind::decode_frame(payload).is_ok()
         || crate::groups::owner_recovery::decode_frame(payload).is_ok()
+        || crate::groups::key_republish::decode_frame(payload).is_ok()
     {
         return DmPayloadClass::Ephemeral;
     }

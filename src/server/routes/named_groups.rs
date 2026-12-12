@@ -14909,6 +14909,40 @@ pub(in crate::server) async fn w3h_rebind_delivery_report(state: &Arc<AppState>)
     revocation_eviction::rebind_delivery_report(state).await
 }
 
+/// Strict decoder for server-owned internal protocol plumbing frames
+/// (`WelcomeBlobMessage`, `JoinResultMessage`, `ControlBlobMessage`,
+/// `NamedGroupMetadataEvent`, `PublicGroupBootstrap`, and `TreeKemCatchup*`).
+///
+/// Only payloads that decode into a real protocol struct are exempt from the
+/// stranger DM requests queue; user-facing content (`file-*`, reports, plain
+/// text, or arbitrary JSON carrying only a tag field) never matches.
+pub(in crate::server) fn is_server_internal_plumbing_payload(payload: &[u8]) -> bool {
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    if serde_json::from_slice::<WelcomeBlobMessage>(payload).is_ok()
+        || serde_json::from_slice::<JoinResultMessage>(payload).is_ok()
+        || crate::wire_compat::decode_json::<control_blob::ControlBlobMessage>(
+            "ControlBlobMessage",
+            "control_blob_",
+            payload,
+        )
+        .is_ok()
+        || serde_json::from_slice::<NamedGroupMetadataEvent>(payload).is_ok()
+        || serde_json::from_slice::<PublicGroupBootstrap>(payload)
+            .is_ok_and(|b| b.message_type == "public_group_bootstrap")
+        || serde_json::from_slice::<TreeKemCatchupRequest>(payload)
+            .is_ok_and(|r| r.message_type == "treekem_catchup_request")
+        || serde_json::from_slice::<TreeKemCatchupResponse>(payload)
+            .is_ok_and(|r| r.message_type == "treekem_catchup_response")
+        || serde_json::from_slice::<TreeKemCatchupRefusal>(payload)
+            .is_ok_and(|r| r.message_type == TreeKemCatchupRefusal::MESSAGE_TYPE)
+    {
+        return true;
+    }
+    false
+}
+
 pub(in crate::server) async fn dispatch_treekem_catchup_message(
     state: &Arc<AppState>,
     sender: &AgentId,
@@ -61103,6 +61137,15 @@ pub(in crate::server) mod tests {
         let exec_service =
             x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
 
+        let dm_requests = Arc::new(
+            x0x::dm_requests::DmRequestsStore::open(
+                &data_dir.join(x0x::dm_requests::DM_REQUESTS_DB_FILE),
+            )
+            .expect("open test dm_requests.db"),
+        );
+        agent.set_dm_requests_store(Arc::clone(&dm_requests));
+        agent.set_plumbing_validator(Arc::new(super::is_server_internal_plumbing_payload));
+
         let (delegation_floors_path, delegation_floors) =
             crate::server::load_delegation_floors_for_data_dir(data_dir).await;
         let state = Arc::new(AppState {
@@ -61313,6 +61356,7 @@ pub(in crate::server) mod tests {
                 )
                 .expect("open test rider_inbox.db"),
             ),
+            dm_requests,
             rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rider_wake_tx: tokio::sync::broadcast::channel(64).0,
             harness_registry: Arc::new(tokio::sync::Mutex::new(

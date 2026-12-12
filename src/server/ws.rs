@@ -1638,6 +1638,12 @@ async fn handle_ws_connection(
         let admitted = spawn_ws_task(&state, async move {
             let mut dedupe = dm_backfill_hashes;
             while let Some(msg) = direct_rx.recv().await {
+                if msg
+                    .trust_decision
+                    .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
+                {
+                    continue;
+                }
                 if let Some(set) = dedupe.as_mut() {
                     let h = *blake3::hash(&msg.payload).as_bytes();
                     if set.remove(&h) {

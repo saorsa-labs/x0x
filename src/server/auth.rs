@@ -701,6 +701,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
                     | "/gui/show"
             ) || is_two_segment_action(path, "delegate")
                 || is_group_quarantine_clear(path)
+                || is_direct_request_accept_path(path)
         }
         // DELETE /forwards/:local_addr removes the owner's persisted
         // forward. Session and rider tokens must not reach it. GET
@@ -708,6 +709,7 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         Method::DELETE => {
             is_sync_device_path(path)
                 || is_forward_addr_path(path)
+                || is_direct_request_path(path)
                 || (path.starts_with("/owner/riders/") && path.ends_with("/vetoes"))
         }
         // ADR 0116 §3: the local history policy, with its counters and the
@@ -716,6 +718,17 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
         Method::GET => matches!(path, "/history/policy" | "/diagnostics/webhooks"),
         _ => false,
     }
+}
+
+fn is_direct_request_path(path: &str) -> bool {
+    path.strip_prefix("/direct/requests/")
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+}
+
+fn is_direct_request_accept_path(path: &str) -> bool {
+    path.strip_prefix("/direct/requests/")
+        .and_then(|rest| rest.strip_suffix("/accept"))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 /// `true` for the ADR-0070 §3 ACL routes: `/acl/reload`, `/acl/connect`,

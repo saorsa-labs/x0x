@@ -107,6 +107,19 @@ async fn agent_usability_first_actions_from_onboard_and_skill() {
     // opaque — a joiner cannot read the group id out of it — so both
     // travel together (see `InviterGroup`).
     //
+    let bob_agent_id = pair.bob.agent_id().await;
+    fixture_json(
+        pair.alice
+            .post(
+                "/contacts/trust",
+                serde_json::json!({ "agent_id": bob_agent_id, "level": "trusted" }),
+            )
+            .await,
+        reqwest::StatusCode::OK,
+        "trust bob on inviter",
+    )
+    .await;
+
     // Warm the durable-DM path the way the harness is allowed to
     // (harness-side knowledge, not agent knowledge): wait for a peer
     // capability advert to converge on bob. The scripted agent's DM step
@@ -141,7 +154,6 @@ async fn agent_usability_first_actions_from_onboard_and_skill() {
     // Root-side delivery evidence. The scorecard says the agent acted;
     // these assertions prove the actions landed, so a Pass verdict cannot
     // be CLI theatre. Propagation is eventual, so poll with deadlines.
-    let bob_agent_id = pair.bob.agent_id().await;
 
     // (a) alice received the DM: her durable history for the `dm:<bob>`
     // scope holds an inbound row with a non-empty payload.

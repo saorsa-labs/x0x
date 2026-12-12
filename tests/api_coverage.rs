@@ -404,6 +404,21 @@ const COVERED: &[CoveredEndpoint] = &[
         issue1109_cancel_removes_a_queued_send_and_404s_when_none
     ),
     covered!(Get, "/direct/events", daemon_api_direct_events_sse),
+    covered!(
+        Get,
+        "/direct/requests",
+        direct_requests_owner_routes_accept_drop_and_rider_403
+    ),
+    covered!(
+        Post,
+        "/direct/requests/:id/accept",
+        direct_requests_owner_routes_accept_drop_and_rider_403
+    ),
+    covered!(
+        Delete,
+        "/direct/requests/:id",
+        direct_requests_owner_routes_accept_drop_and_rider_403
+    ),
     // ── Exec ───────────────────────────────────────────────────────────
     covered!(Post, "/exec/run", daemon_api_exec_run_bad_agent_id),
     covered!(Post, "/exec/cancel", daemon_api_exec_cancel_bad_request_id),

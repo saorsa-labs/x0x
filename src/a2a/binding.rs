@@ -594,6 +594,12 @@ fn response_into_result(response: JsonRpcResponse) -> Result<Value, BindingError
 
 async fn receive_loop(inner: Arc<SessionInner>, mut rx: crate::direct::DirectMessageReceiver) {
     while let Some(msg) = rx.recv().await {
+        if msg
+            .trust_decision
+            .is_some_and(|d| d != crate::trust::TrustDecision::Accept)
+        {
+            continue;
+        }
         // Cheap probe first: the DM channel is shared with other x0x
         // protocols — non-binding payloads are skipped without log spam.
         let Some(version) = probe_binding_version(&msg.payload) else {
