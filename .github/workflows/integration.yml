@@ -60,7 +60,7 @@ jobs:
           cargo test --all-features --test api_coverage --no-run
           python3 scripts/ci/isolated-runtime.py cargo test --offline --locked --all-features --test api_coverage
 
-  # ── Property tests (every PR; ~13-30min build, ~1-5s test run) ─────────
+  # ── Property tests (every PR; ci-hosted build, short test run) ────────
   proptest:
     name: Property Tests
     if: *run-unless-member-draft
@@ -80,19 +80,23 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           # Separate from the legacy `target/debug` cache so old debuginfo
-          # artifacts (~5.8 GiB) are not restored alongside `target/ci-hosted`
-          # (~2.8 GiB) and the 12 GB build swap file.
+          # artifacts (~5.8 GiB vs ~2.8 GiB for `target/ci-hosted`, measured
+          # locally on macOS aarch64 in the `/usr/bin/time -l` benchmark, not
+          # on the hosted runner) are not restored alongside `target/ci-hosted`
+          # and the 12 GB build swap file.
           key: ci-hosted
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
-      # The x0x library test crate (`--lib`) is a single rustc unit whose peak
-      # RSS still exceeds a 16 GiB hosted runner's RAM even under `ci-hosted`
-      # (17.13 GiB max RSS / 16.98 GiB single rustc measured on rustc 1.95.0;
-      # baseline `test` + line-tables-only was 17.61 GiB / 17.47 GiB). Mirror
-      # `Test Suite` (ci.yml) and `integration-core`: pair `--cargo-profile
-      # ci-hosted` with 12 GB of swap so the runner is neither SIGTERM'd
-      # (exit 143) nor swap-starved past its heartbeat timeout.
+      # The x0x library test crate (`--lib`) is a single rustc unit and the
+      # dominant memory peak of this build (about 17 GiB RSS measured locally
+      # on macOS aarch64 via `/usr/bin/time -l`, not on the hosted runner,
+      # where RSS accounting differs from Linux). Every failed hosted run of
+      # this job died inside that rustc invocation, and `ci.yml` `Test Suite`
+      # uses the same `ci-hosted` profile plus 12 GB swap for the same crate
+      # (as does `integration-core` for swap). Pairing them here is expected
+      # to remove the SIGTERM (143) / lost-runner kills, to be confirmed by
+      # the first runs of this PR and the next `main` runs.
       - name: Add build swap
         shell: bash
         run: |
@@ -117,15 +121,20 @@ jobs:
         # the eight `binary(...)` clauses cover the rest (63 tests total).
         #
         # Build memory & profile (`--build-jobs 1 --cargo-profile ci-hosted`):
-        # Serialising the build prevents concurrent rustc/linker peaks, and
-        # `ci-hosted` (debug=0, lto=off, x0x opt-level=0, codegen-units=256)
-        # cuts `target/` disk usage by 51.8% (5,974 -> 2,879 MiB), cold wall
-        # time by 10.5% (873 -> 781 s), and peak RSS by ~494 MiB (18,038 ->
-        # 17,543 MiB; peak single `rustc` on `x0x` lib test 17,894 -> 17,383
-        # MiB, measured on rustc 1.95.0 with CARGO_INCREMENTAL=0). Combined
-        # with the 12 GB build swap step above, the single-rustc peak on
-        # `x0x (lib test)` stays well inside RAM + swap on 16 GiB runners
-        # instead of failing ~6-11% of runs with SIGTERM (143) or lost runner.
+        # Serialising the build prevents concurrent rustc/linker peaks (added
+        # after run 40530790509). In local macOS aarch64 A/B benchmarks
+        # (`/usr/bin/time -l`, rustc 1.95.0, CARGO_INCREMENTAL=0 — measured
+        # locally, not on the hosted runner), `ci-hosted` (debug=0, lto=off,
+        # x0x opt-level=0, codegen-units=256) cut `target/` disk usage by 51.8%
+        # (5,974 -> 2,879 MiB), cold wall time by 10.5% (873 -> 781 s), and
+        # max RSS by ~494 MiB (18,038 -> 17,543 MiB; peak single `rustc` on
+        # `x0x` lib test 17,894 -> 17,383 MiB, about 17 GiB RSS on macOS,
+        # where RSS accounting differs from Linux). Every failed hosted run
+        # died inside that lib-test `rustc`, and `ci.yml` `Test Suite` uses
+        # the same `ci-hosted` profile plus 12 GB swap for the same crate;
+        # combining them here is expected to remove the SIGTERM (143) /
+        # lost-runner kills, to be confirmed by the first runs of this PR and
+        # the next `main` runs.
         run: |
           bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --cargo-profile ci-hosted --lib \
             --test proptest_connectivity --test proptest_crdt --test proptest_files \
