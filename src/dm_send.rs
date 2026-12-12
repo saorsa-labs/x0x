@@ -3,7 +3,7 @@
 use crate::dm::{
     dm_inbox_topic, millis_since, now_unix_ms, DmAckIngress, DmAckOutcome, DmError, DmPath,
     DmReceipt, DmSendConfig, DurableSendStages, EnvelopeBuilder, InFlightAcks, TimeoutReason,
-    DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1, MAX_PAYLOAD_BYTES,
+    DM_PROTOCOL_DURABLE_ACK, DM_PROTOCOL_V1, DM_PROTOCOL_V3_KDF, MAX_PAYLOAD_BYTES,
 };
 use crate::dm_inbox::{DmInboxService, DM_BUS_TOPIC};
 use crate::error::IdentityError;
@@ -170,6 +170,21 @@ impl Drop for PublishAckStagesGuard<'_> {
     }
 }
 
+/// Select the wire DM protocol version for a gossip-inbox send.
+#[must_use]
+pub fn negotiated_send_protocol_version(
+    require_durable_app_ack: bool,
+    peer_max_protocol_version: Option<u16>,
+) -> u16 {
+    if !require_durable_app_ack {
+        DM_PROTOCOL_V1
+    } else if peer_max_protocol_version.is_some_and(|v| v >= DM_PROTOCOL_V3_KDF) {
+        DM_PROTOCOL_V3_KDF
+    } else {
+        DM_PROTOCOL_DURABLE_ACK
+    }
+}
+
 /// Publish a DM envelope on the recipient's gossip inbox topic and await its
 /// application ACK.
 ///
@@ -191,6 +206,7 @@ pub async fn send_via_gossip(
         recipient_agent_id,
         recipient_machine_id,
         recipient_kem_public_key,
+        None,
         payload,
         config,
         lifecycle_hint,
@@ -220,6 +236,7 @@ pub(crate) async fn send_via_gossip_with_provenance(
     recipient_agent_id: AgentId,
     recipient_machine_id: Option<MachineId>,
     recipient_kem_public_key: &[u8],
+    peer_max_protocol_version: Option<u16>,
     payload: Vec<u8>,
     config: &DmSendConfig,
     lifecycle_hint: Option<DmLifecycleHint>,
@@ -262,11 +279,8 @@ pub(crate) async fn send_via_gossip_with_provenance(
     // change: v1 and v2 envelopes are byte-identical apart from this field.
     // Only a caller that demanded durable semantics — and therefore passed the
     // capability gate — stamps v2.
-    let protocol_version = if config.require_durable_app_ack {
-        DM_PROTOCOL_DURABLE_ACK
-    } else {
-        DM_PROTOCOL_V1
-    };
+    let protocol_version =
+        negotiated_send_protocol_version(config.require_durable_app_ack, peer_max_protocol_version);
 
     // #1109: a durable receipt names the bytes it proves delivered.
     let payload_digest: Option<[u8; 32]> =
@@ -1348,5 +1362,92 @@ mod tests {
             stages.sum_ms() >= 40,
             "named stages must cover the slept wall: {stages:?}"
         );
+    }
+
+    #[test]
+    fn d6_negotiation_table() {
+        assert_eq!(
+            negotiated_send_protocol_version(true, Some(DM_PROTOCOL_V3_KDF)),
+            DM_PROTOCOL_V3_KDF
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(true, Some(DM_PROTOCOL_V3_KDF + 1)),
+            DM_PROTOCOL_V3_KDF
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(true, Some(DM_PROTOCOL_DURABLE_ACK)),
+            DM_PROTOCOL_DURABLE_ACK
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(true, None),
+            DM_PROTOCOL_DURABLE_ACK
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(false, Some(DM_PROTOCOL_V3_KDF)),
+            DM_PROTOCOL_V1
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(false, Some(DM_PROTOCOL_DURABLE_ACK)),
+            DM_PROTOCOL_V1
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(false, Some(DM_PROTOCOL_V1)),
+            DM_PROTOCOL_V1
+        );
+        assert_eq!(
+            negotiated_send_protocol_version(false, None),
+            DM_PROTOCOL_V1
+        );
+    }
+
+    #[test]
+    fn d6_negotiated_envelope_uses_matching_key_schedule() {
+        use crate::dm::{decrypt_envelope_payload, decrypt_payload};
+        use crate::groups::kem_envelope::AgentKemKeypair;
+        use crate::identity::AgentKeypair;
+
+        let sender = AgentKeypair::generate().expect("sender");
+        let machine = MachineKeypair::generate().expect("machine");
+        let recipient = AgentKeypair::generate().expect("recipient").agent_id();
+        let recipient_kem = AgentKemKeypair::generate().expect("recipient kem");
+        let signing = SigningContext::from_keypair(&sender);
+        let now = now_unix_ms();
+
+        for (strict, peer_max, expected_version) in [
+            (true, Some(DM_PROTOCOL_V3_KDF), DM_PROTOCOL_V3_KDF),
+            (true, Some(DM_PROTOCOL_DURABLE_ACK), DM_PROTOCOL_DURABLE_ACK),
+            (false, Some(DM_PROTOCOL_V3_KDF), DM_PROTOCOL_V1),
+            (false, Some(DM_PROTOCOL_V1), DM_PROTOCOL_V1),
+        ] {
+            let version = negotiated_send_protocol_version(strict, peer_max);
+            assert_eq!(version, expected_version);
+            let env = EnvelopeBuilder::build_payload_envelope_with_version(
+                version,
+                [expected_version as u8; 16],
+                &sender.agent_id(),
+                &machine.machine_id(),
+                &machine,
+                &recipient,
+                &recipient_kem.public_bytes,
+                now,
+                now + 60_000,
+                b"negotiated payload".to_vec(),
+                |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+            )
+            .expect("build envelope");
+            assert_eq!(env.protocol_version, expected_version);
+            let pt = decrypt_envelope_payload(&recipient_kem, &env).expect("decrypt");
+            assert_eq!(pt.payload, b"negotiated payload");
+
+            let crate::dm::DmBody::Payload(ref payload) = env.body else {
+                panic!("expected payload");
+            };
+            let legacy_res = decrypt_payload(&recipient_kem, payload, &env.aead_aad());
+            if expected_version >= DM_PROTOCOL_V3_KDF {
+                assert!(legacy_res.is_err(), "v3 must not use raw shared secret");
+            } else {
+                assert!(legacy_res.is_ok(), "v1/v2 must stay legacy-compatible");
+            }
+        }
     }
 }

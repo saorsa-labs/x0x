@@ -13,11 +13,13 @@ use ant_quic::crypto::raw_public_keys::pqc::{
 };
 use ant_quic::MlDsaPublicKey;
 use saorsa_gossip_types::TopicId;
+use saorsa_pqc::api::kdf::KdfAlgorithm;
 use saorsa_pqc::api::kem::{MlKem, MlKemPublicKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
@@ -31,9 +33,26 @@ pub const DM_PROTOCOL_V1: u16 = 1;
 /// differ.
 pub const DM_PROTOCOL_DURABLE_ACK: u16 = 2;
 
+/// Durable application-ACK semantics with HKDF-SHA3-256 payload key schedule
+/// binding sender, recipient, request ID, KEM ciphertext, and protocol version.
+pub const DM_PROTOCOL_V3_KDF: u16 = 3;
+
 /// Highest DM protocol version this build understands on the receive path.
 /// Envelopes above this ceiling are dropped without ACK (ADR 0030 §2).
-pub const DM_PROTOCOL_VERSION: u16 = DM_PROTOCOL_DURABLE_ACK;
+pub const DM_PROTOCOL_VERSION: u16 = DM_PROTOCOL_V3_KDF;
+
+/// Normalize a DM protocol version to its receipt semantics class.
+///
+/// Protocol v2 and v3 share durable application-ACK semantics while v1
+/// remains distinct.
+#[must_use]
+pub const fn ack_semantics(protocol_version: u16) -> u16 {
+    if protocol_version < DM_PROTOCOL_DURABLE_ACK {
+        protocol_version
+    } else {
+        DM_PROTOCOL_DURABLE_ACK
+    }
+}
 
 /// Maximum envelope bytes (postcard-serialised). Soft cap: receivers drop
 /// envelopes over this size without processing or ACKing.
@@ -55,6 +74,12 @@ const DM_SIGN_DOMAIN: &[u8] = b"x0x-dm-v1";
 
 /// Domain-separation prefix for AEAD AD on `DmPayload`.
 const DM_AEAD_DOMAIN: &[u8] = b"x0x-dm-payload-v1";
+
+const DM_AEAD_DOMAIN_V3: &[u8] = b"x0x-dm-payload-v3";
+
+const DM_V3_KDF_SALT: &[u8] = b"x0x-dm-v3-kdf-salt";
+
+const DM_V3_KDF_INFO_PREFIX: &[u8] = b"x0x-dm-v3-aead-key\0";
 
 /// Topic-derivation prefix for per-agent inbox.
 const DM_INBOX_TOPIC_PREFIX: &[u8] = b"x0x/dm/v1/inbox/";
@@ -573,6 +598,21 @@ impl DmCapabilities {
             max_envelope_bytes: MAX_ENVELOPE_BYTES,
             kem_public_key,
             // #437: this build verifies and enforces inner_digest.
+            digest_support: true,
+            application_registry: CapabilityRegistry::current(),
+        }
+    }
+
+    /// Fully-wired gossip DM advert for durable application-ACK semantics with
+    /// the v3 HKDF-SHA3-256 payload key schedule.
+    #[must_use]
+    pub fn v3_durable_gossip_ready(kem_public_key: Vec<u8>) -> Self {
+        Self {
+            max_protocol_version: DM_PROTOCOL_V3_KDF,
+            gossip_inbox: true,
+            kem_algorithm: "ML-KEM-768".to_string(),
+            max_envelope_bytes: MAX_ENVELOPE_BYTES,
+            kem_public_key,
             digest_support: true,
             application_registry: CapabilityRegistry::current(),
         }
@@ -1681,9 +1721,14 @@ impl DmDurableBindingDigest {
     /// into one domain-separated digest.
     #[must_use]
     pub fn accepted(protocol_version: u16, application_payload: &[u8]) -> Self {
+        let semantics_version = if protocol_version >= DM_PROTOCOL_V3_KDF {
+            ack_semantics(protocol_version)
+        } else {
+            protocol_version
+        };
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"x0x-dm-durable-accepted-binding-v1");
-        hasher.update(&protocol_version.to_be_bytes());
+        hasher.update(&semantics_version.to_be_bytes());
         let payload_len = u64::try_from(application_payload.len()).unwrap_or(u64::MAX);
         hasher.update(&payload_len.to_be_bytes());
         hasher.update(application_payload);
@@ -2008,6 +2053,95 @@ fn build_aead_aad(
     aad
 }
 
+fn build_aead_aad_v3(
+    protocol_version: u16,
+    request_id: &[u8; 16],
+    sender_agent_id: &[u8; 32],
+    sender_machine_id: &[u8; 32],
+    recipient_agent_id: &[u8; 32],
+    created_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(DM_AEAD_DOMAIN_V3.len() + 2 + 16 + 32 * 3 + 8 * 2);
+    aad.extend_from_slice(DM_AEAD_DOMAIN_V3);
+    aad.extend_from_slice(&protocol_version.to_be_bytes());
+    aad.extend_from_slice(request_id);
+    aad.extend_from_slice(sender_agent_id);
+    aad.extend_from_slice(sender_machine_id);
+    aad.extend_from_slice(recipient_agent_id);
+    aad.extend_from_slice(&created_at_unix_ms.to_be_bytes());
+    aad.extend_from_slice(&expires_at_unix_ms.to_be_bytes());
+    aad
+}
+
+/// Envelope context bound into the DM v3 HKDF-SHA3-256 AEAD key schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmKeyContext {
+    /// Wire DM protocol version.
+    pub protocol_version: u16,
+    /// Sender agent identifier.
+    pub sender_agent_id: [u8; 32],
+    /// Sender machine identifier.
+    pub sender_machine_id: [u8; 32],
+    /// Recipient agent identifier.
+    pub recipient_agent_id: [u8; 32],
+    /// Logical request identifier.
+    pub request_id: [u8; 16],
+}
+
+impl DmKeyContext {
+    /// Extract key-derivation context from a DM envelope header.
+    #[must_use]
+    pub fn from_envelope(envelope: &DmEnvelope) -> Self {
+        Self {
+            protocol_version: envelope.protocol_version,
+            sender_agent_id: envelope.sender_agent_id,
+            sender_machine_id: envelope.sender_machine_id,
+            recipient_agent_id: envelope.recipient_agent_id,
+            request_id: envelope.request_id,
+        }
+    }
+}
+
+pub(crate) fn derive_dm_v3_aead_key(
+    ctx: &DmKeyContext,
+    kem_shared_secret: &[u8],
+    kem_ciphertext: &[u8],
+) -> Result<Zeroizing<[u8; 32]>> {
+    let ct_len = u32::try_from(kem_ciphertext.len()).map_err(|_| {
+        IdentityError::Serialization(format!(
+            "DM v3 KEM ciphertext length exceeds u32: {}",
+            kem_ciphertext.len()
+        ))
+    })?;
+    let mut transcript = Vec::with_capacity(
+        DM_V3_KDF_INFO_PREFIX.len() + 2 + 32 * 3 + 16 + 4 + kem_ciphertext.len(),
+    );
+    transcript.extend_from_slice(DM_V3_KDF_INFO_PREFIX);
+    transcript.extend_from_slice(&ctx.protocol_version.to_be_bytes());
+    transcript.extend_from_slice(&ctx.sender_agent_id);
+    transcript.extend_from_slice(&ctx.sender_machine_id);
+    transcript.extend_from_slice(&ctx.recipient_agent_id);
+    transcript.extend_from_slice(&ctx.request_id);
+    transcript.extend_from_slice(&ct_len.to_be_bytes());
+    transcript.extend_from_slice(kem_ciphertext);
+
+    let derived = Zeroizing::new(
+        KdfAlgorithm::HkdfSha3_256
+            .derive(kem_shared_secret, Some(DM_V3_KDF_SALT), &transcript, 32)
+            .map_err(|e| IdentityError::Serialization(format!("DM v3 KDF derive: {e}")))?,
+    );
+    if derived.len() != 32 {
+        return Err(IdentityError::Serialization(format!(
+            "DM v3 KDF returned {} bytes, expected 32",
+            derived.len()
+        )));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(derived.as_slice());
+    Ok(key)
+}
+
 /// Validate that cached recipient KEM public-key bytes decode under the
 /// active [`KEM_VARIANT`].
 ///
@@ -2068,6 +2202,55 @@ fn encrypt_payload_bytes(
     })
 }
 
+fn encrypt_payload_bytes_v(
+    ctx: &DmKeyContext,
+    recipient_kem_pubkey_bytes: &[u8],
+    plaintext_bytes: &[u8],
+    aad: &[u8],
+) -> Result<DmPayload> {
+    match ctx.protocol_version {
+        DM_PROTOCOL_V1 | DM_PROTOCOL_DURABLE_ACK => {
+            encrypt_payload_bytes(recipient_kem_pubkey_bytes, plaintext_bytes, aad)
+        }
+        DM_PROTOCOL_V3_KDF => {
+            let pk = MlKemPublicKey::from_bytes(KEM_VARIANT, recipient_kem_pubkey_bytes).map_err(
+                |e| IdentityError::Serialization(format!("recipient KEM pubkey decode: {e}")),
+            )?;
+            let kem = MlKem::new(KEM_VARIANT);
+            let (shared, kem_ct) = kem
+                .encapsulate(&pk)
+                .map_err(|e| IdentityError::Serialization(format!("KEM encap: {e}")))?;
+            let kem_ct_bytes = kem_ct.to_bytes();
+            let aead_key = derive_dm_v3_aead_key(ctx, shared.as_bytes(), &kem_ct_bytes)?;
+
+            use rand::RngCore;
+            let mut nonce = [0u8; 12];
+            rand::thread_rng().fill_bytes(&mut nonce);
+
+            let cipher = ChaCha20Poly1305::new_from_slice(aead_key.as_ref())
+                .map_err(|e| IdentityError::Serialization(format!("AEAD init (encrypt): {e}")))?;
+            let ct = cipher
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: plaintext_bytes,
+                        aad,
+                    },
+                )
+                .map_err(|e| IdentityError::Serialization(format!("AEAD encrypt: {e}")))?;
+
+            Ok(DmPayload {
+                kem_ciphertext: kem_ct_bytes,
+                body_nonce: nonce,
+                body_ciphertext: ct,
+            })
+        }
+        other => Err(IdentityError::Serialization(format!(
+            "unsupported DM protocol version {other}"
+        ))),
+    }
+}
+
 pub fn encrypt_payload(
     recipient_kem_pubkey_bytes: &[u8],
     plaintext: &DmPlaintext,
@@ -2076,6 +2259,18 @@ pub fn encrypt_payload(
     let plaintext_bytes = postcard::to_stdvec(plaintext)
         .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
     encrypt_payload_bytes(recipient_kem_pubkey_bytes, &plaintext_bytes, aad)
+}
+
+/// Encrypt a `DmPlaintext` using the key schedule for `ctx.protocol_version`.
+pub fn encrypt_payload_v(
+    ctx: &DmKeyContext,
+    recipient_kem_pubkey_bytes: &[u8],
+    plaintext: &DmPlaintext,
+    aad: &[u8],
+) -> Result<DmPayload> {
+    let plaintext_bytes = postcard::to_stdvec(plaintext)
+        .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
+    encrypt_payload_bytes_v(ctx, recipient_kem_pubkey_bytes, &plaintext_bytes, aad)
 }
 
 /// Decrypt a `DmPayload` using the receiver's ML-KEM-768 secret key.
@@ -2102,6 +2297,48 @@ pub fn decrypt_payload(
     Ok(plaintext)
 }
 
+/// Decrypt a `DmEnvelope`'s payload using the key schedule and AAD for its
+/// `protocol_version`.
+pub fn decrypt_envelope_payload(
+    receiver_kem_keypair: &AgentKemKeypair,
+    envelope: &DmEnvelope,
+) -> Result<DmPlaintext> {
+    let DmBody::Payload(payload) = &envelope.body else {
+        return Err(IdentityError::Serialization(
+            "DM envelope body is not a payload".to_string(),
+        ));
+    };
+    let aad = envelope.aead_aad();
+    match envelope.protocol_version {
+        DM_PROTOCOL_V1 | DM_PROTOCOL_DURABLE_ACK => {
+            decrypt_payload(receiver_kem_keypair, payload, &aad)
+        }
+        DM_PROTOCOL_V3_KDF => {
+            let shared = Zeroizing::new(receiver_kem_keypair.decapsulate(&payload.kem_ciphertext)?);
+            let ctx = DmKeyContext::from_envelope(envelope);
+            let aead_key = derive_dm_v3_aead_key(&ctx, shared.as_ref(), &payload.kem_ciphertext)?;
+            let cipher = ChaCha20Poly1305::new_from_slice(aead_key.as_ref())
+                .map_err(|e| IdentityError::Serialization(format!("AEAD init (decrypt): {e}")))?;
+            let plaintext_bytes = cipher
+                .decrypt(
+                    Nonce::from_slice(&payload.body_nonce),
+                    Payload {
+                        msg: &payload.body_ciphertext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|e| IdentityError::Serialization(format!("AEAD decrypt: {e}")))?;
+            let plaintext: DmPlaintext = postcard::from_bytes(&plaintext_bytes).map_err(|e| {
+                IdentityError::Serialization(format!("DM plaintext postcard decode: {e}"))
+            })?;
+            Ok(plaintext)
+        }
+        other => Err(IdentityError::Serialization(format!(
+            "unsupported DM protocol version {other}"
+        ))),
+    }
+}
+
 // ─── Envelope helpers ──────────────────────────────────────────────────────
 
 impl DmEnvelope {
@@ -2125,12 +2362,24 @@ impl DmEnvelope {
     /// general use.
     #[must_use]
     pub fn aead_aad(&self) -> Vec<u8> {
-        build_aead_aad(
-            &self.request_id,
-            &self.sender_agent_id,
-            &self.recipient_agent_id,
-            self.created_at_unix_ms,
-        )
+        if self.protocol_version >= DM_PROTOCOL_V3_KDF {
+            build_aead_aad_v3(
+                self.protocol_version,
+                &self.request_id,
+                &self.sender_agent_id,
+                &self.sender_machine_id,
+                &self.recipient_agent_id,
+                self.created_at_unix_ms,
+                self.expires_at_unix_ms,
+            )
+        } else {
+            build_aead_aad(
+                &self.request_id,
+                &self.sender_agent_id,
+                &self.recipient_agent_id,
+                self.created_at_unix_ms,
+            )
+        }
     }
 
     /// Serialize envelope with postcard for over-the-wire transport.
@@ -2252,6 +2501,63 @@ impl EnvelopeBuilder {
             created_at_unix_ms,
         );
         let ciphertext = encrypt_payload_bytes(recipient_kem_pubkey_bytes, &plaintext_bytes, &aad)?;
+        Ok(DmBody::Payload(ciphertext))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_payload_body_versioned_ref(
+        protocol_version: u16,
+        request_id: &[u8; 16],
+        sender_agent_id: &[u8; 32],
+        sender_machine_id: &[u8; 32],
+        recipient_agent_id: &[u8; 32],
+        created_at_unix_ms: u64,
+        expires_at_unix_ms: u64,
+        payload: &[u8],
+        content_type: Option<&str>,
+        recipient_kem_pubkey_bytes: &[u8],
+    ) -> Result<DmBody> {
+        if payload.len() > MAX_PAYLOAD_BYTES {
+            return Err(IdentityError::Serialization(format!(
+                "DM payload exceeds MAX_PAYLOAD_BYTES ({} > {})",
+                payload.len(),
+                MAX_PAYLOAD_BYTES
+            )));
+        }
+        let plaintext = DmPlaintextRef {
+            request_id: *request_id,
+            payload,
+            content_type,
+        };
+        let plaintext_bytes = postcard::to_stdvec(&plaintext)
+            .map_err(|e| IdentityError::Serialization(format!("DM plaintext postcard: {e}")))?;
+        let aad = if protocol_version >= DM_PROTOCOL_V3_KDF {
+            build_aead_aad_v3(
+                protocol_version,
+                request_id,
+                sender_agent_id,
+                sender_machine_id,
+                recipient_agent_id,
+                created_at_unix_ms,
+                expires_at_unix_ms,
+            )
+        } else {
+            build_aead_aad(
+                request_id,
+                sender_agent_id,
+                recipient_agent_id,
+                created_at_unix_ms,
+            )
+        };
+        let ctx = DmKeyContext {
+            protocol_version,
+            sender_agent_id: *sender_agent_id,
+            sender_machine_id: *sender_machine_id,
+            recipient_agent_id: *recipient_agent_id,
+            request_id: *request_id,
+        };
+        let ciphertext =
+            encrypt_payload_bytes_v(&ctx, recipient_kem_pubkey_bytes, &plaintext_bytes, &aad)?;
         Ok(DmBody::Payload(ciphertext))
     }
 
@@ -2399,11 +2705,14 @@ impl EnvelopeBuilder {
                 "machine keypair does not own self_machine_id".to_string(),
             ));
         }
-        let body = Self::build_payload_body_ref(
+        let body = Self::build_payload_body_versioned_ref(
+            protocol_version,
             &request_id,
             self_agent_id.as_bytes(),
+            self_machine_id.as_bytes(),
             recipient_agent_id.as_bytes(),
             created_at_unix_ms,
+            expires_at_unix_ms,
             payload,
             None,
             recipient_kem_public_key,
@@ -2649,7 +2958,7 @@ fn binding_matches(
     ack_sender: AgentId,
     ack_machine: MachineId,
 ) -> bool {
-    binding.protocol_version == protocol_version
+    ack_semantics(binding.protocol_version) == ack_semantics(protocol_version)
         && binding.expected_recipient == ack_sender
         && binding
             .expected_machine
@@ -4374,5 +4683,464 @@ mod tests {
             acks.receipt_status_at(&id(total as u64 - 1), now),
             super::DmReceiptStatus::Pending
         );
+    }
+
+    #[test]
+    fn d6_hkdf_sha3_256_primitive_kat() {
+        let ikm = [0x0bu8; 22];
+        let salt: Vec<u8> = (0x00u8..=0x0cu8).collect();
+        let info: Vec<u8> = (0xf0u8..=0xf9u8).collect();
+        let okm = KdfAlgorithm::HkdfSha3_256
+            .derive(&ikm, Some(&salt), &info, 42)
+            .expect("HKDF-SHA3-256 derive");
+        assert_eq!(
+            hex::encode(&okm),
+            "0c5160501d65021deaf2c14f5abce04c5bd2635abceeba61c2edb6e8ed72674900557728f2c9f2c4c179"
+        );
+    }
+
+    #[test]
+    fn d6_dm_v3_kdf_kat() {
+        let ctx = DmKeyContext {
+            protocol_version: DM_PROTOCOL_V3_KDF,
+            sender_agent_id: [0x11; 32],
+            sender_machine_id: [0x22; 32],
+            recipient_agent_id: [0x33; 32],
+            request_id: [0x44; 16],
+        };
+        let kem_shared_secret = [0x55u8; 32];
+        let kem_ciphertext: Vec<u8> = (0u16..1088).map(|i| (i & 0xff) as u8).collect();
+        let key = derive_dm_v3_aead_key(&ctx, &kem_shared_secret, &kem_ciphertext)
+            .expect("derive v3 key");
+        assert_eq!(
+            hex::encode(key.as_ref()),
+            "cb2f5dd859af5f5d6ea91d819d891ace3ce17bf6db55baff478254be700d0a98"
+        );
+    }
+
+    #[test]
+    fn d6_dm_v3_kdf_sensitivity_each_bound_field() {
+        let base_ctx = DmKeyContext {
+            protocol_version: DM_PROTOCOL_V3_KDF,
+            sender_agent_id: [0x11; 32],
+            sender_machine_id: [0x22; 32],
+            recipient_agent_id: [0x33; 32],
+            request_id: [0x44; 16],
+        };
+        let ss = [0x55u8; 32];
+        let ct = vec![0x66u8; 1088];
+        let base_key = derive_dm_v3_aead_key(&base_ctx, &ss, &ct).expect("base key");
+
+        let mut c = base_ctx;
+        c.protocol_version = DM_PROTOCOL_DURABLE_ACK;
+        assert_ne!(
+            derive_dm_v3_aead_key(&c, &ss, &ct).expect("version"),
+            base_key
+        );
+
+        let mut c = base_ctx;
+        c.sender_agent_id[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&c, &ss, &ct).expect("sender"),
+            base_key
+        );
+
+        let mut c = base_ctx;
+        c.sender_machine_id[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&c, &ss, &ct).expect("machine"),
+            base_key
+        );
+
+        let mut c = base_ctx;
+        c.recipient_agent_id[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&c, &ss, &ct).expect("recipient"),
+            base_key
+        );
+
+        let mut c = base_ctx;
+        c.request_id[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&c, &ss, &ct).expect("request_id"),
+            base_key
+        );
+
+        let mut ct2 = ct.clone();
+        ct2[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&base_ctx, &ss, &ct2).expect("kem_ct"),
+            base_key
+        );
+
+        let mut ss2 = ss;
+        ss2[0] ^= 1;
+        assert_ne!(
+            derive_dm_v3_aead_key(&base_ctx, &ss2, &ct).expect("shared_secret"),
+            base_key
+        );
+    }
+
+    #[test]
+    fn d6_v3_envelope_round_trip_and_aad_compatibility() {
+        use crate::dm_inbox::verify_envelope_signature;
+        use crate::gossip::SigningContext;
+        use crate::identity::{AgentKeypair, MachineKeypair};
+
+        let sender = AgentKeypair::generate().expect("sender");
+        let machine = MachineKeypair::generate().expect("machine");
+        let recipient = AgentKeypair::generate().expect("recipient").agent_id();
+        let recipient_kem = AgentKemKeypair::generate().expect("recipient kem");
+        let signing = SigningContext::from_keypair(&sender);
+        let now = now_unix_ms();
+        let expires = now + 60_000;
+        let rid = [0xA3; 16];
+
+        let env_v3 = EnvelopeBuilder::build_payload_envelope_with_version(
+            DM_PROTOCOL_V3_KDF,
+            rid,
+            &sender.agent_id(),
+            &machine.machine_id(),
+            &machine,
+            &recipient,
+            &recipient_kem.public_bytes,
+            now,
+            expires,
+            b"hello v3 hkdf".to_vec(),
+            |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+        )
+        .expect("build v3 envelope");
+
+        assert_eq!(env_v3.protocol_version, DM_PROTOCOL_V3_KDF);
+        assert!(verify_envelope_signature(
+            &env_v3,
+            sender.public_key().as_bytes()
+        ));
+        assert_eq!(
+            env_v3.verify_origin_attestation(),
+            Ok(Some(machine.machine_id()))
+        );
+        assert!(env_v3.aead_aad().starts_with(b"x0x-dm-payload-v3"));
+        assert_eq!(env_v3.aead_aad().len(), 147);
+
+        let pt_v3 = decrypt_envelope_payload(&recipient_kem, &env_v3).expect("decrypt v3");
+        assert_eq!(pt_v3.request_id, rid);
+        assert_eq!(pt_v3.payload, b"hello v3 hkdf");
+
+        for legacy_version in [DM_PROTOCOL_V1, DM_PROTOCOL_DURABLE_ACK] {
+            let env_legacy = EnvelopeBuilder::build_payload_envelope_with_version(
+                legacy_version,
+                rid,
+                &sender.agent_id(),
+                &machine.machine_id(),
+                &machine,
+                &recipient,
+                &recipient_kem.public_bytes,
+                now,
+                expires,
+                b"hello legacy".to_vec(),
+                |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+            )
+            .expect("build legacy envelope");
+
+            let expected_legacy_aad = build_aead_aad(
+                &rid,
+                sender.agent_id().as_bytes(),
+                recipient.as_bytes(),
+                now,
+            );
+            assert_eq!(env_legacy.aead_aad(), expected_legacy_aad);
+            assert!(env_legacy.aead_aad().starts_with(b"x0x-dm-payload-v1"));
+
+            let pt = decrypt_envelope_payload(&recipient_kem, &env_legacy).expect("decrypt legacy");
+            assert_eq!(pt.payload, b"hello legacy");
+        }
+    }
+
+    #[test]
+    fn d6_v3_tamper_each_bound_field_rejected_after_resign() {
+        use crate::dm_inbox::verify_envelope_signature;
+        use crate::gossip::SigningContext;
+        use crate::identity::{AgentKeypair, MachineKeypair};
+
+        let sender = AgentKeypair::generate().expect("sender");
+        let other_sender = AgentKeypair::generate().expect("other sender");
+        let machine = MachineKeypair::generate().expect("machine");
+        let other_machine = MachineKeypair::generate().expect("other machine");
+        let recipient = AgentKeypair::generate().expect("recipient").agent_id();
+        let recipient_kem = AgentKemKeypair::generate().expect("recipient kem");
+        let signing = SigningContext::from_keypair(&sender);
+        let now = now_unix_ms();
+        let expires = now + 60_000;
+
+        let base = EnvelopeBuilder::build_payload_envelope_with_version(
+            DM_PROTOCOL_V3_KDF,
+            [0x61; 16],
+            &sender.agent_id(),
+            &machine.machine_id(),
+            &machine,
+            &recipient,
+            &recipient_kem.public_bytes,
+            now,
+            expires,
+            b"bound payload".to_vec(),
+            |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+        )
+        .expect("build v3");
+
+        let resign = |env: &mut DmEnvelope, agent_kp: &AgentKeypair, mach_kp: &MachineKeypair| {
+            let ctx = SigningContext::from_keypair(agent_kp);
+            let signed = env.signed_bytes().expect("signed bytes");
+            env.signature = ctx.sign(&signed).expect("sign");
+            let mut att =
+                DmOriginAttestation::for_envelope(env, mach_kp.public_key().as_bytes().to_vec());
+            att.sign(mach_kp).expect("attest");
+            env.origin_attestation = Some(att);
+            assert!(verify_envelope_signature(
+                env,
+                agent_kp.public_key().as_bytes()
+            ));
+            assert_eq!(
+                env.verify_origin_attestation(),
+                Ok(Some(mach_kp.machine_id()))
+            );
+        };
+
+        let mut tampered_sender = base.clone();
+        tampered_sender.sender_agent_id = *other_sender.agent_id().as_bytes();
+        resign(&mut tampered_sender, &other_sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_sender).is_err(),
+            "tampered sender_agent_id must fail decrypt"
+        );
+
+        let mut tampered_machine = base.clone();
+        tampered_machine.sender_machine_id = *other_machine.machine_id().as_bytes();
+        resign(&mut tampered_machine, &sender, &other_machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_machine).is_err(),
+            "tampered sender_machine_id must fail decrypt"
+        );
+
+        let mut tampered_recipient = base.clone();
+        tampered_recipient.recipient_agent_id[0] ^= 0x01;
+        resign(&mut tampered_recipient, &sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_recipient).is_err(),
+            "tampered recipient_agent_id must fail decrypt"
+        );
+
+        let mut tampered_req_id = base.clone();
+        tampered_req_id.request_id[0] ^= 0x01;
+        resign(&mut tampered_req_id, &sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_req_id).is_err(),
+            "tampered request_id must fail decrypt"
+        );
+
+        let mut tampered_kem_ct = base.clone();
+        if let DmBody::Payload(ref mut p) = tampered_kem_ct.body {
+            p.kem_ciphertext[0] ^= 0x01;
+        }
+        resign(&mut tampered_kem_ct, &sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_kem_ct).is_err(),
+            "tampered kem_ciphertext must fail decrypt"
+        );
+
+        for alt_version in [
+            DM_PROTOCOL_DURABLE_ACK,
+            DM_PROTOCOL_V1,
+            DM_PROTOCOL_V3_KDF + 1,
+        ] {
+            let mut tampered_version = base.clone();
+            tampered_version.protocol_version = alt_version;
+            resign(&mut tampered_version, &sender, &machine);
+            assert!(
+                decrypt_envelope_payload(&recipient_kem, &tampered_version).is_err(),
+                "tampered protocol_version={alt_version} must fail decrypt"
+            );
+        }
+
+        let mut tampered_created = base.clone();
+        tampered_created.created_at_unix_ms += 1;
+        resign(&mut tampered_created, &sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_created).is_err(),
+            "tampered created_at_unix_ms must fail decrypt"
+        );
+
+        let mut tampered_expires = base.clone();
+        tampered_expires.expires_at_unix_ms += 1;
+        resign(&mut tampered_expires, &sender, &machine);
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &tampered_expires).is_err(),
+            "tampered expires_at_unix_ms must fail decrypt"
+        );
+    }
+
+    #[test]
+    fn d6_v3_cross_key_no_fallback() {
+        use crate::gossip::SigningContext;
+        use crate::identity::{AgentKeypair, MachineKeypair};
+
+        let sender = AgentKeypair::generate().expect("sender");
+        let machine = MachineKeypair::generate().expect("machine");
+        let recipient = AgentKeypair::generate().expect("recipient").agent_id();
+        let recipient_kem = AgentKemKeypair::generate().expect("recipient kem");
+        let signing = SigningContext::from_keypair(&sender);
+        let now = now_unix_ms();
+        let expires = now + 60_000;
+        let rid = [0x77; 16];
+
+        let env_v3 = EnvelopeBuilder::build_payload_envelope_with_version(
+            DM_PROTOCOL_V3_KDF,
+            rid,
+            &sender.agent_id(),
+            &machine.machine_id(),
+            &machine,
+            &recipient,
+            &recipient_kem.public_bytes,
+            now,
+            expires,
+            b"v3 secret".to_vec(),
+            |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+        )
+        .expect("build v3");
+        let DmBody::Payload(ref v3_payload) = env_v3.body else {
+            panic!("expected payload");
+        };
+        let v1_aad = build_aead_aad(
+            &rid,
+            sender.agent_id().as_bytes(),
+            recipient.as_bytes(),
+            now,
+        );
+        assert!(
+            decrypt_payload(&recipient_kem, v3_payload, &v1_aad).is_err(),
+            "v3 payload must not decrypt with raw shared secret + v1 AAD"
+        );
+        assert!(
+            decrypt_payload(&recipient_kem, v3_payload, &env_v3.aead_aad()).is_err(),
+            "v3 payload must not decrypt with raw shared secret even with v3 AAD"
+        );
+
+        let plaintext = DmPlaintext {
+            request_id: rid,
+            payload: b"legacy secret".to_vec(),
+            content_type: None,
+        };
+        let v3_aad = build_aead_aad_v3(
+            DM_PROTOCOL_V3_KDF,
+            &rid,
+            sender.agent_id().as_bytes(),
+            machine.machine_id().as_bytes(),
+            recipient.as_bytes(),
+            now,
+            expires,
+        );
+        let legacy_sealed_with_v3_aad =
+            encrypt_payload(&recipient_kem.public_bytes, &plaintext, &v3_aad)
+                .expect("legacy encrypt");
+        let spoofed_v3 = DmEnvelope {
+            protocol_version: DM_PROTOCOL_V3_KDF,
+            request_id: rid,
+            sender_agent_id: *sender.agent_id().as_bytes(),
+            sender_machine_id: *machine.machine_id().as_bytes(),
+            recipient_agent_id: *recipient.as_bytes(),
+            created_at_unix_ms: now,
+            expires_at_unix_ms: expires,
+            body: DmBody::Payload(legacy_sealed_with_v3_aad),
+            signature: Vec::new(),
+            origin_attestation: None,
+        };
+        assert!(
+            decrypt_envelope_payload(&recipient_kem, &spoofed_v3).is_err(),
+            "v3 decrypt must not fall back to raw shared secret"
+        );
+    }
+
+    #[test]
+    fn d6_ack_semantics_binding_digest_and_capabilities() {
+        assert_eq!(ack_semantics(DM_PROTOCOL_V1), DM_PROTOCOL_V1);
+        assert_eq!(
+            ack_semantics(DM_PROTOCOL_DURABLE_ACK),
+            DM_PROTOCOL_DURABLE_ACK
+        );
+        assert_eq!(ack_semantics(DM_PROTOCOL_V3_KDF), DM_PROTOCOL_DURABLE_ACK);
+
+        let payload = b"durable obligation bytes";
+        let d1 = DmDurableBindingDigest::accepted(DM_PROTOCOL_V1, payload);
+        let d2 = DmDurableBindingDigest::accepted(DM_PROTOCOL_DURABLE_ACK, payload);
+        let d3 = DmDurableBindingDigest::accepted(DM_PROTOCOL_V3_KDF, payload);
+        assert_eq!(d2, d3, "v2 and v3 durable bindings must match");
+        assert_ne!(d1, d2, "v1 and v2 bindings must remain distinct");
+
+        let mut expected_v2 = blake3::Hasher::new();
+        expected_v2.update(b"x0x-dm-durable-accepted-binding-v1");
+        expected_v2.update(&DM_PROTOCOL_DURABLE_ACK.to_be_bytes());
+        expected_v2.update(&(payload.len() as u64).to_be_bytes());
+        expected_v2.update(payload);
+        assert_eq!(d2.0, *expected_v2.finalize().as_bytes());
+
+        let acks = InFlightAcks::new();
+        let peer = AgentId([0x41; 32]);
+        let mach = MachineId([0x42; 32]);
+
+        let rid_v3 = [0x81; 16];
+        let mut rx_v3 = acks.register_for_protocol(rid_v3, DM_PROTOCOL_V3_KDF, peer, Some(mach));
+        assert!(
+            !acks.resolve_for_protocol(&rid_v3, DM_PROTOCOL_V1, peer, mach, DmAckOutcome::Accepted),
+            "v1 ACK must not resolve v3 waiter"
+        );
+        assert!(
+            acks.resolve_for_protocol(
+                &rid_v3,
+                DM_PROTOCOL_DURABLE_ACK,
+                peer,
+                mach,
+                DmAckOutcome::Accepted
+            ),
+            "v2 replay ACK must resolve v3 waiter"
+        );
+        assert!(matches!(rx_v3.try_recv(), Ok(DmAckOutcome::Accepted)));
+
+        let rid_v2 = [0x82; 16];
+        let mut rx_v2 =
+            acks.register_for_protocol(rid_v2, DM_PROTOCOL_DURABLE_ACK, peer, Some(mach));
+        assert!(
+            acks.resolve_for_protocol(
+                &rid_v2,
+                DM_PROTOCOL_V3_KDF,
+                peer,
+                mach,
+                DmAckOutcome::Accepted
+            ),
+            "v3 ACK must resolve v2 waiter"
+        );
+        assert!(matches!(rx_v2.try_recv(), Ok(DmAckOutcome::Accepted)));
+
+        let rid_v1 = [0x83; 16];
+        let _rx_v1 = acks.register_for_protocol(rid_v1, DM_PROTOCOL_V1, peer, Some(mach));
+        assert!(
+            !acks.resolve_for_protocol(
+                &rid_v1,
+                DM_PROTOCOL_V3_KDF,
+                peer,
+                mach,
+                DmAckOutcome::Accepted
+            ),
+            "v3 ACK must not resolve v1 waiter"
+        );
+
+        let v3_caps = DmCapabilities::v3_durable_gossip_ready(vec![1; 1184]);
+        assert_eq!(v3_caps.max_protocol_version, DM_PROTOCOL_V3_KDF);
+        assert!(v3_caps.supports_durable_app_ack());
+        let v2_caps = DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        assert_eq!(v2_caps.max_protocol_version, DM_PROTOCOL_DURABLE_ACK);
+        assert!(v2_caps.supports_durable_app_ack());
+        let v1_caps = DmCapabilities::v1_gossip_ready(vec![1; 1184]);
+        assert_eq!(v1_caps.max_protocol_version, DM_PROTOCOL_V1);
+        assert!(!v1_caps.supports_durable_app_ack());
     }
 }
