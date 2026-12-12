@@ -217,10 +217,16 @@ fn is_owner_missing(err: &anyhow::Error) -> bool {
     })
 }
 
+/// x0xd reads the owner key only at start-up, so creating the key is not
+/// enough. The hint names the restart, or the re-run hits the same 409 and
+/// the newcomer loops.
 fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
     if is_owner_missing(&err) {
         anyhow::anyhow!(
-            "this daemon has no owner identity. Run `x0x user-id create`, then re-run `x0x harness enrol {label}`"
+            "this daemon has no owner identity. Run `x0x user-id create` and back up the key it writes, \
+             restart the daemon so it loads the key (`x0x stop`, then `x0x start`, \
+             with `--name <instance>` on both for a named instance), \
+             then re-run `x0x harness enrol {label}`"
         )
     } else {
         err.context(format!("{step} failed"))
@@ -470,7 +476,7 @@ mod enrol_owner_tests {
 
     use super::*;
 
-    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`)"}"#;
+    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`, then restart the daemon so it loads the key)"}"#;
     const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -603,8 +609,11 @@ mod enrol_owner_tests {
         let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
         assert!(
             rendered.contains("this daemon has no owner identity")
-                && rendered
-                    .contains("Run `x0x user-id create`, then re-run `x0x harness enrol claude`"),
+                && rendered.contains("Run `x0x user-id create`")
+                && rendered.contains("back up the key")
+                && rendered.contains("restart the daemon")
+                && rendered.contains("`x0x stop`, then `x0x start`")
+                && rendered.contains("then re-run `x0x harness enrol claude`"),
             "{rendered}"
         );
         assert_eq!(

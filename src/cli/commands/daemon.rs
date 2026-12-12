@@ -3515,6 +3515,22 @@ fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
     Ok(Some(format!("http://{addr}")))
 }
 
+/// Best-effort check that a daemon for this instance is
+/// listening on the address in its `api.port` file. A stale file from a
+/// crashed daemon fails the connect, so it does not count as running.
+pub(crate) fn daemon_listening(name: Option<&str>) -> bool {
+    let Ok(port_file) = port_file_path(name) else {
+        return false;
+    };
+    let Ok(addr) = std::fs::read_to_string(&port_file) else {
+        return false;
+    };
+    let Ok(addr) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
+
 fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
     let dir_name = match name {
