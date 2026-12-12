@@ -73,14 +73,14 @@ pub use x0x_api::onboard::validate_card_file_name;
 pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
     let import = match card {
         Card::Inline(link) => Step {
-            title: "Import my card (adds me to your contacts)",
-            commands: vec![format!("x0x agent import '{link}' --trust known")],
+            title: "Import my card (adds me as a trusted contact)",
+            commands: vec![format!("x0x agent import '{link}' --trust trusted")],
             note: None,
         },
         Card::File(name) => Step {
-            title: "Import my card (adds me to your contacts)",
+            title: "Import my card (adds me as a trusted contact)",
             commands: vec![format!(
-                "x0x agent import \"$(cat '{name}')\" --trust known"
+                "x0x agent import \"$(cat '{name}')\" --trust trusted"
             )],
             note: Some(format!(
                 "I will send you the file {name} separately; run this in the directory \
@@ -88,10 +88,10 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
             )),
         },
         Card::Lookup => Step {
-            title: "Find me and add me to your contacts",
+            title: "Find me and add me as a trusted contact",
             commands: vec![
                 format!("x0x agents find {agent_id}"),
-                format!("x0x contacts add {agent_id} --trust known --label inviter"),
+                format!("x0x contacts add {agent_id} --trust trusted --label inviter"),
             ],
             note: Some(
                 "Finding me by id depends on network discovery and may take several \
@@ -130,8 +130,11 @@ pub fn steps(agent_id: &str, card: &Card<'_>) -> Vec<Step> {
                 "x0x direct events   # read replies (streams until Ctrl+C)".to_string(),
             ],
             note: Some(
-                "A 409 recipient_ack_semantics_unavailable means my capabilities have not \
-                 reached you yet: retry in a minute, or add --no-durable-ack."
+                "If the DM returns 403 recipient_rejected, send me your agent_id (`x0x agent`) \
+                 so I can mark you trusted (`x0x trust set <your_agent_id> trusted`), or approve \
+                 your request if you have an owner certificate. A 409 \
+                 recipient_ack_semantics_unavailable means my capabilities have not reached you \
+                 yet: retry in a minute, or add --no-durable-ack."
                     .to_string(),
             ),
         },

@@ -8,7 +8,7 @@ daemon.
 
 | File | What it is |
 |---|---|
-| `x0x_client.py` | The client: typed wrappers for health, status, identity, agent cards, connect, direct send, and a `/ws/direct` WebSocket subscription. Typed exceptions for the documented `/direct/send` error codes. |
+| `x0x_client.py` | The client: typed wrappers for health, status, identity, agent cards, contacts trust, connect, direct send, and a `/ws/direct` WebSocket subscription. Typed exceptions for the documented `/direct/send` error codes. |
 | `demo.py` | Runnable proof: boots two hermetic loopback daemons, A sends B a DM, B receives it on its WebSocket subscription. |
 
 Endpoint truth comes from the shared registry in [`src/api/mod.rs`](../../src/api/mod.rs)
@@ -65,6 +65,9 @@ client = X0xClient("http://127.0.0.1:12700", token=read_api_token(data_dir))
 print(client.health().status)        # "healthy" — GET /health, no token needed
 print(client.status().peers)         # GET /status
 me = client.agent()                  # GET /agent — agent_id / machine_id / user_id
+
+# Mark a peer trusted on the receiving side before exchanging DMs.
+client.set_trust(peer_agent_id, "trusted")
 
 # Send a DM (durable receipt by default: 200 = recipient committed it).
 receipt = client.send_dm(peer_agent_id, b"hello", logical_id="my-app:greeting:1")

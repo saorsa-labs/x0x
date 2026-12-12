@@ -912,7 +912,7 @@ impl OwnerTrust {
         }
     }
 
-    /// Convenience wrapper over [`Self::try_verified_sender_owner`] that maps
+    /// Convenience wrapper over `Self::try_verified_sender_owner` that maps
     /// `Busy` to `None`.
     pub async fn verified_sender_owner(
         &self,
@@ -956,7 +956,7 @@ impl OwnerTrust {
         .await
     }
 
-    /// Like [`Self::evaluate_pair_with_origin_eval`], falling back to the
+    /// Like `Self::evaluate_pair_with_origin_eval`, falling back to the
     /// contact store on `Busy`.
     pub async fn evaluate_pair_with_origin(
         &self,
