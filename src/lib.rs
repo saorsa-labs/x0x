@@ -19729,10 +19729,11 @@ impl Agent {
         if self.shutdown_token.is_cancelled() {
             return Ok(());
         }
-        match announce_blob::spawn_blob_responder(
+        match announce_blob::spawn_blob_responder_with_consent(
             std::sync::Arc::clone(runtime.pubsub()),
             std::sync::Arc::clone(&self.announce_blob_cache),
             std::sync::Arc::clone(&self.own_cert_pair),
+            std::sync::Arc::clone(&self.user_identity_consented),
         )
         .await
         {
@@ -54593,5 +54594,273 @@ mod bootstrap_happy_eyeballs_tests {
 
         let _ = client.shutdown().await;
         let _ = seed_net.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod announce_blob_consent_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn response_count(counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>, digest: &[u8; 32]) -> usize {
+        counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(digest)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn wait_for_decoded(agent: &Agent, expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded
+            < expected
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent blob responder did not decode request (expected >= {expected})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_response_count(
+        counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>,
+        digest: &[u8; 32],
+        expected: usize,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while response_count(counts, digest) < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} agent blob response(s)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_startup_blob_responder_tracks_live_consent_and_cert_renewal() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert_v1 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("initial cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert_v1, dir.path().join("agent.cert"))
+            .await
+            .expect("save initial cert");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-consent-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config)
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        assert!(!agent.user_identity_consented());
+        assert_eq!(agent.agent_certificate(), Some(&cert_v1));
+        let user_id = Some(user_kp.user_id());
+        let digest_v1 = announce_v3::cert_digest(&user_id, &Some(cert_v1));
+
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let mut sub = pubsub
+            .subscribe(announce_blob::ANNOUNCE_BLOB_TOPIC.to_string())
+            .await;
+        let counts = Arc::new(Mutex::new(HashMap::<[u8; 32], usize>::new()));
+        let task_counts = Arc::clone(&counts);
+        let observer = tokio::spawn(async move {
+            while let Some(message) = sub.recv().await {
+                let Some(payload) = message
+                    .payload
+                    .strip_prefix(announce_blob::ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                else {
+                    continue;
+                };
+                let Some(response) = announce_blob::decode_blob_response(payload) else {
+                    continue;
+                };
+                let digest: [u8; 32] = blake3::hash(&response.announcement_bytes).into();
+                *task_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(digest)
+                    .or_insert(0) += 1;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let requester = identity::AgentKeypair::generate()
+            .expect("requester keypair")
+            .agent_id();
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish never-consented request");
+        wait_for_decoded(&agent, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            0,
+            "never-consented agent must not serve its cert blob"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish consented request");
+        wait_for_response_count(&counts, &digest_v1, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "consented agent must serve its cert blob"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        agent
+            .withdraw_user_identity_consent()
+            .await
+            .expect("withdraw consent");
+        assert!(!agent.user_identity_consented());
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-withdrawal request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "agent must not serve after withdraw_user_identity_consent"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("re-consent announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-reconsent request");
+        wait_for_response_count(&counts, &digest_v1, 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "agent must serve again after re-consent"
+        );
+
+        let cert_v2 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 7_200))
+                .expect("renewed cert");
+        let digest_v2 = announce_v3::cert_digest(&user_id, &Some(cert_v2.clone()));
+        assert_ne!(digest_v1, digest_v2);
+        let adopted = agent
+            .adopt_own_certificate_renewal(&cert_v2)
+            .await
+            .expect("adopt cert renewal");
+        assert_eq!(adopted, CertificateRenewalAdoption::Adopted);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish pre-renewal digest request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "pre-renewal digest must get no reply after cert renewal"
+        );
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v2, &requester)),
+            )
+            .await
+            .expect("publish renewed digest request");
+        wait_for_response_count(&counts, &digest_v2, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v2),
+            1,
+            "renewed digest must be served while consented"
+        );
+
+        observer.abort();
+        agent.shutdown().await;
     }
 }
