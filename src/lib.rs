@@ -10481,6 +10481,21 @@ impl Agent {
             .map(|rt| rt.pubsub().inbound_by_topic_snapshot())
     }
 
+    /// Inbound SG hop-local control frames/bytes (Wave 2 unsigned control
+    /// batches and key-cache control). `None` without a gossip runtime.
+    pub fn gossip_inbound_hop_local_control(&self) -> Option<gossip::HopLocalControlSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().inbound_hop_local_control_snapshot())
+    }
+
+    /// SG Wave 2 protocol counters. `None` without a gossip runtime.
+    pub fn gossip_wave2_stats(&self) -> Option<saorsa_gossip_pubsub::Wave2StatsSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().wave2_stats())
+    }
+
     /// #674 C2/C3 relay fan-out snapshot (`topics` / `forward_msgs` /
     /// `lazy_msgs` / `withheld_eager_peers` + per-topic lazy counts).
     ///

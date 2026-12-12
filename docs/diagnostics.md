@@ -233,6 +233,49 @@ Stable kind keys (matching the lowercase naming of `pubsub_stages`
 `presence`, `anti_entropy`, `shuffle`. Frames whose header does not decode
 are unclassifiable and are not counted.
 
+SG hop-local control frames (Wave 2 unsigned control batches, marker
+`\xffSGCB\x01`, and key-cache control frames) carry no application topic and
+are not in `inbound_by_topic`. They are counted in
+`inbound_hop_local_control` (#2487):
+
+```bash
+# "inbound_hop_local_control": { "frames": 912, "bytes": 140321 }
+```
+
+`frames` and `bytes` count inbound hop-local control frames whose header
+decoded. The count is taken before SG checks the session capability, so a
+batch that SG later rejects still counts.
+
+## Wave 2 counters (#2487)
+
+`GET /diagnostics/gossip` carries a `wave2` object. It is saorsa-gossip's
+`wave2_stats()` snapshot, unchanged. All fields are cumulative `u64`
+counters since the daemon started:
+
+| Field | Meaning |
+|---|---|
+| `unsigned_control_batches_sent` / `_received` | Unsigned 1-hop control batch frames sent, and received and accepted. |
+| `unsigned_control_ops_sent` / `_received` | Control ops (IHAVE, PRUNE, GRAFT, IDONTWANT) inside those batches. |
+| `unsigned_control_bytes_sent` / `_received` | Wire bytes of those batches. |
+| `wire_prune_sent` / `_received`, `wire_graft_sent` / `_received` | Wire PRUNE and GRAFT ops. |
+| `graft_timer_armed`, `graft_timer_cancelled_by_eager`, `graft_timer_primary_fired`, `graft_timer_fallback_fired` | GRAFT timers armed on Wave 2 IHAVE receipt, and their outcome. |
+| `idontwant_sent` / `_received`, `idontwant_eager_suppressed` | IDONTWANT ops, and EAGER pushes skipped because of them. |
+| `v3_content_bound_published`, `v3_content_bound_accepted`, `v3_content_bound_forged_rejected`, `v3_content_bound_stale_rejected`, `v3_policy_rejected` | MessageHeader v3 content-bound EAGER counters. |
+| `v3_egress_skipped_legacy` | Outbound v3 EAGER sends skipped because the peer lacks `CAP_CONTENT_BOUND_MSG_ID`. |
+| `duplicate_rate_limited` | Duplicate EAGER frames ignored by the per-sender duplicate limit. |
+
+saorsa-gossip 0.7.10 does not expose how many peers negotiated
+`CAP_UNSIGNED_CONTROL_V1`, so there is no negotiation count.
+
+IHAVE bytes per direction:
+
+- Outbound: `pubsub_stages.outbound_by_kind.ihave` (`msgs`, `bytes`) counts
+  signed IHAVE frames and IHAVE ops in unsigned batches. For a batch, SG
+  divides the batch bytes between its ops by weight.
+- Inbound, signed: `inbound_by_topic.<class>.ihave`.
+- Inbound, in unsigned batches: there is no per-kind split. Use
+  `wave2.unsigned_control_bytes_received` and `inbound_hop_local_control`.
+
 The companion `/diagnostics/dm` counter `caps_advert_prefiltered_stale`
 counts capability adverts and digest extensions that were dropped by the
 freshness pre-check (#674) without an ML-DSA-65 verify because the store

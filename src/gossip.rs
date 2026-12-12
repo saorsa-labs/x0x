@@ -27,8 +27,9 @@ pub use per_kind::{
 };
 pub use pubsub::RefusedTopicStats;
 pub use pubsub::{
-    inner_verify_stats, InboundByTopicSnapshot, InnerVerifyStats, InnerVerifyStatsSnapshot,
-    PubSubManager, PubSubMessage, PubSubStats, PubSubStatsSnapshot, SigningContext, Subscription,
+    inner_verify_stats, HopLocalControlSnapshot, InboundByTopicSnapshot, InnerVerifyStats,
+    InnerVerifyStatsSnapshot, PubSubManager, PubSubMessage, PubSubStats, PubSubStatsSnapshot,
+    SigningContext, Subscription,
 };
 pub use runtime::{
     DispatchQueueDepthSnapshot, DispatchQueueStatsSnapshot, DispatchStreamStats,
