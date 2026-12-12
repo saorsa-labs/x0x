@@ -378,7 +378,7 @@ async fn run(case: Case) {
         let measurement_preparation = matches!(case, Case::Measurement).then(prepare_measurement);
         let roles: &[(&str, bool)] = match case {
             Case::BusPair => &[("L", false), ("D", false), ("O", true)],
-            Case::Fallback => &[("O2", true), ("L2", false)],
+            Case::Fallback => &[("D2", false), ("L2", false)],
             Case::Targeted => &[("S3", false), ("O3", true)],
             Case::Subscription => &[("D", false), ("O", true)],
             Case::Measurement => &[("G5", false), ("D5", false), ("O5", true), ("W5", false)],
@@ -525,6 +525,8 @@ async fn run(case: Case) {
                 );
             }
             Case::Fallback => {
+                // #2487: only a node that keeps the bus falls back to it; an
+                // opt-out sender never does (dm_send unit test).
                 let (o, l) = (&agents[0], &agents[1]);
                 let inbox = DmInboxService::inbox_topic_name(&l.agent_id());
                 pubsub(l).unsubscribe(&inbox).await;
@@ -579,7 +581,7 @@ async fn bus_only_interop_default_positive_and_optout_negative() {
 }
 
 #[tokio::test]
-async fn optout_sender_bus_fallback_reaches_bus_only_receiver() {
+async fn default_sender_bus_fallback_reaches_bus_only_receiver() {
     run(Case::Fallback).await;
 }
 

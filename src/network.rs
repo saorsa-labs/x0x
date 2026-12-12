@@ -17324,12 +17324,16 @@ mod pressure_tests {
             "the already-spawned pump must observe the resolver the runtime installed"
         );
 
-        // The resolver answers through the real registry: `x0x/dm/v1/bus` is
-        // statically registered Critical; an arbitrary unregistered topic
-        // reads Normal (the documented relay-side limit).
-        let dm_bus = TopicId::from_entity(b"x0x/dm/v1/bus");
+        // The resolver answers through the real registry:
+        // `x0x.identity.announce.v2` is statically registered Critical; an
+        // arbitrary unregistered topic reads Normal (the documented
+        // relay-side limit).
+        let identity_announce = TopicId::from_entity(b"x0x.identity.announce.v2");
         assert!(
-            is_critical_pubsub_control(&critical_topic_frame(dm_bus), Some(&pump_handle)),
+            is_critical_pubsub_control(
+                &critical_topic_frame(identity_announce),
+                Some(&pump_handle)
+            ),
             "the pump's captured handle resolves a registered Critical topic"
         );
         assert_eq!(
