@@ -407,6 +407,14 @@ class TestGateEvaluation(unittest.TestCase):
             "pmtu_recovery_max_s": 14.0,
             "clean_bandwidth_by_role_mib_per_h": {"seed_full": 5.1, "leaf_prc": 3.3},
             "clean_bandwidth_mib_per_node_h": 4.2,
+            "rejoin_attempts": 42,
+            "rejoin_successes": 42,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 8.4,
+            "rejoin_max_s": 14.2,
+            "unrestartable_nodes": [],
             "k6_ran": False,
             "k6_skip_reason": "k6 binary not passed (--k6)",
         }
@@ -476,6 +484,14 @@ class TestGateEvaluation(unittest.TestCase):
             "cycle_c_detail": "binary lacks peer_relay support",
             "bandwidth_by_role_mib_per_h": {"relay": 4.0, "leaf_prc": 2.0},
             "bandwidth_mib_per_node_h": 3.0,
+            "rejoin_attempts": 25,
+            "rejoin_successes": 25,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 7.2,
+            "rejoin_max_s": 12.1,
+            "unrestartable_nodes": [],
         }
         checks, overall = MOD.evaluate_gates("r2", m, baseline=None)
         self.assertEqual(overall, "PASS")
@@ -497,6 +513,185 @@ class TestGateEvaluation(unittest.TestCase):
         checks2, overall2 = MOD.evaluate_gates("r2", m, baseline=None)
         self.assertEqual(overall2, "FAIL")
         self.assertEqual({c["id"]: c for c in checks2}["r2_cycle_a"]["status"], "FAIL")
+
+    def _r2_passing_metrics(self) -> dict[str, object]:
+        return {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "max_fd_drift_pct": 5.0,
+            "max_thread_drift_pct": 0.0,
+            "max_rss_mb": 140.0,
+            "rss_slope_mb_per_h": 14.0,
+            "cycle_a_passed": 12,
+            "cycle_a_total": 12,
+            "cycle_a_product_failures": 0,
+            "cycle_a_infra_reruns": 0,
+            "cycle_a_generation_preserved": True,
+            "cycle_a_failover_p95_s": 1.35,
+            "cycle_a_stage4_status": "SKIP",
+            "cycle_a_stage4_detail": MOD.STAGE4_SKIP_REASON,
+            "cycle_b_passed": 6,
+            "cycle_b_total": 6,
+            "cycle_b_failover_max_s": 11.4,
+            "cycle_b_dm_pct": 98.5,
+            "cycle_b_outbox_pct": 100.0,
+            "cycle_b_precondition_misses": 0,
+            "cycle_c_status": "SKIP",
+            "cycle_c_detail": "binary lacks peer_relay support",
+            "bandwidth_by_role_mib_per_h": {"relay": 4.0, "leaf_prc": 2.0},
+            "bandwidth_mib_per_node_h": 3.0,
+            "rejoin_attempts": 25,
+            "rejoin_successes": 25,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 7.2,
+            "rejoin_max_s": 12.1,
+            "unrestartable_nodes": [],
+        }
+
+    def test_rejoin_gate_r2_and_r6_thresholds_and_unrestartable_node(self) -> None:
+        for scenario, base_fn in (("r2", self._r2_passing_metrics), ("r6", self._r6_passing_metrics)):
+            # 1 infra miss that later recovered (0 unrestartable nodes) -> PASS
+            m_infra_ok = dict(base_fn())
+            m_infra_ok.update(
+                {
+                    "rejoin_attempts": 20,
+                    "rejoin_successes": 19,
+                    "rejoin_misses": 1,
+                    "rejoin_infra_misses": 1,
+                    "rejoin_product_misses": 0,
+                    "unrestartable_nodes": [],
+                    "rejoin_p95_s": 19.9,
+                    "rejoin_max_s": 59.5,
+                }
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_infra_ok, baseline=None)
+            self.assertEqual(overall, "PASS", msg=f"{scenario} 1 recovered infra miss should pass")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "PASS")
+
+            # 1 infra miss where node stayed offline/unrestartable -> FAIL
+            m_unrest = dict(m_infra_ok, unrestartable_nodes=["rel1"])
+            checks, overall = MOD.evaluate_gates(scenario, m_unrest, baseline=None)
+            self.assertEqual(overall, "FAIL", msg=f"{scenario} unrestartable node must fail")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 1 product miss (even with 0 unrestartable nodes) -> FAIL
+            m_prod = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=19,
+                rejoin_misses=1,
+                rejoin_infra_misses=0,
+                rejoin_product_misses=1,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_prod, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # Unclassified miss (misses=1, infra=0, product=0) -> fail-closed FAIL
+            m_unclass = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=19,
+                rejoin_misses=1,
+                rejoin_infra_misses=0,
+                rejoin_product_misses=0,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_unclass, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 2 infra misses -> FAIL
+            m_two_infra = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=18,
+                rejoin_misses=2,
+                rejoin_infra_misses=2,
+                rejoin_product_misses=0,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_two_infra, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # p95 > 20s -> FAIL
+            m_p95 = dict(base_fn(), rejoin_p95_s=20.1, rejoin_max_s=30.0)
+            checks, overall = MOD.evaluate_gates(scenario, m_p95, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # max > 60s -> FAIL
+            m_max = dict(base_fn(), rejoin_p95_s=10.0, rejoin_max_s=60.5)
+            checks, overall = MOD.evaluate_gates(scenario, m_max, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 0 rejoin attempts -> FAIL
+            m_zero = dict(base_fn(), rejoin_attempts=0, rejoin_successes=0)
+            checks, overall = MOD.evaluate_gates(scenario, m_zero, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # Derived from rejoin_times_s when precomputed p95/max omitted
+            m_raw_times = dict(base_fn())
+            m_raw_times.pop("rejoin_p95_s")
+            m_raw_times.pop("rejoin_max_s")
+            m_raw_times["rejoin_times_s"] = [4.0, 5.0, 6.0, 12.0]
+            checks, overall = MOD.evaluate_gates(scenario, m_raw_times, baseline=None)
+            self.assertEqual(overall, "PASS")
+            m_raw_slow = dict(m_raw_times, rejoin_times_s=[4.0, 5.0, 61.5])
+            checks, overall = MOD.evaluate_gates(scenario, m_raw_slow, baseline=None)
+            self.assertEqual(overall, "FAIL")
+
+    def test_classify_restart_failure(self) -> None:
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd rel1 exited early (rc=101)"), proc_rc=101),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(OSError("pipe closed"), proc_rc=139),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd prc_1 failed health check within 45s")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd prc_1 failed to regain >=1 peer within 60s")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("prc_1: GET /agent failed (http=500, body={})")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(FileNotFoundError("[Errno 2] No such file: '/tmp/data/api-token'")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("unrecognized error")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("command failed (1): sudo -n ip netns exec ns1 curl")),
+            "infra",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(OSError("Resource temporarily unavailable")),
+            "infra",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(subprocess.TimeoutExpired(["ip", "netns", "exec", "ns1"], 10.0)),
+            "infra",
+        )
 
 
 class TestConfigAndIsolation(unittest.TestCase):
@@ -578,6 +773,88 @@ class TestConfigAndIsolation(unittest.TestCase):
             any("veth_leak" in msg for msg in MOD.audit_host_links(host_links, {"wan", "p_a"}))
         )
 
+        # iproute2 JSON variants: link-netns (hyphen) and integer link_netnsid via ip netns list-id map
+        self.assertEqual(
+            MOD.parse_netns_list_id(
+                "nsid 0 (iproute2 netns name: x0m1_r6_wan_br)\n"
+                "nsid 1 (iproute2 netns name: x0m1_r6_r_a)\n"
+                "nsid 2 \n"
+            ),
+            {0: "x0m1_r6_wan_br", 1: "x0m1_r6_r_a"},
+        )
+        self.assertEqual(
+            MOD.parse_netns_list_id('[{"nsid": 0, "name": "wan_br"}, {"nsid": 2}]'),
+            {0: "wan_br"},
+        )
+        # Integer link_netnsid == 0 (falsy int!) must resolve cleanly via nsid_map
+        veth_nsid0 = [{"ifname": "lo"}, {"ifname": "eth0", "link_netnsid": 0, "link_index": 7}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={0: "r_a"}
+            ),
+            [],
+        )
+        # Unmapped link_netnsid == 0 (host root netns) must FAIL CLOSED
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={1: "r_a"}
+            )
+        )
+        # Missing nsid_map with link_netnsid must FAIL CLOSED
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map=None
+            )
+        )
+        # link_netnsid mapped to a non-lab namespace must FAIL CLOSED (lab set only)
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={0: "docker_other"}
+            )
+        )
+        # Newer iproute2 "link-netns" (hyphen): accepted only when in lab set
+        veth_hyphen_ok = [{"ifname": "lo"}, {"ifname": "eth0", "link-netns": "r_a", "link_index": 5}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_hyphen_ok, lab_namespaces={"p_a", "r_a", "wan"}
+            ),
+            [],
+        )
+        veth_hyphen_bad = [{"ifname": "lo"}, {"ifname": "eth0", "link-netns": "outside_ns", "link_index": 5}]
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_hyphen_bad, lab_namespaces={"p_a", "r_a", "wan"}
+            )
+        )
+        # Host links audited via link_netnsid + host nsid_map and via link-netns (hyphen)
+        self.assertTrue(
+            any(
+                "veth_h2l" in msg
+                for msg in MOD.audit_host_links(
+                    [{"ifname": "veth_h2l", "link_netnsid": 0}, {"ifname": "veth_docker", "link_netnsid": 4}],
+                    {"wan", "p_a"},
+                    nsid_map={0: "wan", 4: "docker_other"},
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "veth_hyphen" in msg
+                for msg in MOD.audit_host_links(
+                    [{"ifname": "veth_hyphen", "link-netns": "p_a"}],
+                    {"wan", "p_a"},
+                )
+            )
+        )
+        self.assertEqual(
+            MOD.audit_host_links(
+                [{"ifname": "veth_docker", "link_netnsid": 4}, {"ifname": "eth0"}],
+                {"wan", "p_a"},
+                nsid_map={4: "docker_other"},
+            ),
+            [],
+        )
+
         # Active `ip route get 65.21.157.229` probe audit
         self.assertEqual(
             MOD.audit_external_route_probe("wan_br", "65.21.157.229", 2, "", "RTNETLINK answers: Network is unreachable", is_wan_core=True),
@@ -593,6 +870,83 @@ class TestConfigAndIsolation(unittest.TestCase):
         self.assertTrue(
             MOD.audit_external_route_probe("p_a", "65.21.157.229", 0, "65.21.157.229 via 172.16.0.1 dev eth0", "", is_wan_core=False)
         )
+
+    def test_verify_lab_isolation_live_iproute2_link_netnsid_order_and_fail_closed(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def _cp(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+        def fake_sudo(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(("host", list(cmd)))
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifindex": 1, "ifname": "lo"}, {"ifindex": 2, "ifname": "eth0"}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                return _cp("")
+            raise AssertionError(f"unexpected host cmd: {cmd}")
+
+        def fake_netns_exec(ns: str, cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append((ns, list(cmd)))
+            if cmd[:3] == ["ip", "-4", "-j"]:
+                if ns == "wan":
+                    return _cp(json.dumps([{"dst": "198.52.10.0/24", "dev": "w_1"}]))
+                return _cp(json.dumps([{"dst": "default", "gateway": "198.52.10.1", "dev": "eth0"}]))
+            if cmd[:3] == ["ip", "-6", "-j"]:
+                return _cp("[]")
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifname": "lo"}, {"ifname": "eth0", "link_netnsid": 0, "link_index": 5}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                peer = "p_a" if ns == "wan" else "wan"
+                return _cp(f"nsid 0 (iproute2 netns name: {peer})\n")
+            if cmd[:3] == ["ip", "route", "get"]:
+                if ns == "wan":
+                    return _cp("", "RTNETLINK answers: Network is unreachable", rc=2)
+                return _cp("65.21.157.229 via 198.52.10.1 dev eth0 src 198.52.10.10", "", rc=0)
+            raise AssertionError(f"unexpected netns cmd ({ns}): {cmd}")
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_exec
+        ):
+            MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+
+        # Verify `ip netns list-id` ran AFTER `ip -j link show` on host and every audited namespace
+        self.assertLess(
+            calls.index(("host", ["ip", "-j", "link", "show"])),
+            calls.index(("host", ["ip", "netns", "list-id"])),
+        )
+        for ns in ("wan", "p_a"):
+            self.assertLess(
+                calls.index((ns, ["ip", "-j", "link", "show"])),
+                calls.index((ns, ["ip", "netns", "list-id"])),
+            )
+
+        # Host link peering into lab namespace via integer link_netnsid must raise InfraError
+        def fake_sudo_leak(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifindex": 9, "ifname": "veth_bad", "link_netnsid": 0}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                return _cp("nsid 0 (iproute2 netns name: wan)\n")
+            return _cp("")
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo_leak), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_exec
+        ):
+            with self.assertRaises(MOD.InfraError) as ctx:
+                MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+            self.assertIn("veth_bad", str(ctx.exception))
+
+        # Lab namespace veth whose link_netnsid is unnamed (host root netns) must raise InfraError
+        def fake_netns_host_peer(ns: str, cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if ns == "p_a" and cmd == ["ip", "netns", "list-id"]:
+                return _cp("nsid 0\n")  # unnamed host netns
+            return fake_netns_exec(ns, cmd)
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_host_peer
+        ):
+            with self.assertRaises(MOD.InfraError) as ctx2:
+                MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+            self.assertIn("fail-closed host-veth check", str(ctx2.exception))
 
     def test_ipv6_hemisphere_routing_prefixes_and_result_md(self) -> None:
         import ipaddress
@@ -670,13 +1024,72 @@ class TestRunnerResilienceAndDefaults(unittest.TestCase):
             node = mock.MagicMock()
             node.name = "prc_churn_1"
             node.offline = False
+            node.initial_agent_id = "ag1"
+            node.agent_id = "ag1"
+            node.proc.poll.return_value = None
             node.restart.side_effect = MOD.InfraError("failed health check within 45s")
-            ok, r_s = runner._safe_restart(node, "c01_rolling_churn", "leaf_churn", retries=0)
+            ok, r_s = runner._safe_restart(node, "c01_rolling_churn", "leaf_churn", retries=1)
             self.assertFalse(ok)
             self.assertIsNone(r_s)
             self.assertEqual(runner.rejoin_attempts, 1)
             self.assertEqual(runner.rejoin_misses, 1)
+            self.assertEqual(runner.rejoin_product_misses, 1)
+            self.assertEqual(runner.rejoin_infra_misses, 0)
+            self.assertIn("prc_churn_1", runner.unrestartable_nodes)
             self.assertTrue(node.offline)
+            # Product failure must not be silently masked by retry
+            self.assertEqual(node.restart.call_count, 1)
+
+            # A successful subsequent restart records rejoin_times_s and clears unrestartable_nodes
+            node2 = mock.MagicMock()
+            node2.name = "rel1"
+            node2.offline = True
+            node2.initial_agent_id = "ag2"
+            node2.agent_id = "ag2"
+            node2.proc.poll.return_value = None
+            node2.restart.side_effect = [OSError("netns busy"), 4.25]
+            node2.api_req_raw.return_value = (200, {"peers": 2})
+            with mock.patch.object(MOD.time, "sleep"):
+                ok2, r_s2 = runner._safe_restart(node2, "c01_rel1_sigkill", "r6_rel1", wait_peers=True, retries=1)
+            self.assertTrue(ok2)
+            self.assertIsNotNone(r_s2)
+            self.assertEqual(node2.restart.call_count, 2)
+            self.assertEqual(runner.rejoin_successes, 1)
+            self.assertEqual(len(runner.rejoin_times_s), 1)
+            self.assertNotIn("rel1", runner.unrestartable_nodes)
+
+            # Transient infra miss that fails all retries increments infra_misses and marks node unrestartable
+            node3 = mock.MagicMock()
+            node3.name = "comm1"
+            node3.offline = False
+            node3.proc.poll.return_value = None
+            node3.restart.side_effect = OSError("sudo: temporary failure")
+            with mock.patch.object(MOD.time, "sleep"):
+                ok3, r_s3 = runner._safe_restart(node3, "c01_rolling_churn", "core_churn", retries=1)
+            self.assertFalse(ok3)
+            self.assertIsNone(r_s3)
+            self.assertEqual(node3.restart.call_count, 2)
+            self.assertEqual(runner.rejoin_infra_misses, 1)
+            self.assertIn("comm1", runner.unrestartable_nodes)
+
+            # Feeding runner metrics into evaluate_gates MUST FAIL the run
+            r6_metrics = TestGateEvaluation()._r6_passing_metrics()
+            r6_metrics.update(
+                {
+                    "rejoin_attempts": runner.rejoin_attempts,
+                    "rejoin_successes": runner.rejoin_successes,
+                    "rejoin_misses": runner.rejoin_misses,
+                    "rejoin_infra_misses": runner.rejoin_infra_misses,
+                    "rejoin_product_misses": runner.rejoin_product_misses,
+                    "rejoin_times_s": list(runner.rejoin_times_s),
+                    "rejoin_p95_s": MOD.percentile(runner.rejoin_times_s, 95.0),
+                    "rejoin_max_s": max(runner.rejoin_times_s),
+                    "unrestartable_nodes": sorted(runner.unrestartable_nodes),
+                }
+            )
+            checks, overall = MOD.evaluate_gates("r6", r6_metrics, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
 
 
 class TestDryRunEndToEnd(unittest.TestCase):

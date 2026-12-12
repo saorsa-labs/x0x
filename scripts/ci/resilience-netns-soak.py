@@ -130,6 +130,18 @@ SQLITE_ERR_RE = re.compile(
 ERROR_LINE_RE = re.compile(r"(?:\bERROR\b|\"level\"\s*:\s*\"ERROR\")")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 ANT_QUIC_VER_RE = re.compile(r"ant-quic[/\s:=v]+(\d+\.\d+\.\d+)")
+NETNS_LIST_ID_RE = re.compile(r"^\s*nsid\s+(\d+)\s+\([^:)]*:\s*([^)]+?)\s*\)\s*$")
+INFRA_RESTART_ERR_RE = re.compile(
+    r"(cannot open network namespace|no such file or directory|sudo:|permission denied|"
+    r"command failed|ip netns|resource temporarily unavailable|temporarily unavailable|"
+    r"network namespace|broken pipe)",
+    re.IGNORECASE,
+)
+PRODUCT_RESTART_ERR_RE = re.compile(
+    r"(exited early|failed health check|failed to regain|get /agent failed|get /health failed|"
+    r"http=5\d\d|api-token|panicked|sigsegv|sigabrt)",
+    re.IGNORECASE,
+)
 
 
 def utc_now_iso() -> str:
@@ -412,17 +424,76 @@ def render_daemon_config(
     return "\n".join(lines) + "\n"
 
 
+def parse_netns_list_id(text: str) -> dict[int, str]:
+    """Parse ``ip netns list-id`` (text or JSON) into ``{nsid: netns_name}``.
+
+    Unnamed entries (such as the host root namespace) have no name and are omitted
+    so callers fail closed when resolving peer namespaces.
+    """
+    stripped = (text or "").strip()
+    if not stripped:
+        return {}
+    if stripped.startswith("["):
+        try:
+            rows = json.loads(stripped)
+            if isinstance(rows, list):
+                out: dict[int, str] = {}
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    nsid = row.get("nsid")
+                    name = row.get("name")
+                    if (
+                        isinstance(nsid, int)
+                        and not isinstance(nsid, bool)
+                        and isinstance(name, str)
+                        and name.strip()
+                    ):
+                        out[nsid] = name.strip()
+                return out
+        except ValueError:
+            pass
+    out = {}
+    for line in stripped.splitlines():
+        m = NETNS_LIST_ID_RE.match(line)
+        if m:
+            name = m.group(2).strip()
+            if name:
+                out[int(m.group(1))] = name
+    return out
+
+
+def resolve_link_peer_netns(
+    link: dict[str, Any], nsid_map: dict[int, str] | None = None
+) -> str | None:
+    """Resolve peer netns name from iproute2 JSON (`link-netns`, `link_netns`, or `link_netnsid`)."""
+    for key in ("link-netns", "link_netns"):
+        val = link.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    nsid = link.get("link_netnsid")
+    if isinstance(nsid, int) and not isinstance(nsid, bool) and nsid_map is not None:
+        resolved = nsid_map.get(nsid)
+        if isinstance(resolved, str) and resolved.strip():
+            return resolved.strip()
+    return None
+
+
 def audit_host_links(
-    host_links: list[dict[str, Any]], lab_namespaces: set[str]
+    host_links: list[dict[str, Any]],
+    lab_namespaces: set[str],
+    *,
+    nsid_map: dict[int, str] | None = None,
 ) -> list[str]:
     """Fail-closed check on host interfaces: no host link may peer into any lab netns."""
     violations: list[str] = []
     for link in host_links:
         ifname = str(link.get("ifname", ""))
-        peer_ns = link.get("link_netns")
-        if isinstance(peer_ns, str) and peer_ns in lab_namespaces:
+        peer_ns = resolve_link_peer_netns(link, nsid_map)
+        if peer_ns is not None and peer_ns in lab_namespaces:
             violations.append(
-                f"host interface {ifname} peers into lab namespace {peer_ns!r}"
+                f"host interface {ifname} peers into lab namespace {peer_ns!r} "
+                f"(link_netnsid={link.get('link_netnsid')})"
             )
     return violations
 
@@ -466,6 +537,7 @@ def audit_namespace_isolation(
     is_wan_core: bool = False,
     host_ifindices: set[int] | None = None,
     lab_namespaces: set[str] | None = None,
+    nsid_map: dict[int, str] | None = None,
 ) -> list[str]:
     """Pure fail-closed isolation checker for a lab namespace's routes and links."""
     violations: list[str] = []
@@ -492,22 +564,24 @@ def audit_namespace_isolation(
         ifname = str(link.get("ifname", ""))
         if ifname == "lo":
             continue
-        link_netns = link.get("link_netns")
         link_netnsid = link.get("link_netnsid")
         peer_idx = link.get("link_index")
+        peer_ns = resolve_link_peer_netns(link, nsid_map)
         linkinfo = link.get("linkinfo")
         info_kind = linkinfo.get("info_kind") if isinstance(linkinfo, dict) else None
         is_veth = (
             info_kind == "veth"
             or "link_index" in link
+            or "link-netns" in link
             or "link_netns" in link
             or "link_netnsid" in link
         )
         if lab_namespaces is not None:
-            if is_veth and (not isinstance(link_netns, str) or link_netns not in lab_namespaces):
+            if is_veth and (peer_ns is None or peer_ns not in lab_namespaces):
                 violations.append(
-                    f"{ns_name}: interface {ifname} peer netns {link_netns!r} not in lab namespaces "
-                    f"(fail-closed host-veth check; link_netnsid={link_netnsid}, link_index={peer_idx})"
+                    f"{ns_name}: interface {ifname} peer netns {peer_ns!r} not in lab namespaces "
+                    f"(fail-closed host-veth check; link-netns={link.get('link-netns')!r}, "
+                    f"link_netns={link.get('link_netns')!r}, link_netnsid={link_netnsid}, link_index={peer_idx})"
                 )
         elif link_netnsid == 0 and (not host_ids or peer_idx in host_ids):
             violations.append(
@@ -525,12 +599,14 @@ def verify_lab_isolation(
     """Run live pre-flight isolation checks across every lab namespace; raise InfraError on leak."""
     wan_cores = wan_core_namespaces or set()
     lab_ns_set = set(all_lab_namespaces) if all_lab_namespaces is not None else set(namespaces)
-    host_links_raw = NAT.run_cmd(["ip", "-j", "link", "show"]).stdout
+    host_links_raw = NAT.sudo_cmd(["ip", "-j", "link", "show"]).stdout
     host_links = json.loads(host_links_raw or "[]")
+    # Query `ip netns list-id` after `ip -j link show` so kernel-assigned netnsids are materialized.
+    host_nsid_map = parse_netns_list_id(NAT.sudo_cmd(["ip", "netns", "list-id"]).stdout)
     host_ifindices = {
         int(row["ifindex"]) for row in host_links if isinstance(row, dict) and "ifindex" in row
     }
-    violations: list[str] = audit_host_links(host_links, lab_ns_set)
+    violations: list[str] = audit_host_links(host_links, lab_ns_set, nsid_map=host_nsid_map)
     for ns_name in namespaces:
         is_wan_core = ns_name in wan_cores
         v4 = json.loads(
@@ -540,6 +616,9 @@ def verify_lab_isolation(
             NAT.netns_exec(ns_name, ["ip", "-6", "-j", "route", "show", "table", "all"]).stdout or "[]"
         )
         links = json.loads(NAT.netns_exec(ns_name, ["ip", "-j", "link", "show"]).stdout or "[]")
+        ns_nsid_map = parse_netns_list_id(
+            NAT.netns_exec(ns_name, ["ip", "netns", "list-id"]).stdout
+        )
         violations.extend(
             audit_namespace_isolation(
                 ns_name,
@@ -549,6 +628,7 @@ def verify_lab_isolation(
                 is_wan_core=is_wan_core,
                 host_ifindices=host_ifindices,
                 lab_namespaces=lab_ns_set,
+                nsid_map=ns_nsid_map,
             )
         )
         probe = NAT.netns_exec(
@@ -1577,6 +1657,22 @@ class ResilienceNetnsLab(NAT.X0xNetnsLab):  # type: ignore[misc]
 # ---------------------------------------------------------------------------
 
 
+def classify_restart_failure(exc: BaseException, *, proc_rc: int | None = None) -> str:
+    """Classify a failed daemon restart as ``'infra'`` or ``'product'`` (fail-closed to ``'product'``)."""
+    if proc_rc is not None:
+        return "product"
+    if isinstance(exc, AssertionFailure):
+        return "product"
+    msg = str(exc)
+    if PRODUCT_RESTART_ERR_RE.search(msg):
+        return "product"
+    if isinstance(exc, (OSError, subprocess.SubprocessError)):
+        return "infra"
+    if INFRA_RESTART_ERR_RE.search(msg):
+        return "infra"
+    return "product"
+
+
 def _mk_check(
     cid: str, name: str, threshold: str, observed: str, status: str
 ) -> dict[str, Any]:
@@ -1679,6 +1775,58 @@ def evaluate_gates(
                 "FD <= +20%, threads <= +10%",
                 f"FD={max_fd}%, threads={max_thr}%",
                 "PASS" if (fd_ok and thr_ok) else "FAIL",
+            )
+        )
+
+        rj_attempts = int(metrics.get("rejoin_attempts", 0))
+        rj_ok = int(metrics.get("rejoin_successes", 0))
+        rj_infra_misses = int(metrics.get("rejoin_infra_misses", 0))
+        rj_prod_misses = int(metrics.get("rejoin_product_misses", 0))
+        rj_misses = max(int(metrics.get("rejoin_misses", 0)), rj_infra_misses + rj_prod_misses)
+        # Fail closed: unclassified or unaccounted misses count as product misses.
+        unclassified_misses = max(0, rj_misses - (rj_infra_misses + rj_prod_misses))
+        unaccounted = max(0, rj_attempts - (rj_ok + rj_misses))
+        rj_prod_misses += unclassified_misses + unaccounted
+        rj_misses += unaccounted
+
+        unrestartable_raw = metrics.get("unrestartable_nodes")
+        if isinstance(unrestartable_raw, (list, tuple, set)):
+            unrestartable = sorted(str(n) for n in unrestartable_raw)
+        elif isinstance(unrestartable_raw, int) and not isinstance(unrestartable_raw, bool):
+            unrestartable = [f"node_{i}" for i in range(max(0, unrestartable_raw))]
+        else:
+            unrestartable = []
+
+        rj_times_raw = metrics.get("rejoin_times_s")
+        rj_times = [float(x) for x in rj_times_raw] if isinstance(rj_times_raw, list) else []
+        rj_p95 = metrics.get("rejoin_p95_s")
+        if rj_p95 is None and rj_times:
+            rj_p95 = round(percentile(rj_times, 95.0) or 0.0, 3)
+        rj_max = metrics.get("rejoin_max_s")
+        if rj_max is None and rj_times:
+            rj_max = round(max(rj_times), 3)
+
+        rj_passed = (
+            rj_attempts > 0
+            and rj_ok > 0
+            and rj_ok + rj_misses == rj_attempts
+            and rj_misses <= 1
+            and rj_prod_misses == 0
+            and len(unrestartable) == 0
+            and rj_p95 is not None
+            and float(rj_p95) <= 20.0
+            and rj_max is not None
+            and float(rj_max) <= 60.0
+        )
+        unrest_str = ",".join(unrestartable) if unrestartable else "none"
+        checks.append(
+            _mk_check(
+                "rejoin_resilience",
+                "Daemon restart & rejoin resilience",
+                "<= 1 miss (infra-only, 0 product), 0 unrestartable nodes, p95 <= 20.0s, max <= 60.0s",
+                f"{rj_ok}/{rj_attempts} ok, misses={rj_misses} (infra={rj_infra_misses}, product={rj_prod_misses}), "
+                f"unrestartable={unrest_str}, p95={rj_p95}s, max={rj_max}s",
+                "PASS" if rj_passed else "FAIL",
             )
         )
 
@@ -2161,6 +2309,11 @@ class ResilienceSoakRunner:
         self.rejoin_attempts = 0
         self.rejoin_successes = 0
         self.rejoin_misses = 0
+        self.rejoin_infra_misses = 0
+        self.rejoin_product_misses = 0
+        self.rejoin_times_s: list[float] = []
+        self.rejoin_miss_details: list[dict[str, Any]] = []
+        self.unrestartable_nodes: set[str] = set()
         self.sigterm_unclean_stops = 0
         self.ephemeral_misses = 0
         self._active_lab: ResilienceNetnsLab | None = None
@@ -2313,35 +2466,70 @@ class ResilienceSoakRunner:
         wait_peers: bool = False,
         retries: int = 1,
     ) -> tuple[bool, float | None]:
-        """Restart a daemon without aborting the entire run on a transient InfraError."""
+        """Restart a daemon, record rejoin latency, and classify any miss for gating."""
         self.rejoin_attempts += 1
         last_err: str | None = None
+        last_cause = "product"
         for attempt in range(retries + 1):
             t0 = time.monotonic()
             try:
                 r_s = node.restart(timeout_s=timeout_s)
                 if wait_peers:
-                    deadline = time.monotonic() + 30.0
+                    peer_wait_cap = max(timeout_s, 60.0)
+                    deadline = t0 + peer_wait_cap
+                    peers_ok = False
                     while time.monotonic() < deadline and not self.stop_requested:
+                        proc = getattr(node, "proc", None)
+                        raw_rc = proc.poll() if proc is not None else None
+                        if isinstance(raw_rc, int) and not isinstance(raw_rc, bool):
+                            raise InfraError(
+                                f"x0xd {node.name} exited early (rc={raw_rc}) while waiting for peers"
+                            )
                         hc, hb = node.api_req_raw("GET", "/health", timeout=4.0)
                         if hc == 200 and int((hb or {}).get("peers", 0) or 0) >= 1:
+                            peers_ok = True
                             break
                         time.sleep(0.5)
+                    if not peers_ok and not self.stop_requested:
+                        raise InfraError(
+                            f"x0xd {node.name} failed to regain >=1 peer within {peer_wait_cap:.0f}s"
+                        )
                     r_s = round(time.monotonic() - t0, 3)
                 if node.initial_agent_id and node.agent_id != node.initial_agent_id:
                     self.agent_id_drifts.append(
                         {"node": node.name, "expected": node.initial_agent_id, "got": node.agent_id}
                     )
                 self.rejoin_successes += 1
+                self.rejoin_times_s.append(round(float(r_s), 3))
+                self.unrestartable_nodes.discard(node.name)
                 return True, r_s
-            except (InfraError, OSError, subprocess.SubprocessError) as exc:
+            except (InfraError, AssertionFailure, OSError, subprocess.SubprocessError) as exc:
                 last_err = redact_bearer_tokens(str(exc))
-                if attempt < retries and not self.stop_requested:
-                    self.record_event(f"{kind}_restart_retry", phase, node.name, "RETRY", last_err)
+                proc = getattr(node, "proc", None)
+                raw_rc = proc.poll() if proc is not None else None
+                proc_rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+                last_cause = classify_restart_failure(exc, proc_rc=proc_rc)
+                if attempt < retries and last_cause == "infra" and not self.stop_requested:
+                    self.record_event(
+                        f"{kind}_restart_retry",
+                        phase,
+                        node.name,
+                        "RETRY",
+                        {"cause": last_cause, "error": last_err},
+                    )
                     time.sleep(1.0)
+                elif last_cause != "infra":
+                    break
         self.rejoin_misses += 1
+        if last_cause == "infra":
+            self.rejoin_infra_misses += 1
+        else:
+            self.rejoin_product_misses += 1
         node.offline = True
-        self.record_event(f"{kind}_restart_miss", phase, node.name, "MISS", last_err)
+        self.unrestartable_nodes.add(node.name)
+        detail = {"node": node.name, "phase": phase, "kind": kind, "cause": last_cause, "error": last_err}
+        self.rejoin_miss_details.append(detail)
+        self.record_event(f"{kind}_restart_miss", phase, node.name, "MISS", detail)
         return False, None
 
     def _verify_rel1_relay_precondition(
@@ -2395,10 +2583,14 @@ class ResilienceSoakRunner:
         phase: str,
     ) -> None:
         """Restart migration pair while direct traffic is already blocked so ant-quic arms fresh relay->direct."""
-        da.stop_sigterm()
-        db.stop_sigterm()
-        ok_a, _ = self._safe_restart(da, phase, "mig_pair", timeout_s=35.0)
-        ok_b, _ = self._safe_restart(db, phase, "mig_pair", timeout_s=35.0)
+        clean_a, _ = da.stop_sigterm()
+        clean_b, _ = db.stop_sigterm()
+        if not clean_a:
+            self.sigterm_unclean_stops += 1
+        if not clean_b:
+            self.sigterm_unclean_stops += 1
+        ok_a, _ = self._safe_restart(da, phase, "mig_pair", timeout_s=35.0, wait_peers=True)
+        ok_b, _ = self._safe_restart(db, phase, "mig_pair", timeout_s=35.0, wait_peers=True)
         if not (ok_a and ok_b):
             raise InfraError(f"{phase}: failed to restart migration pair ({da.name}={ok_a}, {db.name}={ok_b})")
         NAT._wait_external_addr(da, wan_a)
@@ -2980,6 +3172,14 @@ class ResilienceSoakRunner:
                     self.sample_telemetry(lab, w["name"])
                     mode = w["params"]["fault_mode"]
 
+                    if rel1.offline:
+                        self.record_event(
+                            "cycle_b_failover", w["name"], "rel1", "FAIL",
+                            "rel1 offline from prior failed restart",
+                        )
+                        _hold_window(w["name"], win_end, send_steady_dms=False)
+                        continue
+
                     # Verify traffic is actively relayed via rel1 BEFORE injecting the rel1 fault.
                     pre_ok, _ = self._verify_rel1_relay_precondition(da, db, rel1, w["name"])
                     if not pre_ok:
@@ -3034,7 +3234,11 @@ class ResilienceSoakRunner:
                     finally:
                         bg_blackout.clear()
                         if mode == "sigkill":
-                            self._safe_restart(rel1, w["name"], "r2_rel1", timeout_s=45.0)
+                            rj_ok, rj_s = self._safe_restart(
+                                rel1, w["name"], "r2_rel1", timeout_s=45.0, wait_peers=True
+                            )
+                            if rj_ok:
+                                self.record_event("r2_rel1_restart", w["name"], "rel1", "restarted", {"rejoin_s": rj_s})
                         else:
                             lab.set_bridge_policy(direct_block_pair=(wan_a, wan_b))
 
@@ -3394,6 +3598,13 @@ class ResilienceSoakRunner:
                     rk_tot += 1
                     p1 = edge_daemons.get("sym_sent_1", seed_w)
                     p2 = edge_daemons.get("sym_sent_2", seed_e)
+                    if rel1.offline:
+                        self.record_event(
+                            "rel1_failover", wname, "rel1", "FAIL",
+                            "rel1 offline from prior failed restart",
+                        )
+                        drive_loaded_window(wname, dur_s)
+                        continue
                     pre_ok, _ = self._verify_rel1_relay_precondition(p1, p2, rel1, wname)
                     if not pre_ok:
                         rk_precond_misses += 1
@@ -3411,7 +3622,7 @@ class ResilienceSoakRunner:
                     rem = max(0.0, float(win["params"]["restart_after_s"]) - (time.monotonic() - t_kill))
                     if rem > 0:
                         drive_loaded_window(wname, rem)
-                    rj_ok, rj_s = self._safe_restart(rel1, wname, "r6_rel1", timeout_s=45.0)
+                    rj_ok, rj_s = self._safe_restart(rel1, wname, "r6_rel1", timeout_s=45.0, wait_peers=True)
                     if rj_ok:
                         self.record_event("rel1_restart", wname, "rel1", "restarted", {"rejoin_s": rj_s})
                 elif kind == "r6_partition":
@@ -3508,7 +3719,9 @@ class ResilienceSoakRunner:
                     core_clean, core_stop_s = core_target.stop_sigterm()
                     if not core_clean:
                         self.sigterm_unclean_stops += 1
-                    core_ok, core_rj_s = self._safe_restart(core_target, wname, "core_churn", timeout_s=45.0)
+                    core_ok, core_rj_s = self._safe_restart(
+                        core_target, wname, "core_churn", timeout_s=45.0, wait_peers=True
+                    )
                     self.record_event(
                         "core_churn",
                         wname,
@@ -3571,7 +3784,9 @@ class ResilienceSoakRunner:
                             sig_clean, stop_s = leaf.stop_sigterm()
                             if not sig_clean:
                                 self.sigterm_unclean_stops += 1
-                        rj_ok, r_s = self._safe_restart(leaf, wname, "leaf_churn", timeout_s=45.0)
+                        rj_ok, r_s = self._safe_restart(
+                            leaf, wname, "leaf_churn", timeout_s=45.0, wait_peers=True
+                        )
                         self.record_event(
                             "leaf_churn",
                             wname,
@@ -3708,6 +3923,9 @@ class ResilienceSoakRunner:
 
         unallow = sum(1 for v in self.error_classes.values() if not v["allowed"])
         allow_cnt = sum(1 for v in self.error_classes.values() if v["allowed"])
+        rejoin_p50 = percentile(self.rejoin_times_s, 50.0)
+        rejoin_p95 = percentile(self.rejoin_times_s, 95.0)
+        rejoin_max = max(self.rejoin_times_s) if self.rejoin_times_s else None
         self.metrics.update(
             {
                 "isolation_verified": self.isolation_verified,
@@ -3720,6 +3938,14 @@ class ResilienceSoakRunner:
                 "rejoin_attempts": self.rejoin_attempts,
                 "rejoin_successes": self.rejoin_successes,
                 "rejoin_misses": self.rejoin_misses,
+                "rejoin_infra_misses": self.rejoin_infra_misses,
+                "rejoin_product_misses": self.rejoin_product_misses,
+                "rejoin_p50_s": round(rejoin_p50, 3) if rejoin_p50 is not None else None,
+                "rejoin_p95_s": round(rejoin_p95, 3) if rejoin_p95 is not None else None,
+                "rejoin_max_s": round(rejoin_max, 3) if rejoin_max is not None else None,
+                "rejoin_times_s": list(self.rejoin_times_s),
+                "unrestartable_nodes": sorted(self.unrestartable_nodes),
+                "rejoin_miss_details": list(self.rejoin_miss_details),
                 "sigterm_unclean_stops": self.sigterm_unclean_stops,
                 "ephemeral_misses": self.ephemeral_misses,
                 "abort_reason": self.abort_reason,
