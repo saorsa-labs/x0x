@@ -2636,6 +2636,7 @@ let currentSpacePolicy=null;
 let currentSpaceRole=null;
 let currentSpaceMembershipState='';
 const currentSpaceMembers={}; // { sid: { agent_id: display_name } }
+const rosterNameCache={}; // { agent_id: name } — latest roster fetch wins
 const signedPublicPagination={}; // { sid: { hasMore, nextBefore, loading } }
 let currentSwarmTopics=[];
 const chatHistory={};
@@ -2664,6 +2665,17 @@ function resolveKnownSenderName(sid,agentId){
   const disc=(S.get('discovered')||[]).find(d=>d.agent_id===agentId);
   if(disc&&disc.display_name)return disc.display_name;
   return '';
+}
+
+function setRosterName(agentId,rawName){
+  if(!agentId)return;
+  const nm=rawName?String(rawName).trim():'';
+  if(nm)rosterNameCache[agentId]=nm;else delete rosterNameCache[agentId];
+}
+
+function resolveRosterDisplayName(agentId){
+  if(!agentId)return '';
+  return rosterNameCache[agentId]||'';
 }
 
 function resolveSpaceSenderName(sid,agentId){
@@ -2746,7 +2758,9 @@ async function mountSpace(){
     const myAid=S.get('agentId')||'';
     members.forEach(m=>{
       if(m&&m.agent_id){
-        if(m.display_name&&m.display_name.trim())map[m.agent_id]=m.display_name.trim();
+        const nm=m.display_name?m.display_name.trim():'';
+        setRosterName(m.agent_id,m.display_name);
+        if(nm)map[m.agent_id]=nm;
         if(m.agent_id===myAid)currentSpaceRole=m.role||null;
       }
     });
@@ -4512,7 +4526,8 @@ const dmHistory={};
 function renderDm(){
   const target=S.get('dmTarget');
   const contact=(S.get('contacts')||[]).find(c=>c.agent_id===target);
-  const name=contact?contact.label||short(target):short(target);
+  const rosterName=resolveRosterDisplayName(target);
+  const name=(contact&&contact.label)?contact.label:(rosterName||short(target));
   const trust=contact?contact.trust_level:'Unknown';
   const cats=Object.keys(EMOJI_CATS);
   return `<div class="row mb" style="justify-content:space-between">
@@ -7073,6 +7088,7 @@ function spaceOwnDisplayName(g,agentId){
 async function renderSpaceDetail(el,data){
   const g=await api('/groups/'+encSeg(data.groupId));
   if(!g||!g.ok){el.innerHTML='<div class="detail-body" style="color:var(--tx3)">Space not found</div>';return}
+  if(Array.isArray(g.members))g.members.forEach(m=>{if(m&&m.agent_id)setRosterName(m.agent_id,m.display_name)});
   if(g.membership_state==='pending_authority_commit'){
     const js=await api('/groups/'+encSeg(data.groupId)+'/join-status').catch(()=>null);
     const cause=js&&js.pending_cause&&js.pending_cause.cause?('Cause: '+esc(js.pending_cause.cause)+(js.pending_cause.detail?' — '+esc(js.pending_cause.detail):'')):'';
@@ -7187,6 +7203,8 @@ async function setSpaceDisplayName(gid){
   const name=document.getElementById('detail-dname').value.trim();
   if(!name)return;
   await api('/groups/'+gid+'/display-name',{method:'PUT',body:JSON.stringify({name})});
+  const myAid=S.get('agentId')||'';
+  if(myAid)setRosterName(myAid,name);
   toast('Display name set','success');
 }
 
