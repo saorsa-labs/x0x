@@ -368,8 +368,10 @@ impl PublicAutoPromoteTracker {
 
     /// Feed one periodic check result.
     ///
-    /// `is_globally_directly_reachable`: `status.can_receive_direct &&
-    /// status.direct_reachability_scope == Some(ReachabilityScope::Global)`.
+    /// `is_globally_directly_reachable`: [`crate::network::is_plausibly_public`]
+    /// (`status.direct_reachability_scope == Some(ReachabilityScope::Global)` or
+    /// explicit `[network] force_advertise_public = true`; a port mapping alone
+    /// never qualifies).
     pub fn tick(&mut self, is_globally_directly_reachable: bool) -> AutoPromoteTransition {
         if !self.enabled || self.static_backbone {
             return AutoPromoteTransition::None;
