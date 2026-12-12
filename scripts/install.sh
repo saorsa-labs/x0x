@@ -63,9 +63,8 @@ Any other option is an error: nothing is downloaded or installed.
 USAGE
 }
 
-# Issue #2426: an unknown option must stop the installer before it downloads,
-# installs or starts anything. A typo or an unsupported flag such as
-# --dry-run used to be skipped, and the full install ran.
+# An unknown option stops the installer before it downloads, installs or
+# starts anything.
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help)
