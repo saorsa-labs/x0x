@@ -430,6 +430,19 @@ async fn issue1102_raw_offer_from_unverified_sender_is_not_a_silent_success() {
     advertise_file_control(&sender_state.agent, receiver_agent, receiver_machine);
     advertise_file_control(&receiver_state.agent, sender_agent, sender_machine);
 
+    sender_state
+        .agent
+        .contacts()
+        .write()
+        .await
+        .set_trust(&receiver_agent, crate::contacts::TrustLevel::Trusted);
+    receiver_state
+        .agent
+        .contacts()
+        .write()
+        .await
+        .set_trust(&sender_agent, crate::contacts::TrustLevel::Trusted);
+
     let (warm_status, warm_body) = post_offer(
         sender_api,
         &sender_token,
