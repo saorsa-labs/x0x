@@ -429,12 +429,26 @@ async fn stub_delegate_provenance_is_live(
 /// worker and on shutdown.
 const DELEGATION_FLOORS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
 
-async fn collect_pinned_floor_groups(state: &AppState) -> HashSet<String> {
+/// Normalised `(group_id, owner_agent_id)` pairs whose floors are pinned: only
+/// the held card owner or the stub's genesis owner of each locally held group.
+/// Any other owner key under a held group id counts against the unpinned caps.
+async fn collect_pinned_floor_keys(state: &AppState) -> HashSet<(String, String)> {
     let mut pinned = HashSet::new();
     let groups = state.named_groups.read().await;
     for (key, info) in groups.iter() {
-        pinned.insert(key.to_ascii_lowercase());
-        pinned.insert(info.stable_group_id().to_ascii_lowercase());
+        let group_ids = [
+            key.to_ascii_lowercase(),
+            info.stable_group_id().to_ascii_lowercase(),
+        ];
+        let owners = [
+            info.card_owner_agent_id().to_ascii_lowercase(),
+            stub_genesis_owner(info).to_ascii_lowercase(),
+        ];
+        for g in &group_ids {
+            for o in owners.iter().filter(|o| !o.is_empty()) {
+                pinned.insert((g.clone(), o.clone()));
+            }
+        }
     }
     pinned
 }
@@ -509,8 +523,11 @@ async fn maybe_record_floor_from_card(
     if card.delegation_floor.is_none() && !state.delegation_floors.read().await.is_fail_closed() {
         return;
     }
-    let pinned = collect_pinned_floor_groups(state).await;
-    let is_group_pinned = pinned.contains(&card.group_id.to_ascii_lowercase());
+    let pinned = collect_pinned_floor_keys(state).await;
+    let is_group_pinned = pinned.contains(&(
+        card.group_id.to_ascii_lowercase(),
+        card.owner_agent_id.to_ascii_lowercase(),
+    ));
     let target_gen = {
         let mut floors = state.delegation_floors.write().await;
         let changed = floors.record_from_verified_card(
@@ -519,7 +536,7 @@ async fn maybe_record_floor_from_card(
             cached_owner_matches,
             stub_genesis_owner_matches,
             now_ms,
-            |g| pinned.contains(g),
+            |g, o| pinned.contains(&(g.to_owned(), o.to_owned())),
         );
         if !changed {
             return;
@@ -42486,6 +42503,10 @@ fn import_card_into_groups(
             if let Some(metadata_topic) = card.metadata_topic.clone() {
                 stub.metadata_topic = metadata_topic;
             }
+            // Imported stubs must preserve the authority's stable `group_id`
+            // from the card. Recomputing a fresh genesis here would mint a new
+            // local-only stable id, breaking public-topic alignment and any
+            // state-hash / revision metadata copied from the discovered card.
             stub.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
                 group_id,
                 card.owner_agent_id.clone(),
@@ -42501,6 +42522,9 @@ fn import_card_into_groups(
             stub.prev_state_hash = card.prev_state_hash.clone();
             stub.withdrawn = card.withdrawn;
             rebuild_stub_members_from_card(&mut stub, card, admitted_trust);
+            // Phase D.2: the importer is NOT a member yet. They must not have a
+            // shared secret until a SecureShareDelivered envelope arrives after
+            // approval.
             stub.shared_secret = None;
             stub.secret_epoch = 0;
             slot.insert(stub);

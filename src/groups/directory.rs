@@ -802,8 +802,10 @@ impl DelegationFloorRegister {
     /// Record a monotonic floor for `(group_id, owner_agent_id)`.
     ///
     /// Floors of `0` are never stored. `is_pinned` receives the normalised
-    /// lowercase `group_id` and protects locally held groups (memberships and
-    /// stubs) from LRU eviction. Unpinned caps are enforced on every insert.
+    /// lowercase `(group_id, owner_agent_id)` and protects the held owner of a
+    /// locally held group (membership or stub) from LRU eviction. It must not
+    /// pin on group id alone: any stranger can name a held group under a fresh
+    /// owner key. Unpinned caps are enforced on every insert.
     /// Returns `true` when the register state changed.
     pub fn record(
         &mut self,
@@ -811,7 +813,7 @@ impl DelegationFloorRegister {
         owner_agent_id: &str,
         floor: u64,
         now_ms: u64,
-        is_pinned: impl Fn(&str) -> bool,
+        is_pinned: impl Fn(&str, &str) -> bool,
     ) -> bool {
         if floor == 0 || group_id.is_empty() || owner_agent_id.is_empty() {
             return false;
@@ -872,7 +874,7 @@ impl DelegationFloorRegister {
         cached_owner_matches: bool,
         stub_genesis_owner_matches: bool,
         now_ms: u64,
-        is_pinned: impl Fn(&str) -> bool,
+        is_pinned: impl Fn(&str, &str) -> bool,
     ) -> bool {
         if card.revision == u64::MAX
             || card.owner_agent_id.is_empty()
@@ -911,16 +913,16 @@ impl DelegationFloorRegister {
             if self.reseeded_owners.contains(&key) {
                 return fail_closed_cleared;
             }
-            if !is_pinned(&key.0) {
+            if !is_pinned(&key.0, &key.1) {
                 let owner_unpinned = self
                     .reseeded_owners
                     .iter()
-                    .filter(|(g, o)| o == &key.1 && !is_pinned(g))
+                    .filter(|(g, o)| o == &key.1 && !is_pinned(g, o))
                     .count();
                 let global_unpinned = self
                     .reseeded_owners
                     .iter()
-                    .filter(|(g, _)| !is_pinned(g))
+                    .filter(|(g, o)| !is_pinned(g, o))
                     .count();
                 if owner_unpinned >= self.per_owner_unpinned_cap
                     || global_unpinned >= self.global_unpinned_cap
@@ -936,11 +938,11 @@ impl DelegationFloorRegister {
         fail_closed_cleared
     }
 
-    fn enforce_per_owner_cap(&mut self, owner_norm: &str, is_pinned: &impl Fn(&str) -> bool) {
+    fn enforce_per_owner_cap(&mut self, owner_norm: &str, is_pinned: &impl Fn(&str, &str) -> bool) {
         let mut unpinned: Vec<((String, String), u64, u64)> = self
             .entries
             .iter()
-            .filter(|((g, o), _)| o == owner_norm && !is_pinned(g))
+            .filter(|((g, o), _)| o == owner_norm && !is_pinned(g, o))
             .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
             .collect();
         if unpinned.len() <= self.per_owner_unpinned_cap {
@@ -953,11 +955,11 @@ impl DelegationFloorRegister {
         }
     }
 
-    fn enforce_global_cap(&mut self, is_pinned: &impl Fn(&str) -> bool) {
+    fn enforce_global_cap(&mut self, is_pinned: &impl Fn(&str, &str) -> bool) {
         let mut unpinned: Vec<((String, String), u64, u64)> = self
             .entries
             .iter()
-            .filter(|((g, _), _)| !is_pinned(g))
+            .filter(|((g, o), _)| !is_pinned(g, o))
             .map(|(k, e)| (k.clone(), e.updated_at_ms, e.seq))
             .collect();
         if unpinned.len() <= self.global_unpinned_cap {
@@ -2745,7 +2747,7 @@ mod tests {
 
         // Rows 2 & 3: none, authority != owner, F > 0
         let mut floors_5 = DelegationFloorRegister::default();
-        floors_5.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true);
+        floors_5.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_, _| true);
         let a1_high_r10 = card_for(
             &gid,
             &owner_hex,
@@ -3330,7 +3332,7 @@ mod tests {
         assert_eq!(v.conflict_detail(), "delegation_expired");
 
         let mut floored = DelegationFloorRegister::default();
-        floored.record(&gid, &owner_hex, 4, TEST_NOW_MS, |_| true);
+        floored.record(&gid, &owner_hex, 4, TEST_NOW_MS, |_, _| true);
         let floored_refresh = card_for(
             &gid,
             &owner_hex,
@@ -3563,10 +3565,10 @@ mod tests {
         let revocations = RevocationSet::new();
 
         let mut floors = DelegationFloorRegister::default();
-        assert!(floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true));
-        assert!(!floors.record(&gid, &owner_hex, 3, TEST_NOW_MS + 1, |_| true));
+        assert!(floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_, _| true));
+        assert!(!floors.record(&gid, &owner_hex, 3, TEST_NOW_MS + 1, |_, _| true));
         assert_eq!(floors.get_at(&gid, &owner_hex, TEST_NOW_MS), Some(5));
-        assert!(floors.record(&gid, &owner_hex, 7, TEST_NOW_MS + 2, |_| true));
+        assert!(floors.record(&gid, &owner_hex, 7, TEST_NOW_MS + 2, |_, _| true));
         assert_eq!(floors.get_at(&gid, &owner_hex, TEST_NOW_MS + 2), Some(7));
 
         // Stranger's floored card only writes (G, stranger), never (G, owner)
@@ -3585,7 +3587,7 @@ mod tests {
             false,
             false,
             TEST_NOW_MS,
-            |_| false
+            |_, _| false
         ));
         assert_eq!(floors.get_at(&gid, &owner_hex, TEST_NOW_MS), Some(7));
         assert_eq!(floors.get_at(&gid, &stranger_hex, TEST_NOW_MS), Some(99));
@@ -3682,7 +3684,7 @@ mod tests {
         c0.delegation_floor = Some(0);
         assert!(c0.sign(&owner).is_err());
         let mut floors = DelegationFloorRegister::default();
-        assert!(!floors.record(&gid, &owner_hex, 0, TEST_NOW_MS, |_| true));
+        assert!(!floors.record(&gid, &owner_hex, 0, TEST_NOW_MS, |_, _| true));
 
         // Floor on non-owner card invalid on sign and verify
         let mut non_owner = sample_card();
@@ -3746,7 +3748,7 @@ mod tests {
         let owner_hi = owner_lo.to_ascii_uppercase();
         let owner_mix = "DeAdBeEf".repeat(8);
 
-        assert!(floors.record(&gid_hi, &owner_mix, 12, TEST_NOW_MS, |_| false));
+        assert!(floors.record(&gid_hi, &owner_mix, 12, TEST_NOW_MS, |_, _| false));
         assert_eq!(floors.get(&gid_lo, &owner_lo), Some(12));
         assert_eq!(floors.get_at(&gid_lo, &owner_hi, TEST_NOW_MS), Some(12));
 
@@ -3757,7 +3759,7 @@ mod tests {
                 1 => owner_hi.as_str(),
                 _ => owner_mix.as_str(),
             };
-            floors.record(&g, owner_variant, 1 + i, TEST_NOW_MS + i, |_| false);
+            floors.record(&g, owner_variant, 1 + i, TEST_NOW_MS + i, |_, _| false);
         }
         assert_eq!(floors.owner_entry_count(&owner_lo), 4);
         assert_eq!(floors.owner_entry_count(&owner_hi), 4);
@@ -3771,8 +3773,9 @@ mod tests {
         let pinned_groups = BTreeSet::from([real_group.clone()]);
 
         assert!(
-            floors.record(&real_group, &real_owner, 9, TEST_NOW_MS, |g| pinned_groups
-                .contains(g))
+            floors.record(&real_group, &real_owner, 9, TEST_NOW_MS, |g, _| {
+                pinned_groups.contains(g)
+            })
         );
 
         for attacker_idx in 0..50u64 {
@@ -3784,7 +3787,7 @@ mod tests {
                     &attacker_owner,
                     1 + j,
                     TEST_NOW_MS + attacker_idx * 10 + j,
-                    |g| pinned_groups.contains(g),
+                    |g, _| pinned_groups.contains(g),
                 );
             }
             assert!(floors.owner_entry_count(&attacker_owner) <= 4);
@@ -3801,6 +3804,40 @@ mod tests {
         let restored = DelegationFloorRegister::from_json_bytes(&bytes).unwrap();
         assert_eq!(
             restored.get_at(&real_group, &real_owner, TEST_NOW_MS),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn owner_offline_delegation_stranger_owner_under_held_group_is_not_pinned() {
+        let global_cap = 32;
+        let mut floors = DelegationFloorRegister::new(global_cap, 4);
+        let held_group = "f1".repeat(32);
+        let real_owner = "e1".repeat(32);
+        let pinned_keys = BTreeSet::from([(held_group.clone(), real_owner.clone())]);
+        let is_pinned = |g: &str, o: &str| pinned_keys.contains(&(g.to_owned(), o.to_owned()));
+
+        assert!(floors.record(&held_group, &real_owner, 9, TEST_NOW_MS, is_pinned));
+
+        for i in 0..500u64 {
+            let stranger_owner = format!("{:064x}", 0x2000 + i);
+            let group_variant = if i % 2 == 0 {
+                held_group.clone()
+            } else {
+                held_group.to_ascii_uppercase()
+            };
+            floors.record(
+                &group_variant,
+                &stranger_owner,
+                1 + i,
+                TEST_NOW_MS + 1 + i,
+                is_pinned,
+            );
+        }
+
+        assert!(floors.len() <= global_cap + 1, "len = {}", floors.len());
+        assert_eq!(
+            floors.get_at(&held_group, &real_owner, TEST_NOW_MS),
             Some(9)
         );
     }
@@ -4068,7 +4105,7 @@ mod tests {
             None,
         );
         let mut floors_with_entry = DelegationFloorRegister::default();
-        floors_with_entry.record(&gid, &other_hex, 1, TEST_NOW_MS, |_| true);
+        floors_with_entry.record(&gid, &other_hex, 1, TEST_NOW_MS, |_, _| true);
         let ctx_with_stub = DelegationContext {
             cached_card: None,
             cached_trust: None,
@@ -4171,7 +4208,7 @@ mod tests {
         );
 
         let mut floors = DelegationFloorRegister::default();
-        assert!(floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true));
+        assert!(floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_, _| true));
 
         let v_floored_unsigned = unsigned_card.replacement_verdict_with_delegation(
             None,
@@ -4460,8 +4497,8 @@ mod tests {
         let t0 = TEST_NOW_MS;
         let t1 = t0 + 10_000;
 
-        assert!(floors.record(&gid1, &owner_hex, 5, t0, |_| false));
-        assert!(floors.record(&gid2, &owner_hex, 8, t1, |_| false));
+        assert!(floors.record(&gid1, &owner_hex, 5, t0, |_, _| false));
+        assert!(floors.record(&gid2, &owner_hex, 8, t1, |_, _| false));
 
         assert_eq!(floors.get_at(&gid1, &owner_hex, t0), Some(5));
         assert_eq!(
@@ -4566,7 +4603,7 @@ mod tests {
             Err(DelegationFailure::Invalid)
         );
 
-        floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_| true);
+        floors.record(&gid, &owner_hex, 5, TEST_NOW_MS, |_, _| true);
         assert_eq!(
             del.verify_for_admin_delivery(
                 &gid,
@@ -4581,7 +4618,7 @@ mod tests {
             Ok(())
         );
 
-        floors.record(&gid, &owner_hex, 6, TEST_NOW_MS, |_| true);
+        floors.record(&gid, &owner_hex, 6, TEST_NOW_MS, |_, _| true);
         assert_eq!(
             del.verify_for_admin_delivery(
                 &gid,
@@ -4709,8 +4746,8 @@ mod tests {
         let gid2 = "e3".repeat(32);
 
         let mut reg = DelegationFloorRegister::default();
-        assert!(reg.record(&gid1, &owner_hex, 7, TEST_NOW_MS, |_| true));
-        assert!(reg.record(&gid2, &owner_hex, 11, TEST_NOW_MS + 50, |_| false));
+        assert!(reg.record(&gid1, &owner_hex, 7, TEST_NOW_MS, |_, _| true));
+        assert!(reg.record(&gid2, &owner_hex, 11, TEST_NOW_MS + 50, |_, _| false));
         reg.save_to(&nested_path).await.unwrap();
 
         let mut entries = tokio::fs::read_dir(nested_path.parent().unwrap())
@@ -4772,7 +4809,7 @@ mod tests {
             false,
             false,
             TEST_NOW_MS,
-            |_| true,
+            |_, _| true,
         ));
         failed_closed.save_to(&corrupt_path).await.unwrap();
 
@@ -4820,7 +4857,7 @@ mod tests {
             false,
             false,
             corrupt_at + 10,
-            |_| true,
+            |_, _| true,
         ));
         assert_eq!(
             reg.get_at(&gid1, &owner_hex, corrupt_at + 10),
@@ -4834,7 +4871,7 @@ mod tests {
             false,
             false,
             corrupt_at + 10,
-            |_| true,
+            |_, _| true,
         ));
         assert_eq!(
             reg.get_at(&gid1, &owner_hex, corrupt_at + 10),
@@ -4849,7 +4886,7 @@ mod tests {
             false,
             false,
             corrupt_at + 20,
-            |_| true,
+            |_, _| true,
         ));
         assert_eq!(reg.get_at(&gid1, &owner_hex, corrupt_at + 20), None);
         assert_eq!(
@@ -4873,7 +4910,7 @@ mod tests {
             false,
             false,
             corrupt_at + 30,
-            |_| true,
+            |_, _| true,
         ));
         assert_eq!(reg.get_at(&gid2, &owner_hex, corrupt_at + 30), Some(7));
 
@@ -4898,7 +4935,7 @@ mod tests {
                 false,
                 false,
                 corrupt_at + 100 + u64::from(i),
-                |_| false,
+                |_, _| false,
             );
         }
         assert_eq!(small.reseeded_owner_count(), 3);
@@ -4933,12 +4970,14 @@ mod tests {
         let pinned_g = "a5".repeat(32);
         // Initially g1..g4 are pinned, so all 4 are stored.
         for (idx, g) in [&g1, &g2, &g3, &g4].iter().enumerate() {
-            assert!(reg.record(g, &owner_hex, 1, TEST_NOW_MS + idx as u64, |_| true));
+            assert!(reg.record(g, &owner_hex, 1, TEST_NOW_MS + idx as u64, |_, _| true));
         }
         assert_eq!(reg.owner_entry_count(&owner_hex), 4);
         // Now only pinned_g is pinned; inserting pinned_g still enforces caps on g1..g4.
-        assert!(reg.record(&pinned_g, &owner_hex, 2, TEST_NOW_MS + 10, |g| g
-            == pinned_g));
+        assert!(
+            reg.record(&pinned_g, &owner_hex, 2, TEST_NOW_MS + 10, |g, _| g
+                == pinned_g)
+        );
         assert_eq!(reg.get(&pinned_g, &owner_hex), Some(2));
         assert_eq!(reg.owner_entry_count(&owner_hex), 3); // pinned_g + 2 newest unpinned (g3, g4)
         assert_eq!(reg.get(&g1, &owner_hex), None);

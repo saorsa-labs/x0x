@@ -1218,7 +1218,7 @@ mod tests {
                 )
                 .unwrap();
         }
-        floors.record(&gid, &owner_hex, 5, now_ms + 30, |_| true);
+        floors.record(&gid, &owner_hex, 5, now_ms + 30, |_, _| true);
         let survivor_del = CardDelegation::mint(
             &owner,
             &gid,

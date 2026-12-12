@@ -643,7 +643,7 @@ async fn owner_offline_delegation_full_lifecycle_promote_offline_admit_demote_re
         &owner_hex,
         r_demote,
         now_millis_u64(),
-        |_| true,
+        |_, _| true,
     );
     let rejected = apply_named_group_metadata_event(
         &visitor_b3,
