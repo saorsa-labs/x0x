@@ -720,10 +720,41 @@ impl ShareGrantStore {
         self.stranger_dm_limiter.check_and_consume(sender)
     }
 
-    /// Rebuild the in-memory stranger-origin received-grant classification from
-    /// the current contact store so received grants from non-Trusted grantors
-    /// remain bounded by [`MAX_STRANGER_RECEIVED_GRANTS`] across restarts.
-    pub fn reclassify_stranger_received(&self, contacts: &crate::contacts::ContactStore) {
+    /// Rebuild the in-memory stranger-origin received-grant classification by
+    /// excluding only grants whose `owner` is cryptographically bound to a
+    /// `Trusted` contact via a valid, unexpired, unrevoked `AgentCertificate`.
+    pub fn reclassify_stranger_received(
+        &self,
+        contacts: &crate::contacts::ContactStore,
+        discovery_cache: &std::collections::HashMap<AgentId, crate::DiscoveredAgent>,
+        revocations: &crate::revocation::RevocationSet,
+        now_secs: u64,
+    ) {
+        let mut trusted_owners = std::collections::HashSet::new();
+        for contact in contacts.list() {
+            if contact.trust_level != crate::contacts::TrustLevel::Trusted {
+                continue;
+            }
+            let Some(cert) = discovery_cache
+                .get(&contact.agent_id)
+                .and_then(|entry| entry.agent_certificate.as_ref())
+            else {
+                continue;
+            };
+            let Ok(owner) = cert.user_id() else {
+                continue;
+            };
+            let revoked = revocations.is_agent_revoked(&contact.agent_id);
+            if crate::owner_trust::certificate_chains_to_owner(
+                &owner,
+                &contact.agent_id,
+                cert,
+                revoked,
+                now_secs,
+            ) {
+                trusted_owners.insert(owner);
+            }
+        }
         let mut state = self
             .state
             .write()
@@ -735,11 +766,7 @@ impl ShareGrantStore {
         } = &mut *state;
         stranger_received_ids.clear();
         for (grant_id, grant) in received.iter() {
-            let grantor_trusted = grant
-                .agents
-                .iter()
-                .any(|agent| contacts.trust_level(agent) == crate::contacts::TrustLevel::Trusted);
-            if !grantor_trusted {
+            if !trusted_owners.contains(&grant.owner) {
                 stranger_received_ids.insert(*grant_id);
             }
         }

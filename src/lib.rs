@@ -9249,6 +9249,73 @@ async fn dispatch_raw_direct_after_gates(
         .await
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_raw_direct_post_phase_a_trust(
+    contact_store: &tokio::sync::RwLock<contacts::ContactStore>,
+    owner_trust: &owner_trust::OwnerTrust,
+    discovery_cache: &tokio::sync::RwLock<
+        std::collections::HashMap<identity::AgentId, DiscoveredAgent>,
+    >,
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    share_grant_gate: &share_grant::ShareGrantDmGate,
+    sender: &identity::AgentId,
+    machine_id: &identity::MachineId,
+    verified: bool,
+) -> (trust::TrustDecision, bool) {
+    let base = {
+        let contacts = contact_store.read().await;
+        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+            agent_id: sender,
+            machine_id,
+        })
+    };
+    if matches!(
+        base,
+        trust::TrustDecision::Accept
+            | trust::TrustDecision::RejectBlocked
+            | trust::TrustDecision::RejectMachineMismatch
+    ) {
+        return (base, false);
+    }
+    let mut decision = match owner_trust
+        .evaluate_pair_with_origin_eval(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            sender,
+            machine_id,
+            verified,
+        )
+        .await
+    {
+        owner_trust::NonblockingEval::Done(pair) => pair.decision,
+        owner_trust::NonblockingEval::Busy => {
+            let non_accept_base = if base == trust::TrustDecision::Accept {
+                trust::TrustDecision::Unknown
+            } else {
+                base
+            };
+            return (non_accept_base, true);
+        }
+    };
+    if matches!(
+        decision,
+        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+    ) {
+        return (decision, false);
+    }
+    if matches!(
+        decision,
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+    ) && share_grant_gate
+        .dm_allowed(contact_store, revocation_set, sender, machine_id)
+        .await
+    {
+        decision = trust::TrustDecision::Accept;
+    }
+    (decision, false)
+}
+
 async fn dispatch_raw_direct_after_gates_with_policy(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,
@@ -9265,6 +9332,13 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         observed_origin,
         digest,
     } = delivery;
+    let trust_decision = if policy.is_some_and(|gate| gate.evidence_busy)
+        && trust_decision == Some(trust::TrustDecision::Accept)
+    {
+        Some(trust::TrustDecision::Unknown)
+    } else {
+        trust_decision
+    };
 
     // The raw transport has verified the AgentId→MachineId binding by this
     // point. A recognized typed payload follows the same prefix order as the
@@ -9287,7 +9361,7 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                 sender = %network::hex_prefix(&sender.0, 4),
                 "raw ShareGrant typed DM dropped while evidence runtime is busy"
             );
-            return dm_inbox::TypedRouteOutcome::NoPrefix;
+            return dm_inbox::TypedRouteOutcome::RejectedPrefix;
         }
         let hash = blake3::hash(&data);
         let mut request_id = [0u8; 16];
@@ -9392,7 +9466,9 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             || gate
                 .plumbing_validator
                 .is_some_and(|validator| validator(&data));
-        if trust_decision != Some(trust::TrustDecision::Accept) && !is_plumbing {
+        if (gate.evidence_busy || trust_decision != Some(trust::TrustDecision::Accept))
+            && !is_plumbing
+        {
             if gate.evidence_busy {
                 tracing::debug!(
                     target: "x0x::direct",
@@ -9512,10 +9588,9 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         }
     }
 
-    // Never record non-`Accept` plumbing frames into `history.db` when the
-    // policy gate is active; SSE/WS/webhooks filter them on the live bus.
-    let record_in_history =
-        policy.is_none() || trust_decision == Some(trust::TrustDecision::Accept);
+    let record_in_history = policy.is_none()
+        || (policy.is_some_and(|gate| !gate.evidence_busy)
+            && trust_decision == Some(trust::TrustDecision::Accept));
     if record_in_history {
         if let (Some(history), Some(record)) = (
             history_handle,
@@ -24352,35 +24427,33 @@ impl Agent {
                     continue;
                 }
 
-                let (mut evaluated_decision, evidence_busy) =
-                    if base_decision == trust::TrustDecision::Accept {
-                        (base_decision, false)
-                    } else {
-                        match owner_trust
-                            .evaluate_pair_with_origin_eval(
-                                &contact_store,
-                                &discovery_cache,
-                                &revocation_set,
-                                &sender,
-                                &machine_id,
-                                verified,
-                            )
-                            .await
-                        {
-                            owner_trust::NonblockingEval::Done(pair) => (pair.decision, false),
-                            owner_trust::NonblockingEval::Busy => (base_decision, true),
-                        }
-                    };
+                let (evaluated_decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+                    &contact_store,
+                    &owner_trust,
+                    &discovery_cache,
+                    &revocation_set,
+                    &share_grant_gate,
+                    &sender,
+                    &machine_id,
+                    verified,
+                )
+                .await;
                 if !evidence_busy
                     && matches!(
                         evaluated_decision,
-                        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
                     )
-                    && share_grant_gate
-                        .dm_allowed(&contact_store, &revocation_set, &sender, &machine_id)
-                        .await
                 {
-                    evaluated_decision = trust::TrustDecision::Accept;
+                    dm.record_incoming_trust_rejected(sender);
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_rejected_phase_b",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        decision = ?evaluated_decision,
+                        "raw direct message dropped by contact-store explicit deny"
+                    );
+                    continue;
                 }
                 let trust_decision = Some(evaluated_decision);
 
@@ -34936,6 +35009,168 @@ mod tests {
             .query(&history::HistoryQuery::default())
             .expect("query")
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_trusted_demoted_with_busy_evidence_never_delivers_accept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x79; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("owner sync store"),
+        );
+        owner_trust.install_device_store(std::sync::Arc::clone(&devices));
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let contacts = std::sync::Arc::new(tokio::sync::RwLock::new(contacts::ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            owner_trust.clone(),
+            std::sync::Arc::clone(&discovery_cache),
+        );
+
+        let now_ms = dm::now_unix_ms();
+        let policy = std::sync::Arc::new(peer_evidence::RuntimePolicy::new(
+            local_agent.agent_id(),
+            owner_trust.clone(),
+            std::sync::Arc::clone(&revocations),
+        ));
+        let evidence_store = std::sync::Arc::new(
+            peer_evidence::PeerEvidenceStore::open(
+                dir.path(),
+                peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence"),
+        );
+        let (evidence_runtime, _ready) =
+            peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        owner_trust.install_evidence(&evidence_runtime);
+
+        contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Trusted);
+        contacts.write().await.remove(&sender.agent_id());
+
+        let (decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+            &contacts,
+            &owner_trust,
+            &discovery_cache,
+            &revocations,
+            &share_grant_gate,
+            &sender.agent_id(),
+            &sender_machine,
+            true,
+        )
+        .await;
+        assert!(evidence_busy);
+        assert_eq!(decision, trust::TrustDecision::Unknown);
+
+        contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Known);
+        let (known_decision, known_busy) = evaluate_raw_direct_post_phase_a_trust(
+            &contacts,
+            &owner_trust,
+            &discovery_cache,
+            &revocations,
+            &share_grant_gate,
+            &sender.agent_id(),
+            &sender_machine,
+            true,
+        )
+        .await;
+        assert!(known_busy);
+        assert_eq!(known_decision, trust::TrustDecision::AcceptWithFlag);
+
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel(4);
+        let typed_routes = vec![dm_inbox::DmTypedPayloadRoute {
+            prefix: share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+            sender: grant_tx,
+            durable_completion: true,
+            validator: None,
+        }];
+        let busy_policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: true,
+        };
+
+        let plain = b"raw stale accept must withhold".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&plain),
+                data: plain,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+        assert!(history_handle
+            .store()
+            .query(&history::HistoryQuery::default())
+            .expect("query")
+            .is_empty());
+
+        let mut grant_payload = share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        grant_payload.extend_from_slice(b"raw-grant-busy");
+        let grant_out = dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&grant_payload),
+                data: grant_payload,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
+        assert!(grant_rx.try_recv().is_err());
+        assert!(generic.try_recv().is_none());
     }
 
     #[tokio::test]

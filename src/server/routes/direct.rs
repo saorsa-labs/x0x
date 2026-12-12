@@ -1160,6 +1160,35 @@ fn parse_optional_json_body<T: serde::de::DeserializeOwned + Default>(
     serde_json::from_slice::<T>(body).map_err(|e| format!("invalid JSON request body: {e}"))
 }
 
+async fn restore_claimed_request(
+    store: Arc<x0x::dm_requests::DmRequestsStore>,
+    entry: x0x::dm_requests::DmRequestEntry,
+    reason: &'static str,
+) -> bool {
+    let id = entry.id.clone();
+    match tokio::task::spawn_blocking(move || store.restore(&entry)).await {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                request_id = %id,
+                reason,
+                error = %err,
+                "failed to restore claimed dm_request row"
+            );
+            false
+        }
+        Err(err) => {
+            tracing::warn!(
+                request_id = %id,
+                reason,
+                error = %err,
+                "failed to join restore task for claimed dm_request row"
+            );
+            false
+        }
+    }
+}
+
 /// `POST /direct/requests/:id/accept` — approve a pending DM request,
 /// optionally promoting the sender to `Contact::Trusted`, committing the
 /// payload to `history.db`, and fanning it out to live DM subscribers
@@ -1313,13 +1342,17 @@ pub(in crate::server) async fn direct_requests_accept(
                 || revoked.is_binding_revoked(&entry_sender, &entry_machine)
         };
         if entry_revoked {
-            let store = Arc::clone(&state.dm_requests);
-            let restore_entry = entry.clone();
-            let _ = tokio::task::spawn_blocking(move || store.restore(&restore_entry)).await;
+            let restored = restore_claimed_request(
+                Arc::clone(&state.dm_requests),
+                entry.clone(),
+                "revoked_sender_or_machine",
+            )
+            .await;
             had_revoked_failure = true;
             failed_entries.push(serde_json::json!({
                 "id": entry.id,
                 "error": "cannot accept request from a revoked sender or machine",
+                "restored": restored,
             }));
             continue;
         }
@@ -1352,14 +1385,17 @@ pub(in crate::server) async fn direct_requests_accept(
                     logical_request_id: Some(entry.request_id),
                 };
                 if let Err(err) = history.record_committed(record).await {
-                    let store = Arc::clone(&state.dm_requests);
-                    let restore_entry = entry.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || store.restore(&restore_entry)).await;
+                    let restored = restore_claimed_request(
+                        Arc::clone(&state.dm_requests),
+                        entry.clone(),
+                        "history_commit_failed",
+                    )
+                    .await;
                     had_storage_failure = true;
                     failed_entries.push(serde_json::json!({
                         "id": entry.id,
                         "error": format!("failed to commit accepted request to history: {err}"),
+                        "restored": restored,
                     }));
                     continue;
                 }
@@ -2965,6 +3001,7 @@ mod tests {
         let failed = body["failed"].as_array().expect("failed");
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0]["id"], id_revoked);
+        assert_eq!(failed[0]["restored"], true);
 
         // Exactly two clean messages fanned out; the revoked-machine row never fanned out.
         assert_eq!(live_rx.try_recv().expect("msg 1").payload, b"hello");
@@ -3056,6 +3093,13 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body"),
+        )
+        .expect("json");
+        assert_eq!(body["failed"][0]["restored"], true);
         assert!(live_rx.try_recv().is_none());
         assert_eq!(
             state.contacts.read().await.trust_level(&sender.agent_id()),
@@ -3070,5 +3114,135 @@ mod tests {
                 .is_some(),
             "failed history commit must restore the row in dm_requests.db"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2470_accept_reports_restored_false_when_restore_also_fails() {
+        let (state, dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xA1; 16],
+                    sender_agent_id: hex::encode(sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: Vec::new(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let db_path = dir.path().join(x0x::dm_requests::DM_REQUESTS_DB_FILE);
+        let conn = rusqlite::Connection::open(&db_path).expect("open db");
+        conn.execute_batch(
+            "CREATE TRIGGER fail_restore BEFORE INSERT ON dm_requests
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated restore failure');
+             END;",
+        )
+        .expect("install trigger");
+        drop(conn);
+
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::from_static(br#"{"trust_sender":true}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body"),
+        )
+        .expect("json");
+        assert_eq!(body["failed"][0]["id"], id);
+        assert_eq!(body["failed"][0]["restored"], false);
+        assert!(state
+            .dm_requests
+            .get(&id, now_unix_ms())
+            .expect("get")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn issue2470_concurrent_double_accept_delivers_once() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let now_ms = now_unix_ms();
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0xB2; 16],
+                    sender_agent_id: hex::encode(sender.agent_id().as_bytes()),
+                    sender_machine_id: hex::encode([0x55u8; 32]),
+                    sender_user_id: hex::encode([0x66u8; 32]),
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: b"concurrent-accept".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let (r1, r2) = tokio::join!(
+            direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable_owner.clone()),
+                axum::extract::Path(id.clone()),
+                axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
+            ),
+            direct_requests_accept(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(durable_owner),
+                axum::extract::Path(id),
+                axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
+            ),
+        );
+        let mut statuses = [r1.status(), r2.status()];
+        statuses.sort_by_key(|s| s.as_u16());
+        assert_eq!(statuses, [StatusCode::OK, StatusCode::NOT_FOUND]);
+
+        assert_eq!(
+            live_rx.try_recv().expect("single live delivery").payload,
+            b"concurrent-accept"
+        );
+        assert!(live_rx.try_recv().is_none());
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(history_rows.len(), 1);
     }
 }

@@ -3678,11 +3678,7 @@ fn inbound_dm_history_record(
     }))
 }
 
-/// What the receiver durable path decided for one v2 envelope.
-///
-/// Returned rather than inferred from side effects so the commit-before-ACK
-/// ordering is directly assertable: "no ACK when the commit fails" is the
-/// central promise of ADR 0030 §1 and must not be tested by proxy.
+/// Outcome of the post-decrypt gate for a non-accepted inbound DM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NonAcceptedGateOutcome {
     Queued { acked: bool },
@@ -3692,6 +3688,11 @@ enum NonAcceptedGateOutcome {
     EvidenceBusy,
 }
 
+/// What the receiver durable path decided for one v2 envelope.
+///
+/// Returned rather than inferred from side effects so the commit-before-ACK
+/// ordering is directly assertable: "no ACK when the commit fails" is the
+/// central promise of ADR 0030 §1 and must not be tested by proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DurableAckDecision {
     /// An ACK was emitted with these semantics. `accepted` distinguishes a
@@ -4402,14 +4403,15 @@ impl InboxPipeline {
     }
 
     /// Post-decrypt allowlist evaluation: same-owner, `Trusted` / pinned-match,
-    /// or current issued `Dm` `ShareGrant`. Propagates `Busy` when the evidence
-    /// runtime is contended so callers withhold instead of permanently refusing.
+    /// or current issued `Dm` `ShareGrant`. Returns `(decision, evidence_busy)`;
+    /// when `evidence_busy` is `true`, `decision` is the fresh non-`Accept`
+    /// contact-store base decision (never a stale Phase-A `Accept`).
     async fn evaluate_post_decrypt_trust(
         &self,
         sender_agent_id: &AgentId,
         sender_machine_id: &MachineId,
         origin_authenticated: bool,
-    ) -> crate::owner_trust::NonblockingEval<TrustDecision> {
+    ) -> (TrustDecision, bool) {
         let base = {
             let store = self.contacts.read().await;
             TrustEvaluator::new(&store).evaluate(&TrustContext {
@@ -4423,7 +4425,7 @@ impl InboxPipeline {
                 | TrustDecision::RejectBlocked
                 | TrustDecision::RejectMachineMismatch
         ) {
-            return crate::owner_trust::NonblockingEval::Done(base);
+            return (base, false);
         }
         let mut decision = if let (Some(owner_trust), Some(discovery_cache)) =
             (&self.owner_trust, &self.discovery_cache)
@@ -4441,7 +4443,12 @@ impl InboxPipeline {
             {
                 crate::owner_trust::NonblockingEval::Done(pair) => pair.decision,
                 crate::owner_trust::NonblockingEval::Busy => {
-                    return crate::owner_trust::NonblockingEval::Busy;
+                    let non_accept_base = if base == TrustDecision::Accept {
+                        TrustDecision::Unknown
+                    } else {
+                        base
+                    };
+                    return (non_accept_base, true);
                 }
             }
         } else {
@@ -4451,7 +4458,7 @@ impl InboxPipeline {
             decision,
             TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
         ) {
-            return crate::owner_trust::NonblockingEval::Done(decision);
+            return (decision, false);
         }
         if matches!(
             decision,
@@ -4471,7 +4478,7 @@ impl InboxPipeline {
                 }
             }
         }
-        crate::owner_trust::NonblockingEval::Done(decision)
+        (decision, false)
     }
 
     async fn try_verified_sender_owner(
@@ -4742,13 +4749,9 @@ impl InboxPipeline {
                 .await;
         }
 
-        let (decision, evidence_busy) = match self
+        let (decision, evidence_busy) = self
             .evaluate_post_decrypt_trust(&sender_agent_id, &sender_machine_id, origin_authenticated)
-            .await
-        {
-            crate::owner_trust::NonblockingEval::Done(decision) => (decision, false),
-            crate::owner_trust::NonblockingEval::Busy => (base_decision, true),
-        };
+            .await;
         if !evidence_busy
             && matches!(
                 decision,
@@ -4932,7 +4935,7 @@ impl InboxPipeline {
         // Enforce allowlist and decoded internal-plumbing exemption for non-typed
         // v1 payloads before claiming an `Accepted` dedupe slot.
         if typed_permit.is_none()
-            && decision != TrustDecision::Accept
+            && (evidence_busy || decision != TrustDecision::Accept)
             && !self.is_internal_plumbing(&plaintext.payload)
         {
             if evidence_busy {
@@ -5024,7 +5027,7 @@ impl InboxPipeline {
             // Only `Accept` traffic enters DM history; exempt internal plumbing
             // from non-Trusted peers never lands in `history.db` (and SSE/WS/
             // webhooks filter non-`Accept` frames on the live bus).
-            if decision == TrustDecision::Accept && self.history.is_some() {
+            if !evidence_busy && decision == TrustDecision::Accept && self.history.is_some() {
                 match inbound_dm_history_record(
                     &envelope,
                     &plaintext.payload,
@@ -5124,6 +5127,11 @@ impl InboxPipeline {
         sender_pubkey: Vec<u8>,
         ack_legacy_bus: bool,
     ) -> DurableAckDecision {
+        let decision = if evidence_busy && decision == TrustDecision::Accept {
+            TrustDecision::Unknown
+        } else {
+            decision
+        };
         let sender_agent_id = AgentId(envelope.sender_agent_id);
         let request_id = envelope.request_id;
         let dedupe = envelope.dedupe_key();
@@ -5380,7 +5388,7 @@ impl InboxPipeline {
             }
         };
 
-        if decision != TrustDecision::Accept {
+        if evidence_busy || decision != TrustDecision::Accept {
             if lookup == DurableLogicalRequestLookup::Exact {
                 // Already committed (e.g. accepted with `trust_sender = false`
                 // before restart); complete the replay cache and acknowledge
@@ -14394,7 +14402,6 @@ pub(crate) mod tests {
             2
         );
 
-        // 3rd and 4th stranger DMs drop silently PRE-DECRYPT (zero additional KEM decrypts!).
         let mut stranger_acks = watch_acks_to(&harness, &stranger).await;
         for i in 2..4u8 {
             send_payload(
@@ -14431,7 +14438,6 @@ pub(crate) mod tests {
             2
         );
 
-        // Trusted sender is completely unaffected even with global bucket at 0!
         let mut trusted_acks = watch_acks_to(&harness, &trusted).await;
         send_payload(
             &harness,
@@ -14903,7 +14909,6 @@ pub(crate) mod tests {
                 now_ms,
             )
             .expect("ingest evidence");
-        // Keep `ready` uncancelled so `ready_now() == false` -> Busy!
         let (evidence_runtime, ready) =
             crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
         harness
@@ -15012,9 +15017,6 @@ pub(crate) mod tests {
             "only the Trusted DM enters history.db; Busy plumbing must not"
         );
 
-        // 4. ShareGrant from an uncached same-owner sender during `!ready_now()` is
-        //    withheld on Busy (never dispatched as Unknown to spend stranger budget),
-        //    then dispatches as Accept once ready!
         let mut grant_payload = crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
         grant_payload.extend_from_slice(b"grant-body");
         send_payload(
@@ -15223,8 +15225,6 @@ pub(crate) mod tests {
             assert_eq!(delivered.payload, chunk);
         }
 
-        // Plain-text DM from that same non-contact authority is STILL gated post-decrypt
-        // into dm_requests.db (never delivered live).
         send_payload(
             &harness,
             &admin,
@@ -15236,5 +15236,185 @@ pub(crate) mod tests {
         .await;
         assert!(harness.receiver.try_recv().is_none());
         assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 1);
+    }
+
+    #[tokio::test]
+    async fn issue2470_trusted_demoted_between_phase_a_and_b_with_busy_evidence_withholds_v1_and_v2(
+    ) {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _discovery_cache, _devices, dm_requests, history_handle) =
+            setup_2470_harness(
+                &local_owner,
+                &sender,
+                &sender_machine,
+                Some(TrustLevel::Trusted),
+                true,
+            )
+            .await;
+
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 0.0,
+                global_per_sec: 0.0,
+                global_burst: 0.0,
+                max_senders: 4,
+            }),
+        );
+
+        let now_ms = now_unix_ms();
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            harness.recipient_agent_id,
+            harness
+                .pipeline
+                .owner_trust
+                .as_ref()
+                .expect("owner_trust")
+                .clone(),
+            Arc::clone(&harness.pipeline.revocation_set),
+        ));
+        let evidence_store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                harness._tempdir.path(),
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        let (evidence_runtime, _ready) =
+            crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        harness
+            .pipeline
+            .owner_trust
+            .as_ref()
+            .expect("owner_trust")
+            .install_evidence(&evidence_runtime);
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        let cases = [
+            (DM_PROTOCOL_V1, 0xF1u8, None),
+            (DM_PROTOCOL_DURABLE_ACK, 0xF2u8, Some(TrustLevel::Known)),
+        ];
+        for (idx, (proto, req_byte, demoted)) in cases.into_iter().enumerate() {
+            harness
+                .pipeline
+                .contacts
+                .write()
+                .await
+                .set_trust(&sender.agent_id(), TrustLevel::Trusted);
+            let mut env = craft_unsigned_payload_envelope_versioned(
+                &harness,
+                &sender,
+                sender_machine.machine_id(),
+                req_byte,
+                proto,
+                format!("demoted-during-busy-{idx}").into_bytes(),
+            );
+            sign_envelope_with_agent(&mut env, &sender);
+            let dm_payload = match &env.body {
+                DmBody::Payload(p) => p.clone(),
+                DmBody::Ack(_) => panic!("expected payload body"),
+            };
+
+            let bind_guard = harness
+                .pipeline
+                .authenticated_machine_bindings
+                .write()
+                .await;
+            let pipeline = harness.pipeline.clone();
+            let sender_machine_id = sender_machine.machine_id();
+            let sender_pubkey = sender.public_key().0.to_vec();
+            let task = tokio::spawn(async move {
+                pipeline
+                    .handle_payload(
+                        env,
+                        dm_payload,
+                        sender_machine_id,
+                        PayloadOrigin::FreshAttestation,
+                        sender_pubkey,
+                        false,
+                    )
+                    .await;
+            });
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            {
+                let mut contacts = harness.pipeline.contacts.write().await;
+                contacts.remove(&sender.agent_id());
+                if let Some(level) = demoted {
+                    contacts.set_trust(&sender.agent_id(), level);
+                }
+            }
+            drop(bind_guard);
+            task.await.expect("handle_payload join");
+
+            assert_eq!(
+                harness
+                    .pipeline
+                    .decrypt_attempts
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                (idx + 1) as u64,
+                "Phase A must have snapshotted Trusted before demotion"
+            );
+            assert!(
+                harness.receiver.try_recv().is_none(),
+                "demoted sender with Busy evidence must not reach live subscribers (proto={proto})"
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(120), acks.recv())
+                    .await
+                    .is_err(),
+                "demoted sender with Busy evidence must not receive any ACK (proto={proto})"
+            );
+            assert!(
+                harness
+                    .pipeline
+                    .cache
+                    .lookup(&crate::dm::DedupeKey::new(
+                        *sender.agent_id().as_bytes(),
+                        [req_byte; 16],
+                    ))
+                    .is_none(),
+                "withheld Busy frame must not populate dedupe cache (proto={proto})"
+            );
+        }
+
+        let mut env = craft_unsigned_payload_envelope_versioned(
+            &harness,
+            &sender,
+            sender_machine.machine_id(),
+            0xF3,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"stale-accept-clamped".to_vec(),
+        );
+        sign_envelope_with_agent(&mut env, &sender);
+        let outcome = harness
+            .pipeline
+            .handle_payload_durable_with_busy(
+                env,
+                b"stale-accept-clamped".to_vec(),
+                TrustDecision::Accept,
+                true,
+                sender_machine.machine_id(),
+                true,
+                sender.public_key().0.to_vec(),
+                false,
+            )
+            .await;
+        assert_eq!(outcome, DurableAckDecision::Withheld("evidence_busy"));
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+        assert!(history_handle
+            .as_ref()
+            .expect("history")
+            .handle()
+            .store()
+            .query(&crate::history::HistoryQuery::default())
+            .expect("query")
+            .is_empty());
     }
 }

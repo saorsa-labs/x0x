@@ -1221,7 +1221,20 @@ async fn serve_with_options_inner(
     );
     {
         let contacts_guard = contacts.read().await;
-        share_grant_store.reclassify_stranger_received(&contacts_guard);
+        let discovery_arc = agent.identity_discovery_cache();
+        let revocations_arc = agent.revocation_set();
+        let discovery_guard = discovery_arc.read().await;
+        let revocations_guard = revocations_arc.read().await;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        share_grant_store.reclassify_stranger_received(
+            &contacts_guard,
+            &discovery_guard,
+            &revocations_guard,
+            now_secs,
+        );
     }
     agent.install_share_grant_store(share_grant_store);
     agent.install_share_grant_outbox(Arc::new(
