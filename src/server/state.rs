@@ -633,6 +633,15 @@ pub struct DaemonNetworkConfig {
     /// `seed_addr`, `managed_binary`, `operator_relay`) are never affected.
     #[serde(default = "default_auto_promote_public")]
     pub auto_promote_public: bool,
+
+    /// Explicit operator opt-in to advertise relay/coordinator capability and
+    /// qualify as plausibly public without verified global reachability
+    /// (`[network] force_advertise_public`, default `false`).
+    ///
+    /// Use on manually port-forwarded hosts or operator-trusted edges without
+    /// forcing `Full` gossip participation.
+    #[serde(default)]
+    pub force_advertise_public: bool,
 }
 
 impl DaemonNetworkConfig {
@@ -697,6 +706,7 @@ impl Default for DaemonNetworkConfig {
             nat64_synthesis: true,
             keep_alive_policy: None,
             auto_promote_public: true,
+            force_advertise_public: false,
         }
     }
 }
@@ -2739,6 +2749,31 @@ abort_on_stall = true
         let cfg: super::DaemonConfig =
             toml::from_str("[network]\nauto_migrate = true\n").expect("parses");
         assert!(cfg.network.auto_promote_public);
+    }
+
+    #[test]
+    fn force_advertise_public_defaults_false_and_parses_without_ignored_keys() {
+        assert!(!super::DaemonNetworkConfig::default().force_advertise_public);
+        assert!(
+            !super::DaemonConfig::default()
+                .network
+                .force_advertise_public
+        );
+
+        let empty: super::DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert!(!empty.network.force_advertise_public);
+
+        let partial: super::DaemonConfig =
+            toml::from_str("[network]\nauto_migrate = true\n").expect("partial parses");
+        assert!(!partial.network.force_advertise_public);
+
+        let (opted_in, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nforce_advertise_public = true\n",
+        )
+        .expect("opt-in config parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert!(opted_in.network.force_advertise_public);
+        assert!(opted_in.network.validate().is_ok());
     }
 
     #[test]
