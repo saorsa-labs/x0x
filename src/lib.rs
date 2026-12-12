@@ -10210,6 +10210,14 @@ impl Agent {
             .map(|rt| rt.pubsub().participation_snapshot())
     }
 
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn gossip_refused_topic_stats(&self) -> Option<gossip::RefusedTopicStats> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().refused_topic_stats())
+    }
+
     /// #1964: `Some` while the Leaf hard egress budget has stayed exceeded
     /// for [`gossip::SUSTAINED_EGRESS_EXCEED_SECS`]; `None` without a gossip
     /// runtime or while the budget holds.
