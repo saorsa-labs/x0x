@@ -1092,6 +1092,545 @@ class TestRunnerResilienceAndDefaults(unittest.TestCase):
             self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
 
 
+class TestKvStoreHardeningAndEvidence(unittest.TestCase):
+    def _make_runner(self, tmp: Path, scenario: str = "r0b") -> object:
+        fake_bin = tmp / "x0xd"
+        fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        args = MOD.build_arg_parser().parse_args(
+            [scenario, "--binary", str(fake_bin), "--out", str(tmp / "out")]
+        )
+        args.scenario = scenario
+        return MOD.ResilienceSoakRunner(args)
+
+    @staticmethod
+    def _make_node(name: str, agent_id: str, api_fn: object, *, offline: bool = False) -> object:
+        node = mock.MagicMock()
+        node.name = name
+        node.agent_id = agent_id
+        node.offline = offline
+        node.api_req_raw.side_effect = api_fn
+        return node
+
+    def test_setup_dual_kv_stores_asserts_2xx_on_create_and_join(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(Path(tmp), "r0b")
+            ok_api = lambda method, path, body=None, timeout=15.0: (
+                (201, {"ok": True}) if path == "/stores" else (200, {"ok": True})
+            )
+            sw = self._make_node("seed_w", "ag_w", ok_api)
+            se = self._make_node("seed_e", "ag_e", ok_api)
+            pa = self._make_node("prc_a", "ag_a", ok_api)
+            sids = runner._setup_dual_kv_stores(sw, se, [sw, se, pa])
+            self.assertEqual(sids, ["x0x.resilience.r0b.kv.west", "x0x.resilience.r0b.kv.east"])
+
+            bad_create = lambda method, path, body=None, timeout=15.0: (500, {"error": "create_fail"})
+            sw_bad = self._make_node("seed_w", "ag_w", bad_create)
+            with self.assertRaises(MOD.InfraError) as ctx:
+                runner._setup_dual_kv_stores(sw_bad, se, [sw_bad, se, pa])
+            self.assertIn("http=500", str(ctx.exception))
+            self.assertIn("create store", str(ctx.exception))
+
+            bad_join = lambda method, path, body=None, timeout=15.0: (
+                (503, {"error": "join_fail"}) if path.endswith("/join") else (200, {"ok": True})
+            )
+            pa_bad = self._make_node("prc_a", "ag_a", bad_join)
+            with self.assertRaises(MOD.InfraError) as ctx2:
+                runner._setup_dual_kv_stores(sw, se, [sw, se, pa_bad])
+            self.assertIn("http=503", str(ctx2.exception))
+            self.assertIn("join store", str(ctx2.exception))
+
+    def test_r4_and_r6_put_500_raises_infra_error_not_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(Path(tmp), "r0b")
+            store_ids = ["x0x.resilience.r0b.kv.west", "x0x.resilience.r0b.kv.east"]
+
+            def west_api(method: str, path: str, body: object = None, timeout: float = 15.0) -> tuple[int, dict[str, object]]:
+                if method == "PUT":
+                    return (500, {"error": "put_boom"})
+                return (200, {"keys": []})
+
+            def east_api(method: str, path: str, body: object = None, timeout: float = 15.0) -> tuple[int, dict[str, object]]:
+                return (200, {"ok": True})
+
+            sw = self._make_node("seed_w", "ag_w", west_api)
+            se = self._make_node("seed_e", "ag_e", east_api)
+            lab = mock.MagicMock()
+
+            with self.assertRaises(MOD.InfraError) as ctx:
+                runner._run_r4_partition_cycle(
+                    lab,
+                    1,
+                    cut_s=0.0,
+                    heal_s=0.0,
+                    seed_w=sw,
+                    seed_e=se,
+                    all_nodes=[sw, se],
+                    store_ids=store_ids,
+                    kv_seq=0,
+                )
+            self.assertIn("http=500", str(ctx.exception))
+            self.assertIn("k_w_1", str(ctx.exception))
+
+            events = [
+                json.loads(line)
+                for line in runner.events_jsonl.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertFalse(
+                any(ev.get("event") == "partition_converge" for ev in events),
+                "PUT 500 must raise InfraError instead of recording a partition_converge timeout",
+            )
+
+            # R6 batch write helper also raises InfraError on PUT 500.
+            with self.assertRaises(MOD.InfraError) as ctx_r6:
+                runner._write_partition_kv_batch(
+                    sw,
+                    se,
+                    ["x0x.resilience.r6.kv.west", "x0x.resilience.r6.kv.east"],
+                    count=5,
+                    kv_seq=0,
+                    west_prefix="r6w_",
+                    east_prefix="r6e_",
+                    value_prefix="c01_partition",
+                )
+            self.assertIn("http=500", str(ctx_r6.exception))
+            self.assertIn("r6w_1", str(ctx_r6.exception))
+
+    def test_partition_timeout_event_contains_per_node_counts_hashes_and_missing_prefixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self._make_runner(Path(tmp), "r0b")
+            west_sid = "x0x.resilience.r0b.kv.west"
+            east_sid = "x0x.resilience.r0b.kv.east"
+            store_ids = [west_sid, east_sid]
+            west_keys = [{"key": f"k_w_{i}", "content_hash": f"hw_{i}"} for i in range(1, 11)]
+            east_keys = [{"key": f"k_e_{i}", "content_hash": f"he_{i}"} for i in range(1, 11)]
+
+            def make_split_api(side: str) -> object:
+                def _api(method: str, path: str, body: object = None, timeout: float = 15.0) -> tuple[int, dict[str, object]]:
+                    if method == "PUT":
+                        return (200, {"ok": True})
+                    if method == "GET" and path.endswith("/keys"):
+                        if "kv.west" in path:
+                            return (200, {"keys": west_keys if side == "west" else []})
+                        if "kv.east" in path:
+                            return (200, {"keys": east_keys if side == "east" else []})
+                    return (200, {"ok": True})
+
+                return _api
+
+            sw = self._make_node("seed_w", "ag_w", make_split_api("west"))
+            pa = self._make_node("prc_a", "ag_a", make_split_api("west"))
+            se = self._make_node("seed_e", "ag_e", make_split_api("east"))
+            lab = mock.MagicMock()
+
+            with mock.patch.object(runner, "_wait_kv_convergence", return_value=(False, 150.4)):
+                conv_ok, conv_s, kv_seq = runner._run_r4_partition_cycle(
+                    lab,
+                    1,
+                    cut_s=0.0,
+                    heal_s=0.0,
+                    seed_w=sw,
+                    seed_e=se,
+                    all_nodes=[sw, pa, se],
+                    store_ids=store_ids,
+                    kv_seq=0,
+                )
+
+            self.assertFalse(conv_ok)
+            self.assertEqual(conv_s, 150.4)
+            self.assertEqual(kv_seq, 10)
+
+            events = [
+                json.loads(line)
+                for line in runner.events_jsonl.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            conv_events = [ev for ev in events if ev.get("event") == "partition_converge"]
+            self.assertEqual(len(conv_events), 1)
+            ev = conv_events[0]
+            self.assertEqual(ev["outcome"], "timeout")
+            detail = ev["detail"]
+            self.assertEqual(detail["secs"], 150.4)
+            self.assertEqual(detail["expected_keys"], 20)
+            self.assertEqual(detail["expected_per_prefix"], {"k_w_": 10, "k_e_": 10})
+
+            nodes = detail["nodes"]
+            self.assertEqual(nodes["seed_w"]["stores"][west_sid]["key_count"], 10)
+            self.assertEqual(nodes["seed_w"]["stores"][east_sid]["key_count"], 0)
+            self.assertEqual(len(nodes["seed_w"]["stores"][west_sid]["hash"]), 64)
+            self.assertEqual(nodes["seed_w"]["prefix_counts"], {"k_w_": 10, "k_e_": 0})
+            self.assertEqual(nodes["seed_w"]["missing_prefixes"], {"k_w_": 0, "k_e_": 10})
+
+            self.assertEqual(nodes["seed_e"]["stores"][west_sid]["key_count"], 0)
+            self.assertEqual(nodes["seed_e"]["stores"][east_sid]["key_count"], 10)
+            self.assertEqual(nodes["seed_e"]["prefix_counts"], {"k_w_": 0, "k_e_": 10})
+            self.assertEqual(nodes["seed_e"]["missing_prefixes"], {"k_w_": 10, "k_e_": 0})
+
+            self.assertEqual(
+                nodes["seed_w"]["stores"][west_sid]["hash"],
+                nodes["prc_a"]["stores"][west_sid]["hash"],
+            )
+            self.assertNotEqual(
+                nodes["seed_w"]["stores"][west_sid]["hash"],
+                nodes["seed_e"]["stores"][west_sid]["hash"],
+            )
+
+            # R6 evidence helper handles r6w_/r6e_, offline nodes, and non-200 GET /keys.
+            r6_w = "x0x.resilience.r6.kv.west"
+            r6_e = "x0x.resilience.r6.kv.east"
+            n_err = self._make_node("comm1", "ag_c1", lambda *a, **kw: (503, {"error": "busy"}))
+            n_off = self._make_node("prc_off", "ag_off", lambda *a, **kw: (200, {}), offline=True)
+            n_r6 = self._make_node(
+                "seed_w",
+                "ag_w",
+                lambda m, p, b=None, timeout=15.0: (
+                    (200, {"keys": [{"key": "r6w_1", "content_hash": "h1"}]})
+                    if "kv.west" in p
+                    else (200, {"keys": []})
+                ),
+            )
+            r6_detail = runner._collect_kv_timeout_detail(
+                [n_r6, n_err, n_off],
+                [r6_w, r6_e],
+                expected_prefix_counts={"r6w_": 5, "r6e_": 5},
+            )
+            self.assertEqual(r6_detail["nodes"]["seed_w"]["prefix_counts"], {"r6w_": 1, "r6e_": 0})
+            self.assertEqual(r6_detail["nodes"]["seed_w"]["missing_prefixes"], {"r6w_": 4, "r6e_": 5})
+            self.assertEqual(r6_detail["nodes"]["comm1"]["stores"][r6_w]["http_code"], 503)
+            self.assertIsNone(r6_detail["nodes"]["comm1"]["stores"][r6_w]["key_count"])
+            self.assertEqual(r6_detail["nodes"]["prc_off"], {"offline": True})
+
+    def test_plain_signed_store_note_in_summary_and_result_md_keeps_gate_status_unchanged(self) -> None:
+        note = MOD.PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
+        self.assertEqual(
+            note,
+            "known gap: plain signed stores have no post-bootstrap anti-entropy (saorsa-labs/x0x#2502)",
+        )
+
+        # R0b failing R4 stays FAIL, with note present in check and RESULT.md.
+        r0b_fail_metrics = {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "r1_dm_pct": 100.0,
+            "r4_conv_p95_s": None,
+            "r5a_dm_pct": 99.0,
+        }
+        r0b_checks, r0b_overall = MOD.evaluate_gates("r0b", r0b_fail_metrics)
+        self.assertEqual(r0b_overall, "FAIL")
+        r0b_cal = {c["id"]: c for c in r0b_checks}["r0b_calibration_complete"]
+        self.assertEqual(r0b_cal["status"], "FAIL")
+        self.assertEqual(r0b_cal["note"], note)
+        self.assertIn(note, r0b_cal["observed"])
+
+        # R6 failing partition convergence stays FAIL, with note present in check and RESULT.md.
+        r6_fail_metrics = TestGateEvaluation()._r6_passing_metrics()
+        r6_fail_metrics.update({"partition_converged": 0, "partition_total": 6, "partition_conv_p95_s": None})
+        r6_checks, r6_overall = MOD.evaluate_gates("r6", r6_fail_metrics)
+        self.assertEqual(r6_overall, "FAIL")
+        r6_part = {c["id"]: c for c in r6_checks}["partition_convergence"]
+        self.assertEqual(r6_part["status"], "FAIL")
+        self.assertEqual(r6_part["note"], note)
+        self.assertIn(note, r6_part["observed"])
+
+        md = MOD.render_result_md(
+            {
+                "scenario": "r6",
+                "overall": r6_overall,
+                "start_utc": "2026-12-12T00:00:00Z",
+                "end_utc": "2026-12-12T13:00:00Z",
+                "wall_clock_s": 46800.0,
+                "ant_quic_version": "0.37.3",
+                "ant_quic_source": "cargo_lock",
+                "duration_scale": 1.0,
+                "baseline_path": None,
+                "default_allowlist_enabled": True,
+                "partition_convergence_note": note,
+                "checks": r6_checks,
+            }
+        )
+        self.assertIn("## Partition Convergence Note", md)
+        self.assertIn(note, md)
+
+        # R6 passing metrics still PASS with the note attached.
+        r6_pass_checks, r6_pass_overall = MOD.evaluate_gates("r6", TestGateEvaluation()._r6_passing_metrics())
+        self.assertEqual(r6_pass_overall, "PASS")
+        self.assertEqual({c["id"]: c for c in r6_pass_checks}["partition_convergence"]["note"], note)
+
+    def _run_r6_partition_fault_case(
+        self,
+        *,
+        fail_side: str,
+        fail_key: str,
+        fail_resp: tuple[int, dict[str, object]],
+        setup_create_500: bool = False,
+    ) -> dict[str, object]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            args = MOD.build_arg_parser().parse_args(
+                ["r6", "--binary", str(fake_bin), "--out", str(root / "out"), "--nodes", "6", "--cycles", "2"]
+            )
+            args.scenario = "r6"
+            runner = MOD.ResilienceSoakRunner(args)
+            runner.schedule["windows"] = [
+                {
+                    "index": 0,
+                    "name": "c01_partition",
+                    "kind": "r6_partition",
+                    "cycle": 1,
+                    "start_s": 0.0,
+                    "end_s": 0.0,
+                    "duration_s": 0.0,
+                    "params": {"cut_mode": "symmetric", "cut_s": 0.0, "heal_s": 0.0},
+                },
+                {
+                    "index": 1,
+                    "name": "c02_partition",
+                    "kind": "r6_partition",
+                    "cycle": 2,
+                    "start_s": 0.0,
+                    "end_s": 0.0,
+                    "duration_s": 0.0,
+                    "params": {"cut_mode": "symmetric", "cut_s": 0.0, "heal_s": 0.0},
+                },
+                {
+                    "index": 2,
+                    "name": "c02_quiet_tail",
+                    "kind": "r6_quiet_tail",
+                    "cycle": 2,
+                    "start_s": 0.0,
+                    "end_s": 0.0,
+                    "duration_s": 0.0,
+                    "params": {"clean_smaps_sampling": True},
+                },
+            ]
+
+            stores: dict[str, dict[str, str]] = {
+                "x0x.resilience.r6.kv.west": {},
+                "x0x.resilience.r6.kv.east": {},
+            }
+            policy_calls: list[dict[str, object]] = []
+            conv_calls: list[int] = []
+            fault_fired = {"done": False}
+
+            class FakeLab:
+                def __init__(self, *_a: object, **_kw: object) -> None:
+                    self.namespaces: list[str] = []
+                    self.wan_core_namespaces: set[str] = set()
+                    self.daemons: dict[str, object] = {}
+
+                def __enter__(self) -> "FakeLab":
+                    return self
+
+                def __exit__(self, *_a: object) -> None:
+                    return None
+
+                def build_two_segment_wan(self, mtu: int = 1500) -> dict[str, str]:
+                    return {"wan_west": "wan_w", "wan_bridge": "wan_br", "wan_east": "wan_e"}
+
+                def add_wan_host(
+                    self, _w: str, name: str, octet: int, enable_v6: bool = False, **_kw: object
+                ) -> tuple[str, str, str | None]:
+                    ns = f"ns_{name}"
+                    self.namespaces.append(ns)
+                    return ns, f"198.52.10.{octet}", ("3fff:100::10" if enable_v6 else None)
+
+                def set_netem_impaired(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_mtu(self, *_a: object, **_kw: object) -> None:
+                    return None
+
+                def set_bridge_policy(self, **kw: object) -> None:
+                    policy_calls.append(dict(kw))
+
+                def start_resilience_daemon(
+                    self, name: str, role: str, ns: str, *, segment: str = "west", sentinel: bool = False, **_kw: object
+                ) -> object:
+                    def api_fn(
+                        method: str, path: str, body: dict[str, object] | None = None, timeout: float = 15.0
+                    ) -> tuple[int, dict[str, object]]:
+                        if method == "POST" and path == "/stores":
+                            if setup_create_500 and name == "seed_w":
+                                return (500, {"error": "create_store_fail"})
+                            return (201, {"ok": True})
+                        if method == "POST" and path.endswith("/join"):
+                            return (200, {"ok": True})
+                        if method == "PUT" and path.startswith("/stores/"):
+                            parts = path.split("/")
+                            sid = MOD.urllib.parse.unquote(parts[2])
+                            key = parts[3]
+                            if not fault_fired["done"] and name == fail_side and key == fail_key:
+                                fault_fired["done"] = True
+                                return fail_resp
+                            val = str((body or {}).get("value", ""))
+                            stores[sid][key] = val
+                            return (200, {"ok": True})
+                        if method == "GET" and path.startswith("/direct/receipts/"):
+                            return (200, {"status": "delivered"})
+                        return (200, {"ok": True})
+
+                    node = TestKvStoreHardeningAndEvidence._make_node(name, f"ag_{name}", api_fn)
+                    node.role = role
+                    node.ns = ns
+                    node.segment = segment
+                    node.sentinel = sentinel
+                    self.daemons[name] = node
+                    return node
+
+            def fake_wait_conv(
+                nodes: list[object], store_ids: list[str], *, min_keys: int, timeout_s: float = 60.0
+            ) -> tuple[bool, float]:
+                conv_calls.append(min_keys)
+                total = sum(len(stores[sid]) for sid in store_ids)
+                return (total >= min_keys), 1.25
+
+            with (
+                mock.patch.object(MOD, "ResilienceNetnsLab", FakeLab),
+                mock.patch.object(MOD, "verify_lab_isolation"),
+                mock.patch.object(runner, "sample_telemetry"),
+                mock.patch.object(runner, "_wait_kv_convergence", side_effect=fake_wait_conv),
+            ):
+                if setup_create_500:
+                    rc = runner.run()
+                    summary = json.loads((root / "out" / "summary.json").read_text(encoding="utf-8"))
+                else:
+                    runner._run_r6()
+                    rc = 0
+                    summary = None
+
+            events = [
+                json.loads(line)
+                for line in runner.events_jsonl.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            return {
+                "rc": rc,
+                "summary": summary,
+                "metrics": dict(runner.metrics),
+                "events": events,
+                "policy_calls": policy_calls,
+                "conv_calls": conv_calls,
+                "west_keys": sorted(stores["x0x.resilience.r6.kv.west"].keys()),
+                "east_keys": sorted(stores["x0x.resilience.r6.kv.east"].keys()),
+            }
+
+    def test_r6_partition_put_500_records_infra_error_heals_and_continues(self) -> None:
+        res = self._run_r6_partition_fault_case(
+            fail_side="seed_w",
+            fail_key="r6w_3",
+            fail_resp=(500, {"error": "put_boom Authorization: Bearer super-secret-tok"}),
+        )
+        events = res["events"]
+        assert isinstance(events, list)
+
+        kv_err_events = [ev for ev in events if ev.get("event") == "partition_kv_write"]
+        self.assertEqual(len(kv_err_events), 1)
+        self.assertEqual(kv_err_events[0]["phase"], "c01_partition")
+        self.assertEqual(kv_err_events[0]["outcome"], "INFRA_ERROR")
+        detail = kv_err_events[0]["detail"]
+        self.assertIn("http=500", detail["error"])
+        self.assertIn("Authorization: Bearer <REDACTED>", detail["error"])
+        self.assertNotIn("super-secret-tok", detail["error"])
+        self.assertEqual(detail["written_pairs"], 2)
+        self.assertEqual(detail["kv_seq"], 2)
+
+        part_results = [ev for ev in events if ev.get("event") == "partition_result"]
+        self.assertEqual([(ev["phase"], ev["outcome"]) for ev in part_results], [
+            ("c01_partition", "INFRA_ERROR"),
+            ("c02_partition", "ok"),
+        ])
+
+        self.assertEqual(
+            res["policy_calls"],
+            [
+                {"partition": "symmetric"},
+                {"partition": "none"},
+                {"partition": "symmetric"},
+                {"partition": "none"},
+            ],
+        )
+        # Convergence wait skipped for c01_partition, called once for c02_partition with (2 + 5) * 2 = 14.
+        self.assertEqual(res["conv_calls"], [14])
+        self.assertEqual(res["west_keys"], [f"r6w_{i}" for i in range(1, 8)])
+        self.assertEqual(res["east_keys"], [f"r6e_{i}" for i in range(1, 8)])
+
+        started = [ev["phase"] for ev in events if ev.get("event") == "window_start"]
+        self.assertEqual(started, ["c01_partition", "c02_partition", "c02_quiet_tail"])
+        metrics = res["metrics"]
+        assert isinstance(metrics, dict)
+        self.assertEqual(metrics["partition_total"], 2)
+        self.assertEqual(metrics["partition_converged"], 1)
+
+    def test_r6_partition_put_timeout_code_0_resyncs_kv_seq_heals_and_continues(self) -> None:
+        # Pair 1 succeeds; pair 2 west succeeds then east times out (http=0).
+        res = self._run_r6_partition_fault_case(
+            fail_side="seed_e",
+            fail_key="r6e_2",
+            fail_resp=(0, {"ok": False, "timeout": True, "error": "subprocess_timeout"}),
+        )
+        events = res["events"]
+        assert isinstance(events, list)
+
+        kv_err_events = [ev for ev in events if ev.get("event") == "partition_kv_write"]
+        self.assertEqual(len(kv_err_events), 1)
+        self.assertEqual(kv_err_events[0]["phase"], "c01_partition")
+        self.assertEqual(kv_err_events[0]["outcome"], "INFRA_ERROR")
+        detail = kv_err_events[0]["detail"]
+        self.assertIn("http=0", detail["error"])
+        self.assertEqual(detail["written_pairs"], 1)
+        self.assertEqual(detail["kv_seq"], 1)
+
+        part_results = [ev for ev in events if ev.get("event") == "partition_result"]
+        self.assertEqual([(ev["phase"], ev["outcome"]) for ev in part_results], [
+            ("c01_partition", "INFRA_ERROR"),
+            ("c02_partition", "ok"),
+        ])
+
+        self.assertEqual(
+            res["policy_calls"],
+            [
+                {"partition": "symmetric"},
+                {"partition": "none"},
+                {"partition": "symmetric"},
+                {"partition": "none"},
+            ],
+        )
+        # c02_partition starts at seq 2 (overwriting r6w_2 and creating r6e_2) through 6 -> 12 total keys.
+        self.assertEqual(res["conv_calls"], [12])
+        self.assertEqual(res["west_keys"], [f"r6w_{i}" for i in range(1, 7)])
+        self.assertEqual(res["east_keys"], [f"r6e_{i}" for i in range(1, 7)])
+
+        started = [ev["phase"] for ev in events if ev.get("event") == "window_start"]
+        self.assertEqual(started, ["c01_partition", "c02_partition", "c02_quiet_tail"])
+        metrics = res["metrics"]
+        assert isinstance(metrics, dict)
+        self.assertEqual(metrics["partition_total"], 2)
+        self.assertEqual(metrics["partition_converged"], 1)
+
+    def test_r6_setup_dual_kv_stores_failure_still_aborts(self) -> None:
+        res = self._run_r6_partition_fault_case(
+            fail_side="seed_w",
+            fail_key="r6w_1",
+            fail_resp=(200, {"ok": True}),
+            setup_create_500=True,
+        )
+        self.assertEqual(res["rc"], 2)
+        summary = res["summary"]
+        assert isinstance(summary, dict)
+        self.assertEqual(summary["overall"], "INFRA_ERROR")
+        events = res["events"]
+        assert isinstance(events, list)
+        self.assertEqual([ev for ev in events if ev.get("event") == "window_start"], [])
+
+
 class TestDryRunEndToEnd(unittest.TestCase):
     def test_dry_run_subprocess_all_scenarios(self) -> None:
         for args, expected_scenario in (
