@@ -411,7 +411,188 @@ class BandwidthBaselineHarnessValidationTests(unittest.TestCase):
                     log_level="warn",
                     auto_promote_interval_secs=2,
                 )
-                self.assertIn("--no-hard-coded-bootstrap", daemon.start_argv())
+                argv = daemon.start_argv()
+                self.assertIn("--no-hard-coded-bootstrap", argv)
+                self.assertIn("--skip-update-check", argv)
+                self.assertIn("--no-port-mapping", argv)
+
+    def test_build_cluster_accepts_zero_auto_promote_and_writes_isolated_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daemons = harness.build_cluster(
+                total_nodes=5,
+                seed_count=2,
+                auto_promote_count=0,
+                root_dir=Path(tmp),
+                binary=Path("/bin/true"),
+                log_level="warn",
+                auto_promote_interval_secs=30,
+            )
+            self.assertEqual(len(daemons), 5)
+            roles = [d.role for d in daemons]
+            self.assertEqual(roles.count("seed_full"), 2)
+            self.assertEqual(roles.count("auto_promote"), 0)
+            self.assertEqual(roles.count("leaf"), 3)
+            for daemon in daemons:
+                cfg = daemon.config_path.read_text(encoding="utf-8")
+                self.assertIn("mdns_enabled = false\n", cfg)
+                self.assertIn("port_mapping_enabled = false\n", cfg)
+                self.assertIn("[update]\nenabled = false\n", cfg)
+                self.assertLess(cfg.index("mdns_enabled = false"), cfg.index("[gossip]"))
+                self.assertLess(
+                    cfg.index("port_mapping_enabled = false"), cfg.index("[gossip]")
+                )
+
+            with self.assertRaises(ValueError):
+                harness.build_cluster(
+                    total_nodes=5,
+                    seed_count=2,
+                    auto_promote_count=-1,
+                    root_dir=Path(tmp),
+                    binary=Path("/bin/true"),
+                    log_level="warn",
+                    auto_promote_interval_secs=30,
+                )
+
+    def test_parse_args_r0a_cli_surface(self) -> None:
+        args = harness.parse_args(
+            [
+                "--nodes",
+                "20",
+                "--seeds",
+                "2",
+                "--auto-promote",
+                "0",
+                "--warmup-secs",
+                "600",
+                "--window-secs",
+                "1800",
+                "--sample-interval-secs",
+                "300",
+                "--binary",
+                "/tmp/x0xd",
+                "--out",
+                "/tmp/a0-baseline-0621.json",
+            ]
+        )
+        self.assertEqual(args.nodes, 20)
+        self.assertEqual(args.seeds, 2)
+        self.assertEqual(args.auto_promote, 0)
+        self.assertEqual(args.warmup_secs, 600.0)
+        self.assertEqual(args.window_secs, 1800.0)
+        self.assertEqual(args.sample_interval_secs, 300.0)
+        self.assertEqual(args.binary, Path("/tmp/x0xd"))
+        self.assertEqual(args.out, Path("/tmp/a0-baseline-0621.json"))
+
+    def test_validate_auto_promote_zero_tolerates_missing_v062_d5_fields(self) -> None:
+        leaf_summary_absent = _canned_node_summary(
+            mode="leaf", reason="default_leaf", auto_promoted=False
+        )
+        leaf_summary_absent["participation"] = {
+            "mode_start": "leaf",
+            "mode_end": "leaf",
+            "reason_start": None,
+            "reason_end": None,
+            "auto_promoted_start": None,
+            "auto_promoted_end": None,
+        }
+        leaf_summary_omitted = _canned_node_summary(
+            mode="leaf", reason="default_leaf", auto_promoted=False
+        )
+        leaf_summary_omitted["participation"] = {"mode_start": "leaf", "mode_end": "leaf"}
+        seed_summary = _canned_node_summary(
+            mode="full", reason="operator_relay", auto_promoted=False
+        )
+        seed_summary["participation"] = {"mode_start": "full", "mode_end": "full"}
+
+        report = {
+            "schema_version": 1,
+            "harness": "a0_idle_bandwidth_baseline",
+            "config": {"nodes": 3, "seeds": 1, "auto_promote": 0, "leaf": 2},
+            "nodes": {
+                "seed-0": {
+                    "role": "seed_full",
+                    "version": "0.62.1",
+                    "summary": seed_summary,
+                },
+                "leaf-0": {
+                    "role": "leaf",
+                    "version": "0.62.1",
+                    "summary": leaf_summary_absent,
+                },
+                "leaf-1": {
+                    "role": "leaf",
+                    "version": "0.62.1",
+                    "summary": leaf_summary_omitted,
+                },
+            },
+        }
+        self.assertEqual(harness.validate_harness_report(report), [])
+
+        bad_mode = copy.deepcopy(report)
+        bad_mode["nodes"]["leaf-0"]["summary"]["participation"]["mode_end"] = "full"
+        errors = harness.validate_harness_report(bad_mode)
+        self.assertTrue(any("leaf-0" in err for err in errors), errors)
+
+        bad_promoted = copy.deepcopy(report)
+        bad_promoted["nodes"]["leaf-1"]["summary"]["participation"][
+            "auto_promoted_end"
+        ] = True
+        errors = harness.validate_harness_report(bad_promoted)
+        self.assertTrue(any("leaf-1" in err for err in errors), errors)
+
+        bad_reason = copy.deepcopy(report)
+        bad_reason["nodes"]["leaf-0"]["summary"]["participation"]["reason_end"] = (
+            "auto_promoted_relay"
+        )
+        errors = harness.validate_harness_report(bad_reason)
+        self.assertTrue(any("leaf-0" in err for err in errors), errors)
+
+        strict_errors = harness.validate_harness_report(
+            report, require_auto_promote=True
+        )
+        self.assertTrue(
+            any("missing required role in report: auto_promote" in err for err in strict_errors),
+            strict_errors,
+        )
+
+    def test_validate_strict_main_rejects_missing_leaf_d5_fields(self) -> None:
+        report = _canned_valid_report()
+        report["config"] = {"nodes": 4, "seeds": 1, "auto_promote": 1, "leaf": 2}
+        report["nodes"]["leaf-0"]["version"] = "0.63.0"
+        report["nodes"]["leaf-0"]["summary"]["participation"] = {
+            "mode_start": "leaf",
+            "mode_end": "leaf",
+        }
+        errors = harness.validate_harness_report(report)
+        self.assertTrue(any("leaf-0" in err for err in errors), errors)
+
+    def test_validate_auto_promote_zero_still_strict_for_063_leaf(self) -> None:
+        report = _canned_valid_report()
+        report["config"] = {"nodes": 3, "seeds": 1, "auto_promote": 0, "leaf": 2}
+        report["nodes"].pop("autopromote-0")
+        report["nodes"]["seed-0"]["version"] = "0.63.1"
+        report["nodes"]["leaf-0"]["version"] = "0.63.1"
+        report["nodes"]["leaf-1"]["version"] = "0.63.1"
+        report["nodes"]["leaf-0"]["summary"]["participation"] = {
+            "mode_start": "leaf",
+            "mode_end": "leaf",
+        }
+        errors = harness.validate_harness_report(report, require_auto_promote=False)
+        self.assertTrue(any("leaf-0" in err for err in errors), errors)
+
+    def test_wait_for_promotion_skips_when_not_required(self) -> None:
+        class _NeverPolledDaemon:
+            name = "leaf-0"
+            role = "leaf"
+
+            def sample(self) -> dict:
+                raise AssertionError("sample() should not be called when require_auto_promote=False")
+
+        harness.wait_for_mesh_and_promotion(
+            [_NeverPolledDaemon()],
+            0.0,
+            require_auto_promote=False,
+        )
 
 
 if __name__ == "__main__":

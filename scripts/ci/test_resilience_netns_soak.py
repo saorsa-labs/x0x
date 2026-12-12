@@ -1,0 +1,1122 @@
+#!/usr/bin/env python3
+"""Offline unit tests for scripts/ci/resilience-netns-soak.py (no root, no daemons)."""
+
+from __future__ import annotations
+
+import fcntl
+import gzip
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPT_PATH = Path(__file__).resolve().parent / "resilience-netns-soak.py"
+SPEC = importlib.util.spec_from_file_location("resilience_netns_soak", SCRIPT_PATH)
+assert SPEC is not None and SPEC.loader is not None
+MOD = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = MOD
+SPEC.loader.exec_module(MOD)
+
+
+class TestSchedules(unittest.TestCase):
+    def test_r0b_schedule_and_duration_scale(self) -> None:
+        full = MOD.build_schedule("r0b", duration_scale=1.0)
+        self.assertEqual(full["total_duration_s"], 2700.0)
+        self.assertEqual([w["kind"] for w in full["windows"]], ["r1_lite", "r4_partition", "r4_partition", "r5a_netem"])
+        self.assertEqual(full["windows"][3]["params"]["delay_ms"], 80)
+        self.assertEqual(full["windows"][3]["params"]["loss_pct"], 2.0)
+        self.assertEqual(full["windows"][3]["params"]["reorder_pct"], 5.0)
+
+        scaled = MOD.build_schedule("r0b", duration_scale=0.05)
+        self.assertAlmostEqual(scaled["total_duration_s"], 135.0, places=3)
+        self.assertAlmostEqual(scaled["windows"][0]["duration_s"], 45.0, places=3)
+        self.assertAlmostEqual(scaled["windows"][1]["params"]["cut_s"], 15.0, places=3)
+
+    def test_r2_schedule_counts_and_stage4_gating(self) -> None:
+        sched = MOD.build_schedule("r2", duration_scale=1.0, ant_quic_version="0.37.3")
+        self.assertEqual(sched["total_duration_s"], 7200.0)
+        ca = [w for w in sched["windows"] if w["kind"] == "r2_cycle_a"]
+        cb = [w for w in sched["windows"] if w["kind"] == "r2_cycle_b"]
+        cc = [w for w in sched["windows"] if w["kind"] == "r2_cycle_c"]
+        self.assertEqual(len(ca), 12)
+        self.assertEqual(len(cb), 6)
+        self.assertEqual(len(cc), 6)
+        self.assertFalse(sched["stage4_remigration_supported"])
+        self.assertIn("ant-quic < 0.37.4", sched["stage4_skip_reason"])
+        self.assertTrue(all(w["params"]["stage4_enabled"] is False for w in ca))
+        fault_modes = [w["params"]["fault_mode"] for w in cb]
+        self.assertEqual(fault_modes.count("sigkill"), 3)
+        self.assertEqual(fault_modes.count("nft_blackhole"), 3)
+
+        sched_374 = MOD.build_schedule("r2", duration_scale=0.1, ant_quic_version="0.37.4")
+        self.assertTrue(sched_374["stage4_remigration_supported"])
+        self.assertIsNone(sched_374["stage4_skip_reason"])
+        self.assertAlmostEqual(sched_374["total_duration_s"], 720.0, places=3)
+
+    def test_r6_schedule_warmup_cycles_and_asymmetric_every_3rd(self) -> None:
+        sched = MOD.build_schedule("r6", duration_scale=1.0, warmup_secs=3600, cycles=6, nodes=16, ant_quic_version="0.37.3")
+        self.assertEqual(sched["warmup_secs"], 3600.0)
+        self.assertEqual(sched["nodes"], 16)
+        self.assertEqual(sched["total_duration_s"], 3600.0 + 6 * 7200.0)
+        self.assertEqual(sched["windows"][0]["kind"], "r6_warmup")
+
+        part_wins = [w for w in sched["windows"] if w["kind"] == "r6_partition"]
+        self.assertEqual(len(part_wins), 6)
+        modes = [(w["cycle"], w["params"]["cut_mode"]) for w in part_wins]
+        self.assertEqual(
+            modes,
+            [
+                (1, "symmetric"),
+                (2, "symmetric"),
+                (3, "asymmetric_w2e"),
+                (4, "symmetric"),
+                (5, "symmetric"),
+                (6, "asymmetric_w2e"),
+            ],
+        )
+        pmtu_wins = [w for w in sched["windows"] if w["kind"] == "r6_impaired_pmtu"]
+        self.assertEqual(len(pmtu_wins), 6)
+        self.assertTrue(all(w["params"]["bridge_mtu"] == 1280 and w["params"]["drop_pmtu_icmp"] for w in pmtu_wins))
+        churn_wins = [w for w in sched["windows"] if w["kind"] == "r6_rolling_churn"]
+        self.assertEqual(len(churn_wins), 6)
+        self.assertTrue(all(w["params"]["leaf_churn_interval_s"] == 600.0 for w in churn_wins))
+
+        # 9-cycle check + duration-scale compression
+        sched9 = MOD.build_schedule("r6", duration_scale=0.05, warmup_secs=3600, cycles=9, nodes=10)
+        self.assertEqual(sched9["nodes"], 10)
+        asym_cycles = [w["cycle"] for w in sched9["windows"] if w["kind"] == "r6_partition" and w["params"]["cut_mode"] == "asymmetric_w2e"]
+        self.assertEqual(asym_cycles, [3, 6, 9])
+        self.assertAlmostEqual(sched9["warmup_secs"], 180.0, places=3)
+
+    def test_plan_rolling_churn_spreads_one_leaf_every_10_min(self) -> None:
+        plan_c1 = MOD.plan_rolling_churn_offsets(1500.0, 4, interval_s=600.0, start_leaf_idx=0)
+        self.assertEqual(plan_c1, [(0.0, 0, "SIGKILL"), (600.0, 1, "SIGTERM"), (1200.0, 2, "SIGKILL")])
+        plan_c2 = MOD.plan_rolling_churn_offsets(1500.0, 4, interval_s=600.0, start_leaf_idx=3)
+        self.assertEqual(plan_c2, [(0.0, 3, "SIGTERM"), (600.0, 0, "SIGKILL"), (1200.0, 1, "SIGTERM")])
+
+
+class TestAntQuicVersionGating(unittest.TestCase):
+    def test_repo_cargo_lock_resolves_x0x_ant_quic_version(self) -> None:
+        ver, src = MOD.detect_ant_quic_version(cargo_lock=MOD.DEFAULT_CARGO_LOCK)
+        self.assertEqual(ver, "0.37.3")
+        self.assertTrue(src.startswith("cargo_lock:"))
+        ok, reason = MOD.stage4_remigration_supported(ver)
+        self.assertFalse(ok)
+        self.assertEqual(reason, MOD.STAGE4_SKIP_REASON)
+
+    def test_stage4_gating_across_versions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock = Path(tmp) / "Cargo.lock"
+            lock.write_text(
+                textwrap.dedent(
+                    """\
+                    [[package]]
+                    name = "ant-quic"
+                    version = "0.28.0"
+
+                    [[package]]
+                    name = "ant-quic"
+                    version = "0.37.4"
+
+                    [[package]]
+                    name = "x0x"
+                    version = "0.63.1"
+                    dependencies = [
+                        "ant-quic 0.37.4",
+                    ]
+                    """
+                ),
+                encoding="utf-8",
+            )
+            ver, _ = MOD.detect_ant_quic_version(cargo_lock=lock)
+            self.assertEqual(ver, "0.37.4")
+            ok, _ = MOD.stage4_remigration_supported(ver)
+            self.assertTrue(ok)
+
+    def test_detect_fallback_to_diagnostics_and_binary_version(self) -> None:
+        ver, src = MOD.detect_ant_quic_version(cargo_lock=Path("/nonexistent/Cargo.lock"), diag={"ant_quic_version": "0.37.5"})
+        self.assertEqual(ver, "0.37.5")
+        self.assertEqual(src, "diagnostics:ant_quic_version")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "fake-x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.64.0 (ant-quic 0.37.4)'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            ver2, src2 = MOD.detect_ant_quic_version(cargo_lock=Path("/nonexistent/Cargo.lock"), binary=fake_bin)
+            self.assertEqual(ver2, "0.37.4")
+            self.assertEqual(src2, "binary_version")
+
+            # A --binary without ant-quic in --version must NOT inherit checkout Cargo.lock's 0.37.3.
+            fake_v062 = Path(tmp) / "fake-v062-x0xd"
+            fake_v062.write_text("#!/bin/sh\necho 'x0xd 0.62.1'\n", encoding="utf-8")
+            fake_v062.chmod(0o755)
+            ver3, src3 = MOD.detect_ant_quic_version(cargo_lock=None, binary=fake_v062)
+            self.assertIsNone(ver3)
+            self.assertIn("pass --cargo-lock", src3)
+
+            # Passing explicit --cargo-lock for the binary under test resolves its exact version.
+            v062_lock = Path(tmp) / "v062.Cargo.lock"
+            v062_lock.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.2"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.62.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+            ver4, src4 = MOD.detect_ant_quic_version(cargo_lock=v062_lock, binary=fake_v062)
+            self.assertEqual(ver4, "0.37.2")
+            self.assertTrue(src4.startswith("cargo_lock:"))
+
+
+class TestMathAndTelemetry(unittest.TestCase):
+    def test_ols_and_trailing_window_slope(self) -> None:
+        # First 4 h: steep cache fill (+20 MB/h); trailing 4 h: flat (+0.5 MB/h).
+        pts = [(t * 3600.0, 50.0 + 20.0 * t) for t in range(5)]
+        base_4h = pts[-1][1]
+        for h in (5, 6, 7, 8):
+            pts.append((h * 3600.0, base_4h + 0.5 * (h - 4)))
+
+        full_slope = MOD.ols_slope_per_hour(pts)
+        assert full_slope is not None
+        self.assertGreater(full_slope, 8.0)
+
+        trailing = MOD.trailing_window_slope(pts, 4 * 3600.0)
+        assert trailing is not None
+        self.assertAlmostEqual(trailing, 0.5, places=6)
+
+    def test_churn_gen_drift_ignores_cold_gen1(self) -> None:
+        # Gen1 cold=60, Gen2=98, Gen3=102 (med=100), Gen4..6=104,105,106 (med=105) -> +5.0%
+        drift = MOD.churn_gen_drift_pct([60.0, 98.0, 102.0, 104.0, 105.0, 106.0])
+        assert drift is not None
+        self.assertAlmostEqual(drift, 5.0, places=4)
+
+    def test_parse_smaps_rollup_anon_mb(self) -> None:
+        sample = textwrap.dedent(
+            """\
+            00400000-7fff0000 ---p 00000000 00:00 0 [rollup]
+            Rss:               92160 kB
+            Pss:               88000 kB
+            Anonymous:         49152 kB
+            """
+        )
+        self.assertAlmostEqual(MOD.parse_smaps_rollup_anon_mb(sample), 48.0, places=4)
+
+    def test_log_rotator_gzips_truncates_and_enforces_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_file = root / "node1.log"
+            log_file.write_bytes(b"A" * 10000)
+            rot = MOD.LogRotator(root / "archives", interval_secs=3600.0, cap_bytes=200)
+            # Before interval: no rotation
+            self.assertEqual(rot.maybe_rotate([log_file], now_mono=rot._last_rotate_mono + 10.0), 0)
+            self.assertEqual(log_file.stat().st_size, 10000)
+            # After 1h: rotates and truncates
+            self.assertEqual(rot.maybe_rotate([log_file], now_mono=rot._last_rotate_mono + 3601.0), 1)
+            self.assertEqual(log_file.stat().st_size, 0)
+            archives = list((root / "archives").glob("*.log.gz"))
+            self.assertEqual(len(archives), 1)
+            self.assertEqual(gzip.decompress(archives[0].read_bytes()), b"A" * 10000)
+            # Repeated high-entropy writes trigger cap pruning
+            for i in range(6):
+                log_file.write_bytes(bytes((j * 37 + i) % 256 for j in range(120)))
+                rot.maybe_rotate([log_file], now_mono=rot._last_rotate_mono + 3601.0 * (i + 2))
+            total_sz = sum(p.stat().st_size for p in (root / "archives").glob("*.log.gz"))
+            self.assertLessEqual(total_sz, 200)
+            self.assertGreater(rot.pruned_files, 0)
+
+    def test_log_rotator_enforces_cap_across_full_output_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            logs_dir = out_dir / "logs"
+            logs_dir.mkdir()
+            active_log = logs_dir / "node1.log"
+            (out_dir / "samples.csv").write_bytes(b"X" * 150)
+            active_log.write_bytes(b"B" * 400)
+            rot = MOD.LogRotator(
+                out_dir / "log_archives", monitor_dir=out_dir, interval_secs=3600.0, cap_bytes=200
+            )
+            rot.maybe_rotate([active_log], force=True)
+            # Active log was rotated and truncated; archives must be pruned because samples.csv+archive > 200.
+            self.assertLessEqual(MOD.LogRotator._dir_size_bytes(out_dir), 200)
+
+            # Even if an active log itself exceeds cap with no archives, _enforce_cap truncates it.
+            active_log.write_bytes(b"Z" * 500)
+            rot._enforce_cap(active_logs=[active_log])
+            self.assertEqual(active_log.stat().st_size, 0)
+            self.assertGreaterEqual(rot.truncated_active_logs, 1)
+
+    def test_resilience_daemon_opens_log_with_o_append_no_sparse_nuls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log_path = root / "logs" / "n1.log"
+            log_path.parent.mkdir()
+            fake_proc = mock.MagicMock()
+            fake_proc.poll.return_value = None
+            with mock.patch.object(MOD.ResilienceDaemon, "_spawn_process", return_value=fake_proc):
+                d = MOD.ResilienceDaemon(
+                    "n1", "leaf_prc", "ns1", Path("/bin/true"), "network_id = 'x'\n", root / "work", log_path
+                )
+            try:
+                flags = fcntl.fcntl(d._log_fp.fileno(), fcntl.F_GETFL)
+                self.assertTrue(bool(flags & os.O_APPEND), "initial log FD must have O_APPEND")
+                d._log_fp.write("line-before-rotate\n")
+                d._log_fp.flush()
+                rot = MOD.LogRotator(root / "archives", monitor_dir=root)
+                self.assertEqual(rot.maybe_rotate([log_path], force=True), 1)
+                self.assertEqual(log_path.stat().st_size, 0)
+                d._log_fp.write("line-after-rotate\n")
+                d._log_fp.flush()
+                raw = log_path.read_bytes()
+                self.assertNotIn(b"\x00", raw)
+                self.assertEqual(raw, b"line-after-rotate\n")
+                self.assertEqual(d.read_new_log_lines(), ["line-after-rotate"])
+            finally:
+                d._log_fp.close()
+
+    def test_extract_status_bandwidth_and_per_window_generation_deltas(self) -> None:
+        tx, rx = MOD.extract_status_bandwidth(
+            {"bandwidth": {"sent_bytes": {"total": 1000}, "received_bytes": {"total": 2500}}}
+        )
+        self.assertEqual((tx, rx), (1000, 2500))
+        self.assertEqual(MOD.extract_status_bandwidth({"bandwidth": None}), (None, None))
+        self.assertEqual(MOD.extract_status_bandwidth({}), (None, None))
+
+        mib = 1024 * 1024
+        # Clean window 1 (0..3600s, gen 1): +2 MiB tx, +1 MiB rx -> 3 MiB/h.
+        # Fault window (3600..7200s): huge +500 MiB spike (must NOT leak into _clean!).
+        # Restart into gen 2 before clean window 2 (7200..10800s): counters reset to 0 -> +2 MiB tx, +1 MiB rx -> 3 MiB/h.
+        samples = [
+            MOD.SamplePoint(0.0, "c01_clean", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 10 * mib, 5 * mib),
+            MOD.SamplePoint(3600.0, "c01_clean", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 12 * mib, 6 * mib),
+            MOD.SamplePoint(5400.0, "c01_impaired", "rel1", "relay", False, 1, 80.0, 40.0, 20, 10, 5, 512 * mib, 506 * mib),
+            MOD.SamplePoint(7200.0, "c02_clean", "rel1", "relay", False, 2, 80.0, 40.0, 20, 10, 5, 0, 0),
+            MOD.SamplePoint(10800.0, "c02_clean", "rel1", "relay", False, 2, 80.0, 40.0, 20, 10, 5, 2 * mib, 1 * mib),
+        ]
+        by_role = MOD.compute_role_bandwidth_mib_per_h(samples, phase_suffix="_clean")
+        self.assertAlmostEqual(by_role["relay"], 3.0, places=4)
+
+    def test_gossip_subscriber_receipt_computation(self) -> None:
+        diag_before = {
+            "outbound_by_topic_named": [{"name": "x0x.resilience.r6.gossip", "topic_id_hex8": "deadbeef12345678"}],
+            "pubsub_stages": {"ingress_by_topic": {"deadbeef12345678": {"accepted_unique": 10}}},
+        }
+        hex8 = MOD.extract_gossip_topic_hex8(diag_before, "x0x.resilience.r6.gossip")
+        self.assertEqual(hex8, "deadbeef12345678")
+        self.assertEqual(MOD.extract_gossip_topic_accepted_unique(diag_before, hex8), 10)
+        pct, got, exp = MOD.compute_gossip_subscriber_receipt_pct(
+            {"n1": 10, "n2": 20, "n3": 30},
+            {"n1": 16, "n2": 27, "n3": 37},
+            {"n1": 4, "n2": 3, "n3": 3},
+        )
+        # total_pub=10; n1 expects 6 (got 6), n2 expects 7 (got 7), n3 expects 7 (got 7) -> 20/20 = 100%
+        self.assertEqual((pct, got, exp), (100.0, 20, 20))
+
+    def test_detect_migration_advance_and_intra_segment_dm_pairs(self) -> None:
+        # Cumulative successful == 1 from prior iteration must NOT short-circuit when mig_a0 == 1.
+        self.assertIsNone(
+            MOD.detect_migration_advance({"migration": {"successful": 1}}, {"migration": None}, 1, 0)
+        )
+        self.assertEqual(
+            MOD.detect_migration_advance({"migration": {"successful": 2}}, {"migration": {"successful": 0}}, 1, 0),
+            "a",
+        )
+        self.assertEqual(
+            MOD.detect_migration_advance({"migration": {"successful": 1}}, {"migration": {"successful": 1}}, 1, 0),
+            "b",
+        )
+
+        nodes = [
+            types.SimpleNamespace(name="w1", segment="west"),
+            types.SimpleNamespace(name="e1", segment="east"),
+            types.SimpleNamespace(name="w2", segment="west"),
+            types.SimpleNamespace(name="e2", segment="east"),
+        ]
+        for seq in range(12):
+            pair = MOD.select_dm_pair(nodes, seq, intra_segment_only=True)
+            assert pair is not None
+            self.assertEqual(pair[0].segment, pair[1].segment)
+            self.assertNotEqual(pair[0].name, pair[1].name)
+
+    def test_classify_peer_relay_probe_and_default_allowlist(self) -> None:
+        self.assertEqual(MOD.classify_peer_relay_probe(0, "Configuration is valid", "")[0], "SUPPORTED")
+        self.assertEqual(
+            MOD.classify_peer_relay_probe(
+                1,
+                "FINDING  config key `peer_relay` is not a recognised setting and is ignored",
+                "Error: configuration has 1 finding(s)",
+            )[0],
+            "UNSUPPORTED",
+        )
+        self.assertEqual(
+            MOD.classify_peer_relay_probe(1, "", "error: failed to load exec ACL: permission denied")[0],
+            "ERROR",
+        )
+        self.assertEqual(MOD.classify_peer_relay_probe(-11, "", "")[0], "ERROR")
+
+        default_al = MOD.load_error_allowlist(None, include_default=True)
+        self.assertGreaterEqual(len(default_al), 3)
+        teardown_line = "2026-12-12T00:00:00Z ERROR ant_quic::nat_traversal_api: endpoint closed during shutdown"
+        real_err_line = "2026-12-12T00:00:00Z ERROR x0x::kv: failed to apply delta: corrupted state"
+        self.assertTrue(any(p.search(teardown_line) for _, p in default_al))
+        self.assertFalse(any(p.search(real_err_line) for _, p in default_al))
+        self.assertEqual(MOD.load_error_allowlist(None, include_default=False), [])
+        self.assertEqual(
+            MOD.redact_bearer_tokens("curl -H 'Authorization: Bearer secret-tok-123' http://127.0.0.1"),
+            "curl -H 'Authorization: Bearer <REDACTED>' http://127.0.0.1",
+        )
+
+
+class TestGateEvaluation(unittest.TestCase):
+    def _r6_passing_metrics(self) -> dict[str, object]:
+        return {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "max_fd_drift_pct": 8.0,
+            "max_thread_drift_pct": 2.0,
+            "sentinel_max_trailing4h_anon_slope_mb_per_h": 1.1,
+            "sentinel_max_final_over_t60": 1.18,
+            "churn_max_gen_drift_pct": 4.5,
+            "clean_gossip_receipt_pct": 99.9,
+            "clean_gossip_publish_acceptance_pct": 100.0,
+            "clean_gossip_pct": 99.9,
+            "clean_dm_pct": 99.6,
+            "overall_gossip_publish_acceptance_pct": 99.1,
+            "overall_gossip_pct": 99.1,
+            "overall_dm_pct": 98.4,
+            "outbox_settlement_pct": 100.0,
+            "partition_converged": 6,
+            "partition_total": 6,
+            "partition_conv_p95_s": 12.5,
+            "relay_migration_rate_pct": 100.0,
+            "stage4_status": "SKIP",
+            "rel1_kill_passed": 6,
+            "rel1_kill_total": 6,
+            "rel1_kill_max_s": 9.2,
+            "rel1_kill_precondition_misses": 0,
+            "pmtu_recovered": 6,
+            "pmtu_total": 6,
+            "pmtu_recovery_max_s": 14.0,
+            "clean_bandwidth_by_role_mib_per_h": {"seed_full": 5.1, "leaf_prc": 3.3},
+            "clean_bandwidth_mib_per_node_h": 4.2,
+            "rejoin_attempts": 42,
+            "rejoin_successes": 42,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 8.4,
+            "rejoin_max_s": 14.2,
+            "unrestartable_nodes": [],
+            "k6_ran": False,
+            "k6_skip_reason": "k6 binary not passed (--k6)",
+        }
+
+    def test_r6_gates_pass_with_no_baseline(self) -> None:
+        checks, overall = MOD.evaluate_gates("r6", self._r6_passing_metrics(), baseline=None)
+        self.assertEqual(overall, "PASS")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
+        self.assertEqual(by_id["convergence_vs_baseline"]["status"], "no-baseline")
+        self.assertEqual(by_id["clean_window_gossip"]["status"], "PASS")
+        self.assertEqual(by_id["chaos_gossip"]["status"], "REPORT-ONLY")
+        self.assertEqual(by_id["k6_ws_hygiene"]["status"], "REPORT-ONLY")
+        self.assertTrue(by_id["bandwidth_vs_baseline"]["passed"])
+        self.assertTrue(by_id["convergence_vs_baseline"]["passed"])
+
+    def test_r6_gossip_falls_back_to_report_only_without_subscriber_receipt(self) -> None:
+        m = self._r6_passing_metrics()
+        m.pop("clean_gossip_receipt_pct")
+        checks, overall = MOD.evaluate_gates("r6", m, baseline=None)
+        self.assertEqual(overall, "PASS")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["clean_window_gossip"]["status"], "REPORT-ONLY")
+        self.assertIn("publish acceptance", by_id["clean_window_gossip"]["name"])
+
+    def test_r6_gates_fail_on_anon_slope_ratio_and_baseline_regression(self) -> None:
+        m = self._r6_passing_metrics()
+        m["sentinel_max_trailing4h_anon_slope_mb_per_h"] = 2.4
+        m["sentinel_max_final_over_t60"] = 1.45
+        m["partition_conv_p95_s"] = 18.0
+        baseline = {"bytes_per_node_per_hour": {"leaf": 5.0}, "convergence_s": {"p95": 8.0}}
+        checks, overall = MOD.evaluate_gates("r6", m, baseline=baseline)
+        self.assertEqual(overall, "FAIL")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["sentinel_trailing4h_anon_slope"]["status"], "FAIL")
+        self.assertEqual(by_id["sentinel_rss_ratio_t60"]["status"], "FAIL")
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
+        self.assertEqual(by_id["convergence_vs_baseline"]["status"], "FAIL")  # 18.0 > max(10, 13)
+
+    def test_r2_gates_allow_stage4_skip_and_one_infra_rerun(self) -> None:
+        m = {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "max_fd_drift_pct": 5.0,
+            "max_thread_drift_pct": 0.0,
+            "max_rss_mb": 140.0,
+            "rss_slope_mb_per_h": 14.0,  # report-only on 2h arm
+            "cycle_a_passed": 12,
+            "cycle_a_total": 12,
+            "cycle_a_product_failures": 0,
+            "cycle_a_infra_reruns": 1,
+            "cycle_a_generation_preserved": True,
+            "cycle_a_failover_p95_s": 1.35,
+            "cycle_a_stage4_status": "SKIP",
+            "cycle_a_stage4_detail": MOD.STAGE4_SKIP_REASON,
+            "cycle_b_passed": 6,
+            "cycle_b_total": 6,
+            "cycle_b_failover_max_s": 11.4,
+            "cycle_b_dm_pct": 98.5,
+            "cycle_b_outbox_pct": 100.0,
+            "cycle_b_precondition_misses": 1,
+            "cycle_c_status": "SKIP",
+            "cycle_c_detail": "binary lacks peer_relay support",
+            "bandwidth_by_role_mib_per_h": {"relay": 4.0, "leaf_prc": 2.0},
+            "bandwidth_mib_per_node_h": 3.0,
+            "rejoin_attempts": 25,
+            "rejoin_successes": 25,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 7.2,
+            "rejoin_max_s": 12.1,
+            "unrestartable_nodes": [],
+        }
+        checks, overall = MOD.evaluate_gates("r2", m, baseline=None)
+        self.assertEqual(overall, "PASS")
+        by_id = {c["id"]: c for c in checks}
+        self.assertEqual(by_id["r2_cycle_a"]["status"], "PASS")
+        self.assertEqual(by_id["r2_cycle_a_stage4"]["status"], "SKIP")
+        self.assertEqual(by_id["r2_cycle_c"]["status"], "SKIP")
+        self.assertEqual(by_id["bandwidth_vs_baseline"]["status"], "REPORT-ONLY")
+        self.assertIn("precond_misses=1", by_id["r2_cycle_b"]["observed"])
+
+        # Outbox settlement < 100% must FAIL Cycle B
+        m_bad_ob = dict(m, cycle_b_outbox_pct=83.3)
+        checks_ob, overall_ob = MOD.evaluate_gates("r2", m_bad_ob, baseline=None)
+        self.assertEqual(overall_ob, "FAIL")
+        self.assertEqual({c["id"]: c for c in checks_ob}["r2_cycle_b"]["status"], "FAIL")
+
+        # 2 infra reruns must FAIL Cycle A
+        m["cycle_a_infra_reruns"] = 2
+        checks2, overall2 = MOD.evaluate_gates("r2", m, baseline=None)
+        self.assertEqual(overall2, "FAIL")
+        self.assertEqual({c["id"]: c for c in checks2}["r2_cycle_a"]["status"], "FAIL")
+
+    def _r2_passing_metrics(self) -> dict[str, object]:
+        return {
+            "isolation_verified": True,
+            "unexpected_exits": 0,
+            "panic_lines": 0,
+            "sqlite_errors": 0,
+            "agent_id_drifts": 0,
+            "unallowlisted_error_classes": 0,
+            "max_fd_drift_pct": 5.0,
+            "max_thread_drift_pct": 0.0,
+            "max_rss_mb": 140.0,
+            "rss_slope_mb_per_h": 14.0,
+            "cycle_a_passed": 12,
+            "cycle_a_total": 12,
+            "cycle_a_product_failures": 0,
+            "cycle_a_infra_reruns": 0,
+            "cycle_a_generation_preserved": True,
+            "cycle_a_failover_p95_s": 1.35,
+            "cycle_a_stage4_status": "SKIP",
+            "cycle_a_stage4_detail": MOD.STAGE4_SKIP_REASON,
+            "cycle_b_passed": 6,
+            "cycle_b_total": 6,
+            "cycle_b_failover_max_s": 11.4,
+            "cycle_b_dm_pct": 98.5,
+            "cycle_b_outbox_pct": 100.0,
+            "cycle_b_precondition_misses": 0,
+            "cycle_c_status": "SKIP",
+            "cycle_c_detail": "binary lacks peer_relay support",
+            "bandwidth_by_role_mib_per_h": {"relay": 4.0, "leaf_prc": 2.0},
+            "bandwidth_mib_per_node_h": 3.0,
+            "rejoin_attempts": 25,
+            "rejoin_successes": 25,
+            "rejoin_misses": 0,
+            "rejoin_infra_misses": 0,
+            "rejoin_product_misses": 0,
+            "rejoin_p95_s": 7.2,
+            "rejoin_max_s": 12.1,
+            "unrestartable_nodes": [],
+        }
+
+    def test_rejoin_gate_r2_and_r6_thresholds_and_unrestartable_node(self) -> None:
+        for scenario, base_fn in (("r2", self._r2_passing_metrics), ("r6", self._r6_passing_metrics)):
+            # 1 infra miss that later recovered (0 unrestartable nodes) -> PASS
+            m_infra_ok = dict(base_fn())
+            m_infra_ok.update(
+                {
+                    "rejoin_attempts": 20,
+                    "rejoin_successes": 19,
+                    "rejoin_misses": 1,
+                    "rejoin_infra_misses": 1,
+                    "rejoin_product_misses": 0,
+                    "unrestartable_nodes": [],
+                    "rejoin_p95_s": 19.9,
+                    "rejoin_max_s": 59.5,
+                }
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_infra_ok, baseline=None)
+            self.assertEqual(overall, "PASS", msg=f"{scenario} 1 recovered infra miss should pass")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "PASS")
+
+            # 1 infra miss where node stayed offline/unrestartable -> FAIL
+            m_unrest = dict(m_infra_ok, unrestartable_nodes=["rel1"])
+            checks, overall = MOD.evaluate_gates(scenario, m_unrest, baseline=None)
+            self.assertEqual(overall, "FAIL", msg=f"{scenario} unrestartable node must fail")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 1 product miss (even with 0 unrestartable nodes) -> FAIL
+            m_prod = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=19,
+                rejoin_misses=1,
+                rejoin_infra_misses=0,
+                rejoin_product_misses=1,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_prod, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # Unclassified miss (misses=1, infra=0, product=0) -> fail-closed FAIL
+            m_unclass = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=19,
+                rejoin_misses=1,
+                rejoin_infra_misses=0,
+                rejoin_product_misses=0,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_unclass, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 2 infra misses -> FAIL
+            m_two_infra = dict(
+                base_fn(),
+                rejoin_attempts=20,
+                rejoin_successes=18,
+                rejoin_misses=2,
+                rejoin_infra_misses=2,
+                rejoin_product_misses=0,
+                unrestartable_nodes=[],
+            )
+            checks, overall = MOD.evaluate_gates(scenario, m_two_infra, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # p95 > 20s -> FAIL
+            m_p95 = dict(base_fn(), rejoin_p95_s=20.1, rejoin_max_s=30.0)
+            checks, overall = MOD.evaluate_gates(scenario, m_p95, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # max > 60s -> FAIL
+            m_max = dict(base_fn(), rejoin_p95_s=10.0, rejoin_max_s=60.5)
+            checks, overall = MOD.evaluate_gates(scenario, m_max, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # 0 rejoin attempts -> FAIL
+            m_zero = dict(base_fn(), rejoin_attempts=0, rejoin_successes=0)
+            checks, overall = MOD.evaluate_gates(scenario, m_zero, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+            # Derived from rejoin_times_s when precomputed p95/max omitted
+            m_raw_times = dict(base_fn())
+            m_raw_times.pop("rejoin_p95_s")
+            m_raw_times.pop("rejoin_max_s")
+            m_raw_times["rejoin_times_s"] = [4.0, 5.0, 6.0, 12.0]
+            checks, overall = MOD.evaluate_gates(scenario, m_raw_times, baseline=None)
+            self.assertEqual(overall, "PASS")
+            m_raw_slow = dict(m_raw_times, rejoin_times_s=[4.0, 5.0, 61.5])
+            checks, overall = MOD.evaluate_gates(scenario, m_raw_slow, baseline=None)
+            self.assertEqual(overall, "FAIL")
+
+    def test_classify_restart_failure(self) -> None:
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd rel1 exited early (rc=101)"), proc_rc=101),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(OSError("pipe closed"), proc_rc=139),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd prc_1 failed health check within 45s")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("x0xd prc_1 failed to regain >=1 peer within 60s")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("prc_1: GET /agent failed (http=500, body={})")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(FileNotFoundError("[Errno 2] No such file: '/tmp/data/api-token'")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("unrecognized error")),
+            "product",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(MOD.InfraError("command failed (1): sudo -n ip netns exec ns1 curl")),
+            "infra",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(OSError("Resource temporarily unavailable")),
+            "infra",
+        )
+        self.assertEqual(
+            MOD.classify_restart_failure(subprocess.TimeoutExpired(["ip", "netns", "exec", "ns1"], 10.0)),
+            "infra",
+        )
+
+
+class TestConfigAndIsolation(unittest.TestCase):
+    def test_config_rendering_and_cli_flags(self) -> None:
+        cfg = MOD.render_daemon_config(
+            scenario="r6",
+            data_dir=Path("/var/tmp/x0x-resilience/run1/node/data"),
+            identity_dir=Path("/var/tmp/x0x-resilience/run1/node/identity"),
+            bind_address="0.0.0.0:5483",
+            bootstrap_peers=["198.52.10.10:5483", "[3fff:100:884::10]:5483"],
+            relay_service_enabled=False,
+            peer_relay={"enabled": True, "fail_threshold": 3, "candidates": ["abcd"]},
+        )
+        self.assertIn('network_id = "x0x.resilience.r6"', cfg)
+        self.assertIn("mdns_enabled = false", cfg)
+        self.assertIn("port_mapping_enabled = false", cfg)
+        self.assertIn("[update]\nenabled = false", cfg)
+        self.assertIn("[peer_relay]", cfg)
+        self.assertIn("fail_threshold = 3", cfg)
+
+        argv = MOD.daemon_cli_args(Path("/usr/local/bin/x0xd"), Path("/var/tmp/c.toml"))
+        self.assertIn("--no-hard-coded-bootstrap", argv)
+        self.assertIn("--skip-update-check", argv)
+        self.assertIn("--no-port-mapping", argv)
+
+    def test_config_rejects_external_bootstrap_peers(self) -> None:
+        for bad in ("65.21.157.229:5483", "116.203.101.172:5483", "155.4.82.77:5483", "1.1.1.1:5483"):
+            with self.assertRaises(ValueError):
+                MOD.render_daemon_config(
+                    scenario="r2",
+                    data_dir=Path("/var/tmp/x"),
+                    identity_dir=Path("/var/tmp/y"),
+                    bind_address="0.0.0.0:5483",
+                    bootstrap_peers=[bad],
+                )
+
+    def test_isolation_audit_catches_foreign_route_and_host_veth(self) -> None:
+        clean_v4 = [
+            {"dst": "default", "gateway": "10.10.1.1", "dev": "eth0"},
+            {"dst": "10.10.1.0/24", "dev": "eth0"},
+        ]
+        clean_links = [{"ifname": "lo"}, {"ifname": "eth0", "link_netnsid": 2, "link_index": 9}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation("p_a", clean_v4, [], clean_links, is_wan_core=False, host_ifindices={1, 2}),
+            [],
+        )
+
+        # WAN core must NOT have any default route
+        v_wan = MOD.audit_namespace_isolation("wan_br", clean_v4, [], clean_links, is_wan_core=True)
+        self.assertTrue(any("WAN core has default" in msg for msg in v_wan))
+
+        # Foreign destination or gateway
+        bad_v4 = [{"dst": "65.21.157.229/32", "gateway": "192.168.1.1", "dev": "eth0"}]
+        v_bad = MOD.audit_namespace_isolation("p_a", bad_v4, [], clean_links)
+        self.assertGreaterEqual(len(v_bad), 2)
+
+        # Veth peered into host netns (link_netnsid == 0)
+        host_veth = [{"ifname": "eth0", "link_netnsid": 0, "link_index": 2}]
+        v_host = MOD.audit_namespace_isolation("p_a", [], [], host_veth, host_ifindices={1, 2})
+        self.assertTrue(any("peers into host netns" in msg for msg in v_host))
+
+        # Fail-closed check: veth with link_netns=None and link_netnsid=None (Linux default for host netns)
+        host_veth_no_nsid = [{"ifname": "eth0", "linkinfo": {"info_kind": "veth"}, "link_index": 2}]
+        v_fc = MOD.audit_namespace_isolation(
+            "p_a", [], [], host_veth_no_nsid, lab_namespaces={"p_a", "r_a", "wan"}
+        )
+        self.assertTrue(any("fail-closed host-veth check" in msg for msg in v_fc))
+
+        # Valid lab-peered veth passes fail-closed check
+        lab_veth = [{"ifname": "lo"}, {"ifname": "eth0", "link_netns": "r_a", "link_index": 5}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation("p_a", clean_v4, [], lab_veth, lab_namespaces={"p_a", "r_a", "wan"}),
+            [],
+        )
+
+        # Host link peering into a lab namespace must fail
+        host_links = [{"ifname": "veth_leak", "link_netns": "wan"}, {"ifname": "eth0"}]
+        self.assertTrue(
+            any("veth_leak" in msg for msg in MOD.audit_host_links(host_links, {"wan", "p_a"}))
+        )
+
+        # iproute2 JSON variants: link-netns (hyphen) and integer link_netnsid via ip netns list-id map
+        self.assertEqual(
+            MOD.parse_netns_list_id(
+                "nsid 0 (iproute2 netns name: x0m1_r6_wan_br)\n"
+                "nsid 1 (iproute2 netns name: x0m1_r6_r_a)\n"
+                "nsid 2 \n"
+            ),
+            {0: "x0m1_r6_wan_br", 1: "x0m1_r6_r_a"},
+        )
+        self.assertEqual(
+            MOD.parse_netns_list_id('[{"nsid": 0, "name": "wan_br"}, {"nsid": 2}]'),
+            {0: "wan_br"},
+        )
+        # Integer link_netnsid == 0 (falsy int!) must resolve cleanly via nsid_map
+        veth_nsid0 = [{"ifname": "lo"}, {"ifname": "eth0", "link_netnsid": 0, "link_index": 7}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={0: "r_a"}
+            ),
+            [],
+        )
+        # Unmapped link_netnsid == 0 (host root netns) must FAIL CLOSED
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={1: "r_a"}
+            )
+        )
+        # Missing nsid_map with link_netnsid must FAIL CLOSED
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map=None
+            )
+        )
+        # link_netnsid mapped to a non-lab namespace must FAIL CLOSED (lab set only)
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_nsid0, lab_namespaces={"p_a", "r_a", "wan"}, nsid_map={0: "docker_other"}
+            )
+        )
+        # Newer iproute2 "link-netns" (hyphen): accepted only when in lab set
+        veth_hyphen_ok = [{"ifname": "lo"}, {"ifname": "eth0", "link-netns": "r_a", "link_index": 5}]
+        self.assertEqual(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_hyphen_ok, lab_namespaces={"p_a", "r_a", "wan"}
+            ),
+            [],
+        )
+        veth_hyphen_bad = [{"ifname": "lo"}, {"ifname": "eth0", "link-netns": "outside_ns", "link_index": 5}]
+        self.assertTrue(
+            MOD.audit_namespace_isolation(
+                "p_a", clean_v4, [], veth_hyphen_bad, lab_namespaces={"p_a", "r_a", "wan"}
+            )
+        )
+        # Host links audited via link_netnsid + host nsid_map and via link-netns (hyphen)
+        self.assertTrue(
+            any(
+                "veth_h2l" in msg
+                for msg in MOD.audit_host_links(
+                    [{"ifname": "veth_h2l", "link_netnsid": 0}, {"ifname": "veth_docker", "link_netnsid": 4}],
+                    {"wan", "p_a"},
+                    nsid_map={0: "wan", 4: "docker_other"},
+                )
+            )
+        )
+        self.assertTrue(
+            any(
+                "veth_hyphen" in msg
+                for msg in MOD.audit_host_links(
+                    [{"ifname": "veth_hyphen", "link-netns": "p_a"}],
+                    {"wan", "p_a"},
+                )
+            )
+        )
+        self.assertEqual(
+            MOD.audit_host_links(
+                [{"ifname": "veth_docker", "link_netnsid": 4}, {"ifname": "eth0"}],
+                {"wan", "p_a"},
+                nsid_map={4: "docker_other"},
+            ),
+            [],
+        )
+
+        # Active `ip route get 65.21.157.229` probe audit
+        self.assertEqual(
+            MOD.audit_external_route_probe("wan_br", "65.21.157.229", 2, "", "RTNETLINK answers: Network is unreachable", is_wan_core=True),
+            [],
+        )
+        self.assertTrue(
+            MOD.audit_external_route_probe("wan_br", "65.21.157.229", 0, "65.21.157.229 via 192.168.1.1 dev eth0", "", is_wan_core=True)
+        )
+        self.assertEqual(
+            MOD.audit_external_route_probe("p_a", "65.21.157.229", 0, "65.21.157.229 via 10.10.1.1 dev eth0 src 10.10.1.2", "", is_wan_core=False),
+            [],
+        )
+        self.assertTrue(
+            MOD.audit_external_route_probe("p_a", "65.21.157.229", 0, "65.21.157.229 via 172.16.0.1 dev eth0", "", is_wan_core=False)
+        )
+
+    def test_verify_lab_isolation_live_iproute2_link_netnsid_order_and_fail_closed(self) -> None:
+        calls: list[tuple[str, list[str]]] = []
+
+        def _cp(stdout: str = "", stderr: str = "", rc: int = 0) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+        def fake_sudo(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append(("host", list(cmd)))
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifindex": 1, "ifname": "lo"}, {"ifindex": 2, "ifname": "eth0"}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                return _cp("")
+            raise AssertionError(f"unexpected host cmd: {cmd}")
+
+        def fake_netns_exec(ns: str, cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            calls.append((ns, list(cmd)))
+            if cmd[:3] == ["ip", "-4", "-j"]:
+                if ns == "wan":
+                    return _cp(json.dumps([{"dst": "198.52.10.0/24", "dev": "w_1"}]))
+                return _cp(json.dumps([{"dst": "default", "gateway": "198.52.10.1", "dev": "eth0"}]))
+            if cmd[:3] == ["ip", "-6", "-j"]:
+                return _cp("[]")
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifname": "lo"}, {"ifname": "eth0", "link_netnsid": 0, "link_index": 5}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                peer = "p_a" if ns == "wan" else "wan"
+                return _cp(f"nsid 0 (iproute2 netns name: {peer})\n")
+            if cmd[:3] == ["ip", "route", "get"]:
+                if ns == "wan":
+                    return _cp("", "RTNETLINK answers: Network is unreachable", rc=2)
+                return _cp("65.21.157.229 via 198.52.10.1 dev eth0 src 198.52.10.10", "", rc=0)
+            raise AssertionError(f"unexpected netns cmd ({ns}): {cmd}")
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_exec
+        ):
+            MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+
+        # Verify `ip netns list-id` ran AFTER `ip -j link show` on host and every audited namespace
+        self.assertLess(
+            calls.index(("host", ["ip", "-j", "link", "show"])),
+            calls.index(("host", ["ip", "netns", "list-id"])),
+        )
+        for ns in ("wan", "p_a"):
+            self.assertLess(
+                calls.index((ns, ["ip", "-j", "link", "show"])),
+                calls.index((ns, ["ip", "netns", "list-id"])),
+            )
+
+        # Host link peering into lab namespace via integer link_netnsid must raise InfraError
+        def fake_sudo_leak(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if cmd == ["ip", "-j", "link", "show"]:
+                return _cp(json.dumps([{"ifindex": 9, "ifname": "veth_bad", "link_netnsid": 0}]))
+            if cmd == ["ip", "netns", "list-id"]:
+                return _cp("nsid 0 (iproute2 netns name: wan)\n")
+            return _cp("")
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo_leak), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_exec
+        ):
+            with self.assertRaises(MOD.InfraError) as ctx:
+                MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+            self.assertIn("veth_bad", str(ctx.exception))
+
+        # Lab namespace veth whose link_netnsid is unnamed (host root netns) must raise InfraError
+        def fake_netns_host_peer(ns: str, cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            if ns == "p_a" and cmd == ["ip", "netns", "list-id"]:
+                return _cp("nsid 0\n")  # unnamed host netns
+            return fake_netns_exec(ns, cmd)
+
+        with mock.patch.object(MOD.NAT, "sudo_cmd", side_effect=fake_sudo), mock.patch.object(
+            MOD.NAT, "netns_exec", side_effect=fake_netns_host_peer
+        ):
+            with self.assertRaises(MOD.InfraError) as ctx2:
+                MOD.verify_lab_isolation(["wan", "p_a"], wan_core_namespaces={"wan"})
+            self.assertIn("fail-closed host-veth check", str(ctx2.exception))
+
+    def test_ipv6_hemisphere_routing_prefixes_and_result_md(self) -> None:
+        import ipaddress
+
+        west_route = ipaddress.ip_network("3fff:100::/33")
+        east_route = ipaddress.ip_network("3fff:100:8000::/33")
+        self.assertIn(ipaddress.ip_address("3fff:100:100c::10"), west_route)
+        self.assertIn(ipaddress.ip_address("3fff:100:8084::10"), east_route)
+        self.assertNotIn(ipaddress.ip_address("3fff:100:8084::10"), west_route)
+        self.assertTrue(MOD._ip_in_lab("3fff:100:8084::10"))
+
+        md = MOD.render_result_md(
+            {
+                "scenario": "r6",
+                "overall": "PASS",
+                "start_utc": "2026-12-12T00:00:00Z",
+                "end_utc": "2026-12-12T13:00:00Z",
+                "wall_clock_s": 46800.0,
+                "ant_quic_version": "0.37.3",
+                "ant_quic_source": "cargo_lock",
+                "duration_scale": 1.0,
+                "baseline_path": None,
+                "default_allowlist_enabled": True,
+                "checks": [
+                    {"name": "Bandwidth", "threshold": "REPORT-ONLY", "observed": "leaf=4.2", "status": "REPORT-ONLY"},
+                ],
+            }
+        )
+        self.assertIn("**PASS**", md)
+        self.assertIn("**REPORT-ONLY**", md)
+        self.assertIn("Report-Only Gates", md)
+        self.assertIn("Shipped Default ERROR Allowlist", md)
+
+
+class TestRunnerResilienceAndDefaults(unittest.TestCase):
+    def test_cli_defaults_out_ext4_and_cargo_lock_none(self) -> None:
+        args = MOD.build_arg_parser().parse_args(["r2"])
+        self.assertEqual(args.out, Path("/var/tmp/x0x-resilience"))
+        self.assertIsNone(args.cargo_lock)
+        self.assertFalse(args.no_default_allowlist)
+
+    def test_runner_writes_summary_on_unhandled_exception_and_system_exit(self) -> None:
+        for exc_obj, expected_rc in ((RuntimeError("boom"), 2), (SystemExit(143), 143)):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                fake_bin = root / "x0xd"
+                fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                args = MOD.build_arg_parser().parse_args(
+                    ["r2", "--binary", str(fake_bin), "--out", str(root / "out")]
+                )
+                args.scenario = "r2"
+                runner = MOD.ResilienceSoakRunner(args)
+                with mock.patch.object(runner, "_run_r2", side_effect=exc_obj):
+                    rc = runner.run()
+                self.assertEqual(rc, expected_rc)
+                summary_path = root / "out" / "summary.json"
+                result_md = root / "out" / "RESULT.md"
+                self.assertTrue(summary_path.is_file())
+                self.assertTrue(result_md.is_file())
+                doc = json.loads(summary_path.read_text(encoding="utf-8"))
+                self.assertTrue(doc["abort_reason"])
+
+    def test_safe_restart_records_miss_without_aborting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_bin = root / "x0xd"
+            fake_bin.write_text("#!/bin/sh\necho 'x0xd 0.63.1'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+            args = MOD.build_arg_parser().parse_args(
+                ["r6", "--binary", str(fake_bin), "--out", str(root / "out")]
+            )
+            args.scenario = "r6"
+            runner = MOD.ResilienceSoakRunner(args)
+            node = mock.MagicMock()
+            node.name = "prc_churn_1"
+            node.offline = False
+            node.initial_agent_id = "ag1"
+            node.agent_id = "ag1"
+            node.proc.poll.return_value = None
+            node.restart.side_effect = MOD.InfraError("failed health check within 45s")
+            ok, r_s = runner._safe_restart(node, "c01_rolling_churn", "leaf_churn", retries=1)
+            self.assertFalse(ok)
+            self.assertIsNone(r_s)
+            self.assertEqual(runner.rejoin_attempts, 1)
+            self.assertEqual(runner.rejoin_misses, 1)
+            self.assertEqual(runner.rejoin_product_misses, 1)
+            self.assertEqual(runner.rejoin_infra_misses, 0)
+            self.assertIn("prc_churn_1", runner.unrestartable_nodes)
+            self.assertTrue(node.offline)
+            # Product failure must not be silently masked by retry
+            self.assertEqual(node.restart.call_count, 1)
+
+            # A successful subsequent restart records rejoin_times_s and clears unrestartable_nodes
+            node2 = mock.MagicMock()
+            node2.name = "rel1"
+            node2.offline = True
+            node2.initial_agent_id = "ag2"
+            node2.agent_id = "ag2"
+            node2.proc.poll.return_value = None
+            node2.restart.side_effect = [OSError("netns busy"), 4.25]
+            node2.api_req_raw.return_value = (200, {"peers": 2})
+            with mock.patch.object(MOD.time, "sleep"):
+                ok2, r_s2 = runner._safe_restart(node2, "c01_rel1_sigkill", "r6_rel1", wait_peers=True, retries=1)
+            self.assertTrue(ok2)
+            self.assertIsNotNone(r_s2)
+            self.assertEqual(node2.restart.call_count, 2)
+            self.assertEqual(runner.rejoin_successes, 1)
+            self.assertEqual(len(runner.rejoin_times_s), 1)
+            self.assertNotIn("rel1", runner.unrestartable_nodes)
+
+            # Transient infra miss that fails all retries increments infra_misses and marks node unrestartable
+            node3 = mock.MagicMock()
+            node3.name = "comm1"
+            node3.offline = False
+            node3.proc.poll.return_value = None
+            node3.restart.side_effect = OSError("sudo: temporary failure")
+            with mock.patch.object(MOD.time, "sleep"):
+                ok3, r_s3 = runner._safe_restart(node3, "c01_rolling_churn", "core_churn", retries=1)
+            self.assertFalse(ok3)
+            self.assertIsNone(r_s3)
+            self.assertEqual(node3.restart.call_count, 2)
+            self.assertEqual(runner.rejoin_infra_misses, 1)
+            self.assertIn("comm1", runner.unrestartable_nodes)
+
+            # Feeding runner metrics into evaluate_gates MUST FAIL the run
+            r6_metrics = TestGateEvaluation()._r6_passing_metrics()
+            r6_metrics.update(
+                {
+                    "rejoin_attempts": runner.rejoin_attempts,
+                    "rejoin_successes": runner.rejoin_successes,
+                    "rejoin_misses": runner.rejoin_misses,
+                    "rejoin_infra_misses": runner.rejoin_infra_misses,
+                    "rejoin_product_misses": runner.rejoin_product_misses,
+                    "rejoin_times_s": list(runner.rejoin_times_s),
+                    "rejoin_p95_s": MOD.percentile(runner.rejoin_times_s, 95.0),
+                    "rejoin_max_s": max(runner.rejoin_times_s),
+                    "unrestartable_nodes": sorted(runner.unrestartable_nodes),
+                }
+            )
+            checks, overall = MOD.evaluate_gates("r6", r6_metrics, baseline=None)
+            self.assertEqual(overall, "FAIL")
+            self.assertEqual({c["id"]: c for c in checks}["rejoin_resilience"]["status"], "FAIL")
+
+
+class TestDryRunEndToEnd(unittest.TestCase):
+    def test_dry_run_subprocess_all_scenarios(self) -> None:
+        for args, expected_scenario in (
+            (["--scenario", "r0b", "--dry-run", "--duration-scale", "0.05"], "r0b"),
+            (["r2", "--dry-run", "--duration-scale", "0.1"], "r2"),
+            (["--scenario", "r6", "--dry-run", "--duration-scale", "0.05", "--cycles", "6", "--nodes", "16"], "r6"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(SCRIPT_PATH)] + args,
+                text=True,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr}")
+            doc = json.loads(proc.stdout)
+            self.assertEqual(doc["scenario"], expected_scenario)
+            self.assertEqual(doc["network_id"], f"x0x.resilience.{expected_scenario}")
+            self.assertGreater(len(doc["windows"]), 0)
+            if expected_scenario == "r2":
+                self.assertEqual(doc["ant_quic_version"], "0.37.3")
+                self.assertFalse(doc["stage4_remigration_supported"])
+            if expected_scenario == "r6":
+                self.assertAlmostEqual(doc["total_duration_s"], (3600.0 + 6 * 7200.0) * 0.05, places=2)
+
+
+if __name__ == "__main__":
+    unittest.main()
