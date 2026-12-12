@@ -61,8 +61,9 @@ impl ParticipationMode {
     }
 }
 
-/// C0 meaning of `relay_bytes`: outbound on topics this node does not subscribe to.
-pub const RELAY_BYTES_SEMANTICS: &str = "non_subscribed_forward";
+/// C0 meaning of `relay_bytes`: outbound on topics this node neither
+/// subscribes to nor has published to itself.
+pub const RELAY_BYTES_SEMANTICS: &str = "non_subscribed_forward_excluding_own_publish";
 
 /// Wire kinds that join or feed a pass-through PlumTree topic.
 ///
@@ -186,16 +187,68 @@ impl PublisherTopics {
     }
 }
 
+pub(crate) const LOCAL_PUBLISH_TOPICS_CAP: usize = 1024;
+
+/// Topics this node has published to. Never evicts: once full, new topics
+/// stay unrecorded and their outbound stays metered as relay.
+#[derive(Debug, Default)]
+pub(crate) struct BoundedTopicSet {
+    inner: std::sync::RwLock<HashSet<TopicId>>,
+}
+
+impl BoundedTopicSet {
+    pub(crate) fn insert(&self, topic: TopicId) {
+        if self
+            .inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&topic)
+        {
+            return;
+        }
+        let mut set = self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if set.len() < LOCAL_PUBLISH_TOPICS_CAP {
+            set.insert(topic);
+        }
+    }
+
+    /// Keys in the `TopicId` Display form used by `outbound_by_topic`.
+    #[must_use]
+    pub(crate) fn keys(&self) -> HashSet<String> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(ToString::to_string)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+}
+
 /// Corrected Leaf/Full outbound split for soak gating.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RelayMetering {
-    /// Bytes forwarded on topics this node does **not** subscribe to.
+    /// Bytes forwarded on topics this node neither subscribes to nor
+    /// published to itself.
     pub relay_bytes: u64,
     pub relay_msgs: u64,
     /// Subscribed-topic epidemic forward. saorsa-gossip's origin meter
     /// (`outbound_publish_origin.relay_bytes`) mis-labels this as relay.
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
+    /// Outbound on unsubscribed topics this node published to itself.
+    pub own_publish_bytes: u64,
+    pub own_publish_msgs: u64,
     pub relay_bytes_semantics: &'static str,
 }
 
@@ -207,18 +260,22 @@ impl RelayMetering {
             relay_msgs: 0,
             epidemic_forward_bytes: 0,
             epidemic_forward_msgs: 0,
+            own_publish_bytes: 0,
+            own_publish_msgs: 0,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
         }
     }
 }
 
-/// Split sg `outbound_by_topic` into non-subscribed relay vs subscribed epidemic.
+/// Split sg `outbound_by_topic` into subscribed epidemic, own publish on
+/// unsubscribed topics, and relay.
 ///
 /// Topic keys match `TopicId`'s Display (first 8 hex bytes).
 #[must_use]
 pub fn classify_outbound_relay_json(
     outbound_by_topic: &serde_json::Value,
     subscribed_keys: &HashSet<String>,
+    local_publish_keys: &HashSet<String>,
 ) -> RelayMetering {
     let Some(map) = outbound_by_topic.as_object() else {
         return RelayMetering::empty();
@@ -229,6 +286,9 @@ pub fn classify_outbound_relay_json(
         if subscribed_keys.contains(topic_key) {
             metering.epidemic_forward_msgs = metering.epidemic_forward_msgs.saturating_add(msgs);
             metering.epidemic_forward_bytes = metering.epidemic_forward_bytes.saturating_add(bytes);
+        } else if local_publish_keys.contains(topic_key) {
+            metering.own_publish_msgs = metering.own_publish_msgs.saturating_add(msgs);
+            metering.own_publish_bytes = metering.own_publish_bytes.saturating_add(bytes);
         } else {
             metering.relay_msgs = metering.relay_msgs.saturating_add(msgs);
             metering.relay_bytes = metering.relay_bytes.saturating_add(bytes);
@@ -308,6 +368,9 @@ pub struct ParticipationSnapshot {
     /// Subscribed-topic epidemic forward.
     pub epidemic_forward_bytes: u64,
     pub epidemic_forward_msgs: u64,
+    /// Outbound on unsubscribed topics this node published to itself.
+    pub own_publish_bytes: u64,
+    pub own_publish_msgs: u64,
     pub relay_bytes_semantics: &'static str,
     /// Whether `[network] auto_promote_public` is enabled.
     pub auto_promote_public: bool,
@@ -662,12 +725,81 @@ mod tests {
             }
         });
         let subscribed = HashSet::from(["bbbbbbbb".to_string()]);
-        let metering = classify_outbound_relay_json(&outbound, &subscribed);
+        let metering = classify_outbound_relay_json(&outbound, &subscribed, &HashSet::new());
         assert_eq!(metering.relay_bytes, 1_000_200);
         assert_eq!(metering.relay_msgs, 12);
         assert_eq!(metering.epidemic_forward_bytes, 30_000);
         assert_eq!(metering.epidemic_forward_msgs, 3);
+        assert_eq!(metering.own_publish_bytes, 0);
+        assert_eq!(metering.own_publish_msgs, 0);
         assert_eq!(metering.relay_bytes_semantics, RELAY_BYTES_SEMANTICS);
+    }
+
+    #[test]
+    fn classify_outbound_relay_counts_own_publish_on_unsubscribed_topic_apart_from_relay() {
+        let outbound = serde_json::json!({
+            "aaaaaaaa": { "eager": { "msgs": 4, "bytes": 4_000 } }
+        });
+        let local = HashSet::from(["aaaaaaaa".to_string()]);
+        let metering = classify_outbound_relay_json(&outbound, &HashSet::new(), &local);
+        assert_eq!(metering.relay_bytes, 0);
+        assert_eq!(metering.relay_msgs, 0);
+        assert_eq!(metering.own_publish_bytes, 4_000);
+        assert_eq!(metering.own_publish_msgs, 4);
+        assert_eq!(metering.epidemic_forward_bytes, 0);
+    }
+
+    #[test]
+    fn classify_outbound_relay_subscribed_wins_over_own_publish() {
+        let outbound = serde_json::json!({
+            "aaaaaaaa": { "eager": { "msgs": 1, "bytes": 100 } }
+        });
+        let keys = HashSet::from(["aaaaaaaa".to_string()]);
+        let metering = classify_outbound_relay_json(&outbound, &keys, &keys);
+        assert_eq!(metering.epidemic_forward_bytes, 100);
+        assert_eq!(metering.own_publish_bytes, 0);
+        assert_eq!(metering.relay_bytes, 0);
+    }
+
+    #[test]
+    fn classify_outbound_relay_splits_mixed_subscribed_own_publish_and_foreign() {
+        let outbound = serde_json::json!({
+            "aaaaaaaa": { "eager": { "msgs": 1, "bytes": 100 } },
+            "bbbbbbbb": { "eager": { "msgs": 2, "bytes": 200 } },
+            "cccccccc": {
+                "eager": { "msgs": 3, "bytes": 300 },
+                "iwant": { "msgs": 1, "bytes": 10 }
+            }
+        });
+        let subscribed = HashSet::from(["aaaaaaaa".to_string()]);
+        let local = HashSet::from(["bbbbbbbb".to_string()]);
+        let metering = classify_outbound_relay_json(&outbound, &subscribed, &local);
+        assert_eq!(metering.epidemic_forward_bytes, 100);
+        assert_eq!(metering.epidemic_forward_msgs, 1);
+        assert_eq!(metering.own_publish_bytes, 200);
+        assert_eq!(metering.own_publish_msgs, 2);
+        assert_eq!(metering.relay_bytes, 310);
+        assert_eq!(metering.relay_msgs, 4);
+    }
+
+    #[test]
+    fn bounded_topic_set_stops_growing_at_cap_and_never_evicts() {
+        let set = BoundedTopicSet::default();
+        let topic = |i: usize| {
+            let mut bytes = [0u8; 32];
+            bytes[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            TopicId::new(bytes)
+        };
+        for i in 0..LOCAL_PUBLISH_TOPICS_CAP {
+            set.insert(topic(i));
+        }
+        set.insert(topic(0));
+        assert_eq!(set.len(), LOCAL_PUBLISH_TOPICS_CAP);
+        set.insert(topic(LOCAL_PUBLISH_TOPICS_CAP));
+        assert_eq!(set.len(), LOCAL_PUBLISH_TOPICS_CAP);
+        let keys = set.keys();
+        assert!(keys.contains(&topic(0).to_string()));
+        assert!(!keys.contains(&topic(LOCAL_PUBLISH_TOPICS_CAP).to_string()));
     }
     #[test]
     fn auto_promote_promotes_after_thirty_positive_ticks() {
@@ -852,6 +984,8 @@ mod tests {
             relay_msgs: 0,
             epidemic_forward_bytes: 0,
             epidemic_forward_msgs: 0,
+            own_publish_bytes: 0,
+            own_publish_msgs: 0,
             relay_bytes_semantics: "",
             auto_promote_public: true,
             auto_promoted: true,

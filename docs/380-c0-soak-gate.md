@@ -29,9 +29,10 @@ C0 soak **must not** use that field. Use `GET /diagnostics/gossip` →
 
 | field | meaning |
 |---|---|
-| `relay_bytes` | outbound on topics this node does **not** subscribe to |
+| `relay_bytes` | outbound on topics this node does **not** subscribe to and did not publish to itself |
 | `epidemic_forward_bytes` | subscribed-topic epidemic forward |
-| `relay_bytes_semantics` | always `"non_subscribed_forward"` |
+| `own_publish_bytes` | outbound on unsubscribed topics this node published to itself |
+| `relay_bytes_semantics` | always `"non_subscribed_forward_excluding_own_publish"` |
 | `unsubscribed_refused_frames` | inbound GRAFT-equivalent / eager / IHAVE / IWANT / anti-entropy dropped |
 | `unsubscribed_refused_graft_equiv` | EAGER / IHAVE / IWANT subset (the GRAFT path) |
 | `passthrough_refresh_runs` | still `0` on Leaf |
