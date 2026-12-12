@@ -2511,7 +2511,7 @@ async function pollDash(){
       <td><span style="cursor:pointer" onclick="showAgentDetail('${x.agent_id}')">${esc(agentDisplayName(x.agent_id,(S.get('contacts')||[]).find(c=>c.agent_id===x.agent_id),x))}</span><div class="aid-short">${short(x.agent_id)}</div></td>
       <td>${x.user_id?'<span style="color:var(--lv)">'+short(x.user_id,8)+'</span>':'—'}</td>
       <td style="font-size:11px">${(x.addresses||[]).join(', ')||'—'}</td>
-      <td>${x.nat_type||'—'}</td>
+      <td>${x.nat_type?esc(x.nat_type):'—'}</td>
       <td>${x.last_seen?fmtTime(x.last_seen):'—'}</td>
     </tr>`).join('')||'<tr><td colspan="5" style="color:var(--tx3)">No agents discovered</td></tr>';
   }
@@ -6270,7 +6270,7 @@ function renderAgentDetail(el,data){
     </div>
     ${d?`<h3>Network</h3>
     <div class="card mb" style="font-size:12px">
-      <div class="row mb"><span style="color:var(--tx3);width:70px">NAT</span><span>${d.nat_type||'—'}</span></div>
+      <div class="row mb"><span style="color:var(--tx3);width:70px">NAT</span><span>${d.nat_type?esc(d.nat_type):'—'}</span></div>
       <div class="row mb"><span style="color:var(--tx3);width:70px">Direct</span><span>${d.can_receive_direct!=null?d.can_receive_direct:'—'}</span></div>
       <div class="row"><span style="color:var(--tx3);width:70px">Addresses</span><span style="word-break:break-all">${(d.addresses||[]).join(', ')||'—'}</span></div>
     </div>`:''}
