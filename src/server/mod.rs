@@ -783,9 +783,13 @@ async fn serve_with_options_inner(
         config.network.max_upload_mbps,
         participation.mode,
     );
+    let site_max_upload_mbps = config.network.resolved_site_max_upload_mbps();
+    let site_observed_ip = config.network.resolved_site_observed_ip();
     tracing::info!(
         max_upload_mbps = ?max_upload_mbps,
         explicit = config.network.max_upload_mbps.is_some(),
+        site_max_upload_mbps = ?site_max_upload_mbps,
+        site_observed_ip = ?site_observed_ip,
         "resolved upload cap"
     );
     let relay_forward_mode = config.network.resolved_relay_forward_mode();
@@ -974,6 +978,43 @@ async fn serve_with_options_inner(
     if let Some(uid) = agent.user_id() {
         tracing::info!("User ID: {}", uid);
     }
+
+    let self_machine_id = *agent.machine_id().as_bytes();
+    let self_promotable = participation.mode == x0x::gossip::ParticipationMode::Leaf
+        && config.network.auto_promote_public
+        && x0x::network::should_auto_enable_community_relay(
+            config.relay_service_enabled,
+            config.network.auto_promote_public,
+            true,
+            x0x::network::compute_community_relay_quota(config.network.max_upload_mbps),
+        );
+    let site_leases_dir = x0x::network::site_budget::resolve_site_leases_dir(&config.data_dir);
+    let site_lease_guard = if participation.mode == x0x::gossip::ParticipationMode::Leaf {
+        match x0x::network::site_budget::SiteLeaseGuard::acquire(
+            &site_leases_dir,
+            self_machine_id,
+            self_promotable,
+        ) {
+            Ok(guard) => {
+                tracing::debug!(
+                    lease = %guard.path().display(),
+                    promotable = self_promotable,
+                    "acquired per-site lease"
+                );
+                Some(guard)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    dir = %site_leases_dir.display(),
+                    error = %err,
+                    "failed to acquire per-site lease; will retry on census ticks"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let contacts = Arc::clone(agent.contacts());
     agent.set_contacts(Arc::clone(&contacts));
@@ -2528,9 +2569,13 @@ async fn serve_with_options_inner(
     {
         let auto_promote_enabled = config.network.auto_promote_public;
         let force_advertise_public = config.network.force_advertise_public;
-        let static_backbone = participation.mode == x0x::gossip::ParticipationMode::Full;
+        let participation_mode = participation.mode;
+        let static_backbone = participation_mode == x0x::gossip::ParticipationMode::Full;
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
+        let resolved_site_max = site_max_upload_mbps;
+        let resolved_site_observed_ip = site_observed_ip;
+        let leases_dir = site_leases_dir.clone();
         let loopback_env = std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").ok();
         let interval_env = std::env::var("X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS").ok();
         let loopback_auto_promote =
@@ -2545,6 +2590,9 @@ async fn serve_with_options_inner(
         bg_tasks.push((
             "public_auto_promote",
             spawn_built(move || async move {
+            // Kept in the census task so it lives for the daemon's lifetime
+            // and can be populated on retry if startup acquisition contended.
+            let mut site_lease_guard = site_lease_guard;
             for _ in 0..60 {
                 if let Some(pubsub) = promote_state.agent.pubsub() {
                     pubsub.set_auto_promote_state(auto_promote_enabled, false);
@@ -2555,11 +2603,120 @@ async fn serve_with_options_inner(
                     _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                 }
             }
-            if !auto_promote_enabled || static_backbone {
+            if static_backbone {
                 return;
             }
             let mut tracker =
                 x0x::gossip::PublicAutoPromoteTracker::new(auto_promote_enabled, static_backbone);
+            let mut ticks_since_start: u32 = 0;
+
+            let run_site_census = |site_lease_guard: &mut Option<
+                x0x::network::site_budget::SiteLeaseGuard,
+            >,
+                                   ns: Option<&ant_quic::NodeStatus>,
+                                   mdns: Option<ant_quic::mdns::MdnsSnapshot>,
+                                   origins: Vec<x0x::network::site_budget::SitePeerOrigin>,
+                                   ticks_since_start: u32,
+                                   network: &x0x::network::NetworkNode,
+                                   pubsub: &x0x::gossip::PubSubManager| {
+                if site_lease_guard.is_none()
+                    && participation_mode == x0x::gossip::ParticipationMode::Leaf
+                {
+                    match x0x::network::site_budget::SiteLeaseGuard::ensure_acquired(
+                        site_lease_guard,
+                        participation_mode,
+                        &leases_dir,
+                        self_machine_id,
+                        self_promotable,
+                    ) {
+                        Ok(true) => {
+                            if let Some(guard) = site_lease_guard.as_ref() {
+                                tracing::info!(
+                                    lease = %guard.path().display(),
+                                    promotable = self_promotable,
+                                    "acquired per-site lease on census retry"
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::debug!(
+                                dir = %leases_dir.display(),
+                                error = %err,
+                                "per-site lease retry failed; will retry on next census tick"
+                            );
+                        }
+                    }
+                }
+                let host_leases =
+                    x0x::network::site_budget::scan_host_lease_peers(&leases_dir, self_machine_id);
+                let (mdns_browsing, mdns_advertising, mdns_peer_ids) = mdns.as_ref().map_or_else(
+                    || (false, false, Vec::new()),
+                    |snap| {
+                        (
+                            snap.browsing,
+                            snap.advertising,
+                            x0x::network::site_budget::mdns_discovered_peer_ids(snap),
+                        )
+                    },
+                );
+                let observed_addrs: &[SocketAddr] = ns.map_or(&[], |s| s.external_addrs.as_slice());
+                let census = x0x::network::site_budget::collect_site_peers(
+                    &x0x::network::site_budget::SiteCensusInput {
+                        mode: participation_mode,
+                        self_machine_id,
+                        self_promotable,
+                        host_leases: &host_leases,
+                        mdns_browsing,
+                        mdns_advertising,
+                        ticks_since_start,
+                        site_observed_ip: resolved_site_observed_ip,
+                        mdns_peer_ids: &mdns_peer_ids,
+                        connected_origins: &origins,
+                        self_observed_addrs: observed_addrs,
+                    },
+                );
+                let plan = x0x::network::site_budget::resolve_site_effective_mbps(
+                    explicit_upload_mbps,
+                    participation_mode,
+                    resolved_site_max,
+                    census.site_peer_count,
+                );
+                network.upload_cap().apply_site_budget(
+                    plan.effective_mbps,
+                    resolved_site_max,
+                    census.site_peer_count,
+                    plan.site_cap_active,
+                );
+                pubsub.set_site_promoter_state(
+                    census.site_promoter_elected,
+                    self_promotable && !census.site_promoter_elected,
+                );
+                census
+            };
+
+            if let (Some(pubsub), Some(network)) =
+                (promote_state.agent.pubsub(), promote_state.agent.network())
+            {
+                let ns = network.node_status().await;
+                let mdns = network.mdns_snapshot().await;
+                let origins: Vec<x0x::network::site_budget::SitePeerOrigin> = network
+                    .connected_peer_origins()
+                    .await
+                    .iter()
+                    .map(Into::into)
+                    .collect();
+                let _ = run_site_census(
+                    &mut site_lease_guard,
+                    ns.as_ref(),
+                    mdns,
+                    origins,
+                    ticks_since_start,
+                    network,
+                    &pubsub,
+                );
+            }
+
             let mut ticker = tokio::time::interval(auto_promote_interval);
             ticker.tick().await;
             loop {
@@ -2567,19 +2724,40 @@ async fn serve_with_options_inner(
                     _ = shutdown_rx.changed() => break,
                     _ = ticker.tick() => {}
                 }
+                ticks_since_start = ticks_since_start.saturating_add(1);
                 let Some(pubsub) = promote_state.agent.pubsub() else {
                     continue;
                 };
                 let Some(network) = promote_state.agent.network() else {
                     continue;
                 };
-                let Some(ns) = network.node_status().await else {
+                let ns = network.node_status().await;
+                let mdns = network.mdns_snapshot().await;
+                let origins: Vec<x0x::network::site_budget::SitePeerOrigin> = network
+                    .connected_peer_origins()
+                    .await
+                    .iter()
+                    .map(Into::into)
+                    .collect();
+                let census = run_site_census(
+                    &mut site_lease_guard,
+                    ns.as_ref(),
+                    mdns,
+                    origins,
+                    ticks_since_start,
+                    network,
+                    &pubsub,
+                );
+                if !auto_promote_enabled {
+                    continue;
+                }
+                let Some(ns) = ns else {
                     continue;
                 };
                 let is_global_direct =
                     x0x::network::is_plausibly_public(&ns, force_advertise_public)
                         || (loopback_auto_promote && ns.connected_peers > 0);
-                let transition = tracker.tick(is_global_direct);
+                let transition = tracker.tick(is_global_direct && census.site_promoter_elected);
                 if !pubsub
                     .apply_auto_promote_transition(
                         transition,
@@ -2624,7 +2802,8 @@ async fn serve_with_options_inner(
                     x0x::gossip::AutoPromoteTransition::Demote => {
                         tracing::info!(
                             target: "x0x::auto_promote",
-                            "auto-demoted from bounded relay duty (lost global direct reachability)"
+                            site_promoter_elected = census.site_promoter_elected,
+                            "auto-demoted from bounded relay duty (lost global direct reachability or site-promoter election)"
                         );
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,

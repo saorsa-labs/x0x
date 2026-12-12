@@ -574,6 +574,25 @@ pub struct DaemonNetworkConfig {
     #[serde(default)]
     pub max_upload_mbps: Option<f64>,
 
+    /// Shared per-site upload budget in megabits per second (`[network] site_max_upload_mbps`).
+    ///
+    /// Unset defaults to `8.0` Mbps on Leaf daemons (`min(node_cap, max(site_max / N_site, 1.0))`);
+    /// explicit `0.0` disables per-site sharing. Never lowers an explicit
+    /// `max_upload_mbps` and never affects Full daemons.
+    #[serde(default)]
+    pub site_max_upload_mbps: Option<f64>,
+
+    /// Secondary observed-public-IP corroboration policy for per-site upload
+    /// sharing (`[network] site_observed_ip`: `"auto"`, `"always"`, or `"off"`).
+    ///
+    /// Unset defaults to `"auto"` (active post-grace only when mDNS is not both
+    /// browsing and advertising). `"always"` ignores mDNS flags post-grace
+    /// (needed on silent multicast blackholes such as AP isolation or split
+    /// VLANs where mDNS binds cleanly without delivering packets). `"off"`
+    /// disables observed-IP corroboration.
+    #[serde(default)]
+    pub site_observed_ip: Option<String>,
+
     /// MASQUE relay forwarding mode (`[network] relay_forward_mode`: `"hybrid"` or `"stream"`).
     /// Unset defaults to `"hybrid"`.
     #[serde(default)]
@@ -632,6 +651,10 @@ impl DaemonNetworkConfig {
     /// Returns a human-readable message naming the key and the bound.
     pub fn validate(&self) -> Result<(), String> {
         x0x::network::upload_cap::validate_max_upload_mbps(self.max_upload_mbps)?;
+        x0x::network::upload_cap::validate_site_max_upload_mbps(self.site_max_upload_mbps)?;
+        if let Some(ref mode) = self.site_observed_ip {
+            x0x::network::site_budget::parse_site_observed_ip_mode(mode)?;
+        }
         if let Some(ref mode) = self.relay_forward_mode {
             x0x::network::parse_relay_forward_mode(mode)?;
         }
@@ -639,6 +662,19 @@ impl DaemonNetworkConfig {
             x0x::network::parse_keep_alive_policy(policy)?;
         }
         Ok(())
+    }
+
+    /// Resolve `[network] site_max_upload_mbps` (`None` -> `Some(8.0)`, `Some(0.0)` -> `None`).
+    pub fn resolved_site_max_upload_mbps(&self) -> Option<f64> {
+        x0x::network::upload_cap::resolve_site_max_upload_mbps(self.site_max_upload_mbps)
+    }
+
+    /// Resolve `[network] site_observed_ip`, defaulting to `Auto`.
+    pub fn resolved_site_observed_ip(&self) -> x0x::network::site_budget::SiteObservedIpMode {
+        self.site_observed_ip
+            .as_deref()
+            .and_then(|s| x0x::network::site_budget::parse_site_observed_ip_mode(s).ok())
+            .unwrap_or_default()
     }
 
     /// Resolve `[network] relay_forward_mode`, defaulting to `Hybrid`.
@@ -662,6 +698,8 @@ impl Default for DaemonNetworkConfig {
     fn default() -> Self {
         Self {
             max_upload_mbps: None,
+            site_max_upload_mbps: None,
+            site_observed_ip: None,
             relay_forward_mode: None,
             auto_migrate: true,
             standby_relay_failover: true,
@@ -2736,5 +2774,80 @@ abort_on_stall = true
         assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
         assert!(opted_in.network.force_advertise_public);
         assert!(opted_in.network.validate().is_ok());
+    }
+
+    #[test]
+    fn network_site_max_upload_mbps_defaults_parses_and_validates() {
+        let default_cfg: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(default_cfg.network.site_max_upload_mbps, None);
+        assert_eq!(
+            default_cfg.network.resolved_site_max_upload_mbps(),
+            Some(x0x::network::upload_cap::DEFAULT_SITE_MAX_UPLOAD_MBPS)
+        );
+        assert!(default_cfg.network.validate().is_ok());
+
+        let (parsed, ignored) = super::super::config::parse_with_ignored_keys(
+            "[network]\nsite_max_upload_mbps = 6.0\n",
+        )
+        .expect("parses");
+        assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+        assert_eq!(parsed.network.site_max_upload_mbps, Some(6.0));
+        assert_eq!(parsed.network.resolved_site_max_upload_mbps(), Some(6.0));
+        assert!(parsed.network.validate().is_ok());
+
+        let disabled: DaemonConfig =
+            toml::from_str("[network]\nsite_max_upload_mbps = 0.0\n").expect("zero parses");
+        assert_eq!(disabled.network.site_max_upload_mbps, Some(0.0));
+        assert_eq!(disabled.network.resolved_site_max_upload_mbps(), None);
+        assert!(disabled.network.validate().is_ok());
+
+        for bad in [
+            "[network]\nsite_max_upload_mbps = -1.0\n",
+            "[network]\nsite_max_upload_mbps = 0.001\n",
+            "[network]\nsite_max_upload_mbps = 200000.0\n",
+        ] {
+            let cfg: DaemonConfig = toml::from_str(bad).expect("invalid value parses as f64");
+            let err = cfg.network.validate().unwrap_err();
+            assert!(
+                err.contains("site_max_upload_mbps"),
+                "error should name site_max_upload_mbps: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn network_site_observed_ip_defaults_parses_and_validates() {
+        use x0x::network::site_budget::SiteObservedIpMode;
+
+        let default_cfg: DaemonConfig = toml::from_str("").expect("empty config parses");
+        assert_eq!(default_cfg.network.site_observed_ip, None);
+        assert_eq!(
+            default_cfg.network.resolved_site_observed_ip(),
+            SiteObservedIpMode::Auto
+        );
+        assert!(default_cfg.network.validate().is_ok());
+
+        for (raw, expected) in [
+            ("auto", SiteObservedIpMode::Auto),
+            ("always", SiteObservedIpMode::Always),
+            ("off", SiteObservedIpMode::Off),
+        ] {
+            let (parsed, ignored) = super::super::config::parse_with_ignored_keys(&format!(
+                "[network]\nsite_observed_ip = \"{raw}\"\n"
+            ))
+            .expect("parses");
+            assert!(ignored.is_empty(), "expected no ignored keys: {ignored:?}");
+            assert_eq!(parsed.network.site_observed_ip.as_deref(), Some(raw));
+            assert_eq!(parsed.network.resolved_site_observed_ip(), expected);
+            assert!(parsed.network.validate().is_ok());
+        }
+
+        let bad: DaemonConfig =
+            toml::from_str("[network]\nsite_observed_ip = \"sometimes\"\n").expect("parses");
+        let err = bad.network.validate().unwrap_err();
+        assert!(
+            err.contains("site_observed_ip"),
+            "error should name site_observed_ip: {err}"
+        );
     }
 }
