@@ -1228,6 +1228,10 @@ pub(super) struct AppState {
     /// none of them keeps the Agent and its exclusive `history.db`
     /// connection alive after `shutdown_and_wait`.
     pub(super) detached_tasks: StdMutex<Option<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Spawn-site labels for tasks in [`Self::detached_tasks`], keyed by task
+    /// id. Lock order: `detached_tasks`, then this.
+    pub(super) detached_task_labels:
+        StdMutex<HashMap<tokio::task::Id, &'static std::panic::Location<'static>>>,
     /// #1269 r2: admitted applies that persist group state (a pulled
     /// control blob's apply, the owner-certificate join retry) and, since
     /// #1275, every apply a server listener runs for an event it received
@@ -1819,6 +1823,7 @@ impl AppState {
     /// #1269: spawn `task` and register it in [`AppState::detached_tasks`],
     /// so the shutdown tail drains it (grace, then abort). Once shutdown has
     /// closed admission, `task` is dropped unrun and `false` is returned.
+    #[track_caller]
     pub(super) fn spawn_detached<F>(&self, task: F) -> bool
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -1830,20 +1835,33 @@ impl AppState {
     /// abort handle so a WebSocket session can stop one child on
     /// unsubscribe without dropping the drain's `JoinHandle`. `None` once
     /// shutdown has closed admission; `task` is not started.
+    #[track_caller]
     pub(super) fn spawn_detached_with_abort<F>(&self, task: F) -> Option<tokio::task::AbortHandle>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let caller = std::panic::Location::caller();
         let mut guard = self
             .detached_tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let tasks = guard.as_mut()?;
+        let mut labels = self
+            .detached_task_labels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Reap finished tasks so the registry holds only live ones.
-        tasks.retain(|task| !task.is_finished());
+        tasks.retain(|task| {
+            let live = !task.is_finished();
+            if !live {
+                labels.remove(&task.id());
+            }
+            live
+        });
         // #1699: a step that a staged re-seat join spawns stays in its scope.
         let handle = tokio::spawn(super::reseat_scope::inherit_reseat_scope(task));
         let abort = handle.abort_handle();
+        labels.insert(handle.id(), caller);
         tasks.push(handle);
         Some(abort)
     }
