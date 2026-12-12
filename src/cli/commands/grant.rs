@@ -1,6 +1,6 @@
 //! `x0x grant issue|list|revoke|received|renew|data` — ADR-0070 §2 share grants.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::Result;
 
 /// `x0x grant issue GRANT_JSON` — GRANT_JSON is the `POST /grants` body
@@ -109,31 +109,6 @@ fn granted_store_path(agent: &str, group: &str, store: &str, key: Option<&str>) 
         path.push_str(&encode_segment(segment)?);
     }
     Ok(path)
-}
-
-/// Percent-encode `text` as one URL path segment: every byte but the RFC
-/// 3986 unreserved set (`A-Z a-z 0-9 - . _ ~`) becomes `%XX`, so a `/`,
-/// `?`, `#` or `%` in user text cannot end or change the segment.
-///
-/// # Errors
-///
-/// `text` is empty, `.` or `..` (review of #1966). A URL client resolves
-/// a dot segment, encoded or not, so `rm X .. .. ID` would reach
-/// `DELETE /grants/ID` and revoke that grant; an empty part would shift
-/// the others.
-fn encode_segment(text: &str) -> Result<String> {
-    if matches!(text, "" | "." | "..") {
-        anyhow::bail!("a path part cannot be empty, `.` or `..` (got {text:?})");
-    }
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    Ok(out)
 }
 
 /// `x0x grant renew GRANT_ID [--ttl-secs N] [--deliver-to AGENT]... [--no-names]` — renew an

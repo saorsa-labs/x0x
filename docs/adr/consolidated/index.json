@@ -47,7 +47,7 @@
       "revision": 1,
       "path": "A06-r01-gossip-relay-roles-and-resource-limits.md",
       "title": "Gossip Relay Roles and Resource Limits",
-      "sha256": "78477c342a78d3fd3211301f4bdc575d14b039561e67d2ea19e740e6bba06e35"
+      "sha256": "424252718d6bd21a25853a500bda08d830dc5532150387f52d4f2138a9839a2e"
     },
     {
       "id": "A07",
@@ -61,7 +61,7 @@
       "revision": 1,
       "path": "A08-r01-groups-home-membership-and-repair.md",
       "title": "Groups Home Membership and Repair",
-      "sha256": "cd58e4bc58bb3c3b78c2c8b34e547220f279f2088285733e50e6025297deca18"
+      "sha256": "31b966a4aa3b56dc9e4a696f3821b6f2da1f84d7c7923e6d64da13a9774a9d47"
     },
     {
       "id": "A09",
@@ -82,7 +82,7 @@
       "revision": 1,
       "path": "A11-r01-local-api-applications-and-human-interface.md",
       "title": "Local API Applications and Human Interface",
-      "sha256": "de3ba3a8d36bbdd15acf3fa2c84b57f1cb390e50532438b88079afe511c9f664"
+      "sha256": "33d0d1b7395a04bdc1d1c541b8329980e3ee9a3be9547b2dc2023d20ead551e1"
     },
     {
       "id": "A12",
@@ -110,7 +110,7 @@
       "revision": 1,
       "path": "A15-r01-compatibility-validation-and-decision-rules.md",
       "title": "Compatibility Validation and Decision Rules",
-      "sha256": "f5c07f87c7cf91f29f443e38bcf36f663982c74c48a201fc458e5d74e4ca2b61"
+      "sha256": "17089b86f01c9fe5de3d0ba4b11fe4e2e23e8164a1b6613da860f468a18ce64d"
     }
   ]
 }

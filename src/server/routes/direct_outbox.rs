@@ -402,6 +402,17 @@ impl DirectSendTerminal {
         matches!(self, Self::Delivered | Self::DeliveredLate)
     }
 
+    /// #2454: the history delivery state this outcome reads as. A cancelled
+    /// send reads `failed`; the receipt keeps the `cancelled` detail.
+    fn history_state(&self) -> crate::history::DmDeliveryState {
+        use crate::history::DmDeliveryState;
+        match self {
+            Self::Delivered | Self::DeliveredLate => DmDeliveryState::Delivered,
+            Self::Expired => DmDeliveryState::Expired,
+            Self::Failed(_) | Self::Cancelled => DmDeliveryState::Failed,
+        }
+    }
+
     /// The receipt this outcome reads as.
     fn receipt(self, payload_digest: [u8; 32]) -> DirectSendReceipt {
         let (status, error) = self.wire();
@@ -942,7 +953,7 @@ impl DirectSendTransport for AgentDirectSendTransport<'_> {
                 budget,
                 self.0
                     .agent
-                    .send_direct_with_config_with_provenance(&recipient, payload, config),
+                    .send_direct_queued_attempt(&recipient, payload, config),
             )
             .await
             {
@@ -1069,6 +1080,8 @@ struct DirectSendOutboxInner {
     unresponsive: std::sync::Mutex<HashMap<String, UnresponsiveState>>,
     offline_probe_after: std::sync::Mutex<HashMap<String, u64>>,
     woken: std::sync::Mutex<HashSet<String>>,
+    /// #2454: where committed outcomes are mirrored. Unset: no mirror.
+    history: std::sync::OnceLock<crate::history::HistoryHandle>,
 }
 
 /// The durable send outbox: the SQLite store, the locks and the
@@ -1127,6 +1140,23 @@ impl DirectSendOutboxInner {
         self.terminal
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a committed outcome in the terminal ledger and mirror it to
+    /// the send's history row (#2454). Every terminal outcome goes through
+    /// here.
+    fn record_terminal(
+        &self,
+        terminal: &mut TerminalLedger,
+        request_id: [u8; 16],
+        outcome: DirectSendTerminal,
+        digest: [u8; 32],
+        now_ms: u64,
+    ) {
+        if let Some(history) = self.history.get() {
+            history.mirror_dm_delivery(request_id, None, outcome.history_state());
+        }
+        terminal.record(request_id, outcome, digest, now_ms);
     }
 
     fn build_outcome_rows(&self, outcomes: &[Outcome], wall_now_ms: u64) -> Vec<OutcomeRow> {
@@ -1342,7 +1372,8 @@ impl DirectSendOutboxInner {
         {
             return CancelOutcome::NotDurable(e);
         }
-        self.terminal().record(
+        self.record_terminal(
+            &mut self.terminal(),
             request_id,
             DirectSendTerminal::Cancelled,
             digest,
@@ -1410,7 +1441,7 @@ impl DirectSendOutboxInner {
         {
             let mut terminal = self.terminal();
             for (request_id, outcome, digest) in outcomes {
-                terminal.record(request_id, outcome, digest, wall_now_ms);
+                self.record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
             }
         }
         let count = held.len();
@@ -1471,7 +1502,8 @@ impl DirectSendOutboxInner {
                 tracing::error!("#1109: failed to record a late ACK: {e}");
                 return false;
             }
-            self.terminal().record(
+            self.record_terminal(
+                &mut self.terminal(),
                 request_id,
                 DirectSendTerminal::Delivered,
                 attempted,
@@ -1503,7 +1535,8 @@ impl DirectSendOutboxInner {
                     .await
                 {
                     Ok(()) => {
-                        self.terminal().record(
+                        self.record_terminal(
+                            &mut self.terminal(),
                             request_id,
                             DirectSendTerminal::DeliveredLate,
                             digest,
@@ -1538,8 +1571,15 @@ impl DirectSendOutbox {
                 unresponsive: std::sync::Mutex::new(HashMap::new()),
                 offline_probe_after: std::sync::Mutex::new(HashMap::new()),
                 woken: std::sync::Mutex::new(HashSet::new()),
+                history: std::sync::OnceLock::new(),
             }),
         }
+    }
+
+    /// #2454: mirror committed outcomes to `history` from now on. Only the
+    /// first call takes effect.
+    pub(in crate::server) fn mirror_outcomes_to(&self, history: crate::history::HistoryHandle) {
+        let _ = self.inner.history.set(history);
     }
 
     #[cfg(test)]
@@ -1603,7 +1643,8 @@ impl DirectSendOutbox {
             .await?;
         let mut terminal = self.inner.terminal();
         for (request_id, outcome, digest) in outcomes {
-            terminal.record(request_id, outcome, digest, wall_now_ms);
+            self.inner
+                .record_terminal(&mut terminal, request_id, outcome, digest, wall_now_ms);
         }
         Ok(())
     }
@@ -2404,7 +2445,8 @@ impl DirectSendOutbox {
                                     terminal.note_machine(&request_id, machine);
                                 }
                                 for (request_id, outcome, digest) in &outcomes {
-                                    terminal.record(
+                                    inner.record_terminal(
+                                        &mut terminal,
                                         *request_id,
                                         outcome.clone(),
                                         *digest,
