@@ -242,7 +242,8 @@ class TestNatMatrixX0x(unittest.TestCase):
             self.assertEqual(MOD.resolve_ant_quic_version(lock_single), "0.38.0")
             self.assertEqual(MOD.check_x6_ant_quic_version(lock_single), "0.38.0")
 
-            with self.assertRaises(MOD.ScenarioSkipped):
+            self.assertIsNone(MOD.resolve_ant_quic_version(Path(tmp) / "missing.lock"))
+            with self.assertRaises(MOD.InfraError):
                 MOD.check_x6_ant_quic_version(Path(tmp) / "missing.lock")
 
     def test_x6_and_x7_helpers(self) -> None:
@@ -1095,6 +1096,113 @@ class TestNatMatrixX0x(unittest.TestCase):
         self.assertEqual(src.diag_calls, 2)
         MOD._wait_gossip_discover(src, target, timeout_s=5.0, required_addr_prefix="198.52.5.10:")
         self.assertEqual(src.disc_calls, 2)
+
+    def test_x7_send_dm_budget_and_fail_window_cover_raw_dial_budget(self) -> None:
+        self.assertGreaterEqual(MOD.x7_send_dm_budget(3500), 65.0)
+        self.assertGreater(MOD.x7_send_dm_budget(3500), MOD.X0XD_RAW_DIAL_BUDGET_S + 3.5)
+        self.assertGreater(MOD.x7_send_dm_budget(15000), MOD.X0XD_RAW_DIAL_BUDGET_S + 15.0)
+        self.assertGreaterEqual(MOD.X7_PEER_RELAY_FAIL_WINDOW_MS, 300_000)
+
+    def test_api_post_raw_handles_bounded_timeouts_without_leaking_token(self) -> None:
+        handle = object.__new__(MOD.X0xdHandle)
+        handle.name = "peer_a"
+        handle.ns = "x0m_test_pa"
+        handle.token = "super-secret-bearer-token"
+
+        timeout_proc = mock.Mock(returncode=28, stdout="000", stderr="curl: (28) Operation timed out")
+        with mock.patch.object(MOD, "netns_exec", return_value=timeout_proc):
+            status, body = handle.api_post_raw("/direct/send", {"agent_id": "aa" * 32}, timeout=65.0)
+        self.assertEqual(status, 0)
+        self.assertFalse(body["ok"])
+        self.assertTrue(body["timeout"])
+        self.assertEqual(body["curl_rc"], 28)
+        self.assertNotIn("super-secret-bearer-token", json.dumps(body))
+
+        with mock.patch.object(
+            MOD, "netns_exec", side_effect=MOD.subprocess.TimeoutExpired(cmd=["curl"], timeout=70.0)
+        ):
+            status2, body2 = handle.api_post_raw("/direct/send", {"agent_id": "aa" * 32}, timeout=65.0)
+        self.assertEqual(status2, 0)
+        self.assertFalse(body2["ok"])
+        self.assertTrue(body2["timeout"])
+        self.assertNotIn("super-secret-bearer-token", json.dumps(body2))
+
+        err_proc = mock.Mock(returncode=7, stdout="", stderr="curl: (7) Failed to connect")
+        with mock.patch.object(MOD, "netns_exec", return_value=err_proc):
+            with self.assertRaises(MOD.InfraError) as exc:
+                handle.api_post_raw("/direct/send", {"agent_id": "aa" * 32}, timeout=10.0)
+        self.assertIn("curl rc=7", str(exc.exception))
+        self.assertNotIn("super-secret-bearer-token", str(exc.exception))
+
+        ok_proc = mock.Mock(returncode=0, stdout='{"ok":true,"path":"relayed"}\n200', stderr="")
+        with mock.patch.object(MOD, "netns_exec", return_value=ok_proc):
+            status3, body3 = handle.api_post_raw("/direct/send", {"agent_id": "aa" * 32}, timeout=65.0)
+        self.assertEqual(status3, 200)
+        self.assertEqual(body3, {"ok": True, "path": "relayed"})
+
+    def test_wait_dm_capability_retained_triggers_targeted_refresh(self) -> None:
+        bob_id = "bb" * 32
+        clock = {"t": 0.0}
+
+        class FakeSender:
+            name = "peer_a"
+
+            def __init__(self) -> None:
+                self.refreshes: list[str] = []
+                self.retained = False
+
+            def dm_diag(self, agent: str | None = None) -> dict:
+                if self.retained:
+                    return {
+                        "per_peer_digest": {
+                            "rows": [
+                                {
+                                    "agent_id": agent,
+                                    "capability_record_state": "retained",
+                                    "base_advert": {"state": "fresh"},
+                                }
+                            ]
+                        }
+                    }
+                return {"per_peer_digest": {"rows": []}}
+
+            def trigger_capability_refresh(self, to_agent: str, *, timeout: float = 20.0) -> tuple[int, dict]:
+                self.refreshes.append(to_agent)
+                self.retained = True
+                return 409, {"ok": False, "error": "ack_semantics_unavailable"}
+
+        class FakeTarget:
+            name = "peer_b"
+            agent_id = bob_id
+
+        sender = FakeSender()
+        MOD._wait_dm_capability_retained(
+            sender,
+            FakeTarget(),
+            timeout_s=10.0,
+            interval_s=0.5,
+            sleep_fn=lambda dt: clock.__setitem__("t", clock["t"] + dt),
+            now_fn=lambda: clock["t"],
+        )
+        self.assertEqual(sender.refreshes, [bob_id])
+
+        # Verify trigger_capability_refresh sends durable=True, prefer_raw=False.
+        real_handle = object.__new__(MOD.X0xdHandle)
+        captured: dict = {}
+
+        def fake_post_raw(path: str, body: dict, timeout: float = 25.0) -> tuple[int, dict]:
+            captured["path"] = path
+            captured["body"] = body
+            captured["timeout"] = timeout
+            return 200, {"ok": True}
+
+        real_handle.api_post_raw = fake_post_raw  # type: ignore[method-assign]
+        real_handle.trigger_capability_refresh(bob_id, timeout=18.0)
+        self.assertEqual(captured["path"], "/direct/send")
+        self.assertIs(captured["body"]["require_durable_app_ack"], True)
+        self.assertIs(captured["body"]["prefer_raw_quic_if_connected"], False)
+        self.assertEqual(captured["body"]["agent_id"], bob_id)
+        self.assertEqual(captured["timeout"], 18.0)
 
 
 if __name__ == "__main__":

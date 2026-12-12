@@ -52,6 +52,10 @@ class ScenarioSkipped(Exception):
 
 X6_MIN_ANT_QUIC_VERSION: tuple[int, int, int] = (0, 37, 3)
 DEFAULT_CARGO_LOCK: Path = Path(__file__).resolve().parents[2] / "Cargo.lock"
+# x0xd send_direct_raw_quic runs REPAIR_TIMEOUT (3s) + CONNECT_TO_AGENT_OVERALL_BUDGET (50s)
+# before returning a raw-dial failure or engaging PeerRelay.
+X0XD_RAW_DIAL_BUDGET_S: float = 55.0
+X7_PEER_RELAY_FAIL_WINDOW_MS: int = 300_000
 
 PR_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4")
 NIGHTLY_SCENARIO_KEYS: tuple[str, ...] = ("x1", "x2", "x3", "x4", "x5", "x6", "x7")
@@ -149,6 +153,8 @@ def check_x6_ant_quic_version(
     min_version: tuple[int, int, int] = X6_MIN_ANT_QUIC_VERSION,
 ) -> str:
     """Require ant-quic >= 0.37.3 for x6; otherwise raise ScenarioSkipped."""
+    if not cargo_lock_path.is_file():
+        raise InfraError(f"x6 precondition check failed: Cargo.lock not found at {cargo_lock_path}")
     ver_str = resolve_ant_quic_version(cargo_lock_path)
     parsed = parse_semver_tuple(ver_str) if ver_str else None
     min_str = ".".join(str(part) for part in min_version)
@@ -337,6 +343,11 @@ def build_nat_router_ruleset(
         "    }\n"
         "}\n"
     )
+
+
+def x7_send_dm_budget(raw_ack_ms: int) -> float:
+    """Compute a bounded HTTP timeout exceeding x0xd's worst-case raw-dial + ACK budget."""
+    return max(65.0, X0XD_RAW_DIAL_BUDGET_S + (raw_ack_ms / 1000.0) + 6.5)
 
 
 def assert_dm_raw_quic(resp: dict[str, Any], label: str) -> None:
@@ -530,28 +541,47 @@ class X0xdHandle:
         return json.loads(res.stdout)
 
     def api_post_raw(self, path: str, body: dict[str, Any], timeout: float = 25.0) -> tuple[int, dict[str, Any]]:
-        """POST JSON and return (http_status, body_dict) without failing on 4xx/5xx."""
-        res = netns_exec(
-            self.ns,
-            [
-                "curl",
-                "-sS",
-                "--max-time",
-                str(int(timeout)),
-                "-w",
-                "\n%{http_code}",
-                "-X",
-                "POST",
-                "-H",
-                f"Authorization: Bearer {self.token}",
-                "-H",
-                "Content-Type: application/json",
-                "-d",
-                json.dumps(body),
-                f"http://127.0.0.1:12700{path}",
-            ],
-            timeout=timeout + 5.0,
-        )
+        """POST JSON and return (http_status, body_dict) without failing on 4xx/5xx or bounded timeouts."""
+        try:
+            res = netns_exec(
+                self.ns,
+                [
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    str(int(timeout)),
+                    "-w",
+                    "\n%{http_code}",
+                    "-X",
+                    "POST",
+                    "-H",
+                    f"Authorization: Bearer {self.token}",
+                    "-H",
+                    "Content-Type: application/json",
+                    "-d",
+                    json.dumps(body),
+                    f"http://127.0.0.1:12700{path}",
+                ],
+                check=False,
+                timeout=timeout + 5.0,
+            )
+        except subprocess.TimeoutExpired:
+            return 0, {
+                "ok": False,
+                "timeout": True,
+                "error": f"{self.name} POST {path} exceeded subprocess timeout ({timeout + 5.0:.0f}s)",
+            }
+        if res.returncode == 28:
+            return 0, {
+                "ok": False,
+                "timeout": True,
+                "curl_rc": 28,
+                "error": f"{self.name} POST {path} timed out after {int(timeout)}s: {res.stderr.strip()}",
+            }
+        if res.returncode != 0:
+            raise InfraError(
+                f"{self.name} POST {path} failed (curl rc={res.returncode}): {res.stderr.strip()}"
+            )
         raw_out = res.stdout.rstrip("\n")
         body_text, sep, status_str = raw_out.rpartition("\n")
         if not sep:
@@ -593,7 +623,7 @@ class X0xdHandle:
         )
 
     def send_dm_raw(
-        self, to_agent: str, msg: str, *, raw_ack_ms: int = 4000, timeout: float = 30.0
+        self, to_agent: str, msg: str, *, raw_ack_ms: int = 4000, timeout: float = 65.0
     ) -> tuple[int, dict[str, Any]]:
         b64 = base64.b64encode(msg.encode("utf-8")).decode("ascii")
         return self.api_post_raw(
@@ -609,10 +639,35 @@ class X0xdHandle:
             timeout=max(timeout, (raw_ack_ms / 1000.0) + 15.0),
         )
 
+    def trigger_capability_refresh(self, to_agent: str, *, timeout: float = 20.0) -> tuple[int, dict[str, Any]]:
+        """Trigger x0xd's targeted DM capability refresh (ADR 0030) for to_agent."""
+        b64 = base64.b64encode(b"x0x-cap-refresh-probe").decode("ascii")
+        return self.api_post_raw(
+            "/direct/send",
+            {
+                "agent_id": to_agent,
+                "payload": b64,
+                "require_durable_app_ack": True,
+                "prefer_raw_quic_if_connected": False,
+            },
+            timeout=timeout,
+        )
+
+    def _signal_proc(self, sig: int) -> None:
+        if self.proc.poll() is not None:
+            return
+        try:
+            if sig == signal.SIGKILL:
+                self.proc.kill()
+            else:
+                self.proc.terminate()
+        except PermissionError:
+            sudo_cmd(["kill", f"-{int(sig)}", str(self.proc.pid)], check=False)
+
     def kill(self) -> None:
         """Abruptly terminate x0xd with SIGKILL (simulates relay crash)."""
         if self.proc.poll() is None:
-            self.proc.kill()
+            self._signal_proc(signal.SIGKILL)
             self.proc.wait(timeout=4.0)
         if self._log_fp is not None and not self._log_fp.closed:
             self._log_fp.close()
@@ -629,11 +684,11 @@ class X0xdHandle:
 
     def stop(self) -> None:
         if self.proc.poll() is None:
-            self.proc.terminate()
+            self._signal_proc(signal.SIGTERM)
             try:
                 self.proc.wait(timeout=4.0)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                self._signal_proc(signal.SIGKILL)
                 self.proc.wait(timeout=2.0)
         if self._log_fp is not None and not self._log_fp.closed:
             self._log_fp.close()
@@ -1271,6 +1326,36 @@ def _wait_gossip_discover(
     raise AssertionFailure(f"{src.name} failed to discover {target.name} via gossip within {timeout_s}s{extra}")
 
 
+def _wait_dm_capability_retained(
+    src: Any,
+    target: Any,
+    timeout_s: float = 30.0,
+    *,
+    interval_s: float = 1.0,
+    sleep_fn: Any = time.sleep,
+    now_fn: Any = time.monotonic,
+) -> None:
+    """Wait for src to retain target's DM capability advert, firing targeted refresh under L3 mode."""
+    deadline = now_fn() + timeout_s
+    step = 0
+    last_err: Exception | None = None
+    while now_fn() < deadline:
+        try:
+            if dm_capability_retained(src.dm_diag(target.agent_id), target.agent_id):
+                return
+            if step % 3 == 1:
+                src.trigger_capability_refresh(target.agent_id, timeout=20.0)
+            last_err = None
+        except InfraError as exc:
+            last_err = exc
+        step += 1
+        sleep_fn(interval_s)
+    extra = f" (last_err={last_err})" if last_err is not None else ""
+    raise AssertionFailure(
+        f"{src.name} failed to retain {target.name} DM capability advert within {timeout_s}s{extra}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # x0xd NAT-Matrix Scenarios
 # ---------------------------------------------------------------------------
@@ -1787,8 +1872,24 @@ def run_x5_full_cone_and_mixed_nat(binary: Path, artifacts: Path) -> dict[str, A
             acct_token: str,
             *,
             require_direct: bool = False,
+            require_relay: bool = False,
+            connect_attempts: int = 2,
         ) -> dict[str, Any]:
-            conn_resp = dialer.api_post("/agents/connect", {"agent_id": target.agent_id}, timeout=35.0)
+            conn_resp: dict[str, Any] = {}
+            for attempt in range(1, connect_attempts + 1):
+                status, conn_resp = dialer.api_post_raw(
+                    "/agents/connect", {"agent_id": target.agent_id}, timeout=55.0
+                )
+                if status == 0 or conn_resp.get("timeout"):
+                    raise AssertionFailure(
+                        f"X5 {pair_name} /agents/connect attempt {attempt} timed out after 55s: {conn_resp}"
+                    )
+                outcome = str(conn_resp.get("outcome", "")).lower()
+                if status == 200 and conn_resp.get("ok") and outcome not in ("unreachable", "not_found", "notfound"):
+                    break
+                if attempt < connect_attempts:
+                    target.announce()
+                    time.sleep(1.0)
             assert_connect_ok(conn_resp, f"X5 {pair_name}")
             wait_until(
                 lambda: any(
@@ -1827,6 +1928,12 @@ def run_x5_full_cone_and_mixed_nat(binary: Path, artifacts: Path) -> dict[str, A
                         f"X5 {pair_name} expected direct path: direct_pkts_delta={direct_pkts_delta}, "
                         f"direct_bytes_delta={direct_bytes_delta}, relay_bytes_delta={relay_bytes_delta}"
                     )
+            elif require_relay:
+                if relay_bytes_delta <= 0:
+                    raise AssertionFailure(
+                        f"X5 {pair_name} expected MASQUE relay forwarding: "
+                        f"direct_bytes_delta={direct_bytes_delta}, relay_bytes_delta={relay_bytes_delta}"
+                    )
             elif direct_bytes_delta <= 0 and relay_bytes_delta <= 0:
                 raise AssertionFailure(
                     f"X5 {pair_name} recorded 0 direct and 0 relay bytes during 4 DMs"
@@ -1842,14 +1949,28 @@ def run_x5_full_cone_and_mixed_nat(binary: Path, artifacts: Path) -> dict[str, A
             }
 
         res_fc_prc = exercise_pair("fc_prc", dprc, dfc, "pair_fc_prc", require_direct=True)
+        fc_inbound_pkts, _ = parse_nft_counter(lab.dump_nft(rfc_ns), "full_cone_inbound")
+        if fc_inbound_pkts <= 0:
+            raise AssertionFailure(
+                f"X5 full_cone_inbound counter did not increment on r_fc (pkts={fc_inbound_pkts})"
+            )
+
+        res_fc_sym = exercise_pair("fc_sym", dsym, dfc, "pair_fc_sym", require_direct=True)
+        # Check full_cone_dnat after fc_sym: dsym's masquerade fully-random source port guarantees a
+        # CT_NEW inbound flow hitting prerouting DNAT, avoiding the fc_prc auto-connect conntrack race.
         fc_dnat_pkts, _ = parse_nft_counter(lab.dump_nft(rfc_ns), "full_cone_dnat")
         if fc_dnat_pkts <= 0:
             raise AssertionFailure(f"X5 full_cone_dnat counter did not increment on r_fc (pkts={fc_dnat_pkts})")
 
-        res_fc_sym = exercise_pair("fc_sym", dsym, dfc, "pair_fc_sym", require_direct=False)
-        res_sym_prc = exercise_pair("sym_prc", dsym, dprc, "pair_sym_prc", require_direct=False)
+        # Symmetric <-> Port-Restricted cannot punch directly without port prediction. After fc_sym,
+        # dsym has observed two distinct external ports (relay + peer_fc), detected symmetric NAT, and
+        # opened a proactive MASQUE relay session on 198.52.3.10:<ephemeral>. Mirror x2: wait for dprc
+        # to discover dsym's relay address and have dprc dial dsym outbound through r_b.
+        _wait_gossip_discover(dprc, dsym, timeout_s=35.0, required_addr_prefix="198.52.3.10:")
+        res_sym_prc = exercise_pair("sym_prc", dprc, dsym, "pair_sym_prc", require_relay=True)
 
         return {
+            "full_cone_inbound_pkts": fc_inbound_pkts,
             "full_cone_dnat_pkts": fc_dnat_pkts,
             "fc_prc": res_fc_prc,
             "fc_sym": res_fc_sym,
@@ -2064,6 +2185,10 @@ def run_x6_standby_relay_kill_and_remigration(
                 )
         post_prekill_snap = relay_bytes_snapshot()
         prekill_deltas = {name: post_prekill_snap[name] - pre_kill_snap[name] for name in ("rel1", "rel2")}
+        if max(prekill_deltas.values()) <= 0:
+            raise AssertionFailure(
+                f"X6 Stage 5 neither relay forwarded bytes before relay kill: deltas={prekill_deltas}"
+            )
         active_name, survivor_name = select_active_relay(prekill_deltas)
         active_rel = relays[active_name]
         survivor_rel = relays[survivor_name]
@@ -2174,7 +2299,7 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
                 "enabled": True,
                 "require_contact_to_relay": False,
                 "fail_threshold": 3,
-                "fail_window_ms": 120_000,
+                "fail_window_ms": X7_PEER_RELAY_FAIL_WINDOW_MS,
                 "candidates": [],
             },
         )
@@ -2187,9 +2312,11 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             "enabled": True,
             "require_contact_to_relay": False,
             "fail_threshold": 3,
-            "fail_window_ms": 120_000,
+            "fail_window_ms": X7_PEER_RELAY_FAIL_WINDOW_MS,
             "candidates": [charlie_agent_id],
         }
+        # Start peer_a first and wait for charlie <-> peer_a mesh readiness before starting peer_b so
+        # peer_b's initial L3 capability advert propagates to peer_a; targeted refresh covers any miss.
         da = lab.start_daemon(
             "peer_a",
             pa_ns,
@@ -2197,7 +2324,13 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             bootstrap_peers=["198.52.3.10:5483"],
             relay_service_enabled=False,
             peer_relay=peer_relay_cfg,
-            wait_ready=False,
+            wait_ready=True,
+        )
+        wait_until(
+            lambda: peer_transport_generation(charlie.diag(), da.machine_id) is not None,
+            20.0,
+            interval_s=0.5,
+            desc="x7 charlie connected to peer_a before peer_b startup",
         )
         db = lab.start_daemon(
             "peer_b",
@@ -2206,10 +2339,8 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             bootstrap_peers=["198.52.3.10:5483"],
             relay_service_enabled=False,
             peer_relay=peer_relay_cfg,
-            wait_ready=False,
+            wait_ready=True,
         )
-        da.wait_ready()
-        db.wait_ready()
 
         _wait_gossip_discover(da, db, timeout_s=35.0)
         _wait_gossip_discover(db, da, timeout_s=20.0)
@@ -2217,19 +2348,6 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
         _wait_gossip_discover(charlie, db, timeout_s=25.0)
         _wait_gossip_discover(db, charlie, timeout_s=20.0)
 
-        # PeerRelay needs peer_b's ML-KEM-768 capability advert retained on peer_a to seal RelayedDm.
-        def check_cap_retained() -> bool:
-            if dm_capability_retained(da.dm_diag(db.agent_id), db.agent_id):
-                return True
-            db.announce()
-            return False
-
-        wait_until(
-            check_cap_retained,
-            30.0,
-            interval_s=1.0,
-            desc="x7 peer_a retained peer_b DM capability advert",
-        )
         wait_until(
             lambda: peer_transport_generation(charlie.diag(), da.machine_id) is not None
             and peer_transport_generation(charlie.diag(), db.machine_id) is not None,
@@ -2237,14 +2355,28 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             interval_s=0.5,
             desc="x7 charlie connected to peer_a and peer_b",
         )
+        # PeerRelay needs peer_b's ML-KEM-768 capability advert retained on peer_a to seal RelayedDm.
+        _wait_dm_capability_retained(da, db, timeout_s=30.0)
 
         relayed_before = int(da.dm_diag().get("stats", {}).get("outgoing_path_relayed", 0))
         bob_recv_before = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0))
 
+        s1_raw_ack_ms = 3500
+        s1_timeout_s = x7_send_dm_budget(s1_raw_ack_ms)
         stage1_failures = 0
         first_relayed_resp: dict[str, Any] | None = None
         for attempt in range(1, 5):
-            status, resp = da.send_dm_raw(db.agent_id, f"x7-stage1-attempt-{attempt}", raw_ack_ms=3500, timeout=30.0)
+            status, resp = da.send_dm_raw(
+                db.agent_id,
+                f"x7-stage1-attempt-{attempt}",
+                raw_ack_ms=s1_raw_ack_ms,
+                timeout=s1_timeout_s,
+            )
+            if status == 0 or resp.get("timeout"):
+                raise AssertionFailure(
+                    f"X7 Stage 1 attempt {attempt} /direct/send timed out after {s1_timeout_s:.0f}s "
+                    f"(exceeded x0xd raw-dial + ack budget): {resp}"
+                )
             if status == 200 and resp.get("ok") and resp.get("path") == "relayed":
                 first_relayed_resp = resp
                 break
@@ -2258,7 +2390,16 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
                 f"X7 Stage 1 expected >=2 direct failures before fail_threshold=3 engaged, got {stage1_failures}"
             )
 
-        status2, resp2 = da.send_dm_raw(db.agent_id, "x7-stage1-relayed-2", raw_ack_ms=3500, timeout=30.0)
+        status2, resp2 = da.send_dm_raw(
+            db.agent_id,
+            "x7-stage1-relayed-2",
+            raw_ack_ms=s1_raw_ack_ms,
+            timeout=s1_timeout_s,
+        )
+        if status2 == 0 or resp2.get("timeout"):
+            raise AssertionFailure(
+                f"X7 Stage 1 second relayed DM timed out after {s1_timeout_s:.0f}s: {resp2}"
+            )
         if status2 != 200:
             raise AssertionFailure(f"X7 Stage 1 second relayed DM returned HTTP {status2}: {resp2}")
         assert_dm_relayed(resp2, "X7 Stage 1 second relayed DM")
@@ -2278,10 +2419,38 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
         if charlie_masque_s1 != 0:
             raise AssertionFailure(f"X7 Stage 1 MASQUE relay unexpectedly forwarded {charlie_masque_s1} bytes")
 
-        charlie.kill()
-        down_status, down_resp = da.send_dm_raw(db.agent_id, "x7-during-relay-loss", raw_ack_ms=3000, timeout=25.0)
+        # Stop charlie cleanly (QUIC CONNECTION_CLOSE) and wait until both peer_a and peer_b observe
+        # charlie disconnected, avoiding fire-and-forget writes into a stale pooled QUIC connection.
+        charlie.stop()
+        wait_until(
+            lambda: peer_transport_generation(da.diag(), charlie_machine_id) is None
+            and peer_transport_generation(db.diag(), charlie_machine_id) is None,
+            20.0,
+            interval_s=0.3,
+            desc="x7 Stage 2 peer_a and peer_b observed charlie disconnect",
+        )
+        bob_recv_before_outage = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0))
+        outage_timeout_s = x7_send_dm_budget(3000)
+        down_status, down_resp = da.send_dm_raw(
+            db.agent_id,
+            "x7-during-relay-loss",
+            raw_ack_ms=3000,
+            timeout=outage_timeout_s,
+        )
+        if down_status == 0 or down_resp.get("timeout"):
+            raise AssertionFailure(
+                f"X7 Stage 2 outage DM timed out after {outage_timeout_s:.0f}s instead of failing fast: {down_resp}"
+            )
         if down_status == 200 and down_resp.get("ok"):
-            raise AssertionFailure(f"X7 Stage 2 DM unexpectedly succeeded while direct blocked and charlie killed: {down_resp}")
+            raise AssertionFailure(
+                f"X7 Stage 2 DM unexpectedly succeeded while direct blocked and charlie stopped: {down_resp}"
+            )
+        bob_recv_after_outage = int(db.dm_diag().get("stats", {}).get("incoming_envelopes_total", 0))
+        if bob_recv_after_outage != bob_recv_before_outage:
+            raise AssertionFailure(
+                f"X7 Stage 2 peer_b received unexpected envelopes during relay outage: "
+                f"{bob_recv_before_outage}->{bob_recv_after_outage}"
+            )
         da.diag()
         db.diag()
 
@@ -2295,8 +2464,14 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
 
         def reconnect_to_charlie() -> bool:
             c_diag = charlie.diag()
-            a_ok = peer_transport_generation(c_diag, da.machine_id) is not None
-            b_ok = peer_transport_generation(c_diag, db.machine_id) is not None
+            a_ok = (
+                peer_transport_generation(c_diag, da.machine_id) is not None
+                and peer_transport_generation(da.diag(), charlie_machine_id) is not None
+            )
+            b_ok = (
+                peer_transport_generation(c_diag, db.machine_id) is not None
+                and peer_transport_generation(db.diag(), charlie_machine_id) is not None
+            )
             if a_ok and b_ok:
                 return True
             if not a_ok:
@@ -2320,10 +2495,23 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
 
         recovered_resp: dict[str, Any] | None = None
         for attempt in range(1, 5):
-            st, rp = da.send_dm_raw(db.agent_id, f"x7-stage2-recovered-{attempt}", raw_ack_ms=3500, timeout=30.0)
+            st, rp = da.send_dm_raw(
+                db.agent_id,
+                f"x7-stage2-recovered-{attempt}",
+                raw_ack_ms=s1_raw_ack_ms,
+                timeout=s1_timeout_s,
+            )
+            if st == 0 or rp.get("timeout"):
+                raise AssertionFailure(
+                    f"X7 Stage 2 recovery attempt {attempt} /direct/send timed out after {s1_timeout_s:.0f}s: {rp}"
+                )
             if st == 200 and rp.get("ok") and rp.get("path") == "relayed":
                 recovered_resp = rp
                 break
+            if st == 200 and rp.get("ok"):
+                raise AssertionFailure(
+                    f"X7 Stage 2 recovery attempt {attempt} unexpectedly bypassed PeerRelay: {rp}"
+                )
         if recovered_resp is None:
             raise AssertionFailure("X7 Stage 2 PeerRelay did not recover after charlie restart")
         relay_recovery_s = round(time.monotonic() - recover_t0, 2)
@@ -2343,7 +2531,17 @@ def run_x7_peer_relay_path_and_recovery(binary: Path, artifacts: Path) -> dict[s
             raise AssertionFailure(f"X7 Stage 2 MASQUE relay unexpectedly forwarded {charlie_masque_s2} bytes")
 
         set_direct_block(False)
-        assert_connect_ok(da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0), "X7 Stage 3")
+        s3_conn: dict[str, Any] = {}
+        for attempt in range(1, 3):
+            st3, s3_conn = da.api_post_raw("/agents/connect", {"agent_id": db.agent_id}, timeout=45.0)
+            if st3 == 0 or s3_conn.get("timeout"):
+                raise AssertionFailure(f"X7 Stage 3 /agents/connect attempt {attempt} timed out after 45s: {s3_conn}")
+            outcome3 = str(s3_conn.get("outcome", "")).lower()
+            if st3 == 200 and s3_conn.get("ok") and outcome3 not in ("unreachable", "not_found", "notfound"):
+                break
+            if attempt < 2:
+                time.sleep(1.0)
+        assert_connect_ok(s3_conn, "X7 Stage 3")
         wait_until(
             lambda: peer_transport_generation(da.diag(), db.machine_id) is not None,
             20.0,
