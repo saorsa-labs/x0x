@@ -599,8 +599,8 @@ pub(in crate::server) async fn load_delegation_floors_for_data_dir(
 }
 
 pub(in crate::server) async fn remint_expiring_card_delegations_step(
-    state: &AppState,
-    shutdown: &mut watch::Receiver<bool>,
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
 ) -> bool {
     if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
         return false;
@@ -614,38 +614,45 @@ pub(in crate::server) async fn remint_expiring_card_delegations_step(
         if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
             return false;
         }
-        tokio::select! {
-            biased;
-            () = state.shutdown_started.cancelled() => return false,
-            _ = shutdown.changed() => return false,
-            () = routes::named_groups::remint_expiring_card_delegations(state, &id) => {}
+        let step_state = Arc::clone(state);
+        if state
+            .run_shielded(async move {
+                routes::named_groups::remint_expiring_card_delegations(&step_state, &id).await;
+            })
+            .await
+            .is_none()
+        {
+            return false;
         }
     }
     true
 }
 
 pub(in crate::server) async fn flush_delegation_floors_step(
-    state: &AppState,
-    shutdown: &mut watch::Receiver<bool>,
+    state: &Arc<AppState>,
+    shutdown: &watch::Receiver<bool>,
 ) -> bool {
     if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
         return false;
     }
-    tokio::select! {
-        biased;
-        () = state.shutdown_started.cancelled() => false,
-        _ = shutdown.changed() => false,
-        () = routes::named_groups::flush_delegation_floors_if_dirty(state) => true,
-    }
+    let step_state = Arc::clone(state);
+    state
+        .run_shielded(async move {
+            routes::named_groups::flush_delegation_floors_if_dirty(&step_state).await;
+        })
+        .await
+        .is_some()
 }
 
-/// One tick of the periodic group-card republish, delegation auto-remint,
-/// and floor-register persistence flush worker.
-#[cfg(test)]
-pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &AppState) {
-    let mut shutdown = state.shutdown_notify.subscribe();
-    if !remint_expiring_card_delegations_step(state, &mut shutdown).await {
-        return;
+pub(in crate::server) async fn run_group_card_republish_and_remint_step(
+    state: &Arc<AppState>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> bool {
+    if !remint_expiring_card_delegations_step(state, shutdown).await {
+        return false;
+    }
+    if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
+        return false;
     }
     let current_ids: Vec<String> = {
         let groups = state.named_groups.read().await;
@@ -659,16 +666,24 @@ pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &
     };
     for id in current_ids {
         if *shutdown.borrow() || state.shutdown_started.is_cancelled() {
-            return;
+            return false;
         }
         tokio::select! {
             biased;
-            () = state.shutdown_started.cancelled() => return,
-            _ = shutdown.changed() => return,
+            () = state.shutdown_started.cancelled() => return false,
+            _ = shutdown.changed() => return false,
             () = publish_group_card_to_discovery(state, &id) => {}
         }
     }
-    let _ = flush_delegation_floors_step(state, &mut shutdown).await;
+    flush_delegation_floors_step(state, shutdown).await
+}
+
+/// One tick of the periodic group-card republish, delegation auto-remint,
+/// and floor-register persistence flush worker.
+#[cfg(test)]
+pub(in crate::server) async fn run_group_card_republish_and_remint_tick(state: &Arc<AppState>) {
+    let mut shutdown = state.shutdown_notify.subscribe();
+    run_group_card_republish_and_remint_step(state, &mut shutdown).await;
 }
 
 /// Start the x0x server in-process with explicit runtime options.
@@ -2219,39 +2234,13 @@ async fn serve_with_options_inner(
                     _ = tokio::time::sleep(Duration::from_secs(2)) => {}
                 }
                 loop {
-                    if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled() {
-                        break;
-                    }
-                    if !remint_expiring_card_delegations_step(&state_for_republish, &mut shutdown)
-                        .await
+                    if !run_group_card_republish_and_remint_step(
+                        &state_for_republish,
+                        &mut shutdown,
+                    )
+                    .await
                     {
-                        return;
-                    }
-                    let current_ids: Vec<String> = {
-                        let groups = state_for_republish.named_groups.read().await;
-                        groups
-                            .iter()
-                            .filter(|(_, info)| {
-                                info.policy.discoverability
-                                    != x0x::groups::GroupDiscoverability::Hidden
-                            })
-                            .map(|(id, _)| id.clone())
-                            .collect()
-                    };
-                    for id in current_ids {
-                        if *shutdown.borrow() || state_for_republish.shutdown_started.is_cancelled()
-                        {
-                            return;
-                        }
-                        tokio::select! {
-                            biased;
-                            () = state_for_republish.shutdown_started.cancelled() => return,
-                            _ = shutdown.changed() => return,
-                            () = publish_group_card_to_discovery(&state_for_republish, &id) => {}
-                        }
-                    }
-                    if !flush_delegation_floors_step(&state_for_republish, &mut shutdown).await {
-                        return;
+                        break;
                     }
                     tokio::select! {
                         biased;
