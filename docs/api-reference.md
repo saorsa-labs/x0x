@@ -125,9 +125,35 @@ owner-act surface is used from a session.
 groups. A session bearer requires active membership by this daemon's local
 agent. For a known group without that seat, both endpoints return typed 403
 `reason: "group_membership_required"`; an unknown ID returns 404. A session
-joiner awaiting the authority commit receives only `ok`, `group_id`, and
-`membership_state: "pending_authority_commit"` from `GET /groups/:id`;
-`GET /groups/:id/members` remains 403. Rider tokens are denied on both routes.
+joiner awaiting the authority commit receives only `ok`, `group_id`,
+`membership_state: "pending_authority_commit"` and `keys_state` from
+`GET /groups/:id`; `GET /groups/:id/members` remains 403. A session bearer
+whose TreeKEM seat has no local keys (`membership_state: "awaiting_keys"`)
+receives the same four-field status body; `GET /groups/:id/members` is 403
+and the group store routes answer 409 (`TreeKEM ratchet unavailable`). Rider
+tokens are denied on both routes.
+
+**Keys state (mootstone, 0.64):** on the TreeKEM plane a roster seat is not
+the group keys. The keys come only from the node's TreeKEM Welcome. When the
+local roster seats this daemon Active but no TreeKEM group is installed,
+`membership_state` (`GET /groups/:id`) and `join_state`
+(`GET /groups/:id/join-status`, `POST /groups/join`) are `awaiting_keys`,
+never `active`. The same three bodies carry one additive top-level field
+`keys_state`: `ready` (the TreeKEM group is installed), `awaiting_keys` (it is
+not) or `not_applicable` (the group is on another plane). `keys_state` is
+never on `members[]`, and `members[].state` keeps its values. The signed
+roster and its hash do not change. There is no opt-out flag; `keys_state` is
+the compatibility field. A client that waits only while `join_state` is
+`pending_authority_commit` stops early on `awaiting_keys`: wait while
+`keys_state` is `awaiting_keys` as well. A client that checks `== "active"`
+stops treating a keyless seat as ready. A base-seated invite installs a
+durable seat only when this daemon already holds the group's TreeKEM keys (a
+self-rejoin); otherwise the join installs a non-durable stub and polls for
+the result and Welcome. A keyless seat no longer hides the typed timeout:
+the attempt ends `timed_out`, and a later attempt does not erase it from
+`GET /diagnostics/groups` (`join_outcome_history`). Pollers that know only
+`pending_authority_commit` are a transition: floor 0.64, last accepted 0.65,
+rejected from 0.66 (A08 amendment of 10 Dec 2026).
 
 **Join-request admin (#1347):** `GET /groups/:id/requests`,
 `POST /groups/:id/requests/:request_id/approve` and
@@ -2227,7 +2253,7 @@ token. A session token is refused before the body is read.
 | DELETE | `/mls/groups/:id/members/:agent_id` | `x0x groups remove-member ...` | Remove a member |
 | POST | `/mls/groups/:id/encrypt` | `x0x groups encrypt <group_id> <payload>` | Encrypt plaintext for the group |
 | POST | `/mls/groups/:id/decrypt` | `x0x groups decrypt ... --epoch <n>` | Decrypt ciphertext |
-| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | Create a welcome message |
+| POST | `/mls/groups/:id/welcome` | `x0x groups welcome <group_id> <agent_id>` | Create a legacy MLS welcome message. A TreeKEM-plane named group answers `409` `treekem_legacy_welcome_unsupported`: its joiners get their Welcome from the admitting admin during the join |
 
 ### Encrypt request body
 
@@ -2252,7 +2278,7 @@ token. A session token is refused before the body is read.
 |---|---|---|---|
 | POST | `/groups` | `x0x group create <name> [--tag <tag>]` | Create a named group. Optional `tags` array (normalized lowercase `[a-z0-9_-]`, max 16 tags, 32 bytes each) publishes directory discovery tags |
 | GET | `/groups` | `x0x group list` | List named groups |
-| GET | `/groups/:id` | `x0x group info <group_id>` | Get group info (includes `tags`). `own_join_request` is this daemon's own pending join request on the group, or `null`: `request_id`, `created_at` and `status` (`pending` or `refused`). When the group's authority refused the request (#1840), `refusal` gives `reason` (`stale`, `already_member`, `banned`, `pending_exists`, `invalid` or `unknown`), `retryable` and `refused_at` (Unix ms; the time this daemon received the refusal, not the time the authority refused). A refused request is not sent again. Cancel it before you file a new one. `retryable` is `true` only for `stale`: this daemon's copy of the group is not current, and a new request made from a current group card can succeed. When both daemons advertise `join_request_head_v1`, a `stale` refusal normally does not show here: the authority sends its current group state with it, this daemon signs the same request again over that state and offers it, and `status` stays `pending` (A08 amendment of 15 Nov 2026). If this daemon loses the stored refusal (its offer store is over its limit), `status` reads `pending` again |
+| GET | `/groups/:id` | `x0x group info <group_id>` | Get group info (includes `tags`). `membership_state` is `active`, `awaiting_keys` (a TreeKEM seat without local keys), `pending`, `pending_authority_commit` or `not_member`; `keys_state` is `ready`, `awaiting_keys` or `not_applicable` (see **Keys state**). `own_join_request` is this daemon's own pending join request on the group, or `null`: `request_id`, `created_at` and `status` (`pending` or `refused`). When the group's authority refused the request (#1840), `refusal` gives `reason` (`stale`, `already_member`, `banned`, `pending_exists`, `invalid` or `unknown`), `retryable` and `refused_at` (Unix ms; the time this daemon received the refusal, not the time the authority refused). A refused request is not sent again. Cancel it before you file a new one. `retryable` is `true` only for `stale`: this daemon's copy of the group is not current, and a new request made from a current group card can succeed. When both daemons advertise `join_request_head_v1`, a `stale` refusal normally does not show here: the authority sends its current group state with it, this daemon signs the same request again over that state and offers it, and `status` stays `pending` (A08 amendment of 15 Nov 2026). If this daemon loses the stored refusal (its offer store is over its limit), `status` reads `pending` again |
 | GET | `/groups/:id/members` | `x0x group members <group_id>` | List named-group members |
 | POST | `/groups/:id/members` | `x0x group add-member <group_id> <agent_id> [--display-name <n>] [--key-package <b64>]` | Admin-authored member add (propagates to subscribed peers). `--key-package` carries the base64 TreeKEM key package required for direct adds to encrypted groups |
 | DELETE | `/groups/:id/members/:agent_id` | `x0x group remove-member <group_id> <agent_id>` | Admin-authored member removal (propagates to subscribed peers) |
@@ -2261,9 +2287,9 @@ token. A session token is refused before the body is read.
 | GET | `/groups/:id/stores/:app/legacy-imports` | `x0x group store legacy imports <GROUP_ID> <APP>` | List local legacy Wiki/Web snapshots with durable import and local sync-publication status (see [docs/legacy-compat.md](legacy-compat.md)) |
 | POST | `/groups/:id/stores/:app/legacy-imports/:source_id` | `x0x group store legacy import <GROUP_ID> <APP> <SOURCE_ID>` | Import a reviewed local legacy Wiki/Web snapshot and offer its retained history for shared-space sync. Body: `source_digest` (required), `idempotency_key` (required). `413` (`... group image limit`) when the merged group image would pass the 16 MiB hard limit (#1118, #1970); nothing is opened, merged or written. A `PUT` past the 12 MiB soft limit is `507 store full` |
 | GET | `/groups/:id/stores/:app/legacy-imports/:source_id` | `x0x group store legacy download <GROUP_ID> <APP> <SOURCE_ID>` | Download the exact reviewed legacy snapshot without changing it; `idempotency_key` query optional |
-| POST | `/groups/join` | `x0x group join <invite> [--display-name <n>] [--home --owner <hex>]` | Join via a signed v4 or v6 invite. Body `{"invite":..., "display_name":..., "mode":"group"|"home", "expected_owner_user_id":"<64-hex>"}`. A v6 (content-addressed) invite carries the base roster's root instead of the roster: after full invite authentication and before any local state, the joiner fetches the projection from the inviter (single DM up to 128 entries or chunked up to 1,024 entries when `accepts_chunks` is advertised) and admits it only when it re-derives the signed root; while no source answers, the join refuses with a retryable 503 `base_roster_unavailable`, and when the inviter answers that the invite's root is pruned (or the joiner does not advertise chunk support for a >128 roster) it refuses with a TERMINAL 409 `base_roster_pruned` (request a fresh invite); either way it installs or clears nothing (#646). Typed 409 refusals: `invite_unsigned` (pre-v4), `invite_signature_invalid`, `inviter_key_mismatch|revoked`, `invite_base_inconsistent`, `invite_owner_countersignature_missing|invalid`, `reseat_invite_outside_staging` (an ADR 0109 §3a re-seat invite: owner-axis policy, no inline owner key; it is valid only in the §3 staging join), `invite_not_addressed_to_me`, and the mode matrix `use_home_mode` / `pin_requires_home_mode` / `home_mode_requires_pin` / `invite_downgraded` / `owner_mismatch`; unknown mode 400 |
+| POST | `/groups/join` | `x0x group join <invite> [--display-name <n>] [--home --owner <hex>]` | Join via a signed v4 or v6 invite. Body `{"invite":..., "display_name":..., "mode":"group"|"home", "expected_owner_user_id":"<64-hex>"}`. A success body carries `join_state` (`active`, `awaiting_keys` or `pending_authority_commit`; a repeated join can also answer `pending` or `not_member`) and `keys_state` (see **Keys state**). A v6 (content-addressed) invite carries the base roster's root instead of the roster: after full invite authentication and before any local state, the joiner fetches the projection from the inviter (single DM up to 128 entries or chunked up to 1,024 entries when `accepts_chunks` is advertised) and admits it only when it re-derives the signed root; while no source answers, the join refuses with a retryable 503 `base_roster_unavailable`, and when the inviter answers that the invite's root is pruned (or the joiner does not advertise chunk support for a >128 roster) it refuses with a TERMINAL 409 `base_roster_pruned` (request a fresh invite); either way it installs or clears nothing (#646). Typed 409 refusals: `invite_unsigned` (pre-v4), `invite_signature_invalid`, `inviter_key_mismatch|revoked`, `invite_base_inconsistent`, `invite_owner_countersignature_missing|invalid`, `reseat_invite_outside_staging` (an ADR 0109 §3a re-seat invite: owner-axis policy, no inline owner key; it is valid only in the §3 staging join), `invite_not_addressed_to_me`, and the mode matrix `use_home_mode` / `pin_requires_home_mode` / `home_mode_requires_pin` / `invite_downgraded` / `owner_mismatch`; unknown mode 400 |
 | POST | `/groups/:id/open-join` | `x0x group open-join <group_id> [--display-name <n>]` | Request authority-committed membership in a discovered `OpenJoin` + `SignedPublic`, non-Home group (A08 amendment of 27 Nov 2026). Body `{"display_name": "<optional, max 64 chars>"}`. Verifies the cached/imported `GroupCard` signature, records bounded local consent (5-min TTL, max 64 pending; 429 `pending_open_join_cap`), and sends `JoinResultMessage::OpenJoinRequest` to the card's authority (`202 Accepted` `{ok, status: "requested", group_id, authority_agent_id, authority}`, or `200 OK` `already_member`). The authority verifies non-banned/non-revoked status, commits a standard `MemberAdded`, and enqueues durable `PublicGroupBootstrap` delivery |
-| GET | `/groups/:id/join-status` | `x0x group join-status <id>` / `x0x group join <invite> --wait <secs>` | Pending-join status (#477): `{join_state, last_join_outcome?}` where `last_join_outcome ∈ {refused(reason), timed_out(reason)}`. After a terminal finalize removed the local stub the route returns **404 with the outcome in the body**. Typed refusal reasons: `invite_secret_unknown`, `invite_secret_consumed`, `invite_role_exceeds_cap`, `invite_event_before_creation`, `invite_expired`, `invite_not_addressed`. ADR 0108 §8 (#1575): the **200** body always carries the `pending_cause` key (null unless `join_state` is `pending_authority_commit` and the joiner holds a verified `JoinPendingNotice`), holding `pending_cause {cause, raw_cause?, detail {count?, revision?, digests?}, issued_at_ms, signer_agent_id}`; the 404 body after a terminal finalize carries no `pending_cause` key; a well-formed cause this build does not know shows as `unrecognized_cause` with the raw name in `raw_cause`, never a decode failure. A later Result or Refused replaces it. Cause `no_eligible_admin` (#2135): the inviter withholds the admission because verified revocations cover every admin seat (ADR 0110 §4); it grants nothing, and the joiner joins again once an admin is eligible or takes an invite to a re-created group. A joiner whose inviter is unreachable gets no such notice. Timed-out reasons (ADR 0108 §8, #1640): a `timed_out` outcome always carries a `reason`. An ADR 0107 fetch-only re-arm gives `rearm_original_result_unavailable`, and this rule wins over the two rules after it. Else the reason is the cause of the verified `JoinPendingNotice` that the attempt held, in its `pending_cause.cause` form (`unrecognized_cause` for a cause this build does not know; the raw name is not kept in `reason`). Else the reason is `no_admission_result`: the attempt reached its poll deadline with no verified notice. An attempt that ADR 0109 S3 holds reports reason `adr0109_recovery_held`, not a bare `timed_out`. A different invite while a join is pending returns 409 `join_already_pending` from `POST /groups/join` |
+| GET | `/groups/:id/join-status` | `x0x group join-status <id>` / `x0x group join <invite> --wait <secs>` | Pending-join status (#477): `{join_state, keys_state, pending_cause, last_join_outcome}` where `join_state` is `pending_authority_commit`, `awaiting_keys` (the seat exists and the TreeKEM Welcome is not applied; `--wait` keeps waiting) or `idle`, `keys_state` is as in **Keys state**, and `last_join_outcome ∈ {refused(reason), timed_out(reason)}`. After a terminal finalize removed the local stub the route returns **404 with the outcome in the body**. Typed refusal reasons: `invite_secret_unknown`, `invite_secret_consumed`, `invite_role_exceeds_cap`, `invite_event_before_creation`, `invite_expired`, `invite_not_addressed`. ADR 0108 §8 (#1575): the **200** body always carries the `pending_cause` key (null unless `join_state` is `pending_authority_commit` or `awaiting_keys` and the joiner holds a verified `JoinPendingNotice`), holding `pending_cause {cause, raw_cause?, detail {count?, revision?, digests?}, issued_at_ms, signer_agent_id}`; the 404 body after a terminal finalize carries no `pending_cause` key; a well-formed cause this build does not know shows as `unrecognized_cause` with the raw name in `raw_cause`, never a decode failure. A later Result or Refused replaces it. Cause `no_eligible_admin` (#2135): the inviter withholds the admission because verified revocations cover every admin seat (ADR 0110 §4); it grants nothing, and the joiner joins again once an admin is eligible or takes an invite to a re-created group. A joiner whose inviter is unreachable gets no such notice. Timed-out reasons (ADR 0108 §8, #1640): a `timed_out` outcome always carries a `reason`. An ADR 0107 fetch-only re-arm gives `rearm_original_result_unavailable`, and this rule wins over the two rules after it. Else the reason is the cause of the verified `JoinPendingNotice` that the attempt held, in its `pending_cause.cause` form (`unrecognized_cause` for a cause this build does not know; the raw name is not kept in `reason`). Else a failed Welcome fetch names its cause: `welcome_undeliverable` (no Welcome frame arrived) or `welcome_fetch_failed` (any other fetch failure). Else a TreeKEM seat without local keys gives `welcome_undeliverable`. Else the reason is `no_admission_result`: the attempt reached its poll deadline with no verified notice. An attempt that ADR 0109 S3 holds reports reason `adr0109_recovery_held`, not a bare `timed_out`. A different invite while a join is pending returns 409 `join_already_pending` from `POST /groups/join` |
 | PUT | `/groups/:id/display-name` | `x0x group set-name <group_id> <name>` | Set the local agent's own display name. Body `{"name":"<display name>"}`. Requires an active seat in the group, any role, on any token class. The label is local, so there is no Home durable fence. The name is not part of the signed roster |
 | PATCH | `/groups/:id` | `x0x group update <group_id>` | Update name/description (admin-authored) |
 | PATCH | `/groups/:id/policy` | `x0x group policy <group_id>` | Update group policy (admin-authored) |
@@ -2330,7 +2356,15 @@ non-empty. Store identity and topic are deterministic from the group's stable
 id plus that name, and ownership is anchored to the group creator. An active
 `SignedPublic` group gets plaintext records signed by current writers under its
 current roster and policy. An active `MlsEncrypted` group gets encrypted GSS
-records. TreeKEM-plane encrypted groups are not supported by this endpoint.
+records. A TreeKEM-plane group gets records sealed under the group's TreeKEM
+key; the daemon must hold the group's ratchet, else the route answers `409`
+("TreeKEM ratchet unavailable").
+
+A member that joins a group does not get the group's stores registered
+automatically: a store appears in `GET /stores` only after this route (or
+`POST /stores`) opens it on that daemon. After a join completes, the joiner
+runs `x0x group store create <GROUP_ID> <NAME>` with the same name to bind
+the store locally. The call is idempotent.
 
 A new local store returns `201`; an already-open store returns `200` with the
 same identity. Both responses contain:
@@ -3741,7 +3775,7 @@ claim, or conclude the task is gone if it stays absent.
 | GET | `/stores` | `x0x store list` | List stores. A group store carries `image` (#1970): `state` (`ok`, `full` above the 12 MiB soft limit, `full_diverged` after a remote merge was refused at the 16 MiB hard limit, `over_limit` above 16 MiB), `image_bytes`, `soft_limit_bytes`, `hard_limit_bytes`, `refused_merges`, `diverged_sources` and `last_refusal` (`source`, `refusals`, `image_bytes`, `at_ms`, `retry_after_ms`); `null` for other stores. `x0x doctor` warns on `full_diverged` and `over_limit` |
 | POST | `/stores` | `x0x store create <name> <topic>` | Create a store |
 | POST | `/stores/:id/join` | `x0x store join <topic> --owner <hex>` or `x0x store join <topic> --policy self_keyed` | Join an existing store. An owner-anchored join REQUIRES `expected_owner` (a bare join is a 422 `owner_required`); `--policy self_keyed` is the one owner-free join and must be sent WITHOUT `--owner` (422 `owner_not_allowed` otherwise) |
-| GET | `/stores/:id/keys` | `x0x store keys <store_id>` | List keys |
+| GET | `/stores/:id/keys` | `x0x store keys <store_id>` | List keys. A group store id is its topic, `x0x/group/<gid>/kv/<id>`, so a raw HTTP client must percent-encode it as one path segment (`/` as `%2F`) in this and every other `/stores/:id` route; the CLI encodes every path segment |
 | PUT | `/stores/:id/:key` | `x0x store put <store_id> <key> <value>` | Put a base64 value. On a group store (`x0x/group/...`) the entry is signed by this agent, and by the rider's sub-agent id when a rider token makes the write (#1094 P1/P2). 507 `store full` when the put would take a group store's canonical retained image past the 12 MiB soft limit (#1970). Remote merges are kept only when the merged image is at most 16 MiB. A refused merge is not seen by a REST caller: it shows in `GET /stores` (`image`) and `GET /diagnostics/state-sync`; legacy import is the exception and answers 413 (it has its own row). Removing entries is the repair |
 | GET | `/stores/:id/:key` | `x0x store get <store_id> <key>` | Get a value. `writer` is `{"verified": true, "agent": <hex>, "rider": <sub-agent hex or null>}` when the entry's writer mark verifies for this value, store and key, and `{"verified": false}` (writer unknown: an older writer, a writer key this daemon has not seen, or a replaced mark; not evidence of tampering) otherwise. The mark's reserved metadata keys (`x0x.writer.agent.v1`, `x0x.writer.sig.v1`, `x0x.writer.for.v1`, `x0x.writer.rider.v1`) are not returned in `metadata` (#1094 P2) |
 | DELETE | `/stores/:id/:key` | `x0x store rm <store_id> <key> [--absent publish]` | Remove a value. 404 `key not found` when this replica does not hold the key. `?absent=publish` (#2110): when this replica does not hold the key, publish the removal for the replicas that do; the local store is unchanged and the reply has `"held": false` (a held key gives `"held": true`). Each receiver drops every tag it holds for the key, so the remover needs none. It reaches the replicas that hold the key and receive it live; on a group store, a holder that was offline loses the key at its next image merge, but on a plain store it keeps the key until you remove it again. 503 with `"ok": false` when the removal of an absent key was neither published nor sent: nothing happened. Another value of `absent` is 400. AppendOnly stores answer 409 and an agent that may not write the key gets 403, as for a held key. CLI: `--absent publish` |
@@ -3922,6 +3956,36 @@ are none). `rider_provenance` is `null`, or
 `{"sub_agent_id", "rider_token_id", "scope", "verified_at_ingest": true}` when
 a rider sent the message. Rows that ingested under fork quarantine also carry
 `fork_quarantined_at_ingest: true`.
+
+Outbound DM rows this daemon sent (`direction: "Outbound"`,
+`provenance: "LocalSend"`) also carry `delivery_state` (#2454), in the rows
+of `GET /history`, in `record` of `GET /history/message/:msg_id`, and in the
+rows of `GET /history/search`. Other rows do not have the field. The row is
+written when the send starts, or before a queued send is stored, and its
+state changes in place:
+
+| `delivery_state` | Meaning |
+|---|---|
+| `pending` | Sent or queued; no ACK yet |
+| `ack_unknown` | The send ended without proof of delivery: the ACK window passed (the `504` with `outcome: "ack_unknown"`), a send without a durable receipt (`require_durable_app_ack: false`) returned, or the send was abandoned; delivery is not known |
+| `delivered` | A durable ACK arrived, in time or late (`delivered_late` in `GET /direct/receipts`), or the DM went to this agent (loopback) |
+| `expired` | A queued send passed `deliver_until_ms` |
+| `failed` | Refused before publish, a hard error, or a queued send that was cancelled (`DELETE /direct/receipts/{logical_id}` or `x0x direct cancel`; the receipt keeps `status: "cancelled"`) |
+| `null` | No state is recorded (rows written before v0.64 or by an older daemon) |
+
+`pending` can become any other state, and `ack_unknown` can become
+`delivered` or `expired`. A late ACK changes `expired` or `failed` to
+`delivered`, and `delivered` never changes. A retry with the same
+`logical_id` updates the same row and sets it to `pending` again, unless it
+is already `delivered`. Queuing a send again does not change the state of
+its row. A send that reuses a `logical_id` with other bytes writes no row
+and does not change the row of the original send, and a queued send that
+`/direct/send` refuses (for example `409` or `429`) leaves no row. A
+cancelled queued send reads `failed`. The receipt ledger and the
+queued-send outbox stay the sources of truth; the state is a copy of them,
+and a daemon that stops between a send's outcome and its copy can leave the
+row `pending`. `GET /direct/receipts/{logical_id}` is authoritative while it
+holds a record.
 
 ### Scope discovery — `GET /history/scopes` (issue #275)
 
@@ -5168,6 +5232,7 @@ Key counter fields (flattened into each group row):
 | `task_deltas_quarantine_dropped` | Receiver | ADR-0068 D2: held task deltas dropped because the per-list bound (1024 deltas / 1 MiB) was reached — oldest first. Not silent loss (merges are idempotent and anti-entropy refills after the clear), but a climbing value means the quarantine is outlasting the buffer. |
 | `task_deltas_quarantine_applied` | Receiver | ADR-0068 D2: held task deltas applied, in arrival order, after the marker cleared. |
 | `task_deltas_seal_rejected` | Receiver | #895: task deltas refused on a group-scoped list — plaintext on an encrypted group (un-upgraded or non-member sender), a sealed record that cannot be opened with the group's current key, or a sealed author that is not the gossip sender. Never merged. |
+| `join_outcome_history` | Joiner | The last 8 terminal outcomes of this daemon's join attempts for the group, oldest first: `{outcome, reason, finished_at_ms}`, as `join-status` reported each one. A new attempt clears the `join-status` outcome; it does not clear this history. In memory only. **Omitted from the row while empty.** |
 | `invites_refused_reasons` | Joiner / inviter | `{"<reason>": count}` map of signed-invite refusals for this group, keyed by the typed reason. Joiner-side (`POST /groups/join`): `invite_unsigned`, `invite_signature_invalid`, `inviter_key_mismatch`, `inviter_key_revoked`, `invite_owner_countersignature_missing`, `invite_owner_countersignature_invalid`, `reseat_invite_outside_staging`, `invite_malformed`, plus the base/addressing/mode-matrix refusals the join route answers with 409. Inviter-side: `invite_not_addressed_to_joiner` when an addressed invite's `MemberJoined` arrives from a different agent (the secret is not consumed). **Omitted from the row while empty.** |
 
 ### `GET /diagnostics/connect`

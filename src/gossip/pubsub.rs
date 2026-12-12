@@ -24,7 +24,7 @@ use crate::network::NetworkNode;
 use bytes::Bytes;
 use saorsa_gossip_pubsub::{
     BytePolicy, ContentBoundMsgIdPolicy as SgContentBoundMsgIdPolicy, LeafEgressConfig,
-    PlumtreePubSub, PubSub, SignaturePolicy,
+    PlumtreePubSub, PubSub, SignaturePolicy, TargetedPublishOutcome,
 };
 use saorsa_gossip_transport::GossipTransport;
 #[cfg(test)]
@@ -1532,6 +1532,7 @@ pub struct PubSubManager {
 struct PublishFanoutOutcome {
     fan_out: u32,
     envelope: Option<Bytes>,
+    target: Option<TargetedPublishOutcome>,
     #[cfg(test)]
     observed_counts: Option<saorsa_gossip_pubsub::FanoutCounts>,
 }
@@ -1563,6 +1564,7 @@ mod observed_fanout_controls {
             let outcome = PublishFanoutOutcome {
                 fan_out: 7,
                 envelope: None,
+                target: None,
                 observed_counts: Some(counts),
             };
             assert_eq!(outcome.observed_fanout(), (7, Some(counts)));
@@ -1575,6 +1577,7 @@ mod observed_fanout_controls {
             PublishFanoutOutcome {
                 fan_out: 0,
                 envelope: None,
+                target: None,
                 observed_counts: counts,
             }
             .observed_fanout()
@@ -3029,7 +3032,7 @@ impl PubSubManager {
         self.register_dynamic_topic_priority(&decoded.topic, topic_id);
         self.initialize_topic_peers(topic_id).await;
 
-        self.publish_plumtree_and_pump(topic_id, encoded)
+        self.publish_plumtree_and_pump(topic_id, encoded, None)
             .await
             .map(|_| ())
             .map_err(|e| NetworkError::ConnectionFailed(format!("carrier inject failed: {e}")))
@@ -3738,9 +3741,35 @@ impl PubSubManager {
             SignedVersion::V2,
             Some(upload_class),
             already_paced,
+            None,
         )
         .await
         .map(|_| ())
+    }
+
+    /// Publish to `topic` through the standard classed V2 pipeline and
+    /// concurrently send the same signed frame directly to `target` within
+    /// `deadline`.
+    pub(crate) async fn publish_with_target(
+        &self,
+        topic: String,
+        payload: Bytes,
+        target: PeerId,
+        deadline: Duration,
+    ) -> NetworkResult<TargetedPublishOutcome> {
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let outcome = self
+            .publish_topic_id_with_fanout_and_envelope_classed(
+                topic,
+                topic_id,
+                payload,
+                SignedVersion::V2,
+                None,
+                false,
+                Some((target, deadline)),
+            )
+            .await?;
+        Ok(outcome.target.unwrap_or(TargetedPublishOutcome::Failed))
     }
 
     async fn publish_topic_id_with_fanout_and_envelope(
@@ -3751,11 +3780,12 @@ impl PubSubManager {
         version: SignedVersion,
     ) -> NetworkResult<PublishFanoutOutcome> {
         self.publish_topic_id_with_fanout_and_envelope_classed(
-            topic, topic_id, payload, version, None, false,
+            topic, topic_id, payload, version, None, false, None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_topic_id_with_fanout_and_envelope_classed(
         &self,
         topic: String,
@@ -3764,12 +3794,14 @@ impl PubSubManager {
         version: SignedVersion,
         upload_class_override: Option<crate::network::upload_cap::UploadClass>,
         already_paced: bool,
+        target: Option<(PeerId, Duration)>,
     ) -> NetworkResult<PublishFanoutOutcome> {
         if is_local_topic(&topic) {
             self.publish_local(topic, payload).await?;
             return Ok(PublishFanoutOutcome {
                 fan_out: 0,
                 envelope: None,
+                target: target.map(|_| TargetedPublishOutcome::Failed),
                 #[cfg(test)]
                 observed_counts: None,
             });
@@ -3828,8 +3860,11 @@ impl PubSubManager {
         self.register_group_topic(&topic, topic_id).await;
         self.initialize_topic_peers(topic_id).await;
 
-        match self.publish_plumtree_and_pump(topic_id, encoded).await {
-            Ok(counts) => {
+        match self
+            .publish_plumtree_and_pump(topic_id, encoded, target)
+            .await
+        {
+            Ok((counts, target_outcome)) => {
                 self.stats.publish_total.fetch_add(1, Ordering::Relaxed);
                 crate::gossip::per_kind::per_kind_counters().record_published(MessageKind::Eager);
                 let attempted = counts.map(|c| c.attempted).unwrap_or(0);
@@ -3839,6 +3874,7 @@ impl PubSubManager {
                 Ok(PublishFanoutOutcome {
                     fan_out,
                     envelope: envelope_bytes,
+                    target: target_outcome,
                     #[cfg(test)]
                     observed_counts: counts,
                 })
@@ -4065,11 +4101,29 @@ impl PubSubManager {
         &self,
         topic_id: TopicId,
         encoded: Bytes,
-    ) -> Result<Option<saorsa_gossip_pubsub::FanoutCounts>, anyhow::Error> {
+        target: Option<(PeerId, Duration)>,
+    ) -> Result<
+        (
+            Option<saorsa_gossip_pubsub::FanoutCounts>,
+            Option<TargetedPublishOutcome>,
+        ),
+        anyhow::Error,
+    > {
         let mut drain = self.producer_drain(topic_id, None);
         #[cfg(test)]
         Self::wait_test_pause(&self.before_admission_pause).await;
-        let result = self.plumtree.publish_with_fanout(topic_id, encoded).await;
+        let result = match target {
+            Some((peer, deadline)) => self
+                .plumtree
+                .publish_local_with_target(topic_id, encoded, peer, deadline)
+                .await
+                .map(|targeted| (Some(targeted.fanout), Some(targeted.target))),
+            None => self
+                .plumtree
+                .publish_with_fanout(topic_id, encoded)
+                .await
+                .map(|counts| (counts, None)),
+        };
         #[cfg(test)]
         Self::wait_test_pause(&self.after_publish_pause).await;
         #[cfg(test)]
@@ -9567,6 +9621,7 @@ mod tests {
             .publish_plumtree_and_pump(
                 TopicId::from_entity(b"chat"),
                 encode_v1("chat", &Bytes::from("hello")).expect("unsigned fixture"),
+                None,
             )
             .await
             .expect("injected publish");
@@ -10402,7 +10457,7 @@ mod tests {
             // The same bytes `publish` hands to PlumTree, including the pump
             // that moves the local delivery onto the fan-out queue.
             manager
-                .publish_plumtree_and_pump(topic_id, envelope.clone())
+                .publish_plumtree_and_pump(topic_id, envelope.clone(), None)
                 .await
                 .expect(attempt);
         }
@@ -14512,5 +14567,229 @@ mod auto_promote_tests {
             .inject_carrier_payload(&leaf_topic_id(&ltp_topic), Bytes::from(ltp_payload))
             .await
             .expect("verbatim lightpush injects");
+    }
+}
+
+#[cfg(test)]
+mod publish_with_target_tests {
+    use super::*;
+    use crate::network::upload_cap::UploadClass;
+    use crate::network::NetworkConfig;
+
+    async fn loopback_node() -> Arc<NetworkNode> {
+        Arc::new(
+            NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("loopback node"),
+        )
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_keeps_envelope_priority_class_and_stats() {
+        let node = loopback_node().await;
+        let ctx = test_support::signing_context();
+        let manager = PubSubManager::new(node, Arc::clone(&ctx)).expect("manager");
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+
+        let topic = crate::REVOCATION_TOPIC.to_string();
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let payload = Bytes::from(
+            crate::revocation::encode_empty_set_statement().expect("empty-set statement"),
+        );
+
+        let mut sub = manager.subscribe(topic.clone()).await;
+
+        let stats_before = manager.stats();
+        let publish_env = manager
+            .publish_and_get_envelope(topic.clone(), payload.clone())
+            .await
+            .expect("ordinary publish")
+            .expect("non-local envelope");
+        let _ordinary_rx = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("ordinary local delivery")
+            .expect("sub open");
+
+        let pause_entered = Arc::new(tokio::sync::Barrier::new(2));
+        let pause_release = Arc::new(tokio::sync::Barrier::new(2));
+        *manager.after_producer_pause.lock().expect("pause lock") =
+            Some((Arc::clone(&pause_entered), Arc::clone(&pause_release)));
+
+        let target_peer = PeerId::new([0xAA; 32]);
+        let manager_task = {
+            let topic = topic.clone();
+            let payload = payload.clone();
+            async {
+                manager
+                    .publish_with_target(topic, payload, target_peer, Duration::from_secs(4))
+                    .await
+            }
+        };
+        let observer = async {
+            tokio::time::timeout(Duration::from_secs(2), pause_entered.wait())
+                .await
+                .expect("producer_drain must run on publish_with_target");
+            pause_release.wait().await;
+        };
+        let (outcome, ()) = tokio::join!(manager_task, observer);
+        *manager.after_producer_pause.lock().expect("pause lock") = None;
+
+        let outcome = outcome.expect("targeted publish");
+        assert_ne!(
+            outcome,
+            TargetedPublishOutcome::Sent,
+            "unconnected peer cannot report Sent"
+        );
+
+        let targeted_rx = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("targeted local delivery")
+            .expect("sub open");
+        let targeted_env = targeted_rx
+            .raw_envelope
+            .expect("targeted publish must carry V2 envelope");
+
+        let decoded_pub = decode_v2(&publish_env).expect("decode publish envelope");
+        let decoded_tgt = decode_v2(&targeted_env).expect("decode targeted envelope");
+        assert!(decoded_pub.verified && decoded_tgt.verified);
+        assert_eq!(decoded_tgt.topic, decoded_pub.topic);
+        assert_eq!(decoded_tgt.sender, decoded_pub.sender);
+        assert_eq!(decoded_tgt.sender_public_key, decoded_pub.sender_public_key);
+        assert_eq!(decoded_tgt.payload, decoded_pub.payload);
+        assert_eq!(targeted_env[0], 0x02, "inner V2 format preserved");
+
+        assert_eq!(
+            manager.topic_priority_for(&topic_id),
+            TopicPriority::Critical
+        );
+        let env_hash = *blake3::hash(targeted_env.as_ref()).as_bytes();
+        assert_eq!(
+            manager
+                .network
+                .upload_cap()
+                .lookup_local_publish_class(&env_hash),
+            Some(UploadClass::NeverWait),
+            "targeted revocation publish must record NeverWait keyed by blake3(encoded)"
+        );
+        assert!(
+            manager
+                .publisher_topics
+                .allows_iwant(&topic_id, Instant::now()),
+            "Leaf publisher_topics must be recorded so later IWANTs pass"
+        );
+        assert!(
+            manager.relay_fanout.registered_topics() > 0,
+            "initialize_topic_peers must register topic with relay_fanout"
+        );
+        assert_eq!(
+            manager.stats().publish_total,
+            stats_before.publish_total + 2,
+            "publish_total must count targeted publish identically to publish()"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_skips_legacy_target_under_publish_v3() {
+        let node = loopback_node().await;
+        let ctx = test_support::signing_context();
+        let manager = PubSubManager::new(node, ctx).expect("manager");
+        manager
+            .plumtree
+            .set_content_bound_msg_id_policy(SgContentBoundMsgIdPolicy::PublishV3);
+
+        let legacy_peer = PeerId::new([0xBB; 32]);
+        let before = manager.plumtree.wave2_stats().v3_egress_skipped_legacy;
+        let outcome = manager
+            .publish_with_target(
+                crate::REVOCATION_V2_TOPIC.to_string(),
+                Bytes::from_static(b"v2-payload"),
+                legacy_peer,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("publish_with_target");
+        assert_eq!(
+            outcome,
+            TargetedPublishOutcome::Failed,
+            "legacy peer without CAP_CONTENT_BOUND_MSG_ID must fail v3 targeted egress"
+        );
+        let after = manager.plumtree.wave2_stats().v3_egress_skipped_legacy;
+        assert!(
+            after > before,
+            "v3_egress_skipped_legacy must increment: before={before}, after={after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_reaches_connected_loopback_peer_and_returns_sent() {
+        let node_a = loopback_node().await;
+        let node_b = loopback_node().await;
+        let mut addr_b = node_b.bound_addr().await.expect("node_b bound");
+        if addr_b.ip().is_unspecified() {
+            addr_b.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        let peer_b = PeerId::new(node_b.peer_id().0);
+
+        let runtime_a = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_a),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime a");
+        let runtime_b = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_b),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime b");
+        runtime_a.start().await.expect("start a");
+        runtime_b.start().await.expect("start b");
+
+        let mut sub_b = runtime_b
+            .pubsub()
+            .subscribe(crate::REVOCATION_TOPIC.to_string())
+            .await;
+
+        node_a.connect_addr(addr_b).await.expect("loopback connect");
+        // Outlive saorsa-gossip 0.7.10's 1 Hz connected_peers_snapshot refresh.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let statement = Bytes::from(
+            crate::revocation::encode_empty_set_statement().expect("empty-set statement"),
+        );
+        let outcome = runtime_a
+            .pubsub()
+            .publish_with_target(
+                crate::REVOCATION_TOPIC.to_string(),
+                statement.clone(),
+                peer_b,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("publish_with_target");
+        assert_eq!(
+            outcome,
+            TargetedPublishOutcome::Sent,
+            "settled connected peer must return Sent"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(4), sub_b.recv())
+            .await
+            .expect("peer B must receive targeted revocation frame")
+            .expect("sub B open");
+        assert_eq!(delivered.payload, statement);
+        assert!(delivered.verified);
     }
 }

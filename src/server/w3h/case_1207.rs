@@ -84,7 +84,8 @@
 //! G0 relates N to H from the start, so N's eligibility flips on discovery
 //! alone; P's commit (the "committed roster") decides when N pushes to H.
 //!
-//! - Roster first (the red baseline): H redeems N's invite; N commits H's
+//! - Roster first (the red baseline on main 7d3b34ef2; GREEN since the A08
+//!   amendment of 10 Dec 2026, see the test): H redeems N's invite; N commits H's
 //!   P seat from the P-topic `MemberJoined` (the "committed roster"),
 //!   stages the result and the Welcome, and its pushes to H fail (no
 //!   binding, no capability). Past the push window, discovery is released:
@@ -1804,8 +1805,11 @@ async fn expect(
     Ok(())
 }
 
-/// The red baseline: N commits H's seat, then learns H's mapping; no Hello
-/// follows and H never fetches the Welcome. RED on main.
+/// The former red baseline: N commits H's seat, then learns H's mapping; no
+/// Hello follows and H cannot fetch the Welcome. RED on main 7d3b34ef2.
+/// GREEN since the A08 amendment of 10 Dec 2026: H's replayed `MemberJoined`
+/// reaches N as an already-active replay, and N serves its live staged
+/// Welcome to H again over H's now-known machine.
 #[test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -1818,7 +1822,7 @@ fn w3h_1207_red_baseline_roster_then_discovery_hello_never_sent() -> Result<()> 
             0x1207_0001,
             Variant::Race(Order::RosterThenDiscovery),
             false,
-            Verdict::Red,
+            Verdict::Green,
         )
         .await
     })
