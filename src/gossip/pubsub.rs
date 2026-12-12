@@ -1478,6 +1478,7 @@ pub struct PubSubManager {
     auto_promote_public: AtomicBool,
     auto_promoted: AtomicBool,
     auto_promote_blocked_reason: std::sync::RwLock<Option<String>>,
+    site_promoter_elected: AtomicBool,
     #[cfg(test)]
     reject_runtime_leaf_egress: AtomicBool,
     passthrough_refresh_runs: AtomicU64,
@@ -2198,6 +2199,27 @@ impl PubSubManager {
         self.auto_promoted.store(promoted, Ordering::Relaxed);
     }
 
+    /// Update single-promoter-per-site election state and deferral reason.
+    ///
+    /// When `deferred_by_site_peer` is true, records `site_peer_lower_machine_id`
+    /// in `participation.auto_promote_blocked_reason`. When false, clears that
+    /// reason only if it was previously set to `site_peer_lower_machine_id`,
+    /// preserving any runtime egress/relay failure reason.
+    pub fn set_site_promoter_state(&self, elected: bool, deferred_by_site_peer: bool) {
+        self.site_promoter_elected.store(elected, Ordering::Relaxed);
+        let mut guard = self
+            .auto_promote_blocked_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deferred_by_site_peer {
+            *guard = Some(crate::network::site_budget::SITE_PROMOTER_DEFERRED_REASON.to_string());
+        } else if guard.as_deref()
+            == Some(crate::network::site_budget::SITE_PROMOTER_DEFERRED_REASON)
+        {
+            *guard = None;
+        }
+    }
+
     /// Apply a [`AutoPromoteTransition`] for an auto-promotable `Leaf` node.
     ///
     /// Promotion keeps `Leaf` gossip participation and the upload cap, enables
@@ -2532,6 +2554,7 @@ impl PubSubManager {
             auto_promote_public: AtomicBool::new(false),
             auto_promoted: AtomicBool::new(false),
             auto_promote_blocked_reason: std::sync::RwLock::new(None),
+            site_promoter_elected: AtomicBool::new(false),
             #[cfg(test)]
             reject_runtime_leaf_egress: AtomicBool::new(false),
             passthrough_refresh_runs: AtomicU64::new(0),
@@ -2937,6 +2960,7 @@ impl PubSubManager {
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
+            site_promoter_elected: self.site_promoter_elected.load(Ordering::Relaxed),
         }
     }
 
