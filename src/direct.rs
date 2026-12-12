@@ -979,13 +979,13 @@ pub struct DmDiagnosticsStats {
     pub incoming_decode_failed: u64,
     pub incoming_signature_failed: u64,
     pub incoming_trust_rejected: u64,
-    /// DMs silently dropped pre-decrypt by the stranger rate limiter (#2470).
+    /// DMs silently dropped pre-decrypt by the stranger rate limiter.
     #[serde(default)]
     pub incoming_stranger_rate_limited: u64,
-    /// DMs from cert-verified non-trusted senders persisted to `dm_requests.db` (#2470).
+    /// DMs from cert-verified non-trusted senders persisted to `dm_requests.db`.
     #[serde(default)]
     pub incoming_queued_requests: u64,
-    /// DMs silently dropped because the requests queue hit per-owner or global cap (#2470).
+    /// DMs silently dropped because the requests queue hit per-owner or global cap.
     #[serde(default)]
     pub incoming_queue_dropped_cap: u64,
     /// DMs dropped because the sender's agent identity or an attributed
@@ -1678,21 +1678,21 @@ impl DirectMessaging {
         self.with_peer_diagnostics(agent_id, |_| {});
     }
 
-    /// Record a stranger DM silently dropped pre-decrypt by the rate limiter (#2470).
+    /// Record a stranger DM silently dropped pre-decrypt by the rate limiter.
     pub(crate) fn record_incoming_stranger_rate_limited(&self) {
         self.diagnostics
             .incoming_stranger_rate_limited
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a non-trusted DM queued in `dm_requests.db` (#2470).
+    /// Record a non-trusted DM queued in `dm_requests.db`.
     pub(crate) fn record_incoming_queued_request(&self) {
         self.diagnostics
             .incoming_queued_requests
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a non-trusted DM dropped silently because the requests queue hit cap (#2470).
+    /// Record a non-trusted DM dropped silently because the requests queue hit cap.
     pub(crate) fn record_incoming_queue_dropped_cap(&self) {
         self.diagnostics
             .incoming_queue_dropped_cap

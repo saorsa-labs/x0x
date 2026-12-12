@@ -828,6 +828,41 @@ impl DmRequestsStore {
         Ok(Some((target, entries)))
     }
 
+    /// Re-insert a previously claimed row verbatim (preserving `id`, timestamps,
+    /// and `request_id`) when downstream commit fails so the owner can retry.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite insert fails.
+    pub fn restore(&self, entry: &DmRequestEntry) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO dm_requests (
+                id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                origin_authenticated, sender_pubkey, payload, content_type,
+                received_at_ms, expires_at_ms, protocol_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                entry.id,
+                entry.request_id.as_slice(),
+                entry.sender_agent_id,
+                entry.sender_machine_id,
+                entry.sender_user_id,
+                i64::from(entry.origin_authenticated),
+                entry.sender_pubkey,
+                entry.payload,
+                entry.content_type,
+                u64_to_i64(entry.received_at_ms),
+                u64_to_i64(entry.expires_at_ms),
+                i64::from(entry.protocol_version),
+            ],
+        )
+        .map_err(|e| format!("restore dm_request {}: {e}", entry.id))?;
+        Ok(())
+    }
+
     /// Delete one request by `id`, returning the removed row if present.
     ///
     /// # Errors
@@ -1163,5 +1198,29 @@ mod tests {
         let later = base + std::time::Duration::from_secs(2);
         assert!(limiter.check_and_consume_at(c, later));
         assert_eq!(limiter.tracked_senders_for_test(), 2);
+    }
+
+    #[test]
+    fn restore_preserves_id_and_allows_reclaim() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let now = 1_700_000_000_000;
+        let EnqueueOutcome::Inserted(id) = store
+            .enqueue(sample_req(1, 10, 7, now), now)
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+        let claimed = store
+            .take_by_id(&id, now + 5)
+            .expect("take")
+            .expect("present");
+        assert_eq!(store.count(now + 5).expect("count"), 0);
+        store.restore(&claimed).expect("restore");
+        assert_eq!(store.count(now + 5).expect("count"), 1);
+        let reclaimed = store
+            .take_by_id(&id, now + 10)
+            .expect("reclaim")
+            .expect("restored row present");
+        assert_eq!(reclaimed, claimed);
     }
 }

@@ -1018,6 +1018,9 @@ impl OwnerTrust {
         let usable_view =
             |runtime: &crate::peer_evidence::EvidenceRuntime| -> NonblockingEval<Option<_>> {
                 if nonblocking_evidence {
+                    if !runtime.ready_now() {
+                        return NonblockingEval::Busy;
+                    }
                     match runtime.try_usable(*agent_id, *machine_id, now_ms) {
                         Ok(view) => NonblockingEval::Done(view),
                         Err(()) => NonblockingEval::Busy,

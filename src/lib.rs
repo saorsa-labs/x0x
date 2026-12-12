@@ -9235,6 +9235,7 @@ struct RawDirectPolicyGate<'a> {
     revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
     dm_requests: Option<&'a std::sync::Arc<dm_requests::DmRequestsStore>>,
     plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
+    evidence_busy: bool,
 }
 
 #[cfg(test)]
@@ -9277,6 +9278,17 @@ async fn dispatch_raw_direct_after_gates_with_policy(
             Some(trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch)
         )
     {
+        if policy.is_some_and(|gate| gate.evidence_busy)
+            && dm_inbox::is_share_grant_typed_payload(&data)
+        {
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_evidence_busy_dropped",
+                sender = %network::hex_prefix(&sender.0, 4),
+                "raw ShareGrant typed DM dropped while evidence runtime is busy"
+            );
+            return dm_inbox::TypedRouteOutcome::NoPrefix;
+        }
         let hash = blake3::hash(&data);
         let mut request_id = [0u8; 16];
         request_id.copy_from_slice(&hash.as_bytes()[..16]);
@@ -9381,6 +9393,15 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                 .plumbing_validator
                 .is_some_and(|validator| validator(&data));
         if trust_decision != Some(trust::TrustDecision::Accept) && !is_plumbing {
+            if gate.evidence_busy {
+                tracing::debug!(
+                    target: "x0x::direct",
+                    stage = "recv_evidence_busy_dropped",
+                    sender = %network::hex_prefix(&sender.0, 4),
+                    "raw direct message dropped while evidence runtime is busy"
+                );
+                return route_outcome;
+            }
             if verified {
                 let verified_owner = match gate
                     .owner_trust
@@ -12500,7 +12521,7 @@ impl Agent {
     }
 
     /// Install the local SQLite requests queue (`dm_requests.db`) shared by the
-    /// gossip DM inbox and the raw-QUIC direct listener (#2470).
+    /// gossip DM inbox and the raw-QUIC direct listener.
     pub fn set_dm_requests_store(&self, store: std::sync::Arc<dm_requests::DmRequestsStore>) {
         let mut guard = self
             .dm_requests
@@ -12509,7 +12530,7 @@ impl Agent {
         *guard = Some(store);
     }
 
-    /// Current local DM requests queue, if installed (#2470).
+    /// Current local DM requests queue, if installed.
     #[must_use]
     pub fn dm_requests_store(&self) -> Option<std::sync::Arc<dm_requests::DmRequestsStore>> {
         self.dm_requests
@@ -19828,7 +19849,7 @@ impl Agent {
                 sender_agent_id: self.identity.agent_id(),
             }) as std::sync::Arc<dyn dm_inbox::DirectAckHedge>
         });
-        // ADR-0070 §2 + #2470: DM acceptance consults owner trust, share grants,
+        // ADR-0070 §2: DM acceptance consults owner trust, share grants,
         // the local requests queue, and the shared pre-decrypt stranger limiter.
         let mut config = config
             .with_share_grant_gate(share_grant::ShareGrantDmGate::new(
@@ -24331,34 +24352,33 @@ impl Agent {
                     continue;
                 }
 
-                let mut evaluated_decision = match owner_trust
-                    .evaluate_pair_with_origin_eval(
-                        &contact_store,
-                        &discovery_cache,
-                        &revocation_set,
-                        &sender,
-                        &machine_id,
-                        verified,
+                let (mut evaluated_decision, evidence_busy) =
+                    if base_decision == trust::TrustDecision::Accept {
+                        (base_decision, false)
+                    } else {
+                        match owner_trust
+                            .evaluate_pair_with_origin_eval(
+                                &contact_store,
+                                &discovery_cache,
+                                &revocation_set,
+                                &sender,
+                                &machine_id,
+                                verified,
+                            )
+                            .await
+                        {
+                            owner_trust::NonblockingEval::Done(pair) => (pair.decision, false),
+                            owner_trust::NonblockingEval::Busy => (base_decision, true),
+                        }
+                    };
+                if !evidence_busy
+                    && matches!(
+                        evaluated_decision,
+                        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
                     )
-                    .await
-                {
-                    owner_trust::NonblockingEval::Done(pair) => pair.decision,
-                    owner_trust::NonblockingEval::Busy => {
-                        tracing::debug!(
-                            target: "x0x::direct",
-                            stage = "recv_evidence_busy_dropped",
-                            sender_prefix = %network::hex_prefix(&sender.0, 4),
-                            "raw direct message dropped while evidence runtime is busy"
-                        );
-                        continue;
-                    }
-                };
-                if matches!(
-                    evaluated_decision,
-                    trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
-                ) && share_grant_gate
-                    .dm_allowed(&contact_store, &revocation_set, &sender, &machine_id)
-                    .await
+                    && share_grant_gate
+                        .dm_allowed(&contact_store, &revocation_set, &sender, &machine_id)
+                        .await
                 {
                     evaluated_decision = trust::TrustDecision::Accept;
                 }
@@ -24437,6 +24457,7 @@ impl Agent {
                     revocation_set: &revocation_set,
                     dm_requests: dm_requests_snapshot.as_ref(),
                     plumbing_validator: plumbing_validator_snapshot.as_ref(),
+                    evidence_busy,
                 };
                 dispatch_raw_direct_after_gates_with_policy(
                     &dm,
@@ -34627,6 +34648,7 @@ mod tests {
             revocation_set: &revocations,
             dm_requests: Some(&dm_requests),
             plumbing_validator: None,
+            evidence_busy: false,
         };
 
         // 1. Verified stranger with valid owner cert -> queued in dm_requests.db,
@@ -34755,6 +34777,165 @@ mod tests {
                 .is_empty(),
             "non-Accept plumbing frame must never enter history.db"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_busy_evidence_dispatches_revocation_push_and_plumbing_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let stranger_machine = identity::MachineId([0x77; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+
+        let (rev_tx, mut rev_rx) = tokio::sync::mpsc::channel(4);
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel(4);
+        let typed_routes = vec![
+            dm_inbox::DmTypedPayloadRoute {
+                prefix: revocation_push::GRANT_REVOCATION_PUSH_PREFIX.to_vec(),
+                sender: rev_tx,
+                durable_completion: false,
+                validator: None,
+            },
+            dm_inbox::DmTypedPayloadRoute {
+                prefix: share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+                sender: grant_tx,
+                durable_completion: true,
+                validator: None,
+            },
+        ];
+
+        let busy_policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: true,
+        };
+
+        // 1. RevocationPush typed route still dispatches while evidence is busy.
+        let mut rev_payload = revocation_push::GRANT_REVOCATION_PUSH_PREFIX.to_vec();
+        rev_payload.extend_from_slice(b"raw-rev-push");
+        let out = dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&rev_payload),
+                data: rev_payload.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert_eq!(out, dm_inbox::TypedRouteOutcome::Recognized);
+        assert_eq!(rev_rx.try_recv().expect("rev routed").payload, rev_payload);
+
+        // 2. ShareGrant typed route is dropped while evidence is busy.
+        let mut grant_payload = share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        grant_payload.extend_from_slice(b"raw-grant");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&grant_payload),
+                data: grant_payload,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(grant_rx.try_recv().is_err());
+        assert!(generic.try_recv().is_none());
+
+        // 3. Valid internal plumbing still dispatches while evidence is busy
+        //    without entering history.db.
+        let handoff = groups::eviction::EvictionHandoffV1 {
+            stable_group_id: "g-raw-busy".to_string(),
+            target: [3; 32],
+            observed_parent_head: "h3".to_string(),
+            revocation_records: Vec::new(),
+            self_leave_commit: Some("h3".to_string()),
+            expired_certificate: None,
+            renewed_certificate: None,
+        };
+        let plumbing = groups::eviction::encode_handoff(&handoff).expect("encode");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&plumbing),
+                data: plumbing.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        let delivered = generic.try_recv().expect("plumbing delivered on raw Busy");
+        assert_eq!(delivered.payload, plumbing);
+        assert_eq!(
+            delivered.trust_decision,
+            Some(trust::TrustDecision::Unknown)
+        );
+
+        // 4. Generic stranger DM is dropped while evidence is busy (no queue, no history).
+        let plain = b"generic dm while busy".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&plain),
+                data: plain,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+        assert!(history_handle
+            .store()
+            .query(&history::HistoryQuery::default())
+            .expect("query")
+            .is_empty());
     }
 
     #[tokio::test]

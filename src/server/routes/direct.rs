@@ -1036,7 +1036,7 @@ fn attach_recipient_ack_diagnostics(
     body["ack_publish_route_failed"] = serde_json::json!(ack_publish_route_failed);
 }
 
-/// Query parameters for `GET /direct/requests` (#2470).
+/// Query parameters for `GET /direct/requests`.
 #[derive(Debug, Default, Deserialize)]
 pub(in crate::server) struct ListDirectRequestsQuery {
     /// Filter by sender agent ID (64 hex chars).
@@ -1050,7 +1050,7 @@ pub(in crate::server) struct ListDirectRequestsQuery {
     limit: Option<usize>,
 }
 
-/// Request body for `POST /direct/requests/:id/accept` (#2470).
+/// Request body for `POST /direct/requests/:id/accept`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct AcceptDirectRequestBody {
@@ -1063,7 +1063,7 @@ pub(in crate::server) struct AcceptDirectRequestBody {
     accept_all_from_sender: bool,
 }
 
-/// Request body for `DELETE /direct/requests/:id` (#2470).
+/// Request body for `DELETE /direct/requests/:id`.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::server) struct DropDirectRequestBody {
@@ -1283,19 +1283,14 @@ pub(in crate::server) async fn direct_requests_accept(
         }
     };
 
-    if trust_sender {
-        state
-            .contacts
-            .write()
-            .await
-            .set_trust(&sender_agent_id, TrustLevel::Trusted);
-        super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
-    }
-
     let mut accepted_ids = Vec::with_capacity(entries.len());
     let mut failed_entries: Vec<serde_json::Value> = Vec::new();
+    let mut had_storage_failure = false;
+    let mut had_revoked_failure = false;
+    let mut promoted_sender = false;
     for entry in entries {
         let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
+            had_storage_failure = true;
             failed_entries.push(serde_json::json!({
                 "id": entry.id,
                 "error": "invalid sender_agent_id",
@@ -1303,16 +1298,39 @@ pub(in crate::server) async fn direct_requests_accept(
             continue;
         };
         let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+            had_storage_failure = true;
             failed_entries.push(serde_json::json!({
                 "id": entry.id,
                 "error": "invalid sender_machine_id",
             }));
             continue;
         };
+        let entry_revoked = {
+            let rev_arc = state.agent.revocation_set();
+            let revoked = rev_arc.read().await;
+            revoked.is_agent_revoked(&entry_sender)
+                || revoked.is_machine_revoked(&entry_machine)
+                || revoked.is_binding_revoked(&entry_sender, &entry_machine)
+        };
+        if entry_revoked {
+            let store = Arc::clone(&state.dm_requests);
+            let restore_entry = entry.clone();
+            let _ = tokio::task::spawn_blocking(move || store.restore(&restore_entry)).await;
+            had_revoked_failure = true;
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "cannot accept request from a revoked sender or machine",
+            }));
+            continue;
+        }
         if let Some(history) = state.agent.history() {
             if !history.policy().suppresses_ordinary_dms() {
                 let record = x0x::history::HistoryRecord {
-                    msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &entry.payload),
+                    msg_id: x0x::history::HistoryRecord::compute_inbound_request_msg_id(
+                        &entry.sender_agent_id,
+                        &entry.request_id,
+                        &entry.payload,
+                    ),
                     scope: x0x::history::Scope::Dm(entry.sender_agent_id.clone()),
                     author_agent: Some(entry.sender_agent_id.clone()),
                     author_machine: Some(entry.sender_machine_id.clone()),
@@ -1334,6 +1352,11 @@ pub(in crate::server) async fn direct_requests_accept(
                     logical_request_id: Some(entry.request_id),
                 };
                 if let Err(err) = history.record_committed(record).await {
+                    let store = Arc::clone(&state.dm_requests);
+                    let restore_entry = entry.clone();
+                    let _ =
+                        tokio::task::spawn_blocking(move || store.restore(&restore_entry)).await;
+                    had_storage_failure = true;
                     failed_entries.push(serde_json::json!({
                         "id": entry.id,
                         "error": format!("failed to commit accepted request to history: {err}"),
@@ -1341,6 +1364,15 @@ pub(in crate::server) async fn direct_requests_accept(
                     continue;
                 }
             }
+        }
+        if trust_sender && !promoted_sender {
+            state
+                .contacts
+                .write()
+                .await
+                .set_trust(&sender_agent_id, TrustLevel::Trusted);
+            super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
+            promoted_sender = true;
         }
         state
             .agent
@@ -1358,16 +1390,32 @@ pub(in crate::server) async fn direct_requests_accept(
     }
 
     if !failed_entries.is_empty() {
+        let (status, error_msg) = if had_storage_failure {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "one or more accepted requests failed to commit to history",
+            )
+        } else if had_revoked_failure {
+            (
+                StatusCode::FORBIDDEN,
+                "one or more requests came from a revoked sender or machine",
+            )
+        } else {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "one or more accepted requests failed",
+            )
+        };
         return (
-            StatusCode::INTERNAL_SERVER_ERROR,
+            status,
             Json(serde_json::json!({
                 "ok": false,
-                "error": "one or more accepted requests failed to commit to history",
+                "error": error_msg,
                 "accepted_ids": accepted_ids,
                 "accepted_count": accepted_ids.len(),
                 "failed": failed_entries,
                 "sender_agent_id": target.sender_agent_id,
-                "trusted_sender": trust_sender,
+                "trusted_sender": promoted_sender,
             })),
         )
             .into_response();
@@ -1380,7 +1428,7 @@ pub(in crate::server) async fn direct_requests_accept(
             "accepted_ids": accepted_ids,
             "accepted_count": accepted_ids.len(),
             "sender_agent_id": target.sender_agent_id,
-            "trusted_sender": trust_sender,
+            "trusted_sender": promoted_sender,
         })),
     )
         .into_response()
@@ -1437,7 +1485,16 @@ pub(in crate::server) async fn direct_requests_drop(
         }
         let store = Arc::clone(&state.dm_requests);
         let sender_hex = deleted.sender_agent_id.clone();
-        let _ = tokio::task::spawn_blocking(move || store.delete_for_sender(&sender_hex)).await;
+        match tokio::task::spawn_blocking(move || store.delete_for_sender(&sender_hex)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            }
+            Err(err) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                    .into_response();
+            }
+        }
     }
 
     (
@@ -2792,5 +2849,226 @@ mod tests {
                 String::from_utf8_lossy(rejected)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn issue2470_accept_identical_payloads_distinct_history_rows_and_per_entry_revocation() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender1 = x0x::identity::AgentKeypair::generate().expect("sender1");
+        let sender2 = x0x::identity::AgentKeypair::generate().expect("sender2");
+        let machine_clean = x0x::identity::MachineKeypair::generate().expect("clean machine");
+        let machine_revoked = x0x::identity::MachineKeypair::generate().expect("revoked machine");
+        let sender1_hex = hex::encode(sender1.agent_id().as_bytes());
+        let sender2_hex = hex::encode(sender2.agent_id().as_bytes());
+        let owner_hex = hex::encode([0x66u8; 32]);
+        let now_ms = now_unix_ms();
+
+        let enqueue =
+            |req_id: [u8; 16], sender_hex: &str, machine_hex: &str, pubkey: Vec<u8>, ts: u64| {
+                let outcome = state
+                    .dm_requests
+                    .enqueue(
+                        x0x::dm_requests::NewDmRequest {
+                            request_id: req_id,
+                            sender_agent_id: sender_hex.to_string(),
+                            sender_machine_id: machine_hex.to_string(),
+                            sender_user_id: owner_hex.clone(),
+                            origin_authenticated: true,
+                            sender_pubkey: pubkey,
+                            payload: b"hello".to_vec(),
+                            content_type: "text/plain".to_string(),
+                            received_at_ms: ts,
+                            protocol_version: 2,
+                        },
+                        ts,
+                    )
+                    .expect("enqueue");
+                match outcome {
+                    x0x::dm_requests::EnqueueOutcome::Inserted(id) => id,
+                    other => panic!("expected Inserted, got {other:?}"),
+                }
+            };
+
+        let clean_hex = hex::encode(machine_clean.machine_id().as_bytes());
+        let revoked_hex = hex::encode(machine_revoked.machine_id().as_bytes());
+        let id1 = enqueue(
+            [0x11; 16],
+            &sender1_hex,
+            &clean_hex,
+            sender1.public_key().0.to_vec(),
+            now_ms,
+        );
+        let id2 = enqueue(
+            [0x22; 16],
+            &sender1_hex,
+            &clean_hex,
+            sender1.public_key().0.to_vec(),
+            now_ms + 1,
+        );
+        let id_revoked = enqueue(
+            [0x33; 16],
+            &sender1_hex,
+            &revoked_hex,
+            sender1.public_key().0.to_vec(),
+            now_ms + 2,
+        );
+        let id_sender2 = enqueue(
+            [0x44; 16],
+            &sender2_hex,
+            &clean_hex,
+            sender2.public_key().0.to_vec(),
+            now_ms + 3,
+        );
+
+        let rev_rec = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::Machine(machine_revoked.machine_id()),
+            machine_revoked.public_key(),
+            machine_revoked.secret_key(),
+            now_ms / 1000,
+            None,
+        )
+        .expect("sign revocation");
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(rev_rec, None)
+            .expect("insert revocation");
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            axum::body::Bytes::from_static(
+                br#"{"trust_sender":false,"accept_all_from_sender":true}"#,
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("read body"),
+        )
+        .expect("json");
+        assert_eq!(body["accepted_count"], 2);
+        let accepted = body["accepted_ids"].as_array().expect("accepted_ids");
+        assert_eq!(accepted.len(), 2);
+        assert!(accepted.iter().any(|v| v == &id1));
+        assert!(accepted.iter().any(|v| v == &id2));
+        let failed = body["failed"].as_array().expect("failed");
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["id"], id_revoked);
+
+        // Exactly two clean messages fanned out; the revoked-machine row never fanned out.
+        assert_eq!(live_rx.try_recv().expect("msg 1").payload, b"hello");
+        assert_eq!(live_rx.try_recv().expect("msg 2").payload, b"hello");
+        assert!(live_rx.try_recv().is_none());
+
+        // Revoked row was restored so it was not silently lost; clean rows were removed.
+        assert!(state
+            .dm_requests
+            .get(&id_revoked, now_unix_ms())
+            .expect("get")
+            .is_some());
+
+        // Accept identical "hello" from sender2 -> must also land in history.db.
+        let resp2 = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id_sender2),
+            axum::body::Bytes::from_static(br#"{"trust_sender":false}"#),
+        )
+        .await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(live_rx.try_recv().expect("sender2 msg").payload, b"hello");
+
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(
+            history_rows.len(),
+            3,
+            "all three identical accepted payloads must commit as distinct history rows"
+        );
+        let req_ids: std::collections::HashSet<[u8; 16]> = history_rows
+            .iter()
+            .filter_map(|r| r.record.logical_request_id)
+            .collect();
+        assert!(req_ids.contains(&[0x11; 16]));
+        assert!(req_ids.contains(&[0x22; 16]));
+        assert!(req_ids.contains(&[0x44; 16]));
+        assert!(!req_ids.contains(&[0x33; 16]));
+    }
+
+    #[tokio::test]
+    async fn issue2470_accept_restores_row_when_history_commit_fails() {
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender = x0x::identity::AgentKeypair::generate().expect("sender");
+        let sender_hex = hex::encode(sender.agent_id().as_bytes());
+        let machine_hex = hex::encode([0x55u8; 32]);
+        let owner_hex = hex::encode([0x66u8; 32]);
+        let now_ms = now_unix_ms();
+
+        // Empty payload fails `HistoryRecord::validate()` inside `record_committed`.
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id) = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0x99; 16],
+                    sender_agent_id: sender_hex,
+                    sender_machine_id: machine_hex,
+                    sender_user_id: owner_hex,
+                    origin_authenticated: true,
+                    sender_pubkey: sender.public_key().0.to_vec(),
+                    payload: Vec::new(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+
+        let mut live_rx = state.agent.subscribe_direct();
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id.clone()),
+            axum::body::Bytes::from_static(br#"{"trust_sender":true}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(live_rx.try_recv().is_none());
+        assert_eq!(
+            state.contacts.read().await.trust_level(&sender.agent_id()),
+            TrustLevel::Unknown,
+            "failed commit must not promote sender to Trusted"
+        );
+        assert!(
+            state
+                .dm_requests
+                .get(&id, now_unix_ms())
+                .expect("get")
+                .is_some(),
+            "failed history commit must restore the row in dm_requests.db"
+        );
     }
 }

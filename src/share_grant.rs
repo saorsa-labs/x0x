@@ -720,6 +720,31 @@ impl ShareGrantStore {
         self.stranger_dm_limiter.check_and_consume(sender)
     }
 
+    /// Rebuild the in-memory stranger-origin received-grant classification from
+    /// the current contact store so received grants from non-Trusted grantors
+    /// remain bounded by [`MAX_STRANGER_RECEIVED_GRANTS`] across restarts.
+    pub fn reclassify_stranger_received(&self, contacts: &crate::contacts::ContactStore) {
+        let mut state = self
+            .state
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let StoreState {
+            received,
+            stranger_received_ids,
+            ..
+        } = &mut *state;
+        stranger_received_ids.clear();
+        for (grant_id, grant) in received.iter() {
+            let grantor_trusted = grant
+                .agents
+                .iter()
+                .any(|agent| contacts.trust_level(agent) == crate::contacts::TrustLevel::Trusted);
+            if !grantor_trusted {
+                stranger_received_ids.insert(*grant_id);
+            }
+        }
+    }
+
     /// Load `path` (missing ⇒ empty). Every stored grant is re-verified and
     /// re-classified; one that no longer verifies is dropped. An unreadable
     /// or malformed file yields an empty store that refuses writes
@@ -753,6 +778,9 @@ impl ShareGrantStore {
                         continue;
                     }
                     if let Some(role) = store.classify(&grant) {
+                        if role == GrantRole::Received {
+                            state.stranger_received_ids.insert(grant.grant_id);
+                        }
                         state.role_mut(role).insert(grant.grant_id, grant);
                     }
                 }

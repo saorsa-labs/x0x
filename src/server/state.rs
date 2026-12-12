@@ -1680,7 +1680,7 @@ pub(super) struct AppState {
     /// Per-rider durable inbox cursors, acks, and advisory vetoes (`rider_inbox.db`).
     pub(super) rider_inbox: Arc<super::rider_inbox::RiderInboxStore>,
     /// Local SQLite queue of pending inbound DM requests from verified
-    /// non-trusted senders (`dm_requests.db`, #2470).
+    /// non-trusted senders (`dm_requests.db`).
     pub(super) dm_requests: Arc<x0x::dm_requests::DmRequestsStore>,
     /// Active `/rider/events` SSE stream counts per `token_id`.
     pub(super) rider_sse_counts: Arc<std::sync::Mutex<std::collections::HashMap<u64, usize>>>,

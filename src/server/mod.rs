@@ -1209,7 +1209,7 @@ async fn serve_with_options_inner(
         None
     };
 
-    agent.install_share_grant_store(Arc::new(
+    let share_grant_store = Arc::new(
         x0x::share_grant::ShareGrantStore::load(
             config
                 .data_dir
@@ -1218,7 +1218,12 @@ async fn serve_with_options_inner(
             agent.identity().user_keypair().map(|kp| kp.user_id()),
         )
         .await,
-    ));
+    );
+    {
+        let contacts_guard = contacts.read().await;
+        share_grant_store.reclassify_stranger_received(&contacts_guard);
+    }
+    agent.install_share_grant_store(share_grant_store);
     agent.install_share_grant_outbox(Arc::new(
         x0x::share_grant::outbox::GrantRedeliveryOutbox::load(
             config
@@ -1828,6 +1833,18 @@ async fn serve_with_options_inner(
                 evidence: Some(evidence_for_probe.as_ref()),
                 now_secs: now,
             })
+        }),
+    )
+    .await;
+    let groups_for_authority_probe = std::sync::Arc::downgrade(&state);
+    crate::dm_inbox::install_rate_limit_group_authority_probe(
+        &agent.authenticated_machine_bindings(),
+        crate::dm_inbox::AttributionRelationshipProbe::from_answer(move |peer| {
+            let upgraded = groups_for_authority_probe.upgrade();
+            let groups = upgraded
+                .as_ref()
+                .and_then(|state| state.named_groups.try_read().ok());
+            attribution_probe::is_group_authority_for_rate_limit(groups.as_deref(), peer)
         }),
     )
     .await;
