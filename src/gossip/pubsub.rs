@@ -1520,6 +1520,7 @@ pub struct PubSubManager {
     unsubscribed_refused_bytes: AtomicU64,
     unsubscribed_refused_graft_equiv: AtomicU64,
     publisher_topics: Arc<super::participation::PublisherTopics>,
+    local_publish_topics: super::participation::BoundedTopicSet,
     zero_fanout_warns: Mutex<HashMap<String, Instant>>,
     #[cfg(test)]
     refreshed_topic_ids: std::sync::Mutex<Vec<TopicId>>,
@@ -2588,6 +2589,7 @@ impl PubSubManager {
             unsubscribed_refused_bytes: AtomicU64::new(0),
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
             publisher_topics: Arc::default(),
+            local_publish_topics: super::participation::BoundedTopicSet::default(),
             #[cfg(test)]
             refreshed_topic_ids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -2952,6 +2954,8 @@ impl PubSubManager {
             relay_msgs: metering.relay_msgs,
             epidemic_forward_bytes: metering.epidemic_forward_bytes,
             epidemic_forward_msgs: metering.epidemic_forward_msgs,
+            own_publish_bytes: metering.own_publish_bytes,
+            own_publish_msgs: metering.own_publish_msgs,
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
@@ -3073,6 +3077,7 @@ impl PubSubManager {
                 .get("outbound_by_topic")
                 .unwrap_or(&serde_json::Value::Null),
             &self.subscribed_topic_keys(),
+            &self.local_publish_topics.keys(),
         )
     }
 
@@ -3857,6 +3862,7 @@ impl PubSubManager {
         if !self.participation().forwards_passthrough() {
             self.publisher_topics.record(topic_id, Instant::now());
         }
+        self.local_publish_topics.insert(topic_id);
         self.register_group_topic(&topic, topic_id).await;
         self.initialize_topic_peers(topic_id).await;
 
@@ -6617,6 +6623,33 @@ mod tests {
             .expect("labeled outbound row for unsubscribed DM inbox");
         assert_eq!(labeled_row["name"], inbox_name);
         assert_eq!(labeled_row["names"], serde_json::json!([inbox_name]));
+    }
+
+    #[tokio::test]
+    async fn own_publish_on_unsubscribed_topic_is_not_metered_as_relay() {
+        let manager = slice1_manager(2, true).await;
+        let agent_id = crate::identity::AgentId([0x43u8; 32]);
+        let inbox_topic_id = crate::dm::dm_inbox_topic(&agent_id);
+        let inbox_name = crate::dm_inbox::DmInboxService::inbox_topic_name(&agent_id);
+
+        manager
+            .publish_topic_id(
+                inbox_name,
+                inbox_topic_id,
+                Bytes::from_static(b"own-publish-unsubscribed"),
+            )
+            .await
+            .unwrap();
+
+        let snap = manager.participation_snapshot();
+        assert!(
+            snap.own_publish_bytes > 0,
+            "own publish on an unsubscribed topic must be metered as own_publish"
+        );
+        assert!(snap.own_publish_msgs > 0);
+        assert_eq!(snap.relay_bytes, 0);
+        assert_eq!(snap.relay_msgs, 0);
+        assert_eq!(snap.epidemic_forward_bytes, 0);
     }
 
     #[tokio::test]

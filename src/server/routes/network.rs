@@ -1199,11 +1199,13 @@ mod participation_diagnostics_tests {
             );
             assert_eq!(
                 participation["relay_bytes_semantics"],
-                "non_subscribed_forward"
+                "non_subscribed_forward_excluding_own_publish"
             );
             for counter in [
                 "relay_bytes",
                 "epidemic_forward_bytes",
+                "own_publish_bytes",
+                "own_publish_msgs",
                 "unsubscribed_refused_frames",
                 "unsubscribed_refused_graft_equiv",
                 "passthrough_refresh_runs",
