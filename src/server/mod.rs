@@ -4500,10 +4500,16 @@ async fn drain_server_tasks_labeled(
                 handle,
             }),
     );
-    // #1269: detached best-effort tasks and join-attempt polls/sends own no
-    // durable write that an abort could cut (work that persists runs shielded
-    // below). Keep them separate from `strict_tasks` so an aborted best-effort
-    // straggler does not mark shutdown producers unfinished.
+    // #1269: keep detached best-effort tasks and join-attempt polls/sends
+    // separate from `strict_tasks` so an aborted straggler does not mark
+    // shutdown producers unfinished. Persisting group-state work runs shielded
+    // below. Two detached TreeKEM tasks touch the outage-record file on a
+    // blocking thread an abort does not stop (ADR 0094 §4):
+    // `mark_treekem_reconnect_pass` writes it via `write_atomically`
+    // (tmp+rename) and `treekem_start_catchup_done` removes it via
+    // `remove_file`. Both are safe to leave racing the flush: the write is
+    // atomic and the remove idempotent, so a successor sees either state and
+    // at worst repeats a catch-up.
     let mut detached_tasks: Vec<DrainedTask> = Vec::new();
     {
         let mut detached_guard = state
@@ -4624,7 +4630,7 @@ async fn drain_server_tasks_labeled(
                         target: "x0x::server",
                         task = %label,
                         best_effort = true,
-                        "server task missed the shutdown grace"
+                        "detached task missed the shutdown grace"
                     );
                 }
             }
@@ -8562,28 +8568,77 @@ mod drain_server_tasks_tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn drain_detached_task_observing_shutdown_exits_before_grace() {
+    async fn drain_treekem_epoch_ahead_catchup_exits_before_grace() {
         let (state, _dir) =
             crate::server::routes::named_groups::tests::secure_endpoint_test_state()
                 .await
                 .expect("test state");
-        let shutdown = state.shutdown_started.clone();
-        assert!(state.spawn_detached(async move {
-            tokio::select! {
-                biased;
-                () = shutdown.cancelled() => {}
-                () = tokio::time::sleep(Duration::from_secs(60)) => {}
-            }
-        }));
-        tokio::task::yield_now().await;
+        let group_id = "treekem-catchup-shutdown-test";
+        let creator = state.agent.agent_id();
+        let mut info = crate::groups::GroupInfo::new(
+            "catchup-shutdown".to_string(),
+            String::new(),
+            creator,
+            group_id.to_string(),
+        );
+        info.secure_plane = crate::mls::SecureGroupPlane::TreeKem;
+        state
+            .named_groups
+            .write()
+            .await
+            .insert(group_id.to_string(), info);
+        let group =
+            crate::mls::TreeKemMlsGroup::create(group_id.as_bytes().to_vec(), creator, &[0x42; 32])
+                .expect("treekem group");
+        let target_epoch = group.epoch() + 1;
+        state.treekem_groups.write().await.insert(
+            group_id.to_string(),
+            Arc::new(tokio::sync::Mutex::new(group)),
+        );
+
+        crate::server::routes::named_groups::spawn_treekem_epoch_ahead_catchup(
+            &state,
+            group_id,
+            target_epoch,
+        );
+        tokio::time::advance(Duration::from_millis(10)).await;
+
+        assert!(
+            state
+                .treekem_epoch_ahead_targets
+                .lock()
+                .await
+                .contains_key(group_id),
+            "catch-up task must register its target and park in the throttle sleep"
+        );
+        let live_detached = state
+            .detached_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .expect("detached admission open")
+            .iter()
+            .filter(|handle| !handle.is_finished())
+            .count();
+        assert_eq!(
+            live_detached, 1,
+            "catch-up task must still be parked in detached_tasks before shutdown"
+        );
 
         let started = tokio::time::Instant::now();
         let complete = drain_server_tasks(&state, Vec::new()).await;
 
-        assert!(complete);
+        assert!(
+            complete,
+            "a TreeKEM catch-up task cancelled during its throttle sleep must drain cleanly"
+        );
         assert!(
             started.elapsed() < SERVER_TASK_GRACE,
-            "a detached task observing shutdown_started must exit before the grace window"
+            "request_treekem_catchup_for_epoch_ahead must exit on shutdown_started before the grace window"
+        );
+        assert!(
+            state.treekem_epoch_ahead_targets.lock().await.is_empty(),
+            "clean cancellation must clear the in-memory epoch-ahead target"
         );
     }
 }

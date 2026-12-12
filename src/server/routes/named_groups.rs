@@ -16594,16 +16594,12 @@ async fn request_treekem_catchup_for_epoch_ahead(
     let mut round = 0;
     loop {
         if state.shutdown_started.is_cancelled() {
-            state.treekem_epoch_ahead_targets.lock().await.remove(&key);
-            return;
+            break;
         }
         if round > 0 {
             tokio::select! {
                 biased;
-                () = state.shutdown_started.cancelled() => {
-                    state.treekem_epoch_ahead_targets.lock().await.remove(&key);
-                    return;
-                }
+                () = state.shutdown_started.cancelled() => break,
                 () = tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE) => {}
             }
         }
@@ -16631,8 +16627,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
         let outcome =
             request_treekem_catchup_round(state, &key, target, round, since, &mut asked).await;
         if state.shutdown_started.is_cancelled() {
-            state.treekem_epoch_ahead_targets.lock().await.remove(&key);
-            return;
+            break;
         }
         round += 1;
         let more = outcome
@@ -16653,6 +16648,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
         targets.remove(&key);
         return;
     }
+    state.treekem_epoch_ahead_targets.lock().await.remove(&key);
 }
 
 /// #1427: the epoch-ahead traffic seen for one group while its catch-up
