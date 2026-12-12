@@ -318,6 +318,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }
 
 # Interim pin (draft): ant-quic maint/0.37 at 47c70e16, the same tree as the
 # published 0.37.3 code (ant-quic#443, #444, #446). `=0.37.3` cannot resolve until
-# saorsa-gossip stops pinning ant-quic =0.37.2; then drop this patch.
+# saorsa-gossip (and crates/x0x-identity) stop pinning ant-quic =0.37.2; then
+# drop this patch.
 [patch.crates-io]
 ant-quic = { git = "https://github.com/saorsa-labs/ant-quic", rev = "47c70e16aea5e957297a83a5df96dd857734b43c" }
