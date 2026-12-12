@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Legacy DM bus flood (#2487, A06 amendment of 12 Dec 2026):** a Full relay sends each leaf-filter push (`X0XFLT`) over raw QUIC only, with no retry and no DM inbox or `x0x/dm/v1/bus` fallback. A Leaf with no live direct connection is skipped and counted in the new `leaf_protocol.push_skipped_no_direct` on `GET /diagnostics/gossip`; it recovers through gossip repair. `leaf_push_tap` never copies bus or DM inbox frames, so a push is never re-wrapped. A node with `skip_legacy_dm_bus = true` drops bus frames in every participation mode instead of delivering or forwarding them (new `relay_fanout.legacy_dm_bus_dropped`), and its DM sends never publish on the bus, also when the inbox publish fails. `x0x/dm/v1/bus` admission priority is `Normal` (was `Critical`); DM inbox topics stay `Critical`. Defaults are unchanged (`skip_legacy_dm_bus = false`, plain-Leaf `byte_policy = observe_only`). Adds `Agent::send_leaf_filter_push` and `leaf_protocol::LeafPushSendOutcome`. No wire change.
+
 ## [0.63.0] - 2026-12-11
 
 ### Added
@@ -37,7 +41,6 @@ All notable changes to this project will be documented in this file.
 - **A0 idle-bandwidth baseline harness and DM-bus payload-kind diagnostics (#2322):**
   - Adds `scripts/bandwidth_baseline_harness.py` (`just a0-baseline`, `a0-baseline-smoke`), diagnostic topic labels (including per-agent DM inbox topics), and `dm_bus_payload_kinds` counters on `GET /diagnostics/gossip` and `GET /diagnostics/dm`.
 
-### Changed
 
 - **Legacy Welcome on TreeKEM named groups refused with HTTP 409 (#2370, merged via #2402) — API client change:**
   - `POST /mls/groups/:id/welcome` now returns `409` (`treekem_legacy_welcome_unsupported`) for a TreeKEM-plane named group instead of `200` with an unusable epoch-0 legacy Welcome. API clients targeting TreeKEM groups must handle `409` and use the TreeKEM join flow instead.
@@ -80,8 +83,6 @@ All notable changes to this project will be documented in this file.
   - Preflights `GET /owner/riders` in `x0x harness enrol` before writing local files and instructs operators to run `x0x user-id create` when no owner identity exists (#2337, fixes #2332).
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326, #2328):**
   - Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.
-- **Legacy DM bus flood (#2487, A06 amendment of 12 Dec 2026):** a Full relay sends each leaf-filter push (`X0XFLT`) over raw QUIC only, with no retry and no DM inbox or `x0x/dm/v1/bus` fallback. A Leaf with no live direct connection is skipped and counted in the new `leaf_protocol.push_skipped_no_direct` on `GET /diagnostics/gossip`; it recovers through gossip repair. `leaf_push_tap` never copies bus or DM inbox frames, so a push is never re-wrapped. A node with `skip_legacy_dm_bus = true` drops bus frames in every participation mode instead of delivering or forwarding them (new `relay_fanout.legacy_dm_bus_dropped`), and its DM sends never publish on the bus, also when the inbox publish fails. `x0x/dm/v1/bus` admission priority is `Normal` (was `Critical`); DM inbox topics stay `Critical`. Defaults are unchanged (`skip_legacy_dm_bus = false`, plain-Leaf `byte_policy = observe_only`). Adds `Agent::send_leaf_filter_push` and `leaf_protocol::LeafPushSendOutcome`. No wire change.
-- **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.
 ### Changed
 
 ### Security
