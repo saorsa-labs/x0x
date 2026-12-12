@@ -167,6 +167,100 @@ impl Direction {
     }
 }
 
+/// Delivery state of a locally-sent DM row (#2454).
+///
+/// It mirrors the DM receipt ledger and the queued-send outbox, which stay
+/// the sources of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DmDeliveryState {
+    /// Published or queued; no ACK yet.
+    Pending,
+    /// The send ended without proof of delivery (the ACK window passed, or
+    /// no durable receipt); delivery is not known.
+    AckUnknown,
+    /// A durable ACK arrived, in time or late, or the DM was loopback.
+    Delivered,
+    /// The queued send passed its `deliver_until_ms`.
+    Expired,
+    /// Refused before publish, or a hard error.
+    Failed,
+}
+
+impl DmDeliveryState {
+    /// Stable wire name for the REST API and the store.
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::AckUnknown => "ack_unknown",
+            Self::Delivered => "delivered",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]. A value this build does not know reads
+    /// as `None`, so a row a newer build wrote is never rewritten.
+    #[must_use]
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "ack_unknown" => Some(Self::AckUnknown),
+            "delivered" => Some(Self::Delivered),
+            "expired" => Some(Self::Expired),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// The state after `write` for a row whose state is `current`. Proof of
+    /// delivery is never hidden behind a fresh `pending`, and queueing never
+    /// changes a state the row already has.
+    #[must_use]
+    pub(crate) fn on_write(current: Option<Self>, write: OutboundDmWrite) -> Self {
+        match (current, write) {
+            (Some(Self::Delivered), _) => Self::Delivered,
+            (Some(current), OutboundDmWrite::Queue) => current,
+            _ => Self::Pending,
+        }
+    }
+
+    /// The state after `next` is observed, or `None` when `current` must
+    /// stay. Delivery proof wins over every other state and is final.
+    #[must_use]
+    pub(crate) fn advance(current: Self, next: Self) -> Option<Self> {
+        let allowed = match (current, next) {
+            (Self::Delivered, _) => false,
+            (_, Self::Delivered) => true,
+            (Self::Pending, Self::AckUnknown | Self::Expired | Self::Failed) => true,
+            (Self::AckUnknown, Self::Expired) => true,
+            _ => false,
+        };
+        allowed.then_some(next)
+    }
+}
+
+/// Why a locally-sent DM row is written (#2454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundDmWrite {
+    /// A send attempt starts: the row returns to `pending`.
+    Attempt,
+    /// A send is queued: a new row is `pending`, an existing row keeps its
+    /// state.
+    Queue,
+}
+
+/// What [`OutboundDmWrite`] did (#2454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundDmInsert {
+    /// A new row was written.
+    Created,
+    /// The row was already there.
+    Existing,
+    /// Another row (other bytes) holds the request id. Nothing was written.
+    Conflict,
+}
+
 /// One durable (or replaceable) history row (ADR-0023 §3).
 ///
 /// ADR 0116 §3 (ruling Q5): a record with `scope: Scope::Dm(_)` and no

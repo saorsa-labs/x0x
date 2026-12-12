@@ -3775,3 +3775,228 @@ async fn d20_g2_dedup_conflict_caps_and_outcome_prune_across_restart() {
     ));
     assert!(blocked_outbox.snapshot().await.is_empty());
 }
+
+/// #2454: a history store, and the outbound row of a queued send `pending`
+/// in it, as the route writes it at accept.
+fn issue2454_history(
+    dir: &tempfile::TempDir,
+    peer: AgentId,
+    rid: [u8; 16],
+) -> (crate::history::HistoryService, [u8; 32]) {
+    let service = crate::history::HistoryService::start(
+        &crate::history::HistoryConfig {
+            enabled: true,
+            db_path: Some(dir.path().join("history.db")),
+            ..crate::history::HistoryConfig::default()
+        },
+        dir.path(),
+    )
+    .expect("history");
+    let record = crate::history::HistoryRecord {
+        msg_id: crate::history::HistoryRecord::compute_local_send_msg_id(&rid, b"hello"),
+        scope: crate::history::Scope::Dm(hex::encode(peer.as_bytes())),
+        author_agent: Some(hex::encode(agent(1).as_bytes())),
+        author_machine: None,
+        author_pubkey: None,
+        sent_at_ms: 1_000,
+        seen_at_ms: 1_000,
+        direction: crate::history::Direction::Outbound,
+        content_type: "text/plain".into(),
+        payload: b"hello".to_vec(),
+        signed_artifact: None,
+        signature: None,
+        sig_context: None,
+        provenance: crate::history::Provenance::LocalSend,
+        replace_key: None,
+        thread_root: None,
+        thread_parent: None,
+        ingress_sender_agent: None,
+        logical_request_id: None,
+    };
+    let msg_id = record.msg_id;
+    service
+        .handle()
+        .record_outbound_dm(record, rid, crate::history::OutboundDmWrite::Queue);
+    (service, msg_id)
+}
+
+/// #2454: the row's state once it equals `want`, or the last one read.
+async fn issue2454_state_until(
+    history: &crate::history::HistoryHandle,
+    msg_id: [u8; 32],
+    want: crate::history::DmDeliveryState,
+) -> Option<crate::history::DmDeliveryState> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let state = history
+            .store()
+            .dm_delivery_states(&[msg_id])
+            .expect("states")
+            .get(&msg_id)
+            .copied();
+        if state == Some(want) || Instant::now() >= deadline {
+            return state;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #2454: a queued send that passes its deadline reads `expired` in history.
+#[tokio::test]
+async fn issue2454_expired_queued_send_reads_expired_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-2454-expired", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-2454-expired", peer, NOW + 500),
+            no_record(),
+        )
+        .await;
+    outbox
+        .step(at(NOW + 500, 0), &unknown, &ScriptedTransport::default())
+        .await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "expired");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+}
+
+/// #2454: a retryable error keeps the queued send `pending`; the later
+/// delivery reads `delivered`.
+#[tokio::test]
+async fn issue2454_queued_send_delivered_later_reads_delivered_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-2454-later", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-2454-later", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(timeout())]);
+    outbox.step(at(NOW, 100), &unknown, &transport).await;
+    let held = outbox.snapshot().await;
+    assert_eq!(held.len(), 1, "held for a retry");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Pending).await,
+        Some(DmDeliveryState::Pending)
+    );
+    let due = held[0].next_retry_at_ms;
+    outbox.step(at(NOW + due, due), &unknown, &transport).await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}
+
+/// #2454 review F: a queued send the recipient refuses reads `failed`.
+#[tokio::test]
+async fn issue2454_failed_queued_send_reads_failed_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-2454-failed", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-2454-failed", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    let transport = ScriptedTransport::with(vec![Err(DmError::IdempotencyConflict(
+        "bound to other bytes".to_string(),
+    ))]);
+    outbox.step(at(NOW, 0), &unknown, &transport).await;
+    assert_eq!(status(&outbox, peer, &rid).await.status, "failed");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Failed).await,
+        Some(DmDeliveryState::Failed)
+    );
+}
+
+/// #2454 review F: a late ACK after expiry (`delivered_late`) reads
+/// `delivered`.
+#[tokio::test]
+async fn issue2454_late_ack_after_expiry_reads_delivered_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-2454-late", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-2454-late", peer, NOW + 1_000),
+            no_record(),
+        )
+        .await;
+    attempt_once(&outbox, NOW, 0).await;
+    outbox
+        .step(
+            at(NOW + 1_000, 1_000),
+            &unknown,
+            &ScriptedTransport::default(),
+        )
+        .await;
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Expired).await,
+        Some(DmDeliveryState::Expired)
+    );
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    assert_eq!(status(&outbox, peer, &rid).await.status, "delivered_late");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}
+
+/// #2454 review F: a cancelled queued send reads `failed` (there is no
+/// `cancelled` state); a late ACK after the cancel still reads `delivered`.
+#[tokio::test]
+async fn issue2454_cancelled_queued_send_reads_failed_in_history() {
+    use crate::history::DmDeliveryState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let outbox = outbox_in(&dir);
+    let peer = agent(2);
+    let rid = request_id_for("order-2454-cancel", peer);
+    let (service, msg_id) = issue2454_history(&dir, peer, rid);
+    let history = service.handle();
+    outbox.mirror_outcomes_to(history.clone());
+    outbox
+        .enqueue(
+            obligation("order-2454-cancel", peer, NOW + 60_000),
+            no_record(),
+        )
+        .await;
+    attempt_once(&outbox, NOW, 0).await;
+    assert_eq!(outbox.cancel(&peer, &rid).await, CancelOutcome::Cancelled);
+    assert_eq!(status(&outbox, peer, &rid).await.status, "cancelled");
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Failed).await,
+        Some(DmDeliveryState::Failed)
+    );
+    assert!(outbox.settle_late_ack(&rid, &peer, &peer_machine()).await);
+    assert_eq!(
+        issue2454_state_until(&history, msg_id, DmDeliveryState::Delivered).await,
+        Some(DmDeliveryState::Delivered)
+    );
+}

@@ -2452,7 +2452,13 @@ pub struct InFlightAcks {
     /// (for example a late ACK after a restart). A durable outbox that
     /// holds the request can settle it. See [`Self::subscribe_orphan_acks`].
     orphan_acks: tokio::sync::broadcast::Sender<OrphanDurableAck>,
+    /// #2454: told the request id when a late ACK turns a tombstone into
+    /// `delivered_late`. Set once by the agent; it must not block.
+    late_delivery: Arc<std::sync::OnceLock<LateDeliveryHook>>,
 }
+
+/// #2454: the observer [`InFlightAcks`] calls on a late delivery.
+pub(crate) type LateDeliveryHook = Box<dyn Fn([u8; 16]) + Send + Sync>;
 
 /// #1109 S2: an authenticated, accepted v2 ACK that matched no waiter and
 /// no tombstone on this daemon.
@@ -2476,6 +2482,7 @@ impl Default for InFlightAcks {
             inner: Arc::default(),
             receipts: Arc::default(),
             orphan_acks: tokio::sync::broadcast::channel(ORPHAN_ACK_SIGNAL_CAPACITY).0,
+            late_delivery: Arc::default(),
         }
     }
 }
@@ -2678,6 +2685,7 @@ impl Clone for InFlightAcks {
             inner: Arc::clone(&self.inner),
             receipts: Arc::clone(&self.receipts),
             orphan_acks: self.orphan_acks.clone(),
+            late_delivery: Arc::clone(&self.late_delivery),
         }
     }
 }
@@ -2948,7 +2956,17 @@ impl InFlightAcks {
             _ => return true,
         };
         ledger.record(*request_id, DmReceiptStatus::DeliveredLate, binding, now);
+        drop(ledger);
+        if let Some(hook) = self.late_delivery.get() {
+            hook(*request_id);
+        }
         true
+    }
+
+    /// #2454: install the late-delivery observer. Only the first call takes
+    /// effect; returns whether this one did.
+    pub(crate) fn set_late_delivery_hook(&self, hook: LateDeliveryHook) -> bool {
+        self.late_delivery.set(hook).is_ok()
     }
 
     fn record_receipt(

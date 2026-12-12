@@ -1959,6 +1959,10 @@ async fn serve_with_options_inner(
     if let Err(error) = load_requester_offer_outbox(&state).await {
         tracing::error!("#908 startup: requester offer outbox not loaded: {error}");
     }
+    // #2454: before the load, so no outcome can settle unmirrored.
+    if let Some(history) = state.agent.history() {
+        state.direct_send_outbox.mirror_outcomes_to(history.clone());
+    }
     if let Err(error) = state
         .direct_send_outbox
         .load_at(routes::direct_outbox::DirectSendNow::current())

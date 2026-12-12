@@ -332,6 +332,28 @@ async fn queue_direct_send(
     (StatusCode::ACCEPTED, Json(body))
 }
 
+/// #2454: [`queue_direct_send`] with the send's history row. The `pending`
+/// row is committed before the obligation is stored, so the worker cannot
+/// settle the send before its row exists; a row this call created for a
+/// send the queue refused is removed.
+async fn queue_direct_send_with_history(
+    agent: &x0x::Agent,
+    outbox: &DirectSendOutbox,
+    recipient: x0x::identity::AgentId,
+    request_id: [u8; 16],
+    obligation: DirectSendObligation,
+    ledger: LedgerReceipt,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let created_row = agent
+        .record_queued_dm(&recipient, &obligation.payload, request_id)
+        .await;
+    let response = queue_direct_send(outbox, obligation, ledger).await;
+    if let Some(msg_id) = created_row.filter(|_| response.0 != StatusCode::ACCEPTED) {
+        agent.remove_queued_dm(msg_id);
+    }
+    response
+}
+
 fn direct_send_config_for_request(
     req: &DirectSendRequest,
     self_agent_id: x0x::identity::AgentId,
@@ -602,7 +624,15 @@ pub(in crate::server) async fn direct_send(
             now_ms,
         );
         let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &deadline.1);
-        return queue_direct_send(&state.direct_send_outbox, obligation, ledger).await;
+        return queue_direct_send_with_history(
+            &state.agent,
+            &state.direct_send_outbox,
+            agent_id,
+            deadline.1,
+            obligation,
+            ledger,
+        )
+        .await;
     }
 
     match state
@@ -1774,6 +1804,133 @@ mod tests {
         assert_eq!(outbox.snapshot().await.len(), 1);
         let receipt = outbox.receipt(&peer, &rid, no_ledger_record()).await;
         assert_eq!(receipt.status, "queued");
+    }
+
+    /// WHY: #2454 review A and C. The queued send's `pending` row has
+    /// committed before the outbox holds the send, so an outcome the
+    /// worker settles at once always finds it; a refused enqueue leaves no
+    /// row of its own and never touches the original row.
+    #[tokio::test]
+    async fn issue2454_queued_send_row_commits_before_the_enqueue() {
+        use x0x::history::DmDeliveryState;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = x0x::Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_history(x0x::history::HistoryConfig {
+                enabled: true,
+                db_path: Some(dir.path().join("history.db")),
+                ..x0x::history::HistoryConfig::default()
+            })
+            .build()
+            .await
+            .expect("agent with history");
+        let history = agent.history().expect("history").clone();
+        let outbox = DirectSendOutbox::new(
+            dir.path()
+                .join(super::super::direct_outbox::DIRECT_SEND_OUTBOX_FILE),
+        );
+        outbox.mirror_outcomes_to(history.clone());
+        let (me, peer) = (agent.agent_id(), test_agent_id(2));
+        let now = 1_800_000_000_000u64;
+        let until = now + 60_000;
+        let req = parse_request(serde_json::json!({
+            "agent_id": hex::encode(peer.as_bytes()),
+            "payload": "aGVsbG8=",
+            "logical_id": "order-2454",
+            "deliver_until_ms": until,
+        }));
+        let rid = direct_send_config_for_request(&req, me, peer)
+            .expect("valid")
+            .logical_request_id
+            .expect("logical id derives a request id");
+        let obligation = |payload: &[u8]| {
+            queued_obligation(
+                "order-2454",
+                direct_send_options(&req),
+                peer,
+                payload.to_vec(),
+                (until, rid),
+                now,
+            )
+        };
+        let msg_id =
+            |payload: &[u8]| x0x::history::HistoryRecord::compute_local_send_msg_id(&rid, payload);
+        let state_of = |payload: &[u8]| {
+            let id = msg_id(payload);
+            history
+                .store()
+                .dm_delivery_states(&[id])
+                .expect("states")
+                .get(&id)
+                .copied()
+        };
+        let row_count = || {
+            history
+                .store()
+                .query(&x0x::history::HistoryQuery::default())
+                .expect("query")
+                .len()
+        };
+
+        let (status, _) = queue_direct_send_with_history(
+            &agent,
+            &outbox,
+            peer,
+            rid,
+            obligation(b"hello"),
+            no_ledger_record(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(
+            state_of(b"hello"),
+            Some(DmDeliveryState::Pending),
+            "the row is there, without a wait, once the send is queued"
+        );
+
+        let (status, _) = queue_direct_send_with_history(
+            &agent,
+            &outbox,
+            peer,
+            rid,
+            obligation(b"other"),
+            no_ledger_record(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(row_count(), 1, "the refused duplicate leaves no row");
+        assert_eq!(state_of(b"hello"), Some(DmDeliveryState::Pending));
+
+        // An outbox that holds the logical id while history has no row for
+        // it: the row this refused send created is removed again.
+        let other_dir = tempfile::tempdir().expect("tempdir");
+        let other_outbox = DirectSendOutbox::new(
+            other_dir
+                .path()
+                .join(super::super::direct_outbox::DIRECT_SEND_OUTBOX_FILE),
+        );
+        let (status, _) =
+            queue_direct_send(&other_outbox, obligation(b"first"), no_ledger_record()).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        history.remove_outbound_dm(msg_id(b"hello"));
+        let (status, _) = queue_direct_send_with_history(
+            &agent,
+            &other_outbox,
+            peer,
+            rid,
+            obligation(b"second"),
+            no_ledger_record(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while row_count() != 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(row_count(), 0, "a refused send keeps no row");
     }
 
     fn no_ledger_record() -> LedgerReceipt {
