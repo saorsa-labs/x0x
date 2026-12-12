@@ -785,9 +785,10 @@ def wait_x3_stage1_settled(
     max_gen_a: int | None = None
     max_gen_b: int | None = None
     gen_history: list[tuple[int | None, int | None]] = []
+    drop_unprobed = False
 
-    def record_gens(gen_a: int | None, gen_b: int | None, probed_total: int) -> None:
-        nonlocal max_gen_a, max_gen_b
+    def record_gens(gen_a: int | None, gen_b: int | None) -> None:
+        nonlocal max_gen_a, max_gen_b, drop_unprobed
         fell_back = (
             (gen_a is not None and max_gen_a is not None and gen_a < max_gen_a)
             or (gen_b is not None and max_gen_b is not None and gen_b < max_gen_b)
@@ -796,12 +797,8 @@ def wait_x3_stage1_settled(
             pair = (gen_a, gen_b)
             if not gen_history or gen_history[-1] != pair:
                 gen_history.append(pair)
-        if fell_back:
-            raise AssertionFailure(
-                f"x3 Stage 1: peer connection fell back to superseded relay connection "
-                f"(gen history {gen_history}, probes={probed_total}); "
-                f"no relay->direct migration task is alive after fallback (ant-quic#437)"
-            )
+                # Re-promoted connections respawn migration (ant-quic#437); wait for a new probe.
+                drop_unprobed = fell_back
         if gen_a is not None and gen_b is not None:
             max_gen_a = gen_a if max_gen_a is None else max(max_gen_a, gen_a)
             max_gen_b = gen_b if max_gen_b is None else max(max_gen_b, gen_b)
@@ -813,7 +810,7 @@ def wait_x3_stage1_settled(
             try:
                 gen_a, gen_b, rel_sessions, probed_total = sample_state()
                 last_err = None
-                record_gens(gen_a, gen_b, probed_total)
+                record_gens(gen_a, gen_b)
                 if gen_a is not None and gen_b is not None and rel_sessions >= 1:
                     return gen_a, gen_b, rel_sessions, probed_total
             except InfraError as exc:
@@ -833,7 +830,7 @@ def wait_x3_stage1_settled(
             )
 
     tracked_gens = (initial[0], initial[1])
-    probed_baseline = 0
+    probed_baseline = initial[3] if drop_unprobed else 0
     probe_observed_at: float | None = None
     deadline = now_fn() + settle_timeout_s
     last_snapshot: tuple[int | None, int | None, int, int] = initial
@@ -852,7 +849,7 @@ def wait_x3_stage1_settled(
             sleep_fn(min(interval_s, remaining))
             continue
 
-        record_gens(gen_a, gen_b, probed_total)
+        record_gens(gen_a, gen_b)
         if gen_a is not None and gen_b is not None and rel_sessions >= 1:
             current_gens = (gen_a, gen_b)
             if current_gens != tracked_gens:
@@ -860,6 +857,7 @@ def wait_x3_stage1_settled(
                 probed_baseline = probed_total
                 probe_observed_at = None
             if probed_total > probed_baseline:
+                drop_unprobed = False
                 if probe_observed_at is None:
                     probe_observed_at = now_fn()
                 if now_fn() - probe_observed_at >= single_session_grace_s:
@@ -870,6 +868,13 @@ def wait_x3_stage1_settled(
         sleep_fn(min(interval_s, remaining))
 
     extra = f", last_err={last_err}" if last_err is not None else ""
+    if drop_unprobed:
+        raise AssertionFailure(
+            f"timed out after {settle_timeout_s}s waiting for x3 Stage 1 migration task to settle: "
+            f"superseded connection was re-promoted (WinnerUnavailableFallback/FollowArbiter, "
+            f"see peer lifecycle logs) and no new migration probe followed (ant-quic#437) "
+            f"(last={last_snapshot}, gen_history={gen_history}{extra})"
+        )
     raise AssertionFailure(
         f"timed out after {settle_timeout_s}s waiting for x3 Stage 1 migration task to settle "
         f"(last={last_snapshot}, gen_history={gen_history}{extra})"
