@@ -8921,6 +8921,7 @@ mod restart_tests {
             agent_id: q_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         hold_persisted(&p, &promoted).await?;
         let applied = ng::apply_named_group_metadata_event(

@@ -600,6 +600,223 @@ async fn paired_controlled_load_bus_eager_attempts_default_vs_optout() {
     run(Case::Measurement).await;
 }
 
+async fn build_full(dir: &Path, name: &str, skip: bool) -> Agent {
+    let home = dir.join(name);
+    let builder = Agent::builder()
+        .with_identity_dir(&home)
+        .with_machine_key(home.join("machine.key"))
+        .with_agent_key_path(home.join("agent.key"))
+        .with_user_key_path(home.join("user.key"))
+        .with_agent_cert_path(home.join("agent.cert"))
+        .with_contact_store_path(home.join("contacts.json"))
+        .with_peer_cache_disabled()
+        .with_network_config(network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback address")),
+            bootstrap_nodes: vec![],
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..Default::default()
+        })
+        .with_gossip_config(crate::gossip::GossipConfig {
+            participation: crate::gossip::ParticipationMode::Full,
+            ..Default::default()
+        })
+        .with_skip_legacy_dm_bus(skip);
+    builder.build().await.expect("real Full Agent construction")
+}
+
+async fn connect_pair(sender: &Agent, receiver: &Agent) {
+    let address = receiver
+        .network()
+        .expect("network")
+        .bound_addr()
+        .await
+        .expect("bound");
+    bounded(
+        "pair connection",
+        SETUP,
+        sender.network().expect("network").connect_addr(address),
+    )
+    .await
+    .expect("actual QUIC connection");
+    bounded("pair admitted to gossip plane", SETUP, async {
+        loop {
+            let s = sender
+                .network()
+                .expect("network")
+                .gossip_plane_peers()
+                .await;
+            let r = receiver
+                .network()
+                .expect("network")
+                .gossip_plane_peers()
+                .await;
+            if s.contains(&ant_quic::PeerId(receiver.machine_id().0))
+                && r.contains(&ant_quic::PeerId(sender.machine_id().0))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+fn inbound_frames(agent: &Agent, class: &str, kind: &str) -> u64 {
+    serde_json::to_value(pubsub(agent).inbound_by_topic_snapshot()).expect("serialize")[class][kind]
+        ["frames"]
+        .as_u64()
+        .unwrap_or(0)
+}
+
+/// Publishes `topic` from `sender` until `done` holds (bounded by SETUP).
+async fn publish_until(
+    sender: &Agent,
+    topic: &str,
+    label: &'static str,
+    mut done: impl FnMut() -> bool,
+) {
+    let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+    bounded(label, SETUP, async {
+        let mut n = 0u32;
+        while !done() {
+            n += 1;
+            pubsub(sender)
+                .publish_topic_id_with_fanout_for_test(
+                    topic.to_string(),
+                    topic_id,
+                    Bytes::from(format!("refused-topic-2487-{n}")),
+                )
+                .await
+                .expect("signed publish");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await;
+}
+
+async fn join_all(agents: &[&Agent]) {
+    for agent in agents {
+        agent.join_network().await.expect("join actual runtime");
+    }
+}
+
+/// #2487: a Full `skip_legacy_dm_bus` node refuses inbound bus EAGER in sg,
+/// sends the rate-limited wire PRUNE, and the sender stops EAGER-pushing.
+///
+/// The sender keeps a second, subscribed bus peer `R`: sg's liveness guard
+/// re-grafts a pruned peer at once when it is the topic's only peer.
+#[tokio::test]
+async fn skip_node_prunes_inbound_bus_eager_and_sender_stops() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let sender = build_full(dir.path(), "S", false).await;
+    let skip = build_full(dir.path(), "K", true).await;
+    let peer = build_full(dir.path(), "R", false).await;
+    let _bus = pubsub(&sender).subscribe(DM_BUS_TOPIC.to_string()).await;
+    let _peer_bus = pubsub(&peer).subscribe(DM_BUS_TOPIC.to_string()).await;
+    join_all(&[&sender, &skip, &peer]).await;
+    connect_pair(&sender, &skip).await;
+    connect_pair(&sender, &peer).await;
+    pubsub(&sender).refresh_topic_peers().await;
+    assert!(!pubsub(&skip).is_topic_subscribed(DM_BUS_TOPIC).await);
+
+    publish_until(&sender, DM_BUS_TOPIC, "skip node PRUNE sent", || {
+        pubsub(&skip).refused_topic_stats().prune_sent >= 1
+    })
+    .await;
+    bounded("sender PRUNE received", DELIVERY, async {
+        while pubsub(&sender).wire_prune_received_for_test() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let stats = pubsub(&skip).refused_topic_stats();
+    assert!(stats.dropped >= 1, "refused EAGER counted: {stats:?}");
+    assert!(inbound_frames(&skip, "dm_bus", "eager") >= 1);
+
+    tokio::time::sleep(NEGATIVE_WINDOW).await;
+    let eager_before = inbound_frames(&skip, "dm_bus", "eager");
+    for n in 0..5u32 {
+        pubsub(&sender)
+            .publish_topic_id_with_fanout_for_test(
+                DM_BUS_TOPIC.to_string(),
+                saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes()),
+                Bytes::from(format!("after-prune-{n}")),
+            )
+            .await
+            .expect("signed publish");
+    }
+    tokio::time::sleep(NEGATIVE_WINDOW).await;
+    assert_eq!(
+        inbound_frames(&skip, "dm_bus", "eager"),
+        eager_before,
+        "sender must stop EAGER after PRUNE"
+    );
+    assert!(
+        pubsub(&skip).refused_topic_stats().prune_sent <= 2,
+        "PRUNE is rate limited"
+    );
+}
+
+/// #2487 control: a Full node with `skip_legacy_dm_bus = false` refuses
+/// nothing, even for a bus it does not subscribe to.
+#[tokio::test]
+async fn default_full_node_does_not_refuse_bus_eager() {
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let sender = build_full(dir.path(), "S", false).await;
+    let receiver = build_full(dir.path(), "R", false).await;
+    let _bus = pubsub(&sender).subscribe(DM_BUS_TOPIC.to_string()).await;
+    join_all(&[&sender, &receiver]).await;
+    connect_pair(&sender, &receiver).await;
+    pubsub(&sender).refresh_topic_peers().await;
+
+    publish_until(&sender, DM_BUS_TOPIC, "default node bus EAGER", || {
+        inbound_frames(&receiver, "dm_bus", "eager") >= 3
+    })
+    .await;
+    assert_eq!(
+        pubsub(&receiver).refused_topic_stats(),
+        crate::gossip::RefusedTopicStats::default()
+    );
+    assert_eq!(pubsub(&sender).wire_prune_received_for_test(), 0);
+}
+
+/// #2487: a Leaf hands refused EAGER for an unsubscribed topic to sg, which
+/// sends the PRUNE; x0x's own C0 counters still count the frame.
+#[tokio::test]
+async fn leaf_prunes_eager_for_unsubscribed_topic() {
+    const TOPIC: &str = "x0x/test/2487/leaf-unsubscribed";
+    let dir = tempfile::tempdir().expect("fixture directory");
+    let sender = build_full(dir.path(), "S", false).await;
+    let leaf = build(dir.path(), "L", false).await;
+    assert_eq!(
+        pubsub(&leaf).participation(),
+        crate::gossip::ParticipationMode::Leaf
+    );
+    let _topic = pubsub(&sender).subscribe(TOPIC.to_string()).await;
+    join_all(&[&sender, &leaf]).await;
+    connect_pair(&sender, &leaf).await;
+    pubsub(&sender).refresh_topic_peers().await;
+
+    publish_until(&sender, TOPIC, "leaf PRUNE sent", || {
+        pubsub(&leaf).refused_topic_stats().prune_sent >= 1
+    })
+    .await;
+    bounded("sender PRUNE received", DELIVERY, async {
+        while pubsub(&sender).wire_prune_received_for_test() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        pubsub(&leaf)
+            .participation_snapshot()
+            .unsubscribed_refused_frames
+            >= 1
+    );
+    assert!(!pubsub(&leaf).is_topic_subscribed(TOPIC).await);
+}
+
 /// SG-internal reserved key-cache control topic, blake3 hex8
 /// `87f4025bf2b9a4ad`. Literal from the saorsa-gossip pin 997abc75
 /// (Cargo.lock git rev) `crates/pubsub/src/key_cache.rs` `CONTROL_DOMAIN`
@@ -2088,6 +2305,12 @@ fn prepare_measurement() -> MeasurementPreparation {
 }
 
 fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
+    // crates.io 0.7.11 (refused-topic PRUNE, #2487) keeps the
+    // `stage_stats.record_outbound(topic, op, len, 1)` meter unchanged. It
+    // adds the refused-topic filter (a no-op when x0x installs no refusal),
+    // can send a retained lazy IHAVE as an unsigned control batch to a
+    // `CAP_UNSIGNED_CONTROL_V1` peer (still metered as IHAVE on its topic),
+    // and sums `unsigned_control_bytes_sent` over the actual per-peer frames.
     // crates.io 0.7.10 (ant-quic 0.37.2 Phase 4 linear-delta symmetric spray fixes, #163)
     // has `crates/pubsub/src/` byte-identical to 0.7.9 (v0.7.9..v0.7.10 = 0);
     // its manifest moves only workspace and ant-quic pins.
@@ -2178,10 +2401,10 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
     // byte-identical to 0.5.89, which changed only payload replay refusal
     // relative to 0.5.88. Refused replays and claim changes can move
     // attempt counts without changing the meter.
-    const REGISTRY_PUBSUB_VERSION: &str = "0.7.10";
+    const REGISTRY_PUBSUB_VERSION: &str = "0.7.11";
     const REGISTRY_PUBSUB_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
     const REGISTRY_PUBSUB_SHA: &str =
-        "05eec269fce46e79741510b30edcf4dc87e711b6ad9a948e5a07bf5c1d94560d";
+        "64632b933bab2dea51f7ecc3d098eaf95261703373fe4348540b318f9bd97156";
     const GIT_PUBSUB_VERSION: &str = "0.5.85";
     // SG 997abc75 supplies the reviewed meter accounting. Its descendant
     // 9258cee9 adds local delivery, cold-relay ID offers, the ant-quic
@@ -2205,7 +2428,7 @@ fn reviewed_pubsub_producer(package: &toml::Value) -> bool {
 #[test]
 fn controlled_load_producer_allowlist_is_exact() {
     let registry: toml::Value = toml::from_str(
-        "version = '0.7.10'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '05eec269fce46e79741510b30edcf4dc87e711b6ad9a948e5a07bf5c1d94560d'",
+        "version = '0.7.11'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '64632b933bab2dea51f7ecc3d098eaf95261703373fe4348540b318f9bd97156'",
     )
     .expect("registry fixture");
     let git_accounting: toml::Value = toml::from_str(
@@ -2261,6 +2484,12 @@ fn controlled_load_producer_allowlist_is_exact() {
     )
     .expect("replaced registry fixture");
     assert!(!reviewed_pubsub_producer(&replaced_registry));
+    // 0.7.10 was the reviewed producer before 0.7.11 and is superseded.
+    let superseded_0710: toml::Value = toml::from_str(
+        "version = '0.7.10'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = '05eec269fce46e79741510b30edcf4dc87e711b6ad9a948e5a07bf5c1d94560d'",
+    )
+    .expect("0.7.10 registry fixture");
+    assert!(!reviewed_pubsub_producer(&superseded_0710));
     // 0.7.9 was the reviewed producer before 0.7.10 and is superseded.
     let superseded_079: toml::Value = toml::from_str(
         "version = '0.7.9'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\nchecksum = 'c350edac6986c50cf0bd1650801ad537edf50aebd85c6a1554ed142e8518945c'",

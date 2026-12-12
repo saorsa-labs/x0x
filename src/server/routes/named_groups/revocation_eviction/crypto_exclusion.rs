@@ -12138,6 +12138,7 @@ mod daemon_tests {
                 agent_id: l_hex.clone(),
                 role: x0x::groups::GroupRole::Admin,
                 commit: Some(promotion_commit),
+                card_delegation: None,
             },
             admin,
             Some(f_result.state_hash.clone()),
@@ -13266,6 +13267,7 @@ mod daemon_tests {
             agent_id: b_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         // B seals its current secret (the exclusion's) to the survivor.
         let mut b_share = shares_for(&fx.state, &survivor_hex)

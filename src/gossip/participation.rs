@@ -316,6 +316,9 @@ pub struct ParticipationSnapshot {
     /// Reason auto-promotion was blocked on the last promotion attempt, or
     /// `None` when not blocked.
     pub auto_promote_blocked_reason: Option<String>,
+    /// True when this daemon is elected as the sole auto-promoter for its
+    /// local site (lowest eligible `MachineId` among co-located site peers).
+    pub site_promoter_elected: bool,
 }
 
 /// Consecutive 30 s positive reachability checks required to auto-promote (15 min).
@@ -365,8 +368,10 @@ impl PublicAutoPromoteTracker {
 
     /// Feed one periodic check result.
     ///
-    /// `is_globally_directly_reachable`: `status.can_receive_direct &&
-    /// status.direct_reachability_scope == Some(ReachabilityScope::Global)`.
+    /// `is_globally_directly_reachable`: [`crate::network::is_plausibly_public`]
+    /// (`status.direct_reachability_scope == Some(ReachabilityScope::Global)` or
+    /// explicit `[network] force_advertise_public = true`; a port mapping alone
+    /// never qualifies).
     pub fn tick(&mut self, is_globally_directly_reachable: bool) -> AutoPromoteTransition {
         if !self.enabled || self.static_backbone {
             return AutoPromoteTransition::None;
@@ -853,24 +858,56 @@ mod tests {
             auto_promote_public: true,
             auto_promoted: true,
             auto_promote_blocked_reason: None,
+            site_promoter_elected: true,
         };
         let json = serde_json::to_value(&snap).expect("serialize");
         assert_eq!(json["auto_promote_public"], true);
         assert_eq!(json["auto_promoted"], true);
         assert_eq!(json["auto_promote_blocked_reason"], serde_json::Value::Null);
+        assert_eq!(json["site_promoter_elected"], true);
         assert_eq!(json["mode"], "leaf");
         assert_eq!(json["reason"], "auto_promoted_relay");
 
         let blocked = ParticipationSnapshot {
             auto_promoted: false,
             reason: "default_leaf".to_string(),
-            auto_promote_blocked_reason: Some("leaf_egress_rejected".to_string()),
+            auto_promote_blocked_reason: Some(
+                crate::network::site_budget::SITE_PROMOTER_DEFERRED_REASON.to_string(),
+            ),
+            site_promoter_elected: false,
             ..snap
         };
         let blocked_json = serde_json::to_value(&blocked).expect("serialize blocked");
         assert_eq!(
             blocked_json["auto_promote_blocked_reason"],
-            "leaf_egress_rejected"
+            "site_peer_lower_machine_id"
         );
+        assert_eq!(blocked_json["site_promoter_elected"], false);
+    }
+
+    #[test]
+    fn auto_promote_respects_site_promoter_election_failover_and_demotion() {
+        let mut tracker = PublicAutoPromoteTracker::new(true, false);
+
+        // Globally reachable, but a lower-ID site peer holds the promoter slot.
+        for _ in 0..40 {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+            assert!(!tracker.is_promoted());
+        }
+
+        // Lower-ID site peer exits; this node wins election and promotes after 30 ticks.
+        for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
+        assert_eq!(tracker.tick(true), AutoPromoteTransition::Promote);
+        assert!(tracker.is_promoted());
+
+        // Lower-ID site peer returns; this node loses election and demotes after 10 ticks.
+        for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(false), AutoPromoteTransition::None);
+            assert!(tracker.is_promoted());
+        }
+        assert_eq!(tracker.tick(false), AutoPromoteTransition::Demote);
+        assert!(!tracker.is_promoted());
     }
 }

@@ -784,6 +784,11 @@ pub(in crate::server) async fn gossip_diagnostics(
                     .agent
                     .gossip_inbound_by_topic()
                     .unwrap_or_default(),
+                "inbound_hop_local_control": state
+                    .agent
+                    .gossip_inbound_hop_local_control()
+                    .unwrap_or_default(),
+                "wave2": state.agent.gossip_wave2_stats().unwrap_or_default(),
                 "relay_fanout": state.agent.gossip_relay_fanout().unwrap_or_default(),
                 "dispatcher": state.agent.gossip_dispatch_stats(),
                 "inner_envelope_verify": x0x::gossip::inner_verify_stats(),
@@ -796,6 +801,9 @@ pub(in crate::server) async fn gossip_diagnostics(
                 // `last_completed` is the previous finished interval, returned
                 // to every reader. Per-kind verify CPU is not in this slice.
                 "per_kind": x0x::gossip::per_kind_gossip_stats(),
+                // #2487: sg refused-topic PRUNE (bus on skip nodes, unsubscribed
+                // topics on a Leaf).
+                "refused_topic": state.agent.gossip_refused_topic_stats().unwrap_or_default(),
                 "recv_pump": state.agent.recv_pump_diagnostics(),
                 "discovery_cache_entries": {
                     "agents": agents,
@@ -1148,6 +1156,22 @@ mod participation_diagnostics_tests {
             ] {
                 assert!(key_cache[field].is_u64(), "key_cache.{field} is u64");
             }
+            // #2487: additive Wave 2 and hop-local control witnesses.
+            let wave2 = &body["wave2"];
+            for field in [
+                "unsigned_control_batches_sent",
+                "unsigned_control_batches_received",
+                "unsigned_control_ops_sent",
+                "unsigned_control_ops_received",
+                "unsigned_control_bytes_sent",
+                "unsigned_control_bytes_received",
+                "v3_egress_skipped_legacy",
+            ] {
+                assert!(wave2[field].is_u64(), "wave2.{field} is u64");
+            }
+            let hop_local = &body["inbound_hop_local_control"];
+            assert!(hop_local["frames"].is_u64(), "hop-local frames is u64");
+            assert!(hop_local["bytes"].is_u64(), "hop-local bytes is u64");
             // #288 soak: cumulative counters are integrals, so the same
             // response must carry the daemon clock, the inner-envelope verify
             // cost (verify/s replaces co-tenant %CPU, #656) and the sub-second
@@ -1185,6 +1209,12 @@ mod participation_diagnostics_tests {
                     body["dispatcher"][lane]["over_100ms_count"].as_u64(),
                     Some(0),
                     "{lane}"
+                );
+            }
+            for field in ["prune_sent", "dropped"] {
+                assert!(
+                    body["refused_topic"][field].is_u64(),
+                    "refused_topic.{field}"
                 );
             }
             let participation = &body["participation"];
@@ -1986,6 +2016,8 @@ mod group_topic_label_tests {
             authority_public_key: String::new(),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         }
     }
 

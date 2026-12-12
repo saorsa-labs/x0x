@@ -633,6 +633,9 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 #     "enabled": true,
 #     "max_upload_mbps": 3.0,
 #     "cap_bytes_per_sec": 375000,
+#     "site_max_upload_mbps": 8.0,
+#     "site_peer_count": 1,
+#     "site_cap_active": false,
 #     "forwarded_gossip_degraded": false,
 #     "sent_bytes": { "total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0 },
 #     "rate_bytes_per_sec_60s": { "total": 0.0, "never_wait": 0.0, "brief_wait": 0.0, "forwarded_gossip": 0.0, "hold_back": 0.0 },
@@ -699,10 +702,20 @@ result stays. The first sample back under the budget clears the field. Full node
 warning does not change `status`. `GET /diagnostics/gossip` reports the
 same object as `egress_budget.sustained_hard_exceeded`.
 
-`upload_cap` and `upload_cap_fault` (#2152) report the outbound byte cap
+`upload_cap` and `upload_cap_fault` (#2152, #2366) report the outbound byte cap
 configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
 daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
-any mode, and positive values must be within `0.01..=100000.0` Mbps).
+any mode, and positive values must be within `0.01..=100000.0` Mbps) and
+per-site sharing configured by `[network] site_max_upload_mbps` (default
+`8.0` Mbps on Leaf, `0.0` disables; live-updated every 30 s to
+`min(node_cap, max(site_max / N_site, 1.0))`, never lowering an explicit
+`max_upload_mbps` and leaving Full untouched; reported via additive
+`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`) and
+`[network] site_observed_ip` (`"auto"` | `"always"` | `"off"`, default
+`"auto"`, controlling post-grace secondary observed-IP corroboration:
+`"auto"` activates only when `!browsing || !advertising` after a 2-tick / 60 s
+startup grace, `"always"` ignores mDNS flags post-grace for silent multicast
+blackholes such as AP isolation or split VLANs, and `"off"` disables it).
 Outbound frames are divided into four classes: `never_wait` (membership,
 revocation carriers, and group-control commits — never waits, still
 counted), `brief_wait` (own direct messages and own publishes — bounded
@@ -1825,8 +1838,9 @@ or an illegal placement; `501` ceremony disabled.
   decimal places).
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
-`relay_forward_mode`, `auto_migrate`, `standby_relay_failover`,
-`nat64_synthesis`, and `keep_alive_policy`) is documented in
+`site_max_upload_mbps`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
+`standby_relay_failover`, `nat64_synthesis`, `keep_alive_policy`,
+`auto_promote_public`, and `force_advertise_public`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and
 [docs/skill/operations.md](skill/operations.md).
 
@@ -2305,8 +2319,8 @@ token. A session token is refused before the body is read.
 | POST | `/groups/discover/subscribe` | `x0x group discover-subscribe` | **Phase C.2**: subscribe to a tag/name/id shard |
 | DELETE | `/groups/discover/subscribe/:kind/:shard` | `x0x group discover-unsubscribe` | **Phase C.2**: unsubscribe from a shard |
 | GET | `/groups/discover` | `x0x group discover` | **Phase C.2**: list locally known discoverable groups. A group whose durable store write is held back (#1570) is listed by its cached card only. If no card is cached, or the cached card has expired, the group is not listed until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set |
-| GET | `/groups/cards/:id` | `x0x group card <group_id>` | Fetch a single group card. For a group whose durable store write is held back (#1570), the cached card is served. If no card is cached, or the cached card has expired, the route answers 404 `card not found` until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set |
-| POST | `/groups/cards/import` | `x0x group card-import` | Import a group card into local cache |
+| GET | `/groups/cards/:id` | `x0x group card <group_id>` | Fetch a single group card. For a group whose durable store write is held back (#1570), the cached card is served. If no card is cached, or the cached card has expired, the route answers 404 `card not found` until the write lands. A card expires when its `expires_at` has passed. This node signs cards with a 24 h TTL. An imported card keeps the TTL its signer set. Optional fields: `delegation` (owner-signed `CardDelegation` proof authorising a non-owner admin to publish cards while the owner is offline; omitted on owner-signed, withdrawn, or `OwnerCertified` cards) and `delegation_floor` (owner-signed minimum `granted_at_revision` for delegations, `> 0` and `<= revision`, covered by the v3 card signature; omitted when no floor is active) |
+| POST | `/groups/cards/import` | `x0x group card-import` | Import a group card into local cache. Authority or revision conflicts answer `409` with `{"ok": false, "error": "card is not signed by an authority of the group already known to this node", "detail": "<reason>", "hint": "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin"}`, where `detail` is one of `authority_unknown`, `delegation_invalid`, `delegation_expired`, `delegation_floored`, `revision_step`, or `revision_ceiling` |
 | POST | `/groups/:id/secure/encrypt` | `x0x group secure-encrypt <group_id>` | Encrypt content with the group's shared secret (member-only) |
 | POST | `/groups/:id/secure/decrypt` | `x0x group secure-decrypt <group_id>` | Decrypt content with the group's shared secret (member-only, epoch must match) |
 | POST | `/groups/:id/secure/reseal` | `x0x group secure-reseal <group_id>` | Re-seal the current group shared secret to a named recipient (`SecureShareDelivered`-format envelope). The envelope is returned to the caller; this call delivers and installs nothing. A #1578 keyless survivor's hold ends only when a sealed share of the held epoch, or a later one, is delivered and installs on it — the S4 delivery's own re-seal (after the seat leaves and re-joins with a verified KEM binding) or the next rotation do that on their own |
@@ -3513,6 +3527,38 @@ Each named group maintains a signed commit chain:
   keyed terminality requires the signed terminal `GroupStateCommit` delivered via
   metadata/direct delete. Withdrawn cards can still supersede discovery
   stubs/listings that have no local key material to protect.
+
+#### Owner-offline card delegation and import conflicts
+
+A `GroupCard` served by `GET /groups/cards/:id` or accepted by
+`POST /groups/cards/import` carries two optional fields (omitted from JSON when
+`null`):
+
+| Field | Type | Meaning |
+|---|---|---|
+| `delegation` | `CardDelegation?` | Owner-signed proof that a non-owner admin may publish cards for this group while the owner is offline. Omitted on owner-signed, withdrawn, and `OwnerCertified` cards. Carries `version` (`1`), `group_id`, `owner_agent_id`, `owner_public_key`, `delegate_agent_id`, `granted_at_revision`, `issued_at`, `expires_at` (at most 30 days after `issued_at`), and `signature` (ML-DSA-65 over canonical v1 bytes). |
+| `delegation_floor` | `u64?` | Owner-signed minimum `granted_at_revision` that a non-member accepts for delegations of this `(group_id, owner_agent_id)`. Must be `> 0` and `<= revision`, and is valid only on owner-signed cards verified under the v3 card signature domain. Receivers persist floors monotonically in `delegation-floors.json`. |
+
+When `POST /groups/cards/import` refuses a card on authority, delegation, or
+revision grounds, it answers `409 Conflict`:
+
+```json
+{
+  "ok": false,
+  "error": "card is not signed by an authority of the group already known to this node",
+  "detail": "delegation_floored",
+  "hint": "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin"
+}
+```
+
+| `detail` | Meaning |
+|---|---|
+| `authority_unknown` | The signer is not a known authority for the cached card or active floor, and no delegation was supplied. |
+| `delegation_invalid` | The attached `delegation` failed structural, owner/group/delegate binding, policy-axis (`OwnerCertified`), time-sanity, revocation, or signature verification. |
+| `delegation_expired` | The attached `delegation` is past `expires_at`. |
+| `delegation_floored` | `delegation.granted_at_revision` is below the receiver's effective `delegation_floor` (or the floor register is in fail-closed recovery mode after a corrupt file). |
+| `revision_step` | The card's `revision` jumps by more than `MAX_CARD_REVISION_STEP` over the cached card. |
+| `revision_ceiling` | The card uses the reserved revision `u64::MAX`. |
 
 #### Retained commit history (issue #111)
 
@@ -5068,7 +5114,7 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 |---|---|---|---|
 | GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport, and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; reason string when auto-promotion failed closed because the promoted `shed_normal` egress budget or community relay could not be installed), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, and `budget_stage`), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |
