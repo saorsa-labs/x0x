@@ -33842,6 +33842,10 @@ mod tests {
 
         #[test]
         fn auto_promote_tracker_rejects_port_mapping_only_and_honours_opt_in() {
+            use crate::gossip::participation::{
+                AUTO_PROMOTE_NEGATIVE_THRESHOLD, AUTO_PROMOTE_POSITIVE_THRESHOLD,
+            };
+
             let port_mapped_only = ant_quic::NodeStatus {
                 direct_reachability_scope: None,
                 can_receive_direct: false,
@@ -33858,7 +33862,7 @@ mod tests {
             };
 
             let mut tracker = PublicAutoPromoteTracker::new(true, false);
-            for _ in 0..5 {
+            for _ in 0..=AUTO_PROMOTE_POSITIVE_THRESHOLD {
                 assert_eq!(
                     tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
                     AutoPromoteTransition::None
@@ -33866,17 +33870,19 @@ mod tests {
             }
             assert!(!tracker.is_promoted());
 
-            assert_eq!(
-                tracker.tick(network::is_plausibly_public(&global_verified, false)),
-                AutoPromoteTransition::None
-            );
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&global_verified, false)),
+                    AutoPromoteTransition::None
+                );
+            }
             assert_eq!(
                 tracker.tick(network::is_plausibly_public(&global_verified, false)),
                 AutoPromoteTransition::Promote
             );
             assert!(tracker.is_promoted());
 
-            for _ in 0..9 {
+            for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
                 assert_eq!(
                     tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
                     AutoPromoteTransition::None
@@ -33888,10 +33894,12 @@ mod tests {
             );
             assert!(!tracker.is_promoted());
 
-            assert_eq!(
-                tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
-                AutoPromoteTransition::None
-            );
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
+                    AutoPromoteTransition::None
+                );
+            }
             assert_eq!(
                 tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
                 AutoPromoteTransition::Promote
