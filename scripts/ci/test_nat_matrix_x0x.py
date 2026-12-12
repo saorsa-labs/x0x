@@ -196,11 +196,12 @@ class TestNatMatrixX0x(unittest.TestCase):
             MOD.parse_scenarios_arg("")
 
     def test_ant_quic_version_resolution_and_x6_skip_gate(self) -> None:
-        # Repo Cargo.lock currently pins x0x -> ant-quic 0.37.2 (alongside transitive 0.28.0).
+        # Repo Cargo.lock must resolve x0x's direct ant-quic dependency rather than a transitive 0.28.0 entry.
         repo_lock = SCRIPT_PATH.parents[2] / "Cargo.lock"
         resolved = MOD.resolve_ant_quic_version(repo_lock)
         self.assertIsNotNone(resolved)
         self.assertNotEqual(resolved, "0.28.0")
+        self.assertEqual(MOD.check_x6_ant_quic_version(repo_lock), resolved)
 
         with tempfile.TemporaryDirectory() as tmp:
             lock_old = Path(tmp) / "Cargo.old.lock"
@@ -245,6 +246,27 @@ class TestNatMatrixX0x(unittest.TestCase):
             self.assertIsNone(MOD.resolve_ant_quic_version(Path(tmp) / "missing.lock"))
             with self.assertRaises(MOD.InfraError):
                 MOD.check_x6_ant_quic_version(Path(tmp) / "missing.lock")
+
+            lock_no_ant_quic = Path(tmp) / "Cargo.empty.lock"
+            lock_no_ant_quic.write_text('[[package]]\nname = "x0x"\nversion = "0.63.1"\n', encoding="utf-8")
+            self.assertIsNone(MOD.resolve_ant_quic_version(lock_no_ant_quic))
+            with self.assertRaises(MOD.InfraError):
+                MOD.check_x6_ant_quic_version(lock_no_ant_quic)
+
+            lock_bad_ver = Path(tmp) / "Cargo.badver.lock"
+            lock_bad_ver.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "not-a-semver"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.63.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(MOD.resolve_ant_quic_version(lock_bad_ver), "not-a-semver")
+            with self.assertRaises(MOD.InfraError):
+                MOD.check_x6_ant_quic_version(lock_bad_ver)
+
+            lock_bad_toml = Path(tmp) / "Cargo.corrupt.lock"
+            lock_bad_toml.write_text("[[package\nname = broken\n", encoding="utf-8")
+            with self.assertRaises(MOD.InfraError):
+                MOD.check_x6_ant_quic_version(lock_bad_toml)
 
     def test_x6_and_x7_helpers(self) -> None:
         MOD.assert_dm_relayed({"ok": True, "path": "relayed"}, "ok-relayed")
@@ -1203,6 +1225,301 @@ class TestNatMatrixX0x(unittest.TestCase):
         self.assertIs(captured["body"]["prefer_raw_quic_if_connected"], False)
         self.assertEqual(captured["body"]["agent_id"], bob_id)
         self.assertEqual(captured["timeout"], 18.0)
+
+    def test_x6_stage5_timeout_constants_aligned(self) -> None:
+        self.assertAlmostEqual(
+            MOD.X6_STAGE5_DM_TIMEOUT_S,
+            (MOD.X6_STAGE5_DM_RAW_ACK_MS / 1000.0) + 15.0,
+            places=6,
+        )
+        self.assertGreaterEqual(MOD.X6_STAGE5_CONNECT_TIMEOUT_S, 30.0)
+        self.assertGreaterEqual(
+            MOD.X6_STAGE5_RECOVERY_TIMEOUT_S,
+            MOD.X6_STAGE5_DM_TIMEOUT_S + MOD.X6_STAGE5_CONNECT_TIMEOUT_S + 25.0,
+        )
+
+    def _run_mocked_x6(
+        self,
+        *,
+        drift_gen_during_hold: bool = False,
+        events_out: list[str] | None = None,
+    ) -> tuple[dict, list[str], dict]:
+        events: list[str] = events_out if events_out is not None else []
+        observed: dict = {
+            "hold_log_paths": None,
+            "standby_waits": 0,
+            "stage4_polls": 0,
+            "stage5_wait_timeout": None,
+            "stage5_dm_calls": [],
+            "stage5_connect_calls": [],
+        }
+        state = {
+            "blocked": True,
+            "stage": 1,
+            "gen_a": 3,
+            "mig_a": 0,
+            "mig_b": 0,
+            "direct_ab_pkts": 0,
+            "direct_ba_pkts": 0,
+            "direct_ab_bytes": 0,
+            "direct_ba_bytes": 0,
+            "block_pkts": 0,
+            "rel1_bytes": 0,
+            "rel2_bytes": 0,
+            "rel1_alive": True,
+            "stage5_recover_attempt": 0,
+        }
+
+        class FakeProc:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            def poll(self) -> int | None:
+                if self._name == "rel1" and not state["rel1_alive"]:
+                    return -9
+                return None
+
+        class FakeDaemon:
+            def __init__(self, name: str, tmp_dir: Path) -> None:
+                self.name = name
+                self.agent_id = f"{name}-agent"
+                self.machine_id = f"{name}-machine"
+                self.log_path = tmp_dir / f"x6_{name}.log"
+                self.log_path.write_text("", encoding="utf-8")
+                self.proc = FakeProc(name)
+
+            def wait_ready(self) -> None:
+                return
+
+            def kill(self) -> None:
+                events.append(f"kill:{self.name}")
+                if self.name == "rel1":
+                    state["rel1_alive"] = False
+
+            def diag(self) -> dict:
+                if self.name == "rel1":
+                    return {
+                        "relay": {"sessions": 2, "bytes_forwarded": state["rel1_bytes"]},
+                        "per_peer_transport": [
+                            {"peer_id": "peer_a-machine", "connected": True, "generation": 1},
+                            {"peer_id": "peer_b-machine", "connected": True, "generation": 2},
+                        ],
+                    }
+                if self.name == "rel2":
+                    return {
+                        "relay": {"sessions": 1, "bytes_forwarded": state["rel2_bytes"]},
+                        "per_peer_transport": [
+                            {"peer_id": "peer_a-machine", "connected": True, "generation": 1},
+                            {"peer_id": "peer_b-machine", "connected": True, "generation": 2},
+                        ],
+                    }
+                if self.name == "peer_a":
+                    return {
+                        "per_peer_transport": [
+                            {
+                                "peer_id": "peer_b-machine",
+                                "connected": True,
+                                "generation": state["gen_a"],
+                                "current_mtu": 1230,
+                                "black_holes_detected": 0,
+                            }
+                        ],
+                        "migration": {"successful": state["mig_a"], "paths_probed": 1},
+                        "connections": 3,
+                    }
+                return {
+                    "per_peer_transport": [
+                        {
+                            "peer_id": "peer_a-machine",
+                            "connected": True,
+                            "generation": 3,
+                            "current_mtu": 1230,
+                            "black_holes_detected": 0,
+                        }
+                    ],
+                    "migration": {"successful": state["mig_b"], "paths_probed": 1},
+                    "connections": 3,
+                }
+
+            def api_post(self, path: str, body: dict, timeout: float = 15.0) -> dict:
+                return {"ok": True, "outcome": "Relayed"}
+
+            def api_post_raw(self, path: str, body: dict, timeout: float = 25.0) -> tuple[int, dict]:
+                observed["stage5_connect_calls"].append((self.name, path, body, timeout))
+                return 200, {"ok": True, "outcome": "Relayed"}
+
+            def send_dm(self, to_agent: str, msg: str, *, raw_ack_ms: int = 5000) -> dict:
+                if state["blocked"]:
+                    state["block_pkts"] += 2
+                    if state["rel1_alive"]:
+                        state["rel1_bytes"] += 1200
+                    else:
+                        state["rel2_bytes"] += 1200
+                else:
+                    state["direct_ab_pkts"] += 2
+                    state["direct_ba_pkts"] += 2
+                    state["direct_ab_bytes"] += 2000
+                    state["direct_ba_bytes"] += 2000
+                return {"ok": True, "path": "raw_quic_acked"}
+
+            def send_dm_raw(
+                self, to_agent: str, msg: str, *, raw_ack_ms: int = 4000, timeout: float = 65.0
+            ) -> tuple[int, dict]:
+                observed["stage5_dm_calls"].append((self.name, raw_ack_ms, timeout))
+                state["stage5_recover_attempt"] += 1
+                if state["stage5_recover_attempt"] == 1:
+                    return 502, {"ok": False, "error": "relay_dead"}
+                state["rel2_bytes"] += 1000
+                return 200, {"ok": True, "path": "raw_quic_acked"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            lock_path = tmp_dir / "Cargo.lock"
+            lock_path.write_text(
+                '[[package]]\nname = "ant-quic"\nversion = "0.37.3"\n\n'
+                '[[package]]\nname = "x0x"\nversion = "0.63.1"\ndependencies = ["ant-quic"]\n',
+                encoding="utf-8",
+            )
+
+            class FakeLab:
+                def __init__(self, *_args: object, **_kwargs: object) -> None:
+                    self._daemons: dict[str, FakeDaemon] = {}
+
+                def __enter__(self) -> FakeLab:
+                    return self
+
+                def __exit__(self, *_args: object) -> None:
+                    return None
+
+                def build_wan(self, **_kwargs: object) -> dict[str, str]:
+                    return {"wan": "wan", "rel": "rel", "rel2": "rel2"}
+
+                def add_nat_peer(self, _wan: str, slot: str, *_args: object, **_kwargs: object) -> tuple[str, str, str, str]:
+                    ip = "198.52.4.10" if slot == "a" else "198.52.5.10"
+                    return (f"r{slot}", f"p{slot}", ip, f"10.10.{1 if slot == 'a' else 2}.2")
+
+                def apply_nft(self, _ns: str, ruleset: str) -> None:
+                    blocked = 'comment "direct_block_ab"' in ruleset
+                    state["blocked"] = blocked
+                    events.append(f"block:{blocked}")
+                    if not blocked:
+                        if state["stage"] == 1:
+                            state["stage"] = 2
+                            state["mig_a"] = 1
+                            state["direct_ab_pkts"] += 2
+                            state["direct_ba_pkts"] += 2
+                        elif state["stage"] == 3:
+                            state["stage"] = 4
+                            state["direct_ab_pkts"] += 2
+                            state["direct_ba_pkts"] += 2
+                    elif state["stage"] == 2:
+                        state["stage"] = 3
+                    elif state["stage"] == 4:
+                        state["stage"] = 5
+
+                def dump_nft(self, _ns: str) -> str:
+                    if state["blocked"]:
+                        return (
+                            f'ip saddr 198.52.4.10 ip daddr 198.52.5.10 counter packets {state["block_pkts"]} '
+                            f'bytes {state["block_pkts"] * 500} drop comment "direct_block_ab"\n'
+                        )
+                    return (
+                        f'ip saddr 198.52.4.10 ip daddr 198.52.5.10 counter packets {state["direct_ab_pkts"]} '
+                        f'bytes {state["direct_ab_bytes"]} accept comment "direct_allow_ab"\n'
+                        f'ip saddr 198.52.5.10 ip daddr 198.52.4.10 counter packets {state["direct_ba_pkts"]} '
+                        f'bytes {state["direct_ba_bytes"]} accept comment "direct_allow_ba"\n'
+                    )
+
+                def start_daemon(self, name: str, *_args: object, **_kwargs: object) -> FakeDaemon:
+                    d = FakeDaemon(name, tmp_dir)
+                    self._daemons[name] = d
+                    return d
+
+            def fake_stale_hold(last_trigger: object, *, log_paths: list[Path] | None = None, **_kw: object) -> tuple[float, str]:
+                events.append("stale_hold")
+                observed["hold_log_paths"] = log_paths
+                if drift_gen_during_hold:
+                    state["gen_a"] = 4
+                return 32.0, "log"
+
+            def fake_standby_arm(_migrated_at: float, **_kw: object) -> float:
+                observed["standby_waits"] += 1
+                events.append(f"standby_arm:{observed['standby_waits']}")
+                if observed["standby_waits"] == 1:
+                    # Simulate peer_b finishing Stage 2 migration count during the arm wait.
+                    state["mig_b"] = 1
+                return 3.5
+
+            real_wait_until = MOD.wait_until
+
+            def spy_wait_until(predicate: object, timeout_s: float, *, interval_s: float = 0.5, desc: str = "condition") -> object:
+                if "Stage 4 back-and-forth" in desc:
+                    def stage4_pred() -> object:
+                        observed["stage4_polls"] += 1
+                        if observed["stage4_polls"] == 2:
+                            state["mig_a"] = 2
+                        return predicate()  # type: ignore[operator]
+                    return real_wait_until(stage4_pred, timeout_s, interval_s=0.0, desc=desc)
+                if "Stage 5 recovery via surviving relay" in desc:
+                    observed["stage5_wait_timeout"] = timeout_s
+                return real_wait_until(predicate, timeout_s, interval_s=0.0, desc=desc)
+
+            with (
+                mock.patch.object(MOD, "X0xNetnsLab", FakeLab),
+                mock.patch.object(MOD, "_wait_external_addr", return_value="198.52.4.10:5483"),
+                mock.patch.object(MOD, "_wait_gossip_discover", return_value=None),
+                mock.patch.object(MOD, "wait_x3_stage1_settled", return_value=(3, 3)),
+                mock.patch.object(MOD, "wait_x3_stale_handshakes_expired", side_effect=fake_stale_hold),
+                mock.patch.object(MOD, "wait_x3_standby_armed", side_effect=fake_standby_arm),
+                mock.patch.object(MOD, "wait_until", side_effect=spy_wait_until),
+            ):
+                result = MOD.run_x6_standby_relay_kill_and_remigration(
+                    tmp_dir / "x0xd", tmp_dir / "art", cargo_lock=lock_path
+                )
+            return result, events, observed
+
+    def test_x6_holds_stale_handshakes_and_arms_standby_before_unblock_and_blackhole(self) -> None:
+        result, events, observed = self._run_mocked_x6()
+        self.assertEqual(
+            events,
+            [
+                "block:True",
+                "stale_hold",
+                "block:False",
+                "standby_arm:1",
+                "block:True",
+                "block:False",
+                "standby_arm:2",
+                "block:True",
+                "kill:rel1",
+            ],
+        )
+        self.assertEqual(len(observed["hold_log_paths"]), 2)
+        self.assertEqual(observed["stage4_polls"], 2)
+        self.assertEqual(observed["stage5_wait_timeout"], MOD.X6_STAGE5_RECOVERY_TIMEOUT_S)
+        self.assertTrue(observed["stage5_dm_calls"])
+        self.assertEqual(
+            observed["stage5_dm_calls"][0][1:],
+            (MOD.X6_STAGE5_DM_RAW_ACK_MS, MOD.X6_STAGE5_DM_TIMEOUT_S),
+        )
+        self.assertEqual(len(observed["stage5_connect_calls"]), 1)
+        self.assertEqual(observed["stage5_connect_calls"][0][3], MOD.X6_STAGE5_CONNECT_TIMEOUT_S)
+        self.assertEqual(result["stage1_stale_handshake_hold_s"], 32.0)
+        self.assertEqual(result["stage1_hold_source"], "log")
+        self.assertEqual(result["stage3_standby_arm_wait_s"], 3.5)
+        self.assertEqual(result["stage5_standby_arm_wait_s"], 3.5)
+        self.assertEqual(result["killed_relay"], "rel1")
+        self.assertEqual(result["survivor_relay"], "rel2")
+        self.assertTrue(result["remigration_generation_preserved"])
+
+    def test_x6_fails_if_generation_changes_during_stale_handshake_hold(self) -> None:
+        events: list[str] = []
+        with self.assertRaises(MOD.AssertionFailure) as ctx:
+            self._run_mocked_x6(drift_gen_during_hold=True, events_out=events)
+        self.assertIn("changed during stale-handshake hold", str(ctx.exception))
+        self.assertIn("before_hold=3", str(ctx.exception))
+        self.assertIn("after_hold=4", str(ctx.exception))
+        self.assertEqual(events, ["block:True", "stale_hold"])
 
 
 if __name__ == "__main__":

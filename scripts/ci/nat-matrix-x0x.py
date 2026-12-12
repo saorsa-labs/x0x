@@ -52,6 +52,10 @@ class ScenarioSkipped(Exception):
 
 X6_MIN_ANT_QUIC_VERSION: tuple[int, int, int] = (0, 37, 3)
 DEFAULT_CARGO_LOCK: Path = Path(__file__).resolve().parents[2] / "Cargo.lock"
+X6_STAGE5_DM_RAW_ACK_MS: int = 5000
+X6_STAGE5_DM_TIMEOUT_S: float = (X6_STAGE5_DM_RAW_ACK_MS / 1000.0) + 15.0
+X6_STAGE5_CONNECT_TIMEOUT_S: float = 30.0
+X6_STAGE5_RECOVERY_TIMEOUT_S: float = 90.0
 # x0xd send_direct_raw_quic runs REPAIR_TIMEOUT (3s) + CONNECT_TO_AGENT_OVERALL_BUDGET (50s)
 # before returning a raw-dial failure or engaging PeerRelay.
 X0XD_RAW_DIAL_BUDGET_S: float = 55.0
@@ -152,16 +156,24 @@ def check_x6_ant_quic_version(
     *,
     min_version: tuple[int, int, int] = X6_MIN_ANT_QUIC_VERSION,
 ) -> str:
-    """Require ant-quic >= 0.37.3 for x6; otherwise raise ScenarioSkipped."""
+    """Require ant-quic >= 0.37.3 for x6; raise InfraError on bad lockfiles or ScenarioSkipped below floor."""
     if not cargo_lock_path.is_file():
         raise InfraError(f"x6 precondition check failed: Cargo.lock not found at {cargo_lock_path}")
-    ver_str = resolve_ant_quic_version(cargo_lock_path)
+    try:
+        ver_str = resolve_ant_quic_version(cargo_lock_path)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise InfraError(f"x6 precondition check failed: could not parse {cargo_lock_path}: {exc}") from exc
     parsed = parse_semver_tuple(ver_str) if ver_str else None
+    if parsed is None:
+        raise InfraError(
+            f"x6 precondition check failed: could not parse ant-quic version from {cargo_lock_path} "
+            f"(resolved={ver_str!r})"
+        )
     min_str = ".".join(str(part) for part in min_version)
-    if parsed is None or parsed < min_version:
+    if parsed < min_version:
         raise ScenarioSkipped(
             f"x6 requires ant-quic >= {min_str} (#443/#444/#446), "
-            f"Cargo.lock resolves {ver_str or 'unknown'}; skipping until #2486 lands",
+            f"Cargo.lock resolves {ver_str}; skipping until #2486 lands",
             detail={
                 "required_ant_quic": min_str,
                 "resolved_ant_quic": ver_str,
@@ -2048,6 +2060,7 @@ def run_x6_standby_relay_kill_and_remigration(
         _wait_external_addr(db, wan_b)
         _wait_gossip_discover(da, db, timeout_s=35.0, required_addr_prefix=f"{wan_b}:")
         _wait_gossip_discover(db, da, timeout_s=20.0, required_addr_prefix=f"{wan_a}:")
+        last_direct_trigger = time.monotonic()
 
         def combined_relay_diag() -> dict[str, Any]:
             sessions = 0
@@ -2068,16 +2081,20 @@ def run_x6_standby_relay_kill_and_remigration(
             }
 
         def fallback_connect() -> None:
+            nonlocal last_direct_trigger
+            last_direct_trigger = time.monotonic()
             resp = da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0)
             assert_connect_ok(resp, "X6")
 
-        wait_x3_stage1_settled(
+        settled_gen_a, _ = wait_x3_stage1_settled(
             lambda: (da.diag(), db.diag(), combined_relay_diag()),
             da.machine_id,
             db.machine_id,
             fallback_connect,
         )
         assert_connect_ok(da.api_post("/agents/connect", {"agent_id": db.agent_id}, timeout=30.0), "X6")
+        if peer_transport_generation(da.diag(), db.machine_id) != settled_gen_a:
+            last_direct_trigger = time.monotonic()
 
         s1_before = combined_relay_diag()["relay"]["bytes_forwarded"]
         assert_dm_raw_quic(da.send_dm(db.agent_id, "x6-s1-ab-" + ("R" * 512)), "X6 Stage 1 DM A->B")
@@ -2085,9 +2102,21 @@ def run_x6_standby_relay_kill_and_remigration(
         s1_relay_delta = combined_relay_diag()["relay"]["bytes_forwarded"] - s1_before
         if s1_relay_delta <= 0:
             raise AssertionFailure("X6 Stage 1 relays forwarded 0 bytes during relayed DMs")
-        gen_a_s1 = peer_transport_generation(da.diag(), db.machine_id)
-        if gen_a_s1 is None:
+        gen_a_before_hold = peer_transport_generation(da.diag(), db.machine_id)
+        if gen_a_before_hold is None:
             raise AssertionFailure("X6 Stage 1 peer_a generation for peer_b was None")
+
+        hold_waited_s, hold_source = wait_x3_stale_handshakes_expired(
+            last_direct_trigger,
+            log_paths=[da.log_path, db.log_path],
+        )
+
+        gen_a_s1 = peer_transport_generation(da.diag(), db.machine_id)
+        if gen_a_s1 is None or gen_a_s1 != gen_a_before_hold:
+            raise AssertionFailure(
+                f"X6 Stage 1 peer_a generation for peer_b changed during stale-handshake hold "
+                f"(before_hold={gen_a_before_hold}, after_hold={gen_a_s1})"
+            )
 
         def verify_direct_window(stage_label: str) -> tuple[int, int]:
             wait_until(
@@ -2131,15 +2160,28 @@ def run_x6_standby_relay_kill_and_remigration(
             return direct_bytes_delta, rel_bytes_delta
 
         set_direct_block(False)
-        migrated_side = wait_until(
-            lambda: migration_successful_side(da.diag(), db.diag()),
-            35.0,
-            interval_s=0.5,
-            desc="x6 Stage 2 AQPM 0x50C6 first relay->direct migration",
-        )
+        try:
+            migrated_side = wait_until(
+                lambda: migration_successful_side(da.diag(), db.diag()),
+                35.0,
+                interval_s=0.5,
+                desc="x6 Stage 2 AQPM 0x50C6 first relay->direct migration",
+            )
+        except AssertionFailure as exc:
+            diag_a = da.diag()
+            diag_b = db.diag()
+            diag_r = combined_relay_diag()
+            raise AssertionFailure(
+                f"{exc}; migration_a={diag_a.get('migration')}, migration_b={diag_b.get('migration')}, "
+                f"connections_a={diag_a.get('connections')}, connections_b={diag_b.get('connections')}, "
+                f"relay={diag_r.get('relay')}"
+            ) from exc
+        migrated_at_mono = time.monotonic()
         s2_direct_bytes, s2_relay_bytes = verify_direct_window("X6 Stage 2")
         gen_a_s2 = peer_transport_generation(da.diag(), db.machine_id)
         assert_generation_preserved(gen_a_s1, gen_a_s2, "X6 Stage 2 first migration")
+
+        s3_standby_arm_waited_s = wait_x3_standby_armed(migrated_at_mono)
         mig_a_s2 = int(da.diag().get("migration", {}).get("successful") or 0)
         mig_b_s2 = int(db.diag().get("migration", {}).get("successful") or 0)
 
@@ -2163,16 +2205,29 @@ def run_x6_standby_relay_kill_and_remigration(
         assert_generation_preserved(gen_a_s1, gen_a_s3, "X6 Stage 3 standby failover")
 
         set_direct_block(False)
-        remigrated_side = wait_until(
-            lambda: migration_advanced_side(da.diag(), db.diag(), mig_a_s2, mig_b_s2),
-            40.0,
-            interval_s=0.5,
-            desc="x6 Stage 4 back-and-forth relay->direct re-migration",
-        )
+        try:
+            remigrated_side = wait_until(
+                lambda: migration_advanced_side(da.diag(), db.diag(), mig_a_s2, mig_b_s2),
+                40.0,
+                interval_s=0.5,
+                desc="x6 Stage 4 back-and-forth relay->direct re-migration",
+            )
+        except AssertionFailure as exc:
+            diag_a = da.diag()
+            diag_b = db.diag()
+            diag_r = combined_relay_diag()
+            raise AssertionFailure(
+                f"{exc}; baseline_a={mig_a_s2}, baseline_b={mig_b_s2}, "
+                f"migration_a={diag_a.get('migration')}, migration_b={diag_b.get('migration')}, "
+                f"connections_a={diag_a.get('connections')}, connections_b={diag_b.get('connections')}, "
+                f"relay={diag_r.get('relay')}"
+            ) from exc
+        remigrated_at_mono = time.monotonic()
         s4_direct_bytes, s4_relay_bytes = verify_direct_window("X6 Stage 4")
         gen_a_s4 = peer_transport_generation(da.diag(), db.machine_id)
         assert_generation_preserved(gen_a_s1, gen_a_s4, "X6 Stage 4 back-and-forth re-migration")
 
+        s5_standby_arm_waited_s = wait_x3_standby_armed(remigrated_at_mono)
         set_direct_block(True)
         pre_kill_snap = relay_bytes_snapshot()
         r_first, r_second = stage3_failover_order(remigrated_side)
@@ -2203,19 +2258,27 @@ def run_x6_standby_relay_kill_and_remigration(
                 da.api_post_raw("/agents/connect", {"agent_id": survivor_rel.agent_id}, timeout=10.0)
             if peer_transport_generation(s_diag, db.machine_id) is None:
                 db.api_post_raw("/agents/connect", {"agent_id": survivor_rel.agent_id}, timeout=10.0)
-            status_ab, resp_ab = da.send_dm_raw(db.agent_id, "x6-s5-recover-ab-" + ("S" * 512), raw_ack_ms=5000, timeout=15.0)
+            status_ab, resp_ab = da.send_dm_raw(
+                db.agent_id,
+                "x6-s5-recover-ab-" + ("S" * 512),
+                raw_ack_ms=X6_STAGE5_DM_RAW_ACK_MS,
+                timeout=X6_STAGE5_DM_TIMEOUT_S,
+            )
             if status_ab == 200 and resp_ab.get("ok") and resp_ab.get("path") == "raw_quic_acked":
                 status_ba, resp_ba = db.send_dm_raw(
-                    da.agent_id, "x6-s5-recover-ba-" + ("S" * 512), raw_ack_ms=5000, timeout=15.0
+                    da.agent_id,
+                    "x6-s5-recover-ba-" + ("S" * 512),
+                    raw_ack_ms=X6_STAGE5_DM_RAW_ACK_MS,
+                    timeout=X6_STAGE5_DM_TIMEOUT_S,
                 )
                 if status_ba == 200 and resp_ba.get("ok") and resp_ba.get("path") == "raw_quic_acked":
                     return True
-            da.api_post_raw("/agents/connect", {"agent_id": db.agent_id}, timeout=15.0)
+            da.api_post_raw("/agents/connect", {"agent_id": db.agent_id}, timeout=X6_STAGE5_CONNECT_TIMEOUT_S)
             return False
 
         wait_until(
             try_recover_via_survivor,
-            45.0,
+            X6_STAGE5_RECOVERY_TIMEOUT_S,
             interval_s=1.5,
             desc=f"x6 Stage 5 recovery via surviving relay {survivor_name} after killing {active_name}",
         )
@@ -2248,11 +2311,15 @@ def run_x6_standby_relay_kill_and_remigration(
             "migrated_side": migrated_side,
             "remigrated_side": remigrated_side,
             "stage1_relay_bytes_delta": s1_relay_delta,
+            "stage1_stale_handshake_hold_s": round(hold_waited_s, 2),
+            "stage1_hold_source": hold_source,
             "stage2_direct_bytes_delta": s2_direct_bytes,
             "stage2_relay_bytes_delta": s2_relay_bytes,
+            "stage3_standby_arm_wait_s": round(s3_standby_arm_waited_s, 2),
             "stage3_relay_bytes_delta": s3_relay_delta,
             "stage4_direct_bytes_delta": s4_direct_bytes,
             "stage4_relay_bytes_delta": s4_relay_bytes,
+            "stage5_standby_arm_wait_s": round(s5_standby_arm_waited_s, 2),
             "killed_relay": active_name,
             "survivor_relay": survivor_name,
             "relay_kill_recovery_s": relay_kill_recovery_s,
