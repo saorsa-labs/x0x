@@ -38,10 +38,12 @@
 //! **Trust annotations.** Each message also carries a `trust_decision` field
 //! from [`TrustEvaluator`](crate::trust::TrustEvaluator), reflecting the
 //! full trust evaluation including contact store trust level and machine
-//! pinning. Messages are never dropped on *trust* grounds — applications
-//! inspect these fields to decide how to handle each message.
+//! pinning. A sender that the trust policy rejects (a `Blocked` contact, or a
+//! machine that fails the contact's pin) is dropped before any consumer sees
+//! the message. Every other message is delivered, and applications inspect
+//! these fields to decide how to handle it.
 //!
-//! **Revocation is the single exception** (issue #179). A valid revocation is
+//! **Revocation drops as well** (issue #179). A valid revocation is
 //! positive knowledge of a compromised key, and the project fails closed on it
 //! everywhere (EP3 in `dm_inbox`, EP4 in `server/mod`, the relay gate in
 //! `peer_relay`). The raw-QUIC direct listener mirrors that: a DM whose sender
