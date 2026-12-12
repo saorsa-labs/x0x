@@ -95,6 +95,7 @@ All notable changes to this project will be documented in this file.
 
 ### Known issues
 
+- **NAT Matrix X3 relay-to-direct migration timeout (`saorsa-labs/ant-quic#427`):** Live MASQUE relay → direct path migration (`0x50C6`) can time out, so a relayed connection may stay on the relay instead of upgrading to direct; traffic still flows over the relay. CI scenario X3 fails on `0.63.0`; the same failure is intermittent on `main`, not a `0.63.0` regression. The fix ships in a `0.63.x` point release via `saorsa-gossip 0.7.12` and `ant-quic 0.37.3` (x0x #2486).
 - **Transport pin stays on `ant-quic 0.37.2`:** `0.63.0` remains pinned to `ant-quic = "=0.37.2"` (and `saorsa-gossip-* = "=0.7.10"`). Standby relay failover asymmetry (`saorsa-labs/ant-quic#426`) is unfixed in `0.37.2`; the fix is planned via `ant-quic 0.38.1` in a later `x0x` release.
 - **DM `504` timeouts on gossip-only symmetric ↔ symmetric routes (#2378):** Durable direct messages over gossip-only symmetric-NAT to symmetric-NAT routes can return HTTP `504` when the message was published and delivered but the application ACK arrived late; structured `delivery_state` reporting is planned for `0.64` (#2454).
 - **No crates.io publish for `0.63.0`:** Crates.io publishing is intentionally disabled for `0.63.0` (#2365) while the newly split workspace crates remain exact-pinned and unpublished ahead of the `0.64` post-split publish checklist; release binaries remain published on GitHub Releases.
