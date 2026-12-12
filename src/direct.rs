@@ -946,11 +946,32 @@ struct DirectPeerDiagnosticsState {
     /// carried a maskable observation; gossip/loopback deliveries never
     /// overwrite an existing token.
     observed_origin: Option<ObservedOrigin>,
+    /// #2378: ACK waits (ms) of the most recent successful durable
+    /// gossip-inbox sends, oldest first, at most [`GOSSIP_ACK_SAMPLES`].
+    gossip_ack_ms_recent: VecDeque<u64>,
 }
+
+/// #2378: per-peer gossip ACK wait samples kept for `/diagnostics/dm`.
+const GOSSIP_ACK_SAMPLES: usize = 16;
 
 impl DirectPeerDiagnosticsState {
     fn last_activity_ms(&self) -> Option<u64> {
         self.last_send_at_ms.max(self.last_recv_at_ms)
+    }
+
+    fn push_gossip_ack_ms(&mut self, ack_wait_ms: u64) {
+        self.gossip_ack_ms_recent.push_back(ack_wait_ms);
+        while self.gossip_ack_ms_recent.len() > GOSSIP_ACK_SAMPLES {
+            self.gossip_ack_ms_recent.pop_front();
+        }
+    }
+
+    /// Nearest-rank 95th percentile of the kept samples.
+    fn gossip_ack_ms_p95(&self) -> Option<u64> {
+        let mut sorted: Vec<u64> = self.gossip_ack_ms_recent.iter().copied().collect();
+        sorted.sort_unstable();
+        let rank = (sorted.len() * 95).div_ceil(100);
+        sorted.get(rank.checked_sub(1)?).copied()
     }
 }
 
@@ -1069,6 +1090,14 @@ pub struct DmPeerDiagnostics {
     /// delivery from this peer carried a maskable observation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_origin: Option<ObservedOrigin>,
+    /// #2378: ACK waits (ms) of the last successful durable gossip-inbox
+    /// sends to this peer, oldest first, at most 16. Telemetry only: no send
+    /// timeout reads it. Absent until the first such send.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gossip_ack_ms_recent: Vec<u64>,
+    /// #2378: nearest-rank 95th percentile of `gossip_ack_ms_recent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gossip_ack_ms_p95: Option<u64>,
 }
 
 /// Maximum number of per-recipient durable send diagnostic records retained.
@@ -1080,13 +1109,21 @@ pub struct DurableSendRecord {
     pub recipient: String,
     pub outcome: String,
     pub stages: DurableSendStages,
+    /// #2378: the `/direct/send` logical id, the key for
+    /// `GET /direct/receipts/{logical_id}`. Absent for sends that did not
+    /// come through that route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_id: Option<String>,
+    /// #2378: the wire request id (32 hex), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 impl DurableSendRecord {
     /// JSON object exported on `/diagnostics/dm`.
     #[must_use]
     pub fn to_export_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "recipient": self.recipient,
             "outcome": self.outcome,
             "strict_gate_ms": self.stages.strict_gate_ms,
@@ -1094,7 +1131,14 @@ impl DurableSendRecord {
             "ack_wait_ms": self.stages.ack_wait_ms,
             "elapsed_ms": self.stages.elapsed_ms,
             "budget_stage": self.stages.budget_stage(),
-        })
+        });
+        if let Some(logical_id) = &self.logical_id {
+            body["logical_id"] = serde_json::json!(logical_id);
+        }
+        if let Some(request_id) = &self.request_id {
+            body["request_id"] = serde_json::json!(request_id);
+        }
+        body
     }
 }
 
@@ -1819,12 +1863,15 @@ impl DirectMessaging {
         recipient: AgentId,
         outcome: DurableSendOutcome,
         stages: DurableSendStages,
+        request_id: Option<[u8; 16]>,
     ) {
         let recipient_hex = hex::encode(recipient.as_bytes());
         let record = DurableSendRecord {
             recipient: recipient_hex.clone(),
             outcome: outcome.into_code(),
             stages,
+            logical_id: None,
+            request_id: request_id.map(hex::encode),
         };
         match self.durable_sends.lock() {
             Ok(mut guard) => {
@@ -1838,6 +1885,32 @@ impl DirectMessaging {
                 tracing::error!("durable send stage diagnostics poisoned: {e}");
             }
         }
+    }
+
+    /// #2378: name the logical id of the durable send recorded under
+    /// `request_id`. The DM layer knows only the derived request id; the
+    /// `/direct/send` route adds the id the caller can query receipts by.
+    pub(crate) fn set_durable_send_logical_id(&self, request_id: &[u8; 16], logical_id: &str) {
+        let request_id = hex::encode(request_id);
+        match self.durable_sends.lock() {
+            Ok(mut guard) => {
+                if let Some(record) = guard
+                    .iter_mut()
+                    .rev()
+                    .find(|record| record.request_id.as_deref() == Some(request_id.as_str()))
+                {
+                    record.logical_id = Some(logical_id.to_string());
+                }
+            }
+            Err(e) => {
+                tracing::error!("durable send stage diagnostics poisoned: {e}");
+            }
+        }
+    }
+
+    /// #2378: keep the ACK wait of a successful durable gossip-inbox send.
+    pub(crate) fn record_gossip_ack_wait(&self, agent_id: AgentId, ack_wait_ms: u64) {
+        self.with_peer_diagnostics(agent_id, |peer| peer.push_gossip_ack_ms(ack_wait_ms));
     }
 
     /// #336 phase 1: remember how long the last durable ACK publish took.
@@ -2001,6 +2074,12 @@ impl DirectMessaging {
                             recv_count: peer.recv_count,
                             preferred_path: peer.preferred_path.unwrap_or("unknown").to_string(),
                             observed_origin: peer.observed_origin.clone(),
+                            gossip_ack_ms_recent: peer
+                                .gossip_ack_ms_recent
+                                .iter()
+                                .copied()
+                                .collect(),
+                            gossip_ack_ms_p95: peer.gossip_ack_ms_p95(),
                         },
                     )
                 })
@@ -2386,6 +2465,92 @@ impl Default for DirectMessaging {
 mod tests {
     use super::*;
 
+    /// WHY: #2378 a lost `/direct/send` id must be recoverable from
+    /// `/diagnostics/dm`; the route names the logical id after the DM layer
+    /// recorded the request id.
+    #[test]
+    fn issue2378_durable_send_record_exports_logical_and_request_id() {
+        let dm = DirectMessaging::new();
+        let recipient = AgentId([0x45; 32]);
+        let request_id = [0xab; 16];
+        dm.record_durable_send(
+            recipient,
+            DurableSendOutcome::Timeout(TimeoutReason::AckTimeout),
+            DurableSendStages::default(),
+            Some(request_id),
+        );
+        dm.set_durable_send_logical_id(&[0xcd; 16], "auto:other");
+        let before = dm.diagnostics_snapshot();
+        let record = before.last_durable_send.expect("recorded");
+        assert_eq!(record.request_id, Some(hex::encode(request_id)));
+        assert_eq!(record.logical_id, None, "another request id is not named");
+        assert!(record.to_export_json().get("logical_id").is_none());
+
+        dm.set_durable_send_logical_id(&request_id, "auto:1234");
+        let record = dm
+            .diagnostics_snapshot()
+            .last_durable_send
+            .expect("recorded");
+        let json = record.to_export_json();
+        assert_eq!(json["logical_id"], "auto:1234");
+        assert_eq!(json["request_id"], hex::encode(request_id));
+        assert_eq!(json["outcome"], "timeout:ack_timeout");
+        let serialized = serde_json::to_value(&record).expect("serialize");
+        assert_eq!(serialized["logical_id"], "auto:1234");
+        assert_eq!(serialized["request_id"], hex::encode(request_id));
+
+        let anonymous = DurableSendRecord {
+            logical_id: None,
+            request_id: None,
+            ..record
+        };
+        let serialized = serde_json::to_value(&anonymous).expect("serialize");
+        assert!(serialized.get("logical_id").is_none());
+        assert!(serialized.get("request_id").is_none());
+    }
+
+    /// WHY: #2378 the gossip ACK samples are bounded telemetry: 16 per
+    /// peer, a nearest-rank p95, and nothing exported before the first one.
+    #[test]
+    fn issue2378_gossip_ack_samples_are_bounded_with_p95() {
+        let dm = DirectMessaging::new();
+        let peer = AgentId([0x46; 32]);
+        let peer_hex = hex::encode(peer.as_bytes());
+        dm.record_outgoing_started(peer, None);
+        let cold = dm.diagnostics_snapshot();
+        let cold_peer = cold.per_peer.get(&peer_hex).expect("peer entry");
+        assert!(cold_peer.gossip_ack_ms_recent.is_empty());
+        assert_eq!(cold_peer.gossip_ack_ms_p95, None);
+        let cold_json = serde_json::to_value(cold_peer).expect("serialize");
+        assert!(cold_json.get("gossip_ack_ms_recent").is_none());
+        assert!(cold_json.get("gossip_ack_ms_p95").is_none());
+
+        dm.record_gossip_ack_wait(peer, 700);
+        let one = dm.diagnostics_snapshot();
+        let one_peer = one.per_peer.get(&peer_hex).expect("peer entry");
+        assert_eq!(one_peer.gossip_ack_ms_recent, vec![700]);
+        assert_eq!(one_peer.gossip_ack_ms_p95, Some(700));
+
+        for ms in 1..=20 {
+            dm.record_gossip_ack_wait(peer, ms * 100);
+        }
+        let snap = dm.diagnostics_snapshot();
+        let entry = snap.per_peer.get(&peer_hex).expect("peer entry");
+        assert_eq!(entry.gossip_ack_ms_recent.len(), GOSSIP_ACK_SAMPLES);
+        assert_eq!(
+            entry.gossip_ack_ms_recent,
+            (5..=20).map(|ms| ms * 100).collect::<Vec<u64>>(),
+            "the oldest samples fall out first"
+        );
+        assert_eq!(entry.gossip_ack_ms_p95, Some(2_000));
+
+        let mut twenty = DirectPeerDiagnosticsState::default();
+        for ms in 1..=20 {
+            twenty.gossip_ack_ms_recent.push_back(ms);
+        }
+        assert_eq!(twenty.gossip_ack_ms_p95(), Some(19));
+    }
+
     #[test]
     fn diagnostics_snapshot_includes_last_durable_send_stages() {
         let dm = DirectMessaging::new();
@@ -2396,13 +2561,15 @@ mod tests {
             ack_wait_ms: 30,
             elapsed_ms: 60,
         };
-        dm.record_durable_send(recipient, DurableSendOutcome::Ok, stages);
+        dm.record_durable_send(recipient, DurableSendOutcome::Ok, stages, None);
         dm.record_ack_publish_ms(7);
         let snap = dm.diagnostics_snapshot();
         let expected = DurableSendRecord {
             recipient: hex::encode(recipient.as_bytes()),
             outcome: "ok".to_string(),
             stages,
+            logical_id: None,
+            request_id: None,
         };
         assert_eq!(snap.last_durable_send, Some(expected.clone()));
         assert_eq!(snap.durable_sends, vec![expected]);
@@ -2444,7 +2611,7 @@ mod tests {
             } else {
                 DurableSendOutcome::Ok
             };
-            dm.record_durable_send(AgentId(id), outcome, stages);
+            dm.record_durable_send(AgentId(id), outcome, stages, None);
         }
 
         let snap = dm.diagnostics_snapshot();
@@ -2479,6 +2646,7 @@ mod tests {
             AgentId(refused_id),
             DurableSendOutcome::Refused("409:recipient_ack_semantics_unavailable"),
             refused_stages,
+            None,
         );
         let after = dm.diagnostics_snapshot();
         assert_eq!(after.durable_sends.len(), MAX_DURABLE_SEND_RECORDS);

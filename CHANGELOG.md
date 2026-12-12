@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`POST /direct/send` names every durable send (#2378, additive).** A durable send without `logical_id` now runs under a daemon-made `auto:<uuid-v4>` id, returned as `logical_id` on the 200 and on the 504 `ack_unknown` body, so `GET /direct/receipts/{logical_id}` works for it. `require_durable_app_ack: false` sends get no id, as before; `deliver_until_ms` without `logical_id` stays 400 `deliver_until_requires_logical_id`. The durable 504 body also gains `agent_id` and, when the gossip-inbox ACK wait ran and `reason` is not `deadline`, `ack_window_ms` (24000 by default), `attempts` and `path: "gossip_inbox"`. All earlier fields and status codes are unchanged. The DM wire format is unchanged.
+- **`/diagnostics/dm` durable-send ids and gossip ACK latency (#2378, additive).** `durable_sends` and `last_durable_send` records gain `request_id` and, for `/direct/send` sends, `logical_id`. Each `per_peer` entry gains `gossip_ack_ms_recent` (last 16 successful durable gossip-inbox ACK waits) and `gossip_ack_ms_p95`. Telemetry only; no send timeout changes.
+
 ### Fixed
 
 - **Supervised shutdown flush host-suspend classification and phase reporting (#2326):** Tracks awake time (`Instant`) and flush phase (`wait_shutdown`, `sync_tree <root>` with synced entry count, `flush_logs`) alongside the fixed 30 s suspend-inclusive budget, appends the phase and awake/suspended figures to deadline overrun errors, classifies suspend-caused overruns (awake time inside the budget and suspended time >= 1 s) as transient on the existing two-retry per-release budget instead of an immediate hold, and spawns best-effort `/usr/bin/caffeinate -i -w <pid>` on macOS while the flush is armed.
