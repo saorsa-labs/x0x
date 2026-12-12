@@ -369,3 +369,32 @@ shutdown begins, and one probe success resets the miss count.
 Every missed probe also emits a `WARN` (`x0x::api_watchdog` target) with the
 miss count and probe outcome, so a developing wedge is visible in the
 journal before the trip fires.
+
+## Refused-topic counters (#2487)
+
+`GET /diagnostics/gossip` carries a `refused_topic` object. It holds the
+saorsa-gossip refused-topic counters (`saorsa-gossip-pubsub` 0.7.11). Both
+fields are cumulative `u64` counts since startup.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/gossip
+# "refused_topic": { "prune_sent": 3, "dropped": 41 }
+```
+
+| Field | Meaning |
+|---|---|
+| `prune_sent` | Wire PRUNEs sent to a peer that pushed `EAGER` for a refused topic. The rate limit is one per topic and peer per 10 s, and 16 per peer per 10 s. Only peers that negotiated `CAP_WIRE_PRUNE_GRAFT` get a PRUNE. |
+| `dropped` | Inbound frames for a refused topic that saorsa-gossip dropped before signature verification (`EAGER`, `IHAVE`, `GRAFT`, `PRUNE`, `IDONTWANT`, anti-entropy, and `IWANT` with no local topic state). |
+
+A node refuses these topics:
+
+- `x0x/dm/v1/bus`, when `skip_legacy_dm_bus` is `true` (Full or Leaf).
+- On a Leaf, every topic that the node does not subscribe to and did not
+  publish to in the last 60 s. These frames also increment
+  `participation.unsubscribed_refused_frames`.
+
+A PRUNE moves the refusing node out of the sender's eager set for that topic.
+The sender can still send lazy `IHAVE`, which the node drops and counts in
+`dropped`. On a Full node with `skip_legacy_dm_bus = false`, both counters
+stay `0`. No wire change: the PRUNE is the existing Wave 2 wire
+PRUNE.
