@@ -463,6 +463,47 @@ impl RawQuicTransport<'_> {
 #[derive(Debug, Clone, Copy)]
 struct ColdWait(std::time::Duration);
 
+/// #2454: who reports the outcome of a send to its outbound history row.
+#[derive(Debug, Clone, Copy)]
+enum OutboundHistoryOutcome {
+    /// The send funnel, from the send result.
+    Mirror,
+    /// The queued-send outbox, when the obligation ends.
+    Outbox,
+}
+
+/// #2454: the history delivery state a finished send reports. `proven` is
+/// whether the receipt ledger (or loopback) proves delivery: a send that
+/// returned without that proof, or a timeout (the `504`), leaves delivery
+/// unknown, and a late ACK can still prove it.
+fn sent_delivery_state<T>(
+    result: &Result<T, dm::DmError>,
+    proven: bool,
+) -> history::DmDeliveryState {
+    match result {
+        Ok(_) if proven => history::DmDeliveryState::Delivered,
+        Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
+        Err(_) => history::DmDeliveryState::Failed,
+    }
+}
+
+/// #2454: reports a direct send's outcome to its row (only that row) when
+/// dropped. A send future dropped mid-flight reports `ack_unknown`, so its
+/// row is never left `pending`.
+struct OutboundDmMirror<'a> {
+    history: &'a history::HistoryHandle,
+    request_id: [u8; 16],
+    msg_id: [u8; 32],
+    state: history::DmDeliveryState,
+}
+
+impl Drop for OutboundDmMirror<'_> {
+    fn drop(&mut self) {
+        self.history
+            .mirror_dm_delivery(self.request_id, Some(self.msg_id), self.state);
+    }
+}
+
 /// Public sends keep the existing path. Removal sends use one deadline.
 #[derive(Debug, Clone, Copy)]
 enum ColdResolution {
@@ -12544,9 +12585,16 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<dm::DmReceipt, dm::DmError> {
-        self.send_direct_with_history(to, payload, config, None, Some(machine))
-            .await
-            .map(|(receipt, _ingress)| receipt)
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            Some(machine),
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
     }
 
     /// #1657 (Claude round 3, finding 2; Codex P2 2): the refusal-only
@@ -13032,8 +13080,15 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
-        self.send_direct_with_history(to, payload, config, None, None)
-            .await
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
     }
 
     /// Owner removal notices may wait for a verified cold recipient (#1217).
@@ -13047,9 +13102,16 @@ impl Agent {
         config: dm::DmSendConfig,
         cold_wait: std::time::Duration,
     ) -> Result<dm::DmReceipt, dm::DmError> {
-        self.send_direct_with_history(to, payload, config, Some(ColdWait(cold_wait)), None)
-            .await
-            .map(|(receipt, _ingress)| receipt)
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            Some(ColdWait(cold_wait)),
+            None,
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
     }
 
     /// The single DM egress funnel with its ADR-0023 history wiring;
@@ -13059,23 +13121,44 @@ impl Agent {
         &self,
         to: &identity::AgentId,
         payload: Vec<u8>,
-        config: dm::DmSendConfig,
+        mut config: dm::DmSendConfig,
         cold_wait: Option<ColdWait>,
         bound_machine: Option<identity::MachineId>,
+        outcome: OutboundHistoryOutcome,
     ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
         // ADR-0023 §4: every DM egress surface (REST, WS, files, a2a,
         // internal senders) funnels through here — the single outbound
-        // history wiring point. Classify before the send so the payload is
-        // cloned only for durable rows on a history-enabled agent.
-        let history_payload = if self.history_handle.is_some()
-            && matches!(
-                history::classify::classify_dm_payload(&payload),
-                history::classify::DmPayloadClass::Durable(_)
-            ) {
-            Some(payload.clone())
-        } else {
-            None
-        };
+        // history wiring point. #2454: the row is written before the send,
+        // under the id the envelope carries, so an ACK, a late ACK or an
+        // outbox outcome can find it. Drawing that id here instead of in
+        // the send path changes nothing downstream: the send path only
+        // uses it as the envelope's request id.
+        let mut guard = None;
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            if let Some(record) = self.outbound_dm_record(to, &payload, || {
+                *config
+                    .logical_request_id
+                    .get_or_insert_with(dm_send::fresh_request_id)
+            }) {
+                let (record, request_id) = record;
+                let msg_id = record.msg_id;
+                // An outbox attempt only heals a missing row: the outbox
+                // owns the state, and may already have settled it.
+                let write = match outcome {
+                    OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
+                    OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
+                };
+                history_handle.record_outbound_dm(record, request_id, write);
+                if matches!(outcome, OutboundHistoryOutcome::Mirror) {
+                    guard = Some(OutboundDmMirror {
+                        history: history_handle,
+                        request_id,
+                        msg_id,
+                        state: history::DmDeliveryState::AckUnknown,
+                    });
+                }
+            }
+        }
         let result = self
             .send_direct_with_config_inner_with_provenance(
                 to,
@@ -13085,30 +13168,67 @@ impl Agent {
                 bound_machine,
             )
             .await;
-        if let (Ok((receipt, _ingress)), Some(recorded_payload)) = (&result, history_payload) {
-            self.record_dm_outbound(to, &recorded_payload, receipt.request_id);
+        if let Some(guard) = guard.as_mut() {
+            let proven = match &result {
+                Ok((receipt, _)) => {
+                    receipt.path == dm::DmPath::Loopback
+                        || matches!(
+                            self.dm_inflight_acks.receipt_status(&guard.request_id),
+                            dm::DmReceiptStatus::Delivered | dm::DmReceiptStatus::DeliveredLate
+                        )
+                }
+                Err(_) => false,
+            };
+            guard.state = sent_delivery_state(&result, proven);
         }
         result
     }
 
-    /// Record a durable outbound DM row after a successful send (ADR-0023).
+    /// #2454: one attempt of a queued (`deliver_until_ms`) send. It writes
+    /// the row only when it is missing, and never changes its state: a
+    /// retryable error keeps the send `pending`, and the outbox reports
+    /// `delivered`, `expired` or `failed` when the obligation ends.
+    pub(crate) async fn send_direct_queued_attempt(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::Outbox,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
+    }
+
+    /// The durable outbound DM row for `payload` to `to` under the request
+    /// id `request_id` returns, or `None` for a non-durable payload
+    /// (ADR-0023, #2454). `request_id` runs only for a durable payload.
     ///
     /// Raw-QUIC sends never build a signed envelope, so outbound rows are
     /// artifact-less (`provenance = LocalSend`) with a nonce-keyed `msg_id`
-    /// (the receipt's `request_id`, so retries of one logical send dedupe).
+    /// (the request id, so retries of one logical send dedupe).
     /// The recipient's inbound row carries the re-verifiable artifact when
     /// an envelope path ran.
-    fn record_dm_outbound(&self, to: &identity::AgentId, payload: &[u8], request_id: [u8; 16]) {
-        let Some(history_handle) = self.history_handle.as_ref() else {
-            return;
-        };
+    fn outbound_dm_record(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: impl FnOnce() -> [u8; 16],
+    ) -> Option<(history::HistoryRecord, [u8; 16])> {
         let history::classify::DmPayloadClass::Durable(content_type) =
             history::classify::classify_dm_payload(payload)
         else {
-            return;
+            return None;
         };
+        let request_id = request_id();
         let now = i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX);
-        history_handle.record(history::HistoryRecord {
+        let record = history::HistoryRecord {
             msg_id: history::HistoryRecord::compute_local_send_msg_id(&request_id, payload),
             scope: history::Scope::Dm(hex::encode(to.as_bytes())),
             author_agent: Some(hex::encode(self.identity.agent_id().as_bytes())),
@@ -13128,7 +13248,40 @@ impl Agent {
             thread_parent: None,
             ingress_sender_agent: None,
             logical_request_id: None,
-        });
+        };
+        Some((record, request_id))
+    }
+
+    /// #2454: write the `pending` row of a queued send before the queue
+    /// can act on it. Returns the row's `msg_id` when this call created
+    /// the row, so a refused enqueue can remove it with
+    /// [`Self::remove_queued_dm`]. An existing row keeps its state, and a
+    /// conflicting reuse of the logical id writes nothing.
+    pub(crate) async fn record_queued_dm(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: [u8; 16],
+    ) -> Option<[u8; 32]> {
+        let history_handle = self.history_handle.as_ref()?;
+        let (record, request_id) = self.outbound_dm_record(to, payload, || request_id)?;
+        let msg_id = record.msg_id;
+        match history_handle.record_queued_dm(record, request_id).await {
+            Ok(Some(history::OutboundDmInsert::Created)) => Some(msg_id),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[history] queued DM row not written");
+                None
+            }
+        }
+    }
+
+    /// #2454: remove the row [`Self::record_queued_dm`] created for a send
+    /// the queue then refused.
+    pub(crate) fn remove_queued_dm(&self, msg_id: [u8; 32]) {
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            history_handle.remove_outbound_dm(msg_id);
+        }
     }
 
     async fn send_direct_with_config_inner_with_provenance(
@@ -29002,6 +29155,12 @@ impl AgentBuilder {
         let user_consent_path = storage::user_consent_path(self.identity_dir.as_deref());
         let user_consent_loaded =
             load_applicable_user_consent(user_consent_path.as_deref(), &identity).await;
+        let dm_inflight_acks = std::sync::Arc::new(dm::InFlightAcks::new());
+        if let Some(handle) = history_handle.clone() {
+            dm_inflight_acks.set_late_delivery_hook(Box::new(move |request_id| {
+                handle.mirror_dm_delivery(request_id, None, history::DmDeliveryState::Delivered);
+            }));
+        }
         Ok(Agent {
             move_state,
             move_state_load_failed,
@@ -29087,7 +29246,7 @@ impl AgentBuilder {
             verified_cert_tx: std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
-            dm_inflight_acks: std::sync::Arc::new(dm::InFlightAcks::new()),
+            dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
             selection_skew: std::sync::Arc::new(SelectionSkew::default()),
@@ -35803,6 +35962,425 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    async fn issue2454_agent_with_history(dir: &std::path::Path) -> Agent {
+        Agent::builder()
+            .with_identity_dir(dir)
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_contact_store_path(dir.join("contacts.json"))
+            .with_history(history::HistoryConfig {
+                enabled: true,
+                db_path: Some(dir.join("history.db")),
+                ..history::HistoryConfig::default()
+            })
+            .build()
+            .await
+            .expect("agent with history")
+    }
+
+    /// #2454: the outbound rows of the DM scope with `to`, each with its
+    /// delivery state, once `done` accepts them (the writer is async).
+    async fn issue2454_rows_until(
+        agent: &Agent,
+        to: &identity::AgentId,
+        done: impl Fn(&[(history::StoredRecord, Option<history::DmDeliveryState>)]) -> bool,
+    ) -> Vec<(history::StoredRecord, Option<history::DmDeliveryState>)> {
+        let store = agent.history_handle.as_ref().expect("history").store();
+        let query = history::HistoryQuery {
+            scope: Some(history::Scope::Dm(hex::encode(to.as_bytes()))),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows: Vec<_> = store
+                .query(&query)
+                .expect("query")
+                .into_iter()
+                .filter(|r| r.record.direction == history::Direction::Outbound)
+                .collect();
+            let ids: Vec<[u8; 32]> = rows.iter().map(|r| r.record.msg_id).collect();
+            let states = store.dm_delivery_states(&ids).expect("states");
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|r| {
+                    let state = states.get(&r.record.msg_id).copied();
+                    (r, state)
+                })
+                .collect();
+            if done(&rows) || std::time::Instant::now() >= deadline {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// #2454: a timeout (the `504`) reads `ack_unknown`; a refusal or hard
+    /// error reads `failed`; success reads `delivered` only with proof of
+    /// delivery, else `ack_unknown` (review B).
+    #[test]
+    fn issue2454_send_result_maps_to_delivery_state() {
+        let timeout: Result<(), dm::DmError> = Err(dm::DmError::Timeout {
+            retries: 1,
+            elapsed: std::time::Duration::from_secs(8),
+            reason: dm::TimeoutReason::Deadline,
+            stages: None,
+        });
+        assert_eq!(
+            sent_delivery_state(&timeout, false),
+            history::DmDeliveryState::AckUnknown
+        );
+        let refused: Result<(), dm::DmError> = Err(dm::DmError::RecipientCapabilityPending {
+            capability: "dm.v2",
+        });
+        assert_eq!(
+            sent_delivery_state(&refused, false),
+            history::DmDeliveryState::Failed
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), true),
+            history::DmDeliveryState::Delivered
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), false),
+            history::DmDeliveryState::AckUnknown,
+            "an Ok without a durable receipt is not proof of delivery"
+        );
+    }
+
+    /// #2454 review B: an Ok send without a durable receipt (a v1 send to
+    /// a peer) reads `ack_unknown`; the ledger's receipt reads `delivered`.
+    #[tokio::test]
+    async fn issue2454_ok_send_is_delivered_only_with_a_receipt() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let peer = identity::AgentId([0x33; 32]);
+        let acks = agent.dm_inflight_acks();
+        let ok = || -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
+            Ok((
+                dm::DmReceipt {
+                    request_id: [0; 16],
+                    accepted_at: std::time::Instant::now(),
+                    retries_used: 0,
+                    path: dm::DmPath::GossipInbox,
+                },
+                None,
+            ))
+        };
+        for (request_id, durable) in [([0x46; 16], false), ([0x47; 16], true)] {
+            let (record, _) = agent
+                .outbound_dm_record(&peer, b"issue2454 ok", || request_id)
+                .expect("durable payload");
+            let msg_id = record.msg_id;
+            let history_handle = agent.history_handle.as_ref().expect("history");
+            history_handle.record_outbound_dm(
+                record,
+                request_id,
+                history::OutboundDmWrite::Attempt,
+            );
+            if durable {
+                let _waiter =
+                    acks.register_for_protocol(request_id, dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
+                assert!(acks.resolve_for_protocol(
+                    &request_id,
+                    dm::DM_PROTOCOL_DURABLE_ACK,
+                    peer,
+                    identity::MachineId([0x34; 32]),
+                    dm::DmAckOutcome::Accepted,
+                ));
+            }
+            let proven = matches!(
+                acks.receipt_status(&request_id),
+                dm::DmReceiptStatus::Delivered | dm::DmReceiptStatus::DeliveredLate
+            );
+            assert_eq!(proven, durable);
+            history_handle.mirror_dm_delivery(
+                request_id,
+                Some(msg_id),
+                sent_delivery_state(&ok(), proven),
+            );
+            let want = if durable {
+                history::DmDeliveryState::Delivered
+            } else {
+                history::DmDeliveryState::AckUnknown
+            };
+            let rows = issue2454_rows_until(&agent, &peer, |rows| {
+                rows.iter()
+                    .any(|(r, state)| r.record.msg_id == msg_id && *state == Some(want))
+            })
+            .await;
+            let row = rows.iter().find(|(r, _)| r.record.msg_id == msg_id);
+            assert_eq!(row.map(|(_, state)| *state), Some(Some(want)));
+        }
+    }
+
+    /// #2454 review E: a direct send whose future is dropped mid-flight
+    /// leaves its row `ack_unknown`, not `pending`.
+    #[tokio::test]
+    async fn issue2454_dropped_send_reads_ack_unknown() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5b; 32]);
+        let config = dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        // The send's discovery preflight waits on this writer, so the send
+        // is in flight when the timeout drops it.
+        let held = agent.identity_discovery_cache.write().await;
+        tokio::time::timeout(
+            std::time::Duration::ZERO,
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                b"issue2454 dropped".to_vec(),
+                config,
+            ),
+        )
+        .await
+        .expect_err("the send is still in flight when it is dropped");
+        drop(held);
+        let rows = issue2454_rows_until(&agent, &stranger, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::AckUnknown))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::AckUnknown));
+    }
+
+    /// #2454 review F: a non-durable payload writes no row and no state,
+    /// sent directly or queued.
+    #[tokio::test]
+    async fn issue2454_non_durable_payload_writes_no_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5c; 32]);
+        let mut payload = crate::gui::remote::SHOW_REQUEST_PREFIX.to_vec();
+        payload.extend_from_slice(b"plumbing");
+        assert!(agent
+            .outbound_dm_record(&stranger, &payload, || [0x48; 16])
+            .is_none());
+        assert_eq!(
+            agent
+                .record_queued_dm(&stranger, &payload, [0x48; 16])
+                .await,
+            None
+        );
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                payload,
+                dm::DmSendConfig::default(),
+            ),
+        )
+        .await;
+        agent
+            .history_handle
+            .as_ref()
+            .expect("history")
+            .record_committed(issue2454_marker_row())
+            .await
+            .expect("marker committed after every earlier write");
+        let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
+        assert!(rows.is_empty(), "no row for a non-durable payload");
+    }
+
+    /// #2454 round-2 review: an outbox attempt that runs after the outbox
+    /// settled the send (cancelled → `failed`, or `expired`) does not move
+    /// the row back to `pending`.
+    #[tokio::test]
+    async fn issue2454_outbox_attempt_never_downgrades_a_settled_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let history_handle = agent.history_handle.as_ref().expect("history");
+        for (request_id, settled) in [
+            ([0x49; 16], history::DmDeliveryState::Failed),
+            ([0x4a; 16], history::DmDeliveryState::Expired),
+        ] {
+            let stranger = identity::AgentId([request_id[0]; 32]);
+            let payload = b"issue2454 settled before the attempt".to_vec();
+            let msg_id = agent
+                .record_queued_dm(&stranger, &payload, request_id)
+                .await
+                .expect("the queued row is created");
+            // What the outbox reports when it settles the send.
+            history_handle.mirror_dm_delivery(request_id, None, settled);
+            let config = dm::DmSendConfig {
+                require_durable_app_ack: true,
+                logical_request_id: Some(request_id),
+                ..dm::DmSendConfig::default()
+            };
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                agent.send_direct_queued_attempt(&stranger, payload, config),
+            )
+            .await;
+            history_handle
+                .record_committed(issue2454_marker_row())
+                .await
+                .expect("marker committed after every earlier write");
+            let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0.record.msg_id, msg_id);
+            assert_eq!(rows[0].1, Some(settled), "the attempt kept {settled:?}");
+        }
+    }
+
+    /// An unrelated row; its commit means every write queued before it ran.
+    fn issue2454_marker_row() -> history::HistoryRecord {
+        history::HistoryRecord {
+            msg_id: [0x77; 32],
+            scope: history::Scope::Dm("ee".repeat(32)),
+            author_agent: None,
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: 1,
+            seen_at_ms: 1,
+            direction: history::Direction::Inbound,
+            content_type: "text/plain".into(),
+            payload: b"marker".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        }
+    }
+
+    /// #2454: an Ok send writes one row, `pending` at send and `delivered`
+    /// after; a resend under the same logical id updates that one row.
+    #[tokio::test]
+    async fn issue2454_ok_send_reads_delivered_and_resend_keeps_one_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let self_id = agent.agent_id();
+        let config = dm::DmSendConfig {
+            logical_request_id: Some([0x54; 16]),
+            ..dm::DmSendConfig::default()
+        };
+        for _ in 0..2 {
+            agent
+                .send_direct_with_config_with_provenance(
+                    &self_id,
+                    b"issue2454 delivered".to_vec(),
+                    config.clone(),
+                )
+                .await
+                .expect("self-DM");
+        }
+        let rows = issue2454_rows_until(&agent, &self_id, |rows| {
+            rows.iter()
+                .all(|(_, state)| *state == Some(history::DmDeliveryState::Delivered))
+                && !rows.is_empty()
+        })
+        .await;
+        assert_eq!(rows.len(), 1, "one logical send, one row");
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Delivered));
+        assert_eq!(
+            rows[0].0.record.msg_id,
+            history::HistoryRecord::compute_local_send_msg_id(&[0x54; 16], b"issue2454 delivered")
+        );
+    }
+
+    /// #2454: a send refused before publish leaves a `failed` row.
+    #[tokio::test]
+    async fn issue2454_refused_send_reads_failed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5a; 32]);
+        let config = dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                b"issue2454 refused".to_vec(),
+                config,
+            ),
+        )
+        .await
+        .expect("an offline send to an unknown agent ends");
+        let error = result.expect_err("no route to an unknown agent");
+        assert!(
+            !matches!(error, dm::DmError::Timeout { .. }),
+            "expected a refusal, got {error:?}"
+        );
+        let rows = issue2454_rows_until(&agent, &stranger, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::Failed))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Failed));
+    }
+
+    /// #2454: after a 504 the row reads `ack_unknown`; the late ACK the
+    /// receipt ledger records flips the same row to `delivered`.
+    #[tokio::test]
+    async fn issue2454_late_ack_after_ack_unknown_reads_delivered() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let peer = identity::AgentId([0x31; 32]);
+        let machine = identity::MachineId([0x32; 32]);
+        let request_id = [0x45; 16];
+        let acks = agent.dm_inflight_acks();
+        let _waiter =
+            acks.register_for_protocol(request_id, dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
+        let (record, _) = agent
+            .outbound_dm_record(&peer, b"issue2454 late", || request_id)
+            .expect("durable payload");
+        let msg_id = record.msg_id;
+        let history_handle = agent.history_handle.as_ref().expect("history");
+        history_handle.record_outbound_dm(record, request_id, history::OutboundDmWrite::Attempt);
+        // What the send funnel reports when the ACK window runs out.
+        history_handle.mirror_dm_delivery(
+            request_id,
+            Some(msg_id),
+            sent_delivery_state::<()>(
+                &Err(dm::DmError::Timeout {
+                    retries: 0,
+                    elapsed: std::time::Duration::from_secs(8),
+                    reason: dm::TimeoutReason::Deadline,
+                    stages: None,
+                }),
+                false,
+            ),
+        );
+        acks.abandon(&request_id);
+        let rows = issue2454_rows_until(&agent, &peer, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::AckUnknown))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::AckUnknown));
+
+        assert!(!acks.resolve_for_protocol(
+            &request_id,
+            dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            machine,
+            dm::DmAckOutcome::Accepted,
+        ));
+        assert_eq!(
+            acks.receipt_status(&request_id),
+            dm::DmReceiptStatus::DeliveredLate
+        );
+        let rows = issue2454_rows_until(&agent, &peer, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::Delivered))
+        })
+        .await;
+        assert_eq!(rows.len(), 1, "the late ACK updates the same row");
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Delivered));
     }
 
     #[tokio::test]

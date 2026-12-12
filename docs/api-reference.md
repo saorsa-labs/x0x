@@ -3944,6 +3944,36 @@ are none). `rider_provenance` is `null`, or
 a rider sent the message. Rows that ingested under fork quarantine also carry
 `fork_quarantined_at_ingest: true`.
 
+Outbound DM rows this daemon sent (`direction: "Outbound"`,
+`provenance: "LocalSend"`) also carry `delivery_state` (#2454), in the rows
+of `GET /history`, in `record` of `GET /history/message/:msg_id`, and in the
+rows of `GET /history/search`. Other rows do not have the field. The row is
+written when the send starts, or before a queued send is stored, and its
+state changes in place:
+
+| `delivery_state` | Meaning |
+|---|---|
+| `pending` | Sent or queued; no ACK yet |
+| `ack_unknown` | The send ended without proof of delivery: the ACK window passed (the `504` with `outcome: "ack_unknown"`), a send without a durable receipt (`require_durable_app_ack: false`) returned, or the send was abandoned; delivery is not known |
+| `delivered` | A durable ACK arrived, in time or late (`delivered_late` in `GET /direct/receipts`), or the DM went to this agent (loopback) |
+| `expired` | A queued send passed `deliver_until_ms` |
+| `failed` | Refused before publish, a hard error, or a queued send that was cancelled (`DELETE /direct/receipts/{logical_id}` or `x0x direct cancel`; the receipt keeps `status: "cancelled"`) |
+| `null` | No state is recorded (rows written before v0.64 or by an older daemon) |
+
+`pending` can become any other state, and `ack_unknown` can become
+`delivered` or `expired`. A late ACK changes `expired` or `failed` to
+`delivered`, and `delivered` never changes. A retry with the same
+`logical_id` updates the same row and sets it to `pending` again, unless it
+is already `delivered`. Queuing a send again does not change the state of
+its row. A send that reuses a `logical_id` with other bytes writes no row
+and does not change the row of the original send, and a queued send that
+`/direct/send` refuses (for example `409` or `429`) leaves no row. A
+cancelled queued send reads `failed`. The receipt ledger and the
+queued-send outbox stay the sources of truth; the state is a copy of them,
+and a daemon that stops between a send's outcome and its copy can leave the
+row `pending`. `GET /direct/receipts/{logical_id}` is authoritative while it
+holds a record.
+
 ### Scope discovery — `GET /history/scopes` (issue #275)
 
 Answers "what can I query?" for a caller that does not already hold a scope
