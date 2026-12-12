@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **Refused-topic PRUNE with saorsa-gossip 0.7.11 (#2487):** the eleven `saorsa-gossip-*` pins move from `0.7.10` to `0.7.11` (`ant-quic` stays `0.37.2`). x0x installs the new sg refused-topic filter: a `skip_legacy_dm_bus` node refuses `x0x/dm/v1/bus`, and a Leaf refuses every topic it does not subscribe to and did not publish to in the last 60 s. sg drops refused frames before signature verification and answers an inbound `EAGER` with a rate-limited wire PRUNE, so the sender stops pushing `EAGER` to this node. A Leaf now hands a refused `EAGER` to sg for the PRUNE; the `participation.unsubscribed_refused_*` counters are unchanged. `GET /diagnostics/gossip` adds `refused_topic.{prune_sent,dropped}`. Defaults are unchanged (`skip_legacy_dm_bus = false`, Leaf `byte_policy = observe_only`). No wire change.
+
 ## [0.63.0] - 2026-12-11
 
 ### Added
