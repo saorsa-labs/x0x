@@ -311,19 +311,28 @@ where
     let crate::dm_inbox::DmTypedPayload {
         sender,
         payload,
+        trust_decision,
         completion,
         ..
     } = typed;
-    let result = handle_v2_bytes(
-        store,
-        revocations,
-        name_store,
-        local_user,
-        owner_trusted,
-        verified_hosts,
-        &payload,
-    )
-    .await;
+    let is_stranger = matches!(
+        trust_decision,
+        Some(crate::trust::TrustDecision::Unknown | crate::trust::TrustDecision::AcceptWithFlag)
+    );
+    let result = if is_stranger && store.is_some_and(|s| !s.admit_stranger_dm_grant(sender)) {
+        Err("share grant rate limit exceeded".to_string())
+    } else {
+        handle_v2_bytes(
+            store,
+            revocations,
+            name_store,
+            local_user,
+            owner_trusted,
+            verified_hosts,
+            &payload,
+        )
+        .await
+    };
     match &result {
         Ok(outcome) => tracing::info!(
             sender = %hex::encode(sender.as_bytes()),

@@ -930,3 +930,115 @@ async fn issue1350_store_refuses_a_grant_that_starts_far_in_the_future() {
         .expect("accepted when it is due");
     assert_eq!(store.grants(GrantRole::Issued).len(), 2);
 }
+
+#[tokio::test]
+async fn issue2470_unaccepted_received_grant_does_not_raise_standing_or_dm_allowance() {
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
+    let stranger = AgentKeypair::generate().expect("stranger");
+    let stranger_cert =
+        crate::identity::AgentCertificate::issue(&foreign_owner, &stranger).expect("cert");
+
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let foreign_grant = ShareGrant::sign(
+        &foreign_owner,
+        [0x71; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        NOW - 10,
+        NOW + 3_600,
+    )
+    .expect("sign foreign grant");
+    store
+        .accept(foreign_grant, NOW)
+        .await
+        .expect("store received grant");
+    assert_eq!(store.grants(GrantRole::Received).len(), 1);
+    assert!(
+        store.candidates_for_local_agent(NOW).is_empty(),
+        "received grant must create zero inbound DM allowance"
+    );
+    let revoked = RevocationSet::new();
+    assert!(
+        !store.evidence_related(stranger.agent_id(), Some(&stranger_cert), &revoked, NOW),
+        "unaccepted foreign received grant must not raise evidence/attribution standing"
+    );
+}
+
+#[tokio::test]
+async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
+    let stranger = AgentKeypair::generate().expect("stranger");
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+
+    // Stranger typed-DM rate cap (burst 4): first 4 succeed, 5th is rate-limited.
+    let mut accepted = 0usize;
+    let mut rate_limited = 0usize;
+    for i in 0..6u8 {
+        let mut grant_id = [0x80; 32];
+        grant_id[0] = i;
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            grant_id,
+            Grantee::Agent(local_agent),
+            vec![stranger.agent_id()],
+            vec![ShareCap::Dm],
+            NOW - 5,
+            NOW + 3_600,
+        )
+        .expect("sign");
+        let typed = DmTypedPayload {
+            sender: stranger.agent_id(),
+            machine_id: MachineId([0xCC; 32]),
+            payload: g.to_dm_payload().expect("encode"),
+            verified: true,
+            trust_decision: Some(crate::trust::TrustDecision::Unknown),
+            received_at_unix_ms: NOW * 1000,
+            request_id: [i; 16],
+            completion: None,
+        };
+        match handle_share_grant_dm(Some(&store), typed).await {
+            Ok(_) => accepted += 1,
+            Err(reason) if reason.contains("rate limit") => rate_limited += 1,
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(accepted, 4);
+    assert_eq!(rate_limited, 2);
+
+    // Per-foreign-owner received cap (32) inside MAX_STORED_GRANTS.
+    let store2 = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut grant_id = [0u8; 32];
+        grant_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            grant_id,
+            Grantee::Agent(local_agent),
+            vec![stranger.agent_id()],
+            vec![ShareCap::Dm],
+            NOW - 5,
+            NOW + 3_600,
+        )
+        .expect("sign");
+        store2.accept(g, NOW).await.expect("accept within cap");
+    }
+    let overflow = ShareGrant::sign(
+        &foreign_owner,
+        [0xFF; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        NOW - 5,
+        NOW + 3_600,
+    )
+    .expect("overflow");
+    assert!(
+        store2.accept(overflow, NOW).await.is_err(),
+        "33rd received grant from same foreign owner must be rejected"
+    );
+}

@@ -86,7 +86,8 @@ use routes::{
     create_kv_store, create_mls_group, create_mls_welcome, create_named_group, create_task_list,
     daemon_shutdown_hook, delete_contact, delete_discovery_subscription, delete_kv_value,
     delete_machine, direct_cancel, direct_connections, direct_message_send_config, direct_receipt,
-    direct_send, discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
+    direct_requests_accept, direct_requests_drop, direct_requests_list, direct_send,
+    discover_groups, discover_groups_nearby, discovered_agent, discovered_agents,
     discovered_machine, discovered_machines, dispatch_welcome_blob_message, dm_diagnostics,
     enroll_device, evaluate_trust, exec_cancel, exec_diagnostics, exec_run, exec_sessions,
     file_accept_handler, file_reject_handler, file_send_handler, file_transfer_status_handler,
@@ -1475,6 +1476,16 @@ async fn serve_with_options_inner(
             )
             .map_err(|e| anyhow::anyhow!("failed to open rider inbox store: {e}"))?,
         ),
+        dm_requests: {
+            let store = Arc::new(
+                x0x::dm_requests::DmRequestsStore::open(
+                    &config.data_dir.join(x0x::dm_requests::DM_REQUESTS_DB_FILE),
+                )
+                .map_err(|e| anyhow::anyhow!("failed to open dm_requests store: {e}"))?,
+            );
+            agent.set_dm_requests_store(Arc::clone(&store));
+            store
+        },
         rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         rider_wake_tx: tokio::sync::broadcast::channel(256).0,
         harness_registry: Arc::new(tokio::sync::Mutex::new(
@@ -2578,6 +2589,23 @@ async fn serve_with_options_inner(
     bg_tasks.push(tokio::spawn(routes::calls::run_call_sweeper(Arc::clone(
         &state,
     ))));
+    {
+        let sweep_state = Arc::clone(&state);
+        bg_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(600));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    () = sweep_state.shutdown_started.cancelled() => break,
+                    _ = interval.tick() => {}
+                }
+                let store = Arc::clone(&sweep_state.dm_requests);
+                let now_ms = x0x::dm::now_unix_ms();
+                let _ = tokio::task::spawn_blocking(move || store.sweep_expired(now_ms)).await;
+            }
+        }));
+    }
 
     bg_tasks.push(tokio::spawn(run_join_result_listener(
         Arc::clone(&state),
@@ -3988,6 +4016,9 @@ fn build_api_router(state: &Arc<AppState>) -> Router {
             get(direct_receipt).delete(direct_cancel),
         )
         .route("/direct/events", get(direct_events_sse))
+        .route("/direct/requests", get(direct_requests_list))
+        .route("/direct/requests/:id/accept", post(direct_requests_accept))
+        .route("/direct/requests/:id", delete(direct_requests_drop))
         .route("/mls/groups", post(create_mls_group))
         .route("/mls/groups", get(list_mls_groups))
         .route("/mls/groups/:id", get(get_mls_group))

@@ -85,6 +85,8 @@ pub const MAX_GRANT_PORTS: usize = 64;
 /// Maximum grants held per role; beyond it expired grants are pruned and a
 /// still-full store refuses new grants.
 pub const MAX_STORED_GRANTS: usize = 1024;
+/// Maximum received grants retained per foreign grantor (`grant.owner`).
+pub const MAX_RECEIVED_GRANTS_PER_OWNER: usize = 32;
 
 /// Maximum byte length of a `Data` capability's `group` or `store` field.
 pub const MAX_GRANT_DATA_FIELD_BYTES: usize = 128;
@@ -683,31 +685,9 @@ pub struct ShareGrantStore {
     /// until a fresh `load` re-establishes ground truth. Mirrors
     /// `OwnerSyncStore`'s poison (review R5 finding 2).
     poisoned: std::sync::Mutex<Option<String>>,
-}
-
-/// Received-grant parties only: the grantee, and the grantor when `cert`
-/// proves the peer is that owner. The `agents` list is not a party.
-fn received_grant_party(
-    grant: &ShareGrant,
-    agent: AgentId,
-    cert: Option<&crate::identity::AgentCertificate>,
-    now: u64,
-) -> bool {
-    let grantee = match grant.grantee {
-        Grantee::Agent(id) => id == agent,
-        Grantee::User(user) => certificate_names_user(cert, user, now),
-    };
-    grantee || certificate_names_user(cert, grant.owner, now)
-}
-
-fn certificate_names_user(
-    cert: Option<&crate::identity::AgentCertificate>,
-    user: UserId,
-    now: u64,
-) -> bool {
-    cert.is_some_and(|certificate| {
-        !certificate.is_expired(now) && certificate.user_id().ok() == Some(user)
-    })
+    /// Stranger inbound typed-DM ShareGrant rate limiter (8/min burst 4 per
+    /// sender, 64/min burst 16 global).
+    stranger_dm_limiter: crate::dm_requests::DualTokenBucketLimiter,
 }
 
 impl ShareGrantStore {
@@ -723,7 +703,16 @@ impl ShareGrantStore {
             write_lock: tokio::sync::Mutex::new(()),
             load_error: None,
             poisoned: std::sync::Mutex::new(None),
+            stranger_dm_limiter:
+                crate::dm_requests::DualTokenBucketLimiter::stranger_share_grant_default(),
         }
+    }
+
+    /// Check and consume a rate-limit token for an inbound ShareGrant typed DM
+    /// from a non-accepted sender (`Unknown` / `AcceptWithFlag`).
+    #[must_use]
+    pub(crate) fn admit_stranger_dm_grant(&self, sender: AgentId) -> bool {
+        self.stranger_dm_limiter.check_and_consume(sender)
     }
 
     /// Load `path` (missing ⇒ empty). Every stored grant is re-verified and
@@ -836,11 +825,10 @@ impl ShareGrantStore {
 
     /// Current relationship membership from already verified held grants.
     ///
-    /// An issued grant protects its grantee. A received grant protects its
-    /// verified grantor and its grantee. An agent that is only listed in
-    /// `agents` is not a party. The grantor is verified when `cert` names
-    /// the grant owner and is unexpired. The grantee is the agent the grant
-    /// names, or a peer whose certificate names the grantee user.
+    /// Only **issued** grants (signed by this install's owner) raise
+    /// attribution/evidence standing; unaccepted foreign `received` grants
+    /// remain inert and cannot self-promote a stranger out of the stranger
+    /// attribution share.
     pub(crate) fn evidence_related(
         &self,
         agent: AgentId,
@@ -886,10 +874,6 @@ impl ShareGrantStore {
                         cert.is_some_and(|c| !c.is_expired(now) && c.user_id().ok() == Some(u))
                     }
                 }
-        }) || state.received.values().any(|g| {
-            g.is_active_at(now)
-                && !revoked.is_share_grant_revoked(&g.grant_id, &g.owner)
-                && received_grant_party(g, agent, cert, now)
         })
     }
 
@@ -1072,6 +1056,19 @@ impl ShareGrantStore {
                 } else {
                     Err(ShareGrantError::Conflict.into())
                 };
+            }
+            if role == GrantRole::Received {
+                let owner_count = map.values().filter(|g| g.owner == grant.owner).count();
+                if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
+                    map.retain(|_, g| g.owner != grant.owner || now_unix < g.expiry);
+                }
+                let owner_count = map.values().filter(|g| g.owner == grant.owner).count();
+                if owner_count >= MAX_RECEIVED_GRANTS_PER_OWNER {
+                    return Err(ShareGrantError::Store(
+                        "received grant cap per owner reached".into(),
+                    )
+                    .into());
+                }
             }
             if map.len() >= MAX_STORED_GRANTS {
                 map.retain(|_, g| now_unix < g.expiry);
@@ -1586,6 +1583,7 @@ pub async fn handle_share_grant_dm_checked(
     let DmTypedPayload {
         sender,
         payload,
+        trust_decision,
         completion,
         ..
     } = typed;
@@ -1594,8 +1592,15 @@ pub async fn handle_share_grant_dm_checked(
     // never says "not stored" for a held grant. The ACK is withheld
     // either way.
     let mut held = false;
+    let is_stranger = matches!(
+        trust_decision,
+        Some(crate::trust::TrustDecision::Unknown | crate::trust::TrustDecision::AcceptWithFlag)
+    );
     let result = match store {
         None => Err("share grants are not enabled on this daemon".to_string()),
+        Some(store) if is_stranger && !store.admit_stranger_dm_grant(sender) => {
+            Err("share grant rate limit exceeded".to_string())
+        }
         Some(store) => match ShareGrant::from_dm_payload(&payload) {
             Ok(grant) => {
                 let revoked = match revocations {

@@ -1,0 +1,996 @@
+//! Local requests queue for verified non-trusted inbound DMs (`dm_requests.db`).
+//!
+//! Stored separately from `history.db` (`0600`, WAL, `synchronous = FULL`) so
+//! `history.db` stays at schema v4 and unaccepted stranger payloads never enter
+//! DM history, SSE/WS streams, webhooks, rider inboxes, or harness wake.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rand::RngCore;
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::Serialize;
+
+use crate::identity::AgentId;
+
+/// Pre-decrypt stranger DM rate limit: per-sender refill (tokens/min).
+pub const STRANGER_DM_PER_SENDER_PER_MIN: f64 = 10.0;
+/// Pre-decrypt stranger DM rate limit: per-sender burst capacity.
+pub const STRANGER_DM_PER_SENDER_BURST: f64 = 5.0;
+/// Pre-decrypt stranger DM rate limit: global refill (tokens/min).
+pub const STRANGER_DM_GLOBAL_PER_MIN: f64 = 120.0;
+/// Pre-decrypt stranger DM rate limit: global burst capacity.
+pub const STRANGER_DM_GLOBAL_BURST: f64 = 30.0;
+/// Bounded LRU capacity for per-sender token buckets.
+pub const STRANGER_RATE_LIMIT_MAX_SENDERS: usize = 4_096;
+
+/// Stranger typed ShareGrant rate limit: per-sender refill (tokens/min).
+pub const STRANGER_GRANT_PER_SENDER_PER_MIN: f64 = 8.0;
+/// Stranger typed ShareGrant rate limit: per-sender burst capacity.
+pub const STRANGER_GRANT_PER_SENDER_BURST: f64 = 4.0;
+/// Stranger typed ShareGrant rate limit: global refill (tokens/min).
+pub const STRANGER_GRANT_GLOBAL_PER_MIN: f64 = 64.0;
+/// Stranger typed ShareGrant rate limit: global burst capacity.
+pub const STRANGER_GRANT_GLOBAL_BURST: f64 = 16.0;
+
+/// Configuration for [`DualTokenBucketLimiter`].
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimitConfig {
+    pub per_sender_per_sec: f64,
+    pub per_sender_burst: f64,
+    pub global_per_sec: f64,
+    pub global_burst: f64,
+    pub max_senders: usize,
+}
+
+impl RateLimitConfig {
+    /// Production defaults for the pre-decrypt stranger DM gate.
+    #[must_use]
+    pub const fn stranger_dm_default() -> Self {
+        Self {
+            per_sender_per_sec: STRANGER_DM_PER_SENDER_PER_MIN / 60.0,
+            per_sender_burst: STRANGER_DM_PER_SENDER_BURST,
+            global_per_sec: STRANGER_DM_GLOBAL_PER_MIN / 60.0,
+            global_burst: STRANGER_DM_GLOBAL_BURST,
+            max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
+        }
+    }
+
+    /// Production defaults for the stranger typed `ShareGrant` gate.
+    #[must_use]
+    pub const fn stranger_share_grant_default() -> Self {
+        Self {
+            per_sender_per_sec: STRANGER_GRANT_PER_SENDER_PER_MIN / 60.0,
+            per_sender_burst: STRANGER_GRANT_PER_SENDER_BURST,
+            global_per_sec: STRANGER_GRANT_GLOBAL_PER_MIN / 60.0,
+            global_burst: STRANGER_GRANT_GLOBAL_BURST,
+            max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Bucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl Bucket {
+    fn new(burst: f64, now: Instant) -> Self {
+        Self {
+            tokens: burst,
+            last_refill: now,
+        }
+    }
+
+    fn refill(&mut self, rate_per_sec: f64, burst: f64, now: Instant) {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * rate_per_sec).min(burst);
+            self.last_refill = now;
+        }
+    }
+}
+
+struct SenderEntry {
+    bucket: Bucket,
+    lru_seq: u64,
+}
+
+struct LimiterInner {
+    global: Bucket,
+    senders: HashMap<AgentId, SenderEntry>,
+    lru_order: BTreeMap<u64, AgentId>,
+    next_seq: u64,
+}
+
+/// Per-sender + global token-bucket rate limiter with O(log N) bounded LRU
+/// sender tracking.
+///
+/// Checks both buckets before consuming a token from either, so a rate-limited
+/// sender cannot drain the global budget and a saturated global bucket does not
+/// penalize an individual sender's bucket.
+pub struct DualTokenBucketLimiter {
+    config: RateLimitConfig,
+    inner: Mutex<LimiterInner>,
+}
+
+impl std::fmt::Debug for DualTokenBucketLimiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DualTokenBucketLimiter")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DualTokenBucketLimiter {
+    /// Create a new limiter with the given configuration.
+    #[must_use]
+    pub fn new(config: RateLimitConfig) -> Self {
+        let now = Instant::now();
+        Self {
+            config,
+            inner: Mutex::new(LimiterInner {
+                global: Bucket::new(config.global_burst, now),
+                senders: HashMap::new(),
+                lru_order: BTreeMap::new(),
+                next_seq: 0,
+            }),
+        }
+    }
+
+    /// Create a limiter with production stranger-DM defaults.
+    #[must_use]
+    pub fn stranger_dm_default() -> Self {
+        Self::new(RateLimitConfig::stranger_dm_default())
+    }
+
+    /// Create a limiter with production stranger-ShareGrant defaults.
+    #[must_use]
+    pub fn stranger_share_grant_default() -> Self {
+        Self::new(RateLimitConfig::stranger_share_grant_default())
+    }
+
+    /// Attempt to admit one frame from `sender` at `Instant::now()`.
+    #[must_use]
+    pub fn check_and_consume(&self, sender: AgentId) -> bool {
+        self.check_and_consume_at(sender, Instant::now())
+    }
+
+    /// Attempt to admit one frame from `sender` at explicit `now` (test seam).
+    #[must_use]
+    pub fn check_and_consume_at(&self, sender: AgentId, now: Instant) -> bool {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        inner
+            .global
+            .refill(self.config.global_per_sec, self.config.global_burst, now);
+
+        let max_senders = self.config.max_senders.max(1);
+        if !inner.senders.contains_key(&sender) && inner.senders.len() >= max_senders {
+            if let Some((oldest_seq, oldest_agent)) =
+                inner.lru_order.iter().next().map(|(&seq, &id)| (seq, id))
+            {
+                inner.lru_order.remove(&oldest_seq);
+                inner.senders.remove(&oldest_agent);
+            }
+        }
+
+        let seq = inner.next_seq;
+        inner.next_seq = inner.next_seq.wrapping_add(1);
+        if let Some(entry) = inner.senders.get_mut(&sender) {
+            let old_seq = entry.lru_seq;
+            entry.lru_seq = seq;
+            entry.bucket.refill(
+                self.config.per_sender_per_sec,
+                self.config.per_sender_burst,
+                now,
+            );
+            inner.lru_order.remove(&old_seq);
+            inner.lru_order.insert(seq, sender);
+        } else {
+            inner.senders.insert(
+                sender,
+                SenderEntry {
+                    bucket: Bucket::new(self.config.per_sender_burst, now),
+                    lru_seq: seq,
+                },
+            );
+            inner.lru_order.insert(seq, sender);
+        }
+
+        let sender_has_token = inner
+            .senders
+            .get(&sender)
+            .is_some_and(|entry| entry.bucket.tokens >= 1.0);
+        if !sender_has_token || inner.global.tokens < 1.0 {
+            return false;
+        }
+        inner.global.tokens -= 1.0;
+        if let Some(entry) = inner.senders.get_mut(&sender) {
+            entry.bucket.tokens -= 1.0;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_senders_for_test(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .senders
+            .len()
+    }
+}
+
+/// SQLite filename under `<data_dir>/`.
+pub const DM_REQUESTS_DB_FILE: &str = "dm_requests.db";
+/// Maximum total pending requests retained across all senders and owners.
+pub const MAX_TOTAL_REQUESTS: usize = 512;
+/// Maximum pending requests retained per sender agent (drop-oldest within cap).
+pub const MAX_PER_SENDER_REQUESTS: usize = 16;
+/// Maximum pending requests retained per verified sender owner (`UserId`).
+pub const MAX_PER_OWNER_REQUESTS: usize = 64;
+/// Maximum application payload size admitted into the requests queue (64 KiB).
+pub const MAX_REQUEST_PAYLOAD_BYTES: usize = 64 * 1024;
+/// Pending request lifetime: 7 days in milliseconds.
+pub const REQUEST_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+/// Maximum UTF-8 byte length for the summary preview returned by `GET /direct/requests`.
+pub const PREVIEW_MAX_BYTES: usize = 256;
+
+const SCHEMA_SQL: &str = "
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+CREATE TABLE IF NOT EXISTS dm_requests (
+    id TEXT PRIMARY KEY NOT NULL,
+    request_id BLOB NOT NULL,
+    sender_agent_id TEXT NOT NULL,
+    sender_machine_id TEXT NOT NULL,
+    sender_user_id TEXT NOT NULL,
+    origin_authenticated INTEGER NOT NULL,
+    sender_pubkey BLOB NOT NULL,
+    payload BLOB NOT NULL,
+    content_type TEXT NOT NULL,
+    received_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    protocol_version INTEGER NOT NULL,
+    UNIQUE (sender_agent_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dm_requests_sender
+    ON dm_requests (sender_agent_id, received_at_ms);
+CREATE INDEX IF NOT EXISTS idx_dm_requests_owner
+    ON dm_requests (sender_user_id, received_at_ms);
+CREATE INDEX IF NOT EXISTS idx_dm_requests_expires
+    ON dm_requests (expires_at_ms);
+";
+
+/// Input payload for inserting a pending DM request.
+#[derive(Debug, Clone)]
+pub struct NewDmRequest {
+    pub request_id: [u8; 16],
+    pub sender_agent_id: String,
+    pub sender_machine_id: String,
+    pub sender_user_id: String,
+    pub origin_authenticated: bool,
+    pub sender_pubkey: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub content_type: String,
+    pub received_at_ms: u64,
+    pub protocol_version: u16,
+}
+
+/// Full stored row in `dm_requests.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DmRequestEntry {
+    pub id: String,
+    pub request_id: [u8; 16],
+    pub sender_agent_id: String,
+    pub sender_machine_id: String,
+    pub sender_user_id: String,
+    pub origin_authenticated: bool,
+    pub sender_pubkey: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub content_type: String,
+    pub received_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub protocol_version: u16,
+}
+
+/// Metadata + bounded UTF-8 preview returned by `GET /direct/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DmRequestSummary {
+    pub id: String,
+    pub request_id: String,
+    pub sender_agent_id: String,
+    pub sender_machine_id: String,
+    pub sender_user_id: String,
+    pub origin_authenticated: bool,
+    pub content_type: String,
+    pub payload_bytes: usize,
+    pub preview: Option<String>,
+    pub received_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub protocol_version: u16,
+}
+
+impl DmRequestEntry {
+    #[must_use]
+    pub fn to_summary(&self) -> DmRequestSummary {
+        DmRequestSummary {
+            id: self.id.clone(),
+            request_id: hex::encode(self.request_id),
+            sender_agent_id: self.sender_agent_id.clone(),
+            sender_machine_id: self.sender_machine_id.clone(),
+            sender_user_id: self.sender_user_id.clone(),
+            origin_authenticated: self.origin_authenticated,
+            content_type: self.content_type.clone(),
+            payload_bytes: self.payload.len(),
+            preview: utf8_preview(&self.payload, PREVIEW_MAX_BYTES),
+            received_at_ms: self.received_at_ms,
+            expires_at_ms: self.expires_at_ms,
+            protocol_version: self.protocol_version,
+        }
+    }
+}
+
+fn utf8_preview(payload: &[u8], max_bytes: usize) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    if text.len() <= max_bytes {
+        return Some(text.to_string());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_string())
+}
+
+/// Outcome of attempting to persist a pending request into `dm_requests.db`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    /// Newly committed row id (32-char lowercase hex).
+    Inserted(String),
+    /// Existing row id matching `(sender_agent_id, request_id)`.
+    Duplicate(String),
+    /// Per-owner (64) or global (512) cap reached; dropped silently.
+    DroppedAtCap,
+    /// Payload exceeded [`MAX_REQUEST_PAYLOAD_BYTES`]; caller refuses.
+    PayloadTooLarge,
+}
+
+/// Persistent SQLite store for pending inbound DM requests.
+pub struct DmRequestsStore {
+    conn: Mutex<Connection>,
+    fail_writes: AtomicBool,
+}
+
+impl std::fmt::Debug for DmRequestsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DmRequestsStore").finish_non_exhaustive()
+    }
+}
+
+impl DmRequestsStore {
+    /// Open or create `<path>` (`0600` on Unix) with WAL + `synchronous = FULL`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error if the directory, file, or schema fails.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create dm_requests dir {}: {e}", parent.display()))?;
+        }
+        #[cfg(unix)]
+        if !path.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .mode(0o600)
+                .open(path);
+        }
+        let conn = Connection::open(path)
+            .map_err(|e| format!("open dm_requests.db {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| format!("init dm_requests.db schema: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            fail_writes: AtomicBool::new(false),
+        })
+    }
+
+    /// Open an in-memory SQLite store (for tests and ephemeral embeds).
+    ///
+    /// # Errors
+    /// Returns a human-readable error if SQLite initialization fails.
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("open in-memory dm_requests.db: {e}"))?;
+        conn.execute_batch(SCHEMA_SQL)
+            .map_err(|e| format!("init in-memory dm_requests schema: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            fail_writes: AtomicBool::new(false),
+        })
+    }
+
+    /// Test seam: force subsequent `enqueue` writes to return an error before
+    /// committing, to verify ACK withholding and dedupe ordering.
+    #[cfg(test)]
+    pub fn set_fail_writes_for_test(&self, fail: bool) {
+        self.fail_writes.store(fail, Ordering::SeqCst);
+    }
+
+    /// Persist a pending DM request inside an atomic transaction.
+    ///
+    /// - Sweeps expired rows first.
+    /// - Rejects payloads larger than [`MAX_REQUEST_PAYLOAD_BYTES`].
+    /// - Deduplicates by `(sender_agent_id, request_id)`.
+    /// - Enforces [`MAX_PER_SENDER_REQUESTS`] by dropping the sender's oldest
+    ///   row(s) before inserting.
+    /// - Enforces [`MAX_PER_OWNER_REQUESTS`] and [`MAX_TOTAL_REQUESTS`] by
+    ///   dropping silently (`EnqueueOutcome::DroppedAtCap`).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails to commit.
+    pub fn enqueue(&self, req: NewDmRequest, now_ms: u64) -> Result<EnqueueOutcome, String> {
+        if req.payload.len() > MAX_REQUEST_PAYLOAD_BYTES {
+            return Ok(EnqueueOutcome::PayloadTooLarge);
+        }
+        if self.fail_writes.load(Ordering::SeqCst) {
+            return Err("simulated dm_requests.db write failure".to_string());
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin dm_requests tx: {e}"))?;
+
+        let now_i64 = u64_to_i64(now_ms);
+        tx.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        )
+        .map_err(|e| format!("sweep expired dm_requests: {e}"))?;
+
+        if let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM dm_requests WHERE sender_agent_id = ?1 AND request_id = ?2",
+                params![req.sender_agent_id, req.request_id.as_slice()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| format!("lookup duplicate dm_request: {e}"))?
+        {
+            tx.commit()
+                .map_err(|e| format!("commit duplicate dm_request tx: {e}"))?;
+            return Ok(EnqueueOutcome::Duplicate(existing_id));
+        }
+
+        let sender_count: usize = query_count(
+            &tx,
+            "SELECT COUNT(*) FROM dm_requests WHERE sender_agent_id = ?1",
+            params![req.sender_agent_id],
+        )?;
+        if sender_count >= MAX_PER_SENDER_REQUESTS {
+            let to_drop = sender_count - MAX_PER_SENDER_REQUESTS + 1;
+            tx.execute(
+                "DELETE FROM dm_requests WHERE id IN (
+                    SELECT id FROM dm_requests
+                    WHERE sender_agent_id = ?1
+                    ORDER BY received_at_ms ASC, rowid ASC
+                    LIMIT ?2
+                )",
+                params![req.sender_agent_id, u64_to_i64(to_drop as u64)],
+            )
+            .map_err(|e| format!("evict oldest sender dm_request: {e}"))?;
+        }
+
+        let owner_count: usize = query_count(
+            &tx,
+            "SELECT COUNT(*) FROM dm_requests WHERE sender_user_id = ?1",
+            params![req.sender_user_id],
+        )?;
+        if owner_count >= MAX_PER_OWNER_REQUESTS {
+            tx.commit()
+                .map_err(|e| format!("commit owner-cap dm_request tx: {e}"))?;
+            return Ok(EnqueueOutcome::DroppedAtCap);
+        }
+
+        let total_count: usize = query_count(&tx, "SELECT COUNT(*) FROM dm_requests", [])?;
+        if total_count >= MAX_TOTAL_REQUESTS {
+            tx.commit()
+                .map_err(|e| format!("commit global-cap dm_request tx: {e}"))?;
+            return Ok(EnqueueOutcome::DroppedAtCap);
+        }
+
+        let id = random_request_row_id();
+        let received_at_ms = req.received_at_ms;
+        let expires_at_ms = received_at_ms.saturating_add(REQUEST_TTL_MS);
+        tx.execute(
+            "INSERT INTO dm_requests (
+                id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                origin_authenticated, sender_pubkey, payload, content_type,
+                received_at_ms, expires_at_ms, protocol_version
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                id,
+                req.request_id.as_slice(),
+                req.sender_agent_id,
+                req.sender_machine_id,
+                req.sender_user_id,
+                i64::from(req.origin_authenticated),
+                req.sender_pubkey,
+                req.payload,
+                req.content_type,
+                u64_to_i64(received_at_ms),
+                u64_to_i64(expires_at_ms),
+                i64::from(req.protocol_version),
+            ],
+        )
+        .map_err(|e| format!("insert dm_request: {e}"))?;
+
+        tx.commit()
+            .map_err(|e| format!("commit dm_request tx: {e}"))?;
+        Ok(EnqueueOutcome::Inserted(id))
+    }
+
+    /// Async wrapper running [`Self::enqueue`] on a blocking worker thread.
+    ///
+    /// # Errors
+    /// Propagates SQLite or blocking-task join errors.
+    pub async fn enqueue_async(
+        self: &Arc<Self>,
+        req: NewDmRequest,
+        now_ms: u64,
+    ) -> Result<EnqueueOutcome, String> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.enqueue(req, now_ms))
+            .await
+            .map_err(|e| format!("dm_requests enqueue join failed: {e}"))?
+    }
+
+    /// Sweep expired rows and return pending requests matching optional filters
+    /// (newest first, bounded by `limit`).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list(
+        &self,
+        sender_agent_id: Option<&str>,
+        sender_user_id: Option<&str>,
+        limit: usize,
+        now_ms: u64,
+    ) -> Result<Vec<DmRequestEntry>, String> {
+        let clamped_limit = limit.min(MAX_TOTAL_REQUESTS);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let now_i64 = u64_to_i64(now_ms);
+        let _ = conn.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        );
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                        origin_authenticated, sender_pubkey, payload, content_type,
+                        received_at_ms, expires_at_ms, protocol_version
+                 FROM dm_requests
+                 WHERE (?1 IS NULL OR sender_agent_id = ?1)
+                   AND (?2 IS NULL OR sender_user_id = ?2)
+                 ORDER BY received_at_ms DESC, rowid DESC
+                 LIMIT ?3",
+            )
+            .map_err(|e| format!("prepare list dm_requests: {e}"))?;
+        let rows = stmt
+            .query_map(
+                params![
+                    sender_agent_id,
+                    sender_user_id,
+                    u64_to_i64(clamped_limit as u64)
+                ],
+                row_to_entry,
+            )
+            .map_err(|e| format!("query list dm_requests: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("decode dm_request row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Fetch one non-expired request by row `id`.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn get(&self, id: &str, now_ms: u64) -> Result<Option<DmRequestEntry>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let now_i64 = u64_to_i64(now_ms);
+        let _ = conn.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        );
+        conn.query_row(
+            "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                    origin_authenticated, sender_pubkey, payload, content_type,
+                    received_at_ms, expires_at_ms, protocol_version
+             FROM dm_requests WHERE id = ?1",
+            params![id],
+            row_to_entry,
+        )
+        .optional()
+        .map_err(|e| format!("get dm_request {id}: {e}"))
+    }
+
+    /// Fetch all non-expired requests from `sender_agent_id` in oldest-first
+    /// order (for `accept_all_from_sender`).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn list_for_sender_oldest_first(
+        &self,
+        sender_agent_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<DmRequestEntry>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let now_i64 = u64_to_i64(now_ms);
+        let _ = conn.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![now_i64],
+        );
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                        origin_authenticated, sender_pubkey, payload, content_type,
+                        received_at_ms, expires_at_ms, protocol_version
+                 FROM dm_requests
+                 WHERE sender_agent_id = ?1
+                 ORDER BY received_at_ms ASC, rowid ASC",
+            )
+            .map_err(|e| format!("prepare list_for_sender dm_requests: {e}"))?;
+        let rows = stmt
+            .query_map(params![sender_agent_id], row_to_entry)
+            .map_err(|e| format!("query list_for_sender dm_requests: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(|e| format!("decode dm_request row: {e}"))?);
+        }
+        Ok(out)
+    }
+
+    /// Delete one request by `id`, returning the removed row if present.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails.
+    pub fn delete_by_id(&self, id: &str) -> Result<Option<DmRequestEntry>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin delete dm_request tx: {e}"))?;
+        let existing = tx
+            .query_row(
+                "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                        origin_authenticated, sender_pubkey, payload, content_type,
+                        received_at_ms, expires_at_ms, protocol_version
+                 FROM dm_requests WHERE id = ?1",
+                params![id],
+                row_to_entry,
+            )
+            .optional()
+            .map_err(|e| format!("lookup delete dm_request {id}: {e}"))?;
+        if existing.is_some() {
+            tx.execute("DELETE FROM dm_requests WHERE id = ?1", params![id])
+                .map_err(|e| format!("delete dm_request {id}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit delete dm_request tx: {e}"))?;
+        Ok(existing)
+    }
+
+    /// Delete every pending request from `sender_agent_id` (used when blocking).
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete fails.
+    pub fn delete_for_sender(&self, sender_agent_id: &str) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM dm_requests WHERE sender_agent_id = ?1",
+            params![sender_agent_id],
+        )
+        .map_err(|e| format!("delete_for_sender dm_requests: {e}"))
+    }
+
+    /// Delete expired rows (`expires_at_ms <= now_ms`) and return the count removed.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite delete fails.
+    pub fn sweep_expired(&self, now_ms: u64) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        conn.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep_expired dm_requests: {e}"))
+    }
+
+    /// Count non-expired rows currently held.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite query fails.
+    pub fn count(&self, now_ms: u64) -> Result<usize, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dm_requests WHERE expires_at_ms > ?1",
+                params![u64_to_i64(now_ms)],
+                |row| row.get(0),
+            )
+            .map_err(|e| format!("count dm_requests: {e}"))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+}
+
+fn query_count<P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<usize, String> {
+    let count: i64 = conn
+        .query_row(sql, params, |row| row.get(0))
+        .map_err(|e| format!("count query failed: {e}"))?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<DmRequestEntry> {
+    let req_bytes: Vec<u8> = row.get(1)?;
+    let mut request_id = [0u8; 16];
+    let copy_len = req_bytes.len().min(16);
+    request_id[..copy_len].copy_from_slice(&req_bytes[..copy_len]);
+    let origin_int: i64 = row.get(5)?;
+    let received_i64: i64 = row.get(9)?;
+    let expires_i64: i64 = row.get(10)?;
+    let proto_i64: i64 = row.get(11)?;
+    Ok(DmRequestEntry {
+        id: row.get(0)?,
+        request_id,
+        sender_agent_id: row.get(2)?,
+        sender_machine_id: row.get(3)?,
+        sender_user_id: row.get(4)?,
+        origin_authenticated: origin_int != 0,
+        sender_pubkey: row.get(6)?,
+        payload: row.get(7)?,
+        content_type: row.get(8)?,
+        received_at_ms: u64::try_from(received_i64).unwrap_or(0),
+        expires_at_ms: u64::try_from(expires_i64).unwrap_or(0),
+        protocol_version: u16::try_from(proto_i64).unwrap_or(0),
+    })
+}
+
+fn u64_to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn random_request_row_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(sender_idx: u8, owner_idx: u8, req_idx: u32, now_ms: u64) -> NewDmRequest {
+        let mut request_id = [0u8; 16];
+        request_id[..4].copy_from_slice(&req_idx.to_be_bytes());
+        request_id[4] = sender_idx;
+        request_id[5] = owner_idx;
+        NewDmRequest {
+            request_id,
+            sender_agent_id: hex::encode([sender_idx; 32]),
+            sender_machine_id: hex::encode([sender_idx.wrapping_add(1); 32]),
+            sender_user_id: hex::encode([owner_idx; 32]),
+            origin_authenticated: true,
+            sender_pubkey: vec![0xAA; 32],
+            payload: format!("hello-{sender_idx}-{req_idx}").into_bytes(),
+            content_type: "text/plain".to_string(),
+            received_at_ms: now_ms,
+            protocol_version: 2,
+        }
+    }
+
+    #[test]
+    fn dedupes_by_sender_and_request_id() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let now = 1_700_000_000_000;
+        let first = store
+            .enqueue(sample_req(1, 10, 1, now), now)
+            .expect("enqueue 1");
+        let EnqueueOutcome::Inserted(id1) = first else {
+            panic!("expected Inserted, got {first:?}");
+        };
+        let second = store
+            .enqueue(sample_req(1, 10, 1, now + 500), now + 500)
+            .expect("enqueue dup");
+        assert_eq!(second, EnqueueOutcome::Duplicate(id1));
+        assert_eq!(store.count(now + 500).expect("count"), 1);
+    }
+
+    #[test]
+    fn per_sender_cap_drops_oldest_within_sender() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let base = 1_700_000_000_000;
+        for i in 0..(MAX_PER_SENDER_REQUESTS as u32 + 3) {
+            let outcome = store
+                .enqueue(
+                    sample_req(1, 10, i, base + u64::from(i)),
+                    base + u64::from(i),
+                )
+                .expect("enqueue");
+            assert!(matches!(outcome, EnqueueOutcome::Inserted(_)));
+        }
+        let rows = store
+            .list_for_sender_oldest_first(&hex::encode([1u8; 32]), base + 100)
+            .expect("list");
+        assert_eq!(rows.len(), MAX_PER_SENDER_REQUESTS);
+        assert_eq!(rows[0].payload, b"hello-1-3");
+        assert_eq!(
+            rows.last().expect("last").payload,
+            format!("hello-1-{}", MAX_PER_SENDER_REQUESTS + 2).into_bytes()
+        );
+    }
+
+    #[test]
+    fn per_owner_cap_drops_silently_without_evicting_other_senders() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let base = 1_700_000_000_000;
+        // 4 senders * 16 requests each = 64 (per-owner cap).
+        for sender in 1..=4u8 {
+            for i in 0..MAX_PER_SENDER_REQUESTS as u32 {
+                let ts = base + u64::from(sender) * 100 + u64::from(i);
+                let out = store
+                    .enqueue(sample_req(sender, 99, i, ts), ts)
+                    .expect("enq");
+                assert!(matches!(out, EnqueueOutcome::Inserted(_)));
+            }
+        }
+        assert_eq!(
+            store.count(base + 1000).expect("count"),
+            MAX_PER_OWNER_REQUESTS
+        );
+        // A 5th sender under the same owner hits the per-owner cap -> silent drop.
+        let overflow = store
+            .enqueue(sample_req(5, 99, 0, base + 2000), base + 2000)
+            .expect("overflow");
+        assert_eq!(overflow, EnqueueOutcome::DroppedAtCap);
+        assert_eq!(
+            store.count(base + 2000).expect("count"),
+            MAX_PER_OWNER_REQUESTS
+        );
+        // A sender under a DIFFERENT owner still fits.
+        let other_owner = store
+            .enqueue(sample_req(6, 100, 0, base + 2001), base + 2001)
+            .expect("other owner");
+        assert!(matches!(other_owner, EnqueueOutcome::Inserted(_)));
+    }
+
+    #[test]
+    fn global_cap_drops_silently_at_512() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let base = 1_700_000_000_000;
+        // 8 owners * 4 senders * 16 requests = 512.
+        for owner in 0..8u8 {
+            for s in 0..4u8 {
+                let sender = owner * 10 + s + 1;
+                for i in 0..MAX_PER_SENDER_REQUESTS as u32 {
+                    let ts = base + u64::from(sender) * 100 + u64::from(i);
+                    let out = store
+                        .enqueue(sample_req(sender, owner + 1, i, ts), ts)
+                        .expect("enq");
+                    assert!(matches!(out, EnqueueOutcome::Inserted(_)));
+                }
+            }
+        }
+        assert_eq!(
+            store.count(base + 50_000).expect("count"),
+            MAX_TOTAL_REQUESTS
+        );
+        let overflow = store
+            .enqueue(sample_req(250, 250, 0, base + 60_000), base + 60_000)
+            .expect("overflow");
+        assert_eq!(overflow, EnqueueOutcome::DroppedAtCap);
+        assert_eq!(
+            store.count(base + 60_000).expect("count"),
+            MAX_TOTAL_REQUESTS
+        );
+    }
+
+    #[test]
+    fn rejects_payload_over_64_kib_and_sweeps_7_day_ttl() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let now = 1_700_000_000_000;
+        let mut oversized = sample_req(1, 10, 1, now);
+        oversized.payload = vec![0x42; MAX_REQUEST_PAYLOAD_BYTES + 1];
+        assert_eq!(
+            store.enqueue(oversized, now).expect("oversized"),
+            EnqueueOutcome::PayloadTooLarge
+        );
+        assert_eq!(store.count(now).expect("count"), 0);
+
+        let inserted = store
+            .enqueue(sample_req(1, 10, 2, now), now)
+            .expect("valid");
+        assert!(matches!(inserted, EnqueueOutcome::Inserted(_)));
+        assert_eq!(
+            store.count(now + REQUEST_TTL_MS - 1).expect("before ttl"),
+            1
+        );
+        assert_eq!(store.sweep_expired(now + REQUEST_TTL_MS).expect("sweep"), 1);
+        assert_eq!(store.count(now + REQUEST_TTL_MS).expect("after ttl"), 0);
+    }
+
+    #[test]
+    fn dual_token_bucket_enforces_per_sender_global_and_lru_bounds() {
+        let limiter = DualTokenBucketLimiter::new(RateLimitConfig {
+            per_sender_per_sec: 1.0,
+            per_sender_burst: 2.0,
+            global_per_sec: 1.0,
+            global_burst: 3.0,
+            max_senders: 2,
+        });
+        let base = Instant::now();
+        let a = AgentId([1; 32]);
+        let b = AgentId([2; 32]);
+        let c = AgentId([3; 32]);
+
+        assert!(limiter.check_and_consume_at(a, base));
+        assert!(limiter.check_and_consume_at(a, base));
+        // Per-sender burst (2) exhausted; does not drain global's 3rd token.
+        assert!(!limiter.check_and_consume_at(a, base));
+        // Second sender consumes the 3rd global token.
+        assert!(limiter.check_and_consume_at(b, base));
+        // Global exhausted; second request from b is dropped.
+        assert!(!limiter.check_and_consume_at(b, base));
+        assert_eq!(limiter.tracked_senders_for_test(), 2);
+
+        // After 2 seconds, tokens refill and inserting a 3rd sender evicts LRU (a).
+        let later = base + std::time::Duration::from_secs(2);
+        assert!(limiter.check_and_consume_at(c, later));
+        assert_eq!(limiter.tracked_senders_for_test(), 2);
+    }
+}

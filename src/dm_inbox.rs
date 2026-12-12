@@ -19,6 +19,7 @@ use crate::trust::{TrustContext, TrustDecision, TrustEvaluator};
 use async_trait::async_trait;
 use bytes::Bytes;
 use saorsa_gossip_types::TopicId;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -2396,6 +2397,154 @@ pub(crate) async fn authenticated_machine_binding_for_testing(
     authenticated_machine_binding(bindings, agent_id).await
 }
 
+/// Wire `DmAckOutcome::RejectedByPolicy { reason }` string when a verified
+/// non-trusted sender's DM was durably queued in `dm_requests.db` (#2470).
+pub const DM_ACK_REASON_QUEUED_PENDING_APPROVAL: &str = "queued_pending_approval";
+/// Wire `DmAckOutcome::RejectedByPolicy { reason }` string when a non-trusted
+/// sender lacks a verified owner certificate (or exceeds the 64 KiB queue
+/// payload limit) and is refused (#2470).
+pub const DM_ACK_REASON_REJECT_UNVERIFIED_SENDER: &str = "reject_unverified_sender";
+
+/// Fixed const list of internal non-typed binary payload prefixes that skip
+/// the requests-queue / refuse gate in Slice 1 (`src/server/mod.rs:2559-2736`,
+/// `src/voice/signaling.rs`). Never exempt on `DmPayloadClass::Ephemeral` alone.
+const INTERNAL_PLUMBING_BINARY_PREFIXES: &[&[u8]] = &[
+    crate::history::classify::VOICE_SIGNALING_DM_PREFIX,
+    crate::groups::eviction::EVICTION_HANDOFF_PREFIX,
+    crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_PREFIX,
+    crate::groups::crypto_exclusion::CRYPTO_EXCLUSION_V2_PREFIX,
+    crate::groups::recovery::GROUP_RECOVERY_PREFIX,
+    crate::groups::cert_rebind::CERTIFICATE_REBIND_PREFIX,
+    crate::groups::owner_recovery::OWNER_RECOVERY_PREFIX,
+    crate::groups::owner_recovery::OWNER_RECOVERY_V2_PREFIX,
+    crate::groups::key_republish::KEY_REPUBLISH_PREFIX,
+];
+
+/// Fixed const list of JSON `"type"` tags for internal non-typed plumbing
+/// listeners (`welcome_blob`, `join_result`, `control_blob`, `files`).
+const INTERNAL_PLUMBING_TYPE_TAGS: &[&str] = &[
+    // welcome_blob + join_result
+    "fetch_request",
+    "offer",
+    "chunk",
+    "chunk_ack",
+    "complete",
+    "result",
+    "refused",
+    "pending",
+    "base_roster_fetch",
+    "base_roster",
+    "base_roster_chunk",
+    "base_roster_unavailable",
+    "open_join_request",
+    // control_blob
+    "control_blob_ref",
+    "control_blob_fetch",
+    "control_blob_chunk",
+    "control_blob_release",
+    // files
+    "file-offer",
+    "file-chunk",
+    "file-complete",
+    "file-accept",
+    "file-reject",
+    "file-chunk-ack",
+    "file-control-ack",
+];
+
+/// Fixed const list of JSON `"message_type"` tags for internal non-typed
+/// plumbing listeners (`treekem_catchup`, legacy `public_group_bootstrap`).
+const INTERNAL_PLUMBING_MESSAGE_TYPES: &[&str] = &[
+    "treekem_catchup_request",
+    "treekem_catchup_response",
+    "treekem_catchup_refusal",
+    "public_group_bootstrap",
+];
+
+/// Fixed const list of JSON `"event"` tags for `NamedGroupMetadataEvent`
+/// consumed by `run_direct_metadata_listener`.
+const INTERNAL_PLUMBING_METADATA_EVENTS: &[&str] = &[
+    "member_added",
+    "member_removed",
+    "group_deleted",
+    "policy_updated",
+    "member_role_updated",
+    "member_banned",
+    "member_unbanned",
+    "join_request_created",
+    "join_request_approved",
+    "join_request_rejected",
+    "join_request_cancelled",
+    "group_card_published",
+    "group_metadata_updated",
+    "member_joined",
+    "secure_share_delivered",
+];
+
+/// Fixed const list of JSON `"schema"` tags for inbound problem reports.
+const INTERNAL_PLUMBING_REPORT_SCHEMAS: &[&str] = &["x0x-report-bundle"];
+
+#[derive(serde::Deserialize)]
+struct InternalPlumbingJsonProbe<'a> {
+    #[serde(rename = "type", borrow)]
+    type_tag: Option<&'a str>,
+    #[serde(borrow)]
+    message_type: Option<&'a str>,
+    #[serde(borrow)]
+    event: Option<&'a str>,
+    #[serde(borrow)]
+    schema: Option<&'a str>,
+}
+
+/// Whether `payload` matches the fixed const list of internal non-typed
+/// protocol plumbing frames (`welcome_blob`, `control_blob`, `treekem_catchup`,
+/// `join_result`, `direct_metadata`, `public_group_bootstrap`, `files`,
+/// `calls`, `voice`, `report`).
+///
+/// Keyed strictly on the fixed const prefix/tag tables above — never on
+/// `DmPayloadClass::Ephemeral` alone, so plain text/binary/JSON stranger DMs
+/// can never bypass the requests-queue / refuse gate.
+#[must_use]
+pub fn is_internal_plumbing_payload(payload: &[u8]) -> bool {
+    if INTERNAL_PLUMBING_BINARY_PREFIXES
+        .iter()
+        .any(|prefix| payload.starts_with(prefix))
+    {
+        return true;
+    }
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    let Ok(probe) = serde_json::from_slice::<InternalPlumbingJsonProbe<'_>>(payload) else {
+        return false;
+    };
+    if probe
+        .type_tag
+        .is_some_and(|tag| INTERNAL_PLUMBING_TYPE_TAGS.contains(&tag))
+    {
+        return true;
+    }
+    if probe
+        .message_type
+        .is_some_and(|mt| INTERNAL_PLUMBING_MESSAGE_TYPES.contains(&mt))
+    {
+        return true;
+    }
+    if probe
+        .event
+        .is_some_and(|ev| INTERNAL_PLUMBING_METADATA_EVENTS.contains(&ev))
+    {
+        return true;
+    }
+    if probe
+        .schema
+        .is_some_and(|s| INTERNAL_PLUMBING_REPORT_SCHEMAS.contains(&s))
+    {
+        return true;
+    }
+    false
+}
+
 #[derive(Clone, Default)]
 pub struct DmInboxConfig {
     /// If true, trust-policy rejections do NOT emit an ACK.
@@ -2405,6 +2554,16 @@ pub struct DmInboxConfig {
     /// ADR-0070 §2 DM-acceptance input: a sender holding a current `Dm`
     /// ShareGrant for this agent is promoted to `Accept`. `None` ⇒ no grants.
     pub share_grant_gate: Option<crate::share_grant::ShareGrantDmGate>,
+    /// Owner-trust evaluator for same-owner admission (`with_owner_trust`) and
+    /// verified-owner-certificate lookups for the requests queue (#2470).
+    pub owner_trust: Option<crate::owner_trust::OwnerTrust>,
+    /// Identity discovery cache paired with `owner_trust`.
+    pub discovery_cache: Option<Arc<RwLock<HashMap<AgentId, crate::DiscoveredAgent>>>>,
+    /// Local SQLite requests queue for verified non-trusted senders (#2470).
+    pub dm_requests: Option<Arc<crate::dm_requests::DmRequestsStore>>,
+    /// Pre-decrypt stranger rate limiter (shared with raw-QUIC when mounted on
+    /// `Agent`). Defaults to production token-bucket bounds when `None`.
+    pub stranger_rate_limiter: Option<Arc<crate::dm_requests::DualTokenBucketLimiter>>,
 }
 
 impl std::fmt::Debug for DmInboxConfig {
@@ -2413,6 +2572,13 @@ impl std::fmt::Debug for DmInboxConfig {
             .field("silent_reject", &self.silent_reject)
             .field("typed_payload_routes", &self.typed_payload_routes.len())
             .field("share_grant_gate", &self.share_grant_gate.is_some())
+            .field("owner_trust", &self.owner_trust.is_some())
+            .field("discovery_cache", &self.discovery_cache.is_some())
+            .field("dm_requests", &self.dm_requests.is_some())
+            .field(
+                "stranger_rate_limiter",
+                &self.stranger_rate_limiter.is_some(),
+            )
             .finish()
     }
 }
@@ -2422,6 +2588,36 @@ impl DmInboxConfig {
     #[must_use]
     pub fn with_share_grant_gate(mut self, gate: crate::share_grant::ShareGrantDmGate) -> Self {
         self.share_grant_gate = Some(gate);
+        self
+    }
+
+    /// Install owner-trust and discovery cache for same-owner admission and
+    /// verified-owner-certificate queueing (#2470).
+    #[must_use]
+    pub fn with_owner_trust(
+        mut self,
+        owner_trust: crate::owner_trust::OwnerTrust,
+        discovery_cache: Arc<RwLock<HashMap<AgentId, crate::DiscoveredAgent>>>,
+    ) -> Self {
+        self.owner_trust = Some(owner_trust);
+        self.discovery_cache = Some(discovery_cache);
+        self
+    }
+
+    /// Install the local `dm_requests.db` store for verified non-trusted DMs (#2470).
+    #[must_use]
+    pub fn with_dm_requests(mut self, store: Arc<crate::dm_requests::DmRequestsStore>) -> Self {
+        self.dm_requests = Some(store);
+        self
+    }
+
+    /// Install the pre-decrypt stranger rate limiter (#2470).
+    #[must_use]
+    pub fn with_stranger_rate_limiter(
+        mut self,
+        limiter: Arc<crate::dm_requests::DualTokenBucketLimiter>,
+    ) -> Self {
+        self.stranger_rate_limiter = Some(limiter);
         self
     }
 
@@ -2765,6 +2961,12 @@ impl DmInboxService {
             silent_reject: config.silent_reject,
             typed_payload_routes: config.typed_payload_routes,
             share_grant_gate: config.share_grant_gate,
+            owner_trust: config.owner_trust,
+            discovery_cache: config.discovery_cache,
+            dm_requests: config.dm_requests,
+            stranger_rate_limiter: config.stranger_rate_limiter.unwrap_or_else(|| {
+                Arc::new(crate::dm_requests::DualTokenBucketLimiter::stranger_dm_default())
+            }),
             revocation_set,
             move_state,
             authenticated_machine_bindings,
@@ -2776,6 +2978,8 @@ impl DmInboxService {
             unattested_overflow_warn: std::sync::Arc::new(std::sync::Mutex::new(
                 UnattestedWarnLog::default(),
             )),
+            #[cfg(test)]
+            decrypt_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
 
         let mut handles = vec![spawn_subscription_loop(
@@ -3311,6 +3515,15 @@ pub(crate) struct InboxPipeline {
     typed_payload_routes: Vec<DmTypedPayloadRoute>,
     /// ADR-0070 §2 share-grant DM-acceptance gate (`None` ⇒ no grants).
     share_grant_gate: Option<crate::share_grant::ShareGrantDmGate>,
+    /// Owner-trust evaluator for same-owner admission (`with_owner_trust`) and
+    /// verified-owner-certificate lookups for the requests queue (#2470).
+    owner_trust: Option<crate::owner_trust::OwnerTrust>,
+    /// Identity discovery cache paired with `owner_trust`.
+    discovery_cache: Option<Arc<RwLock<HashMap<AgentId, crate::DiscoveredAgent>>>>,
+    /// Local SQLite requests queue for verified non-trusted senders (#2470).
+    dm_requests: Option<Arc<crate::dm_requests::DmRequestsStore>>,
+    /// Pre-decrypt stranger rate limiter (per-sender + global token buckets).
+    stranger_rate_limiter: Arc<crate::dm_requests::DualTokenBucketLimiter>,
     /// Shared revocation set for enforcement point 3.
     revocation_set: Arc<RwLock<RevocationSet>>,
     /// ADR-0043 derived move state — the B/P pairing gate reads the
@@ -3327,6 +3540,10 @@ pub(crate) struct InboxPipeline {
     unattested_revocation_warn: std::sync::Arc<std::sync::Mutex<UnattestedWarnLog>>,
     /// Per-sender rate limit for unattested overflow warnings.
     unattested_overflow_warn: std::sync::Arc<std::sync::Mutex<UnattestedWarnLog>>,
+    /// Test seam: counts KEM decapsulation attempts so Phase A drop tests can
+    /// prove zero decrypts for revoked/blocked/pin-mismatched/rate-limited frames.
+    #[cfg(test)]
+    decrypt_attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl InboxPipeline {
@@ -3470,6 +3687,14 @@ fn inbound_dm_history_record(
 /// Returned rather than inferred from side effects so the commit-before-ACK
 /// ordering is directly assertable: "no ACK when the commit fails" is the
 /// central promise of ADR 0030 §1 and must not be tested by proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NonAcceptedGateOutcome {
+    Queued { acked: bool },
+    Refused { acked: bool },
+    DroppedAtCap,
+    WriteFailed,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DurableAckDecision {
     /// An ACK was emitted with these semantics. `accepted` distinguishes a
@@ -3784,15 +4009,19 @@ impl InboxPipeline {
                 } else {
                     envelope.protocol_version
                 };
-                let _ = self
-                    .publish_ack_for_protocol(
-                        AgentId(envelope.sender_agent_id),
-                        envelope.request_id,
-                        outcome,
-                        ack_protocol,
-                        ack_legacy_bus,
-                    )
-                    .await;
+                let suppress_policy_ack =
+                    self.silent_reject && matches!(outcome, DmAckOutcome::RejectedByPolicy { .. });
+                if !suppress_policy_ack {
+                    let _ = self
+                        .publish_ack_for_protocol(
+                            AgentId(envelope.sender_agent_id),
+                            envelope.request_id,
+                            outcome,
+                            ack_protocol,
+                            ack_legacy_bus,
+                        )
+                        .await;
+                }
             }
             return;
         }
@@ -4130,6 +4359,235 @@ impl InboxPipeline {
         .await;
     }
 
+    /// Phase A cheap pre-decrypt exemption check: `Trusted` / pinned-match OR
+    /// cached same-owner (`discovery_cache` + enrolled device, no blocking
+    /// evidence scan, no async grant scan — grant holders spend a rate token
+    /// pre-decrypt and still `Accept` post-decrypt).
+    async fn is_pre_decrypt_rate_limit_exempt(
+        &self,
+        base_decision: TrustDecision,
+        sender_agent_id: &AgentId,
+        sender_machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> bool {
+        if base_decision == TrustDecision::Accept {
+            return true;
+        }
+        if let (Some(owner_trust), Some(discovery_cache)) =
+            (&self.owner_trust, &self.discovery_cache)
+        {
+            return owner_trust
+                .is_cached_same_owner(
+                    discovery_cache,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                    origin_authenticated,
+                )
+                .await;
+        }
+        false
+    }
+
+    /// Phase B post-decrypt trust evaluation: same-owner (`with_owner_trust`),
+    /// `Trusted` / pinned-match, or current issued `Dm` `ShareGrant`.
+    /// `Known` (`AcceptWithFlag`) and group co-members do NOT become `Accept`.
+    async fn evaluate_post_decrypt_trust(
+        &self,
+        sender_agent_id: &AgentId,
+        sender_machine_id: &MachineId,
+        origin_authenticated: bool,
+    ) -> TrustDecision {
+        let mut decision = if let (Some(owner_trust), Some(discovery_cache)) =
+            (&self.owner_trust, &self.discovery_cache)
+        {
+            owner_trust
+                .evaluate_pair_with_origin(
+                    &self.contacts,
+                    discovery_cache,
+                    &self.revocation_set,
+                    sender_agent_id,
+                    sender_machine_id,
+                    origin_authenticated,
+                )
+                .await
+                .decision
+        } else {
+            let store = self.contacts.read().await;
+            TrustEvaluator::new(&store).evaluate(&TrustContext {
+                agent_id: sender_agent_id,
+                machine_id: sender_machine_id,
+            })
+        };
+        if matches!(
+            decision,
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+        ) {
+            return decision;
+        }
+        if matches!(
+            decision,
+            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
+        ) {
+            if let Some(gate) = &self.share_grant_gate {
+                if gate
+                    .dm_allowed(
+                        &self.contacts,
+                        &self.revocation_set,
+                        sender_agent_id,
+                        sender_machine_id,
+                    )
+                    .await
+                {
+                    decision = TrustDecision::Accept;
+                }
+            }
+        }
+        decision
+    }
+
+    async fn verified_sender_owner(
+        &self,
+        sender_agent_id: &AgentId,
+        sender_machine_id: &MachineId,
+    ) -> Option<crate::identity::UserId> {
+        let (owner_trust, discovery_cache) =
+            (self.owner_trust.as_ref()?, self.discovery_cache.as_ref()?);
+        owner_trust
+            .verified_sender_owner(
+                discovery_cache,
+                &self.revocation_set,
+                sender_agent_id,
+                sender_machine_id,
+            )
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn gate_non_accepted_dm(
+        &self,
+        envelope: &DmEnvelope,
+        application_payload: &[u8],
+        sender_machine_id: MachineId,
+        origin_authenticated: bool,
+        sender_pubkey: &[u8],
+        rejected_typed_prefix: bool,
+        ack_legacy_bus: bool,
+    ) -> NonAcceptedGateOutcome {
+        let sender_agent_id = AgentId(envelope.sender_agent_id);
+        let dedupe = envelope.dedupe_key();
+        let protocol_version = envelope.protocol_version;
+
+        if let (Some(sender_user_id), Some(requests)) = (
+            self.verified_sender_owner(&sender_agent_id, &sender_machine_id)
+                .await,
+            self.dm_requests.as_ref(),
+        ) {
+            // Payloads > 64 KiB fall through to refuse (`reject_unverified_sender`,
+            // documented per Fable Finding 8 to keep the wire reason set to the
+            // two signed reasons only).
+            if application_payload.len() <= crate::dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                let content_type = match if rejected_typed_prefix {
+                    crate::history::classify::classify_ordinary_dm_payload(application_payload)
+                } else {
+                    crate::history::classify::classify_dm_payload(application_payload)
+                } {
+                    crate::history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
+                    crate::history::classify::DmPayloadClass::Ephemeral => {
+                        "application/octet-stream".to_string()
+                    }
+                };
+                let now_ms = now_unix_ms();
+                let new_req = crate::dm_requests::NewDmRequest {
+                    request_id: envelope.request_id,
+                    sender_agent_id: hex::encode(sender_agent_id.as_bytes()),
+                    sender_machine_id: hex::encode(sender_machine_id.as_bytes()),
+                    sender_user_id: hex::encode(sender_user_id.as_bytes()),
+                    origin_authenticated,
+                    sender_pubkey: sender_pubkey.to_vec(),
+                    payload: application_payload.to_vec(),
+                    content_type,
+                    received_at_ms: now_ms,
+                    protocol_version,
+                };
+                match requests.enqueue_async(new_req, now_ms).await {
+                    Ok(
+                        crate::dm_requests::EnqueueOutcome::Inserted(_)
+                        | crate::dm_requests::EnqueueOutcome::Duplicate(_),
+                    ) => {
+                        self.dm.record_incoming_queued_request();
+                        let outcome = DmAckOutcome::RejectedByPolicy {
+                            reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+                        };
+                        // Insert dedupe entry and emit ACK ONLY AFTER `dm_requests.db`
+                        // committed (ADR-0030 durability honesty / Fable Finding 2).
+                        self.cache
+                            .insert_for_protocol(dedupe, outcome.clone(), protocol_version);
+                        if !self.silent_reject {
+                            let _ = self
+                                .publish_ack_for_protocol(
+                                    sender_agent_id,
+                                    envelope.request_id,
+                                    outcome,
+                                    protocol_version,
+                                    ack_legacy_bus,
+                                )
+                                .await;
+                        }
+                        return NonAcceptedGateOutcome::Queued {
+                            acked: !self.silent_reject,
+                        };
+                    }
+                    Ok(crate::dm_requests::EnqueueOutcome::DroppedAtCap) => {
+                        self.dm.record_incoming_queue_dropped_cap();
+                        tracing::debug!(
+                            target: "dm.trace",
+                            stage = "inbound_request_dropped_at_cap",
+                            request_id = %hex::encode(envelope.request_id),
+                            sender = %crate::logging::LogAgentId::from(&sender_agent_id),
+                            "dm_requests queue at per-owner or global cap; dropped silently"
+                        );
+                        return NonAcceptedGateOutcome::DroppedAtCap;
+                    }
+                    Ok(crate::dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "dm.trace",
+                            stage = "inbound_request_write_failed",
+                            request_id = %hex::encode(envelope.request_id),
+                            sender = %crate::logging::LogAgentId::from(&sender_agent_id),
+                            error = %err,
+                            "dm_requests.db write failed; withholding ACK without dedupe insert"
+                        );
+                        return NonAcceptedGateOutcome::WriteFailed;
+                    }
+                }
+            }
+        }
+
+        // Ownerless, unverified, expired/forged cert, or >64 KiB payload: refuse.
+        self.dm.record_incoming_trust_rejected(sender_agent_id);
+        let outcome = DmAckOutcome::RejectedByPolicy {
+            reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+        };
+        self.cache
+            .insert_for_protocol(dedupe, outcome.clone(), protocol_version);
+        if !self.silent_reject {
+            let _ = self
+                .publish_ack_for_protocol(
+                    sender_agent_id,
+                    envelope.request_id,
+                    outcome,
+                    protocol_version,
+                    ack_legacy_bus,
+                )
+                .await;
+        }
+        NonAcceptedGateOutcome::Refused {
+            acked: !self.silent_reject,
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn handle_payload_with_wire_len(
         &self,
@@ -4144,22 +4602,22 @@ impl InboxPipeline {
         let origin_authenticated = origin.authenticated();
         let sender_agent_id = AgentId(envelope.sender_agent_id);
         let admitted_at = envelope.created_at_unix_ms / 1000;
-        let mut decision = {
+
+        // Phase A — Pre-decrypt contact-store explicit denials.
+        let base_decision = {
             let store = self.contacts.read().await;
             TrustEvaluator::new(&store).evaluate(&TrustContext {
                 agent_id: &sender_agent_id,
                 machine_id: &sender_machine_id,
             })
         };
-        // Explicit denials win before the binding moves and before a
-        // ShareGrant can promote the decision (ADR-0070 §2).
         if matches!(
-            decision,
+            base_decision,
             TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
         ) {
             self.dm.record_incoming_trust_rejected(sender_agent_id);
             let outcome = DmAckOutcome::RejectedByPolicy {
-                reason: decision.to_string(),
+                reason: base_decision.to_string(),
             };
             self.cache.insert_for_protocol(
                 envelope.dedupe_key(),
@@ -4167,11 +4625,6 @@ impl InboxPipeline {
                 envelope.protocol_version,
             );
             if !self.silent_reject {
-                // A refusal makes no durability claim, so it is stamped
-                // with the requested version rather than downgraded to v1:
-                // a strict v2 sender must learn it was rejected instead of
-                // waiting out its ACK budget on a receipt it would ignore
-                // (ADR 0030 drivers — no black hole, bounded latency).
                 let _ = self
                     .publish_ack_for_protocol(
                         sender_agent_id,
@@ -4185,41 +4638,35 @@ impl InboxPipeline {
             return;
         }
 
-        if matches!(origin, PayloadOrigin::FreshAttestation) {
-            self.refresh_admitted_origin(sender_agent_id, sender_machine_id, admitted_at)
-                .await;
+        // Phase A — Pre-decrypt stranger rate limit (bounds KEM decapsulation CPU).
+        // Exempt only Trusted/pinned/cached-same-owner; grant holders spend a token.
+        let rate_exempt = self
+            .is_pre_decrypt_rate_limit_exempt(
+                base_decision,
+                &sender_agent_id,
+                &sender_machine_id,
+                origin_authenticated,
+            )
+            .await;
+        if !rate_exempt
+            && !self
+                .stranger_rate_limiter
+                .check_and_consume(sender_agent_id)
+        {
+            self.dm.record_incoming_stranger_rate_limited();
+            tracing::debug!(
+                target: "dm.trace",
+                stage = "inbound_stranger_rate_limited",
+                request_id = %hex::encode(envelope.request_id),
+                sender = %crate::logging::LogAgentId::from(&sender_agent_id),
+                "stranger DM silently dropped pre-decrypt by rate limiter"
+            );
+            return;
         }
 
-        // ADR-0070 §2: a current `Dm` ShareGrant promotes Unknown or
-        // AcceptWithFlag to Accept. The grant reads the retained binding,
-        // which now names this DM's verified origin.
-        if matches!(
-            decision,
-            TrustDecision::Unknown | TrustDecision::AcceptWithFlag
-        ) {
-            if let Some(gate) = &self.share_grant_gate {
-                if gate
-                    .dm_allowed(
-                        &self.contacts,
-                        &self.revocation_set,
-                        &sender_agent_id,
-                        &sender_machine_id,
-                    )
-                    .await
-                {
-                    decision = TrustDecision::Accept;
-                }
-            }
-        }
-
-        tracing::info!(
-            target: "dm.trace",
-            stage = "inbound_trust_evaluated",
-            request_id = %hex::encode(envelope.request_id),
-            sender = %hex::encode(sender_agent_id.as_bytes()),
-            decision = %decision,
-        );
-
+        #[cfg(test)]
+        self.decrypt_attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let aad = envelope.aead_aad();
         let plaintext = match decrypt_payload(&self.kem_keypair, &payload, &aad) {
             Ok(p) => p,
@@ -4238,12 +4685,53 @@ impl InboxPipeline {
                 .record_dm_bus_local_received(kind, u64::try_from(wire_len).unwrap_or(u64::MAX));
         }
         if matches!(origin, PayloadOrigin::FreshAttestation) {
+            self.refresh_admitted_origin(sender_agent_id, sender_machine_id, admitted_at)
+                .await;
             self.remember_resolved_origin(sender_agent_id, sender_machine_id)
                 .await;
         } else if matches!(origin, PayloadOrigin::Retained) {
             self.remember_admitted_origin(sender_agent_id, sender_machine_id)
                 .await;
         }
+
+        // Phase B — Post-decrypt allowlist evaluation (with_owner_trust + Trusted + Dm ShareGrant).
+        let decision = self
+            .evaluate_post_decrypt_trust(&sender_agent_id, &sender_machine_id, origin_authenticated)
+            .await;
+        if matches!(
+            decision,
+            TrustDecision::RejectBlocked | TrustDecision::RejectMachineMismatch
+        ) {
+            self.dm.record_incoming_trust_rejected(sender_agent_id);
+            let outcome = DmAckOutcome::RejectedByPolicy {
+                reason: decision.to_string(),
+            };
+            self.cache.insert_for_protocol(
+                envelope.dedupe_key(),
+                outcome.clone(),
+                envelope.protocol_version,
+            );
+            if !self.silent_reject {
+                let _ = self
+                    .publish_ack_for_protocol(
+                        sender_agent_id,
+                        envelope.request_id,
+                        outcome,
+                        envelope.protocol_version,
+                        ack_legacy_bus,
+                    )
+                    .await;
+            }
+            return;
+        }
+
+        tracing::info!(
+            target: "dm.trace",
+            stage = "inbound_trust_evaluated",
+            request_id = %hex::encode(envelope.request_id),
+            sender = %hex::encode(sender_agent_id.as_bytes()),
+            decision = %decision,
+        );
 
         // ADR 0030 §1/§2: a v2 envelope is answered by the durable path or not
         // at all. There is no silent v1 downgrade of a v2 request — if durable
@@ -4376,6 +4864,48 @@ impl InboxPipeline {
         } else {
             None
         };
+
+        // Phase B (v1): typed routes were matched above for every non-blocked
+        // sender. For non-typed v1 payloads, enforce allowlist + internal
+        // plumbing prefix exemption BEFORE claiming an `Accepted` dedupe slot.
+        if typed_permit.is_none()
+            && decision != TrustDecision::Accept
+            && !is_internal_plumbing_payload(&plaintext.payload)
+        {
+            let dedupe = envelope.dedupe_key();
+            let _lock_guard = match self.cache.delivery_lock(dedupe) {
+                Some(lock) => Some(lock.lock_owned().await),
+                None => None,
+            };
+            if let Some(cached) = self.cache.lookup(&dedupe) {
+                let suppress_policy_ack = self.silent_reject
+                    && matches!(cached.outcome, DmAckOutcome::RejectedByPolicy { .. });
+                if !suppress_policy_ack {
+                    let _ = self
+                        .publish_ack_for_protocol(
+                            sender_agent_id,
+                            envelope.request_id,
+                            cached.outcome,
+                            envelope.protocol_version,
+                            ack_legacy_bus,
+                        )
+                        .await;
+                }
+                return;
+            }
+            let _ = self
+                .gate_non_accepted_dm(
+                    &envelope,
+                    &plaintext.payload,
+                    sender_machine_id,
+                    origin_authenticated,
+                    &sender_pubkey,
+                    typed_route_outcome == TypedRouteOutcome::RejectedPrefix,
+                    ack_legacy_bus,
+                )
+                .await;
+            return;
+        }
 
         // Atomic dedupe claim BEFORE delivery. The same envelope can arrive
         // twice — once on the primary per-recipient inbox and once on the
@@ -4611,18 +5141,26 @@ impl InboxPipeline {
             } else {
                 envelope.protocol_version
             };
-            let _ = self
-                .publish_ack_for_protocol(
-                    sender_agent_id,
-                    request_id,
-                    outcome,
-                    ack_protocol,
-                    ack_legacy_bus,
-                )
-                .await;
-            return DurableAckDecision::Acked {
-                protocol_version: ack_protocol,
-                accepted: accepted_replay,
+            let suppress_policy_ack =
+                self.silent_reject && matches!(outcome, DmAckOutcome::RejectedByPolicy { .. });
+            if !suppress_policy_ack {
+                let _ = self
+                    .publish_ack_for_protocol(
+                        sender_agent_id,
+                        request_id,
+                        outcome,
+                        ack_protocol,
+                        ack_legacy_bus,
+                    )
+                    .await;
+            }
+            return if suppress_policy_ack {
+                DurableAckDecision::Withheld("silent_reject")
+            } else {
+                DurableAckDecision::Acked {
+                    protocol_version: ack_protocol,
+                    accepted: accepted_replay,
+                }
             };
         }
 
@@ -4679,6 +5217,45 @@ impl InboxPipeline {
             return DurableAckDecision::Acked {
                 protocol_version: envelope.protocol_version,
                 accepted: true,
+            };
+        }
+
+        // 3b. Phase B allowlist gate for non-typed v2 DMs (#2470).
+        //     Only Accept (same-owner, Trusted/pinned, or current issued Dm
+        //     ShareGrant) and fixed-prefix internal plumbing frames proceed to
+        //     history.db and DirectMessaging fan-out.
+        if decision != TrustDecision::Accept && !is_internal_plumbing_payload(&application_payload)
+        {
+            let rejected_typed_prefix =
+                Self::matching_typed_route(&self.typed_payload_routes, &application_payload).1
+                    == TypedRouteOutcome::RejectedPrefix;
+            return match self
+                .gate_non_accepted_dm(
+                    &envelope,
+                    &application_payload,
+                    sender_machine_id,
+                    origin_authenticated,
+                    &sender_pubkey,
+                    rejected_typed_prefix,
+                    ack_legacy_bus,
+                )
+                .await
+            {
+                NonAcceptedGateOutcome::Queued { acked: true }
+                | NonAcceptedGateOutcome::Refused { acked: true } => DurableAckDecision::Acked {
+                    protocol_version: envelope.protocol_version,
+                    accepted: false,
+                },
+                NonAcceptedGateOutcome::Queued { acked: false }
+                | NonAcceptedGateOutcome::Refused { acked: false } => {
+                    DurableAckDecision::Withheld("silent_reject")
+                }
+                NonAcceptedGateOutcome::DroppedAtCap => {
+                    DurableAckDecision::Withheld("requests_queue_at_cap")
+                }
+                NonAcceptedGateOutcome::WriteFailed => {
+                    DurableAckDecision::Withheld("requests_queue_write_failed")
+                }
             };
         }
 
@@ -5598,6 +6175,12 @@ pub(crate) mod tests {
             silent_reject: true,
             typed_payload_routes: Vec::new(),
             share_grant_gate: None,
+            owner_trust: None,
+            discovery_cache: None,
+            dm_requests: None,
+            stranger_rate_limiter: Arc::new(
+                crate::dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
+            ),
             revocation_set: Arc::new(RwLock::new(revocation_set)),
             move_state: Arc::new(RwLock::new(crate::key_move::MoveState::new())),
             authenticated_machine_bindings,
@@ -5609,6 +6192,8 @@ pub(crate) mod tests {
             unattested_overflow_warn: std::sync::Arc::new(std::sync::Mutex::new(
                 UnattestedWarnLog::default(),
             )),
+            #[cfg(test)]
+            decrypt_attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         };
 
         InboxHarness {
@@ -12922,5 +13507,771 @@ pub(crate) mod tests {
             snap.local_received["text"],
             crate::direct::DmBusKindCount { msgs: 0, bytes: 0 }
         );
+    }
+
+    // ─── Issue #2470 Slice 1 behaviour tests ─────────────────────────────
+
+    fn make_discovered_agent(
+        agent: &AgentKeypair,
+        machine_id: MachineId,
+        cert: Option<crate::identity::AgentCertificate>,
+    ) -> crate::DiscoveredAgent {
+        crate::DiscoveredAgent {
+            agent_id: agent.agent_id(),
+            machine_id,
+            user_id: cert.as_ref().and_then(|c| c.user_id().ok()),
+            addresses: Vec::new(),
+            announced_at: now_unix_ms() / 1000,
+            last_seen: now_unix_ms() / 1000,
+            machine_public_key: Vec::new(),
+            agent_public_key: agent.public_key().0.to_vec(),
+            nat_type: None,
+            can_receive_direct: None,
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: cert.as_ref().and_then(|c| c.not_after()),
+            cert_digest: None,
+            agent_certificate: cert,
+            self_name: None,
+        }
+    }
+
+    async fn setup_2470_harness(
+        local_owner: &crate::identity::UserKeypair,
+        sender: &AgentKeypair,
+        sender_machine: &MachineKeypair,
+        trust_level: Option<TrustLevel>,
+        enable_history: bool,
+    ) -> (
+        InboxHarness,
+        Arc<RwLock<HashMap<AgentId, crate::DiscoveredAgent>>>,
+        Arc<crate::owner_sync::OwnerSyncStore>,
+        Arc<crate::dm_requests::DmRequestsStore>,
+        Option<crate::history::HistoryService>,
+    ) {
+        let mut harness = make_inbox_harness(sender, Some(sender_machine.machine_id()), None).await;
+        // Override default make_inbox_harness trust + silent_reject so tests
+        // observe actual ACKs and exact trust posture.
+        harness.pipeline.silent_reject = false;
+        {
+            let mut contacts = harness.pipeline.contacts.write().await;
+            contacts.remove(&sender.agent_id());
+            if let Some(level) = trust_level {
+                contacts.set_trust(&sender.agent_id(), level);
+            }
+        }
+        let discovery_cache = Arc::new(RwLock::new(HashMap::new()));
+        let owner_trust = crate::owner_trust::OwnerTrust::new(
+            Some(local_owner.user_id()),
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        );
+        let devices = Arc::new(
+            crate::owner_sync::OwnerSyncStore::load(harness._tempdir.path())
+                .await
+                .expect("owner sync store"),
+        );
+        owner_trust.install_device_store(Arc::clone(&devices));
+        let dm_requests = Arc::new(
+            crate::dm_requests::DmRequestsStore::open_in_memory().expect("dm_requests store"),
+        );
+        harness.pipeline.owner_trust = Some(owner_trust.clone());
+        harness.pipeline.discovery_cache = Some(Arc::clone(&discovery_cache));
+        harness.pipeline.dm_requests = Some(Arc::clone(&dm_requests));
+        harness.pipeline.share_grant_gate = Some(crate::share_grant::ShareGrantDmGate::new(
+            owner_trust,
+            Arc::clone(&discovery_cache),
+        ));
+        let history_service = if enable_history {
+            let cfg = crate::history::HistoryConfig::daemon_default();
+            let svc = crate::history::HistoryService::start(&cfg, harness._tempdir.path())
+                .expect("start history service");
+            harness.pipeline.history = Some(svc.handle());
+            Some(svc)
+        } else {
+            None
+        };
+        (
+            harness,
+            discovery_cache,
+            devices,
+            dm_requests,
+            history_service,
+        )
+    }
+
+    async fn send_payload(
+        harness: &InboxHarness,
+        sender: &AgentKeypair,
+        sender_machine: &MachineKeypair,
+        req_byte: u8,
+        protocol_version: u16,
+        payload: Vec<u8>,
+    ) {
+        let mut env = craft_unsigned_payload_envelope_versioned(
+            harness,
+            sender,
+            sender_machine.machine_id(),
+            req_byte,
+            protocol_version,
+            payload,
+        );
+        sign_envelope_with_agent(&mut env, sender);
+        let msg = wrap_in_pubsub(harness, sender, &env);
+        harness
+            .pipeline
+            .handle_incoming(msg, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn issue2470_same_owner_no_contact_accepted_v1_and_v2() {
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, discovery_cache, devices, dm_requests, _hist) =
+            setup_2470_harness(&owner, &sender, &sender_machine, None, true).await;
+
+        let cert = crate::identity::AgentCertificate::issue(&owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(cert)),
+        );
+        let now_ms = now_unix_ms();
+        devices
+            .enroll(
+                crate::owner_sync::OwnerEnrollment::sign(
+                    sender_machine.machine_id(),
+                    &owner,
+                    now_ms.saturating_sub(1_000),
+                    None,
+                )
+                .expect("enroll"),
+            )
+            .await
+            .expect("enroll device");
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x11,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"hello from own agent v2".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("same-owner v2 delivered")
+            .expect("stream open");
+        assert_eq!(delivered.payload, b"hello from own agent v2");
+        assert_eq!(delivered.trust_decision, Some(TrustDecision::Accept));
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x12,
+            DM_PROTOCOL_V1,
+            b"hello from own agent v1".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        let delivered_v1 = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+            .await
+            .expect("same-owner v1 delivered")
+            .expect("stream open");
+        assert_eq!(delivered_v1.payload, b"hello from own agent v1");
+        assert_eq!(delivered_v1.trust_decision, Some(TrustDecision::Accept));
+    }
+
+    #[tokio::test]
+    async fn issue2470_trusted_and_dm_grant_accepted_while_known_queued_or_refused() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+
+        // 1. Trusted -> Accepted.
+        let (mut harness, _cache, _devices, dm_requests, _hist) = setup_2470_harness(
+            &local_owner,
+            &sender,
+            &sender_machine,
+            Some(TrustLevel::Trusted),
+            true,
+        )
+        .await;
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x21,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"trusted dm".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks).await, DmAckOutcome::Accepted);
+        assert!(harness.receiver.try_recv().is_some());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // 2. Known (AcceptWithFlag) with verified foreign owner cert -> QUEUED (does NOT skip!).
+        let (mut harness_known, cache_known, _devices, dm_requests_known, _hist2) =
+            setup_2470_harness(
+                &local_owner,
+                &sender,
+                &sender_machine,
+                Some(TrustLevel::Known),
+                true,
+            )
+            .await;
+        let foreign_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+        cache_known.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(foreign_cert)),
+        );
+        let mut acks_known = watch_acks_to(&harness_known, &sender).await;
+        send_payload(
+            &harness_known,
+            &sender,
+            &sender_machine,
+            0x22,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"known contact dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks_known).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(
+            harness_known.receiver.try_recv().is_none(),
+            "Known contact DM must not reach live subscribers"
+        );
+        assert_eq!(dm_requests_known.count(now_unix_ms()).expect("count"), 1);
+        let history_rows = harness_known
+            .pipeline
+            .history
+            .as_ref()
+            .expect("history")
+            .store()
+            .query(&crate::history::HistoryQuery::default())
+            .expect("query");
+        assert!(
+            history_rows.is_empty(),
+            "queued DM must never enter history.db"
+        );
+
+        // 3. Dm ShareGrant holder (no contact entry) -> Accepted post-decrypt.
+        let (mut harness_grant, _cache_g, _devices_g, dm_requests_g, _hist3) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+        let grant_store = Arc::new(crate::share_grant::ShareGrantStore::in_memory(
+            harness_grant.recipient_agent_id,
+            Some(local_owner.user_id()),
+        ));
+        let now_secs = now_unix_ms() / 1000;
+        let grant = crate::share_grant::ShareGrant::sign(
+            &local_owner,
+            [0x44; 32],
+            crate::share_grant::Grantee::Agent(sender.agent_id()),
+            vec![harness_grant.recipient_agent_id],
+            vec![crate::share_grant::ShareCap::Dm],
+            now_secs.saturating_sub(10),
+            now_secs + 3_600,
+        )
+        .expect("sign grant");
+        grant_store
+            .accept(grant, now_secs)
+            .await
+            .expect("accept grant");
+        harness_grant
+            .pipeline
+            .owner_trust
+            .as_ref()
+            .expect("owner_trust")
+            .install_share_grant_store(grant_store);
+        let mut acks_g = watch_acks_to(&harness_grant, &sender).await;
+        send_payload(
+            &harness_grant,
+            &sender,
+            &sender_machine,
+            0x23,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"dm from grant holder".to_vec(),
+        )
+        .await;
+        assert_eq!(next_ack_outcome(&mut acks_g).await, DmAckOutcome::Accepted);
+        let delivered = harness_grant
+            .receiver
+            .try_recv()
+            .expect("grant holder delivered");
+        assert_eq!(delivered.payload, b"dm from grant holder");
+        assert_eq!(delivered.trust_decision, Some(TrustDecision::Accept));
+        assert_eq!(dm_requests_g.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn issue2470_commit_before_ack_and_write_error_withholds_v2_and_silences_v1() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (harness, discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+
+        let foreign_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            make_discovered_agent(&sender, sender_machine.machine_id(), Some(foreign_cert)),
+        );
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+
+        // Simulate DB write failure: v2 ACK must be withheld and dedupe slot NOT inserted.
+        dm_requests.set_fail_writes_for_test(true);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x31,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"retryable stranger dm".to_vec(),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), acks.recv())
+                .await
+                .is_err(),
+            "v2 ACK must be withheld when dm_requests.db write fails"
+        );
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // Once DB recovers, retrying the SAME request_id succeeds, commits, and emits queued ACK.
+        dm_requests.set_fail_writes_for_test(false);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x31,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"retryable stranger dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 1);
+
+        // Same check for v1: write failure stays silent and leaves dedupe open.
+        dm_requests.set_fail_writes_for_test(true);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x32,
+            DM_PROTOCOL_V1,
+            b"retryable v1 stranger dm".to_vec(),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), acks.recv())
+                .await
+                .is_err(),
+            "v1 must stay silent when dm_requests.db write fails"
+        );
+        dm_requests.set_fail_writes_for_test(false);
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x32,
+            DM_PROTOCOL_V1,
+            b"retryable v1 stranger dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 2);
+    }
+
+    #[tokio::test]
+    async fn issue2470_ownerless_refused_and_silent_reject_suppresses_all_reasons() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x41,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"ownerless stranger".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_REJECT_UNVERIFIED_SENDER.to_string(),
+            }
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // silent_reject = true suppresses policy rejection ACKs (initial AND replay).
+        harness.pipeline.silent_reject = true;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x42,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"silent reject stranger".to_vec(),
+        )
+        .await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x42,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"silent reject stranger".to_vec(),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), acks.recv())
+                .await
+                .is_err(),
+            "silent_reject must suppress both initial and replayed policy ACKs"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2470_non_trusted_plumbing_prefix_exempt_while_plain_v1_dm_gated() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let co_member = test_keypair();
+        let co_machine = MachineKeypair::generate().expect("co_member machine");
+        let (mut harness, discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &co_member, &co_machine, None, true).await;
+        // Raise rate limit burst for this test so we can send multiple plumbing
+        // frames plus ordinary DMs from the same non-Trusted co-member.
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 100.0,
+                per_sender_burst: 50.0,
+                global_per_sec: 100.0,
+                global_burst: 50.0,
+                max_senders: 64,
+            }),
+        );
+        let cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &co_member).expect("cert");
+        discovery_cache.write().await.insert(
+            co_member.agent_id(),
+            make_discovered_agent(&co_member, co_machine.machine_id(), Some(cert)),
+        );
+
+        let plumbing_frames: &[&[u8]] = &[
+            br#"{"type":"offer","group_id":"g1","welcome_id":"w1","byte_len":4,"chunk_size":4,"total_chunks":1,"blake3_hex":"00"}"#,
+            br#"{"type":"control_blob_ref","reference":{"kind":"named_group_event","group_id":"g1","source":"a","recipient":"b","digest":"d","byte_len":1}}"#,
+            br#"{"message_type":"treekem_catchup_request","group_id":"g1"}"#,
+            br#"{"event":"member_added","group_id":"g1","revision":1}"#,
+            b"x0x-voice-sig-v1\n{\"type\":\"x0x_call_invite\",\"call_id\":\"00112233445566778899aabbccddeeff\",\"media\":{\"audio\":true,\"video\":false}}",
+        ];
+        for (idx, frame) in plumbing_frames.iter().enumerate() {
+            send_payload(
+                &harness,
+                &co_member,
+                &co_machine,
+                0x50 + idx as u8,
+                DM_PROTOCOL_V1,
+                frame.to_vec(),
+            )
+            .await;
+            let delivered = tokio::time::timeout(Duration::from_secs(2), harness.receiver.recv())
+                .await
+                .expect("plumbing frame delivered")
+                .expect("stream open");
+            assert_eq!(delivered.payload, *frame);
+        }
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+
+        // Plain v1 text DM and arbitrary JSON from the SAME co-member MUST NOT
+        // bypass the gate (never exempt on Ephemeral alone).
+        let mut acks = watch_acks_to(&harness, &co_member).await;
+        for (idx, blocked_payload) in [
+            b"hello plain v1 dm".as_slice(),
+            br#"{"event":"not_a_group_event","text":"hi"}"#.as_slice(),
+            br#"{"type":"chat","body":"hi"}"#.as_slice(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            send_payload(
+                &harness,
+                &co_member,
+                &co_machine,
+                0x60 + idx as u8,
+                DM_PROTOCOL_V1,
+                blocked_payload.to_vec(),
+            )
+            .await;
+            assert_eq!(
+                next_ack_outcome(&mut acks).await,
+                DmAckOutcome::RejectedByPolicy {
+                    reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+                }
+            );
+            assert!(
+                harness.receiver.try_recv().is_none(),
+                "non-plumbing v1 payload must be queued, not delivered"
+            );
+        }
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 3);
+    }
+
+    #[tokio::test]
+    async fn issue2470_pre_decrypt_rate_limit_drops_over_cap_without_affecting_trusted() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let stranger = test_keypair();
+        let stranger_machine = MachineKeypair::generate().expect("stranger machine");
+        let trusted = test_keypair();
+        let trusted_machine = MachineKeypair::generate().expect("trusted machine");
+        let (mut harness, _cache, _devices, _dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &stranger, &stranger_machine, None, true).await;
+        harness
+            .pipeline
+            .contacts
+            .write()
+            .await
+            .set_trust(&trusted.agent_id(), TrustLevel::Trusted);
+        // Tight per-sender burst = 2, global burst = 2 so stranger saturates BOTH.
+        harness.pipeline.stranger_rate_limiter = Arc::new(
+            crate::dm_requests::DualTokenBucketLimiter::new(crate::dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 2.0,
+                global_per_sec: 0.0,
+                global_burst: 2.0,
+                max_senders: 4,
+            }),
+        );
+
+        // First 2 stranger DMs spend tokens and reach decrypt (then refused as ownerless).
+        for i in 0..2u8 {
+            send_payload(
+                &harness,
+                &stranger,
+                &stranger_machine,
+                0x70 + i,
+                DM_PROTOCOL_V1,
+                b"stranger within burst".to_vec(),
+            )
+            .await;
+        }
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2
+        );
+
+        // 3rd and 4th stranger DMs drop silently PRE-DECRYPT (zero additional KEM decrypts!).
+        let mut stranger_acks = watch_acks_to(&harness, &stranger).await;
+        for i in 2..4u8 {
+            send_payload(
+                &harness,
+                &stranger,
+                &stranger_machine,
+                0x70 + i,
+                DM_PROTOCOL_V1,
+                b"stranger over cap".to_vec(),
+            )
+            .await;
+        }
+        assert_eq!(
+            harness
+                .pipeline
+                .decrypt_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "over-limit stranger frames must drop BEFORE KEM decrypt"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), stranger_acks.recv())
+                .await
+                .is_err(),
+            "rate-limited stranger frames must drop silently with no ACK"
+        );
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_stranger_rate_limited,
+            2
+        );
+
+        // Trusted sender is completely unaffected even with global bucket at 0!
+        let mut trusted_acks = watch_acks_to(&harness, &trusted).await;
+        send_payload(
+            &harness,
+            &trusted,
+            &trusted_machine,
+            0x7F,
+            DM_PROTOCOL_V1,
+            b"trusted still passes".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut trusted_acks).await,
+            DmAckOutcome::Accepted
+        );
+        let delivered = harness.receiver.try_recv().expect("trusted delivered");
+        assert_eq!(delivered.payload, b"trusted still passes");
+    }
+
+    #[tokio::test]
+    async fn issue2470_stranger_typed_share_grant_routes_post_decrypt_never_hits_queue_or_dm() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let stranger = test_keypair();
+        let stranger_machine = MachineKeypair::generate().expect("stranger machine");
+        let (mut harness, _cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &stranger, &stranger_machine, None, true).await;
+
+        let (grant_tx, mut grant_rx) = mpsc::channel(4);
+        harness
+            .pipeline
+            .typed_payload_routes
+            .push(DmTypedPayloadRoute {
+                prefix: crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+                sender: grant_tx,
+                durable_completion: false,
+                validator: None,
+            });
+
+        let now_secs = now_unix_ms() / 1000;
+        let foreign_grant = crate::share_grant::ShareGrant::sign(
+            &foreign_owner,
+            [0x99; 32],
+            crate::share_grant::Grantee::Agent(harness.recipient_agent_id),
+            vec![stranger.agent_id()],
+            vec![crate::share_grant::ShareCap::Dm],
+            now_secs.saturating_sub(5),
+            now_secs + 3_600,
+        )
+        .expect("foreign grant");
+        let grant_payload = foreign_grant.to_dm_payload().expect("encode grant");
+
+        send_payload(
+            &harness,
+            &stranger,
+            &stranger_machine,
+            0x81,
+            DM_PROTOCOL_V1,
+            grant_payload.clone(),
+        )
+        .await;
+
+        let routed = grant_rx
+            .try_recv()
+            .expect("stranger ShareGrant must dispatch to typed route post-decrypt");
+        assert_eq!(routed.payload, grant_payload);
+        assert_eq!(routed.trust_decision, Some(TrustDecision::Unknown));
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 0);
+    }
+
+    #[tokio::test]
+    async fn issue2470_verified_cert_from_peer_evidence_queues_when_discovery_cache_empty() {
+        let local_owner = crate::identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = crate::identity::UserKeypair::generate().expect("foreign owner");
+        let sender = test_keypair();
+        let sender_machine = MachineKeypair::generate().expect("sender machine");
+        let (mut harness, _discovery_cache, _devices, dm_requests, _hist) =
+            setup_2470_harness(&local_owner, &sender, &sender_machine, None, true).await;
+
+        let now_ms = now_unix_ms();
+        let foreign_cert =
+            crate::identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+        let mut evidence_record =
+            crate::peer_evidence::record_for_test(&sender, &sender_machine, now_ms, now_ms);
+        evidence_record.certificate = Some(foreign_cert.to_storage_bytes().expect("cert bytes"));
+        let policy = Arc::new(crate::peer_evidence::RuntimePolicy::new(
+            harness.recipient_agent_id,
+            harness
+                .pipeline
+                .owner_trust
+                .as_ref()
+                .expect("owner_trust")
+                .clone(),
+            Arc::clone(&harness.pipeline.revocation_set),
+        ));
+        policy.set_groups(Arc::new(|_| Some(true)));
+        let evidence_store = Arc::new(
+            crate::peer_evidence::PeerEvidenceStore::open(
+                harness._tempdir.path(),
+                crate::peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence store"),
+        );
+        evidence_store
+            .ingest(
+                evidence_record,
+                crate::peer_evidence::IngestSource::Hello,
+                now_ms,
+            )
+            .expect("ingest evidence");
+        let (evidence_runtime, ready) =
+            crate::peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        ready.cancel();
+        harness
+            .pipeline
+            .owner_trust
+            .as_ref()
+            .expect("owner_trust")
+            .install_evidence(&evidence_runtime);
+
+        let mut acks = watch_acks_to(&harness, &sender).await;
+        send_payload(
+            &harness,
+            &sender,
+            &sender_machine,
+            0x91,
+            DM_PROTOCOL_DURABLE_ACK,
+            b"evidence-backed stranger dm".to_vec(),
+        )
+        .await;
+        assert_eq!(
+            next_ack_outcome(&mut acks).await,
+            DmAckOutcome::RejectedByPolicy {
+                reason: DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+            }
+        );
+        assert!(harness.receiver.try_recv().is_none());
+        assert_eq!(dm_requests.count(now_unix_ms()).expect("count"), 1);
     }
 }

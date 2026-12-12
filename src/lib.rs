@@ -93,6 +93,7 @@ pub mod key_move;
 
 pub mod names;
 
+pub mod dm_requests;
 /// ADR-0041 Tier-1 cross-machine owner-state sync (owner-signed versioned
 /// records over `SyncV1` streams between the owner's enrolled machines).
 pub mod owner_sync;
@@ -815,6 +816,12 @@ pub struct Agent {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     /// Direct messaging infrastructure for point-to-point communication.
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
+    /// Local SQLite requests queue for verified non-trusted DMs (#2470).
+    dm_requests:
+        std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
+    /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
+    /// gossip DM inbox and raw-QUIC direct listener (#2470).
+    stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
@@ -9216,11 +9223,33 @@ fn raw_delivery_from_ingress(
     }
 }
 
+/// Phase B policy context for the raw-QUIC direct listener (#2470 parity with
+/// `dm_inbox::InboxPipeline`).
+struct RawDirectPolicyGate<'a> {
+    owner_trust: &'a owner_trust::OwnerTrust,
+    discovery_cache:
+        &'a tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
+    dm_requests: Option<&'a std::sync::Arc<dm_requests::DmRequestsStore>>,
+}
+
+#[cfg(test)]
 async fn dispatch_raw_direct_after_gates(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,
     typed_routes: &[dm_inbox::DmTypedPayloadRoute],
     delivery: RawDirectDelivery,
+) -> dm_inbox::TypedRouteOutcome {
+    dispatch_raw_direct_after_gates_with_policy(dm, history_handle, typed_routes, delivery, None)
+        .await
+}
+
+async fn dispatch_raw_direct_after_gates_with_policy(
+    dm: &direct::DirectMessaging,
+    history_handle: Option<&history::HistoryHandle>,
+    typed_routes: &[dm_inbox::DmTypedPayloadRoute],
+    delivery: RawDirectDelivery,
+    policy: Option<&RawDirectPolicyGate<'_>>,
 ) -> dm_inbox::TypedRouteOutcome {
     let RawDirectDelivery {
         sender,
@@ -9340,6 +9369,115 @@ async fn dispatch_raw_direct_after_gates(
             "unverified typed-protocol frame dropped before the generic bus"
         );
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+    }
+
+    // #2470 raw-QUIC Phase B parity: typed routes ran above for every
+    // non-blocked verified sender. For non-typed payloads, only `Accept`
+    // (same-owner, Trusted/pinned, or current issued Dm ShareGrant) and the
+    // fixed const list of internal plumbing frames reach history.db and
+    // DirectMessaging fan-out. Every other verified sender with a valid owner
+    // certificate goes to `dm_requests.db`; ownerless or unverified senders
+    // are refused.
+    if let Some(gate) = policy {
+        if trust_decision != Some(trust::TrustDecision::Accept)
+            && !dm_inbox::is_internal_plumbing_payload(&data)
+        {
+            if verified {
+                if let (Some(sender_user_id), Some(requests)) = (
+                    gate.owner_trust
+                        .verified_sender_owner(
+                            gate.discovery_cache,
+                            gate.revocation_set,
+                            &sender,
+                            &machine_id,
+                        )
+                        .await,
+                    gate.dm_requests,
+                ) {
+                    if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                        let hash = blake3::hash(&data);
+                        let mut request_id = [0u8; 16];
+                        request_id.copy_from_slice(&hash.as_bytes()[..16]);
+                        let content_type =
+                            match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
+                                history::classify::classify_ordinary_dm_payload(&data)
+                            } else {
+                                history::classify::classify_dm_payload(&data)
+                            } {
+                                history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
+                                history::classify::DmPayloadClass::Ephemeral => {
+                                    "application/octet-stream".to_string()
+                                }
+                            };
+                        let sender_pubkey = {
+                            let cache = gate.discovery_cache.read().await;
+                            cache
+                                .get(&sender)
+                                .map(|entry| entry.agent_public_key.clone())
+                                .unwrap_or_default()
+                        };
+                        let now_ms = dm::now_unix_ms();
+                        let new_req = dm_requests::NewDmRequest {
+                            request_id,
+                            sender_agent_id: hex::encode(sender.as_bytes()),
+                            sender_machine_id: hex::encode(machine_id.as_bytes()),
+                            sender_user_id: hex::encode(sender_user_id.as_bytes()),
+                            origin_authenticated: true,
+                            sender_pubkey,
+                            payload: data,
+                            content_type,
+                            received_at_ms: now_ms,
+                            protocol_version: 0,
+                        };
+                        match requests.enqueue_async(new_req, now_ms).await {
+                            Ok(
+                                dm_requests::EnqueueOutcome::Inserted(_)
+                                | dm_requests::EnqueueOutcome::Duplicate(_),
+                            ) => {
+                                dm.record_incoming_queued_request();
+                                tracing::debug!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queued_pending_approval",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    "raw direct message from verified non-trusted sender queued"
+                                );
+                                return route_outcome;
+                            }
+                            Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
+                                dm.record_incoming_queue_dropped_cap();
+                                tracing::debug!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queue_dropped_at_cap",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    "raw direct message dropped silently: requests queue at cap"
+                                );
+                                return route_outcome;
+                            }
+                            Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queue_write_failed",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    error = %err,
+                                    "raw direct message queue write failed; dropped"
+                                );
+                                return route_outcome;
+                            }
+                        }
+                    }
+                }
+            }
+            dm.record_incoming_trust_rejected(sender);
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_rejected_unverified_sender",
+                sender = %network::hex_prefix(&sender.0, 4),
+                verified,
+                "raw direct message from non-trusted sender without verified owner cert refused"
+            );
+            return route_outcome;
+        }
     }
 
     if let (Some(history), Some(record)) = (
@@ -12342,6 +12480,31 @@ impl Agent {
     #[must_use]
     pub fn history(&self) -> Option<&history::HistoryHandle> {
         self.history_handle.as_ref()
+    }
+
+    /// Install the local SQLite requests queue (`dm_requests.db`) shared by the
+    /// gossip DM inbox and the raw-QUIC direct listener (#2470).
+    pub fn set_dm_requests_store(&self, store: std::sync::Arc<dm_requests::DmRequestsStore>) {
+        let mut guard = self
+            .dm_requests
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(store);
+    }
+
+    /// Current local DM requests queue, if installed (#2470).
+    #[must_use]
+    pub fn dm_requests_store(&self) -> Option<std::sync::Arc<dm_requests::DmRequestsStore>> {
+        self.dm_requests
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shared pre-decrypt / pre-dispatch stranger rate limiter (#2470).
+    #[must_use]
+    pub fn stranger_rate_limiter(&self) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
+        std::sync::Arc::clone(&self.stranger_rate_limiter)
     }
 
     // === Direct Messaging ===
@@ -19629,11 +19792,21 @@ impl Agent {
                 sender_agent_id: self.identity.agent_id(),
             }) as std::sync::Arc<dyn dm_inbox::DirectAckHedge>
         });
-        // ADR-0070 §2: DM acceptance consults this agent's share grants.
-        let config = config.with_share_grant_gate(share_grant::ShareGrantDmGate::new(
-            self.owner_trust.clone(),
-            std::sync::Arc::clone(&self.identity_discovery_cache),
-        ));
+        // ADR-0070 §2 + #2470: DM acceptance consults owner trust, share grants,
+        // the local requests queue, and the shared pre-decrypt stranger limiter.
+        let mut config = config
+            .with_share_grant_gate(share_grant::ShareGrantDmGate::new(
+                self.owner_trust.clone(),
+                std::sync::Arc::clone(&self.identity_discovery_cache),
+            ))
+            .with_owner_trust(
+                self.owner_trust.clone(),
+                std::sync::Arc::clone(&self.identity_discovery_cache),
+            )
+            .with_stranger_rate_limiter(std::sync::Arc::clone(&self.stranger_rate_limiter));
+        if let Some(requests) = self.dm_requests_store() {
+            config = config.with_dm_requests(requests);
+        }
         let service = dm_inbox::DmInboxService::spawn_with_hedge_options(
             std::sync::Arc::clone(runtime.pubsub()),
             signing,
@@ -23675,6 +23848,13 @@ impl Agent {
         let revocation_set = std::sync::Arc::clone(&self.revocation_set);
         let move_state_direct = std::sync::Arc::clone(&self.move_state);
         let history_handle = self.history_handle.clone();
+        let owner_trust = self.owner_trust.clone();
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            self.owner_trust.clone(),
+            std::sync::Arc::clone(&self.identity_discovery_cache),
+        );
+        let dm_requests_slot = std::sync::Arc::clone(&self.dm_requests);
+        let stranger_rate_limiter = std::sync::Arc::clone(&self.stranger_rate_limiter);
         let token = self.shutdown_token.clone();
         let observed_prefix_enabled = self.observed_prefix_enabled;
         let dm_inbox_service = std::sync::Arc::clone(&self.dm_inbox_service);
@@ -23856,40 +24036,6 @@ impl Agent {
                     });
                     raw_delivery_from_ingress(entry, registry, evidence_ready.then_some(&evidence), sender, machine_id, dm_capability::now_unix_ms(), ingress)
                 };
-
-                // Evaluate trust for the (AgentId, MachineId) pair.
-                let trust_decision = {
-                    let contacts = contact_store.read().await;
-                    let evaluator = trust::TrustEvaluator::new(&contacts);
-                    let ctx = trust::TrustContext {
-                        agent_id: &sender,
-                        machine_id: &machine_id,
-                    };
-                    Some(evaluator.evaluate(&ctx))
-                };
-
-                tracing::debug!(
-                    target: "dm.trace",
-                    stage = "inbound_trust_evaluated",
-                    sender = %hex::encode(sender.as_bytes()),
-                    machine_id = %hex::encode(machine_id.as_bytes()),
-                    path = "raw_quic",
-                    verified,
-                    decision = ?trust_decision,
-                    digest = %digest,
-                );
-
-                tracing::info!(
-                    target: "x0x::direct",
-                    stage = "recv",
-                    sender_prefix = %network::hex_prefix(&sender.0, 4),
-                    machine_prefix = %network::hex_prefix(&machine_id.0, 4),
-                    raw_bytes,
-                    payload_bytes,
-                    verified,
-                    trust_decision = ?trust_decision,
-                    "direct message received; dispatching to subscribers"
-                );
 
                 // Enforcement point — direct path revocation gate (issue #179).
                 // Mirrors EP3 (dm_inbox) + the relay gate (peer_relay). EP5
@@ -24091,6 +24237,101 @@ impl Agent {
                     }
                 }
 
+                // Phase A (#2470 raw-QUIC parity): contact-store explicit denials
+                // and pre-dispatch stranger rate limit (exempt only Trusted,
+                // pinned, or cached same-owner; grant holders spend a token).
+                let base_decision = {
+                    let contacts = contact_store.read().await;
+                    let evaluator = trust::TrustEvaluator::new(&contacts);
+                    let ctx = trust::TrustContext {
+                        agent_id: &sender,
+                        machine_id: &machine_id,
+                    };
+                    evaluator.evaluate(&ctx)
+                };
+                if matches!(
+                    base_decision,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    dm.record_incoming_trust_rejected(sender);
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_rejected_phase_a",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        decision = ?base_decision,
+                        "raw direct message dropped by contact-store explicit deny"
+                    );
+                    continue;
+                }
+                let rate_exempt = base_decision == trust::TrustDecision::Accept
+                    || owner_trust
+                        .is_cached_same_owner(
+                            &discovery_cache,
+                            &revocation_set,
+                            &sender,
+                            &machine_id,
+                            verified,
+                        )
+                        .await;
+                if !rate_exempt && !stranger_rate_limiter.check_and_consume(sender) {
+                    dm.record_incoming_stranger_rate_limited();
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_stranger_rate_limited",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        "raw direct message silently dropped by stranger rate limiter"
+                    );
+                    continue;
+                }
+
+                // Phase B (#2470 raw-QUIC parity): evaluate trust with
+                // `with_owner_trust` and current issued `Dm` ShareGrant.
+                let mut evaluated_decision = owner_trust
+                    .evaluate_pair_with_origin(
+                        &contact_store,
+                        &discovery_cache,
+                        &revocation_set,
+                        &sender,
+                        &machine_id,
+                        verified,
+                    )
+                    .await
+                    .decision;
+                if matches!(
+                    evaluated_decision,
+                    trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+                ) && share_grant_gate
+                    .dm_allowed(&contact_store, &revocation_set, &sender, &machine_id)
+                    .await
+                {
+                    evaluated_decision = trust::TrustDecision::Accept;
+                }
+                let trust_decision = Some(evaluated_decision);
+
+                tracing::debug!(
+                    target: "dm.trace",
+                    stage = "inbound_trust_evaluated",
+                    sender = %hex::encode(sender.as_bytes()),
+                    machine_id = %hex::encode(machine_id.as_bytes()),
+                    path = "raw_quic",
+                    verified,
+                    decision = ?trust_decision,
+                    digest = %digest,
+                );
+
+                tracing::info!(
+                    target: "x0x::direct",
+                    stage = "recv",
+                    sender_prefix = %network::hex_prefix(&sender.0, 4),
+                    machine_prefix = %network::hex_prefix(&machine_id.0, 4),
+                    raw_bytes,
+                    payload_bytes,
+                    verified,
+                    trust_decision = ?trust_decision,
+                    "direct message received; dispatching to subscribers"
+                );
+
                 // Register and mark the sender as connected for future reverse
                 // direct sends — only with EVIDENCE (#898): the discovery-cache
                 // binding matches this transport-authentic machine, OR an
@@ -24127,7 +24368,17 @@ impl Agent {
                         .unwrap_or_default()
                         .to_vec()
                 };
-                dispatch_raw_direct_after_gates(
+                let dm_requests_snapshot = dm_requests_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let policy_gate = RawDirectPolicyGate {
+                    owner_trust: &owner_trust,
+                    discovery_cache: &discovery_cache,
+                    revocation_set: &revocation_set,
+                    dm_requests: dm_requests_snapshot.as_ref(),
+                };
+                dispatch_raw_direct_after_gates_with_policy(
                     &dm,
                     history_handle.as_ref(),
                     &typed_routes,
@@ -24140,6 +24391,7 @@ impl Agent {
                         observed_origin,
                         digest,
                     },
+                    Some(&policy_gate),
                 )
                 .await;
             }
@@ -29048,6 +29300,10 @@ impl AgentBuilder {
             rendezvous_advertised: std::sync::atomic::AtomicBool::new(false),
             contact_store,
             direct_messaging,
+            dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            stranger_rate_limiter: std::sync::Arc::new(
+                dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
+            ),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
             revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
                 RevocationSnapshotGate::new(std::time::Instant::now()),
@@ -34244,6 +34500,150 @@ mod tests {
             typed_rx.try_recv().is_err(),
             "rejected trust never reaches typed route"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_parity_queues_verified_stranger_and_refuses_ownerless() {
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let verified_stranger = identity::AgentKeypair::generate().expect("verified stranger");
+        let ownerless_stranger = identity::AgentKeypair::generate().expect("ownerless stranger");
+        let machine_v = identity::MachineId([0xB1; 32]);
+        let machine_o = identity::MachineId([0xB2; 32]);
+
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, tempdir.path()).expect("history");
+        let history_handle = history_svc.handle();
+
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(
+            Some(local_owner.user_id()),
+            std::sync::Arc::clone(&bindings),
+        );
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let dm_requests = std::sync::Arc::new(
+            dm_requests::DmRequestsStore::open_in_memory().expect("dm_requests"),
+        );
+
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &verified_stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            verified_stranger.agent_id(),
+            DiscoveredAgent {
+                agent_id: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: verified_stranger.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+
+        let policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+        };
+
+        // 1. Verified stranger with valid owner cert -> queued in dm_requests.db,
+        //    never reaches history or subscribe_direct().
+        let msg_v = b"raw-quic hello from verified stranger".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                digest: direct::dm_payload_digest_hex(&msg_v),
+                data: msg_v.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "queued raw DM must not fan out"
+        );
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
+
+        // 2. Ownerless stranger -> refused, neither queued nor delivered.
+        let msg_o = b"raw-quic hello from ownerless stranger".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: ownerless_stranger.agent_id(),
+                machine_id: machine_o,
+                digest: direct::dm_payload_digest_hex(&msg_o),
+                data: msg_o,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "neither queued nor refused raw DMs enter history.db"
+        );
+
+        // 3. Internal plumbing frame from non-Trusted peer skips queue/refuse.
+        let plumbing = br#"{"message_type":"treekem_catchup_request","group_id":"g1"}"#.to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                digest: direct::dm_payload_digest_hex(&plumbing),
+                data: plumbing.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        let delivered = generic
+            .try_recv()
+            .expect("plumbing frame delivered on raw QUIC");
+        assert_eq!(delivered.payload, plumbing);
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
     }
 
     #[tokio::test]

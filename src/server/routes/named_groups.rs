@@ -59618,6 +59618,14 @@ pub(in crate::server) mod tests {
         let exec_service =
             x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
 
+        let dm_requests = Arc::new(
+            x0x::dm_requests::DmRequestsStore::open(
+                &data_dir.join(x0x::dm_requests::DM_REQUESTS_DB_FILE),
+            )
+            .expect("open test dm_requests.db"),
+        );
+        agent.set_dm_requests_store(Arc::clone(&dm_requests));
+
         let state = Arc::new(AppState {
             inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
@@ -59819,6 +59827,7 @@ pub(in crate::server) mod tests {
                 )
                 .expect("open test rider_inbox.db"),
             ),
+            dm_requests,
             rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rider_wake_tx: tokio::sync::broadcast::channel(64).0,
             harness_registry: Arc::new(tokio::sync::Mutex::new(

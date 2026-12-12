@@ -1008,6 +1008,9 @@ fn dm_error_body(err_kind: &str, e: &x0x::dm::DmError) -> serde_json::Value {
         "error": err_kind,
         "detail": e.to_string(),
     });
+    if let x0x::dm::DmError::RecipientRejected { reason } = e {
+        body["reason"] = serde_json::json!(reason);
+    }
     if let x0x::dm::DmError::Timeout { reason, stages, .. } = e {
         body["reason"] = serde_json::json!(reason.as_str());
         if let Some(stages) = stages {
@@ -1031,6 +1034,346 @@ fn attach_recipient_ack_diagnostics(
 ) {
     body["last_ack_publish_ms"] = serde_json::json!(last_ack_publish_ms);
     body["ack_publish_route_failed"] = serde_json::json!(ack_publish_route_failed);
+}
+
+/// Query parameters for `GET /direct/requests` (#2470).
+#[derive(Debug, Default, Deserialize)]
+pub(in crate::server) struct ListDirectRequestsQuery {
+    /// Filter by sender agent ID (64 hex chars).
+    #[serde(default)]
+    sender_agent_id: Option<String>,
+    /// Filter by verified sender owner user ID (64 hex chars).
+    #[serde(default)]
+    sender_user_id: Option<String>,
+    /// Maximum number of requests to return (default 100, max 512).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+/// Request body for `POST /direct/requests/:id/accept` (#2470).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct AcceptDirectRequestBody {
+    /// Promote the sender to `Contact::Trusted` so future DMs skip the queue.
+    /// Defaults to `true` when omitted.
+    #[serde(default)]
+    trust_sender: Option<bool>,
+    /// Accept and replay all queued requests from the same sender (oldest first).
+    #[serde(default)]
+    accept_all_from_sender: bool,
+}
+
+/// Request body for `DELETE /direct/requests/:id` (#2470).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct DropDirectRequestBody {
+    /// Also set the sender to `Contact::Blocked` and purge remaining queued
+    /// requests from that sender. Defaults to `false`.
+    #[serde(default)]
+    block_sender: bool,
+}
+
+fn valid_hex_id(id: &str, expected_len: usize) -> bool {
+    id.len() == expected_len && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// `GET /direct/requests` — list pending DM requests from verified non-trusted
+/// senders (owner-only; riders rejected 403).
+pub(in crate::server) async fn direct_requests_list(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    axum::extract::Query(query): axum::extract::Query<ListDirectRequestsQuery>,
+) -> axum::response::Response {
+    if matches!(actor, crate::server::rider_auth::ActorContext::Rider { .. }) {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "riders may not access direct-message requests",
+        )
+        .into_response();
+    }
+    let sender_agent_id = match query.sender_agent_id {
+        Some(ref hex) if !valid_hex_id(hex, 64) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "sender_agent_id must be 64 hex chars",
+            )
+            .into_response();
+        }
+        Some(hex) => Some(hex.to_ascii_lowercase()),
+        None => None,
+    };
+    let sender_user_id = match query.sender_user_id {
+        Some(ref hex) if !valid_hex_id(hex, 64) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "sender_user_id must be 64 hex chars",
+            )
+            .into_response();
+        }
+        Some(hex) => Some(hex.to_ascii_lowercase()),
+        None => None,
+    };
+    let limit = query
+        .limit
+        .unwrap_or(100)
+        .clamp(1, x0x::dm_requests::MAX_TOTAL_REQUESTS);
+    let store = Arc::clone(&state.dm_requests);
+    let now_ms = now_unix_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        store.list(
+            sender_agent_id.as_deref(),
+            sender_user_id.as_deref(),
+            limit,
+            now_ms,
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(entries)) => {
+            let summaries: Vec<x0x::dm_requests::DmRequestSummary> = entries
+                .iter()
+                .map(x0x::dm_requests::DmRequestEntry::to_summary)
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "count": summaries.len(),
+                    "requests": summaries,
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
+}
+
+/// `POST /direct/requests/:id/accept` — approve a pending DM request,
+/// optionally promoting the sender to `Contact::Trusted`, committing the
+/// payload to `history.db`, and fanning it out to live DM subscribers
+/// (durable owner token only).
+pub(in crate::server) async fn direct_requests_accept(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<AcceptDirectRequestBody>>,
+) -> axum::response::Response {
+    if !actor.is_durable_owner() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        )
+        .into_response();
+    }
+    if !valid_hex_id(&id, 32) {
+        return api_error(StatusCode::BAD_REQUEST, "request id must be 32 hex chars")
+            .into_response();
+    }
+    let id = id.to_ascii_lowercase();
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+    let trust_sender = req.trust_sender.unwrap_or(true);
+    let now_ms = now_unix_ms();
+
+    let store = Arc::clone(&state.dm_requests);
+    let lookup_id = id.clone();
+    let target = match tokio::task::spawn_blocking(move || store.get(&lookup_id, now_ms)).await {
+        Ok(Ok(Some(entry))) => entry,
+        Ok(Ok(None)) => {
+            return api_error(StatusCode::NOT_FOUND, "direct request not found").into_response();
+        }
+        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Err(err) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+    };
+
+    let Ok(sender_agent_id) = parse_agent_id_hex(&target.sender_agent_id) else {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stored request carries invalid sender_agent_id",
+        )
+        .into_response();
+    };
+
+    let entries = if req.accept_all_from_sender {
+        let store = Arc::clone(&state.dm_requests);
+        let sender_hex = target.sender_agent_id.clone();
+        match tokio::task::spawn_blocking(move || {
+            store.list_for_sender_oldest_first(&sender_hex, now_ms)
+        })
+        .await
+        {
+            Ok(Ok(mut list)) => {
+                if !list.iter().any(|e| e.id == target.id) {
+                    list.push(target.clone());
+                }
+                list
+            }
+            Ok(Err(err)) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+            }
+            Err(err) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string())
+                    .into_response();
+            }
+        }
+    } else {
+        vec![target.clone()]
+    };
+
+    if trust_sender {
+        state
+            .contacts
+            .write()
+            .await
+            .set_trust(&sender_agent_id, TrustLevel::Trusted);
+        super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
+    }
+
+    let mut accepted_ids = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
+            continue;
+        };
+        let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+            continue;
+        };
+        if let Some(history) = state.agent.history() {
+            if !history.policy().suppresses_ordinary_dms() {
+                let record = x0x::history::HistoryRecord {
+                    msg_id: x0x::history::HistoryRecord::compute_msg_id(None, &entry.payload),
+                    scope: x0x::history::Scope::Dm(entry.sender_agent_id.clone()),
+                    author_agent: Some(entry.sender_agent_id.clone()),
+                    author_machine: Some(entry.sender_machine_id.clone()),
+                    author_pubkey: (!entry.sender_pubkey.is_empty())
+                        .then_some(entry.sender_pubkey.clone()),
+                    sent_at_ms: i64::try_from(entry.received_at_ms).unwrap_or(i64::MAX),
+                    seen_at_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+                    direction: x0x::history::Direction::Inbound,
+                    content_type: entry.content_type.clone(),
+                    payload: entry.payload.clone(),
+                    signed_artifact: None,
+                    signature: None,
+                    sig_context: None,
+                    provenance: x0x::history::Provenance::VerifiedEnvelope,
+                    replace_key: None,
+                    thread_root: None,
+                    thread_parent: None,
+                    ingress_sender_agent: Some(entry.sender_agent_id.clone()),
+                    logical_request_id: Some(entry.request_id),
+                };
+                if let Err(err) = history.record_committed(record).await {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to commit accepted request to history: {err}"),
+                    )
+                    .into_response();
+                }
+            }
+        }
+        state
+            .agent
+            .direct_messaging()
+            .handle_incoming(
+                entry_machine,
+                entry_sender,
+                entry.payload,
+                entry.origin_authenticated,
+                Some(x0x::trust::TrustDecision::Accept),
+                None,
+            )
+            .await;
+        let store = Arc::clone(&state.dm_requests);
+        let delete_id = entry.id.clone();
+        if let Err(err) = tokio::task::spawn_blocking(move || store.delete_by_id(&delete_id))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|r| r)
+        {
+            tracing::warn!(request_id = %entry.id, error = %err, "failed to delete accepted dm_request row");
+        }
+        accepted_ids.push(entry.id);
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "accepted_ids": accepted_ids,
+            "accepted_count": accepted_ids.len(),
+            "sender_agent_id": target.sender_agent_id,
+            "trusted_sender": trust_sender,
+        })),
+    )
+        .into_response()
+}
+
+/// `DELETE /direct/requests/:id` — drop a pending DM request without
+/// delivering it to history, SSE/WS, riders, or wake (durable owner token only).
+pub(in crate::server) async fn direct_requests_drop(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    body: Option<Json<DropDirectRequestBody>>,
+) -> axum::response::Response {
+    if !actor.is_durable_owner() {
+        return api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        )
+        .into_response();
+    }
+    if !valid_hex_id(&id, 32) {
+        return api_error(StatusCode::BAD_REQUEST, "request id must be 32 hex chars")
+            .into_response();
+    }
+    let id = id.to_ascii_lowercase();
+    let req = body.map(|Json(b)| b).unwrap_or_default();
+
+    let store = Arc::clone(&state.dm_requests);
+    let delete_id = id.clone();
+    let deleted = match tokio::task::spawn_blocking(move || store.delete_by_id(&delete_id)).await {
+        Ok(Ok(Some(entry))) => entry,
+        Ok(Ok(None)) => {
+            return api_error(StatusCode::NOT_FOUND, "direct request not found").into_response();
+        }
+        Ok(Err(err)) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+        Err(err) => {
+            return api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+        }
+    };
+
+    if req.block_sender {
+        if let Ok(sender_agent_id) = parse_agent_id_hex(&deleted.sender_agent_id) {
+            state
+                .contacts
+                .write()
+                .await
+                .set_trust(&sender_agent_id, TrustLevel::Blocked);
+            super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
+        }
+        let store = Arc::clone(&state.dm_requests);
+        let sender_hex = deleted.sender_agent_id.clone();
+        let _ = tokio::task::spawn_blocking(move || store.delete_for_sender(&sender_hex)).await;
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "dropped_id": deleted.id,
+            "sender_agent_id": deleted.sender_agent_id,
+            "blocked_sender": req.block_sender,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1972,5 +2315,305 @@ mod tests {
         assert_eq!(timeout_body["budget_stage"], "ack_wait_ms");
         assert_eq!(timeout_body["outcome"], "ack_unknown");
         assert_eq!(timeout_body["logical_id"], "order-2315");
+    }
+
+    #[tokio::test]
+    async fn direct_requests_owner_routes_accept_drop_and_rider_403() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let (state, _dir) = super::super::named_groups::tests::secure_endpoint_test_state()
+            .await
+            .expect("test state");
+
+        let sender_kp = x0x::identity::AgentKeypair::generate().expect("sender");
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let machine_hex = hex::encode([0x55u8; 32]);
+        let owner_hex = hex::encode([0x66u8; 32]);
+        let now_ms = now_unix_ms();
+
+        let req1 = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0x11; 16],
+                    sender_agent_id: sender_hex.clone(),
+                    sender_machine_id: machine_hex.clone(),
+                    sender_user_id: owner_hex.clone(),
+                    origin_authenticated: true,
+                    sender_pubkey: sender_kp.public_key().0.to_vec(),
+                    payload: b"first queued message".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms,
+                    protocol_version: 2,
+                },
+                now_ms,
+            )
+            .expect("enqueue 1");
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id1) = req1 else {
+            panic!("expected Inserted");
+        };
+        let req2 = state
+            .dm_requests
+            .enqueue(
+                x0x::dm_requests::NewDmRequest {
+                    request_id: [0x22; 16],
+                    sender_agent_id: sender_hex.clone(),
+                    sender_machine_id: machine_hex.clone(),
+                    sender_user_id: owner_hex.clone(),
+                    origin_authenticated: true,
+                    sender_pubkey: sender_kp.public_key().0.to_vec(),
+                    payload: b"second queued message".to_vec(),
+                    content_type: "text/plain".to_string(),
+                    received_at_ms: now_ms + 10,
+                    protocol_version: 2,
+                },
+                now_ms + 10,
+            )
+            .expect("enqueue 2");
+        let x0x::dm_requests::EnqueueOutcome::Inserted(id2) = req2 else {
+            panic!("expected Inserted");
+        };
+
+        // 1. Rider actor -> 403 on GET, POST accept, DELETE drop.
+        let rider = crate::server::rider_auth::ActorContext::Rider {
+            sub_agent_id: hex::encode([0x99u8; 32]),
+            token_id: 1,
+            token_hash: "00".repeat(32),
+            groups: Vec::new(),
+            scopes: vec!["dm:read".to_string(), "dm:send".to_string()],
+        };
+        let r_list = direct_requests_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider.clone()),
+            axum::extract::Query(ListDirectRequestsQuery::default()),
+        )
+        .await;
+        assert_eq!(r_list.status(), StatusCode::FORBIDDEN);
+        let r_accept = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider.clone()),
+            axum::extract::Path(id1.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(r_accept.status(), StatusCode::FORBIDDEN);
+        let r_drop = direct_requests_drop(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider),
+            axum::extract::Path(id1.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(r_drop.status(), StatusCode::FORBIDDEN);
+
+        // Also prove deny-by-default auth_middleware blocks rider token on /direct/requests*.
+        let router = crate::server::build_api_router(&state);
+        let rider_token = {
+            let mut store = state.rider_tokens.lock().await;
+            let (plaintext, _record) = store
+                .issue(
+                    hex::encode([0x99u8; 32]),
+                    Vec::new(),
+                    None,
+                    3600,
+                    "00".repeat(32),
+                    None,
+                    None,
+                    now_ms / 1000,
+                    vec!["dm:read".to_string(), "dm:send".to_string()],
+                )
+                .await
+                .expect("issue rider token");
+            plaintext
+        };
+        let mw_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/direct/requests")
+                    .header("authorization", format!("Bearer {rider_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("oneshot");
+        assert_eq!(mw_resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Non-durable session token -> 200 on list, 403 on accept and drop.
+        let session_owner = crate::server::rider_auth::ActorContext::Owner { durable: false };
+        let s_list = direct_requests_list(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(session_owner.clone()),
+            axum::extract::Query(ListDirectRequestsQuery::default()),
+        )
+        .await;
+        assert_eq!(s_list.status(), StatusCode::OK);
+        let s_accept = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(session_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s_accept.status(), StatusCode::FORBIDDEN);
+        let s_drop = direct_requests_drop(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(session_owner),
+            axum::extract::Path(id1.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(s_drop.status(), StatusCode::FORBIDDEN);
+
+        // 3. Durable owner: list -> sees both rows; accept id1 -> replays to live
+        //    subscriber, promotes sender to Trusted, removes id1 while keeping id2.
+        let durable_owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+        let mut live_rx = state.agent.subscribe_direct();
+        let accept_resp = direct_requests_accept(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner.clone()),
+            axum::extract::Path(id1.clone()),
+            Some(Json(AcceptDirectRequestBody {
+                trust_sender: Some(true),
+                accept_all_from_sender: false,
+            })),
+        )
+        .await;
+        assert_eq!(accept_resp.status(), StatusCode::OK);
+        let replayed = live_rx
+            .try_recv()
+            .expect("accepted request must replay to live direct subscribers");
+        assert_eq!(replayed.payload, b"first queued message");
+        assert_eq!(
+            replayed.trust_decision,
+            Some(x0x::trust::TrustDecision::Accept)
+        );
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .trust_level(&sender_kp.agent_id()),
+            TrustLevel::Trusted
+        );
+        assert_eq!(state.dm_requests.count(now_unix_ms()).expect("count"), 1);
+        let history_rows = state
+            .agent
+            .history()
+            .expect("history enabled on test state")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(
+            history_rows.len(),
+            1,
+            "accepted request must be committed to history.db"
+        );
+        assert_eq!(history_rows[0].record.payload, b"first queued message");
+
+        // 4. Durable owner: drop id2 -> removes row without leaking to live subscribers or history.
+        let drop_resp = direct_requests_drop(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(durable_owner),
+            axum::extract::Path(id2.clone()),
+            Some(Json(DropDirectRequestBody { block_sender: true })),
+        )
+        .await;
+        assert_eq!(drop_resp.status(), StatusCode::OK);
+        assert!(
+            live_rx.try_recv().is_none(),
+            "dropped request must never leak to live subscribers"
+        );
+        assert_eq!(state.dm_requests.count(now_unix_ms()).expect("count"), 0);
+        let history_after_drop = state
+            .agent
+            .history()
+            .expect("history")
+            .store()
+            .query(&x0x::history::HistoryQuery::default())
+            .expect("query history");
+        assert_eq!(
+            history_after_drop.len(),
+            1,
+            "dropped request must never enter history.db"
+        );
+        assert_eq!(
+            state
+                .contacts
+                .read()
+                .await
+                .trust_level(&sender_kp.agent_id()),
+            TrustLevel::Blocked
+        );
+
+        // 5. Sender-side HTTP 403 `recipient_rejected` carries the exact reason string.
+        let queued_err = x0x::dm::DmError::RecipientRejected {
+            reason: x0x::dm_inbox::DM_ACK_REASON_QUEUED_PENDING_APPROVAL.to_string(),
+        };
+        let (status, Json(err_body)) =
+            direct_send_error_response(&state, &queued_err, true, Some("logical-2470"));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(err_body["error"], "recipient_rejected");
+        assert_eq!(err_body["reason"], "queued_pending_approval");
+    }
+
+    #[tokio::test]
+    async fn issue2470_non_trusted_co_member_completes_welcome_commit_catchup_plumbing() {
+        // Fable MUST Finding 3: prove a non-Trusted group co-member's
+        // welcome_blob, control_blob, treekem_catchup, and direct_metadata
+        // commit frames decode cleanly and pass the internal plumbing prefix
+        // exemption, while an ordinary DM from the same co-member does NOT.
+        let welcome = serde_json::json!({
+            "type": "offer",
+            "group_id": "group-2470",
+            "welcome_id": "welcome-1",
+            "byte_len": 16,
+            "chunk_size": 16,
+            "total_chunks": 1,
+            "blake3_hex": "00".repeat(32),
+        });
+        let welcome_bytes = serde_json::to_vec(&welcome).expect("welcome json");
+        assert!(x0x::dm_inbox::is_internal_plumbing_payload(&welcome_bytes));
+        let msg = x0x::direct::DirectMessage::new_verified(
+            x0x::identity::AgentId([0x41; 32]),
+            x0x::identity::MachineId([0x42; 32]),
+            welcome_bytes,
+            true,
+            Some(x0x::trust::TrustDecision::Unknown),
+        );
+        assert!(
+            super::super::named_groups::decode_welcome_blob_message(&msg).is_some(),
+            "non-Trusted co-member WelcomeBlobMessage must decode after exemption"
+        );
+
+        let catchup_bytes = serde_json::to_vec(&serde_json::json!({
+            "message_type": "treekem_catchup_request",
+            "group_id": "group-2470",
+        }))
+        .expect("catchup json");
+        assert!(x0x::dm_inbox::is_internal_plumbing_payload(&catchup_bytes));
+
+        let commit_event_bytes = serde_json::to_vec(&serde_json::json!({
+            "event": "member_added",
+            "group_id": "group-2470",
+            "revision": 2,
+            "actor": "aa".repeat(32),
+            "agent_id": "bb".repeat(32),
+        }))
+        .expect("metadata json");
+        assert!(x0x::dm_inbox::is_internal_plumbing_payload(
+            &commit_event_bytes
+        ));
+
+        // Ordinary user messages from the same non-Trusted co-member are NOT exempt.
+        assert!(!x0x::dm_inbox::is_internal_plumbing_payload(
+            b"hello co-member plain text"
+        ));
+        assert!(!x0x::dm_inbox::is_internal_plumbing_payload(
+            br#"{"text":"hello json"}"#
+        ));
     }
 }
