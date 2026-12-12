@@ -1305,7 +1305,7 @@ class TestKvStoreHardeningAndEvidence(unittest.TestCase):
         note = MOD.PLAIN_SIGNED_KV_ANTI_ENTROPY_NOTE
         self.assertEqual(
             note,
-            "known gap: plain signed stores have no post-bootstrap anti-entropy (issue link TBD)",
+            "known gap: plain signed stores have no post-bootstrap anti-entropy (saorsa-labs/x0x#2502)",
         )
 
         # R0b failing R4 stays FAIL, with note present in check and RESULT.md.
