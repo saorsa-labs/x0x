@@ -840,6 +840,7 @@ function makeEl(id=''){
     id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
     appendChild(c){this.children.push(c);return c},remove(){},focus(){},
     querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
     scrollTop:0,scrollHeight:0,
   };
 }
@@ -960,6 +961,7 @@ function makeEl(id=''){
     id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
     appendChild(c){this.children.push(c);return c},remove(){},focus(){},
     querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
     scrollTop:0,scrollHeight:0,
   };
 }
@@ -1067,6 +1069,7 @@ function makeEl(id=''){
     id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
     appendChild(c){this.children.push(c);return c},remove(){},focus(){},
     querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
     scrollTop:0,scrollHeight:0,
   };
 }
@@ -1170,6 +1173,7 @@ function makeEl(id=''){
     classList:{add(){},remove(){},toggle(){},contains(){return false}},
     appendChild(c){this.children.push(c);return c},remove(){},focus(){},
     querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
   };
 }
 (async()=>{
