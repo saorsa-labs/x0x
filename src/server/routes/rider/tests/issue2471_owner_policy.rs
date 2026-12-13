@@ -1014,3 +1014,334 @@ async fn rider_without_dm_send_scope_learns_nothing_about_the_allow_policy() {
         assert!(body.get("reason").is_none(), "{body}");
     }
 }
+
+#[tokio::test]
+async fn rider_with_expired_delegation_learns_nothing_about_the_allow_policy() {
+    let local = Local::new().await;
+    let sub = AgentKeypair::generate().unwrap();
+    let sub_hex = hex::encode(sub.agent_id().as_bytes());
+    let scopes: Vec<String> = ["inbox:read", "dm:read", "dm:send"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let now = unix_now_secs();
+    let cert = AgentCertificate::issue(&local.owner, &sub).unwrap();
+    let (payload_b64, signature) = x0x::groups::sign_rider_delegation_v2(
+        &sub,
+        &local.hex(),
+        &[],
+        &["inbox:read".to_string(), "dm:send".to_string()],
+        1,
+        0,
+        0,
+        now.saturating_sub(1),
+    )
+    .unwrap();
+    let expired_delegation = x0x::groups::RiderDelegation {
+        cert_b64: BASE64.encode(cert.to_storage_bytes().unwrap()),
+        payload_b64,
+        signature,
+    };
+    let (_token, record) = local
+        .state
+        .rider_tokens
+        .lock()
+        .await
+        .issue(
+            sub_hex.clone(),
+            Vec::new(),
+            None,
+            600,
+            "dd".repeat(32),
+            None,
+            Some(expired_delegation),
+            now,
+            scopes.clone(),
+        )
+        .await
+        .unwrap();
+    let expired_rider = LocalRider {
+        sub_hex: sub_hex.clone(),
+        actor: ActorContext::Rider {
+            sub_agent_id: sub_hex,
+            token_id: record.token_id,
+            token_hash: record.token_hash.clone(),
+            groups: Vec::new(),
+            scopes,
+        },
+        record,
+    };
+
+    let trusted = local.trusted_daemon(None).await;
+    let blocked = Remote::new();
+    local
+        .set_trust(&blocked, x0x::contacts::TrustLevel::Blocked)
+        .await;
+    let pinned_elsewhere = Remote::new();
+    local.bind(&pinned_elsewhere).await;
+    {
+        let mut contacts = local.state.contacts.write().await;
+        contacts.add(x0x::contacts::Contact {
+            agent_id: pinned_elsewhere.id(),
+            trust_level: x0x::contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: now,
+            last_seen: None,
+            identity_type: x0x::contacts::IdentityType::Pinned,
+            machines: vec![x0x::contacts::MachineRecord {
+                machine_id: MachineId([0x77; 32]),
+                label: None,
+                first_seen: 0,
+                last_seen: 0,
+                pinned: true,
+            }],
+            dm_capabilities: None,
+        });
+    }
+    let stranger = Remote::new();
+
+    for remote in [&trusted, &blocked, &pinned_elsewhere, &stranger] {
+        let (status, body) = local
+            .send(&expired_rider, &remote.hex(), &"ab".repeat(32), "x")
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(body["reason"], "delegation_dm_denied", "{body}");
+    }
+
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    let (status, body) = local
+        .send(&expired_rider, &trusted.hex(), &"ab".repeat(32), "x")
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason"], "delegation_dm_denied", "{body}");
+}
+
+#[tokio::test]
+async fn stranger_target_with_active_share_grant_triggers_no_lookup_or_hint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let local = Local::new().await;
+    let _store = local.start_evidence().await;
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&lookup_calls);
+    assert!(local
+        .state
+        .agent
+        .peer_evidence()
+        .lookup_responder
+        .set(Arc::new(move |_| {
+            let calls = Arc::clone(&calls);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            })
+        }))
+        .is_ok());
+
+    let other_grantee = Remote::new();
+    let now = unix_now_secs();
+    let grants = x0x::share_grant::ShareGrantStore::in_memory(
+        local.state.agent.agent_id(),
+        Some(local.owner.user_id()),
+    );
+    let grant = x0x::share_grant::ShareGrant::sign(
+        &local.owner,
+        [0x51; 32],
+        x0x::share_grant::Grantee::Agent(other_grantee.id()),
+        vec![local.state.agent.agent_id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    grants.accept(grant, now).await.unwrap();
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(Arc::new(grants));
+
+    let stranger = Remote::new();
+    let bound_stranger = Remote::new();
+    local.bind(&bound_stranger).await;
+
+    let not_allowed = Some((StatusCode::FORBIDDEN, "target_not_allowed".to_string()));
+    for target in [&stranger, &bound_stranger] {
+        let started = std::time::Instant::now();
+        let outcome = local.refusal(target).await;
+        let elapsed = started.elapsed();
+        assert_eq!(outcome, not_allowed);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stranger evaluation waited {elapsed:?}"
+        );
+        assert_eq!(lookup_calls.load(Ordering::SeqCst), 0);
+        assert!(local
+            .state
+            .agent
+            .peer_evidence()
+            .lookup_hints
+            .machines_for_testing(target.id())
+            .is_empty());
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn contended_dm_grant_store_returns_503_trust_evidence_busy() {
+    let local = Local::new().await;
+    let other_user = UserKeypair::generate().unwrap();
+    let grant_holder = Remote::new();
+    local.announce(&grant_holder, Some(&other_user)).await;
+    local.bind(&grant_holder).await;
+
+    let now = unix_now_secs();
+    let grants = Arc::new(x0x::share_grant::ShareGrantStore::in_memory(
+        local.state.agent.agent_id(),
+        Some(local.owner.user_id()),
+    ));
+    let grant = x0x::share_grant::ShareGrant::sign(
+        &local.owner,
+        [0x61; 32],
+        x0x::share_grant::Grantee::Agent(grant_holder.id()),
+        vec![local.state.agent.agent_id()],
+        vec![x0x::share_grant::ShareCap::Dm],
+        now.saturating_sub(10),
+        now + 3_600,
+    )
+    .unwrap();
+    grants.accept(grant, now).await.unwrap();
+    local
+        .state
+        .agent
+        .owner_trust()
+        .install_share_grant_store(Arc::clone(&grants));
+    assert_eq!(local.refusal(&grant_holder).await, None);
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&entered);
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let grants_for_thread = Arc::clone(&grants);
+    let writer = std::thread::spawn(move || {
+        let held = grants_for_thread.hold_state_for_testing();
+        signal.notify_one();
+        let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        drop(held);
+    });
+    entered.notified().await;
+
+    let outcome = local.refusal(&grant_holder).await;
+    let _ = release.send(());
+    writer.join().unwrap();
+
+    assert_eq!(
+        outcome,
+        Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "trust_evidence_busy".to_string()
+        ))
+    );
+    assert_eq!(local.refusal(&grant_holder).await, None);
+}
+
+#[tokio::test]
+async fn revoked_target_and_resync_hold_are_refused_outbound() {
+    let local = Local::new().await;
+    let blocked = Some((StatusCode::FORBIDDEN, "target_blocked".to_string()));
+    let busy = Some((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "trust_evidence_busy".to_string(),
+    ));
+
+    let agent_revoked = local.trusted_daemon(None).await;
+    let record = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Agent(agent_revoked.id()),
+        agent_revoked.daemon.public_key(),
+        agent_revoked.daemon.secret_key(),
+        unix_now_secs(),
+        Some("test".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(record, None)
+        .unwrap());
+    assert_eq!(local.refusal(&agent_revoked).await, blocked);
+
+    let contact_revoked = Remote::new();
+    {
+        let mut contacts = local.state.contacts.write().await;
+        contacts.revoke(&contact_revoked.id(), "test");
+        contacts.set_trust(&contact_revoked.id(), x0x::contacts::TrustLevel::Trusted);
+    }
+    assert_eq!(local.refusal(&contact_revoked).await, blocked);
+
+    let machine_revoked = local.trusted_daemon(None).await;
+    let record = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::Machine(machine_revoked.machine),
+        machine_revoked.machine_key.public_key(),
+        machine_revoked.machine_key.secret_key(),
+        unix_now_secs(),
+        Some("test".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(record, None)
+        .unwrap());
+    assert_eq!(local.refusal(&machine_revoked).await, blocked);
+
+    let binding_revoked = local.same_owner_daemon().await;
+    let cert = AgentCertificate::issue(&local.owner, &binding_revoked.daemon).unwrap();
+    let record = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::AgentMachineBinding(
+            x0x::revocation::AgentMachineBinding {
+                agent: binding_revoked.id(),
+                machine: binding_revoked.machine,
+                move_epoch: 1,
+            },
+        ),
+        local.owner.public_key(),
+        local.owner.secret_key(),
+        unix_now_secs(),
+        Some("test".to_string()),
+    )
+    .unwrap();
+    assert!(local
+        .state
+        .agent
+        .revocation_set()
+        .write()
+        .await
+        .verify_and_insert(record, Some(&cert))
+        .unwrap());
+    assert_eq!(local.refusal(&binding_revoked).await, blocked);
+
+    let trusted = local.trusted_daemon(None).await;
+    let same_owner = local.same_owner_daemon().await;
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    assert_eq!(local.refusal(&trusted).await, busy);
+    assert_eq!(local.refusal(&same_owner).await, busy);
+    let self_err = require_owner_allows_dm(&local.state, &local.state.agent.agent_id())
+        .await
+        .expect_err("resync hold must refuse self send");
+    assert_eq!(self_err.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = axum::body::to_bytes(self_err.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["reason"], "trust_evidence_busy");
+}

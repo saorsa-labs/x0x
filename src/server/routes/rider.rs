@@ -1689,34 +1689,116 @@ async fn require_owner_allows_dm(
     state: &AppState,
     target: &x0x::identity::AgentId,
 ) -> Result<(), Response> {
+    {
+        let revoked = state.agent.revocation_set();
+        let revoked = revoked.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(api_error_with_reason(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation state requires resync; retry the send",
+                "trust_evidence_busy",
+            )
+            .into_response());
+        }
+        if revoked.is_agent_revoked(target) {
+            return Err(api_error_with_reason(
+                StatusCode::FORBIDDEN,
+                "the target daemon is revoked",
+                "target_blocked",
+            )
+            .into_response());
+        }
+    }
     if *target == state.agent.agent_id() {
         return Ok(());
     }
-    // A target that no authority store names cannot be a same-owner agent, a
-    // grant holder or a pinned match. The all-zero machine names no machine,
-    // so only the contact rules decide: `Trusted` passes, `Blocked` and a
-    // pinned contact do not.
-    let (machine, machine_busy) = match state
+    if state.contacts.read().await.is_revoked(target) {
+        return Err(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "the target daemon is revoked",
+            "target_blocked",
+        )
+        .into_response());
+    }
+    let (decision, evidence_busy) = match state
         .agent
         .owner_trust()
         .try_authority_machine(target)
         .await
     {
-        crate::owner_trust::NonblockingEval::Done(machine) => {
-            (machine.unwrap_or(x0x::identity::MachineId([0; 32])), false)
+        crate::owner_trust::NonblockingEval::Done(Some(machine)) => {
+            {
+                let revoked = state.agent.revocation_set();
+                let revoked = revoked.read().await;
+                if revoked.revocation_resync_required() {
+                    return Err(api_error_with_reason(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "revocation state requires resync; retry the send",
+                        "trust_evidence_busy",
+                    )
+                    .into_response());
+                }
+                if revoked.is_agent_revoked(target)
+                    || revoked.is_machine_revoked(&machine)
+                    || revoked.is_binding_revoked(target, &machine)
+                {
+                    return Err(api_error_with_reason(
+                        StatusCode::FORBIDDEN,
+                        "the target daemon is revoked",
+                        "target_blocked",
+                    )
+                    .into_response());
+                }
+            }
+            state
+                .agent
+                .dm_allow_decision_nonblocking(target, &machine)
+                .await
         }
-        crate::owner_trust::NonblockingEval::Busy => (x0x::identity::MachineId([0; 32]), true),
+        crate::owner_trust::NonblockingEval::Done(None) => {
+            let contacts = state.contacts.read().await;
+            let decision = match contacts.get(target) {
+                None => x0x::trust::TrustDecision::Unknown,
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Blocked => {
+                    x0x::trust::TrustDecision::RejectBlocked
+                }
+                Some(c) if c.identity_type == x0x::contacts::IdentityType::Pinned => {
+                    x0x::trust::TrustDecision::RejectMachineMismatch
+                }
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Trusted => {
+                    x0x::trust::TrustDecision::Accept
+                }
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Known => {
+                    x0x::trust::TrustDecision::AcceptWithFlag
+                }
+                Some(_) => x0x::trust::TrustDecision::Unknown,
+            };
+            (decision, false)
+        }
+        crate::owner_trust::NonblockingEval::Busy => {
+            let contacts = state.contacts.read().await;
+            let decision = match contacts.get(target) {
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Blocked => {
+                    x0x::trust::TrustDecision::RejectBlocked
+                }
+                Some(c)
+                    if c.identity_type != x0x::contacts::IdentityType::Pinned
+                        && c.trust_level == x0x::contacts::TrustLevel::Trusted =>
+                {
+                    x0x::trust::TrustDecision::Accept
+                }
+                _ => x0x::trust::TrustDecision::Unknown,
+            };
+            (decision, true)
+        }
     };
-    let (decision, evidence_busy) = state.agent.dm_allow_decision(target, &machine, false).await;
     let (reason, detail) = match decision {
         x0x::trust::TrustDecision::Accept => return Ok(()),
         x0x::trust::TrustDecision::RejectBlocked => (
             "target_blocked",
             "the owner has blocked the target daemon",
         ),
-        // Every other refusal needs the evidence store. While it cannot be
-        // read the answer is not known, and the rider must retry.
-        _ if machine_busy || evidence_busy => {
+        _ if evidence_busy => {
             return Err(api_error_with_reason(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "owner trust evidence is busy; retry the send",
@@ -1773,15 +1855,6 @@ pub(in crate::server) async fn rider_dm_send(
     let Some(delegation) = record.delegation.clone() else {
         return forbidden("rider token lacks a sub-agent-signed delegation").into_response();
     };
-    if let Err(refusal) = require_owner_allows_dm(&state, &target_daemon).await {
-        tracing::info!(
-            sub_agent = %sub_agent_id,
-            target_daemon = %req.daemon_agent_id,
-            status = %refusal.status(),
-            "rider DM not sent: the owner's allow policy did not admit the target daemon"
-        );
-        return refusal;
-    }
     let provenance = x0x::groups::RiderProvenance {
         sub_agent_id: sub_agent_id.clone(),
         rider_token_id: token_id,
@@ -1803,6 +1876,15 @@ pub(in crate::server) async fn rider_dm_send(
             "delegation_dm_denied",
         )
         .into_response();
+    }
+    if let Err(refusal) = require_owner_allows_dm(&state, &target_daemon).await {
+        tracing::info!(
+            sub_agent = %sub_agent_id,
+            target_daemon = %req.daemon_agent_id,
+            status = %refusal.status(),
+            "rider DM not sent: the owner's allow policy did not admit the target daemon"
+        );
+        return refusal;
     }
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,

@@ -9371,6 +9371,7 @@ impl Agent {
     ///
     /// Pass `origin_authenticated = false` unless the transport or a fresh
     /// attestation proved that `machine` is where `agent` runs now.
+    #[cfg(test)]
     pub(crate) async fn dm_allow_decision(
         &self,
         agent: &identity::AgentId,
@@ -9392,6 +9393,68 @@ impl Agent {
             origin_authenticated,
         )
         .await
+    }
+
+    pub(crate) async fn dm_allow_decision_nonblocking(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+    ) -> (trust::TrustDecision, bool) {
+        let base = {
+            let contacts = self.contact_store.read().await;
+            trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                agent_id: agent,
+                machine_id: machine,
+            })
+        };
+        if matches!(
+            base,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (base, false);
+        }
+        let decision = match self
+            .owner_trust
+            .evaluate_pair_with_origin_eval(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(pair) => pair.decision,
+            owner_trust::NonblockingEval::Busy => return (base, true),
+        };
+        if matches!(
+            decision,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (decision, false);
+        }
+        match self
+            .owner_trust
+            .grant_access_nonblocking(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(eval) if eval.access.dm => {
+                (trust::TrustDecision::Accept, false)
+            }
+            owner_trust::NonblockingEval::Done(_) => (decision, false),
+            owner_trust::NonblockingEval::Busy => (decision, true),
+        }
     }
 }
 
