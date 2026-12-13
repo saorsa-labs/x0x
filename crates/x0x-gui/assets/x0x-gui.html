@@ -99,13 +99,13 @@ a:hover{text-decoration:underline}
 .sb-collapse:hover{color:var(--cy)}
 
 /* Collapsed sidebar */
-#app.collapsed .sb-logo span,#app.collapsed .sb-identity .name,#app.collapsed .sb-identity .chain,
-#app.collapsed .sb-section-title span,#app.collapsed .sb-section-title button,
-#app.collapsed .sb-item span:not(.icon):not(.dot),#app.collapsed .sb-item .badge-count,
-#app.collapsed .sb-sub{display:none}
-#app.collapsed .sb-item{padding-left:0;justify-content:center}
-#app.collapsed .sb-identity{text-align:center}
-#app.collapsed .sb-identity .aid{font-size:9px}
+#app.collapsed:not(.sb-expanded) .sb-logo span,#app.collapsed:not(.sb-expanded) .sb-identity .name,#app.collapsed:not(.sb-expanded) .sb-identity .chain,
+#app.collapsed:not(.sb-expanded) .sb-section-title span,#app.collapsed:not(.sb-expanded) .sb-section-title button,
+#app.collapsed:not(.sb-expanded) .sb-item span:not(.icon):not(.dot),#app.collapsed:not(.sb-expanded) .sb-item .badge-count,
+#app.collapsed:not(.sb-expanded) .sb-sub{display:none}
+#app.collapsed:not(.sb-expanded) .sb-item{padding-left:0;justify-content:center}
+#app.collapsed:not(.sb-expanded) .sb-identity{text-align:center}
+#app.collapsed:not(.sb-expanded) .sb-identity .aid{font-size:9px}
 
 /* ═══════════════════════════════════════════════════════════════════
    SECTION 4: COMPONENTS
@@ -528,15 +528,21 @@ tr:hover td{background:rgba(255,255,255,.01)}
 /* ═══════════════════════════════════════════════════════════════════
    SECTION 9: RESPONSIVE
    ═══════════════════════════════════════════════════════════════════ */
-@media(max-width:1200px){
+@media(min-width:701px) and (max-width:1200px){
+  /* Medium windows show a narrow icon strip by default. The strip's toggle
+     opens the full sidebar as an overlay (#app.sb-expanded), so the main
+     column keeps its width and position. */
   #app{grid-template-columns:var(--sidebar-min) 1fr 0px}
   #app.detail-open{grid-template-columns:var(--sidebar-min) 1fr var(--detail)}
-  #sidebar .sb-logo span,#sidebar .sb-identity .name,#sidebar .sb-identity .chain,
-  .sb-section-title span,.sb-section-title button,
-  .sb-item span:not(.icon):not(.dot),.sb-item .badge-count,.sb-sub{display:none}
-  .sb-item{padding-left:0;justify-content:center}
-  .sb-identity{text-align:center}
-  .sb-identity .aid{font-size:9px}
+  #app:not(.sb-expanded) #sidebar .sb-logo span,#app:not(.sb-expanded) #sidebar .sb-identity .name,#app:not(.sb-expanded) #sidebar .sb-identity .chain,
+  #app:not(.sb-expanded) .sb-section-title span,#app:not(.sb-expanded) .sb-section-title button,
+  #app:not(.sb-expanded) .sb-item span:not(.icon):not(.dot),#app:not(.sb-expanded) .sb-item .badge-count,#app:not(.sb-expanded) .sb-sub{display:none}
+  #app:not(.sb-expanded) .sb-item{padding-left:0;justify-content:center}
+  #app:not(.sb-expanded) .sb-identity{text-align:center}
+  #app:not(.sb-expanded) .sb-identity .aid{font-size:9px}
+  #app.sb-expanded #sidebar{position:fixed;left:0;top:0;bottom:32px;width:var(--sidebar);z-index:100;box-shadow:4px 0 24px rgba(0,0,0,.5)}
+  #app.sb-expanded #main{grid-column:2}
+  #app.sb-expanded #detail{grid-column:3}
 }
 @media(max-width:700px){
   #app{grid-template-columns:1fr!important;grid-template-rows:1fr 32px!important}
@@ -636,7 +642,7 @@ tr:hover td{background:rgba(255,255,255,.01)}
     <div class="chain" id="sb-chain"></div>
   </div>
   <div class="sb-section" style="flex:1;overflow-y:auto">
-    <div class="sb-item" id="sb-home" onclick="navigate('homespace')"><span class="icon">&#127968;</span><span>Home</span></div>
+    <div class="sb-item" id="sb-home" onclick="navigate('homespace')" title="Home"><span class="icon">&#127968;</span><span>Home</span></div>
     <div class="sb-section-title" onclick="toggleSection('spaces')" style="cursor:pointer">
       <span>Spaces</span>
       <span style="display:flex;gap:2px">
@@ -649,19 +655,19 @@ tr:hover td{background:rgba(255,255,255,.01)}
     <div class="sb-section-title" onclick="toggleSection('dms')" style="cursor:pointer"><span>Direct Messages</span></div>
     <div id="sb-dms" class="sb-collapsible"></div>
     <div class="sb-section-title"><span>System</span></div>
-    <div class="sb-item" onclick="navigate('discover')"><span class="icon">&#128270;</span><span>Discover</span></div>
-    <div class="sb-item" onclick="navigate('people')"><span class="icon">&#128101;</span><span>People</span></div>
-    <div class="sb-item" onclick="navigate('network')"><span class="icon">&#127760;</span><span>Network</span></div>
-    <div class="sb-item" onclick="navigate('presence')"><span class="icon">&#128336;</span><span>Presence</span></div>
-    <div class="sb-item" onclick="navigate('mls')"><span class="icon">&#128274;</span><span>Encrypted Groups</span></div>
-    <div class="sb-item" onclick="navigate('admin')"><span class="icon">&#128295;</span><span>Admin</span></div>
-    <div class="sb-item" onclick="navigate('constitution')"><span class="icon">&#128220;</span><span>Constitution</span></div>
-    <div class="sb-item" onclick="navigate('settings')"><span class="icon">&#9881;</span><span>Settings</span></div>
-    <div class="sb-item" onclick="navigate('about')"><span class="icon">&#9432;</span><span>About</span></div>
+    <div class="sb-item" onclick="navigate('discover')" title="Discover"><span class="icon">&#128270;</span><span>Discover</span></div>
+    <div class="sb-item" onclick="navigate('people')" title="People"><span class="icon">&#128101;</span><span>People</span></div>
+    <div class="sb-item" onclick="navigate('network')" title="Network"><span class="icon">&#127760;</span><span>Network</span></div>
+    <div class="sb-item" onclick="navigate('presence')" title="Presence"><span class="icon">&#128336;</span><span>Presence</span></div>
+    <div class="sb-item" onclick="navigate('mls')" title="Encrypted Groups"><span class="icon">&#128274;</span><span>Encrypted Groups</span></div>
+    <div class="sb-item" onclick="navigate('admin')" title="Admin"><span class="icon">&#128295;</span><span>Admin</span></div>
+    <div class="sb-item" onclick="navigate('constitution')" title="Constitution"><span class="icon">&#128220;</span><span>Constitution</span></div>
+    <div class="sb-item" onclick="navigate('settings')" title="Settings"><span class="icon">&#9881;</span><span>Settings</span></div>
+    <div class="sb-item" onclick="navigate('about')" title="About"><span class="icon">&#9432;</span><span>About</span></div>
     <div class="sb-item" id="sb-signout" onclick="signOut()" title="End this browser session"><span class="icon">&#9099;</span><span>Sign out</span></div>
   </div>
   <div class="sb-footer">
-    <button class="sb-collapse" onclick="toggleSidebar()" title="Toggle sidebar">&#9664;</button>
+    <button class="sb-collapse" id="sb-collapse" onclick="toggleSidebar()" title="Collapse sidebar" aria-label="Collapse sidebar" aria-controls="sidebar" aria-expanded="true">&#9664;</button>
   </div>
 </nav>
 
@@ -1054,7 +1060,7 @@ async function refreshAgentIdentity(){
     const curAgent=a.agent_id||'';
     if(prevAgent&&curAgent&&prevAgent!==curAgent){
       // Identity changed (e.g. after purge+reinstall) — clear stale prefs.
-      LS.del('display_name');LS.del('card_link');LS.del('sidebar_collapsed');
+      LS.del('display_name');LS.del('card_link');LS.del('sidebar_collapsed');LS.del('sidebar_expanded_medium');
     }
     if(curAgent)LS.set('last_agent_id',curAgent);
     if(curAgent)S.set('agentId',curAgent);
@@ -1224,6 +1230,7 @@ function navigate(view,data){
   renderView();
   updateSidebarActive();
   document.getElementById('sidebar').classList.remove('open');
+  if(SB_MEDIUM.matches&&document.getElementById('app').classList.contains('sb-expanded'))setSidebarExpandedMedium(false);
 }
 function navigateSpace(id,app){navigate('space',{spaceId:id,spaceApp:app||'chat'})}
 function navigateDm(agentId){navigate('dm',{dmTarget:agentId})}
@@ -1378,12 +1385,53 @@ function toggleSection(id){
   if(el)el.classList.toggle('collapsed');
 }
 
+// Medium windows (701-1200 px) show an icon strip by default. There the
+// toggle opens the full sidebar as an overlay instead of the wide-window
+// collapse, which the strip already implies.
+const SB_MEDIUM=window.matchMedia('(min-width:701px) and (max-width:1200px)');
+function sidebarLabelsShown(){
+  const app=document.getElementById('app');
+  if(SB_MEDIUM.matches)return app.classList.contains('sb-expanded');
+  return !app.classList.contains('collapsed');
+}
+function applySidebarState(){
+  const app=document.getElementById('app');
+  app.classList.toggle('sb-expanded',SB_MEDIUM.matches&&LS.get('sidebar_expanded_medium',false));
+  const btn=document.getElementById('sb-collapse');
+  if(!btn)return;
+  const shown=sidebarLabelsShown();
+  const label=shown?'Collapse sidebar':'Show sidebar labels';
+  btn.innerHTML=shown?'&#9664;':'&#9654;';
+  btn.title=label;
+  btn.setAttribute('aria-label',label);
+  btn.setAttribute('aria-expanded',shown?'true':'false');
+}
+function setSidebarExpandedMedium(on){
+  LS.set('sidebar_expanded_medium',!!on);
+  applySidebarState();
+}
 function toggleSidebar(){
+  if(SB_MEDIUM.matches){
+    setSidebarExpandedMedium(!document.getElementById('app').classList.contains('sb-expanded'));
+    return;
+  }
   const c=!S.get('sidebarCollapsed');
   S.set('sidebarCollapsed',c);
   document.getElementById('app').classList.toggle('collapsed',c);
   LS.set('sidebar_collapsed',c);
+  applySidebarState();
 }
+applySidebarState();
+if(SB_MEDIUM.addEventListener)SB_MEDIUM.addEventListener('change',applySidebarState);
+// Close the medium-window overlay with Esc or a click outside it.
+document.addEventListener('keydown',e=>{
+  if(e.key==='Escape'&&SB_MEDIUM.matches&&document.getElementById('app').classList.contains('sb-expanded'))setSidebarExpandedMedium(false);
+});
+document.addEventListener('pointerdown',e=>{
+  if(!SB_MEDIUM.matches||!document.getElementById('app').classList.contains('sb-expanded'))return;
+  const sb=document.getElementById('sidebar');
+  if(sb&&!sb.contains(e.target))setSidebarExpandedMedium(false);
+});
 
 /* ═══════════════════════════════════════════════════════════════════
    JS SECTION 3B: CHANNELS & THREADS
@@ -2164,6 +2212,7 @@ function renderSidebar(){
   document.getElementById('sb-name').textContent=LS.get('display_name','')||'Agent';
   document.getElementById('sb-aid').textContent=aid?short(aid,12):'...';
   document.getElementById('sb-chain').textContent=uid?'User \u00b7 Agent \u00b7 Machine':'Agent \u00b7 Machine';
+  document.getElementById('sb-identity').title=(LS.get('display_name','')||'Agent')+(aid?'\n'+aid:'');
 
   // Spaces — sort by last activity (most recent first)
   const sortedGroups=[...groups].sort((a,b)=>(b.created_at||0)-(a.created_at||0));
@@ -2195,7 +2244,7 @@ function renderSidebar(){
       const appIcons={board:'&#128203;',files:'&#128193;',swarm:'&#128029;',feed:'&#128240;',wiki:'&#128214;',web:'&#127760;',scratch:'&#128221;'};
       const apps=['board','files','swarm','feed','wiki','web','scratch'];
       apps.forEach(a=>{
-        sh+='<div class="sb-item'+(sapp===a?' active':'')+'" onclick="navigateSpace(\''+escJs(g.group_id)+'\',\''+a+'\')">';
+        sh+='<div class="sb-item'+(sapp===a?' active':'')+'" onclick="navigateSpace(\''+escJs(g.group_id)+'\',\''+a+'\')" title="'+esc((g.name||'Space')+' \u00b7 '+a.charAt(0).toUpperCase()+a.slice(1))+'">';
         sh+='<span class="icon">'+appIcons[a]+'</span><span>'+a.charAt(0).toUpperCase()+a.slice(1)+'</span></div>';
       });
       sh+='</div>';
