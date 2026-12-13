@@ -166,9 +166,10 @@ UNSUPPORTED_PREREQ_NOTES = {
         "attests, so the injector crafts the wire bytes via "
         "x0x::crdt::forge_unattested_delta_bytes and publishes them through "
         "the daemon's /publish API. Build it with `cargo build --release "
-        "--bin x0xd-forge-injector` (the release recipe provisions it). The "
-        "other variants (malformed-sig, attacker-key, wrong-agent, "
-        "wrong-scope) are proven at the store/CRDT regression layer"
+        "--features forge-injector --bin x0xd-forge-injector` (the release "
+        "recipe provisions it). The other variants (malformed-sig, "
+        "attacker-key, wrong-agent, wrong-scope) are proven at the "
+        "store/CRDT regression layer"
     ),
 }
 
@@ -2238,8 +2239,8 @@ def run_forged_first_seen_gate(args, out_dir):
     if not inj or not pathlib.Path(inj).is_file():
         note = UNSUPPORTED_PREREQ_NOTES["forged_first_seen_task"]
         log("forged_first_seen_task: UNSUPPORTED — in-repo injector absent "
-            f"at {inj}; build `cargo build --release --bin x0xd-forge-injector` "
-            "(the release recipe provisions it)")
+            f"at {inj}; build `cargo build --release --features forge-injector "
+            "--bin x0xd-forge-injector` (the release recipe provisions it)")
         gate.update({"status": "unsupported", "unsupported": note,
                      "injector": str(inj) if inj else None})
         return gate
