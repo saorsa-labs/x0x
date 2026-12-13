@@ -13,15 +13,30 @@
 pub async fn start_mock_server(
     response_json: serde_json::Value,
 ) -> (String, tokio::sync::oneshot::Sender<()>) {
+    start_mock_server_with_status(200, response_json).await
+}
+
+/// Like [`start_mock_server`], but every response except `GET /health`
+/// carries `status`, so tests can drive a command's error path with a daemon
+/// refusal body. `/health` answers 200 so `ensure_running` passes.
+pub async fn start_mock_server_with_status(
+    status: u16,
+    response_json: serde_json::Value,
+) -> (String, tokio::sync::oneshot::Sender<()>) {
     use std::sync::Arc;
 
     let json = Arc::new(response_json);
-    let app = axum::Router::new().fallback(move |_req: axum::extract::Request| {
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
         let json = Arc::clone(&json);
+        let status = if req.uri().path() == "/health" {
+            200
+        } else {
+            status
+        };
         async move {
             let body = serde_json::to_vec(&*json).unwrap();
             axum::response::Response::builder()
-                .status(200)
+                .status(status)
                 .header("content-type", "application/json")
                 .body(axum::body::Body::from(body))
                 .unwrap()

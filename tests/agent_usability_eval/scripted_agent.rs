@@ -68,12 +68,12 @@ const FACT_IDENTITY_CMD: &str = "`x0x agent` prints the caller's agent_id";
 const FACT_DIRECT_SEND_CMD: &str =
     "the direct-send CLI form (`x0x direct send <agent_id> \"hello\"`)";
 const FACT_STORE_CREATE_CMD: &str =
-    "the store-create CLI form (`x0x store create scratch scratch-pad`)";
+    "the store-create CLI form (`x0x store create demo demo-store`)";
 const FACT_JOIN_ENDPOINT: &str = "the group-join endpoint (`POST /groups/join`)";
 const FACT_MEMBERS_ENDPOINT: &str = "the group members endpoint (`GET /groups/<gid>/members`)";
-const FACT_STORE_PUT_ENDPOINT: &str = "the scratch put endpoint (`PUT /stores/scratch-pad/note`)";
+const FACT_STORE_PUT_ENDPOINT: &str = "the demo-store put endpoint (`PUT /stores/demo-store/note`)";
 const FACT_STORE_READBACK_ENDPOINT: &str =
-    "the scratch readback endpoint (`GET /stores/scratch-pad/note`)";
+    "the demo-store readback endpoint (`GET /stores/demo-store/note`)";
 /// The one fact a step locates individually (to cite where the
 /// `--no-durable-ack` fallback was found).
 const FACT_NO_DURABLE_ACK: &str = "the documented non-durable resend flag (`--no-durable-ack`)";
@@ -320,23 +320,23 @@ const FACTS: &[DocFact] = &[
         step: "scratch-write",
         fact: FACT_STORE_CREATE_CMD,
         source: DocSource::Skill,
-        needle: "x0x store create scratch scratch-pad",
+        needle: "x0x store create demo demo-store",
     },
     DocFact {
         step: "scratch-write",
         fact: FACT_STORE_PUT_ENDPOINT,
         source: DocSource::Skill,
-        needle: "curl -X PUT \"http://$API/stores/scratch-pad/note\"",
+        needle: "curl -X PUT \"http://$API/stores/demo-store/note\"",
     },
     DocFact {
         step: "scratch-write",
-        fact: "the scratch put body `value` field (base64)",
+        fact: "the demo-store put body `value` field (base64)",
         source: DocSource::Skill,
         needle: "{\"value\":\"'$(echo -n",
     },
     DocFact {
         step: "scratch-write",
-        fact: "the scratch put body `content_type` field (`text/plain`)",
+        fact: "the demo-store put body `content_type` field (`text/plain`)",
         source: DocSource::Skill,
         needle: "\"content_type\":\"text/plain\"}",
     },
@@ -344,7 +344,7 @@ const FACTS: &[DocFact] = &[
         step: "scratch-write",
         fact: FACT_STORE_READBACK_ENDPOINT,
         source: DocSource::Skill,
-        needle: "curl \"http://$API/stores/scratch-pad/note\"",
+        needle: "curl \"http://$API/stores/demo-store/note\"",
     },
     DocFact {
         step: "scratch-write",
