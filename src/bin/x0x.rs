@@ -2444,11 +2444,20 @@ enum GroupSub {
         /// Request ID.
         request_id: String,
     },
-    /// List locally known discoverable groups (optionally filtered by query).
+    /// List locally known discoverable groups (optionally filtered).
     Discover {
-        /// Tag or name substring.
+        /// Tag, name, or group ID substring.
         #[arg(long)]
         q: Option<String>,
+        /// Exact normalized tag filter (repeatable, combined with AND; max 16).
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Maximum number of groups to return (1..=500).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Exclusive group_id cursor for pagination.
+        #[arg(long)]
+        after: Option<String>,
     },
     /// Browse PublicDirectory groups observed via shard gossip.
     DiscoverNearby,
@@ -3989,8 +3998,14 @@ async fn run(
                 group_id,
                 request_id,
             }) => commands::group::cancel_request(&client, &group_id, &request_id).await,
-            Some(GroupSub::Discover { q }) => {
-                commands::group::discover(&client, q.as_deref()).await
+            Some(GroupSub::Discover {
+                q,
+                tag,
+                limit,
+                after,
+            }) => {
+                commands::group::discover(&client, q.as_deref(), &tag, limit, after.as_deref())
+                    .await
             }
             Some(GroupSub::DiscoverNearby) => commands::group::discover_nearby(&client).await,
             Some(GroupSub::DiscoverSubscriptions) => {

@@ -225,9 +225,9 @@ TaskListDelta)` wire bytes) and publishes over REAL gossip through the daemon's
 `/publish` wire API — never faked via REST. The receiver's fail-closed
 admission (`admit()`) must purge it: the forged task never appears, the list
 version/fence does not churn, and a legit post-attack claim still resolves.
-Built by `just convergence-release` (and `cargo build --release --bin
-x0xd-forge-injector`); a missing injector is a hard setup failure (UNSUPPORTED,
-FAIL under `--expect-fixed`). The other variants (malformed-sig, attacker-key,
+Built by `just convergence-release` (and `cargo build --release --features
+forge-injector --bin x0xd-forge-injector`); a missing injector is a hard setup
+failure (UNSUPPORTED, FAIL under `--expect-fixed`). The other variants (malformed-sig, attacker-key,
 wrong-agent, wrong-scope) are proven at the store/CRDT regression layer.
 
 ## Release-environment gates (hard-error + mDNS)

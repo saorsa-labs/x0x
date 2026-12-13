@@ -7,7 +7,7 @@
 ## Behaviour
 
 1. **Fail closed** if `X0XD_LEGACY_BINARY` is set (justfile + soak refuse).
-2. Build `x0xd` + `x0xd-forge-injector`, then run  
+2. Build `x0xd` + `x0xd-forge-injector` (`cargo build --release --features forge-injector --bin x0xd --bin x0xd-forge-injector`), then run  
    `convergence_soak.py --runs 10 --expect-fixed --modern-only`.
 3. Stock mixed-version gates are **not** PASS: labeled `not_in_modern_predicate`.
 4. Stock `just convergence-release` (legacy hard-require) is left intact.

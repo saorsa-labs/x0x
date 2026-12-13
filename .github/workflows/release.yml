@@ -846,9 +846,9 @@ jobs:
 
             ### Installation
 
-            **Rust:**
-            ```bash
-            cargo add x0x
+            **Rust:** crates.io publishing is paused (#2365). Depend on this release's tag:
+            ```toml
+            x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "${{ github.ref_name }}" }
             ```
 
             **Other languages:** x0x is daemon-only — run `x0xd` and consume the local REST/WebSocket API from any language. See [`docs/local-apps.md`](docs/local-apps.md) for examples.
