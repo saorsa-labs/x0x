@@ -2223,10 +2223,7 @@ function renderSidebar(){
   document.getElementById('sb-dms').innerHTML=dh||'<div style="padding:4px 20px;font-size:11px;color:var(--tx3)">No contacts</div>';
 }
 
-// Sidebar DM list. A contact with a conversation must stay reachable, even
-// when the operator has hundreds of contacts: before, only the 20 most
-// recently seen contacts were listed, so an older conversation (or a new
-// unread message from a quiet contact) had no way in except a #/dm/ link.
+// A contact with a conversation must stay reachable regardless of contact count.
 var dmPartnerSet=null;
 function dmPartners(){
   if(dmPartnerSet)return dmPartnerSet;
@@ -2245,7 +2242,7 @@ function lastDmTime(agentId){
 }
 function dmSidebarContacts(contacts,openTarget){
   const DM_SIDEBAR_MIN=20,DM_SIDEBAR_MAX_CONVERSATIONS=50;
-  const people=contacts.filter(c=>c.trust_level!=='Blocked');
+  const people=contacts.filter(c=>(c.trust_level||'').toLowerCase()!=='blocked');
   const partners=dmPartners();
   const convo=[],rest=[];
   people.forEach(c=>{
@@ -6291,7 +6288,7 @@ function renderAgentDetail(el,data){
       <div style="font:600 14px var(--sans)">${esc(name)}</div>
       <div style="margin:4px 0">${trustHtml(trust)}</div>
       <div class="aid" onclick="copyText('${aid}')" style="font-size:11px">${aid}</div>
-      ${trust!=='Blocked'?`<button class="pri" style="margin-top:8px" onclick="hideDetail();navigateDm('${aid}')" title="Open a direct message with this agent">&#9993; Message</button>`:''}
+      ${(trust||'').toLowerCase()!=='blocked'?`<button class="pri" style="margin-top:8px" onclick="hideDetail();navigateDm('${aid}')" title="Open a direct message with this agent">&#9993; Message</button>`:''}
     </div>
     <h3>Identity Type</h3>
     <div class="card mb">
