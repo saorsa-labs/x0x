@@ -457,6 +457,7 @@ struct RetainedPruneRepair<'a> {
     gate: Option<&'a GssPublicationGate>,
     signing: Option<&'a Arc<AuthorSigning>>,
     encrypted: bool,
+    parked_converged: &'a std::sync::atomic::AtomicBool,
     cancel: &'a tokio_util::sync::CancellationToken,
     #[cfg(test)]
     retry_override: &'a AtomicU64,
@@ -518,6 +519,11 @@ impl RetainedImageRepair {
         self.in_flight = false;
     }
 
+    fn clear(&mut self) {
+        self.remaining = 0;
+        self.not_before = None;
+    }
+
     fn retry_deadline(&self) -> Option<std::time::Instant> {
         if self.remaining == 0 || self.in_flight {
             None
@@ -565,12 +571,31 @@ async fn reap_pruned_retained_images(repair: &RetainedPruneRepair<'_>) -> Retain
             .counters
             .incomplete_retained_images_pruned
             .fetch_add(dropped, Ordering::Relaxed);
+        if repair
+            .parked_converged
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tracing::debug!(
+                store_id = %repair.store_id,
+                dropped,
+                "pruned incomplete retained image on parked store; skipping re-request (beacons own repair)"
+            );
+            lock_retained_repair(repair.repair_state).clear();
+            return RetainedRepairPoll::Continue;
+        }
         tracing::warn!(
             store_id = %repair.store_id,
             dropped,
             "pruned incomplete retained image after the inflight TTL; re-requesting full state"
         );
         lock_retained_repair(repair.repair_state).note_drop();
+    }
+    if repair
+        .parked_converged
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        lock_retained_repair(repair.repair_state).clear();
+        return RetainedRepairPoll::Continue;
     }
     if repair.cancel.is_cancelled() {
         return RetainedRepairPoll::Cancelled;
@@ -744,6 +769,15 @@ async fn publish_retained_image_repair(repair: &RetainedPruneRepair<'_>) -> Repa
         Ok(()) => RepairAttempt::Published,
         Err(error) => RepairAttempt::PublishFailed(error.to_string()),
     }
+}
+
+/// Random pre-serve hold-off ceiling (microseconds) so one holder answers a
+/// `StateRequest` and peer holders cancel on its `StateServedV2`.
+const STATE_SERVE_HOLDOFF_MAX_MICROS: u64 = 2_000_000;
+
+fn state_serve_holdoff() -> std::time::Duration {
+    let micros = (rand::random::<f64>() * STATE_SERVE_HOLDOFF_MAX_MICROS as f64) as u64;
+    std::time::Duration::from_micros(micros.min(STATE_SERVE_HOLDOFF_MAX_MICROS))
 }
 
 /// Sleep duration for a scheduled delay with ±20% jitter, so a fleet of
@@ -1223,6 +1257,7 @@ struct RequestSlotScheduler {
     initialized: bool,
     refresh_tick: tokio::time::Interval,
     digest_beacon: Option<DigestBeaconPlan>,
+    parked_converged: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct RequestSlotContext<'a> {
@@ -1252,7 +1287,13 @@ impl RequestSlotScheduler {
             initialized: false,
             refresh_tick,
             digest_beacon: None,
+            parked_converged: None,
         }
+    }
+
+    fn with_parked_converged(mut self, parked: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.parked_converged = Some(parked);
+        self
     }
 
     fn with_encrypted_reader(mut self, ctx: SharedKvSecureContext, reader: AgentId) -> Self {
@@ -1434,7 +1475,12 @@ impl RequestSlotScheduler {
                         } => {
                             if changed.is_err() { return false; }
                             match self.observe_change(evidence) {
-                                Some(true) => continue 'schedule,
+                                Some(true) => {
+                                    if let Some(parked) = self.parked_converged.as_ref() {
+                                        parked.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                    continue 'schedule;
+                                }
                                 Some(false) => {},
                                 None => return false,
                             }
@@ -1462,6 +1508,9 @@ impl RequestSlotScheduler {
                                 let _ = divergence.borrow_and_update();
                             }
                             reset_public_served_evidence(evidence, self.version);
+                            if let Some(parked) = self.parked_converged.as_ref() {
+                                parked.store(false, std::sync::atomic::Ordering::Release);
+                            }
                             bootstrap_active.store(true, std::sync::atomic::Ordering::Relaxed);
                             self.attempt = 0;
                             self.published_requests = 0;
@@ -1614,6 +1663,9 @@ impl RequestSlotScheduler {
                     // other plain stores keep the legacy exit.
                     if self.changes.is_some() || self.digest_beacon.is_some() {
                         bootstrap_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(parked) = self.parked_converged.as_ref() {
+                            parked.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if let Some(plan) = self.digest_beacon.as_mut() {
                             if let Some(divergence) = plan.divergence.as_mut() {
                                 // Divergence heard before parking was handled
@@ -1625,6 +1677,9 @@ impl RequestSlotScheduler {
                         }
                         self.converged = true;
                         continue 'schedule;
+                    }
+                    if let Some(parked) = self.parked_converged.as_ref() {
+                        parked.store(true, std::sync::atomic::Ordering::Release);
                     }
                     return false;
                 }
@@ -1796,6 +1851,10 @@ pub struct KvStoreSync {
     /// Bounded re-request still owed after an incomplete retained image is
     /// pruned. The listener and a direct reap share it.
     retained_image_repair: Arc<std::sync::Mutex<RetainedImageRepair>>,
+    /// `true` once the requester has converged/parked and no divergence wake
+    /// is active. Used by `reap_pruned_retained_images` to suppress post-heal
+    /// repair requests (beacons own post-convergence repair).
+    parked_converged: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     retained_publish_test: Arc<std::sync::Mutex<RetainedPublishTestState>>,
     #[cfg(test)]
@@ -1837,6 +1896,8 @@ pub struct KvStoreSync {
     /// Fired when a retained-image repair publish future starts.
     #[cfg(test)]
     retained_repair_started: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    state_serve_holdoff_override: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
 }
 
 #[cfg(test)]
@@ -2014,6 +2075,7 @@ impl KvStoreSync {
             author_signing: None,
             retained_pages: Arc::new(std::sync::Mutex::new(RetainedPagePool::default())),
             retained_image_repair: Arc::new(std::sync::Mutex::new(RetainedImageRepair::default())),
+            parked_converged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             retained_publish_test: Arc::new(std::sync::Mutex::new(
                 RetainedPublishTestState::default(),
@@ -2036,6 +2098,8 @@ impl KvStoreSync {
             fail_retained_repair_publishes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             retained_repair_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            state_serve_holdoff_override: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -2330,6 +2394,95 @@ impl KvStoreSync {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_state_served_markers(
+        markers: Vec<KvSyncMessage>,
+        has_payload: bool,
+        is_encrypted: bool,
+        local_peer_id: PeerId,
+        store_id: &KvStoreId,
+        sync_topic: &str,
+        pubsub: &PubSubManager,
+        counters: &StateSyncCounters,
+        gate: Option<&GssPublicationGate>,
+        treekem: Option<&SharedTreeKemKvProtector>,
+        secure: Option<&SharedKvSecureContext>,
+        refresh: Option<&SecureRefreshFn>,
+        signing: Option<&Arc<AuthorSigning>>,
+    ) {
+        for marker in markers {
+            let _publication_guard = if is_encrypted {
+                match gate {
+                    Some(gate) => Some(gate.read().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let publication_deadline = gss_deadline(_publication_guard.is_some());
+            let serialized = if let (Some(protector), Some(signing)) = (treekem, signing) {
+                Self::seal_treekem_control(protector, signing, store_id, local_peer_id, &marker)
+                    .await
+                    .ok_or_else(|| "TreeKEM control seal failed".to_string())
+            } else if let (Some(ctx), Some(signing)) = (secure, signing) {
+                if is_encrypted {
+                    within_gss_deadline(
+                        Self::seal_control_message(
+                            ctx,
+                            refresh,
+                            signing,
+                            store_id,
+                            local_peer_id,
+                            &marker,
+                        ),
+                        publication_deadline,
+                    )
+                    .await
+                    .flatten()
+                } else {
+                    Self::sign_public_control_message(
+                        ctx,
+                        refresh,
+                        signing,
+                        store_id,
+                        local_peer_id,
+                        &marker,
+                    )
+                    .await
+                }
+                .ok_or_else(|| "seal failed".to_string())
+            } else {
+                bincode::serialize(&marker).map_err(|e| e.to_string())
+            };
+            match serialized {
+                Ok(serialized) => {
+                    if let Err(e) = publish_with_gss_deadline(
+                        pubsub,
+                        sync_topic.to_string(),
+                        bytes::Bytes::from(serialized),
+                        publication_deadline,
+                    )
+                    .await
+                    {
+                        if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                            counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::warn!("KvStore state-served marker publish failed: {e}");
+                    } else if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. })
+                    {
+                        counters.requests_answered.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                        counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::warn!("KvStore state-served marker serialize failed: {e}");
+                }
+            }
+        }
+    }
+
     async fn sign_publication(
         store: &Arc<RwLock<KvStore>>,
         ctx: &SharedKvSecureContext,
@@ -2401,8 +2554,17 @@ impl KvStoreSync {
             .ok_or_else(|| {
                 KvError::Gossip("group history topic is too large for signed V3".to_string())
             })?;
-        let frames =
-            crate::kv::retained_paging::split_image(retained, max_wire.saturating_sub(16 * 1024))?;
+        let max_payload = max_wire.saturating_sub(16 * 1024);
+        let (frames, is_paged) = if retained.len() <= max_payload
+            && !crate::kv::retained_paging::has_paged_magic(retained)
+        {
+            (vec![retained.to_vec()], false)
+        } else {
+            (
+                crate::kv::retained_paging::split_image(retained, max_payload)?,
+                true,
+            )
+        };
         let trace_store_id = if tracing::enabled!(
             target: "x0x.kv.gss_trace",
             tracing::Level::DEBUG
@@ -2490,7 +2652,7 @@ impl KvStoreSync {
             result.map_err(|error| {
                 KvError::Gossip(format!("retained image publish failed: {error}"))
             })?;
-            if frame_index > 0 {
+            if !is_paged || frame_index > 0 {
                 if let Some(counters) = publish.counters {
                     counters
                         .retained_pages_served
@@ -3474,6 +3636,8 @@ impl KvStoreSync {
         // count match the served content, so a beacon alone can never
         // truncate state a converged replica legitimately holds.
         let bootstrap_active = Arc::new(std::sync::atomic::AtomicBool::new(bootstrap_needed));
+        self.parked_converged
+            .store(!bootstrap_needed, std::sync::atomic::Ordering::Release);
         let store_is_sealed = store_is_encrypted || store_is_treekem;
         // Sealed stores watch peer beacons on all replicas; plain Signed stores
         // watch owner beacons on non-owner replicas only (#2502).
@@ -3635,6 +3799,7 @@ impl KvStoreSync {
         let listener_gate = self.gss_publication_gate.clone();
         let listener_state_topic = self.state_sync_topic();
         let listener_repair = Arc::clone(&self.retained_image_repair);
+        let listener_parked_converged = Arc::clone(&self.parked_converged);
         #[cfg(test)]
         let listener_prune_wait_override = Arc::clone(&self.retained_prune_wait_override);
         #[cfg(test)]
@@ -3672,6 +3837,7 @@ impl KvStoreSync {
                         gate: listener_gate.as_ref(),
                         signing: listener_signing.as_ref(),
                         encrypted: listener_is_encrypted,
+                        parked_converged: listener_parked_converged.as_ref(),
                         cancel: &listener_cancel,
                         #[cfg(test)]
                         retry_override: listener_retry_override.as_ref(),
@@ -3985,6 +4151,7 @@ impl KvStoreSync {
         let local_agent_id = self.local_agent_id;
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
+        let responder_parked_converged = Arc::clone(&self.parked_converged);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
         // store is encrypted (enforced by the startup guard above).
@@ -4000,6 +4167,8 @@ impl KvStoreSync {
         let responder_store_id = { *self.store.read().await.id() };
         #[cfg(test)]
         let responder_loop_exits = Arc::clone(&self.loop_exits);
+        #[cfg(test)]
+        let responder_holdoff_override = Arc::clone(&self.state_serve_holdoff_override);
         // #765 r4: the loop-exit tracker wraps the WHOLE loop future, so
         // termination is recorded only after this future — and every
         // capture it holds, including the persist context — is destroyed
@@ -4010,18 +4179,262 @@ impl KvStoreSync {
             // are requesting — the response is a broadcast, so it serves
             // them all.
             let mut last_full_response: Option<tokio::time::Instant> = None;
+            let mut pending_serve: Option<tokio::time::Instant> = None;
             // Beacon-wake damping (#1117): a lasting difference that this
             // replica's repair cannot close (pruning off, or a checkpointed
             // store where the prune-adopt never runs) must not re-arm the
             // request tail forever.
             let mut beacon_wakes = BeaconWakeGate::default();
             loop {
-                let msg = tokio::select! {
+                enum ResponderEvent {
+                    Message(Option<crate::gossip::PubSubMessage>),
+                    ServeDue,
+                }
+                let serve_deadline = pending_serve;
+                let serve_wait = async move {
+                    match serve_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(serve_wait);
+                let event = tokio::select! {
                     // Cancel-first (#757), as in the listener above.
                     biased;
                     // cancel_sync tears down every loop (round-4 review).
                     () = responder_cancel.cancelled() => return,
-                    msg = sync_sub.recv() => msg,
+                    msg = sync_sub.recv() => ResponderEvent::Message(msg),
+                    () = &mut serve_wait, if serve_deadline.is_some() => ResponderEvent::ServeDue,
+                };
+                let msg = match event {
+                    ResponderEvent::Message(msg) => msg,
+                    ResponderEvent::ServeDue => {
+                        pending_serve = None;
+                        let cooled_down = last_full_response.is_some_and(|t| {
+                            t.elapsed()
+                                < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
+                        });
+                        let (
+                            full,
+                            retained,
+                            is_empty,
+                            is_owner,
+                            checkpoint_seq,
+                            has_payload,
+                            no_retained,
+                            served,
+                        ) = {
+                            let s = responder_store.read().await;
+                            let is_owner =
+                                local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
+                            let cp =
+                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
+                            let has_payload = if responder_uses_retained {
+                                s.has_retained_group_history()
+                            } else {
+                                !s.is_empty() || s.latest_checkpoint.is_some()
+                            };
+                            let no_retained = responder_uses_retained
+                                && !has_payload
+                                && (!s.is_empty() || s.latest_checkpoint.is_some());
+                            let full = if has_payload && !cooled_down && !responder_uses_retained {
+                                match s.full_delta() {
+                                    Ok(delta) => Some(delta),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let retained = if has_payload && !cooled_down && responder_uses_retained
+                            {
+                                match serialize_retained_group_image(&s) {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(error) => {
+                                        if matches!(error, KvError::StoreFull { .. }) {
+                                            responder_counters.note_refused_store_full_serve();
+                                        }
+                                        tracing::warn!(%error, "cannot serve complete group history");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
+                            (
+                                full,
+                                retained,
+                                s.is_empty(),
+                                is_owner,
+                                cp,
+                                has_payload,
+                                no_retained,
+                                served,
+                            )
+                        };
+                        if cooled_down && has_payload {
+                            responder_counters
+                                .rejected_cooldown
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if no_retained {
+                            responder_counters
+                                .rejected_no_retained
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut markers: Vec<KvSyncMessage> = Vec::new();
+                        if let Some(retained) = retained {
+                            let Some(signing) = responder_signing.as_ref() else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let published = Self::publish_retained_history_frames(
+                                RetainedHistoryPublish {
+                                    gate: responder_gss_publication_gate.as_ref(),
+                                    seal: GroupHistorySeal {
+                                        store: &responder_store,
+                                        treekem: responder_treekem.as_ref(),
+                                        secure: responder_secure.as_ref(),
+                                        refresh: responder_refresh.as_ref(),
+                                        signing,
+                                        encrypted: responder_is_encrypted,
+                                        local_peer_id,
+                                    },
+                                    pubsub: responder_pubsub.as_ref(),
+                                    topic: &responder_topic,
+                                    counters: Some(&responder_counters),
+                                    #[cfg(test)]
+                                    test_state: None,
+                                },
+                                &retained,
+                            )
+                            .await;
+                            if published.is_ok() {
+                                responder_counters
+                                    .requests_answered
+                                    .fetch_add(1, Ordering::Relaxed);
+                                last_full_response = Some(tokio::time::Instant::now());
+                                markers.push(KvSyncMessage::StateServedV2 {
+                                    responder: local_peer_id,
+                                    digest: served.0,
+                                    entry_count: served.1,
+                                });
+                            } else if let Err(error) = published {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(%error, "cannot publish complete group history");
+                            }
+                        } else if let Some(full) = full {
+                            let _publication_guard = if responder_is_encrypted {
+                                match responder_gss_publication_gate.as_ref() {
+                                    Some(gate) => Some(gate.read().await),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let publication_deadline = gss_deadline(_publication_guard.is_some());
+                            let serialized = if let (Some(ctx), Some(signing)) =
+                                (responder_secure.as_ref(), responder_signing.as_ref())
+                            {
+                                within_gss_deadline(
+                                    Self::seal_publication(
+                                        &responder_store,
+                                        ctx,
+                                        responder_refresh.as_ref(),
+                                        signing,
+                                        KvMutationKind::FullState,
+                                        local_peer_id,
+                                        &full,
+                                    ),
+                                    publication_deadline,
+                                )
+                                .await
+                                .map(|result| result.map_err(|e| e.to_string()))
+                                .unwrap_or_else(|| {
+                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
+                                })
+                            } else {
+                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
+                            };
+                            if let Ok(serialized) = serialized {
+                                if let Err(e) = publish_with_gss_deadline(
+                                    responder_pubsub.as_ref(),
+                                    responder_topic.clone(),
+                                    bytes::Bytes::from(serialized),
+                                    publication_deadline,
+                                )
+                                .await
+                                {
+                                    responder_counters
+                                        .rejected_other
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!("KvStore state-response publish failed: {e}");
+                                } else {
+                                    responder_counters
+                                        .requests_answered
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    last_full_response = Some(tokio::time::Instant::now());
+                                    markers.push(KvSyncMessage::StateServed {
+                                        responder: local_peer_id,
+                                        empty: is_empty,
+                                        checkpoint_seq,
+                                    });
+                                    markers.push(KvSyncMessage::StateServedV2 {
+                                        responder: local_peer_id,
+                                        digest: served.0,
+                                        entry_count: served.1,
+                                    });
+                                }
+                            } else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if has_payload {
+                            responder_counters
+                                .rejected_other
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            markers.push(KvSyncMessage::StateServedV2 {
+                                responder: local_peer_id,
+                                digest: served.0,
+                                entry_count: 0,
+                            });
+                            if is_owner {
+                                markers.push(KvSyncMessage::StateServed {
+                                    responder: local_peer_id,
+                                    empty: true,
+                                    checkpoint_seq: None,
+                                });
+                            }
+                        }
+                        Self::publish_state_served_markers(
+                            markers,
+                            has_payload,
+                            responder_is_encrypted,
+                            local_peer_id,
+                            &responder_store_id,
+                            &sync_topic,
+                            responder_pubsub.as_ref(),
+                            responder_counters.as_ref(),
+                            responder_gss_publication_gate.as_ref(),
+                            responder_treekem.as_ref(),
+                            responder_secure.as_ref(),
+                            responder_refresh.as_ref(),
+                            responder_signing.as_ref(),
+                        )
+                        .await;
+                        continue;
+                    }
                 };
                 let Some(msg) = msg else {
                     // The side-topic subscription is gone: this sync can no
@@ -4195,49 +4608,14 @@ impl KvStoreSync {
                                 }
                             }
                         }
-                        // Cooldown gates the full-state broadcast. The
-                        // StateServed marker is published ONLY alongside an
-                        // actual full-delta publish (or for an owner's
-                        // checkpoint-less empty store, which has no payload
-                        // at all): a marker must witness a real broadcast —
-                        // a marker for a cooldown-suppressed response could
-                        // convince a requester that never received the state
-                        // to stop asking (round-3 review). Checked BEFORE
-                        // building the full delta — no point cloning the
-                        // whole store for a suppressed response.
                         let cooled_down = last_full_response.is_some_and(|t| {
                             t.elapsed()
                                 < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
                         });
-                        // Snapshot state once for the full-delta and the
-                        // StateServed markers below. A full response is
-                        // served when the store is non-empty, OR when it is
-                        // empty but holds an owner checkpoint: the
-                        // checkpoint-adopt merge path is a full REPLACE
-                        // (keys absent from the signed set are removed), so
-                        // a checkpoint-bearing empty delta is exactly how a
-                        // deleted-to-empty store cold-syncs to a stale
-                        // replica (round-3 review — an empty owner must not
-                        // be silent while stale holders keep advertising
-                        // obsolete state). The v2 digest is computed over
-                        // the SAME snapshot as the full delta, so the
-                        // declaration always commits to exactly what was
-                        // broadcast.
-                        let (
-                            full,
-                            retained,
-                            is_empty,
-                            is_owner,
-                            checkpoint_seq,
-                            has_payload,
-                            no_retained,
-                            served,
-                        ) = {
+                        let (is_owner, has_payload, no_retained, empty_digest) = {
                             let s = responder_store.read().await;
                             let is_owner =
                                 local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
-                            let cp =
-                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
                             let has_payload = if responder_uses_retained {
                                 s.has_retained_group_history()
                             } else {
@@ -4246,48 +4624,7 @@ impl KvStoreSync {
                             let no_retained = responder_uses_retained
                                 && !has_payload
                                 && (!s.is_empty() || s.latest_checkpoint.is_some());
-                            let full = if has_payload && !cooled_down && !responder_uses_retained {
-                                match s.full_delta() {
-                                    Ok(delta) => Some(delta),
-                                    Err(error) => {
-                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let retained = if has_payload && !cooled_down && responder_uses_retained
-                            {
-                                match serialize_retained_group_image(&s) {
-                                    Ok(bytes) => Some(bytes),
-                                    Err(error) => {
-                                        // #1970: this holder is already past
-                                        // the limit — the typed refusal
-                                        // surfaces in the store's
-                                        // diagnostics; the warn and the
-                                        // serve skip are unchanged.
-                                        if matches!(error, KvError::StoreFull { .. }) {
-                                            responder_counters.note_refused_store_full_serve();
-                                        }
-                                        tracing::warn!(%error, "cannot serve complete group history");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
-                            (
-                                full,
-                                retained,
-                                s.is_empty(),
-                                is_owner,
-                                cp,
-                                has_payload,
-                                no_retained,
-                                served,
-                            )
+                            (is_owner, has_payload, no_retained, s.served_digest())
                         };
                         if cooled_down && has_payload {
                             responder_counters
@@ -4297,251 +4634,46 @@ impl KvStoreSync {
                             responder_counters
                                 .rejected_no_retained
                                 .fetch_add(1, Ordering::Relaxed);
-                        }
-                        let mut markers: Vec<KvSyncMessage> = Vec::new();
-                        if let Some(retained) = retained {
-                            let Some(signing) = responder_signing.as_ref() else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            let published = Self::publish_retained_history_frames(
-                                RetainedHistoryPublish {
-                                    gate: responder_gss_publication_gate.as_ref(),
-                                    seal: GroupHistorySeal {
-                                        store: &responder_store,
-                                        treekem: responder_treekem.as_ref(),
-                                        secure: responder_secure.as_ref(),
-                                        refresh: responder_refresh.as_ref(),
-                                        signing,
-                                        encrypted: responder_is_encrypted,
-                                        local_peer_id,
-                                    },
-                                    pubsub: responder_pubsub.as_ref(),
-                                    topic: &responder_topic,
-                                    counters: Some(&responder_counters),
-                                    #[cfg(test)]
-                                    test_state: None,
-                                },
-                                &retained,
-                            )
-                            .await;
-                            if published.is_ok() {
-                                responder_counters
-                                    .requests_answered
-                                    .fetch_add(1, Ordering::Relaxed);
-                                last_full_response = Some(tokio::time::Instant::now());
-                                markers.push(KvSyncMessage::StateServedV2 {
-                                    responder: local_peer_id,
-                                    digest: served.0,
-                                    entry_count: served.1,
-                                });
-                            } else if let Err(error) = published {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(%error, "cannot publish complete group history");
+                        } else if has_payload {
+                            if pending_serve.is_none() {
+                                #[cfg(test)]
+                                let holdoff = responder_holdoff_override
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .unwrap_or_else(state_serve_holdoff);
+                                #[cfg(not(test))]
+                                let holdoff = state_serve_holdoff();
+                                pending_serve = Some(tokio::time::Instant::now() + holdoff);
                             }
-                        } else if let Some(full) = full {
-                            // #341 Phase B: the full-state serve on the main
-                            // topic is SEALED for encrypted stores — never a
-                            // plaintext delta.
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                within_gss_deadline(
-                                    Self::seal_publication(
-                                        &responder_store,
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        KvMutationKind::FullState,
-                                        local_peer_id,
-                                        &full,
-                                    ),
-                                    publication_deadline,
-                                )
-                                .await
-                                .map(|result| result.map_err(|e| e.to_string()))
-                                .unwrap_or_else(|| {
-                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
-                                })
-                            } else {
-                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
-                            };
-                            if let Ok(serialized) = serialized {
-                                if let Err(e) = publish_with_gss_deadline(
-                                    responder_pubsub.as_ref(),
-                                    responder_topic.clone(),
-                                    bytes::Bytes::from(serialized),
-                                    publication_deadline,
-                                )
-                                .await
-                                {
-                                    responder_counters
-                                        .rejected_other
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!("KvStore state-response publish failed: {e}");
-                                } else {
-                                    responder_counters
-                                        .requests_answered
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    last_full_response = Some(tokio::time::Instant::now());
-                                    markers.push(KvSyncMessage::StateServed {
-                                        responder: local_peer_id,
-                                        empty: is_empty,
-                                        checkpoint_seq,
-                                    });
-                                    // The v2 marker rides along with the
-                                    // broadcast it commits to — never
-                                    // separately (response-storm damping,
-                                    // issue #240).
-                                    markers.push(KvSyncMessage::StateServedV2 {
-                                        responder: local_peer_id,
-                                        digest: served.0,
-                                        entry_count: served.1,
-                                    });
-                                }
-                            } else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if has_payload && !cooled_down {
-                            responder_counters
-                                .rejected_other
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if !has_payload && !no_retained {
-                            // Checkpoint-less empty. The v2 digest of the
-                            // empty set is universally computable, so ANY
-                            // empty holder may declare it — an empty
-                            // requester verifies locally and stops (issue
-                            // #240; no broadcast to witness because there
-                            // is nothing to serve).
-                            markers.push(KvSyncMessage::StateServedV2 {
+                        } else {
+                            let mut markers = vec![KvSyncMessage::StateServedV2 {
                                 responder: local_peer_id,
-                                digest: served.0,
+                                digest: empty_digest,
                                 entry_count: 0,
-                            });
+                            }];
                             if is_owner {
-                                // v1 behavior for older peers is unchanged:
-                                // only the OWNER declares emptiness — an
-                                // empty non-owner replica stays silent on
-                                // v1 so bootstrapping replicas can never
-                                // talk each other into a false "converged
-                                // empty".
                                 markers.push(KvSyncMessage::StateServed {
                                     responder: local_peer_id,
                                     empty: true,
                                     checkpoint_seq: None,
                                 });
                             }
-                        }
-                        for marker in markers {
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(protector), Some(signing)) =
-                                (responder_treekem.as_ref(), responder_signing.as_ref())
-                            {
-                                Self::seal_treekem_control(
-                                    protector,
-                                    signing,
-                                    &responder_store_id,
-                                    local_peer_id,
-                                    &marker,
-                                )
-                                .await
-                                .ok_or_else(|| "TreeKEM control seal failed".to_string())
-                            } else if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                if responder_is_encrypted {
-                                    within_gss_deadline(
-                                        Self::seal_control_message(
-                                            ctx,
-                                            responder_refresh.as_ref(),
-                                            signing,
-                                            &responder_store_id,
-                                            local_peer_id,
-                                            &marker,
-                                        ),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    .flatten()
-                                } else {
-                                    Self::sign_public_control_message(
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        &responder_store_id,
-                                        local_peer_id,
-                                        &marker,
-                                    )
-                                    .await
-                                }
-                                .ok_or_else(|| "seal failed".to_string())
-                            } else {
-                                bincode::serialize(&marker).map_err(|e| e.to_string())
-                            };
-                            match serialized {
-                                Ok(serialized) => {
-                                    if let Err(e) = publish_with_gss_deadline(
-                                        responder_pubsub.as_ref(),
-                                        sync_topic.clone(),
-                                        bytes::Bytes::from(serialized),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    {
-                                        if !has_payload
-                                            && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                        {
-                                            responder_counters
-                                                .rejected_other
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        tracing::warn!(
-                                            "KvStore state-served marker publish failed: {e}"
-                                        );
-                                    } else if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .requests_answered
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(e) => {
-                                    if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .rejected_other
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    tracing::warn!(
-                                        "KvStore state-served marker serialize failed: {e}"
-                                    );
-                                }
-                            }
+                            Self::publish_state_served_markers(
+                                markers,
+                                false,
+                                responder_is_encrypted,
+                                local_peer_id,
+                                &responder_store_id,
+                                &sync_topic,
+                                responder_pubsub.as_ref(),
+                                responder_counters.as_ref(),
+                                responder_gss_publication_gate.as_ref(),
+                                responder_treekem.as_ref(),
+                                responder_secure.as_ref(),
+                                responder_refresh.as_ref(),
+                                responder_signing.as_ref(),
+                            )
+                            .await;
                         }
                     }
                     KvSyncMessage::StateServed {
@@ -4615,20 +4747,36 @@ impl KvStoreSync {
                         // requires the full-delta SENDER to be an
                         // authorized writer (see the listener), so a
                         // marker alone can never truncate anything.
-                        let Some(mut ev) = served_evidence_for_authorization(
-                            &responder_served,
-                            responder_public_changes.as_ref(),
-                            verified_authorization,
-                        ) else {
-                            continue;
-                        };
-                        ev.digests.insert(
-                            responder,
-                            ServedState {
-                                digest,
-                                entry_count,
-                            },
-                        );
+                        {
+                            let Some(mut ev) = served_evidence_for_authorization(
+                                &responder_served,
+                                responder_public_changes.as_ref(),
+                                verified_authorization,
+                            ) else {
+                                continue;
+                            };
+                            ev.digests.insert(
+                                responder,
+                                ServedState {
+                                    digest,
+                                    entry_count,
+                                },
+                            );
+                        }
+                        if pending_serve.is_some() && entry_count > 0 {
+                            let (local_digest, local_entries) = {
+                                let s = responder_store.read().await;
+                                (s.served_digest(), s.checkpoint_pairs().len() as u32)
+                            };
+                            if digest == local_digest && entry_count == local_entries {
+                                pending_serve = None;
+                                tracing::debug!(
+                                    store_id = %responder_store_id,
+                                    %responder,
+                                    "cancelling pending StateRequest serve after matching StateServedV2"
+                                );
+                            }
+                        }
                     }
                     KvSyncMessage::StateDigestBeacon {
                         digest,
@@ -4706,6 +4854,8 @@ impl KvStoreSync {
                                 local_digest,
                             )
                         {
+                            responder_parked_converged
+                                .store(false, std::sync::atomic::Ordering::Release);
                             tracing::debug!(
                                 store_id = %responder_store_id,
                                 "peer digest beacon disagrees with local state; \
@@ -4849,6 +4999,7 @@ impl KvStoreSync {
             let requester_digest_beacon = digest_beacon_hook;
             let requester_beacon_idle_backoff = is_plain_signed && local_is_owner;
             let requester_start_parked = !bootstrap_needed;
+            let requester_parked_converged = Arc::clone(&self.parked_converged);
             #[cfg(test)]
             let requester_loop_exits = Arc::clone(&self.loop_exits);
             // #765 r4: the loop-exit tracker wraps the WHOLE loop future,
@@ -4860,7 +5011,8 @@ impl KvStoreSync {
                 // cancelled, torn down) — the listener's verified
                 // full-replace adopt must never fire outside bootstrap.
                 let _guard = BootstrapGuard(Arc::clone(&requester_bootstrap_active));
-                let mut schedule = RequestSlotScheduler::new(requester_public_changes);
+                let mut schedule = RequestSlotScheduler::new(requester_public_changes)
+                    .with_parked_converged(requester_parked_converged);
                 if requester_digest_beacon.is_some() || requester_digest_divergence.is_some() {
                     schedule = schedule
                         .with_digest_beacon(requester_digest_beacon, requester_digest_divergence);
@@ -5537,6 +5689,7 @@ impl KvStoreSync {
             gate: self.gss_publication_gate.as_ref(),
             signing: self.author_signing.as_ref(),
             encrypted,
+            parked_converged: self.parked_converged.as_ref(),
             cancel: &self.cancel,
             #[cfg(test)]
             retry_override: self.retained_repair_retry_override.as_ref(),
@@ -5560,6 +5713,15 @@ impl KvStoreSync {
     fn set_retained_repair_retry_override_for_test(&self, wait: std::time::Duration) {
         self.retained_repair_retry_override
             .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Override the responder's random pre-serve hold-off in tests.
+    #[cfg(test)]
+    fn set_state_serve_holdoff_for_test(&self, holdoff: Option<std::time::Duration>) {
+        *self
+            .state_serve_holdoff_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = holdoff;
     }
 
     /// Fail the next `count` retained-image repair publishes.
@@ -17849,5 +18011,772 @@ mod tests {
         }
         replica_a.stop().await.expect("stop a");
         replica_b.stop().await.expect("stop b");
+    }
+
+    async fn spawn_delayed_partition_bridge(
+        src: Arc<PubSubManager>,
+        dst: Arc<PubSubManager>,
+        topics: &[String],
+        partitioned: Arc<std::sync::atomic::AtomicBool>,
+        link_delay: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(topics.len());
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for topic in topics {
+            let mut sub = src.subscribe(topic.clone()).await;
+            let dst = Arc::clone(&dst);
+            let partitioned = Arc::clone(&partitioned);
+            let cancel = cancel.clone();
+            let seq = Arc::clone(&seq);
+            let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        msg = sub.recv() => msg,
+                    };
+                    let Some(msg) = msg else {
+                        return;
+                    };
+                    if msg.raw_envelope.is_none() || partitioned.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (Some(sender), Some(pk)) = (msg.sender, msg.sender_public_key) else {
+                        continue;
+                    };
+                    if !link_delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            () = tokio::time::sleep(link_delay) => {},
+                        }
+                        if partitioned.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                    }
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    let mut msg_id = [0u8; 32];
+                    msg_id[..8].copy_from_slice(&n.to_le_bytes());
+                    let _ = dst
+                        .deliver_terminal_local(topic_id, sender, pk, msg.payload, msg_id)
+                        .await;
+                }
+            }));
+        }
+        handles
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_post_heal_quiet_tail_has_no_repair_loop_and_bounded_serves() {
+        const N: usize = 6;
+        let kps: Vec<AgentKeypair> = (0..N)
+            .map(|_| AgentKeypair::generate().expect("kp"))
+            .collect();
+        let ids: Vec<AgentId> = kps.iter().map(AgentKeypair::agent_id).collect();
+        let (group_info, contexts, group_id) = encrypted_group(&ids);
+        let group_hex = hex::encode(group_info.stable_group_id().as_bytes());
+        let id = store_id(241);
+        let store_hex = hex::encode(id.as_bytes());
+        let topic = format!("x0x/group/{group_hex}/kv/{store_hex}");
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+
+        let mut pubsubs = Vec::with_capacity(N);
+        for kp in &kps {
+            let ps = Arc::new(
+                PubSubManager::new(
+                    make_node().await,
+                    Arc::new(crate::gossip::SigningContext::from_keypair(kp)),
+                )
+                .expect("pubsub"),
+            );
+            pubsubs.push(ps);
+        }
+
+        let always_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut bridge_handles = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                if i == j {
+                    continue;
+                }
+                let same_side = (i < 3 && j < 3) || (i >= 3 && j >= 3);
+                let gate = if same_side {
+                    Arc::clone(&always_open)
+                } else {
+                    Arc::clone(&partitioned)
+                };
+                bridge_handles.extend(
+                    spawn_delayed_partition_bridge(
+                        Arc::clone(&pubsubs[i]),
+                        Arc::clone(&pubsubs[j]),
+                        &topics,
+                        gate,
+                        Duration::from_millis(5),
+                        bridge_cancel.clone(),
+                    )
+                    .await,
+                );
+            }
+        }
+
+        let mut syncs = Vec::with_capacity(N);
+        for i in 0..N {
+            let sync = make_encrypted_sync(
+                &topic,
+                Arc::clone(&pubsubs[i]),
+                241,
+                ids[0],
+                ids[i],
+                &kps[i],
+                Arc::clone(&contexts[i]),
+                group_id.clone(),
+                peer((i + 1) as u8),
+            )
+            .await;
+            syncs.push(sync);
+        }
+
+        {
+            let mut s = syncs[0].write().await;
+            s.put(
+                "init".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        }
+        for sync in &syncs {
+            sync.start().await.expect("start");
+        }
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let mut all_have = true;
+                for sync in &syncs {
+                    if sync.read().await.get("init").is_none() {
+                        all_have = false;
+                        break;
+                    }
+                }
+                if all_have {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial 6-node convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        // Partition West (0..3) from East (3..6) and write on both sides.
+        partitioned.store(true, Ordering::Relaxed);
+        put_and_publish(&syncs[0], peer(1), "west-key", b"west-val".to_vec(), 2).await;
+        put_and_publish(&syncs[3], peer(4), "east-key", b"east-val".to_vec(), 2).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (idx, sync) in syncs.iter().enumerate() {
+            let s = sync.read().await;
+            if idx < 3 {
+                assert!(s.get("west-key").is_some(), "west node {idx} has west-key");
+                assert!(
+                    s.get("east-key").is_none(),
+                    "west node {idx} partitioned from east"
+                );
+            } else {
+                assert!(s.get("east-key").is_some(), "east node {idx} has east-key");
+                assert!(
+                    s.get("west-key").is_none(),
+                    "east node {idx} partitioned from west"
+                );
+            }
+        }
+
+        // Heal partition and wait for convergence + parking.
+        partitioned.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let mut converged = true;
+                for sync in &syncs {
+                    let s = sync.read().await;
+                    if s.get("west-key").is_none() || s.get("east-key").is_none() {
+                        converged = false;
+                        break;
+                    }
+                }
+                if converged {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("post-heal convergence");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        let snapshot_sum = |syncs: &[KvStoreSync]| -> (u64, u64, u64) {
+            syncs.iter().fold((0, 0, 0), |(req, ans, pruned), s| {
+                let snap = s.state_sync_snapshot();
+                (
+                    req + snap.requests_sent,
+                    ans + snap.requests_answered,
+                    pruned + snap.incomplete_retained_images_pruned,
+                )
+            })
+        };
+
+        let (start_req, start_ans, start_pruned) = snapshot_sum(&syncs);
+
+        // Quiet tail past 3x INFLIGHT_TTL (390s) with no writes.
+        for _ in 0..3 {
+            for sync in &syncs {
+                sync.expire_pending_retained_images_for_test();
+            }
+            tokio::time::sleep(Duration::from_secs(130)).await;
+        }
+
+        let (end_req, end_ans, end_pruned) = snapshot_sum(&syncs);
+        let quiet_requests_sent = end_req - start_req;
+        let quiet_requests_answered = end_ans - start_ans;
+        let quiet_prunes = end_pruned - start_pruned;
+
+        // Also send one fresh StateRequest from a probe peer to verify bounded serves.
+        let before_probe_ans = end_ans;
+        let probe_signing = Arc::new(AuthorSigning::from_keypair(&kps[0]).expect("probe signing"));
+        let probe_ctx = contexts[0].clone() as SharedKvSecureContext;
+        let probe_req = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let probe_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &probe_ctx,
+                None,
+                &probe_signing,
+                &id,
+                peer(99),
+                &probe_req,
+            )
+            .await
+            .expect("seal probe request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let sender_pk = kps[0].public_key().as_bytes().to_vec();
+        for (idx, ps) in pubsubs.iter().enumerate() {
+            let mut msg_id = [0xEEu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(
+                    side_id,
+                    ids[0],
+                    sender_pk.clone(),
+                    probe_wire.clone(),
+                    msg_id,
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (_, after_probe_ans, _) = snapshot_sum(&syncs);
+        let probe_answers = after_probe_ans - before_probe_ans;
+
+        assert_eq!(
+            quiet_prunes, 0,
+            "quiet tail must not prune incomplete retained images (quiet_prunes={quiet_prunes}, quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_sent, 0,
+            "quiet tail must send 0 StateRequests after convergence (quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_answered, 0,
+            "quiet tail must serve 0 images after convergence (quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert!(
+            probe_answers <= 2,
+            "a single StateRequest must be answered by at most 2 holders (got {probe_answers} of {N})"
+        );
+
+        bridge_cancel.cancel();
+        for h in bridge_handles {
+            let _ = h.await;
+        }
+        for sync in &syncs {
+            sync.stop().await.expect("stop");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_store_with_pruned_partial_sends_zero_requests() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_info, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+
+        let pubsub_holder = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub_holder"),
+        );
+        let pubsub_reader = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_reader)),
+            )
+            .expect("pubsub_reader"),
+        );
+        let topic = "x0x/group/ab/kv/cd";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_holder),
+            Arc::clone(&pubsub_reader),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_reader),
+                Arc::clone(&pubsub_holder),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder = make_encrypted_sync(
+            topic,
+            pubsub_holder,
+            242,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let reader = make_encrypted_sync(
+            topic,
+            pubsub_reader,
+            242,
+            id_holder,
+            id_reader,
+            &kp_reader,
+            ctx_reader,
+            group_id,
+            peer(2),
+        )
+        .await;
+        holder.start().await.expect("start holder");
+        reader.start().await.expect("start reader");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while reader.read().await.get("k").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reader converged");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(
+            reader.parked_converged.load(Ordering::Acquire),
+            "reader must be parked after convergence"
+        );
+
+        reader.seed_incomplete_retained_page_for_test().await;
+        let before = reader.state_sync_snapshot();
+        reader.expire_and_reap_retained_images_for_test().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        reader.reap_pruned_retained_images_now().await;
+        let after = reader.state_sync_snapshot();
+
+        assert_eq!(
+            after.incomplete_retained_images_pruned - before.incomplete_retained_images_pruned,
+            1,
+            "prune must still be counted on parked store"
+        );
+        assert_eq!(
+            after.requests_sent - before.requests_sent,
+            0,
+            "parked store must send 0 StateRequests after pruning a partial retained image"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder.stop().await.expect("stop holder");
+        reader.stop().await.expect("stop reader");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_holders_one_request_produces_one_serve() {
+        let kp_a = AgentKeypair::generate().expect("kp_a");
+        let kp_b = AgentKeypair::generate().expect("kp_b");
+        let kp_req = AgentKeypair::generate().expect("kp_req");
+        let (id_a, id_b, id_req) = (kp_a.agent_id(), kp_b.agent_id(), kp_req.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_a, id_b, id_req]);
+        let ctx_req = ctxs.pop().expect("ctx_req");
+        let ctx_b = ctxs.pop().expect("ctx_b");
+        let ctx_a = ctxs.pop().expect("ctx_a");
+
+        let pubsub_a = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_a"),
+        );
+        let pubsub_b = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_b)),
+            )
+            .expect("pubsub_b"),
+        );
+
+        let topic = "x0x/group/2522/kv/two-holders";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side.clone()];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_a),
+            Arc::clone(&pubsub_b),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_b),
+                Arc::clone(&pubsub_a),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder_a = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_a),
+            243,
+            id_a,
+            id_a,
+            &kp_a,
+            ctx_a,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        let holder_b = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_b),
+            243,
+            id_a,
+            id_b,
+            &kp_b,
+            ctx_b,
+            group_id,
+            peer(2),
+        )
+        .await;
+        for holder in [&holder_a, &holder_b] {
+            holder
+                .write()
+                .await
+                .put(
+                    "shared".to_string(),
+                    b"value".to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("seed");
+            holder.silence_bootstrap();
+        }
+        holder_a.set_state_serve_holdoff_for_test(Some(Duration::from_millis(50)));
+        holder_b.set_state_serve_holdoff_for_test(Some(Duration::from_millis(500)));
+        holder_a.start().await.expect("start a");
+        holder_b.start().await.expect("start b");
+
+        let req_signing = Arc::new(AuthorSigning::from_keypair(&kp_req).expect("req signing"));
+        let req_ctx = ctx_req as SharedKvSecureContext;
+        let request = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let req_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &req_ctx,
+                None,
+                &req_signing,
+                &store_id(243),
+                peer(99),
+                &request,
+            )
+            .await
+            .expect("seal request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let req_pk = kp_req.public_key().as_bytes().to_vec();
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xAAu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let a1 = holder_a.state_sync_snapshot().requests_answered;
+        let b1 = holder_b.state_sync_snapshot().requests_answered;
+        assert_eq!(a1, 1, "earlier holder must answer");
+        assert_eq!(b1, 0, "later holder must cancel on StateServedV2");
+
+        // Also check with default random 0-2 s hold-off after cooldown elapses.
+        holder_a.set_state_serve_holdoff_for_test(None);
+        holder_b.set_state_serve_holdoff_for_test(None);
+        tokio::time::sleep(Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS + 1)).await;
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xBBu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let second_answers = (holder_a.state_sync_snapshot().requests_answered - a1)
+            + (holder_b.state_sync_snapshot().requests_answered - b1);
+        assert_eq!(
+            second_answers, 1,
+            "two holders with random hold-off must produce 1 serve per request"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder_a.stop().await.expect("stop a");
+        holder_b.stop().await.expect("stop b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_frame_unpaged_retained_serve_roundtrips_without_paging() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub"),
+        );
+        let topic = "x0x/group/2522/kv/unpaged";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let mut main_probe = pubsub.subscribe(topic.to_string()).await;
+
+        let holder = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub),
+            244,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "small".to_string(),
+                b"payload".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        holder.silence_bootstrap();
+        holder.set_state_serve_holdoff_for_test(Some(Duration::ZERO));
+        holder.start().await.expect("start holder");
+
+        let reader_signing =
+            Arc::new(AuthorSigning::from_keypair(&kp_reader).expect("reader signing"));
+        let reader_ctx = ctx_reader.clone() as SharedKvSecureContext;
+        let req = KvSyncMessage::StateRequest { requester: peer(2) };
+        let req_bytes = KvStoreSync::seal_control_message(
+            &reader_ctx,
+            None,
+            &reader_signing,
+            &store_id(244),
+            peer(2),
+            &req,
+        )
+        .await
+        .expect("seal request");
+        pubsub
+            .publish(side, bytes::Bytes::from(req_bytes))
+            .await
+            .expect("publish request");
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), main_probe.recv())
+            .await
+            .expect("serve frame timeout")
+            .expect("serve frame");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), main_probe.recv())
+                .await
+                .is_err(),
+            "small retained serve must emit 1 unpaged frame, not 2 paged frames"
+        );
+        let (_, record) = decode_delta::<EncryptedKvStoreRecordV1>(&frame.payload).expect("decode");
+        let opened = open_mutation(reader_ctx.as_ref(), &store_id(244), &record).expect("open");
+        assert_eq!(opened.kind, KvMutationKind::RetainedState);
+        assert!(
+            decode_page(&opened.payload).expect("decode_page").is_none(),
+            "small retained serve payload must not carry PAGED_RETAINED_MAGIC"
+        );
+        assert_eq!(holder.state_sync_snapshot().retained_pages_served, 1);
+
+        let replica_store = Arc::new(RwLock::new(
+            KvStore::new_encrypted(
+                store_id(244),
+                "Enc".to_string(),
+                id_holder,
+                group_id,
+                ctx_reader.clone() as Arc<dyn KvSecureContext>,
+            )
+            .expect("replica store"),
+        ));
+        let pages = Arc::new(std::sync::Mutex::new(RetainedPagePool::default()));
+        assert!(
+            KvStoreSync::merge_encrypted_record(
+                &reader_ctx,
+                None,
+                &replica_store,
+                &store_id(244),
+                peer(2),
+                &frame.payload,
+                &pages,
+            )
+            .await
+        );
+        assert_eq!(
+            replica_store
+                .read()
+                .await
+                .get("small")
+                .expect("merged key")
+                .value,
+            b"payload"
+        );
+        holder.stop().await.expect("stop holder");
+    }
+
+    #[tokio::test]
+    async fn state_digest_beacon_encoded_frame_length() {
+        let kp = AgentKeypair::generate().expect("kp");
+        let id = kp.agent_id();
+        let (_, mut ctxs, _) = encrypted_group(&[id]);
+        let ctx = ctxs.pop().expect("ctx") as SharedKvSecureContext;
+        let signing = Arc::new(AuthorSigning::from_keypair(&kp).expect("signing"));
+        let store = store_id(245);
+        let topic = format!(
+            "x0x/group/{}/kv/{}/state-sync",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+
+        let beacon = KvSyncMessage::StateDigestBeacon {
+            digest: [0x11; 32],
+            entry_count: 42,
+            orset_digest: Some([0x22; 32]),
+        };
+        let raw_bincode = bincode::serialize(&beacon).expect("raw beacon");
+        assert_eq!(
+            raw_bincode.len(),
+            73,
+            "StateDigestBeacon raw bincode length"
+        );
+
+        let sealed_delta =
+            KvStoreSync::seal_control_message(&ctx, None, &signing, &store, peer(1), &beacon)
+                .await
+                .expect("sealed beacon");
+        let (opened_author, opened_beacon) =
+            KvStoreSync::open_control_message(&ctx, None, &store, &sealed_delta)
+                .await
+                .expect("open sealed beacon");
+        assert_eq!(opened_author, id);
+        assert!(matches!(
+            opened_beacon,
+            KvSyncMessage::StateDigestBeacon {
+                digest,
+                entry_count: 42,
+                orset_digest: Some(orset),
+            } if digest == [0x11; 32] && orset == [0x22; 32]
+        ));
+
+        let max_v3_payload =
+            crate::gossip::pubsub::max_signed_v3_payload_bytes(&topic).expect("max v3 payload");
+        assert!(sealed_delta.len() <= max_v3_payload);
+
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp)),
+            )
+            .expect("pubsub"),
+        );
+        let mut sub = pubsub.subscribe(topic.clone()).await;
+        pubsub
+            .publish(topic.clone(), bytes::Bytes::from(sealed_delta.clone()))
+            .await
+            .expect("publish beacon");
+        let delivered = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("beacon recv timeout")
+            .expect("beacon msg");
+        let signed_v3_envelope_len = delivered
+            .raw_envelope
+            .as_ref()
+            .expect("raw Signed V3 envelope")
+            .len();
+
+        println!(
+            "StateDigestBeacon encoded lengths: raw_bincode={} bytes, sealed_delta={} bytes, signed_v3_envelope={} bytes (topic_len={})",
+            raw_bincode.len(),
+            sealed_delta.len(),
+            signed_v3_envelope_len,
+            topic.len()
+        );
+        assert!(signed_v3_envelope_len > sealed_delta.len());
     }
 }

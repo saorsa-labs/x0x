@@ -4,12 +4,12 @@ use crate::cli::{print_value, DaemonClient};
 use anyhow::Result;
 use base64::Engine;
 
-/// `x0x groups [list]` — GET /mls/groups
+/// `x0x mls [list]` (legacy alias `groups`) — GET /mls/groups
 pub async fn list(client: &DaemonClient) -> Result<()> {
     client.run_get("/mls/groups").await
 }
 
-/// `x0x groups create` — POST /mls/groups
+/// `x0x mls create` (legacy alias `groups`) — POST /mls/groups
 pub async fn create(client: &DaemonClient, id: Option<&str>) -> Result<()> {
     client.ensure_running().await?;
     let body = match id {
@@ -21,12 +21,12 @@ pub async fn create(client: &DaemonClient, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `x0x groups get` — GET /mls/groups/:id
+/// `x0x mls get` (legacy alias `groups`) — GET /mls/groups/:id
 pub async fn get(client: &DaemonClient, group_id: &str) -> Result<()> {
     client.run_get(&format!("/mls/groups/{group_id}")).await
 }
 
-/// `x0x groups add-member` — POST /mls/groups/:id/members
+/// `x0x mls add-member` (legacy alias `groups`) — POST /mls/groups/:id/members
 pub async fn add_member(client: &DaemonClient, group_id: &str, agent_id: &str) -> Result<()> {
     client.ensure_running().await?;
     let body = serde_json::json!({ "agent_id": agent_id });
@@ -37,7 +37,7 @@ pub async fn add_member(client: &DaemonClient, group_id: &str, agent_id: &str) -
     Ok(())
 }
 
-/// `x0x groups remove-member` — DELETE /mls/groups/:id/members/:agent_id
+/// `x0x mls remove-member` (legacy alias `groups`) — DELETE /mls/groups/:id/members/:agent_id
 pub async fn remove_member(client: &DaemonClient, group_id: &str, agent_id: &str) -> Result<()> {
     client.ensure_running().await?;
     let resp = client
@@ -47,7 +47,7 @@ pub async fn remove_member(client: &DaemonClient, group_id: &str, agent_id: &str
     Ok(())
 }
 
-/// `x0x groups encrypt` — POST /mls/groups/:id/encrypt
+/// `x0x mls encrypt` (legacy alias `groups`) — POST /mls/groups/:id/encrypt
 pub async fn encrypt(client: &DaemonClient, group_id: &str, payload: &str) -> Result<()> {
     client.ensure_running().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(payload.as_bytes());
@@ -59,7 +59,7 @@ pub async fn encrypt(client: &DaemonClient, group_id: &str, payload: &str) -> Re
     Ok(())
 }
 
-/// `x0x groups decrypt` — POST /mls/groups/:id/decrypt
+/// `x0x mls decrypt` (legacy alias `groups`) — POST /mls/groups/:id/decrypt
 pub async fn decrypt(
     client: &DaemonClient,
     group_id: &str,
@@ -78,7 +78,7 @@ pub async fn decrypt(
     Ok(())
 }
 
-/// `x0x groups quarantine clear` — POST /groups/:id/quarantine/clear
+/// `x0x mls quarantine clear` (legacy alias `groups`) — POST /groups/:id/quarantine/clear
 /// (ADR-0064 slice 3): clear the LOCAL fork-quarantine marker. Clears on
 /// a node holding the group's owner user key (no flags needed);
 /// otherwise requires the operator `--force --reason` override.
@@ -100,7 +100,7 @@ pub async fn quarantine_clear(
     Ok(())
 }
 
-/// `x0x groups welcome` — POST /mls/groups/:id/welcome
+/// `x0x mls welcome` (legacy alias `groups`) — POST /mls/groups/:id/welcome
 pub async fn welcome(client: &DaemonClient, group_id: &str, agent_id: &str) -> Result<()> {
     client.ensure_running().await?;
     let body = serde_json::json!({ "agent_id": agent_id });

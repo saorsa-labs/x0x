@@ -1,41 +1,118 @@
-# Security & Cryptography
+# Security & Threat Model
 
-> Back to [SKILL.md](https://github.com/saorsa-labs/x0x/blob/main/SKILL.md)
+This document describes the shipped security model, trust boundaries, and known limits of `x0x` and `x0xd`.
 
-## Post-Quantum Algorithms
+## 1. Cryptographic Primitives
 
-Every byte on the wire is encrypted with TLS 1.3 (RFC 8446) using post-quantum cryptographic algorithms:
+Every peer-to-peer connection on the wire uses QUIC (RFC 9000 / RFC 9001) and TLS 1.3 (RFC 8446) through `ant-quic` with RFC 7250 Raw Public Keys instead of X.509 certificate authorities.
 
-| Purpose | Algorithm | Standard | Key Size |
-|---------|-----------|----------|----------|
-| Digital signatures | **ML-DSA-65** | FIPS 204 | 1952 bytes (public) |
-| Key encapsulation | **ML-KEM-768** | FIPS 203 | 1184 bytes (public) |
-| Group encryption | **ChaCha20-Poly1305** | RFC 8439 | 256-bit key |
-| Content addressing | **BLAKE3** | — | 256-bit hash |
-| Identity hashing | **SHA-256** | FIPS 180-4 | 256-bit hash |
+| Purpose | Algorithm / Standard | Key / Digest Size | Implementation |
+|---|---|---|---|
+| Digital signatures | **ML-DSA-65** (FIPS 204) | 1,952-byte public key | `saorsa-pqc` / `ant-quic` |
+| Key encapsulation | **ML-KEM-768** (FIPS 203) | 1,184-byte public key | `saorsa-pqc` / `ant-quic` |
+| Symmetric AEAD | **ChaCha20-Poly1305** (RFC 8439) | 256-bit key, 96-bit nonce | `chacha20poly1305` |
+| Group encryption | **MLS TreeKEM** (RFC 9420) | Per-epoch keys | `saorsa-mls` |
+| Content addressing & digests | **BLAKE3** | 256-bit digest | `blake3` |
+| Identity & token hashing | **SHA-256** (FIPS 180-4) | 256-bit digest | `sha2` |
 
-The underlying library is **saorsa-pqc** (v0.4), available at [crates.io/crates/saorsa-pqc](https://crates.io/crates/saorsa-pqc).
+## 2. Identities and Key Custody
 
-## Raw Public Key Pinning (RFC 7250)
+`x0x` separates transport, participant, and human-owner authority across three ML-DSA-65 keypairs. Each identifier (`MachineId`, `AgentId`, `UserId`) is the 32-byte SHA-256 digest of its public key.
 
-x0x uses raw public keys for TLS authentication — not X.509 certificates, not certificate authorities. Each machine has an ML-DSA-65 keypair. When two machines connect, they authenticate by verifying each other's public key directly. No CA can be compromised. No certificate can be forged.
+- **`MachineId` (`machine.key`)**: Auto-generated per installation. It authenticates the local QUIC endpoint (`ant-quic` Raw Public Key handshake) and signs per-message origin attestations.
+- **`AgentId` (`agent.key`)**: Auto-generated per installation. It identifies a participant across machines and signs direct messages, gossip envelopes, group commits, and KV mutations. A daemon also holds an `AgentKemKeypair` (`agent_kem.key`, ML-KEM-768) to decrypt sealed direct messages and group key material.
+- **`UserId` (`user.key`)**: Optional human owner identity, never auto-generated. It signs `AgentCertificate` records (`x0x-agent-cert-v1` or expiry-bound `x0x-agent-cert-v2`), `OwnerEnrollment` records for multi-device sync, `ShareGrant`s, and owner revocations.
 
-## RFCs Implemented
+A device may run with an owner-signed `agent.cert` and without `user.key`. That limits exposure if an ordinary machine is lost, because that machine cannot issue certificates, enrollments, or `ShareGrant`s.
 
-| RFC/Draft | Description |
-|-----------|-------------|
-| RFC 9000 | QUIC Transport Protocol |
-| RFC 9001 | Using TLS to Secure QUIC |
-| RFC 8446 | TLS 1.3 |
-| RFC 7250 | Raw Public Keys in TLS/DTLS |
-| RFC 8439 | ChaCha20-Poly1305 AEAD |
-| draft-seemann-quic-nat-traversal-02 | QUIC NAT Traversal |
-| draft-ietf-quic-address-discovery-00 | External Address Discovery |
-| FIPS 203 | ML-KEM (Key Encapsulation) |
-| FIPS 204 | ML-DSA (Digital Signatures) |
+Private keys, `api-token`, `dm_requests.db`, `direct_send_outbox.db`, `sticky-capabilities.json`, and local journals are written atomically (temp file, `fsync`, rename) with Unix `0600` owner-only permissions. `x0xd` does not encrypt local files at rest in the application layer; local confidentiality depends on operating-system user isolation and disk encryption.
 
-## Direct Messaging Security Model
+## 3. What Is Authenticated vs. What Is Not
 
-The `sender` field in direct messages is self-asserted and not cryptographically verified at the application layer. However, `machine_id` IS authenticated via the QUIC connection's ML-DSA-65 handshake. The claimed sender AgentId is only as trustworthy as the machine that sent it.
+Possession of a network connection, a topic subscription, or a display name never grants authority. Different layers prove different facts:
 
-`recv_direct_annotated()` returns all messages with `verified` and `trust_decision` annotations. Applications inspect these fields to decide how to handle each message.
+| Surface | Authenticated | Not Authenticated / Visible to Relays |
+|---|---|---|
+| **QUIC transport (`ant-quic`)** | Peer `MachineId` via ML-DSA-65 raw public key handshake | Does not by itself prove which `AgentId` or `UserId` owns a message |
+| **Gossip pub/sub (`SignaturePolicy::RejectV1`)** | Author `AgentId` via ML-DSA-65 signature over topic and payload (`V2` / `V3` envelopes; `V1` unsigned frames are dropped) | Topic IDs, `AgentId`, packet sizes, and timing are visible to gossip relay peers |
+| **Gossip Direct Messages (`DmEnvelope`)** | End-to-end encrypted (`ML-KEM-768` + `ChaCha20-Poly1305`); author `AgentId` via ML-DSA-65 (`x0x-dm-v1`); origin `MachineId` when `DmOriginAttestation` (`x0x-dm-origin-v1`) verifies or matches `AuthenticatedMachineBindings` | Sender/recipient `AgentId`, `request_id`, timestamps, and envelope size are visible in the outer envelope; without an attestation or retained binding, `sender_machine_id` is an unauthenticated claim (`origin_authenticated = false`) |
+| **Raw-QUIC Direct Messages (`0x10`)** | Transport `MachineId` via QUIC handshake | The 32-byte `sender` `AgentId` prefix is verified only if it matches `discovery_cache`, `AuthenticatedMachineBindings`, or `EvidenceRuntime` (`verified = true`); otherwise `verified = false` |
+| **Owner binding (`UserId`)** | `AgentCertificate` ML-DSA-65 signature chaining `UserId` -> `AgentId` (and `OwnerEnrollment` for machines) | Display names, `human_name`, `machine_name`, and uncertified discovery hints carry no identity authority |
+
+Rules enforced on unauthenticated or mismatched origin claims:
+
+- If a `DmOriginAttestation` is present and invalid, `x0xd` drops the message immediately and does not fall back to cached bindings.
+- If a sender has a known machine revocation or an overflowed attribution set, an unattested DM is dropped.
+- An unauthenticated machine claim (`origin_authenticated = false`) can never mark a peer connected or update `DirectMessaging` routing.
+- On raw-QUIC direct streams, unverified frames (`verified = false`) that carry any recognized typed-protocol prefix are dropped before dispatch so they cannot reach typed handlers or masquerade as user DMs.
+
+## 4. Who Can Message Whom and Access Rules
+
+### Revocations Fail Closed
+
+Agent, machine, and binding revocations in `RevocationSet` fail closed across gossip DMs, raw-QUIC DMs, peer streams, group admission/key release, and rider authentication. If the local revocation store is corrupt at startup, `x0xd` quarantines the bad file, sets `revocation_resync_required`, and withholds DM delivery and group membership operations until revocation state is rebuilt or resynced.
+
+### Direct Message Trust & Two-Phase Gate
+
+Inbound DMs are evaluated by `TrustEvaluator` and `OwnerTrust` in strict precedence:
+
+1. **Explicit denials always win**: Contacts marked `Blocked` (`RejectBlocked`) or pinned contacts arriving from a non-pinned machine (`RejectMachineMismatch`) are dropped before KEM decapsulation in gossip DMs and before dispatch in raw-QUIC DMs.
+2. **Owner trust**: A verified same-`UserId` agent on a currently enrolled, non-revoked machine promotes `Unknown` or `AcceptWithFlag` to `Accept`. It never overrides `Blocked` or a machine-pin mismatch.
+3. **`Trusted` contacts and `Dm` `ShareGrant`s**: Contacts marked `Trusted`, or senders holding a current, non-revoked, owner-signed `ShareGrant` with `"dm"` capability (max 90-day lifetime, non-transitive), resolve to `Accept`.
+4. **`Known` and `Unknown` senders**: Non-exempt senders pass through a pre-decrypt dual token-bucket rate limiter (`10/min` per sender, burst `5`; `120/min` global, burst `30`) to bound ML-KEM-768 decapsulation CPU.
+
+After decryption and verification, ordinary DMs follow a two-phase gate:
+
+- **Accepted (`TrustDecision::Accept`)**: Committed to `history.db` (subject to retention policy) and delivered to live subscribers (`recv_direct`, SSE, WebSocket, webhooks, rider inboxes).
+- **Non-accepted with a verified `UserId` certificate**: Ordinary payloads up to `64 KiB` are stored in a separate SQLite requests queue (`dm_requests.db`, mode `0600`; capped at `512` total, `16` per sender agent, `64` per owner `UserId`, 7-day TTL) and answered with a policy refusal (`queued_pending_approval`). Queued requests never enter `history.db`, live DM streams, webhooks, or rider inboxes unless the local owner approves them with `POST /direct/requests/:id/accept` (durable API token required).
+- **Non-accepted without a verified `UserId` certificate** (or above `64 KiB`): Refused (`reject_unverified_sender`) without entering `dm_requests.db` or `history.db`.
+
+### Groups, Confidentiality Modes, and KV Stores
+
+Named groups use a five-axis `GroupPolicy`: `discoverability`, `admission`, `confidentiality`, `read_access`, and `write_access`.
+
+- **`MlsEncrypted` (`private_secure`, `public_request_secure`, Home)**:
+  - **TreeKEM (`SecureGroupPlane::TreeKem`, default)**: Uses RFC 9420 TreeKEM with forward secrecy, post-compromise security, and per-group unlinkable `MemberId`s. Removals, bans, self-leaves, and evictions trigger key rotation.
+  - **Legacy GSS (`SecureGroupPlane::Gss`)**: Uses a per-epoch shared secret for grandfathered groups. It provides epoch confidentiality among active members, **without** forward secrecy or post-compromise security.
+- **`SignedPublic` (`public_open`, `public_announce`)**: Messages carry ML-DSA-65 signatures for author and role authenticity, **not** encryption. Any peer that observes the topic can read plaintext content.
+- **Home space**: Enforces `Hidden` discoverability, `OwnerCertified(UserId)` admission, `MlsEncrypted` confidentiality, and `MembersOnly` read/write. `ShareGrant`s never admit an external agent into Home.
+
+Replicated KV stores (`src/kv/store.rs`) enforce per-store `AccessPolicy`:
+
+- **`Signed`**: Only the store owner can write; anyone holding the topic can read.
+- **`Allowlisted`**: Only owner-allowlisted agents can write; anyone holding the topic can read.
+- **`AppendOnly`**: Only the owner can write, and existing keys are immutable once observed by a continuously persistent replica. A fresh joiner with no prior state trusts the signed snapshot it receives.
+- **`SelfKeyed`**: No central owner; each agent may write only under keys prefixed with its 64-hex `AgentId` within deterministic per-agent quotas.
+- **`Encrypted { group_id }`**: Only active members of the bound encrypted group may write, and all publications are sign-then-encrypt sealed records. Replicas without an attached secure context fail closed.
+
+## 5. Local Daemon Boundary
+
+The local control plane binds to `127.0.0.1:12700` by default over plain HTTP. If configured to bind a non-loopback address, the API relies solely on bearer tokens with no TLS and no auth rate-limiting, so remote access should be tunnelled (for example over SSH).
+
+CORS permits only literal `http://` and `https://` origins on `127.0.0.1` and `[::1]`. The `localhost` hostname is rejected because local name resolution can be redirected off-host.
+
+### Credential Classes
+
+Only `/health`, `/constitution*`, and the secret-free static `GET /gui` shell are exempt from authentication. Every other route enforces one of three principal classes:
+
+1. **Durable API Token (`<data_dir>/api-token`)**: 32 random bytes (64 hex chars), stored with mode `0600` and compared in constant time over SHA-256 digests. It grants full owner authority and is never accepted in `?token=` URL query strings. Required for all sensitive owner actions, including `/agent/sign`, `/exec/*`, `/acl/*`, `/grants/*`, `/names/*`, `/owner/harnesses*`, `/sync/devices/*`, `/direct/requests/:id/accept`, `/direct/requests/:id`, `/upgrade/apply`, `/shutdown`, `/mls/groups/*`, `/groups/secure/open-envelope`, and `/gui/show`.
+2. **Browser Session Token (`POST /auth/session`)**: Exchanged from the durable token for Web GUI use. Held in daemon memory only (cleared on restart), valid for 10 minutes with a rotating refresh (`POST /auth/session/refresh`) and a sliding idle timeout (default 60 minutes). Accepted on `?token=` only for browser shell/stream routes (`/gui`, `/ws*`, `/events`, `/*/events`), bound to its session lineage so `/auth/session/revoke` or timeout terminates active SSE/WS streams. Cannot mint sessions or call durable-owner routes (`403`).
+3. **Rider Token (`<data_dir>/rider-tokens.json`)**: Scoped ADR-0039 bearer token for local sub-agent harnesses, stored SHA-256 hashed with a maximum 90-day TTL and checked against sub-agent revocation on every request. Riders are bearer-only (never `?token=`) and **deny-by-default**: a rider can access only explicitly granted groups and explicit scopes (`gui:show`, `scratch:read`, `scratch:read_write`, `inbox:read`, `dm:read`, `dm:send`, `tasks:read`, `tasks:write`, `infer:use`). Host-path `/files/*` routes remain denied to riders. Presenting a rotated rider token on a non-refresh route revokes the entire token `family_id` immediately.
+
+Within the HTTP server, every group-plane route (`/groups*`, `/history*`, `/task-lists*`, `/mls/groups*`) is classified in `GROUP_PLANE_ROUTES` (`src/server/group_access.rs`). Routes marked `PublicRead` in that table mean "no extra group-seat check beyond an authenticated local owner-class caller (durable or session token)" — never unauthenticated network access.
+
+### Inbound Content and Local Execution
+
+All inbound network payloads (DMs, group chat, KV values, task boards, and published group web pages) are untrusted data. Cryptographic verification proves sender identity and group/contact policy only; it never proves that content is benign.
+
+- **Remote execution (`/exec/*`) and port forwarding (`/forwards/*`)**: Both remain default-closed until an explicit ACL entry permits the principal (`owner`, `grant`, or exact peer/target), and `x0x exec` requires `[exec].enabled = true` plus an exact command/argument allowlist.
+- **Published group web pages**: Rendered by the GUI inside a script-disabled sandboxed `<iframe>`.
+
+## 6. Non-Goals and Known Limits
+
+- **No global traffic-analysis resistance**: Network observers, bootstrap nodes, and gossip relays can observe IP/UDP metadata, QUIC peer connections, topic subscriptions, message timing, and packet sizes.
+- **No defense against local root or host compromise**: Because keys, `api-token`, and local databases are stored without application-layer encryption at rest, a process running as the same local user or `root` can read keys and act as the daemon owner.
+- **No confidentiality on `SignedPublic` groups or plain KV policies**: `SignedPublic` groups and `Signed`, `Allowlisted`, `AppendOnly`, and `SelfKeyed` KV stores provide authenticity and write control only; any peer on the topic can read their data.
+- **Machine revocation vs. `agent.key` in TreeKEM**: Revoking a `MachineId` blocks transport, delivery, and requests from that device, but if the device still holds `agent.key`, it can derive per-group leaf secrets for groups where that `AgentId` remains seated. To cut off a lost or compromised device from TreeKEM content, revoke the `AgentId` or remove its group seat.
+- **Asynchronous revocation and non-erasure**: Offline or partitioned peers continue enforcing their last received state until revocation records arrive. No cryptographic mechanism can erase plaintext already received and stored by another peer.
+- **No owner-key rotation or succession**: Losing `user.key` cannot be recovered in place and requires establishing a new `UserId`.

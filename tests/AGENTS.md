@@ -12,7 +12,7 @@ A core subset; `tests/` holds many more files.
 
 | File | Coverage |
 |------|---------|
-| `agent_usability_eval.rs` | Scripted agent: DM, group join, scratch KV on a hermetic pair. `#[ignore]`; fast half runs un-ignored |
+| `agent_usability_eval.rs` | Scripted agent: DM, group join, KV store write on a hermetic pair. `#[ignore]`; fast half runs un-ignored |
 | `identity_integration.rs` | Three-layer identity, keypair management, certificates |
 | `identity_unification_test.rs` | machine_id == ant-quic PeerId, announcement key derivation |
 | `trust_evaluation_test.rs` | TrustEvaluator, machine pinning, ContactStore |

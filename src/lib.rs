@@ -9360,6 +9360,104 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     (decision, false)
 }
 
+impl Agent {
+    /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
+    /// listener runs it after its early drops: a same-owner agent (owner
+    /// trust), a `Trusted` or pinned contact, or a holder of a current `Dm`
+    /// ShareGrant gives [`trust::TrustDecision::Accept`].
+    ///
+    /// The second value is true when the evidence runtime was busy. The
+    /// decision is then not final, and the caller must retry, not refuse.
+    ///
+    /// Pass `origin_authenticated = false` unless the transport or a fresh
+    /// attestation proved that `machine` is where `agent` runs now.
+    #[cfg(test)]
+    pub(crate) async fn dm_allow_decision(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+        origin_authenticated: bool,
+    ) -> (trust::TrustDecision, bool) {
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            self.owner_trust.clone(),
+            std::sync::Arc::clone(&self.identity_discovery_cache),
+        );
+        evaluate_raw_direct_post_phase_a_trust(
+            &self.contact_store,
+            &self.owner_trust,
+            &self.identity_discovery_cache,
+            &self.revocation_set,
+            &share_grant_gate,
+            agent,
+            machine,
+            origin_authenticated,
+        )
+        .await
+    }
+
+    pub(crate) async fn dm_allow_decision_nonblocking(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+    ) -> (trust::TrustDecision, bool) {
+        let base = {
+            let contacts = self.contact_store.read().await;
+            trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                agent_id: agent,
+                machine_id: machine,
+            })
+        };
+        if matches!(
+            base,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (base, false);
+        }
+        let decision = match self
+            .owner_trust
+            .evaluate_pair_with_origin_eval(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(pair) => pair.decision,
+            owner_trust::NonblockingEval::Busy => return (base, true),
+        };
+        if matches!(
+            decision,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (decision, false);
+        }
+        match self
+            .owner_trust
+            .grant_access_nonblocking(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(eval) if eval.access.dm => {
+                (trust::TrustDecision::Accept, false)
+            }
+            owner_trust::NonblockingEval::Done(_) => (decision, false),
+            owner_trust::NonblockingEval::Busy => (decision, true),
+        }
+    }
+}
+
 async fn dispatch_raw_direct_after_gates_with_policy(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,

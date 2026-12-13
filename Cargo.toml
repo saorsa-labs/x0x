@@ -186,6 +186,9 @@ voice = ["dep:saorsa-webrtc-core", "dep:saorsa-webrtc-codecs"]
 # The dormant M2 `x0x-launcher` binary (#1375). Held out of default builds,
 # `cargo install` and the published crate until the activation slice.
 m2-launcher = []
+# Hostile gossip injector (`x0xd-forge-injector`) for the convergence harness
+# (#2435). Held out of default builds and `cargo install`.
+forge-injector = []
 
 [dev-dependencies]
 x0x-release = { path = "crates/x0x-release", version = "=0.62.1", features = ["test-api-base-override"] }
@@ -227,6 +230,7 @@ test = false
 name = "x0xd-forge-injector"
 path = "src/bin/x0xd_forge_injector.rs"
 test = false
+required-features = ["forge-injector"]
 
 # Unlike the bins above, `test = true`: the launcher module's unit tests run
 # in this target (and in no other target that CI tests).

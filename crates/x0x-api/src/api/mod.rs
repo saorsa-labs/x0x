@@ -1768,7 +1768,12 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "group discover",
         description: "List locally known discoverable groups",
         category: "named-groups",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[
+            RequestField::query("q", false),
+            RequestField::query("tag", false),
+            RequestField::query("limit", false),
+            RequestField::query("after", false),
+        ]),
     },
     // ── Phase C.2: shard-based distributed discovery ─────────────────────
     EndpointDef {

@@ -22,9 +22,200 @@ use std::process::ExitCode;
 use x0x::cli::commands;
 use x0x::cli::{DaemonClient, OutputFormat};
 
+const ROOT_HELP_TEMPLATE: &str = "\
+{about-with-newline}
+{usage-heading} {usage}
+
+{before-help}Options:
+{options}";
+
+const START_HERE_HELP: &str = "\
+Start here:
+  x0x start                    Start the x0xd daemon
+  x0x doctor                   Check daemon health & connectivity
+  x0x agent                    Show your agent ID & card
+  x0x group create <NAME>      Create a Space / named group (alias: space)
+  x0x direct send <ID> <MSG>   Send a direct message
+  x0x gui                      Open the web GUI
+  x0x <COMMAND> --help         Detailed help for any command";
+
+const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Daemon & Diagnostics",
+        &[
+            ("start", "Start the x0xd daemon"),
+            ("stop", "Stop a running daemon"),
+            ("health", "Health check"),
+            ("status", "Runtime status with uptime and connectivity"),
+            (
+                "doctor",
+                "Pre-flight and daemon diagnostics (--bundle for report)",
+            ),
+            (
+                "autostart",
+                "Configure daemon to start on boot (systemd/launchd)",
+            ),
+            (
+                "report",
+                "Create or inspect redacted problem-report bundles",
+            ),
+            (
+                "upgrade",
+                "Check releases or ask the daemon to apply an update",
+            ),
+        ],
+    ),
+    (
+        "Identity, Owner & Access",
+        &[
+            ("agent", "Show agent identity, user ID, cards, and signing"),
+            ("user-id", "Create or inspect user identity keypairs"),
+            ("profile", "Show or update self-profile names"),
+            ("announce", "Announce identity to the network"),
+            (
+                "onboard",
+                "Print a recipe for another agent to install and DM you",
+            ),
+            (
+                "owner",
+                "Owner-scoped views, sub-agents, riders, and devices",
+            ),
+            ("home", "The owner's personal Home space"),
+            ("move", "Agent key-move ceremony"),
+            ("sync", "Cross-machine owner-state sync"),
+            ("identity", "Key lifecycle: issue and list revocations"),
+            ("auth", "Session-token management"),
+            ("acl", "Manage connect/exec ACL entries"),
+            (
+                "grant",
+                "Share a subset of agents with another user or agent",
+            ),
+            (
+                "names",
+                "Local petnames (<label>.<owner>) for agents & machines",
+            ),
+        ],
+    ),
+    (
+        "Spaces & Groups",
+        &[
+            ("group", "Spaces & named groups (alias: space)"),
+            (
+                "mls",
+                "Low-level MLS encryption groups (for Spaces use group)",
+            ),
+        ],
+    ),
+    (
+        "Messaging & Calls",
+        &[
+            (
+                "direct",
+                "Direct messaging (point-to-point, durable, requests)",
+            ),
+            ("publish", "Publish a message to a gossip topic"),
+            (
+                "subscribe",
+                "Subscribe to a topic (streams messages to stdout)",
+            ),
+            ("unsubscribe", "Unsubscribe from a topic by subscription ID"),
+            ("events", "Stream all gossip events to stdout"),
+            ("call", "Audio/video call lifecycle (ring, answer, hang up)"),
+            (
+                "history",
+                "Durable local history: list, search, stats, purge",
+            ),
+        ],
+    ),
+    (
+        "Files, Stores & Tasks",
+        &[
+            ("store", "Key-value store operations"),
+            ("tasks", "Collaborative task lists (CRDTs)"),
+            ("send-file", "Send a file to an agent"),
+            ("receive-file", "Watch for incoming file transfers"),
+            ("transfers", "List active and recent file transfers"),
+            ("transfer-status", "Show status for a single file transfer"),
+            ("accept-file", "Accept an incoming file transfer"),
+            ("reject-file", "Reject an incoming file transfer"),
+        ],
+    ),
+    (
+        "Network, Discovery & Execution",
+        &[
+            ("peers", "List connected gossip peers"),
+            ("presence", "Presence and agent discovery operations"),
+            ("agents", "Discovered agents"),
+            ("find", "Find agents by 4-word speakable identity"),
+            ("connect", "Connect to an agent by 4-word location words"),
+            ("contacts", "Manage contacts"),
+            ("machines", "Manage machine records for contacts"),
+            ("trust", "Trust management"),
+            ("network", "Network diagnostics"),
+            ("peer", "Peer-level observability (probe, health, events)"),
+            ("diagnostics", "Detailed subsystem diagnostics"),
+            ("exec", "Remote non-interactive exec over the x0x mesh"),
+            (
+                "forward",
+                "Tailnet port-forwarding (ssh -L over x0x streams)",
+            ),
+            ("streams", "Active byte-stream + connect-ACL diagnostics"),
+        ],
+    ),
+    (
+        "AI, Harnesses & UI",
+        &[
+            ("gui", "Open the x0x GUI in your browser"),
+            ("show", "Show a GUI view to the human"),
+            ("harness", "Manage and message local AI agent harnesses"),
+            (
+                "mcp",
+                "Run a stdio MCP server for an enrolled harness rider",
+            ),
+            ("ai", "Local AI model management"),
+        ],
+    ),
+    (
+        "System",
+        &[
+            ("constitution", "Display the x0x Constitution"),
+            ("tree", "Show all commands in a tree view"),
+            (
+                "uninstall",
+                "Uninstall x0x binaries (keeps your data and keys)",
+            ),
+            (
+                "purge",
+                "Remove ALL x0x data, keys, and config (DESTRUCTIVE)",
+            ),
+            ("help", "Print this message or the help of a subcommand"),
+        ],
+    ),
+];
+
+fn render_root_before_help() -> String {
+    let mut out = String::from(START_HERE_HELP);
+    for (heading, entries) in COMMAND_HELP_GROUPS {
+        out.push_str("\n\n");
+        out.push_str(heading);
+        out.push(':');
+        for (cmd, desc) in *entries {
+            out.push('\n');
+            out.push_str(&format!("  {cmd:<17}{desc}"));
+        }
+    }
+    out
+}
+
 /// x0x agent network — control a running x0xd daemon.
 #[derive(Parser)]
-#[command(name = "x0x", version = x0x::VERSION, about = "x0x agent network — control a running x0xd daemon")]
+#[command(
+    name = "x0x",
+    version = x0x::VERSION,
+    about = "x0x agent network — control a running x0xd daemon",
+    help_template = ROOT_HELP_TEMPLATE,
+    before_help = render_root_before_help(),
+)]
 struct Cli {
     /// Named instance to target (reads port + token from that instance's data dir).
     //
@@ -94,8 +285,7 @@ enum Commands {
     /// List running daemon instances. [dev]
     #[command(hide = true)]
     Instances,
-    /// Pre-flight diagnostics. [dev]
-    #[command(hide = true)]
+    /// Pre-flight and live daemon diagnostics (optionally write a redacted bundle).
     Doctor {
         /// Write a redacted diagnostic bundle (owner-local, #1354) to this
         /// file. Optional value; a bare --bundle writes
@@ -313,12 +503,14 @@ enum Commands {
         #[command(subcommand)]
         sub: DirectSub,
     },
-    /// MLS encrypted groups.
-    Groups {
+    /// Low-level MLS encryption groups (raw TreeKEM/MLS keys; for Spaces use `group`).
+    #[command(alias = "groups")]
+    Mls {
         #[command(subcommand)]
         sub: Option<GroupsSub>,
     },
-    /// Named group management (create, invite, join).
+    /// Spaces & named group management (create, invite, join, message).
+    #[command(visible_alias = "space")]
     Group {
         #[command(subcommand)]
         sub: Option<GroupSub>,
@@ -1942,41 +2134,41 @@ enum DirectRequestsSub {
 
 #[derive(Subcommand)]
 enum GroupsSub {
-    /// List all groups.
+    /// List all low-level MLS encryption groups.
     List,
-    /// Create an encrypted group.
+    /// Create a raw MLS encrypted group.
     Create {
         /// Optional group ID (hex, auto-generated if omitted).
         #[arg(long)]
         id: Option<String>,
     },
-    /// Get group details.
+    /// Get raw MLS group details.
     Get {
         /// Group ID (hex).
         group_id: String,
     },
-    /// Add a member to a group.
+    /// Add a member to a raw MLS group.
     AddMember {
         /// Group ID (hex).
         group_id: String,
         /// Agent ID to add (hex).
         agent_id: String,
     },
-    /// Remove a member from a group.
+    /// Remove a member from a raw MLS group.
     RemoveMember {
         /// Group ID (hex).
         group_id: String,
         /// Agent ID to remove (hex).
         agent_id: String,
     },
-    /// Encrypt a payload for the group.
+    /// Encrypt a payload for the raw MLS group.
     Encrypt {
         /// Group ID (hex).
         group_id: String,
         /// Plaintext payload.
         payload: String,
     },
-    /// Decrypt ciphertext from a group.
+    /// Decrypt ciphertext from a raw MLS group.
     Decrypt {
         /// Group ID (hex).
         group_id: String,
@@ -1991,7 +2183,7 @@ enum GroupsSub {
         #[command(subcommand)]
         sub: QuarantineSub,
     },
-    /// Create a welcome message for a new member.
+    /// Create a welcome message for a new member in a raw MLS group.
     Welcome {
         /// Group ID (hex).
         group_id: String,
@@ -2000,7 +2192,7 @@ enum GroupsSub {
     },
 }
 
-/// `x0x groups quarantine …` — ADR-0064 local fork-quarantine ops.
+/// `x0x mls quarantine …` — ADR-0064 local fork-quarantine ops.
 #[derive(Subcommand)]
 enum QuarantineSub {
     /// Clear the LOCAL fork-quarantine marker: clears on a node holding
@@ -2020,7 +2212,7 @@ enum QuarantineSub {
 
 #[derive(Subcommand)]
 enum GroupSub {
-    /// List all groups.
+    /// List all Spaces / named groups.
     List,
     /// Create a new named group.
     Create {
@@ -2252,11 +2444,20 @@ enum GroupSub {
         /// Request ID.
         request_id: String,
     },
-    /// List locally known discoverable groups (optionally filtered by query).
+    /// List locally known discoverable groups (optionally filtered).
     Discover {
-        /// Tag or name substring.
+        /// Tag, name, or group ID substring.
         #[arg(long)]
         q: Option<String>,
+        /// Exact normalized tag filter (repeatable, combined with AND; max 16).
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Maximum number of groups to return (1..=500).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Exclusive group_id cursor for pagination.
+        #[arg(long)]
+        after: Option<String>,
     },
     /// Browse PublicDirectory groups observed via shard gossip.
     DiscoverNearby,
@@ -3606,7 +3807,7 @@ async fn run(
                 }
             },
         },
-        Commands::Groups { sub } => match sub {
+        Commands::Mls { sub } => match sub {
             None => commands::groups::list(&client).await,
             Some(GroupsSub::List) => commands::groups::list(&client).await,
             Some(GroupsSub::Create { id }) => {
@@ -3797,8 +3998,14 @@ async fn run(
                 group_id,
                 request_id,
             }) => commands::group::cancel_request(&client, &group_id, &request_id).await,
-            Some(GroupSub::Discover { q }) => {
-                commands::group::discover(&client, q.as_deref()).await
+            Some(GroupSub::Discover {
+                q,
+                tag,
+                limit,
+                after,
+            }) => {
+                commands::group::discover(&client, q.as_deref(), &tag, limit, after.as_deref())
+                    .await
             }
             Some(GroupSub::DiscoverNearby) => commands::group::discover_nearby(&client).await,
             Some(GroupSub::DiscoverSubscriptions) => {
@@ -4488,18 +4695,18 @@ x0x (v{VERSION})
 |   +-- direct connections List direct connections
 |   +-- direct events      Stream incoming direct messages
 |
-+-- MLS Encryption (saorsa-mls PQC)
-|   +-- groups list        List encrypted MLS groups
-|   +-- groups create      Create a new encrypted group
-|   +-- groups get         Get group details and members
-|   +-- groups add-member  Add member (ML-KEM-768 key exchange)
-|   +-- groups remove-member  Remove member
-|   +-- groups encrypt     Encrypt payload with group key
-|   +-- groups decrypt     Decrypt ciphertext
-|   +-- groups welcome     Generate welcome message for new member
++-- Low-level MLS Encryption (saorsa-mls PQC; alias: groups)
+|   +-- mls list           List low-level MLS encryption groups
+|   +-- mls create         Create a raw MLS encrypted group
+|   +-- mls get            Get raw MLS group details and members
+|   +-- mls add-member     Add member (ML-KEM-768 key exchange)
+|   +-- mls remove-member  Remove member
+|   +-- mls encrypt        Encrypt payload with group key
+|   +-- mls decrypt        Decrypt ciphertext
+|   +-- mls welcome        Generate welcome message for new member
 |
-+-- Named Groups
-|   +-- group list         List named groups
++-- Spaces & Named Groups (group; alias: space)
+|   +-- group list         List Spaces / named groups
 |   +-- group create       Create a named group
 |   +-- group info         Get group info
 |   +-- group members      List named-group members
@@ -5099,6 +5306,138 @@ mod tests {
             false,
         )
         .is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn root_help_groups_commands_includes_start_here_and_unhides_doctor() {
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+
+        let mut cmd = Cli::command();
+        let rendered = cmd.render_help().to_string();
+
+        assert!(
+            rendered.contains("Start here:"),
+            "root help must contain 'Start here:' quick-start section:\n{rendered}"
+        );
+
+        let mut documented: BTreeSet<&str> = BTreeSet::new();
+        for (heading, entries) in COMMAND_HELP_GROUPS {
+            assert!(
+                rendered.contains(&format!("{heading}:")),
+                "root help missing heading '{heading}':\n{rendered}"
+            );
+            for (name, _) in *entries {
+                assert!(
+                    documented.insert(*name),
+                    "duplicate command '{name}' in COMMAND_HELP_GROUPS"
+                );
+            }
+        }
+
+        let visible_subcommands: BTreeSet<String> = cmd
+            .get_subcommands()
+            .filter(|sc| !sc.is_hide_set())
+            .map(|sc| sc.get_name().to_string())
+            .collect();
+
+        assert!(
+            visible_subcommands.contains("doctor"),
+            "doctor must be visible (not hidden) in Cli::command()"
+        );
+        assert!(
+            visible_subcommands.contains("mls"),
+            "mls must be a visible top-level subcommand"
+        );
+        assert!(
+            !visible_subcommands.contains("groups"),
+            "groups must no longer be a primary visible subcommand"
+        );
+        assert!(
+            visible_subcommands.contains("group"),
+            "group must be a visible top-level subcommand"
+        );
+
+        // Every visible clap subcommand (plus clap's built-in `help`) must appear
+        // in COMMAND_HELP_GROUPS, and every entry in COMMAND_HELP_GROUPS must
+        // correspond to a visible subcommand or `help`.
+        let mut expected_with_help: BTreeSet<String> = visible_subcommands;
+        expected_with_help.insert("help".to_string());
+        let documented_owned: BTreeSet<String> =
+            documented.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            documented_owned, expected_with_help,
+            "COMMAND_HELP_GROUPS must match visible top-level commands + help"
+        );
+    }
+
+    #[test]
+    fn space_alias_and_mls_hidden_groups_alias_parse_and_distinguish_descriptions(
+    ) -> anyhow::Result<()> {
+        use clap::CommandFactory;
+
+        // `space` parses as `Commands::Group`.
+        let space_cli = Cli::try_parse_from(["x0x", "space", "list"])?;
+        assert!(matches!(
+            space_cli.command,
+            Commands::Group {
+                sub: Some(GroupSub::List)
+            }
+        ));
+
+        // `mls` and legacy `groups` both parse as `Commands::Mls`.
+        for argv in [
+            vec!["x0x", "mls", "list"],
+            vec!["x0x", "groups", "list"],
+            vec!["x0x", "mls"],
+            vec!["x0x", "groups"],
+        ] {
+            let cli = Cli::try_parse_from(argv)?;
+            assert!(matches!(cli.command, Commands::Mls { .. }));
+        }
+
+        // `groups` is a hidden alias on `mls` (not in visible aliases), while
+        // `space` is an alias on `group`.
+        let cmd = Cli::command();
+        let mls_cmd = cmd.find_subcommand("mls").expect("mls subcommand");
+        assert!(
+            mls_cmd.get_all_aliases().any(|a| a == "groups"),
+            "mls must keep `groups` as a backward-compatible alias"
+        );
+        assert!(
+            !mls_cmd.get_visible_aliases().any(|a| a == "groups"),
+            "`groups` alias on `mls` must stay hidden"
+        );
+
+        let group_cmd = cmd.find_subcommand("group").expect("group subcommand");
+        assert!(
+            group_cmd.get_all_aliases().any(|a| a == "space"),
+            "group must have `space` alias"
+        );
+
+        let mls_list_about = mls_cmd
+            .find_subcommand("list")
+            .and_then(|s| s.get_about())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let group_list_about = group_cmd
+            .find_subcommand("list")
+            .and_then(|s| s.get_about())
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert_ne!(
+            mls_list_about, group_list_about,
+            "`mls list` and `group list` descriptions must be distinct"
+        );
+        assert!(
+            mls_list_about.contains("MLS"),
+            "mls list description must mention MLS: {mls_list_about}"
+        );
+        assert!(
+            group_list_about.contains("Space"),
+            "group list description must mention Spaces: {group_list_about}"
+        );
         Ok(())
     }
 }

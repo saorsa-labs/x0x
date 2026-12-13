@@ -404,3 +404,60 @@ fn ai_models_subcommands_parse_and_operate_hermetically_offline() {
         x0x::ai::read_models_lock(&x0x::ai::models_lock_path(&models_dir)).expect("read lock");
     assert!(lock_after.models.is_empty());
 }
+
+#[test]
+fn root_help_and_group_space_mls_doctor_aliases_work() {
+    let root = run_cli(&["--help"]).expect("spawn x0x --help");
+    assert!(root.status.success(), "x0x --help should succeed");
+    let root_text = String::from_utf8_lossy(&root.stdout);
+    for expected in [
+        "Start here:",
+        "Daemon & Diagnostics:",
+        "Spaces & Groups:",
+        "doctor",
+        "mls",
+        "group",
+    ] {
+        assert!(
+            root_text.contains(expected),
+            "x0x --help must contain {expected:?}:\n{root_text}"
+        );
+    }
+
+    for sub in [
+        &["doctor", "--help"][..],
+        &["space", "--help"][..],
+        &["space", "list", "--help"][..],
+        &["mls", "--help"][..],
+        &["mls", "list", "--help"][..],
+        &["groups", "--help"][..],
+        &["groups", "list", "--help"][..],
+    ] {
+        let out = run_cli(sub).expect("spawn x0x subcommand --help");
+        assert!(
+            out.status.success(),
+            "`x0x {}` failed: {}",
+            sub.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let space_list = run_cli(&["space", "list", "--help"]).expect("spawn x0x space list --help");
+    let group_list = run_cli(&["group", "list", "--help"]).expect("spawn x0x group list --help");
+    assert_eq!(
+        space_list.stdout, group_list.stdout,
+        "space list --help and group list --help should match"
+    );
+
+    let mls_list = run_cli(&["mls", "list", "--help"]).expect("spawn x0x mls list --help");
+    let groups_list = run_cli(&["groups", "list", "--help"]).expect("spawn x0x groups list --help");
+    assert_eq!(
+        mls_list.stdout, groups_list.stdout,
+        "mls list --help and legacy groups list --help should match"
+    );
+    assert_ne!(
+        String::from_utf8_lossy(&mls_list.stdout),
+        String::from_utf8_lossy(&group_list.stdout),
+        "mls list and group list help must be distinct"
+    );
+}
