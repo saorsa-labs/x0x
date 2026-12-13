@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const PAGED_RETAINED_MAGIC: &[u8] = b"x0x.kv.retained.pages.v1\0";
 pub(crate) const MAX_RETAINED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const MAX_RETAINED_PAGES: u32 = 64;
-const MAX_INFLIGHT_IMAGES: usize = 4;
+const MAX_INFLIGHT_IMAGES: usize = 16;
 const MAX_INFLIGHT_BYTES: usize = 32 * 1024 * 1024;
 const INFLIGHT_TTL: Duration = Duration::from_secs(120);
 /// #811 r2 (review finding 2): how long a pending image must be IDLE
@@ -421,6 +421,10 @@ pub(crate) enum RetainedPageV1 {
         index: u32,
         bytes: Vec<u8>,
     },
+}
+
+pub(crate) fn has_paged_magic(payload: &[u8]) -> bool {
+    payload.starts_with(PAGED_RETAINED_MAGIC)
 }
 
 pub(crate) fn encode_page(page: &RetainedPageV1) -> Result<Vec<u8>> {
@@ -1115,7 +1119,11 @@ mod tests {
         }
         assert_eq!(completed.as_deref(), Some(image.as_slice()));
         assert!(!pool.images.contains_key(&fresh));
-        assert_eq!(pool.received_len, 3, "three stalled images remain bounded");
+        assert_eq!(
+            pool.received_len,
+            MAX_INFLIGHT_IMAGES - 1,
+            "remaining stalled images stay bounded"
+        );
     }
 
     #[test]
@@ -1349,7 +1357,8 @@ mod tests {
         };
         pool.push(binding.clone(), page.clone())
             .expect("maximum page");
-        for tag in 5..8 {
+        for offset in 0..(MAX_INFLIGHT_IMAGES - 1) {
+            let tag = 5 + offset as u8;
             let other = RetainedPageBinding {
                 store_id: [tag; 32],
                 endorser: [tag; 32],

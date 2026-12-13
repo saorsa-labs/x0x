@@ -285,7 +285,11 @@ async fn issue901_roster_resolve_takes_the_binding_lock_once() {
     let chosen = preferred(&manager, &topic).await;
     let takes = bindings.read().await.resolve_lock_takes() - before;
     println!("issue901: binding write-lock takes for a 12-member roster = {takes}");
-    assert_eq!(chosen.len(), 8, "all 12 members resolve; 8 slots");
+    assert_eq!(
+        chosen.len(),
+        FULL_EAGER_DEGREE_CEILING,
+        "all 12 members resolve; capped at FULL_EAGER_DEGREE_CEILING slots"
+    );
     assert_eq!(takes, 1, "one write lock per roster resolve");
 }
 

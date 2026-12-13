@@ -10758,7 +10758,6 @@ mod issue506_local_discovery {
     use super::*;
     use axum::extract::{Query, State};
     use axum::response::IntoResponse;
-    use std::collections::HashMap;
 
     fn local_group(
         state: &crate::server::AppState,
@@ -10782,7 +10781,7 @@ mod issue506_local_discovery {
     async fn discover_groups_response(
         state: &std::sync::Arc<crate::server::AppState>,
     ) -> anyhow::Result<(axum::http::StatusCode, serde_json::Value)> {
-        let resp = discover_groups(State(state.clone()), Query(HashMap::new()))
+        let resp = discover_groups(State(state.clone()), Query(Vec::new()))
             .await
             .into_response();
         let status = resp.status();
@@ -24931,7 +24930,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         None => None,
     };
     let _persistence_guard = state.named_groups_persistence_lock.lock().await;
-    let (join_state, keys_state, outcome, pending_cause) = {
+    let (join_state, membership_state, keys_state, outcome, pending_cause) = {
         let resolved = {
             let groups = state.named_groups.read().await;
             groups
@@ -24946,7 +24945,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         // #1166 S5 ceiling: the join-status BODY field (`join_state`),
         // not route admission — the PublicRead row never refuses.
         #[allow(clippy::disallowed_methods)]
-        let (join_state, keys_state) = match resolved.as_ref() {
+        let (join_state, membership_state, keys_state) = match resolved.as_ref() {
             Some((_, info)) => {
                 let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
                 let (label, keys_state) =
@@ -24955,9 +24954,9 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
                     "pending_authority_commit" | "awaiting_keys" => label,
                     _ => "idle",
                 };
-                (join_state, Some(keys_state))
+                (join_state, label, Some(keys_state))
             }
-            None => ("idle", None),
+            None => ("idle", "not_member", None),
         };
         let pending = join_state != "idle";
         let outcome = state
@@ -25006,7 +25005,13 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         } else {
             None
         };
-        (join_state, keys_state, outcome, pending_cause)
+        (
+            join_state,
+            membership_state,
+            keys_state,
+            outcome,
+            pending_cause,
+        )
     };
     let group_exists = state.named_groups.read().await.contains_key(id);
     if !group_exists {
@@ -25029,6 +25034,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         StatusCode::OK,
         serde_json::json!({
             "join_state": join_state,
+            "membership_state": membership_state,
             "keys_state": keys_state,
             // §8: the key is always present and null unless a verified
             // notice is held for the current attempt; a later Result or
@@ -25102,8 +25108,12 @@ pub(in crate::server) async fn get_named_group(
             Json(serde_json::json!({
                 "ok": true,
                 "group_id": info.mls_group_id,
+                "stable_group_id": info.stable_group_id(),
                 "membership_state": "pending_authority_commit",
                 "keys_state": keys_state,
+                "state_revision": info.state_revision,
+                "state_hash": info.state_hash,
+                "prev_state_hash": info.prev_state_hash,
             })),
         );
     }
@@ -25113,8 +25123,12 @@ pub(in crate::server) async fn get_named_group(
             Json(serde_json::json!({
                 "ok": true,
                 "group_id": info.mls_group_id,
+                "stable_group_id": info.stable_group_id(),
                 "membership_state": "awaiting_keys",
                 "keys_state": keys_state,
+                "state_revision": info.state_revision,
+                "state_hash": info.state_hash,
+                "prev_state_hash": info.prev_state_hash,
             })),
         );
     }
@@ -25134,8 +25148,12 @@ pub(in crate::server) async fn get_named_group(
         Json(serde_json::json!({
             "ok": true,
             "group_id": info.mls_group_id,
+            "stable_group_id": info.stable_group_id(),
             "membership_state": membership_state,
             "keys_state": keys_state,
+            "state_revision": info.state_revision,
+            "state_hash": info.state_hash,
+            "prev_state_hash": info.prev_state_hash,
             "revocation_evictions": s4_status.rows,
             "revocation_eviction_store": s4_status.store,
             "admin_availability": s4_status.admin_availability,
@@ -42430,11 +42448,126 @@ pub(in crate::server) async fn cancel_join_request(
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
+const DISCOVER_GROUPS_MAX_LIMIT: usize = 500;
+
+struct DiscoverGroupsQuery {
+    q: Option<String>,
+    tags: Vec<String>,
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+fn parse_discover_groups_query(
+    params: Vec<(String, String)>,
+) -> Result<DiscoverGroupsQuery, (StatusCode, Json<serde_json::Value>)> {
+    let mut q: Option<String> = None;
+    let mut limit_raw: Option<String> = None;
+    let mut after: Option<String> = None;
+    let mut raw_tags: Vec<String> = Vec::new();
+
+    for (key, value) in params {
+        match key.as_str() {
+            "q" => {
+                if q.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'q'",
+                        "duplicate_param",
+                    ));
+                }
+                q = Some(value);
+            }
+            "limit" => {
+                if limit_raw.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'limit'",
+                        "duplicate_param",
+                    ));
+                }
+                limit_raw = Some(value);
+            }
+            "after" => {
+                if after.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'after'",
+                        "duplicate_param",
+                    ));
+                }
+                after = Some(value);
+            }
+            "tag" => raw_tags.push(value),
+            _ => {}
+        }
+    }
+
+    if raw_tags.len() > x0x::groups::MAX_TAGS_PER_GROUP {
+        return Err(api_error_with_reason(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "too many tag filters (max {})",
+                x0x::groups::MAX_TAGS_PER_GROUP
+            ),
+            "too_many_tags",
+        ));
+    }
+
+    let mut tags: Vec<String> = Vec::with_capacity(raw_tags.len());
+    for raw in raw_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > x0x::groups::invite::INVITE_MAX_TAG_LEN {
+            return Err(api_error_with_reason(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "tag filter must be 1..={} bytes after trim",
+                    x0x::groups::invite::INVITE_MAX_TAG_LEN
+                ),
+                "invalid_tag",
+            ));
+        }
+        let normalized = x0x::groups::normalize_tag(trimmed);
+        if !tags.contains(&normalized) {
+            tags.push(normalized);
+        }
+    }
+
+    let limit = match limit_raw {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=DISCOVER_GROUPS_MAX_LIMIT).contains(n));
+            let Some(valid) = parsed else {
+                return Err(api_error_with_reason(
+                    StatusCode::BAD_REQUEST,
+                    format!("limit must be an integer between 1 and {DISCOVER_GROUPS_MAX_LIMIT}"),
+                    "invalid_limit",
+                ));
+            };
+            Some(valid)
+        }
+        None => None,
+    };
+
+    Ok(DiscoverGroupsQuery {
+        q,
+        tags,
+        limit,
+        after,
+    })
+}
+
 /// GET /groups/discover — list locally known discoverable groups.
 pub(in crate::server) async fn discover_groups(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> impl IntoResponse {
+    let query = match parse_discover_groups_query(params) {
+        Ok(query) => query,
+        Err(resp) => return resp,
+    };
+
     let mut cards: HashMap<String, x0x::groups::GroupCard> = HashMap::new();
     let mut merge_card = |card: &x0x::groups::GroupCard| {
         // #506: a Hidden card never appears on this listing surface, no matter
@@ -42511,7 +42644,7 @@ pub(in crate::server) async fn discover_groups(
     let mut list: Vec<x0x::groups::GroupCard> = cards.into_values().collect();
     // Phase C.2: honour `?q=` by filtering cards through the shard-cache
     // search helper (matches tag/name/id case-insensitively).
-    if let Some(q) = params.get("q") {
+    if let Some(q) = query.q.as_deref() {
         if !q.trim().is_empty() {
             let q_lc = q.trim().to_lowercase();
             list.retain(|c| {
@@ -42521,9 +42654,33 @@ pub(in crate::server) async fn discover_groups(
             });
         }
     }
+    if !query.tags.is_empty() {
+        list.retain(|c| {
+            query.tags.iter().all(|ft| {
+                c.tags
+                    .iter()
+                    .any(|ct| x0x::groups::normalize_tag(ct) == *ft)
+            })
+        });
+    }
+    list.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    if let Some(cursor) = query.after.as_deref() {
+        list.retain(|c| c.group_id.as_str() > cursor);
+    }
+    let next_after = match query.limit {
+        Some(lim) if list.len() > lim => {
+            list.truncate(lim);
+            list.last().map(|c| c.group_id.clone())
+        }
+        _ => None,
+    };
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "groups": list })),
+        Json(serde_json::json!({
+            "ok": true,
+            "groups": list,
+            "next_after": next_after,
+        })),
     )
 }
 
@@ -60431,6 +60588,7 @@ pub(in crate::server) mod tests {
     mod issue2135_removal_commit_binding;
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
+    mod issue2411_group_state_and_discover;
     mod issue2507_secure_send_single_row;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;

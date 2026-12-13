@@ -64,7 +64,7 @@ async fn unsigned_group_card_is_absent_from_discovery_listing() -> Result<()> {
         cache.insert(unsigned.group_id.clone(), unsigned.clone());
         cache.insert(signed.group_id.clone(), signed.clone());
     }
-    let response = discover_groups(State(Arc::clone(&state)), Query(HashMap::new()))
+    let response = discover_groups(State(Arc::clone(&state)), Query(Vec::new()))
         .await
         .into_response();
     let status = response.status();

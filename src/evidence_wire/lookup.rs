@@ -53,6 +53,11 @@ impl RoutingHints {
         hints.extend(matches);
         machines
     }
+
+    #[cfg(test)]
+    pub(crate) fn machines_for_testing(&self, target: AgentId) -> Vec<MachineId> {
+        self.machines(target)
+    }
 }
 
 #[derive(Serialize)]

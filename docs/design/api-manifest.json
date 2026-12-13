@@ -3296,7 +3296,33 @@
       "method": "GET",
       "path": "/groups/discover",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "q",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "tag",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "after",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
