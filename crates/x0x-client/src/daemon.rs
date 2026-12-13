@@ -74,21 +74,29 @@ impl DaemonClient {
         format: OutputFormat,
     ) -> Result<Self> {
         let data_dir = dirs::data_dir().context("cannot determine data directory")?;
+        let env_token = std::env::var("X0X_API_TOKEN").ok();
+        Self::new_in(name, api_override, env_token.as_deref(), &data_dir, format)
+    }
+
+    /// Create a new client against an explicit data directory and optional
+    /// `X0X_API_TOKEN` value.
+    ///
+    /// When `api_override` is `Some(_)`, the local `api-token` file is never
+    /// read; only an explicit `env_token` is attached.
+    pub fn new_in(
+        name: Option<&str>,
+        api_override: Option<&str>,
+        env_token: Option<&str>,
+        data_dir: &std::path::Path,
+        format: OutputFormat,
+    ) -> Result<Self> {
         let dir_name = match name {
             Some(n) => format!("x0x-{n}"),
             None => "x0x".to_string(),
         };
-
-        let base_url = Self::resolve_base_url(name, api_override, &data_dir)?;
-
-        // Read API token.
-        // Priority: X0X_API_TOKEN env var > data directory file.
-        // When --api overrides the address, the local token file may not match
-        // the target daemon — the env var is the escape hatch.
-        let api_token = std::env::var("X0X_API_TOKEN")
-            .ok()
-            .filter(|t| !t.is_empty())
-            .or_else(|| read_api_token_in(&data_dir.join(&dir_name)));
+        let instance_path = data_dir.join(&dir_name);
+        let base_url = Self::resolve_base_url(name, api_override, data_dir)?;
+        let api_token = Self::resolve_api_token_in(api_override, env_token, &instance_path);
 
         let client = build_http_client(
             &base_url,
@@ -102,8 +110,29 @@ impl DaemonClient {
             format,
             api_token,
             dump: false,
-            instance_dir: api_override.is_none().then(|| data_dir.join(&dir_name)),
+            instance_dir: api_override.is_none().then_some(instance_path),
         })
+    }
+
+    /// Resolve the API bearer token from `env_token` (`X0X_API_TOKEN`) and,
+    /// only when `api_override` is `None`, the instance's local `api-token` file.
+    ///
+    /// With `--api` (`api_override.is_some()`), the local `api-token` file is
+    /// never read so a local daemon's secret is never attached to requests
+    /// aimed at another host or port.
+    pub fn resolve_api_token_in(
+        api_override: Option<&str>,
+        env_token: Option<&str>,
+        instance_dir: &std::path::Path,
+    ) -> Option<String> {
+        let explicit = env_token
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_string);
+        if api_override.is_some() {
+            return explicit;
+        }
+        explicit.or_else(|| read_api_token_in(instance_dir))
     }
 
     /// The instance's local data directory (`None` with `--api`).
@@ -228,13 +257,17 @@ impl DaemonClient {
             return self.emit_dump("GET", path, None);
         }
         let resp = self
-            .client
-            .get(format!("{}{}", self.base_url, path))
-            .headers(self.auth_headers())
+            .get_request(path)
             .send()
             .await
             .context("request failed — is x0xd running?")?;
         self.handle_response(resp).await
+    }
+
+    fn get_request(&self, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .get(format!("{}{}", self.base_url, path))
+            .headers(self.auth_headers())
     }
 
     /// Send a GET with a per-request timeout (overrides the client default).
@@ -457,7 +490,7 @@ impl DaemonClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
-            return Err(error_from_body(status, &body));
+            return Err(self.annotate_unauthorized(status, error_from_body(status, &body)));
         }
         Ok(resp)
     }
@@ -493,11 +526,31 @@ impl DaemonClient {
             }
             return Ok(body);
         }
-        Err(error_from_body(status, &body))
+        Err(self.annotate_unauthorized(status, error_from_body(status, &body)))
     }
 
     async fn handle_response(&self, resp: reqwest::Response) -> Result<serde_json::Value> {
-        response_body(resp, None).await
+        let status = resp.status();
+        response_body(resp, None)
+            .await
+            .map_err(|err| self.annotate_unauthorized(status, err))
+    }
+
+    fn annotate_unauthorized(
+        &self,
+        status: reqwest::StatusCode,
+        err: anyhow::Error,
+    ) -> anyhow::Error {
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            && self.instance_dir.is_none()
+            && self.api_token.is_none()
+        {
+            anyhow::anyhow!(
+                "{err}; `--api` never reads the local api-token file — set X0X_API_TOKEN"
+            )
+        } else {
+            err
+        }
     }
 
     /// Send the request of an operation that older daemons may lack
@@ -536,7 +589,10 @@ impl DaemonClient {
             .send()
             .await
             .context("request failed — is x0xd running?")?;
-        response_body(resp, Some(op)).await
+        let status = resp.status();
+        response_body(resp, Some(op))
+            .await
+            .map_err(|err| self.annotate_unauthorized(status, err))
     }
 
     /// Ensure the daemon is running, send the request of an operation that
@@ -1086,6 +1142,136 @@ mod tests {
         let client =
             DaemonClient::new(None, Some("http://10.0.0.1:8080"), OutputFormat::Text).unwrap();
         assert_eq!(client.base_url(), "http://10.0.0.1:8080");
+    }
+
+    #[test]
+    fn resolve_api_token_ignores_local_file_when_api_override_is_set() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let x0x_dir = dir.path().join("x0x");
+        std::fs::create_dir_all(&x0x_dir).expect("create x0x dir");
+        std::fs::write(x0x_dir.join("api-token"), "local-secret-token\n").expect("write token");
+
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(Some("10.0.0.5:12700"), None, &x0x_dir),
+            None
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(Some("10.0.0.5:12700"), Some(""), &x0x_dir),
+            None
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(Some("10.0.0.5:12700"), Some("   "), &x0x_dir),
+            None
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(
+                Some("10.0.0.5:12700"),
+                Some("explicit-remote-token"),
+                &x0x_dir
+            )
+            .as_deref(),
+            Some("explicit-remote-token")
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(None, None, &x0x_dir).as_deref(),
+            Some("local-secret-token")
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(None, Some("explicit-override"), &x0x_dir)
+                .as_deref(),
+            Some("explicit-override")
+        );
+        assert_eq!(
+            DaemonClient::resolve_api_token_in(None, Some("   "), &x0x_dir).as_deref(),
+            Some("local-secret-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn daemon_client_new_in_api_override_never_attaches_local_token_to_requests() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let default_dir = dir.path().join("x0x");
+        let named_dir = dir.path().join("x0x-alice");
+        std::fs::create_dir_all(&default_dir).expect("create default dir");
+        std::fs::create_dir_all(&named_dir).expect("create named dir");
+        std::fs::write(default_dir.join("api.port"), "127.0.0.1:18100\n").expect("write port");
+        std::fs::write(default_dir.join("api-token"), "local-secret-token\n")
+            .expect("write default token");
+        std::fs::write(named_dir.join("api-token"), "alice-secret-token\n")
+            .expect("write named token");
+
+        let base_url = "http://10.0.0.5:12700";
+
+        // 1. --api with no X0X_API_TOKEN: never reads local api-token, attaches no Authorization header,
+        // and annotates 401 responses with X0X_API_TOKEN guidance.
+        let unauth =
+            DaemonClient::new_in(None, Some(base_url), None, dir.path(), OutputFormat::Json)
+                .expect("client");
+        assert_eq!(unauth.api_token(), None);
+        assert!(unauth.instance_dir().is_none());
+        let (_c, req1) = unauth.get_request("/status").build_split();
+        let req1 = req1.expect("build req1");
+        assert!(
+            req1.headers().get(reqwest::header::AUTHORIZATION).is_none(),
+            "--api without X0X_API_TOKEN must not attach Authorization header"
+        );
+        let err = unauth
+            .handle_response(canned(401, ""))
+            .await
+            .expect_err("401 must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 401"), "unexpected error: {msg}");
+        assert!(msg.contains("X0X_API_TOKEN"), "unexpected error: {msg}");
+
+        // 2. --api + --name with no X0X_API_TOKEN: never reads named instance's api-token either.
+        let named_override = DaemonClient::new_in(
+            Some("alice"),
+            Some(base_url),
+            None,
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("client");
+        assert_eq!(named_override.api_token(), None);
+        let (_c, req2) = named_override.get_request("/health").build_split();
+        let req2 = req2.expect("build req2");
+        assert!(req2.headers().get(reqwest::header::AUTHORIZATION).is_none());
+
+        // 3. --api with explicit X0X_API_TOKEN: uses the explicit token, never local file.
+        let explicit = DaemonClient::new_in(
+            None,
+            Some(base_url),
+            Some("explicit-remote-token"),
+            dir.path(),
+            OutputFormat::Json,
+        )
+        .expect("client");
+        assert_eq!(explicit.api_token(), Some("explicit-remote-token"));
+        let (_c, req3) = explicit.get_request("/status").build_split();
+        let req3 = req3.expect("build req3");
+        assert_eq!(
+            req3.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer explicit-remote-token"
+        );
+
+        // 4. Without --api: reads local api-token file and attaches it as before.
+        let local =
+            DaemonClient::new_in(None, None, None, dir.path(), OutputFormat::Json).expect("client");
+        assert_eq!(local.base_url(), "http://127.0.0.1:18100");
+        assert_eq!(local.api_token(), Some("local-secret-token"));
+        assert_eq!(local.instance_dir(), Some(default_dir.as_path()));
+        let (_c, req4) = local.get_request("/status").build_split();
+        let req4 = req4.expect("build req4");
+        assert_eq!(
+            req4.headers()[reqwest::header::AUTHORIZATION],
+            "Bearer local-secret-token"
+        );
+        let local_401 = local
+            .handle_response(canned(401, ""))
+            .await
+            .expect_err("401 must fail")
+            .to_string();
+        assert_eq!(local_401, "unknown error (HTTP 401)");
     }
 
     #[test]
