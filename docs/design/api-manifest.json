@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 252,
+  "endpoint_count": 253,
   "endpoints": [
     {
       "category": "status",
@@ -1940,6 +1940,30 @@
             "in": "body",
             "name": "level",
             "required": true
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "contacts",
+      "cli_name": "contacts prune",
+      "description": "List or remove Unknown contacts that hold nothing the owner or a direct message put there",
+      "method": "POST",
+      "path": "/contacts/prune",
+      "request": {
+        "fields": [
+          {
+            "cli": "bool-value",
+            "in": "body",
+            "name": "dry_run",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "older_than_secs",
+            "required": false
           }
         ],
         "kind": "fields"

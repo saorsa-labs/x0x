@@ -1163,6 +1163,14 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         request: RequestSpec::Fields(&[RequestField::body_as("agent_id", true, "AGENT_ID"), RequestField::body_as("level", true, "LEVEL")]),
     },
     EndpointDef {
+        method: Method::Post,
+        path: "/contacts/prune",
+        cli_name: "contacts prune",
+        description: "List or remove Unknown contacts that hold nothing the owner or a direct message put there",
+        category: "contacts",
+        request: RequestSpec::Fields(&[RequestField::body_bool_default_true("dry_run"), RequestField::body("older_than_secs", false)]),
+    },
+    EndpointDef {
         method: Method::Patch,
         path: "/contacts/:agent_id",
         cli_name: "contacts update",

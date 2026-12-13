@@ -83,6 +83,25 @@ pub async fn revocations(client: &DaemonClient, agent_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// `x0x contacts prune` — POST /contacts/prune
+pub async fn prune(
+    client: &DaemonClient,
+    dry_run: Option<bool>,
+    older_than_secs: Option<u64>,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let mut body = serde_json::Map::new();
+    if let Some(dry_run) = dry_run {
+        body.insert("dry_run".to_string(), serde_json::Value::Bool(dry_run));
+    }
+    if let Some(secs) = older_than_secs {
+        body.insert("older_than_secs".to_string(), serde_json::json!(secs));
+    }
+    let resp = client.post("/contacts/prune", &body).await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
 /// `x0x trust set` — POST /contacts/trust
 pub async fn trust_set(client: &DaemonClient, agent_id: &str, level: &str) -> Result<()> {
     client.ensure_running().await?;
@@ -131,6 +150,17 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = revocations(&client, "abc123").await;
         assert!(result.is_ok(), "revocations should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn prune_returns_mock_response() {
+        let mock_resp = serde_json::json!({
+            "ok": true, "candidates": 3, "removed": 0, "remaining": 5, "dry_run": true,
+        });
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        assert!(prune(&client, None, None).await.is_ok());
+        assert!(prune(&client, Some(false), Some(86_400)).await.is_ok());
     }
 
     #[tokio::test]
