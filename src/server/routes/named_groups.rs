@@ -27093,6 +27093,9 @@ where
 /// artifact + signature + context stored for offline re-verification).
 /// `msg_id` is the v2 group+epoch helper so identical plaintext in two
 /// groups whose epochs coincide does not collide (#276).
+///
+/// Returns the `msg_id` of the row handed to history, or `None` when no row
+/// is written (history disabled, empty plaintext).
 fn record_mls_history(
     state: &AppState,
     stable_group_id: &str,
@@ -27100,12 +27103,10 @@ fn record_mls_history(
     direction: x0x::history::Direction,
     epoch: u64,
     attribution: Option<&MlsRiderAttribution>,
-) {
-    let Some(history) = state.agent.history() else {
-        return;
-    };
+) -> Option<[u8; 32]> {
+    let history = state.agent.history()?;
     if plaintext.is_empty() {
-        return;
+        return None;
     }
     let content_type = if std::str::from_utf8(plaintext).is_ok() {
         "text/plain"
@@ -27159,7 +27160,21 @@ fn record_mls_history(
         ingress_sender_agent: None,
         logical_request_id: None,
     });
+    Some(msg_id)
 }
+
+/// Adds `msg_id`, the history row the encrypt recorded on this daemon, to an
+/// encrypt response body. `/rider/inbox` and `/history` show the same id.
+fn secure_encrypt_effect(
+    mut effect: serde_json::Value,
+    recorded_msg_id: Option<[u8; 32]>,
+) -> serde_json::Value {
+    if let Some(msg_id) = recorded_msg_id {
+        effect["msg_id"] = serde_json::Value::String(hex::encode(msg_id));
+    }
+    effect
+}
+
 async fn cache_public_message(state: &AppState, msg: x0x::groups::GroupPublicMessage) {
     record_group_public_history(state, &msg);
     let mut all = state.public_messages.write().await;
@@ -43332,7 +43347,7 @@ async fn treekem_group_encrypt_for_actor(
         Ok(attribution) => attribution,
         Err(resp) => return resp,
     };
-    record_mls_history(
+    let recorded_msg_id = record_mls_history(
         state,
         stable_group_id.unwrap_or(group_id_hex),
         &plaintext,
@@ -43344,12 +43359,15 @@ async fn treekem_group_encrypt_for_actor(
         state,
         group_id_hex,
         stable_group_id,
-        serde_json::json!({
-            "ok": true,
-            "ciphertext_b64": BASE64.encode(&ciphertext),
-            "secret_epoch": epoch,
-            "secure_plane": "treekem",
-        }),
+        secure_encrypt_effect(
+            serde_json::json!({
+                "ok": true,
+                "ciphertext_b64": BASE64.encode(&ciphertext),
+                "secret_epoch": epoch,
+                "secure_plane": "treekem",
+            }),
+            recorded_msg_id,
+        ),
     )
     .await
 }
@@ -43772,7 +43790,7 @@ pub(in crate::server) async fn secure_group_encrypt(
     {
         return resp;
     }
-    record_mls_history(
+    let recorded_msg_id = record_mls_history(
         state.as_ref(),
         &group_id_clone,
         &plaintext,
@@ -43784,12 +43802,15 @@ pub(in crate::server) async fn secure_group_encrypt(
         state.as_ref(),
         &id,
         Some(&group_id_clone),
-        serde_json::json!({
-            "ok": true,
-            "ciphertext_b64": BASE64.encode(&ciphertext),
-            "nonce_b64": BASE64.encode(nonce_bytes),
-            "secret_epoch": epoch,
-        }),
+        secure_encrypt_effect(
+            serde_json::json!({
+                "ok": true,
+                "ciphertext_b64": BASE64.encode(&ciphertext),
+                "nonce_b64": BASE64.encode(nonce_bytes),
+                "secret_epoch": epoch,
+            }),
+            recorded_msg_id,
+        ),
     )
     .await
 }
@@ -44028,6 +44049,7 @@ pub(in crate::server) async fn secure_group_send(
     let nonce_b64 = enc_body["nonce_b64"].as_str().map(str::to_string);
     let secret_epoch = enc_body["secret_epoch"].as_u64().unwrap_or(0);
     let secure_plane = enc_body["secure_plane"].as_str().map(str::to_string);
+    let msg_id = enc_body["msg_id"].as_str().map(str::to_string);
 
     let signing_kp = state.agent.identity().agent_keypair();
     let wire_sign_bytes = canonical_secure_wire_bytes(
@@ -44069,22 +44091,25 @@ pub(in crate::server) async fn secure_group_send(
     }
     let _ = state.rider_wake_tx.send(());
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "group_id": stable_group_id,
-            "topic": topic,
-            "secret_epoch": secret_epoch,
-            "secure_plane": secure_plane,
-            "ciphertext_b64": ciphertext_b64,
-        })),
-    )
+    let mut body = serde_json::json!({
+        "ok": true,
+        "group_id": stable_group_id,
+        "topic": topic,
+        "secret_epoch": secret_epoch,
+        "secure_plane": secure_plane,
+        "ciphertext_b64": ciphertext_b64,
+    });
+    if let Some(msg_id) = msg_id {
+        body["msg_id"] = serde_json::Value::String(msg_id);
+    }
+    (StatusCode::OK, Json(body))
 }
 
 /// Receive-side sender authentication, decryption, and cryptographic provenance
 /// verification for an inbound [`SecureGroupWireFrame`]. Persists verified
 /// plaintext into local `history.db` without exposing `/secure/decrypt`.
+/// Returns `Ok(false)` without ingesting this daemon's own frame: the send
+/// path already recorded that message.
 pub(in crate::server) async fn ingest_secure_group_wire_frame(
     state: &Arc<AppState>,
     expected_group_id: &str,
@@ -44120,6 +44145,16 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
     );
     ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(&sender_pk, &wire_sign_bytes, &sig)
         .map_err(|_| "secure wire frame daemon signature verification failed".to_string())?;
+
+    // This daemon's own frame, back from its own publish. The send path
+    // recorded the message before it published, so an ingest would write a
+    // second row for it under a different `msg_id`. That record does not wait
+    // for its commit, and the send path's wake signal can arrive before the
+    // row: this later signal makes the wake readers look again.
+    if frame.sender_daemon_id == hex::encode(state.agent.agent_id().as_bytes()) {
+        let _ = state.rider_wake_tx.send(());
+        return Ok(false);
+    }
 
     // 2. Verify local daemon and authenticated sender are active, non-banned members.
     let (stable_group_id, plane, local_secret, local_epoch, group_key) = {
@@ -60396,6 +60431,7 @@ pub(in crate::server) mod tests {
     mod issue2135_removal_commit_binding;
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
+    mod issue2507_secure_send_single_row;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
@@ -74142,7 +74178,10 @@ pub(in crate::server) mod tests {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
-        assert!(ingested);
+        assert!(
+            !ingested,
+            "the send path already recorded this daemon's own frame"
+        );
 
         let foreign_env = SecureGroupMessageEnvelope {
             version: 1,
@@ -74206,24 +74245,17 @@ pub(in crate::server) mod tests {
             })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         gss_rows.sort_by_key(|r| r.id);
-        assert_eq!(gss_rows.len(), 3);
-
-        let loopback_row = gss_rows
-            .iter()
-            .find(|r| {
+        assert_eq!(gss_rows.len(), 2);
+        assert!(
+            !gss_rows.iter().any(|r| {
                 r.record.direction == x0x::history::Direction::Inbound
                     && r.record.author_agent.as_deref() == Some(local_hex.as_str())
-            })
-            .expect("inbound loopback row");
-        assert_ne!(loopback_row.id, gss_out_row.id);
-        let loopback_cand =
-            crate::server::harness_supervisor::wake_candidate(&loopback_row.record, &local_hex)
-                .expect("loopback candidate");
-        assert_eq!(gss_out_cand.dedupe_key, loopback_cand.dedupe_key);
+            }),
+            "no inbound row for a frame this daemon sent"
+        );
 
         let mut dedupe = crate::server::harness_supervisor::WakeDedupeTracker::default();
         assert!(dedupe.claim(gss_out_row.id, gss_out_cand.dedupe_key, "claude"));
-        assert!(!dedupe.claim(loopback_row.id, loopback_cand.dedupe_key, "claude"));
 
         let foreign_row = gss_rows
             .iter()
