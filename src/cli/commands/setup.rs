@@ -292,6 +292,9 @@ impl DaemonControl for LocalDaemon {
         // and an `x0xd` that starts before that exits at once. Try again.
         let deadline = Instant::now() + DAEMON_START_TIMEOUT;
         while !self.spawn_and_wait(deadline).await? {
+            if Instant::now() >= deadline {
+                return Err(self.not_back("the daemon stopped right after it started."));
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         Ok(())
@@ -513,7 +516,18 @@ struct Selection {
     not_found: Vec<&'static str>,
 }
 
+fn canonical_agent_name(name: &str) -> &str {
+    match name {
+        "agy" => "antigravity",
+        other => other,
+    }
+}
+
 fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
+    let requested: Vec<&str> = requested
+        .iter()
+        .map(|name| canonical_agent_name(name))
+        .collect();
     if let Some(unknown) = requested
         .iter()
         .find(|name| HookTarget::find(name).is_none())
@@ -528,7 +542,7 @@ fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
         not_found: Vec::new(),
     };
     for target in &harness::HOOK_TARGETS {
-        let named = requested.iter().any(|name| name == target.label);
+        let named = requested.iter().any(|name| *name == target.label);
         if !requested.is_empty() && !named {
             continue;
         }
@@ -612,30 +626,41 @@ async fn registered_agents(client: &DaemonClient) -> Result<Vec<serde_json::Valu
     Ok(reply["harnesses"].as_array().cloned().unwrap_or_default())
 }
 
+enum TokenCheck {
+    Valid,
+    Stale(String),
+}
+
 async fn enrolment(
     host: &Host,
     client: &DaemonClient,
     registry: &[serde_json::Value],
     label: &str,
-) -> Enrolment {
+) -> Result<Enrolment> {
     let Ok(state) = load_local_state(&host.data_dir, label) else {
-        return Enrolment::None;
+        return Ok(Enrolment::None);
     };
     let Some(entry) = registry
         .iter()
         .find(|entry| entry["label"].as_str() == Some(label))
     else {
-        return Enrolment::Stale("the daemon has no record of it".to_string());
+        return Ok(Enrolment::Stale(
+            "the daemon has no record of it".to_string(),
+        ));
     };
     if entry["sub_agent_id"].as_str() != Some(state.sub_agent_id.as_str()) {
-        return Enrolment::Stale("the daemon holds a different key for it".to_string());
+        return Ok(Enrolment::Stale(
+            "the daemon holds a different key for it".to_string(),
+        ));
     }
-    match rider_token_works(host, client.base_url(), label).await {
-        Ok(()) => Enrolment::Active {
+    match rider_token_works(host, client.base_url(), label).await? {
+        TokenCheck::Valid => Ok(Enrolment::Active {
             auto_wake: entry["auto_wake"].as_bool().unwrap_or(true),
             entry: entry.clone(),
-        },
-        Err(e) => Enrolment::Stale(format!("its token no longer works ({e})")),
+        }),
+        TokenCheck::Stale(why) => Ok(Enrolment::Stale(format!(
+            "its token no longer works ({why})"
+        ))),
     }
 }
 
@@ -644,8 +669,15 @@ async fn enrolment(
 /// A [`RiderClient`] renews a token that is close to its expiry. This check
 /// also runs for a dry run and before the person agrees to the plan, so it
 /// sends the token as it is and writes nothing.
-async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<()> {
-    let token = load_rider_token(&host.data_dir, label)?;
+///
+/// Only missing local token state or HTTP 401/403 counts as stale; transient
+/// daemon errors (such as 503 or 429) and transport failures return an error
+/// so setup does not silently re-enrol a working agent.
+async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<TokenCheck> {
+    let token = match load_rider_token(&host.data_dir, label) {
+        Ok(token) => token,
+        Err(e) => return Ok(TokenCheck::Stale(e.to_string())),
+    };
     let http = crate::cli::build_http_client(
         base_url,
         reqwest::Client::builder().timeout(Duration::from_secs(10)),
@@ -654,12 +686,19 @@ async fn rider_token_works(host: &Host, base_url: &str, label: &str) -> Result<(
         .get(format!("{base_url}/rider/inbox?limit=1"))
         .bearer_auth(token)
         .send()
-        .await?
+        .await
+        .context("the daemon did not answer; run setup again")?
         .status();
-    if !status.is_success() {
-        bail!("the daemon answered {status}");
+    if status.is_success() {
+        return Ok(TokenCheck::Valid);
     }
-    Ok(())
+    if matches!(
+        status,
+        reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+    ) {
+        return Ok(TokenCheck::Stale(format!("the daemon answered {status}")));
+    }
+    bail!("the daemon did not answer; run setup again (HTTP {status})")
 }
 
 enum HookPlan {
@@ -996,7 +1035,7 @@ pub(crate) async fn run_with<D: DaemonControl>(
     let mut enrolments = Vec::new();
     for agent in &selection.agents {
         enrolments.push(match &owned {
-            Some((client, registry)) => enrolment(host, client, registry, agent.label()).await,
+            Some((client, registry)) => enrolment(host, client, registry, agent.label()).await?,
             None if load_local_state(&host.data_dir, agent.label()).is_ok() => Enrolment::Unchecked,
             None => Enrolment::None,
         });
@@ -1222,7 +1261,7 @@ async fn connect_agent(
     out: &mut dyn Write,
 ) -> Result<AgentReport> {
     let label = agent.label();
-    let (enrolled, auto_wake) = match enrolment(host, client, registry, label).await {
+    let (enrolled, auto_wake) = match enrolment(host, client, registry, label).await? {
         Enrolment::Active { auto_wake, entry } => {
             if auto_wake && options.no_auto_wake {
                 let mut entry = entry;
@@ -1641,6 +1680,8 @@ mod tests {
         acked: Vec<String>,
         requests: Vec<String>,
         lose_messages: bool,
+        inbox_status: Option<u16>,
+        rejected_tokens: Vec<String>,
     }
 
     impl World {
@@ -1718,6 +1759,18 @@ mod tests {
                     ok(serde_json::json!({ "ok": true, "msg_id": msg_id }))
                 }
                 ("GET", "/rider/inbox") => {
+                    if let Some(status) = self.inbox_status {
+                        return (
+                            status,
+                            serde_json::json!({ "ok": false, "error": "injected" }),
+                        );
+                    }
+                    if self.rejected_tokens.iter().any(|tok| tok == bearer) {
+                        return (
+                            401,
+                            serde_json::json!({ "ok": false, "error": "unauthorized" }),
+                        );
+                    }
                     let after_id = query
                         .split('&')
                         .find_map(|pair| pair.strip_prefix("after_id="))
@@ -2434,6 +2487,65 @@ mod tests {
         assert_eq!(report.agents[0].enrolled, Enrolled::New);
         assert_eq!(report.agents[1].enrolled, Enrolled::Existing);
         assert!(report.ready);
+    }
+
+    #[tokio::test]
+    async fn a_transient_503_on_rider_inbox_errors_instead_of_reenrolling() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.run_yes().await;
+        {
+            let mut world = rig.world.lock().unwrap();
+            world.requests.clear();
+            world.inbox_status = Some(503);
+        }
+
+        let options = Options {
+            yes: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(
+            error.contains("the daemon did not answer; run setup again"),
+            "{error}"
+        );
+        let world = rig.world.lock().unwrap();
+        assert_eq!(world.tokens_issued, 2, "must not re-enrol on 503");
+        assert!(world.writes().is_empty(), "must not mutate on 503");
+    }
+
+    #[tokio::test]
+    async fn an_agent_whose_token_returns_401_is_enrolled_again() {
+        let mut rig = rig(&["claude", "gemini", "x0x"]).await;
+        rig.run_yes().await;
+        rig.world
+            .lock()
+            .unwrap()
+            .rejected_tokens
+            .push("tok-1".to_string());
+
+        let (report, out) = rig.run_yes().await;
+        assert!(out.contains("claude enrolled again: its token no longer works"));
+        assert!(out.contains("gemini is already enrolled."));
+        assert_eq!(report.agents[0].enrolled, Enrolled::New);
+        assert_eq!(report.agents[1].enrolled, Enrolled::Existing);
+        assert_eq!(rig.world.lock().unwrap().tokens_issued, 3);
+        assert!(report.ready);
+    }
+
+    #[tokio::test]
+    async fn agent_agy_alias_maps_to_antigravity() {
+        let mut rig = rig(&["claude", "agy", "x0x"]).await;
+        let options = Options {
+            yes: true,
+            agents: vec!["agy".to_string()],
+            no_test: true,
+            ..Options::default()
+        };
+        let (result, _) = rig.run(&options, &mut Script::default()).await;
+        let report = result.unwrap();
+        assert_eq!(report.agents.len(), 1);
+        assert_eq!(report.agents[0].label, "antigravity");
     }
 
     #[tokio::test]
