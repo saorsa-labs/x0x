@@ -1,6 +1,6 @@
 //! Contact route handlers (`category: "contacts"`) for the x0x daemon:
-//! `/contacts` CRUD, `/contacts/trust`, `/contacts/:agent_id/revoke`,
-//! `/contacts/:agent_id/revocations`.
+//! `/contacts` CRUD, `/contacts/trust`, `/contacts/prune`,
+//! `/contacts/:agent_id/revoke`, `/contacts/:agent_id/revocations`.
 //!
 //! Extracted verbatim from `server/mod.rs` (#125 / WS1.4 routes-1).
 
@@ -60,6 +60,265 @@ pub(in crate::server) async fn drop_queued_sends_if_blocked(
             );
         }
     }
+}
+
+/// Give the contact `agent_id` the machine record that its next identity
+/// announcement would give it.
+///
+/// An announcement does not create a contact (#2384), so an agent that the
+/// owner has just made a contact has no machine record yet. The discovery
+/// cache names its machine: from its last authenticated announcement, or
+/// from a card that the owner imported. Any other agent is left as it is.
+pub(in crate::server) async fn seed_contact_machine(
+    state: &AppState,
+    agent_id: x0x::identity::AgentId,
+) {
+    let machine = {
+        let cache = state.agent.identity_discovery_cache();
+        let cache = cache.read().await;
+        cache.get(&agent_id).map(|seen| seen.machine_id)
+    };
+    if let Some(machine) = machine.filter(|machine| machine.0 != [0; 32]) {
+        let mut contacts = state.contacts.write().await;
+        if contacts.contains(&agent_id) {
+            contacts.add_machine(&agent_id, x0x::contacts::MachineRecord::new(machine, None));
+        }
+    }
+}
+
+/// Make `agent_id` a contact because this daemon sent it a direct message
+/// or the owner accepted one from it (#2384).
+///
+/// A new contact is `Unknown`: a direct message is not a trust decision.
+/// The daemon's own agent is never a contact (#145).
+pub(in crate::server) async fn note_dm_interaction(
+    state: &AppState,
+    agent_id: x0x::identity::AgentId,
+) {
+    if agent_id == state.agent.agent_id() {
+        return;
+    }
+    {
+        let contacts = state.contacts.read().await;
+        if contacts.contains(&agent_id) && contacts.has_interaction(&agent_id) {
+            return;
+        }
+    }
+    state.contacts.write().await.note_interaction(&agent_id);
+    seed_contact_machine(state, agent_id).await;
+}
+
+/// The members of `candidates` with no machine record that names a revoked
+/// machine.
+///
+/// The DM inbox refuses an unattested message from an agent that it can
+/// link to a revoked machine (#1659). After a restart, a contact's machine
+/// record can be the only such link, so a prune keeps that contact.
+async fn without_revoked_machine(
+    state: &AppState,
+    candidates: Vec<x0x::identity::AgentId>,
+) -> Vec<x0x::identity::AgentId> {
+    let machines: Vec<(x0x::identity::AgentId, Vec<x0x::identity::MachineId>)> = {
+        let contacts = state.contacts.read().await;
+        candidates
+            .into_iter()
+            .map(|agent| {
+                let machines = contacts
+                    .machines(&agent)
+                    .iter()
+                    .map(|record| record.machine_id)
+                    .collect();
+                (agent, machines)
+            })
+            .collect()
+    };
+    let revoked = state.agent.revocation_set();
+    let revoked = revoked.read().await;
+    machines
+        .into_iter()
+        .filter(|(_, machines)| {
+            !machines
+                .iter()
+                .any(|machine| revoked.is_machine_revoked(machine))
+        })
+        .map(|(agent, _)| agent)
+        .collect()
+}
+
+/// The members of `candidates` that have no direct-message history.
+///
+/// The contact store records an interaction only for a message that a
+/// daemon with #2384 handled. For an older one, the history rows are the
+/// only record.
+async fn without_dm_history(
+    state: &AppState,
+    candidates: Vec<x0x::identity::AgentId>,
+) -> Result<Vec<x0x::identity::AgentId>, String> {
+    let Some(history) = state.agent.history() else {
+        return Ok(candidates);
+    };
+    let history = history.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut kept = Vec::with_capacity(candidates.len());
+        for agent in candidates {
+            let rows = history
+                .query(&x0x::history::HistoryQuery {
+                    scope: Some(x0x::history::Scope::Dm(hex::encode(agent.0))),
+                    limit: 1,
+                    ..Default::default()
+                })
+                .map_err(|e| format!("history query: {e}"))?;
+            if rows.is_empty() {
+                kept.push(agent);
+            }
+        }
+        Ok(kept)
+    })
+    .await
+    .map_err(|e| format!("history query task: {e}"))?
+}
+
+/// The one-time removal of the contacts that identity announcements created
+/// on a daemon older than #2384.
+///
+/// It runs at the first start with this rule and never again: the contacts
+/// file records that it ran. It removes only what
+/// [`x0x::contacts::ContactStore::prune_candidates`] lists and that has no
+/// revoked machine and no direct-message history. A daemon that keeps no
+/// direct-message history cannot tell which `Unknown` contacts it messaged,
+/// so it removes nothing here; the owner can review them with
+/// `POST /contacts/prune`.
+pub(in crate::server) async fn prune_announce_contacts_once(state: &AppState) {
+    if state.contacts.read().await.announce_prune_done() {
+        return;
+    }
+    let records_dms = state
+        .agent
+        .history()
+        .is_some_and(|history| !history.policy().suppresses_ordinary_dms());
+    if !records_dms {
+        tracing::info!(
+            "contacts: the one-time removal of announce-created contacts did not run, because this daemon keeps no direct-message history; review them with POST /contacts/prune"
+        );
+        return;
+    }
+    let listed = state.contacts.read().await.prune_candidates(None);
+    let listed_count = listed.len();
+    let unrevoked = without_revoked_machine(state, listed).await;
+    let unrevoked_count = unrevoked.len();
+    let candidates = match without_dm_history(state, unrevoked).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "contacts: the one-time removal of announce-created contacts did not run; it runs again at the next start"
+            );
+            return;
+        }
+    };
+    let (removed, remaining) = {
+        let mut store = state.contacts.write().await;
+        let removed = store.prune(&candidates, None);
+        store.mark_announce_prune_done();
+        (removed, store.len())
+    };
+    tracing::info!(
+        removed,
+        kept_with_revoked_machine = listed_count - unrevoked_count,
+        kept_with_dm_history = unrevoked_count - candidates.len(),
+        remaining,
+        "contacts: removed the Unknown contacts that identity announcements created (#2384); this runs once"
+    );
+}
+
+/// POST /contacts/prune request body.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::server) struct PruneContactsRequest {
+    /// Report the candidates and remove nothing. Defaults to `true`.
+    dry_run: Option<bool>,
+    /// Keep a contact that was added less than this many seconds ago.
+    older_than_secs: Option<u64>,
+}
+
+/// POST /contacts/prune — remove the contacts that hold nothing the owner
+/// or a direct message put there (durable owner token only).
+///
+/// A candidate is `Unknown`, with no label, no trust or identity-type
+/// change, no pinned, labelled or revoked machine, no imported card, no
+/// revocation, no recorded interaction and no direct-message history.
+/// `candidates` is their count, `removed` the number this call removed (`0`
+/// for a dry run), and `remaining` the number of contacts in the store after
+/// the call.
+pub(in crate::server) async fn prune_contacts(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Extension(actor): axum::extract::Extension<
+        crate::server::rider_auth::ActorContext,
+    >,
+    body: axum::body::Bytes,
+) -> axum::response::Response {
+    if !actor.is_durable_owner() {
+        return super::super::api_error(
+            StatusCode::FORBIDDEN,
+            "owner-admin endpoints require the durable API token (not a session token)",
+        )
+        .into_response();
+    }
+    let req: PruneContactsRequest = if body.iter().all(u8::is_ascii_whitespace) {
+        PruneContactsRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return super::super::api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid JSON request body: {e}"),
+                )
+                .into_response();
+            }
+        }
+    };
+    let dry_run = req.dry_run.unwrap_or(true);
+
+    let listed = state
+        .contacts
+        .read()
+        .await
+        .prune_candidates(req.older_than_secs);
+    let unrevoked = without_revoked_machine(&state, listed).await;
+    let candidates = match without_dm_history(&state, unrevoked).await {
+        Ok(candidates) => candidates,
+        Err(error) => {
+            return super::super::api_error(StatusCode::INTERNAL_SERVER_ERROR, error)
+                .into_response();
+        }
+    };
+    let (removed, remaining) = if dry_run {
+        (0, state.contacts.read().await.len())
+    } else {
+        let mut store = state.contacts.write().await;
+        let removed = store.prune(&candidates, req.older_than_secs);
+        (removed, store.len())
+    };
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            remaining,
+            "contacts: pruned by POST /contacts/prune"
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "ok": true,
+            "candidates": candidates.len(),
+            "removed": removed,
+            "remaining": remaining,
+            "dry_run": dry_run,
+        })),
+    )
+        .into_response()
 }
 
 /// POST /contacts request body.
@@ -161,6 +420,7 @@ pub(in crate::server) async fn add_contact(
     };
 
     state.contacts.write().await.add(contact);
+    seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
 
     (
@@ -222,6 +482,7 @@ pub(in crate::server) async fn update_contact(
     }
 
     drop(store);
+    seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
 
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
@@ -281,6 +542,7 @@ pub(in crate::server) async fn quick_trust(
         .write()
         .await
         .set_trust(&agent_id, trust_level);
+    seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
 
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
@@ -305,6 +567,7 @@ pub(in crate::server) async fn revoke_contact(
     let mut store = state.contacts.write().await;
     store.revoke(&agent_id, &req.reason);
     drop(store);
+    seed_contact_machine(&state, agent_id).await;
     sync_contact_relationship(&state, agent_id).await;
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
@@ -349,3 +612,6 @@ pub(in crate::server) struct RevokeContactRequest {
     /// Reason for revocation.
     reason: String,
 }
+
+#[cfg(test)]
+mod tests;

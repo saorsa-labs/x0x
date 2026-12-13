@@ -1923,10 +1923,55 @@ Query params:
 | GET | `/contacts` | `x0x contacts list` | List contacts |
 | POST | `/contacts` | `x0x contacts add ...` | Add a contact |
 | POST | `/contacts/trust` | `x0x trust set ...` | Quick trust update |
+| POST | `/contacts/prune` | `x0x contacts prune [--dry-run <BOOL>] [--older-than-secs <SECONDS>]` | Count or remove unused `Unknown` contacts (durable owner token required). See [Who is a contact](#who-is-a-contact) |
 | PATCH | `/contacts/:agent_id` | `x0x contacts update ...` | Update trust or identity type |
 | DELETE | `/contacts/:agent_id` | `x0x contacts remove <agent_id>` | Remove a contact |
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
+
+### Who is a contact
+
+An identity announcement does not make an agent a contact. An agent that this
+daemon has only heard announce itself is in the discovery caches
+(`GET /agents/discovered`), which are bounded and expire. An application that
+listed such agents from `GET /contacts` must read `/agents/discovered`.
+
+An agent becomes a contact when:
+
+- you add it (`POST /contacts`, or an agent card import);
+- you trust, block, revoke or pin it. Each call also records the machine from
+  the agent's last announcement, when the daemon has one;
+- this daemon sends it a direct message with `POST /direct/send`, or you accept
+  a direct-message request from it. Such a contact is `Unknown`.
+
+An unsolicited inbound direct message and membership of the same group do not
+make a contact. An announcement refreshes the machine records of an agent that
+is already a contact.
+
+`POST /contacts/prune` removes the contacts that an older daemon kept for
+agents it had only heard announce. Optional JSON body:
+
+```json
+{ "dry_run": true, "older_than_secs": 2592000 }
+```
+
+`dry_run` defaults to `true`: the call then removes nothing. `older_than_secs`
+keeps a contact that was added more recently. The response is
+`{"ok": true, "candidates": 3057, "removed": 0, "remaining": 3069, "dry_run": true}`:
+`candidates` is the number of contacts that match, `removed` the number this
+call removed, and `remaining` the number of contacts after the call.
+
+A contact is a candidate only when all of these are true: its trust level is
+`unknown`; it has no label; its identity type was never changed; it has no
+pinned or labelled machine, no machine that is revoked and no imported card;
+it is not revoked; and the daemon neither sent it a direct message nor
+accepted one from it. A daemon that keeps no direct-message history
+(`[history] enabled = false`, or `dm_recording = "ephemeral"`) knows only the
+direct messages sent since this rule shipped.
+
+The daemon runs the same removal once, at its first start with this rule, and
+logs the count. A daemon that keeps no direct-message history does not run it;
+use the route.
 
 ### Machines
 

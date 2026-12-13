@@ -359,9 +359,8 @@ struct View {
     /// The DM registry names the peer's machine.
     registry: bool,
     /// The peer's contact entry, if any: its trust level and whether it
-    /// carries DM capabilities. Every foreign identity announcement creates
-    /// an `Unknown` one (lib.rs:11382 `register_announced_machine` ->
-    /// contacts.rs:422-432 `add_machine`); contacts never relate
+    /// carries DM capabilities. An identity announcement creates none
+    /// (#2384); contacts never relate
     /// (`peer_evidence::relationship_set`: enrollments, grants and active
     /// groups only).
     contact: Option<(crate::contacts::TrustLevel, bool)>,
@@ -1431,9 +1430,9 @@ async fn scenario(
     );
     let h_n_final = view(sim, "H", "N").await?;
     let n_h_final = view(sim, "N", "H").await?;
-    // Every foreign identity announcement creates an Unknown-trust contact
-    // (see `View::contact`), and contacts never relate. #1207 needs no
-    // contact above Unknown; none at H for N (N's artifacts never reach
+    // An identity announcement creates no contact (see `View::contact`),
+    // and contacts never relate. #1207 needs no contact above Unknown;
+    // none at H for N (N's artifacts never reach
     // H); and, where H is staged, N's contact for H only with H's released
     // announcement and never with DM capabilities (the capability stage
     // holds throughout).

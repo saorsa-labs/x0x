@@ -508,10 +508,10 @@ pub enum RelayRefusal {
     PolicyDisabled,
     /// The relay header's authenticated `sender_agent_id` is not an
     /// *explicitly-trusted* contact — i.e. no entry, or only an
-    /// auto-discovered `Unknown` entry (#193). Only `Known`/`Trusted`
-    /// contacts pass the gate, so a peer merely seen during discovery
-    /// cannot spend the relay's uplink. Stops a stranger (or a
-    /// discovery-only acquaintance) from being forwarded.
+    /// `Unknown` entry (#193). Only `Known`/`Trusted` contacts pass the
+    /// gate, so a peer merely seen during discovery cannot spend the
+    /// relay's uplink. Stops a stranger (or a discovery-only
+    /// acquaintance) from being forwarded.
     NotAContact,
     /// The sender is an explicitly **blocked** contact (#193). A blocked
     /// peer is refused on the forward arm **unconditionally** — even when
@@ -2998,11 +2998,11 @@ mod tests {
     #[test]
     fn unknown_contact_does_not_pass_contact_gate() {
         // Why (#193 followup): the contact gate means "my contacts", not
-        // "anyone I've discovered". An auto-discovered `Unknown` entry (from
-        // register_announced_machine → add_machine) must NOT pass — the
-        // listener resolves Unknown to is_sender_contact=false, which the
-        // engine then refuses as NotAContact when require_contact_to_relay
-        // is set. This test pins the engine half of that contract.
+        // "anyone I've discovered". An `Unknown` entry (for example one
+        // that a direct message left) must NOT pass — the listener
+        // resolves Unknown to is_sender_contact=false, which the engine
+        // then refuses as NotAContact when require_contact_to_relay is
+        // set. This test pins the engine half of that contract.
         let dst = aid(74);
         let we = aid(75);
         let now_ms = 1_700_000_000_000u64;

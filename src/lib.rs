@@ -1696,17 +1696,16 @@ where
     }
 }
 
-/// Register a foreign agent's announced machine in the contact store.
+/// Refresh the contact of a foreign agent from its authenticated identity
+/// announcement.
 ///
-/// Returns `true` if a new machine record was added, `false` otherwise
-/// (the machine was already known, or the announcement is for the daemon's
-/// own agent). The daemon deliberately never creates a contact entry for
-/// itself: a self record would be noise on the `/contacts` surface and would
-/// make contact-set assertions racy (issue #145). The two sibling actions in
-/// the announce loop — epidemic re-broadcast and auto-connect — already
-/// self-skip on `announced != own`; this helper makes the contact upsert the
-/// third self-skipping site.
-async fn register_announced_machine(
+/// Returns `true` if the announcement added a machine record to a contact.
+/// An agent that is not a contact gets no entry (#2384): a stranger stays in
+/// the discovery caches, and only the owner or a direct message makes it a
+/// contact. Agent keys are free to generate, so an entry for each announced
+/// agent would let anyone grow this store without a bound. The daemon's own
+/// agent is never a contact (#145).
+async fn refresh_announced_contact(
     contact_store: &std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     own_agent_id: identity::AgentId,
     announced_agent_id: identity::AgentId,
@@ -1715,9 +1714,15 @@ async fn register_announced_machine(
     if announced_agent_id == own_agent_id {
         return false;
     }
-    let mut store = contact_store.write().await;
-    let record = contacts::MachineRecord::new(announced_machine_id, None);
-    store.add_machine(&announced_agent_id, record)
+    // Most announcements come from strangers. They take the read lock only,
+    // so they do not hold back the gates that read the contact store.
+    if !contact_store.read().await.contains(&announced_agent_id) {
+        return false;
+    }
+    contact_store
+        .write()
+        .await
+        .refresh_from_announcement(&announced_agent_id, announced_machine_id)
 }
 
 fn local_scoped_bootstrap_addr(addr: std::net::SocketAddr) -> bool {
@@ -18928,16 +18933,10 @@ impl Agent {
                     continue;
                 }
 
-                // Update machine records in the contact store.
-                //
-                // The daemon never registers its own agent as a contact: a self
-                // entry would be noise on the `/contacts` projection and pollute
-                // contact-set assertions (issue #145). The rebroadcast and
-                // auto-connect branches below already self-skip on
-                // `announcement.agent_id != own_agent_id`; the machine-record
-                // upsert was the sole outlier. Foreign observation still
-                // registers normally.
-                register_announced_machine(
+                // Refresh the machine records of an agent that is already a
+                // contact. An announcement never creates a contact (#2384),
+                // and never one for the daemon's own agent (#145).
+                refresh_announced_contact(
                     &contact_store,
                     own_agent_id,
                     announcement.agent_id,
@@ -33249,11 +33248,11 @@ fn spawn_relay_dm_listener(
             // RwLock, and `disposition_for` is sync).
             //
             // Trust semantics: only *explicitly-trusted* contacts
-            // (Known/Trusted) pass the gate — a merely-discovered
-            // `Unknown` entry (auto-created by `register_announced_machine`
-            // → `add_machine`, lib.rs ~576) does NOT, so the gate means
-            // "my contacts", not "anyone I've seen". A `Blocked` entry is
-            // refused unconditionally (see RelayRefusal::Blocked).
+            // (Known/Trusted) pass the gate — an `Unknown` entry (for
+            // example one that a direct message left) does NOT, so the
+            // gate means "my contacts", not "anyone I've seen". A
+            // `Blocked` entry is refused unconditionally (see
+            // RelayRefusal::Blocked).
             //
             // TOCTOU: membership is snapshotted per message here and passed
             // as bools, so a contact removed/blocked mid-flight can have one
@@ -47584,8 +47583,7 @@ mod tests {
     }
 
     /// #1868 review: machine subjects. A machine on a Known contact is
-    /// seen; a machine on an Unknown contact (what an announce leaves) is
-    /// not.
+    /// seen; a machine on an Unknown contact is not.
     #[tokio::test]
     async fn a_machine_on_a_known_contact_is_seen_and_on_an_unknown_one_is_not() {
         let dir = tempfile::tempdir().expect("dir");
@@ -50015,11 +50013,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_announced_machine_skips_self_agent() {
-        // The daemon must never create a contact entry for its own agent: a
+    async fn announced_contact_refresh_skips_self_agent() {
+        // The daemon must never have a contact entry for its own agent: a
         // self record is noise on `/contacts` and makes contact-set
-        // assertions racy (issue #145). A self-announcement is refused even
-        // though it carries a valid (agent, machine) pair.
+        // assertions racy (issue #145). The skip holds even when a self
+        // entry is already there.
         let dir = tempfile::tempdir().expect("tmpdir");
         let store = std::sync::Arc::new(tokio::sync::RwLock::new(contacts::ContactStore::new(
             dir.path().join("contacts.json"),
@@ -50027,31 +50025,55 @@ mod tests {
         let own = identity::AgentId([1u8; 32]);
         let own_machine = identity::MachineId([2u8; 32]);
 
-        let added = super::register_announced_machine(&store, own, own, own_machine).await;
-
+        let added = super::refresh_announced_contact(&store, own, own, own_machine).await;
         assert!(!added, "self-announcement must not register a machine");
-        let store = store.read().await;
-        assert!(
-            store.machines(&own).is_empty(),
-            "self-agent must have no machine record after a self-announcement"
-        );
-        // Stronger invariant: the daemon must have NO contact entry at all
-        // for its own agent, not merely an empty machine list. add_machine
-        // creates the Contact shell on first sight (contacts.rs:423), so this
-        // confirms the self-skip happens before that insertion (#145).
-        assert!(
-            store.list().iter().all(|contact| contact.agent_id != own),
-            "self-agent must not appear in the contact store at all after a \
-             self-announcement"
-        );
+        assert!(store.read().await.is_empty());
+
+        store
+            .write()
+            .await
+            .set_trust(&own, contacts::TrustLevel::Known);
+        let added = super::refresh_announced_contact(&store, own, own, own_machine).await;
+        assert!(!added);
+        assert!(store.read().await.machines(&own).is_empty());
     }
 
+    /// #2384: an announcement from an agent that is not a contact leaves the
+    /// contact store and its file untouched, however many agents announce.
     #[tokio::test]
-    async fn register_announced_machine_registers_foreign_agent() {
-        // Foreign observation must keep registering a machine record so peers
-        // remain observable in the contact surface — the self-skip must not be
-        // over-broad. A second announcement of the same (agent, machine) is
-        // idempotent (returns false, no duplicate record).
+    async fn announcement_from_a_stranger_creates_no_contact() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let store = std::sync::Arc::new(tokio::sync::RwLock::new(contacts::ContactStore::new(
+            path.clone(),
+        )));
+        let own = identity::AgentId([1u8; 32]);
+
+        for tag in 0..=255u8 {
+            let mut stranger = [tag; 32];
+            stranger[0] = 0x5a;
+            stranger[1] = tag;
+            let added = super::refresh_announced_contact(
+                &store,
+                own,
+                identity::AgentId(stranger),
+                identity::MachineId([tag; 32]),
+            )
+            .await;
+            assert!(!added);
+        }
+
+        let store = store.read().await;
+        assert!(store.is_empty(), "strangers must not become contacts");
+        assert!(store.list().is_empty());
+        assert!(!path.exists(), "a stranger's announcement must not write");
+    }
+
+    /// #2384: an announcement still refreshes an agent that is a contact. A
+    /// machine it has not been seen on gets a record, and a second
+    /// announcement of the same machine is idempotent.
+    #[tokio::test]
+    async fn announcement_refreshes_the_machines_of_a_contact() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let store = std::sync::Arc::new(tokio::sync::RwLock::new(contacts::ContactStore::new(
             dir.path().join("contacts.json"),
@@ -50059,24 +50081,34 @@ mod tests {
         let own = identity::AgentId([1u8; 32]);
         let peer = identity::AgentId([9u8; 32]);
         let peer_machine = identity::MachineId([7u8; 32]);
+        let second_machine = identity::MachineId([8u8; 32]);
+        store
+            .write()
+            .await
+            .set_trust(&peer, contacts::TrustLevel::Known);
 
-        let added = super::register_announced_machine(&store, own, peer, peer_machine).await;
-        assert!(added, "foreign announcement must register a new machine");
-
-        let added_again = super::register_announced_machine(&store, own, peer, peer_machine).await;
+        let added = super::refresh_announced_contact(&store, own, peer, peer_machine).await;
+        assert!(added, "a contact's first announced machine is recorded");
+        let added_again = super::refresh_announced_contact(&store, own, peer, peer_machine).await;
         assert!(
             !added_again,
             "re-announcing the same machine must be idempotent"
         );
+        assert!(super::refresh_announced_contact(&store, own, peer, second_machine).await);
 
         let store = store.read().await;
-        let machines = store.machines(&peer);
-        assert_eq!(machines.len(), 1, "exactly one machine record");
-        assert_eq!(machines[0].machine_id, peer_machine);
-        assert!(
-            store.machines(&own).is_empty(),
-            "own agent must still have no contact entry"
+        let machines: Vec<_> = store
+            .machines(&peer)
+            .iter()
+            .map(|record| record.machine_id)
+            .collect();
+        assert_eq!(machines, vec![peer_machine, second_machine]);
+        assert_eq!(
+            store.trust_level(&peer),
+            contacts::TrustLevel::Known,
+            "an announcement does not change trust"
         );
+        assert_eq!(store.len(), 1);
     }
 
     #[test]

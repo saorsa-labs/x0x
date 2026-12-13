@@ -18,6 +18,15 @@
 //! machines an agent has been observed running on. When an agent's
 //! `IdentityType` is set to `Pinned`, messages are only
 //! accepted from machine IDs that appear in the contact's machine list.
+//!
+//! # Who becomes a contact
+//!
+//! An identity announcement does not create a contact (#2384). A stranger
+//! stays in the discovery caches, which are bounded and expire. An agent
+//! becomes a contact when the owner adds, trusts, blocks, revokes or pins
+//! it, or when this daemon sends it a direct message or the owner accepts
+//! one from it. An announcement refreshes the machine records of an agent
+//! that is already a contact.
 
 use crate::identity::{AgentId, MachineId};
 use serde::{Deserialize, Serialize};
@@ -215,6 +224,17 @@ pub struct RevocationRecord {
     pub revoker_id: Option<AgentId>,
 }
 
+/// A record that this daemon exchanged a direct message with an agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct InteractionRecord {
+    agent_id: AgentId,
+    /// Unix timestamp of the first recorded interaction.
+    at: u64,
+}
+
+/// Shortest time between two saves that only an identity announcement caused.
+const ANNOUNCE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Persistent contact store backed by a JSON file.
 ///
 /// Thread-safe access is managed externally (e.g., via `Arc<RwLock<ContactStore>>`).
@@ -223,10 +243,19 @@ pub struct ContactStore {
     contacts: HashMap<[u8; 32], Contact>,
     revoked_keys: HashSet<[u8; 32]>,
     revocations: Vec<RevocationRecord>,
+    /// Agents this daemon sent a direct message to, or accepted one from,
+    /// with the time of the first one. An entry keeps its contact out of
+    /// [`Self::prune_candidates`].
+    interactions: HashMap<[u8; 32], u64>,
+    /// Whether the one-time removal of announce-created contacts has run.
+    announce_prune_done: bool,
     storage_path: PathBuf,
     /// ADR-0074 §4: woken on every persisted change so live tailnet streams
     /// are re-checked promptly after a trust change. `None` wakes nothing.
     change_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
+    /// When the file was last written. Limits the saves that identity
+    /// announcements cause ([`ANNOUNCE_SAVE_INTERVAL`]).
+    last_save: Option<std::time::Instant>,
 }
 
 /// Serializable format for the contacts file.
@@ -235,6 +264,10 @@ struct ContactsFile {
     contacts: Vec<Contact>,
     #[serde(default)]
     revocations: Vec<RevocationRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    interactions: Vec<InteractionRecord>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    announce_prune_done: bool,
 }
 
 fn now_secs() -> u64 {
@@ -254,8 +287,11 @@ impl ContactStore {
             contacts: HashMap::new(),
             revoked_keys: HashSet::new(),
             revocations: Vec::new(),
+            interactions: HashMap::new(),
+            announce_prune_done: false,
             storage_path,
             change_notify: None,
+            last_save: None,
         };
         // Best-effort load from disk
         let _ = store.load();
@@ -288,6 +324,7 @@ impl ContactStore {
     pub fn remove(&mut self, agent_id: &AgentId) -> Option<Contact> {
         let result = self.contacts.remove(&agent_id.0);
         if result.is_some() {
+            self.interactions.remove(&agent_id.0);
             let _ = self.save();
         }
         result
@@ -434,6 +471,175 @@ impl ContactStore {
         }
     }
 
+    /// Refresh a contact from an authenticated identity announcement.
+    ///
+    /// Returns `true` if the announced machine is new for the contact. An
+    /// agent that is not a contact is not added: it stays in the discovery
+    /// caches (#2384).
+    ///
+    /// For a contact, a known machine gets a new `last_seen` in memory, and
+    /// no write. A machine that is new gets a record, and the file is
+    /// written at most once per 60 seconds for such records.
+    /// A record that falls inside the interval stays in memory, and the next
+    /// save of any kind writes it. A lost one comes back with the agent's
+    /// next announcement.
+    pub fn refresh_from_announcement(&mut self, agent_id: &AgentId, machine_id: MachineId) -> bool {
+        let Some(contact) = self.contacts.get_mut(&agent_id.0) else {
+            return false;
+        };
+        if let Some(existing) = contact
+            .machines
+            .iter_mut()
+            .find(|m| m.machine_id == machine_id)
+        {
+            existing.last_seen = now_secs();
+            return false;
+        }
+        contact.machines.push(MachineRecord::new(machine_id, None));
+        if self
+            .last_save
+            .is_none_or(|at| at.elapsed() >= ANNOUNCE_SAVE_INTERVAL)
+        {
+            let _ = self.save();
+        }
+        true
+    }
+
+    /// Whether `agent_id` has a contact entry.
+    #[must_use]
+    pub fn contains(&self, agent_id: &AgentId) -> bool {
+        self.contacts.contains_key(&agent_id.0)
+    }
+
+    /// Record that this daemon sent a direct message to `agent_id`, or that
+    /// the owner accepted one from it.
+    ///
+    /// Creates an `Unknown` contact when there is none (`Blocked` for a
+    /// revoked key). A contact with this record is never a prune candidate.
+    /// Returns `true` if this is the first recorded interaction.
+    pub fn note_interaction(&mut self, agent_id: &AgentId) -> bool {
+        let known = self.contacts.contains_key(&agent_id.0);
+        if known && self.interactions.contains_key(&agent_id.0) {
+            return false;
+        }
+        let now = now_secs();
+        if !known {
+            let trust_level = if self.revoked_keys.contains(&agent_id.0) {
+                TrustLevel::Blocked
+            } else {
+                TrustLevel::Unknown
+            };
+            self.contacts.insert(
+                agent_id.0,
+                Contact {
+                    agent_id: *agent_id,
+                    trust_level,
+                    label: None,
+                    added_at: now,
+                    last_seen: None,
+                    identity_type: IdentityType::default(),
+                    machines: Vec::new(),
+                    dm_capabilities: None,
+                },
+            );
+        }
+        let first = self.interactions.insert(agent_id.0, now).is_none();
+        let _ = self.save();
+        first
+    }
+
+    /// Whether an interaction with `agent_id` is recorded
+    /// ([`Self::note_interaction`]).
+    #[must_use]
+    pub fn has_interaction(&self, agent_id: &AgentId) -> bool {
+        self.interactions.contains_key(&agent_id.0)
+    }
+
+    /// Whether `contact` holds nothing that the owner or a direct message
+    /// put there: trust `Unknown`, no label, an identity type that was never
+    /// changed, no pinned or labelled machine, no imported card, no
+    /// revocation and no recorded interaction. A daemon older than #2384
+    /// left such a contact for every agent that announced itself.
+    fn is_prune_candidate(&self, contact: &Contact, min_age_secs: Option<u64>, now: u64) -> bool {
+        contact.trust_level == TrustLevel::Unknown
+            && contact.label.is_none()
+            && contact.identity_type == IdentityType::Anonymous
+            && contact.dm_capabilities.is_none()
+            && contact
+                .machines
+                .iter()
+                .all(|machine| !machine.pinned && machine.label.is_none())
+            && !self.revoked_keys.contains(&contact.agent_id.0)
+            && !self.interactions.contains_key(&contact.agent_id.0)
+            && min_age_secs.is_none_or(|age| now.saturating_sub(contact.added_at) >= age)
+    }
+
+    /// The contacts that [`Self::prune`] would remove.
+    ///
+    /// `min_age_secs` keeps a contact that was added more recently.
+    #[must_use]
+    pub fn prune_candidates(&self, min_age_secs: Option<u64>) -> Vec<AgentId> {
+        let now = now_secs();
+        self.contacts
+            .values()
+            .filter(|contact| self.is_prune_candidate(contact, min_age_secs, now))
+            .map(|contact| contact.agent_id)
+            .collect()
+    }
+
+    /// Remove each of `agents` that is still a prune candidate, with one
+    /// save. Returns the number removed.
+    ///
+    /// The caller takes `agents` from [`Self::prune_candidates`] and may
+    /// drop some, for example those with direct-message history. The check
+    /// runs again here, so a contact that the owner trusted or labelled in
+    /// between stays.
+    pub fn prune(&mut self, agents: &[AgentId], min_age_secs: Option<u64>) -> usize {
+        let now = now_secs();
+        let doomed: Vec<[u8; 32]> = agents
+            .iter()
+            .filter(|agent| {
+                self.contacts
+                    .get(&agent.0)
+                    .is_some_and(|contact| self.is_prune_candidate(contact, min_age_secs, now))
+            })
+            .map(|agent| agent.0)
+            .collect();
+        for agent in &doomed {
+            self.contacts.remove(agent);
+        }
+        if !doomed.is_empty() {
+            let _ = self.save();
+        }
+        doomed.len()
+    }
+
+    /// The number of contacts.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.contacts.len()
+    }
+
+    /// Whether the store has no contact.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.contacts.is_empty()
+    }
+
+    /// Whether the one-time removal of announce-created contacts has run.
+    #[must_use]
+    pub fn announce_prune_done(&self) -> bool {
+        self.announce_prune_done
+    }
+
+    /// Record that the one-time removal of announce-created contacts ran.
+    pub fn mark_announce_prune_done(&mut self) {
+        if !self.announce_prune_done {
+            self.announce_prune_done = true;
+            let _ = self.save();
+        }
+    }
+
     /// Add or update a machine record for a contact.
     ///
     /// Returns `true` if this is the first time this machine was recorded.
@@ -569,13 +775,23 @@ impl ContactStore {
     }
 
     /// Persist contacts and revocations to disk.
-    fn save(&self) -> std::io::Result<()> {
+    fn save(&mut self) -> std::io::Result<()> {
         if let Some(notify) = &self.change_notify {
             notify.notify_one();
         }
+        self.last_save = Some(std::time::Instant::now());
         let file = ContactsFile {
             contacts: self.contacts.values().cloned().collect(),
             revocations: self.revocations.clone(),
+            interactions: self
+                .interactions
+                .iter()
+                .map(|(agent, at)| InteractionRecord {
+                    agent_id: AgentId(*agent),
+                    at: *at,
+                })
+                .collect(),
+            announce_prune_done: self.announce_prune_done,
         };
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| std::io::Error::other(format!("serialize: {e}")))?;
@@ -607,6 +823,10 @@ impl ContactStore {
             self.revoked_keys.insert(record.agent_id.0);
         }
         self.revocations = file.revocations;
+        for record in file.interactions {
+            self.interactions.insert(record.agent_id.0, record.at);
+        }
+        self.announce_prune_done = file.announce_prune_done;
         Ok(())
     }
 
@@ -1059,5 +1279,308 @@ mod tests {
 
         assert_eq!(store.revocations().len(), 1);
         assert_eq!(store.revocations()[0].reason, "first revocation");
+    }
+
+    /// The contact that a daemon older than #2384 kept for an agent it had
+    /// only heard announce itself.
+    fn announce_only_contact(store: &mut ContactStore) -> AgentId {
+        let id = test_agent_id();
+        store.add_machine(&id, MachineRecord::new(test_machine_id(), None));
+        id
+    }
+
+    fn unknown_contact(agent_id: AgentId) -> Contact {
+        Contact {
+            agent_id,
+            trust_level: TrustLevel::Unknown,
+            label: None,
+            added_at: now_secs(),
+            last_seen: None,
+            identity_type: IdentityType::default(),
+            machines: Vec::new(),
+            dm_capabilities: None,
+        }
+    }
+
+    #[test]
+    fn an_announcement_does_not_add_a_stranger() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+
+        let stranger = test_agent_id();
+        assert!(!store.refresh_from_announcement(&stranger, test_machine_id()));
+
+        assert!(!store.contains(&stranger));
+        assert!(store.is_empty());
+        assert!(store.machines(&stranger).is_empty());
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+    }
+
+    #[test]
+    fn an_announcement_refreshes_the_machines_of_a_contact() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let id = test_agent_id();
+        let first = test_machine_id();
+        let second = test_machine_id();
+        store.set_trust(&id, TrustLevel::Known);
+
+        assert!(store.refresh_from_announcement(&id, first));
+        assert!(!store.refresh_from_announcement(&id, first));
+        assert!(store.refresh_from_announcement(&id, second));
+
+        let machines: Vec<MachineId> = store.machines(&id).iter().map(|m| m.machine_id).collect();
+        assert_eq!(machines, vec![first, second]);
+        assert!(store.machines(&id).iter().all(|m| !m.pinned));
+        assert_eq!(store.trust_level(&id), TrustLevel::Known);
+    }
+
+    /// The announcements of a busy network must not rewrite the file once
+    /// per announcement.
+    #[test]
+    fn announcements_write_the_file_at_most_once_per_interval() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+        let id = test_agent_id();
+        let machine = test_machine_id();
+        store.set_trust(&id, TrustLevel::Known);
+        std::fs::remove_file(&path).expect("remove the file that set_trust wrote");
+
+        assert!(store.refresh_from_announcement(&id, machine));
+        assert!(store.refresh_from_announcement(&id, test_machine_id()));
+        assert!(
+            !path.exists(),
+            "a new machine inside the interval stays in memory"
+        );
+        assert_eq!(store.machines(&id).len(), 2);
+
+        store.last_save = std::time::Instant::now().checked_sub(ANNOUNCE_SAVE_INTERVAL);
+        assert!(!store.refresh_from_announcement(&id, machine));
+        assert!(
+            !path.exists(),
+            "a machine that is already recorded never causes a write"
+        );
+        assert!(store.refresh_from_announcement(&id, test_machine_id()));
+        let reloaded = ContactStore::new(path);
+        assert_eq!(
+            reloaded.machines(&id).len(),
+            3,
+            "the save after the interval carries the earlier records"
+        );
+    }
+
+    #[test]
+    fn an_interaction_makes_an_unknown_contact_once() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+        let id = test_agent_id();
+
+        assert!(store.note_interaction(&id));
+        assert!(!store.note_interaction(&id), "the first one is recorded");
+        assert_eq!(store.trust_level(&id), TrustLevel::Unknown);
+        assert!(store.contains(&id));
+        assert!(store.has_interaction(&id));
+        assert!(store.prune_candidates(None).is_empty());
+
+        let trusted = test_agent_id();
+        store.set_trust(&trusted, TrustLevel::Trusted);
+        assert!(store.note_interaction(&trusted));
+        assert_eq!(
+            store.trust_level(&trusted),
+            TrustLevel::Trusted,
+            "an interaction does not change trust"
+        );
+
+        let revoked = test_agent_id();
+        store.revoke(&revoked, "compromised");
+        store.remove(&revoked);
+        store.note_interaction(&revoked);
+        assert_eq!(store.trust_level(&revoked), TrustLevel::Blocked);
+
+        let reloaded = ContactStore::new(path);
+        assert!(reloaded.has_interaction(&id));
+        assert!(reloaded.has_interaction(&trusted));
+        assert!(reloaded.prune_candidates(None).is_empty());
+    }
+
+    #[test]
+    fn removing_a_contact_forgets_its_interaction() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let id = test_agent_id();
+        store.note_interaction(&id);
+
+        assert!(store.remove(&id).is_some());
+        assert!(!store.has_interaction(&id));
+        store.add(unknown_contact(id));
+        assert_eq!(store.prune_candidates(None), vec![id]);
+    }
+
+    /// Each thing the owner or a direct message can put on a contact keeps
+    /// it out of the prune.
+    #[test]
+    fn prune_candidates_are_only_what_an_announcement_left() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let mut expected: Vec<AgentId> =
+            (0..3).map(|_| announce_only_contact(&mut store)).collect();
+        let bare = test_agent_id();
+        store.add(unknown_contact(bare));
+        expected.push(bare);
+
+        let labelled = test_agent_id();
+        store.add(Contact {
+            label: Some("David's Fae".to_string()),
+            ..unknown_contact(labelled)
+        });
+        let known = announce_only_contact(&mut store);
+        store.set_trust(&known, TrustLevel::Known);
+        let trusted = test_agent_id();
+        store.set_trust(&trusted, TrustLevel::Trusted);
+        let blocked = announce_only_contact(&mut store);
+        store.set_trust(&blocked, TrustLevel::Blocked);
+        let was_known = announce_only_contact(&mut store);
+        store.set_trust(&was_known, TrustLevel::Known);
+        store.set_trust(&was_known, TrustLevel::Unknown);
+        let typed = test_agent_id();
+        store.set_identity_type(&typed, IdentityType::Trusted);
+        let pinned = test_agent_id();
+        let pinned_machine = test_machine_id();
+        store.add_machine(&pinned, MachineRecord::new(pinned_machine, None));
+        assert!(store.pin_machine(&pinned, &pinned_machine));
+        let was_pinned = test_agent_id();
+        store.add_machine(&was_pinned, MachineRecord::new(pinned_machine, None));
+        store.pin_machine(&was_pinned, &pinned_machine);
+        store.unpin_machine(&was_pinned, &pinned_machine);
+        let labelled_machine = test_agent_id();
+        store.add_machine(
+            &labelled_machine,
+            MachineRecord::new(test_machine_id(), Some("laptop".to_string())),
+        );
+        let with_card = test_agent_id();
+        store.add(Contact {
+            dm_capabilities: Some(crate::dm::DmCapabilities::pending()),
+            ..unknown_contact(with_card)
+        });
+        let revoked = test_agent_id();
+        store.revoke(&revoked, "compromised");
+        let messaged = announce_only_contact(&mut store);
+        store.note_interaction(&messaged);
+
+        let mut candidates = store.prune_candidates(None);
+        candidates.sort_by_key(|id| id.0);
+        expected.sort_by_key(|id| id.0);
+        assert_eq!(candidates, expected);
+
+        let total = store.len();
+        assert_eq!(store.prune(&candidates, None), expected.len());
+        assert_eq!(store.len(), total - expected.len());
+        assert!(store.prune_candidates(None).is_empty());
+        for kept in [
+            labelled,
+            known,
+            trusted,
+            blocked,
+            was_known,
+            typed,
+            pinned,
+            was_pinned,
+            labelled_machine,
+            with_card,
+            revoked,
+            messaged,
+        ] {
+            assert!(store.contains(&kept));
+        }
+    }
+
+    #[test]
+    fn prune_keeps_a_contact_younger_than_the_minimum_age() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let mut store = ContactStore::new(dir.path().join("contacts.json"));
+        let fresh = test_agent_id();
+        store.add(unknown_contact(fresh));
+        let old = test_agent_id();
+        store.add(Contact {
+            added_at: now_secs() - 7_200,
+            ..unknown_contact(old)
+        });
+
+        assert_eq!(store.prune_candidates(Some(3_600)), vec![old]);
+        assert_eq!(store.prune_candidates(Some(86_400)), Vec::<AgentId>::new());
+        assert_eq!(store.prune(&[fresh, old], Some(3_600)), 1);
+        assert!(store.contains(&fresh));
+        assert!(!store.contains(&old));
+    }
+
+    /// The caller reads the candidates, checks other evidence, and then
+    /// removes. A contact that the owner changed in between must stay.
+    #[test]
+    fn prune_checks_each_contact_again_when_it_removes() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+        let stale = announce_only_contact(&mut store);
+        let trusted_meanwhile = announce_only_contact(&mut store);
+        let messaged_meanwhile = announce_only_contact(&mut store);
+        let candidates = store.prune_candidates(None);
+        assert_eq!(candidates.len(), 3);
+
+        store.set_trust(&trusted_meanwhile, TrustLevel::Trusted);
+        store.note_interaction(&messaged_meanwhile);
+        let never_a_contact = test_agent_id();
+        let mut asked = candidates;
+        asked.push(never_a_contact);
+
+        assert_eq!(store.prune(&asked, None), 1);
+        assert!(!store.contains(&stale));
+        assert!(store.contains(&trusted_meanwhile));
+        assert!(store.contains(&messaged_meanwhile));
+
+        let reloaded = ContactStore::new(path);
+        assert_eq!(reloaded.len(), 2);
+    }
+
+    #[test]
+    fn the_announce_prune_mark_persists() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let mut store = ContactStore::new(path.clone());
+        assert!(!store.announce_prune_done());
+
+        store.mark_announce_prune_done();
+        assert!(store.announce_prune_done());
+        assert!(ContactStore::new(path).announce_prune_done());
+    }
+
+    /// A contacts file from a daemon older than #2384 has neither new
+    /// field. It loads, and the one-time prune has not run for it.
+    #[test]
+    fn a_file_without_the_new_fields_loads() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("contacts.json");
+        let id = test_agent_id();
+        let old_file = serde_json::json!({
+            "contacts": [serde_json::to_value(unknown_contact(id)).expect("contact json")],
+            "revocations": [],
+        });
+        std::fs::write(&path, old_file.to_string()).expect("write");
+
+        let mut store = ContactStore::new(path.clone());
+        assert!(store.contains(&id));
+        assert!(!store.has_interaction(&id));
+        assert!(!store.announce_prune_done());
+        assert_eq!(store.prune_candidates(None), vec![id]);
+
+        store.set_trust(&id, TrustLevel::Known);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("json");
+        assert!(
+            written.get("interactions").is_none() && written.get("announce_prune_done").is_none(),
+            "a store with nothing to record keeps the old file shape: {written}"
+        );
     }
 }

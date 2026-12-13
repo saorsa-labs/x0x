@@ -1720,6 +1720,17 @@ enum ContactsSub {
         /// Agent ID (hex).
         agent_id: String,
     },
+    /// Count, or remove, the Unknown contacts that hold nothing you or a
+    /// direct message put there.
+    Prune {
+        /// Remove nothing and report the count (defaults to true when
+        /// omitted; pass `--dry-run false` to remove the contacts).
+        #[arg(long, value_name = "BOOL")]
+        dry_run: Option<bool>,
+        /// Keep a contact that was added less than this many seconds ago.
+        #[arg(long, value_name = "SECONDS")]
+        older_than_secs: Option<u64>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3427,6 +3438,10 @@ async fn run(
             Some(ContactsSub::Revocations { agent_id }) => {
                 commands::contacts::revocations(&client, &agent_id).await
             }
+            Some(ContactsSub::Prune {
+                dry_run,
+                older_than_secs,
+            }) => commands::contacts::prune(&client, dry_run, older_than_secs).await,
         },
         Commands::Machines { sub } => match sub {
             MachinesSub::Discovered { unfiltered } => {
@@ -4466,6 +4481,7 @@ x0x (v{VERSION})
 |   +-- contacts remove    Remove a contact
 |   +-- contacts revoke    Revoke a contact (with reason)
 |   +-- contacts revocations  List revocations
+|   +-- contacts prune     Count or remove unused Unknown contacts
 |   +-- trust set          Quick-set trust level
 |   +-- trust evaluate     Evaluate agent+machine trust
 |   +-- machines discovered  List discovered machine endpoints

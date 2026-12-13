@@ -1188,6 +1188,9 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     // Request body read to bytes; an empty body is a background refresh
     // (refresh_session).
     ("POST", "/auth/session/refresh", &["idle_ms"]),
+    // #2384: raw Bytes, an empty body is a dry run, any other body must
+    // parse strictly (prune_contacts)
+    ("POST", "/contacts/prune", &["dry_run", "older_than_secs"]),
     // parse_optional_json over raw Bytes; an empty body fetches from
     // GitHub (announce_upgrade, #1169)
     (
