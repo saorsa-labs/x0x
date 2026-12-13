@@ -594,7 +594,8 @@ impl CapabilityStore {
             if let Some((
                 crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
                 | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+                | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1
+                | crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
                 capability,
             )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
             {
@@ -613,7 +614,8 @@ impl CapabilityStore {
         if let Some((
             crate::dm::CapabilityRegistry::WIRE_V4_ENVELOPE
             | crate::dm::CapabilityRegistry::NEGENTROPY_SYNC_V1
-            | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1,
+            | crate::dm::CapabilityRegistry::LEAF_FILTER_LIGHTPUSH_V1
+            | crate::dm::CapabilityRegistry::OWNER_RIDER_DM_V1,
             capability,
         )) = crate::dm::CapabilityRegistry::required_for_payload(payload)
         {

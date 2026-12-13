@@ -238,6 +238,13 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
         );
     }
 
+    if crate::dm::decode_owner_rider_dm_envelope(payload).is_ok() {
+        return (
+            DmContentClassification::user("chat"),
+            DmPayloadClass::Durable(crate::dm::OWNER_RIDER_DM_CONTENT_TYPE),
+        );
+    }
+
     if payload.first() == Some(&b'{') {
         if let Ok(probe) = serde_json::from_slice::<Probe>(payload) {
             if let Some(tag) = probe.type_tag.as_ref().and_then(serde_json::Value::as_str) {
