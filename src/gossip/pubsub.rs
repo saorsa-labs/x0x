@@ -2108,6 +2108,16 @@ impl PubSubManager {
         }
     }
 
+    fn group_preferred_eager_cap(&self) -> usize {
+        if self.participation().forwards_passthrough() {
+            FULL_EAGER_DEGREE_CEILING
+        } else if self.egress_config.leaf_max_eager_degree > 0 {
+            self.egress_config.leaf_max_eager_degree
+        } else {
+            FULL_EAGER_DEGREE_CEILING
+        }
+    }
+
     async fn preferred_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
         let agents = self
             .group_topic_by_id
@@ -2144,7 +2154,11 @@ impl PubSubManager {
             }
         }
         ranked.sort_unstable_by_key(|(rank, peer)| (*rank, *peer.as_bytes()));
-        ranked.into_iter().take(8).map(|(_, peer)| peer).collect()
+        ranked
+            .into_iter()
+            .take(self.group_preferred_eager_cap())
+            .map(|(_, peer)| peer)
+            .collect()
     }
 
     async fn group_pairing_allowed(
@@ -4709,14 +4723,17 @@ impl PubSubManager {
         if !self.group_topic_by_id.read().await.contains_key(&topic_id) {
             return;
         }
+        let cap = self.group_preferred_eager_cap();
         let connected = self.transport.connected_peer_ids().await;
         let roster = self.preferred_roster_peers(topic_id, &connected).await;
-        let mut preferred = Vec::with_capacity(8);
+        let mut preferred = Vec::with_capacity(cap);
         if let Some(bootstrap) = bootstrap.filter(|peer| connected.contains(peer)) {
-            preferred.push(bootstrap);
+            if preferred.len() < cap {
+                preferred.push(bootstrap);
+            }
         }
         for peer in roster {
-            if preferred.len() == 8 {
+            if preferred.len() >= cap {
                 break;
             }
             if !preferred.contains(&peer) {
@@ -8044,7 +8061,15 @@ mod tests {
             .await;
         let connected = manager.transport.connected_peer_ids().await;
         let chosen = manager.preferred_roster_peers(topic, &connected).await;
-        assert_eq!(chosen.len(), 8);
+        assert_eq!(chosen.len(), FULL_EAGER_DEGREE_CEILING);
+        let eager_count = connected
+            .iter()
+            .filter(|peer| role_for(&manager, topic, *peer.as_bytes()) == "eager")
+            .count();
+        assert!(
+            eager_count <= FULL_EAGER_DEGREE_CEILING,
+            "group KV topic eager count ({eager_count}) must not exceed FULL_EAGER_DEGREE_CEILING"
+        );
         let mut reversed = first;
         reversed.reverse();
         manager
@@ -8067,7 +8092,7 @@ mod tests {
             .replace_group_rosters(vec![(group_id, String::new(), updated)])
             .await;
         let refreshed = manager.preferred_roster_peers(topic, &connected).await;
-        assert_eq!(refreshed.len(), 8);
+        assert_eq!(refreshed.len(), FULL_EAGER_DEGREE_CEILING);
         assert!(!refreshed.contains(&chosen[0]));
         assert!(
             refreshed
@@ -8184,18 +8209,30 @@ mod tests {
             .replace_group_rosters(vec![(group_id, String::new(), members)])
             .await;
         let _sub = manager.subscribe(name.clone()).await;
+        let connected = manager.transport.connected_peer_ids().await;
+        let top_roster = manager.preferred_roster_peers(topic, &connected).await;
+        assert_eq!(top_roster.len(), 2);
+        let kept_roster = *top_roster[0].as_bytes();
         let before = manager.stage_stats().message_kinds;
         for _ in 0..2 {
             manager.refresh_topic_peers().await;
-            for id in 8..=11 {
-                assert_eq!(role_for(&manager, topic, [id; 32]), "eager");
+            for id in [[8; 32], kept_roster] {
+                assert_eq!(role_for(&manager, topic, id), "eager");
             }
+            let eager_count = connected
+                .iter()
+                .filter(|peer| role_for(&manager, topic, *peer.as_bytes()) == "eager")
+                .count();
+            assert!(
+                eager_count <= 2,
+                "leaf group topic eager count ({eager_count}) must not exceed leaf ceiling 2"
+            );
             manager
                 .publish(name.clone(), Bytes::from_static(b"leaf-group-write"))
                 .await
                 .expect("group publish");
-            for id in 8..=11 {
-                assert_eq!(role_for(&manager, topic, [id; 32]), "eager");
+            for id in [[8; 32], kept_roster] {
+                assert_eq!(role_for(&manager, topic, id), "eager");
             }
             let after = manager.stage_stats().message_kinds;
             assert_eq!(
@@ -8207,31 +8244,21 @@ mod tests {
                 "refresh/publish regrafted eager peers"
             );
         }
-        let _frame = await_frame_to(&manager, [9; 32], MessageKind::Eager).await;
+        let _frame = await_frame_to(&manager, kept_roster, MessageKind::Eager).await;
 
-        // Negative control: the former singular bootstrap wrapper collapses
-        // the four-peer preferred ceiling to two, then re-grafting the roster
-        // visibly churns the tree. The zero-delta assertions above would
-        // reject that order if restored to refresh or publish.
-        let connected = manager.transport.connected_peer_ids().await;
+        // Negative control: the former singular bootstrap wrapper collapses the
+        // preference to one peer and promoting a non-eager peer displaces the
+        // roster selection; restoring the capped two-peer set regrafts it.
         let before_old_order = manager.stage_stats().message_kinds;
         manager
             .plumtree
-            .set_topic_peers_with_preferred_eager(topic, connected, Some(PeerId::new([8; 32])))
+            .set_topic_peers_with_preferred_eager(topic, connected, Some(PeerId::new([1; 32])))
             .await;
         let after_singular = manager.stage_stats().message_kinds;
         assert!(after_singular.prune > before_old_order.prune);
         manager
             .plumtree
-            .set_topic_preferred_eager_set(
-                topic,
-                &[
-                    PeerId::new([8; 32]),
-                    PeerId::new([9; 32]),
-                    PeerId::new([10; 32]),
-                    PeerId::new([11; 32]),
-                ],
-            )
+            .set_topic_preferred_eager_set(topic, &[PeerId::new([8; 32]), PeerId::new(kept_roster)])
             .await;
         assert!(manager.stage_stats().message_kinds.graft > after_singular.graft);
     }
