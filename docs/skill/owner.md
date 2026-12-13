@@ -1,6 +1,6 @@
 # Owner, Home, and riders
 
-Home seating, sub-agents, rider limits, and session tokens. Install, the first direct message, a group join, and a scratch write stay in [SKILL.md](../../SKILL.md).
+Home seating, sub-agents, rider limits, and session tokens. Install, the first direct message, a group join, and a KV store write stay in [SKILL.md](../../SKILL.md).
 
 ## 3. Acting on Behalf of Your Owner
 
