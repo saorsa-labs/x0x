@@ -1096,8 +1096,6 @@ pub async fn send(
     Ok(())
 }
 
-/// The text confirmation of `x0x harness send`. A daemon that reports no
-/// `msg_id` gets the line without one.
 fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> String {
     match resp["msg_id"].as_str().filter(|id| !id.is_empty()) {
         Some(msg_id) => format!("Sent to {display_target} in {gid} (msg_id={msg_id})"),

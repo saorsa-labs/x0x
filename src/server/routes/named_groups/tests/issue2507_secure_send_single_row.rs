@@ -1,30 +1,23 @@
 #![cfg(test)]
-//! #2507: a rider's send in an encrypted group is one history row on the
-//! sending daemon, and so one row in each same-daemon rider inbox.
-//!
-//! The send path records the plaintext before it publishes. The publish
-//! loops back to the daemon's own subscription. The send row of a rider
-//! carries the signed attribution in its `msg_id`, so the loopback row had
-//! a different `msg_id` and both rows stayed.
-//!
-//! Each test runs one daemon on a loopback-only network that it never joins.
 
 use super::*;
 
-/// A rider enrolled on the test daemon with `inbox:read`.
 struct Rider {
     sub_hex: String,
     actor: crate::server::rider_auth::ActorContext,
 }
 
-async fn daemon() -> Result<(Arc<AppState>, tempfile::TempDir)> {
+async fn daemon_with(
+    agent_key: x0x::identity::AgentKeypair,
+    history_enabled: bool,
+) -> Result<(Arc<AppState>, tempfile::TempDir)> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path();
     let agent = Arc::new(
         Agent::builder()
             .with_identity_dir(data_dir)
             .with_machine_key(data_dir.join("machine.key"))
-            .with_agent_key(x0x::identity::AgentKeypair::generate()?)
+            .with_agent_key(agent_key)
             .with_agent_cert_path(data_dir.join("agent.cert"))
             .with_user_key_path(data_dir.join("user.key"))
             .with_peer_cache_disabled()
@@ -32,8 +25,8 @@ async fn daemon() -> Result<(Arc<AppState>, tempfile::TempDir)> {
             .with_contact_store_path(data_dir.join("contacts.json"))
             .with_network_config(isolated_loopback_config("issue-2507"))
             .with_history(x0x::history::HistoryConfig {
-                enabled: true,
-                db_path: Some(data_dir.join("history.db")),
+                enabled: history_enabled,
+                db_path: history_enabled.then(|| data_dir.join("history.db")),
                 ..x0x::history::HistoryConfig::default()
             })
             .build()
@@ -41,6 +34,25 @@ async fn daemon() -> Result<(Arc<AppState>, tempfile::TempDir)> {
     );
     let state = secure_endpoint_test_state_at(data_dir, agent).await?;
     Ok((state, dir))
+}
+
+async fn daemon() -> Result<(Arc<AppState>, tempfile::TempDir)> {
+    daemon_with(x0x::identity::AgentKeypair::generate()?, true).await
+}
+
+async fn add_group_member(state: &Arc<AppState>, stable: &str, member_hex: &str) {
+    let local_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let mut all = state.named_groups.write().await;
+    for info in all.values_mut() {
+        if info.stable_group_id() == stable {
+            info.add_member(
+                member_hex.to_string(),
+                x0x::groups::GroupRole::Member,
+                Some(local_hex.clone()),
+                None,
+            );
+        }
+    }
 }
 
 async fn enrol_rider(
@@ -81,18 +93,8 @@ async fn enrol_rider(
             scopes.clone(),
         )
         .await?;
-    {
-        let mut all = state.named_groups.write().await;
-        for info in all.values_mut() {
-            if groups.iter().any(|g| g == info.stable_group_id()) {
-                info.add_member(
-                    sub_hex.clone(),
-                    x0x::groups::GroupRole::Member,
-                    Some(local_hex.clone()),
-                    None,
-                );
-            }
-        }
+    for stable in groups {
+        add_group_member(state, stable, &sub_hex).await;
     }
     Ok(Rider {
         sub_hex: sub_hex.clone(),
@@ -106,7 +108,6 @@ async fn enrol_rider(
     })
 }
 
-/// Wait until every history write queued so far is on disk.
 async fn drain_history(state: &AppState, tag: &str) -> Result<()> {
     let history = state
         .agent
@@ -167,7 +168,6 @@ async fn inbox_items(state: &Arc<AppState>, rider: &Rider) -> Result<Vec<serde_j
     Ok(body["items"].as_array().cloned().unwrap_or_default())
 }
 
-/// The number of wake signals waiting in `wakes`.
 fn drain(wakes: &mut tokio::sync::broadcast::Receiver<()>) -> usize {
     let mut count = 0;
     while wakes.try_recv().is_ok() {
@@ -176,9 +176,6 @@ fn drain(wakes: &mut tokio::sync::broadcast::Receiver<()>) -> usize {
     count
 }
 
-/// Rider A sends to rider B in the group `group_id`. The daemon's own
-/// published frame is taken from a live subscription to the group topic and
-/// handed to the ingest path, as the group listener does.
 async fn assert_one_row_for_a_rider_send(
     state: &Arc<AppState>,
     group_id: &str,
@@ -224,6 +221,16 @@ async fn assert_one_row_for_a_rider_send(
         "{stable}: the looped-back frame makes the readers look again"
     );
 
+    let replayed = ingest_secure_group_wire_frame(state, stable, &looped_back.payload)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(!replayed, "{stable}: replayed own frame must be skipped");
+    assert_eq!(
+        drain(&mut wakes),
+        0,
+        "{stable}: replayed own frame must not wake again"
+    );
+
     drain_history(state, &format!("drain-{stable}")).await?;
     let rows = group_rows(state, stable)?;
     assert_eq!(rows.len(), 1, "{stable}: one history row for one message");
@@ -264,6 +271,44 @@ async fn assert_one_row_for_a_rider_send(
     Ok(())
 }
 
+async fn assert_owner_send_one_row(
+    state: &Arc<AppState>,
+    group_id: &str,
+    stable: &str,
+) -> Result<()> {
+    let mut own_topic = state
+        .agent
+        .subscribe(&group_secure_chat_topic(stable))
+        .await?;
+
+    let (status, Json(sent)) = secure_group_send(
+        State(Arc::clone(state)),
+        Path(group_id.to_string()),
+        axum::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        Json(SecureSendRequest {
+            body: format!("hello from owner in {stable}"),
+            mentions: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "owner send in {stable}: {sent:?}");
+
+    let looped_back = tokio::time::timeout(Duration::from_secs(10), own_topic.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("the daemon's own {stable} frame did not loop back"))?
+        .ok_or_else(|| anyhow::anyhow!("group topic subscription closed"))?;
+    let ingested = ingest_secure_group_wire_frame(state, stable, &looped_back.payload)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(!ingested);
+
+    drain_history(state, &format!("drain-owner-{stable}")).await?;
+    let rows = group_rows(state, stable)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(sent["msg_id"], hex::encode(rows[0].record.msg_id).as_str());
+    Ok(())
+}
+
 #[tokio::test]
 async fn rider_send_is_one_inbox_row_on_the_sending_daemon_gss() -> Result<()> {
     let (state, _dir) = daemon().await?;
@@ -292,50 +337,154 @@ async fn rider_send_is_one_inbox_row_on_the_sending_daemon_treekem() -> Result<(
     assert_one_row_for_a_rider_send(&state, &group_id, stable, &sender, &recipient).await
 }
 
-/// The owner's send had one row before this fix, because both rows had the
-/// same epoch `msg_id`. It must stay one row, with the `msg_id` reported.
+#[tokio::test]
+async fn same_agent_keypair_on_another_machine_is_ingested_and_delivered() -> Result<()> {
+    let kp_a = x0x::identity::AgentKeypair::generate()?;
+    let kp_bytes = x0x::storage::serialize_agent_keypair(&kp_a)?;
+    let kp_b = x0x::storage::deserialize_agent_keypair(&kp_bytes)?;
+    let (state_a, _dir_a) = daemon_with(kp_a, true).await?;
+    let (state_b, _dir_b) = daemon_with(kp_b, true).await?;
+    assert_eq!(state_a.agent.agent_id(), state_b.agent.agent_id());
+    assert_ne!(state_a.agent.machine_id(), state_b.agent.machine_id());
+
+    let group_id = "e5".repeat(16);
+    let stable = "issue-2507-multi-machine";
+    install_secure_endpoint_group(&state_a, &group_id, stable, x0x::mls::SecureGroupPlane::Gss)
+        .await;
+    install_secure_endpoint_group(&state_b, &group_id, stable, x0x::mls::SecureGroupPlane::Gss)
+        .await;
+
+    let owner = x0x::identity::UserKeypair::generate()?;
+    let groups = vec![stable.to_string()];
+    let sender_b = enrol_rider(&state_b, &owner, &groups).await?;
+    add_group_member(&state_a, stable, &sender_b.sub_hex).await;
+    let recipient_a = enrol_rider(&state_a, &owner, &groups).await?;
+
+    let mut topic_b = state_b
+        .agent
+        .subscribe(&group_secure_chat_topic(stable))
+        .await?;
+    let (status, Json(sent)) = secure_group_send(
+        State(Arc::clone(&state_b)),
+        Path(group_id.clone()),
+        axum::Extension(sender_b.actor.clone()),
+        Json(SecureSendRequest {
+            body: "hello from machine b".to_string(),
+            mentions: vec![recipient_a.sub_hex.clone()],
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "machine b send: {sent:?}");
+
+    let published = tokio::time::timeout(Duration::from_secs(10), topic_b.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("machine b frame did not publish"))?
+        .ok_or_else(|| anyhow::anyhow!("machine b topic closed"))?;
+    let skipped_on_b = ingest_secure_group_wire_frame(&state_b, stable, &published.payload)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(
+        !skipped_on_b,
+        "sender machine must still skip its own frame"
+    );
+
+    let mut wakes_a = state_a.rider_wake_tx.subscribe();
+    let ingested_on_a = ingest_secure_group_wire_frame(&state_a, stable, &published.payload)
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    assert!(
+        ingested_on_a,
+        "peer machine sharing agent keypair must ingest frame"
+    );
+    assert_eq!(drain(&mut wakes_a), 1);
+
+    drain_history(&state_a, "drain-machine-a").await?;
+    let rows_a = group_rows(&state_a, stable)?;
+    assert_eq!(rows_a.len(), 1);
+    let local_hex = hex::encode(state_a.agent.agent_id().as_bytes());
+    assert_eq!(rows_a[0].record.direction, x0x::history::Direction::Inbound);
+    assert_eq!(
+        rows_a[0].record.author_agent.as_deref(),
+        Some(local_hex.as_str())
+    );
+
+    let items_a: Vec<serde_json::Value> = inbox_items(&state_a, &recipient_a)
+        .await?
+        .into_iter()
+        .filter(|item| item["scope"] == format!("group:{stable}"))
+        .collect();
+    assert_eq!(
+        items_a.len(),
+        1,
+        "recipient inbox on machine a: {items_a:?}"
+    );
+    assert_eq!(items_a[0]["addressed_to_me"], true);
+    assert_eq!(items_a[0]["is_self"], false);
+    assert_eq!(
+        items_a[0]["rider_provenance"]["sub_agent_id"],
+        sender_b.sub_hex.as_str()
+    );
+    Ok(())
+}
+
+#[test]
+fn local_published_secure_frame_digests_is_bounded_and_evicts_oldest() {
+    let digest = |n: u64| -> [u8; 32] { *blake3::hash(&n.to_le_bytes()).as_bytes() };
+
+    let mut small = crate::server::state::LocalSecureFrameDigests::with_cap(4);
+    for i in 0..6u64 {
+        small.record(digest(i));
+    }
+    assert_eq!(small.len(), 4);
+    assert!(!small.contains(&digest(0)));
+    assert!(!small.contains(&digest(1)));
+    assert_eq!(small.observe(&digest(0)), None);
+    assert_eq!(small.observe(&digest(1)), None);
+    for i in 2..6u64 {
+        assert!(small.contains(&digest(i)));
+    }
+    assert_eq!(small.observe(&digest(2)), Some(true));
+    assert_eq!(small.observe(&digest(2)), Some(false));
+
+    small.record(digest(3));
+    assert_eq!(small.len(), 4);
+    assert!(small.contains(&digest(2)));
+
+    let mut default_set = crate::server::state::LocalSecureFrameDigests::default();
+    let total = (crate::server::state::LOCAL_PUBLISHED_SECURE_FRAME_CAP + 8) as u64;
+    for i in 0..total {
+        default_set.record(digest(i));
+    }
+    assert_eq!(
+        default_set.len(),
+        crate::server::state::LOCAL_PUBLISHED_SECURE_FRAME_CAP
+    );
+    for i in 0..8u64 {
+        assert!(!default_set.contains(&digest(i)));
+    }
+    for i in 8..total {
+        assert!(default_set.contains(&digest(i)));
+    }
+}
+
 #[tokio::test]
 async fn owner_send_stays_one_row_and_reports_its_msg_id() -> Result<()> {
     let (state, _dir) = daemon().await?;
     let group_id = "c5".repeat(16);
     let stable = "issue-2507-owner";
     install_secure_endpoint_group(&state, &group_id, stable, x0x::mls::SecureGroupPlane::Gss).await;
-    let mut own_topic = state
-        .agent
-        .subscribe(&group_secure_chat_topic(stable))
-        .await?;
-
-    let (status, Json(sent)) = secure_group_send(
-        State(Arc::clone(&state)),
-        Path(group_id.clone()),
-        axum::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
-        Json(SecureSendRequest {
-            body: "hello from the owner".to_string(),
-            mentions: Vec::new(),
-        }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "owner send: {sent:?}");
-
-    let looped_back = tokio::time::timeout(Duration::from_secs(10), own_topic.recv())
-        .await
-        .map_err(|_| anyhow::anyhow!("the daemon's own frame did not loop back"))?
-        .ok_or_else(|| anyhow::anyhow!("group topic subscription closed"))?;
-    let ingested = ingest_secure_group_wire_frame(&state, stable, &looped_back.payload)
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-    assert!(!ingested);
-
-    drain_history(&state, "drain-owner").await?;
-    let rows = group_rows(&state, stable)?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(sent["msg_id"], hex::encode(rows[0].record.msg_id).as_str());
-    Ok(())
+    assert_owner_send_one_row(&state, &group_id, stable).await
 }
 
-/// A frame that names this daemon as its sender without this daemon's
-/// signature is refused like any other forgery. It writes no row and wakes
-/// no reader.
+#[tokio::test]
+async fn owner_send_stays_one_row_and_reports_its_msg_id_treekem() -> Result<()> {
+    let (state, _dir) = daemon().await?;
+    let group_id = "f5".repeat(16);
+    let stable = "issue-2507-owner-treekem";
+    install_treekem_endpoint_group(&state, &group_id, stable).await?;
+    assert_owner_send_one_row(&state, &group_id, stable).await
+}
+
 #[tokio::test]
 async fn forged_frame_naming_this_daemon_is_refused() -> Result<()> {
     let (state, _dir) = daemon().await?;
@@ -350,22 +499,61 @@ async fn forged_frame_naming_this_daemon_is_refused() -> Result<()> {
         .public_key()
         .as_bytes();
     let forger = x0x::identity::AgentKeypair::generate()?;
-    let mut wakes = state.rider_wake_tx.subscribe();
 
-    for (case, sender_pubkey) in [
-        ("another key", forger.public_key().as_bytes()),
-        ("this daemon's key, no valid signature", local_key),
+    let mut topic = state
+        .agent
+        .subscribe(&group_secure_chat_topic(stable))
+        .await?;
+    let (status, Json(sent)) = secure_group_send(
+        State(Arc::clone(&state)),
+        Path(group_id.clone()),
+        axum::Extension(crate::server::rider_auth::ActorContext::Owner { durable: true }),
+        Json(SecureSendRequest {
+            body: "real message".to_string(),
+            mentions: Vec::new(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "real send: {sent:?}");
+    let real_frame_msg = tokio::time::timeout(Duration::from_secs(10), topic.recv())
+        .await
+        .map_err(|_| anyhow::anyhow!("real frame did not loop back"))?
+        .ok_or_else(|| anyhow::anyhow!("topic closed"))?;
+    let real_frame: SecureGroupWireFrame = serde_json::from_slice(&real_frame_msg.payload)?;
+    let _ = ingest_secure_group_wire_frame(&state, stable, &real_frame_msg.payload).await;
+
+    let mut wakes = state.rider_wake_tx.subscribe();
+    let bad_sig = "00".repeat(3309);
+    for (case, ciphertext_b64, nonce_b64, sender_pubkey) in [
+        (
+            "another key",
+            BASE64.encode(b"not a ciphertext"),
+            Some(BASE64.encode([1u8; 12])),
+            forger.public_key().as_bytes(),
+        ),
+        (
+            "this daemon's key, no valid signature",
+            BASE64.encode(b"not a ciphertext"),
+            Some(BASE64.encode([1u8; 12])),
+            local_key,
+        ),
+        (
+            "reused ciphertext from local publish with bad signature",
+            real_frame.ciphertext_b64,
+            real_frame.nonce_b64,
+            local_key,
+        ),
     ] {
         let forged = SecureGroupWireFrame {
             version: 1,
             group_id: stable.to_string(),
-            secret_epoch: 0,
-            ciphertext_b64: BASE64.encode(b"not a ciphertext"),
-            nonce_b64: Some(BASE64.encode([1u8; 12])),
+            secret_epoch: real_frame.secret_epoch,
+            ciphertext_b64,
+            nonce_b64,
             secure_plane: Some("gss".to_string()),
             sender_daemon_id: local_hex.clone(),
             sender_pubkey_b64: BASE64.encode(sender_pubkey),
-            daemon_signature_hex: "00".repeat(3309),
+            daemon_signature_hex: bad_sig.clone(),
         };
         let refused =
             ingest_secure_group_wire_frame(&state, stable, &serde_json::to_vec(&forged)?).await;
@@ -374,6 +562,110 @@ async fn forged_frame_naming_this_daemon_is_refused() -> Result<()> {
 
     assert_eq!(drain(&mut wakes), 0);
     drain_history(&state, "drain-forged").await?;
-    assert!(group_rows(&state, stable)?.is_empty());
+    assert_eq!(group_rows(&state, stable)?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn msg_id_absent_when_history_is_disabled() -> Result<()> {
+    let (state, _dir) = daemon_with(x0x::identity::AgentKeypair::generate()?, false).await?;
+    assert!(state.agent.history().is_none());
+
+    let gss_id = "16".repeat(16);
+    let gss_stable = "issue-2507-nohist-gss";
+    install_secure_endpoint_group(&state, &gss_id, gss_stable, x0x::mls::SecureGroupPlane::Gss)
+        .await;
+
+    let tk_id = "26".repeat(16);
+    let tk_stable = "issue-2507-nohist-treekem";
+    install_treekem_endpoint_group(&state, &tk_id, tk_stable).await?;
+
+    let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+    for gid in [&gss_id, &tk_id] {
+        let (status, Json(enc_body)) = secure_group_encrypt(
+            State(Arc::clone(&state)),
+            Path(gid.clone()),
+            axum::Extension(owner.clone()),
+            Json(SecureEncryptRequest {
+                payload_b64: BASE64.encode(b"hello"),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "encrypt {gid}: {enc_body:?}");
+        assert_eq!(enc_body["ok"], true);
+        assert!(
+            enc_body.get("msg_id").is_none(),
+            "encrypt {gid} must omit msg_id when history is off: {enc_body:?}"
+        );
+
+        let (status, Json(send_body)) = secure_group_send(
+            State(Arc::clone(&state)),
+            Path(gid.clone()),
+            axum::Extension(owner.clone()),
+            Json(SecureSendRequest {
+                body: "hello".to_string(),
+                mentions: Vec::new(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "send {gid}: {send_body:?}");
+        assert_eq!(send_body["ok"], true);
+        assert!(
+            send_body.get("msg_id").is_none(),
+            "send {gid} must omit msg_id when history is off: {send_body:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn secure_encrypt_returns_recorded_msg_id() -> Result<()> {
+    let (state, _dir) = daemon().await?;
+    let gss_id = "36".repeat(16);
+    let gss_stable = "issue-2507-enc-gss";
+    install_secure_endpoint_group(&state, &gss_id, gss_stable, x0x::mls::SecureGroupPlane::Gss)
+        .await;
+
+    let tk_id = "46".repeat(16);
+    let tk_stable = "issue-2507-enc-treekem";
+    install_treekem_endpoint_group(&state, &tk_id, tk_stable).await?;
+
+    let owner = crate::server::rider_auth::ActorContext::Owner { durable: true };
+    for (gid, stable) in [(&gss_id, gss_stable), (&tk_id, tk_stable)] {
+        let (status, Json(body)) = secure_group_encrypt(
+            State(Arc::clone(&state)),
+            Path(gid.clone()),
+            axum::Extension(owner.clone()),
+            Json(SecureEncryptRequest {
+                payload_b64: BASE64.encode(format!("direct encrypt {stable}")),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "encrypt {stable}: {body:?}");
+        let msg_id = body["msg_id"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("encrypt {stable} missing msg_id: {body:?}"))?;
+        assert_eq!(msg_id.len(), 64);
+
+        drain_history(&state, &format!("drain-enc-{stable}")).await?;
+        let rows = group_rows(&state, stable)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(msg_id, hex::encode(rows[0].record.msg_id));
+
+        let (empty_status, Json(empty_body)) = secure_group_encrypt(
+            State(Arc::clone(&state)),
+            Path(gid.clone()),
+            axum::Extension(owner.clone()),
+            Json(SecureEncryptRequest {
+                payload_b64: String::new(),
+            }),
+        )
+        .await;
+        assert_eq!(empty_status, StatusCode::OK);
+        assert!(
+            empty_body.get("msg_id").is_none(),
+            "empty plaintext must omit msg_id: {empty_body:?}"
+        );
+    }
     Ok(())
 }
