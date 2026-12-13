@@ -1806,9 +1806,10 @@ const SAME_OWNER_EVIDENCE_POLL: Duration = Duration::from_millis(50);
 /// A gossip message has no transport-authenticated machine. The pair is the
 /// author and the machine that an authority store names for it
 /// ([`x0x::owner_trust::OwnerTrust::try_authority_machine`]); an author that
-/// no store names is not owner-trusted. `evaluate_pair` then requires a
-/// certificate signed by the local owner, a current enrollment of that
-/// machine and no revocation, and it refuses a `Blocked` contact.
+/// no store names is not owner-trusted. `evaluate_pair_nonblocking` then
+/// requires a certificate signed by the local owner, a current enrollment of
+/// that machine and no revocation, and it refuses a `Blocked` contact. A
+/// revocation resync hold fails closed immediately.
 ///
 /// The supervisor judges each row once. A store that is busy for longer
 /// than `evidence_wait` therefore gives a foreign verdict, not a retry.
@@ -1820,36 +1821,50 @@ async fn author_is_owner_trusted(
     let Ok(author) = crate::server::parse_agent_id_hex(author_agent_hex) else {
         return false;
     };
+    let cache = state.agent.identity_discovery_cache();
+    let revoked = state.agent.revocation_set();
     let deadline = tokio::time::Instant::now() + evidence_wait;
-    let machine = loop {
-        match state
+    loop {
+        if revoked.read().await.revocation_resync_required() {
+            return false;
+        }
+        let machine = match state
             .agent
             .owner_trust()
             .try_authority_machine(&author)
             .await
         {
-            x0x::owner_trust::NonblockingEval::Done(Some(machine)) => break machine,
+            x0x::owner_trust::NonblockingEval::Done(Some(machine)) => Some(machine),
             x0x::owner_trust::NonblockingEval::Done(None) => return false,
-            x0x::owner_trust::NonblockingEval::Busy if tokio::time::Instant::now() < deadline => {
-                tokio::time::sleep(SAME_OWNER_EVIDENCE_POLL).await;
+            x0x::owner_trust::NonblockingEval::Busy => None,
+        };
+        if let Some(machine) = machine {
+            match state
+                .agent
+                .owner_trust()
+                .evaluate_pair_nonblocking(
+                    state.agent.contacts().as_ref(),
+                    cache.as_ref(),
+                    revoked.as_ref(),
+                    &author,
+                    &machine,
+                )
+                .await
+            {
+                x0x::owner_trust::NonblockingEval::Done(pair) => {
+                    return pair.owner_trusted
+                        && !revoked.read().await.revocation_resync_required();
+                }
+                x0x::owner_trust::NonblockingEval::Busy => {}
             }
-            x0x::owner_trust::NonblockingEval::Busy => return false,
         }
-    };
-    let cache = state.agent.identity_discovery_cache();
-    let revoked = state.agent.revocation_set();
-    state
-        .agent
-        .owner_trust()
-        .evaluate_pair(
-            state.agent.contacts().as_ref(),
-            cache.as_ref(),
-            revoked.as_ref(),
-            &author,
-            &machine,
-        )
-        .await
-        .owner_trusted
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(SAME_OWNER_EVIDENCE_POLL.min(deadline.saturating_duration_since(now)))
+            .await;
+    }
 }
 
 #[async_trait::async_trait]

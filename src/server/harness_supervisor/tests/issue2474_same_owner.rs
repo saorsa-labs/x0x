@@ -662,3 +662,134 @@ async fn production_answer_reads_the_evidence_store_when_no_binding_exists() {
     drop(held);
     assert!(waiting.await.unwrap());
 }
+
+#[tokio::test]
+async fn busy_evidence_store_on_pair_eval_returns_false_without_blocking() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let prod = Prod::new().await;
+    let evidence = prod.state.agent.peer_evidence();
+    prod.state
+        .agent
+        .start_peer_evidence(
+            prod.dir.path().join("evidence"),
+            x0x::peer_evidence::EvidenceConfig::default(),
+            Arc::new(|_| Some(true)),
+        )
+        .unwrap();
+    assert!(evidence.wait(0).await);
+    let store = evidence.store().unwrap();
+
+    let own = prod.retained_daemon(&store, &prod.owner, true).await;
+    x0x::dm_inbox::record_authenticated_machine_binding(
+        &prod.state.agent.authenticated_machine_bindings(),
+        own.agent_id,
+        own.machine_id,
+        unix_now_secs(),
+    )
+    .await;
+    assert!(prod.executor.is_same_owner_author(&own.agent_hex).await);
+
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let ticker = tokio::spawn({
+        let ticks = Arc::clone(&ticks);
+        let done = Arc::clone(&done);
+        async move {
+            while !done.load(Ordering::Relaxed) {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+
+    let held = store.hold_state_for_testing();
+    let verdict = tokio::time::timeout(
+        Duration::from_secs(2),
+        author_is_owner_trusted(&prod.state, &own.agent_hex, Duration::from_millis(120)),
+    )
+    .await;
+    done.store(true, Ordering::Relaxed);
+    ticker.await.unwrap();
+    drop(held);
+
+    assert_eq!(verdict, Ok(false));
+    assert!(
+        ticks.load(Ordering::Relaxed) >= 3,
+        "busy evidence store must not block the async runtime"
+    );
+    assert!(prod.executor.is_same_owner_author(&own.agent_hex).await);
+}
+
+#[tokio::test]
+async fn revocation_resync_hold_refuses_same_owner_author() {
+    let prod = Prod::new().await;
+    let evidence = prod.state.agent.peer_evidence();
+    prod.state
+        .agent
+        .start_peer_evidence(
+            prod.dir.path().join("evidence"),
+            x0x::peer_evidence::EvidenceConfig::default(),
+            Arc::new(|_| Some(true)),
+        )
+        .unwrap();
+    assert!(evidence.wait(0).await);
+    let store = evidence.store().unwrap();
+
+    let bound_own = prod.remote_daemon(&prod.owner, true, true).await;
+    let retained_own = prod.retained_daemon(&store, &prod.owner, true).await;
+    assert!(
+        prod.executor
+            .is_same_owner_author(&bound_own.agent_hex)
+            .await
+    );
+    assert!(
+        prod.executor
+            .is_same_owner_author(&retained_own.agent_hex)
+            .await
+    );
+
+    *prod.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(x0x::revocation::REVOCATION_CARRIER_V1);
+    assert!(prod
+        .state
+        .agent
+        .revocation_set()
+        .read()
+        .await
+        .revocation_resync_required());
+
+    assert!(
+        !prod
+            .executor
+            .is_same_owner_author(&bound_own.agent_hex)
+            .await
+    );
+    assert!(
+        !prod
+            .executor
+            .is_same_owner_author(&retained_own.agent_hex)
+            .await
+    );
+
+    let held = store.hold_state_for_testing();
+    let verdict = tokio::time::timeout(
+        Duration::from_millis(250),
+        author_is_owner_trusted(&prod.state, &retained_own.agent_hex, Duration::from_secs(5)),
+    )
+    .await;
+    drop(held);
+    assert_eq!(verdict, Ok(false));
+
+    *prod.state.agent.revocation_set().write().await = x0x::revocation::RevocationSet::new();
+    assert!(
+        prod.executor
+            .is_same_owner_author(&bound_own.agent_hex)
+            .await
+    );
+    assert!(
+        prod.executor
+            .is_same_owner_author(&retained_own.agent_hex)
+            .await
+    );
+}
