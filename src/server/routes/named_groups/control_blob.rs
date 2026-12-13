@@ -2440,6 +2440,7 @@ mod tests {
                     listener_token: None,
                     held_pending_notice: None,
                     artifact_failure: None,
+                    local_wait: LocalWaitState::new(),
                 },
             );
         record_expected_join_result_inviter(&state, key.clone(), source.clone());
