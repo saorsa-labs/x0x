@@ -17850,4 +17850,287 @@ mod tests {
         replica_a.stop().await.expect("stop a");
         replica_b.stop().await.expect("stop b");
     }
+
+    async fn spawn_delayed_partition_bridge(
+        src: Arc<PubSubManager>,
+        dst: Arc<PubSubManager>,
+        topics: &[String],
+        partitioned: Arc<std::sync::atomic::AtomicBool>,
+        link_delay: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(topics.len());
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for topic in topics {
+            let mut sub = src.subscribe(topic.clone()).await;
+            let dst = Arc::clone(&dst);
+            let partitioned = Arc::clone(&partitioned);
+            let cancel = cancel.clone();
+            let seq = Arc::clone(&seq);
+            let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        msg = sub.recv() => msg,
+                    };
+                    let Some(msg) = msg else {
+                        return;
+                    };
+                    if msg.raw_envelope.is_none() || partitioned.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (Some(sender), Some(pk)) = (msg.sender, msg.sender_public_key) else {
+                        continue;
+                    };
+                    if !link_delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            () = tokio::time::sleep(link_delay) => {},
+                        }
+                        if partitioned.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                    }
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    let mut msg_id = [0u8; 32];
+                    msg_id[..8].copy_from_slice(&n.to_le_bytes());
+                    let _ = dst
+                        .deliver_terminal_local(topic_id, sender, pk, msg.payload, msg_id)
+                        .await;
+                }
+            }));
+        }
+        handles
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_post_heal_quiet_tail_has_no_repair_loop_and_bounded_serves() {
+        const N: usize = 6;
+        let kps: Vec<AgentKeypair> = (0..N)
+            .map(|_| AgentKeypair::generate().expect("kp"))
+            .collect();
+        let ids: Vec<AgentId> = kps.iter().map(AgentKeypair::agent_id).collect();
+        let (group_info, contexts, group_id) = encrypted_group(&ids);
+        let group_hex = hex::encode(group_info.stable_group_id().as_bytes());
+        let id = store_id(241);
+        let store_hex = hex::encode(id.as_bytes());
+        let topic = format!("x0x/group/{group_hex}/kv/{store_hex}");
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+
+        let mut pubsubs = Vec::with_capacity(N);
+        for kp in &kps {
+            let ps = Arc::new(
+                PubSubManager::new(
+                    make_node().await,
+                    Arc::new(crate::gossip::SigningContext::from_keypair(kp)),
+                )
+                .expect("pubsub"),
+            );
+            pubsubs.push(ps);
+        }
+
+        let always_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut bridge_handles = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                if i == j {
+                    continue;
+                }
+                let same_side = (i < 3 && j < 3) || (i >= 3 && j >= 3);
+                let gate = if same_side {
+                    Arc::clone(&always_open)
+                } else {
+                    Arc::clone(&partitioned)
+                };
+                bridge_handles.extend(
+                    spawn_delayed_partition_bridge(
+                        Arc::clone(&pubsubs[i]),
+                        Arc::clone(&pubsubs[j]),
+                        &topics,
+                        gate,
+                        Duration::from_millis(5),
+                        bridge_cancel.clone(),
+                    )
+                    .await,
+                );
+            }
+        }
+
+        let mut syncs = Vec::with_capacity(N);
+        for i in 0..N {
+            let sync = make_encrypted_sync(
+                &topic,
+                Arc::clone(&pubsubs[i]),
+                241,
+                ids[0],
+                ids[i],
+                &kps[i],
+                Arc::clone(&contexts[i]),
+                group_id.clone(),
+                peer((i + 1) as u8),
+            )
+            .await;
+            syncs.push(sync);
+        }
+
+        {
+            let mut s = syncs[0].write().await;
+            s.put(
+                "init".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        }
+        for sync in &syncs {
+            sync.start().await.expect("start");
+        }
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let mut all_have = true;
+                for sync in &syncs {
+                    if sync.read().await.get("init").is_none() {
+                        all_have = false;
+                        break;
+                    }
+                }
+                if all_have {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial 6-node convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        // Partition West (0..3) from East (3..6) and write on both sides.
+        partitioned.store(true, Ordering::Relaxed);
+        put_and_publish(&syncs[0], peer(1), "west-key", b"west-val".to_vec(), 2).await;
+        put_and_publish(&syncs[3], peer(4), "east-key", b"east-val".to_vec(), 2).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (idx, sync) in syncs.iter().enumerate() {
+            let s = sync.read().await;
+            if idx < 3 {
+                assert!(s.get("west-key").is_some(), "west node {idx} has west-key");
+                assert!(s.get("east-key").is_none(), "west node {idx} partitioned from east");
+            } else {
+                assert!(s.get("east-key").is_some(), "east node {idx} has east-key");
+                assert!(s.get("west-key").is_none(), "east node {idx} partitioned from west");
+            }
+        }
+
+        // Heal partition and wait for convergence + parking.
+        partitioned.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let mut converged = true;
+                for sync in &syncs {
+                    let s = sync.read().await;
+                    if s.get("west-key").is_none() || s.get("east-key").is_none() {
+                        converged = false;
+                        break;
+                    }
+                }
+                if converged {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("post-heal convergence");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        let snapshot_sum = |syncs: &[KvStoreSync]| -> (u64, u64, u64) {
+            syncs.iter().fold((0, 0, 0), |(req, ans, pruned), s| {
+                let snap = s.state_sync_snapshot();
+                (
+                    req + snap.requests_sent,
+                    ans + snap.requests_answered,
+                    pruned + snap.incomplete_retained_images_pruned,
+                )
+            })
+        };
+
+        let (start_req, start_ans, start_pruned) = snapshot_sum(&syncs);
+
+        // Quiet tail past 3x INFLIGHT_TTL (390s) with no writes.
+        for _ in 0..3 {
+            for sync in &syncs {
+                sync.expire_pending_retained_images_for_test();
+            }
+            tokio::time::sleep(Duration::from_secs(130)).await;
+        }
+
+        let (end_req, end_ans, end_pruned) = snapshot_sum(&syncs);
+        let quiet_requests_sent = end_req - start_req;
+        let quiet_requests_answered = end_ans - start_ans;
+        let quiet_prunes = end_pruned - start_pruned;
+
+        // Also send one fresh StateRequest from a probe peer to verify bounded serves.
+        let before_probe_ans = end_ans;
+        let probe_signing = Arc::new(AuthorSigning::from_keypair(&kps[0]).expect("probe signing"));
+        let probe_ctx = contexts[0].clone() as SharedKvSecureContext;
+        let probe_req = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let probe_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &probe_ctx,
+                None,
+                &probe_signing,
+                &id,
+                peer(99),
+                &probe_req,
+            )
+            .await
+            .expect("seal probe request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let sender_pk = kps[0].public_key().as_bytes().to_vec();
+        for (idx, ps) in pubsubs.iter().enumerate() {
+            let mut msg_id = [0xEEu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, ids[0], sender_pk.clone(), probe_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (_, after_probe_ans, _) = snapshot_sum(&syncs);
+        let probe_answers = after_probe_ans - before_probe_ans;
+
+        assert_eq!(
+            quiet_prunes, 0,
+            "quiet tail must not prune incomplete retained images (quiet_prunes={quiet_prunes}, quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_sent, 0,
+            "quiet tail must send 0 StateRequests after convergence (quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_answered, 0,
+            "quiet tail must serve 0 images after convergence (quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert!(
+            probe_answers <= 2,
+            "a single StateRequest must be answered by at most 2 holders (got {probe_answers} of {N})"
+        );
+
+        bridge_cancel.cancel();
+        for h in bridge_handles {
+            let _ = h.await;
+        }
+        for sync in &syncs {
+            sync.stop().await.expect("stop");
+        }
+    }
 }
