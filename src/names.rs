@@ -2170,7 +2170,10 @@ impl crate::Agent {
         if owner_label == LOCAL_OWNER_LABEL {
             names.usable()?;
             return self.user_id().ok_or_else(|| {
-                NameError::UnknownName("me: this install has no owner (x0x user-id create)".into())
+                NameError::UnknownName(
+                    "me: this install has no owner (x0x user-id create, then restart the daemon)"
+                        .into(),
+                )
             });
         }
         names

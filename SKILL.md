@@ -150,10 +150,9 @@ x0x --api 127.0.0.1:12701 health                         # explicit address (hos
 X0X_API_TOKEN=<token> x0x --api 10.0.0.5:12700 health    # token for a daemon whose api-token file is not local
 ```
 
-`X0X_API_TOKEN` always wins over the data-dir token file; `--api` only
-replaces the address, so pair it with `X0X_API_TOKEN` when the target's
-token is not in your local data dir. Both flags are global (accepted before
-or after the subcommand).
+`X0X_API_TOKEN` always wins over the data-dir token file; `--api` never reads
+the local `api-token` file, so pair it with `X0X_API_TOKEN` for authenticated
+requests. Both flags are global (accepted before or after the subcommand).
 
 ### 1.3 Find your token and verify
 
