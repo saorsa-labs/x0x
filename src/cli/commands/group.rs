@@ -465,12 +465,33 @@ pub async fn cancel_request(client: &DaemonClient, group_id: &str, request_id: &
 
 // ── Discovery ───────────────────────────────────────────────────────────
 
-/// `x0x group discover` — GET /groups/discover?q=...
-pub async fn discover(client: &DaemonClient, query: Option<&str>) -> Result<()> {
+/// `x0x group discover` — GET /groups/discover?q=...&tag=...&limit=...&after=...
+pub async fn discover(
+    client: &DaemonClient,
+    query: Option<&str>,
+    tags: &[String],
+    limit: Option<usize>,
+    after: Option<&str>,
+) -> Result<()> {
     client.ensure_running().await?;
-    let resp = match query {
-        Some(q) if !q.is_empty() => client.get_query("/groups/discover", &[("q", q)]).await?,
-        _ => client.get("/groups/discover").await?,
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        params.push(("q", q.to_string()));
+    }
+    for tag in tags {
+        params.push(("tag", tag.clone()));
+    }
+    if let Some(limit) = limit {
+        params.push(("limit", limit.to_string()));
+    }
+    if let Some(after) = after {
+        params.push(("after", after.to_string()));
+    }
+    let resp = if params.is_empty() {
+        client.get("/groups/discover").await?
+    } else {
+        let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        client.get_query("/groups/discover", &refs).await?
     };
     print_value(client.format(), &resp);
     Ok(())
@@ -1146,7 +1167,7 @@ mod tests {
         let mock_resp = serde_json::json!([{"id": "group-1"}]);
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = discover(&client, Some("test")).await;
+        let result = discover(&client, Some("test"), &[], None, None).await;
         assert!(result.is_ok(), "discover should succeed: {:?}", result);
     }
 

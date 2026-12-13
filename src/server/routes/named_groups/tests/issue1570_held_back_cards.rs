@@ -19,8 +19,6 @@
 
 use super::*;
 
-use std::collections::HashMap;
-
 use axum::extract::{Path, Query, State};
 use axum::response::IntoResponse;
 use x0x::groups::recovery as s3;
@@ -29,7 +27,7 @@ use x0x::groups::recovery as s3;
 async fn discover_body(
     state: &std::sync::Arc<crate::server::AppState>,
 ) -> anyhow::Result<(axum::http::StatusCode, serde_json::Value)> {
-    let resp = discover_groups(State(state.clone()), Query(HashMap::new()))
+    let resp = discover_groups(State(state.clone()), Query(Vec::new()))
         .await
         .into_response();
     let status = resp.status();
