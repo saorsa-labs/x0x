@@ -38,7 +38,7 @@ struct Cli {
     instance: Option<String>,
 
     /// Daemon API address override, `host:port` or a full URL (default: auto-detect).
-    /// Pair with `X0X_API_TOKEN` when the target daemon's token is not in the local data dir.
+    /// Never reads the local `api-token` file; set `X0X_API_TOKEN` for authenticated requests.
     #[arg(long, global = true, alias = "api-url")]
     api: Option<String>,
 
