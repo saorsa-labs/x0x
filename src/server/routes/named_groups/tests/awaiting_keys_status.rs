@@ -11,11 +11,15 @@ use axum::routing::get;
 use std::collections::BTreeSet;
 use tower::ServiceExt as _;
 
-/// The `GET /groups/:id` body keys of 0.62.1, before `keys_state`.
-const DETAIL_KEYS_0621: [&str; 28] = [
+/// The `GET /groups/:id` body keys of 0.64 (#2411 state fields + `keys_state`).
+const DETAIL_KEYS_0621: [&str; 32] = [
     "ok",
     "group_id",
+    "stable_group_id",
     "membership_state",
+    "state_revision",
+    "state_hash",
+    "prev_state_hash",
     "revocation_evictions",
     "revocation_eviction_store",
     "admin_availability",
@@ -43,8 +47,13 @@ const DETAIL_KEYS_0621: [&str; 28] = [
     "warnings",
 ];
 
-/// The 200 `GET /groups/:id/join-status` body keys of 0.62.1.
-const JOIN_STATUS_KEYS_0621: [&str; 3] = ["join_state", "pending_cause", "last_join_outcome"];
+/// The 200 `GET /groups/:id/join-status` body keys of 0.64 (#2411 `membership_state`).
+const JOIN_STATUS_KEYS_0621: [&str; 4] = [
+    "join_state",
+    "membership_state",
+    "pending_cause",
+    "last_join_outcome",
+];
 
 fn status_app(state: &Arc<AppState>) -> axum::Router {
     axum::Router::new()
@@ -122,6 +131,14 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
     let members = format!("{detail}/members");
     let join_status = format!("{detail}/join-status");
 
+    let expected_state_hash = state
+        .named_groups
+        .read()
+        .await
+        .get(group_id)
+        .expect("seated group")
+        .state_hash
+        .clone();
     let (status, body) = read(&app, &detail, &session).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
@@ -129,8 +146,12 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
         serde_json::json!({
             "ok": true,
             "group_id": group_id,
+            "stable_group_id": group_id,
             "membership_state": "awaiting_keys",
             "keys_state": "awaiting_keys",
+            "state_revision": 0,
+            "state_hash": expected_state_hash,
+            "prev_state_hash": serde_json::Value::Null,
         }),
         "a session bearer gets the status view only"
     );
@@ -159,6 +180,7 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
     let (status, body) = read(&app, &join_status, &session).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["join_state"], "awaiting_keys");
+    assert_eq!(body["membership_state"], "awaiting_keys");
     assert_eq!(body["keys_state"], "awaiting_keys");
     assert_eq!(keys_of(&body), expected_keys(&JOIN_STATUS_KEYS_0621));
 
@@ -173,6 +195,7 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
     let (status, body) = read(&app, &join_status, &session).await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["join_state"], "idle");
+    assert_eq!(body["membership_state"], "active");
     assert_eq!(body["keys_state"], "ready");
     Ok(())
 }
@@ -247,6 +270,7 @@ async fn pending_stub_status_body_adds_only_keys_state() -> Result<()> {
         group_id.to_string(),
     );
     info.secure_plane = x0x::mls::SecureGroupPlane::TreeKem;
+    let expected_state_hash = info.state_hash.clone();
     state
         .named_groups
         .write()
@@ -266,12 +290,17 @@ async fn pending_stub_status_body_adds_only_keys_state() -> Result<()> {
         serde_json::json!({
             "ok": true,
             "group_id": group_id,
+            "stable_group_id": group_id,
             "membership_state": "pending_authority_commit",
             "keys_state": "awaiting_keys",
+            "state_revision": 0,
+            "state_hash": expected_state_hash,
+            "prev_state_hash": serde_json::Value::Null,
         })
     );
     let (_, body) = read(&app, &format!("/groups/{group_id}/join-status"), &session).await?;
     assert_eq!(body["join_state"], "pending_authority_commit");
+    assert_eq!(body["membership_state"], "pending_authority_commit");
     Ok(())
 }
 

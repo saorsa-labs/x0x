@@ -1172,6 +1172,8 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
         "/announce",
         &["human_consent", "include_user_identity", "withdraw_consent"],
     ),
+    // Query<Vec<(String, String)>> parsed manually for duplicate_param and repeatable tag (#2411)
+    ("GET", "/groups/discover", &["after", "limit", "q", "tag"]),
     // parse_optional_json over raw Bytes (create_group_invite)
     ("POST", "/groups/:id/invite", &["expiry_secs"]),
     // parse_optional_json over raw Bytes (open_join_named_group)
