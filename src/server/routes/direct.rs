@@ -711,10 +711,7 @@ pub(in crate::server) async fn direct_send(
     >,
     Json(req): Json<DirectSendRequest>,
 ) -> impl IntoResponse {
-    if !matches!(
-        actor,
-        crate::server::rider_auth::ActorContext::Owner { .. }
-    ) {
+    if !matches!(actor, crate::server::rider_auth::ActorContext::Owner { .. }) {
         return forbidden("direct send requires an owner token");
     }
 

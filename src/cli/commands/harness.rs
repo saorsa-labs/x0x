@@ -1338,33 +1338,32 @@ pub fn format_inbox_output_for_event(
         lines.push(format!("[x0x-harness] Unread messages for {label}:"));
     }
     for it in &visible {
-        let (sender_name, trust_tag) = if let Some(owner_uid) =
-            it["owner_provenance"]["owner_user_id"].as_str()
-        {
-            let short_owner = &owner_uid[..owner_uid.len().min(8)];
-            let name = format!("owner ({short_owner})");
-            let tag = if it["same_owner"].as_bool() == Some(true) {
-                "owner"
+        let (sender_name, trust_tag) =
+            if let Some(owner_uid) = it["owner_provenance"]["owner_user_id"].as_str() {
+                let short_owner = &owner_uid[..owner_uid.len().min(8)];
+                let name = format!("owner ({short_owner})");
+                let tag = if it["same_owner"].as_bool() == Some(true) {
+                    "owner"
+                } else {
+                    "FOREIGN/UNTRUSTED"
+                };
+                (name, tag)
             } else {
-                "FOREIGN/UNTRUSTED"
+                let sender_sub = it["rider_provenance"]["sub_agent_id"]
+                    .as_str()
+                    .unwrap_or("unknown");
+                let name = peers
+                    .get(sender_sub)
+                    .map(String::as_str)
+                    .unwrap_or(sender_sub)
+                    .to_string();
+                let tag = if it["same_owner"].as_bool() == Some(true) {
+                    "same-owner-agent"
+                } else {
+                    "FOREIGN/UNTRUSTED"
+                };
+                (name, tag)
             };
-            (name, tag)
-        } else {
-            let sender_sub = it["rider_provenance"]["sub_agent_id"]
-                .as_str()
-                .unwrap_or("unknown");
-            let name = peers
-                .get(sender_sub)
-                .map(String::as_str)
-                .unwrap_or(sender_sub)
-                .to_string();
-            let tag = if it["same_owner"].as_bool() == Some(true) {
-                "same-owner-agent"
-            } else {
-                "FOREIGN/UNTRUSTED"
-            };
-            (name, tag)
-        };
         let body = it["body_b64"]
             .as_str()
             .and_then(|b| BASE64.decode(b).ok())

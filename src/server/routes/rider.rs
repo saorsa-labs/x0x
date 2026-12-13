@@ -389,13 +389,15 @@ async fn filter_visible_rows_for_rider(
                 }
                 Some(VerifiedRiderInboxDm::Owner(owner)) => {
                     let sender_revoked = revocations.iter().any(|rec| {
-                        rec.subject_kind() == "agent"
-                            && rec.subject_hex() == owner.daemon_agent_id
+                        rec.subject_kind() == "agent" && rec.subject_hex() == owner.daemon_agent_id
                     });
                     if sender_revoked {
                         continue;
                     }
-                    if owner.daemon_agent_id.eq_ignore_ascii_case(&local_daemon_hex) {
+                    if owner
+                        .daemon_agent_id
+                        .eq_ignore_ascii_case(&local_daemon_hex)
+                    {
                         let local_agent = state.agent.agent_id();
                         let local_machine = state.agent.machine_id();
                         let r = revocation_set.read().await;
@@ -869,7 +871,10 @@ async fn match_visible_msg_ids_for_rider(
                     if sender_revoked {
                         continue;
                     }
-                    if owner.daemon_agent_id.eq_ignore_ascii_case(&local_daemon_hex) {
+                    if owner
+                        .daemon_agent_id
+                        .eq_ignore_ascii_case(&local_daemon_hex)
+                    {
                         let local_agent = state.agent.agent_id();
                         let local_machine = state.agent.machine_id();
                         let r = revocation_set.read().await;
@@ -2489,9 +2494,10 @@ mod tests {
                 .build()
                 .await?,
         );
-        let state =
-            crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(data_dir, agent)
-                .await?;
+        let state = crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(
+            data_dir, agent,
+        )
+        .await?;
         Ok((state, dir))
     }
 
@@ -2635,7 +2641,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "direct_send body: {send_body}");
 
         let woken = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
-        assert!(woken.is_ok(), "loopback owner->rider DM must signal rider_wake_tx");
+        assert!(
+            woken.is_ok(),
+            "loopback owner->rider DM must signal rider_wake_tx"
+        );
 
         // An outbound DM to a different remote daemon must never appear in the local rider inbox.
         let remote_daemon_kp = x0x::identity::AgentKeypair::generate().unwrap();
@@ -2680,7 +2689,10 @@ mod tests {
         assert_eq!(item["body_b64"], BASE64.encode(b"hello own rider"));
         assert!(item["rider_provenance"].is_null(), "{item}");
         assert_eq!(item["owner_provenance"]["owner_user_id"], owner_hex);
-        assert_eq!(item["owner_provenance"]["daemon_agent_id"], local_daemon_hex);
+        assert_eq!(
+            item["owner_provenance"]["daemon_agent_id"],
+            local_daemon_hex
+        );
         assert_eq!(item["owner_provenance"]["verified_at_ingest"], true);
         assert_eq!(item["addressed_to_me"], true);
         assert_eq!(item["is_self"], false);
@@ -3035,7 +3047,8 @@ mod tests {
         let rider_with_dm =
             issue_rider_token_for_test(&state, &sub_with_dm, &["inbox:read", "dm:read"]).await;
 
-        let p1 = build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_no_dm, b"secret");
+        let p1 =
+            build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_no_dm, b"secret");
         let p2 =
             build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_with_dm, b"visible");
         insert_dm_history_row(
@@ -3252,7 +3265,10 @@ mod tests {
         .into_response();
         let (status_old, body_old) = read_json_response(resp_old).await;
         assert_eq!(status_old, StatusCode::CONFLICT, "{body_old}");
-        assert_eq!(body_old["error"], "recipient_upgrade_required", "{body_old}");
+        assert_eq!(
+            body_old["error"], "recipient_upgrade_required",
+            "{body_old}"
+        );
         assert!(
             body_old["detail"]
                 .as_str()
