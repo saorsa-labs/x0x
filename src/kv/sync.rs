@@ -771,6 +771,15 @@ async fn publish_retained_image_repair(repair: &RetainedPruneRepair<'_>) -> Repa
     }
 }
 
+/// Random pre-serve hold-off ceiling (microseconds) so one holder answers a
+/// `StateRequest` and peer holders cancel on its `StateServedV2`.
+const STATE_SERVE_HOLDOFF_MAX_MICROS: u64 = 2_000_000;
+
+fn state_serve_holdoff() -> std::time::Duration {
+    let micros = (rand::random::<f64>() * STATE_SERVE_HOLDOFF_MAX_MICROS as f64) as u64;
+    std::time::Duration::from_micros(micros.min(STATE_SERVE_HOLDOFF_MAX_MICROS))
+}
+
 /// Sleep duration for a scheduled delay with ±20% jitter, so a fleet of
 /// replicas restarted together does not phase-lock its request (and thus
 /// full-state response) schedule. Mirrors the reconnect-backoff jitter in
@@ -1887,6 +1896,8 @@ pub struct KvStoreSync {
     /// Fired when a retained-image repair publish future starts.
     #[cfg(test)]
     retained_repair_started: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    state_serve_holdoff_override: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
 }
 
 #[cfg(test)]
@@ -2087,6 +2098,8 @@ impl KvStoreSync {
             fail_retained_repair_publishes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             retained_repair_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            state_serve_holdoff_override: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -2378,6 +2391,95 @@ impl KvStoreSync {
                 KvSyncMessage::StateRequest { .. } => ControlOpenFailure::UnauthorizedRequest,
                 _ => ControlOpenFailure::UnauthorizedControl,
             })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_state_served_markers(
+        markers: Vec<KvSyncMessage>,
+        has_payload: bool,
+        is_encrypted: bool,
+        local_peer_id: PeerId,
+        store_id: &KvStoreId,
+        sync_topic: &str,
+        pubsub: &PubSubManager,
+        counters: &StateSyncCounters,
+        gate: Option<&GssPublicationGate>,
+        treekem: Option<&SharedTreeKemKvProtector>,
+        secure: Option<&SharedKvSecureContext>,
+        refresh: Option<&SecureRefreshFn>,
+        signing: Option<&Arc<AuthorSigning>>,
+    ) {
+        for marker in markers {
+            let _publication_guard = if is_encrypted {
+                match gate {
+                    Some(gate) => Some(gate.read().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let publication_deadline = gss_deadline(_publication_guard.is_some());
+            let serialized = if let (Some(protector), Some(signing)) = (treekem, signing) {
+                Self::seal_treekem_control(protector, signing, store_id, local_peer_id, &marker)
+                    .await
+                    .ok_or_else(|| "TreeKEM control seal failed".to_string())
+            } else if let (Some(ctx), Some(signing)) = (secure, signing) {
+                if is_encrypted {
+                    within_gss_deadline(
+                        Self::seal_control_message(
+                            ctx,
+                            refresh,
+                            signing,
+                            store_id,
+                            local_peer_id,
+                            &marker,
+                        ),
+                        publication_deadline,
+                    )
+                    .await
+                    .flatten()
+                } else {
+                    Self::sign_public_control_message(
+                        ctx,
+                        refresh,
+                        signing,
+                        store_id,
+                        local_peer_id,
+                        &marker,
+                    )
+                    .await
+                }
+                .ok_or_else(|| "seal failed".to_string())
+            } else {
+                bincode::serialize(&marker).map_err(|e| e.to_string())
+            };
+            match serialized {
+                Ok(serialized) => {
+                    if let Err(e) = publish_with_gss_deadline(
+                        pubsub,
+                        sync_topic.to_string(),
+                        bytes::Bytes::from(serialized),
+                        publication_deadline,
+                    )
+                    .await
+                    {
+                        if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                            counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::warn!("KvStore state-served marker publish failed: {e}");
+                    } else if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. })
+                    {
+                        counters.requests_answered.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                        counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::warn!("KvStore state-served marker serialize failed: {e}");
+                }
+            }
         }
     }
 
@@ -4065,6 +4167,8 @@ impl KvStoreSync {
         let responder_store_id = { *self.store.read().await.id() };
         #[cfg(test)]
         let responder_loop_exits = Arc::clone(&self.loop_exits);
+        #[cfg(test)]
+        let responder_holdoff_override = Arc::clone(&self.state_serve_holdoff_override);
         // #765 r4: the loop-exit tracker wraps the WHOLE loop future, so
         // termination is recorded only after this future — and every
         // capture it holds, including the persist context — is destroyed
@@ -4075,18 +4179,262 @@ impl KvStoreSync {
             // are requesting — the response is a broadcast, so it serves
             // them all.
             let mut last_full_response: Option<tokio::time::Instant> = None;
+            let mut pending_serve: Option<tokio::time::Instant> = None;
             // Beacon-wake damping (#1117): a lasting difference that this
             // replica's repair cannot close (pruning off, or a checkpointed
             // store where the prune-adopt never runs) must not re-arm the
             // request tail forever.
             let mut beacon_wakes = BeaconWakeGate::default();
             loop {
-                let msg = tokio::select! {
+                enum ResponderEvent {
+                    Message(Option<crate::gossip::PubSubMessage>),
+                    ServeDue,
+                }
+                let serve_deadline = pending_serve;
+                let serve_wait = async move {
+                    match serve_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(serve_wait);
+                let event = tokio::select! {
                     // Cancel-first (#757), as in the listener above.
                     biased;
                     // cancel_sync tears down every loop (round-4 review).
                     () = responder_cancel.cancelled() => return,
-                    msg = sync_sub.recv() => msg,
+                    msg = sync_sub.recv() => ResponderEvent::Message(msg),
+                    () = &mut serve_wait, if serve_deadline.is_some() => ResponderEvent::ServeDue,
+                };
+                let msg = match event {
+                    ResponderEvent::Message(msg) => msg,
+                    ResponderEvent::ServeDue => {
+                        pending_serve = None;
+                        let cooled_down = last_full_response.is_some_and(|t| {
+                            t.elapsed()
+                                < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
+                        });
+                        let (
+                            full,
+                            retained,
+                            is_empty,
+                            is_owner,
+                            checkpoint_seq,
+                            has_payload,
+                            no_retained,
+                            served,
+                        ) = {
+                            let s = responder_store.read().await;
+                            let is_owner =
+                                local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
+                            let cp =
+                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
+                            let has_payload = if responder_uses_retained {
+                                s.has_retained_group_history()
+                            } else {
+                                !s.is_empty() || s.latest_checkpoint.is_some()
+                            };
+                            let no_retained = responder_uses_retained
+                                && !has_payload
+                                && (!s.is_empty() || s.latest_checkpoint.is_some());
+                            let full = if has_payload && !cooled_down && !responder_uses_retained {
+                                match s.full_delta() {
+                                    Ok(delta) => Some(delta),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let retained = if has_payload && !cooled_down && responder_uses_retained
+                            {
+                                match serialize_retained_group_image(&s) {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(error) => {
+                                        if matches!(error, KvError::StoreFull { .. }) {
+                                            responder_counters.note_refused_store_full_serve();
+                                        }
+                                        tracing::warn!(%error, "cannot serve complete group history");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
+                            (
+                                full,
+                                retained,
+                                s.is_empty(),
+                                is_owner,
+                                cp,
+                                has_payload,
+                                no_retained,
+                                served,
+                            )
+                        };
+                        if cooled_down && has_payload {
+                            responder_counters
+                                .rejected_cooldown
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if no_retained {
+                            responder_counters
+                                .rejected_no_retained
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut markers: Vec<KvSyncMessage> = Vec::new();
+                        if let Some(retained) = retained {
+                            let Some(signing) = responder_signing.as_ref() else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let published = Self::publish_retained_history_frames(
+                                RetainedHistoryPublish {
+                                    gate: responder_gss_publication_gate.as_ref(),
+                                    seal: GroupHistorySeal {
+                                        store: &responder_store,
+                                        treekem: responder_treekem.as_ref(),
+                                        secure: responder_secure.as_ref(),
+                                        refresh: responder_refresh.as_ref(),
+                                        signing,
+                                        encrypted: responder_is_encrypted,
+                                        local_peer_id,
+                                    },
+                                    pubsub: responder_pubsub.as_ref(),
+                                    topic: &responder_topic,
+                                    counters: Some(&responder_counters),
+                                    #[cfg(test)]
+                                    test_state: None,
+                                },
+                                &retained,
+                            )
+                            .await;
+                            if published.is_ok() {
+                                responder_counters
+                                    .requests_answered
+                                    .fetch_add(1, Ordering::Relaxed);
+                                last_full_response = Some(tokio::time::Instant::now());
+                                markers.push(KvSyncMessage::StateServedV2 {
+                                    responder: local_peer_id,
+                                    digest: served.0,
+                                    entry_count: served.1,
+                                });
+                            } else if let Err(error) = published {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(%error, "cannot publish complete group history");
+                            }
+                        } else if let Some(full) = full {
+                            let _publication_guard = if responder_is_encrypted {
+                                match responder_gss_publication_gate.as_ref() {
+                                    Some(gate) => Some(gate.read().await),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let publication_deadline = gss_deadline(_publication_guard.is_some());
+                            let serialized = if let (Some(ctx), Some(signing)) =
+                                (responder_secure.as_ref(), responder_signing.as_ref())
+                            {
+                                within_gss_deadline(
+                                    Self::seal_publication(
+                                        &responder_store,
+                                        ctx,
+                                        responder_refresh.as_ref(),
+                                        signing,
+                                        KvMutationKind::FullState,
+                                        local_peer_id,
+                                        &full,
+                                    ),
+                                    publication_deadline,
+                                )
+                                .await
+                                .map(|result| result.map_err(|e| e.to_string()))
+                                .unwrap_or_else(|| {
+                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
+                                })
+                            } else {
+                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
+                            };
+                            if let Ok(serialized) = serialized {
+                                if let Err(e) = publish_with_gss_deadline(
+                                    responder_pubsub.as_ref(),
+                                    responder_topic.clone(),
+                                    bytes::Bytes::from(serialized),
+                                    publication_deadline,
+                                )
+                                .await
+                                {
+                                    responder_counters
+                                        .rejected_other
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!("KvStore state-response publish failed: {e}");
+                                } else {
+                                    responder_counters
+                                        .requests_answered
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    last_full_response = Some(tokio::time::Instant::now());
+                                    markers.push(KvSyncMessage::StateServed {
+                                        responder: local_peer_id,
+                                        empty: is_empty,
+                                        checkpoint_seq,
+                                    });
+                                    markers.push(KvSyncMessage::StateServedV2 {
+                                        responder: local_peer_id,
+                                        digest: served.0,
+                                        entry_count: served.1,
+                                    });
+                                }
+                            } else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if has_payload {
+                            responder_counters
+                                .rejected_other
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            markers.push(KvSyncMessage::StateServedV2 {
+                                responder: local_peer_id,
+                                digest: served.0,
+                                entry_count: 0,
+                            });
+                            if is_owner {
+                                markers.push(KvSyncMessage::StateServed {
+                                    responder: local_peer_id,
+                                    empty: true,
+                                    checkpoint_seq: None,
+                                });
+                            }
+                        }
+                        Self::publish_state_served_markers(
+                            markers,
+                            has_payload,
+                            responder_is_encrypted,
+                            local_peer_id,
+                            &responder_store_id,
+                            &sync_topic,
+                            responder_pubsub.as_ref(),
+                            responder_counters.as_ref(),
+                            responder_gss_publication_gate.as_ref(),
+                            responder_treekem.as_ref(),
+                            responder_secure.as_ref(),
+                            responder_refresh.as_ref(),
+                            responder_signing.as_ref(),
+                        )
+                        .await;
+                        continue;
+                    }
                 };
                 let Some(msg) = msg else {
                     // The side-topic subscription is gone: this sync can no
@@ -4260,49 +4608,14 @@ impl KvStoreSync {
                                 }
                             }
                         }
-                        // Cooldown gates the full-state broadcast. The
-                        // StateServed marker is published ONLY alongside an
-                        // actual full-delta publish (or for an owner's
-                        // checkpoint-less empty store, which has no payload
-                        // at all): a marker must witness a real broadcast —
-                        // a marker for a cooldown-suppressed response could
-                        // convince a requester that never received the state
-                        // to stop asking (round-3 review). Checked BEFORE
-                        // building the full delta — no point cloning the
-                        // whole store for a suppressed response.
                         let cooled_down = last_full_response.is_some_and(|t| {
                             t.elapsed()
                                 < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
                         });
-                        // Snapshot state once for the full-delta and the
-                        // StateServed markers below. A full response is
-                        // served when the store is non-empty, OR when it is
-                        // empty but holds an owner checkpoint: the
-                        // checkpoint-adopt merge path is a full REPLACE
-                        // (keys absent from the signed set are removed), so
-                        // a checkpoint-bearing empty delta is exactly how a
-                        // deleted-to-empty store cold-syncs to a stale
-                        // replica (round-3 review — an empty owner must not
-                        // be silent while stale holders keep advertising
-                        // obsolete state). The v2 digest is computed over
-                        // the SAME snapshot as the full delta, so the
-                        // declaration always commits to exactly what was
-                        // broadcast.
-                        let (
-                            full,
-                            retained,
-                            is_empty,
-                            is_owner,
-                            checkpoint_seq,
-                            has_payload,
-                            no_retained,
-                            served,
-                        ) = {
+                        let (is_owner, has_payload, no_retained, empty_digest) = {
                             let s = responder_store.read().await;
                             let is_owner =
                                 local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
-                            let cp =
-                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
                             let has_payload = if responder_uses_retained {
                                 s.has_retained_group_history()
                             } else {
@@ -4311,48 +4624,7 @@ impl KvStoreSync {
                             let no_retained = responder_uses_retained
                                 && !has_payload
                                 && (!s.is_empty() || s.latest_checkpoint.is_some());
-                            let full = if has_payload && !cooled_down && !responder_uses_retained {
-                                match s.full_delta() {
-                                    Ok(delta) => Some(delta),
-                                    Err(error) => {
-                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let retained = if has_payload && !cooled_down && responder_uses_retained
-                            {
-                                match serialize_retained_group_image(&s) {
-                                    Ok(bytes) => Some(bytes),
-                                    Err(error) => {
-                                        // #1970: this holder is already past
-                                        // the limit — the typed refusal
-                                        // surfaces in the store's
-                                        // diagnostics; the warn and the
-                                        // serve skip are unchanged.
-                                        if matches!(error, KvError::StoreFull { .. }) {
-                                            responder_counters.note_refused_store_full_serve();
-                                        }
-                                        tracing::warn!(%error, "cannot serve complete group history");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
-                            (
-                                full,
-                                retained,
-                                s.is_empty(),
-                                is_owner,
-                                cp,
-                                has_payload,
-                                no_retained,
-                                served,
-                            )
+                            (is_owner, has_payload, no_retained, s.served_digest())
                         };
                         if cooled_down && has_payload {
                             responder_counters
@@ -4362,251 +4634,46 @@ impl KvStoreSync {
                             responder_counters
                                 .rejected_no_retained
                                 .fetch_add(1, Ordering::Relaxed);
-                        }
-                        let mut markers: Vec<KvSyncMessage> = Vec::new();
-                        if let Some(retained) = retained {
-                            let Some(signing) = responder_signing.as_ref() else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            let published = Self::publish_retained_history_frames(
-                                RetainedHistoryPublish {
-                                    gate: responder_gss_publication_gate.as_ref(),
-                                    seal: GroupHistorySeal {
-                                        store: &responder_store,
-                                        treekem: responder_treekem.as_ref(),
-                                        secure: responder_secure.as_ref(),
-                                        refresh: responder_refresh.as_ref(),
-                                        signing,
-                                        encrypted: responder_is_encrypted,
-                                        local_peer_id,
-                                    },
-                                    pubsub: responder_pubsub.as_ref(),
-                                    topic: &responder_topic,
-                                    counters: Some(&responder_counters),
-                                    #[cfg(test)]
-                                    test_state: None,
-                                },
-                                &retained,
-                            )
-                            .await;
-                            if published.is_ok() {
-                                responder_counters
-                                    .requests_answered
-                                    .fetch_add(1, Ordering::Relaxed);
-                                last_full_response = Some(tokio::time::Instant::now());
-                                markers.push(KvSyncMessage::StateServedV2 {
-                                    responder: local_peer_id,
-                                    digest: served.0,
-                                    entry_count: served.1,
-                                });
-                            } else if let Err(error) = published {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(%error, "cannot publish complete group history");
+                        } else if has_payload {
+                            if pending_serve.is_none() {
+                                #[cfg(test)]
+                                let override_holdoff = *responder_holdoff_override
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                #[cfg(not(test))]
+                                let override_holdoff: Option<std::time::Duration> = None;
+                                let holdoff = override_holdoff.unwrap_or_else(state_serve_holdoff);
+                                pending_serve = Some(tokio::time::Instant::now() + holdoff);
                             }
-                        } else if let Some(full) = full {
-                            // #341 Phase B: the full-state serve on the main
-                            // topic is SEALED for encrypted stores — never a
-                            // plaintext delta.
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                within_gss_deadline(
-                                    Self::seal_publication(
-                                        &responder_store,
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        KvMutationKind::FullState,
-                                        local_peer_id,
-                                        &full,
-                                    ),
-                                    publication_deadline,
-                                )
-                                .await
-                                .map(|result| result.map_err(|e| e.to_string()))
-                                .unwrap_or_else(|| {
-                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
-                                })
-                            } else {
-                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
-                            };
-                            if let Ok(serialized) = serialized {
-                                if let Err(e) = publish_with_gss_deadline(
-                                    responder_pubsub.as_ref(),
-                                    responder_topic.clone(),
-                                    bytes::Bytes::from(serialized),
-                                    publication_deadline,
-                                )
-                                .await
-                                {
-                                    responder_counters
-                                        .rejected_other
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!("KvStore state-response publish failed: {e}");
-                                } else {
-                                    responder_counters
-                                        .requests_answered
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    last_full_response = Some(tokio::time::Instant::now());
-                                    markers.push(KvSyncMessage::StateServed {
-                                        responder: local_peer_id,
-                                        empty: is_empty,
-                                        checkpoint_seq,
-                                    });
-                                    // The v2 marker rides along with the
-                                    // broadcast it commits to — never
-                                    // separately (response-storm damping,
-                                    // issue #240).
-                                    markers.push(KvSyncMessage::StateServedV2 {
-                                        responder: local_peer_id,
-                                        digest: served.0,
-                                        entry_count: served.1,
-                                    });
-                                }
-                            } else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if has_payload && !cooled_down {
-                            responder_counters
-                                .rejected_other
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if !has_payload && !no_retained {
-                            // Checkpoint-less empty. The v2 digest of the
-                            // empty set is universally computable, so ANY
-                            // empty holder may declare it — an empty
-                            // requester verifies locally and stops (issue
-                            // #240; no broadcast to witness because there
-                            // is nothing to serve).
-                            markers.push(KvSyncMessage::StateServedV2 {
+                        } else {
+                            let mut markers = vec![KvSyncMessage::StateServedV2 {
                                 responder: local_peer_id,
-                                digest: served.0,
+                                digest: empty_digest,
                                 entry_count: 0,
-                            });
+                            }];
                             if is_owner {
-                                // v1 behavior for older peers is unchanged:
-                                // only the OWNER declares emptiness — an
-                                // empty non-owner replica stays silent on
-                                // v1 so bootstrapping replicas can never
-                                // talk each other into a false "converged
-                                // empty".
                                 markers.push(KvSyncMessage::StateServed {
                                     responder: local_peer_id,
                                     empty: true,
                                     checkpoint_seq: None,
                                 });
                             }
-                        }
-                        for marker in markers {
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(protector), Some(signing)) =
-                                (responder_treekem.as_ref(), responder_signing.as_ref())
-                            {
-                                Self::seal_treekem_control(
-                                    protector,
-                                    signing,
-                                    &responder_store_id,
-                                    local_peer_id,
-                                    &marker,
-                                )
-                                .await
-                                .ok_or_else(|| "TreeKEM control seal failed".to_string())
-                            } else if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                if responder_is_encrypted {
-                                    within_gss_deadline(
-                                        Self::seal_control_message(
-                                            ctx,
-                                            responder_refresh.as_ref(),
-                                            signing,
-                                            &responder_store_id,
-                                            local_peer_id,
-                                            &marker,
-                                        ),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    .flatten()
-                                } else {
-                                    Self::sign_public_control_message(
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        &responder_store_id,
-                                        local_peer_id,
-                                        &marker,
-                                    )
-                                    .await
-                                }
-                                .ok_or_else(|| "seal failed".to_string())
-                            } else {
-                                bincode::serialize(&marker).map_err(|e| e.to_string())
-                            };
-                            match serialized {
-                                Ok(serialized) => {
-                                    if let Err(e) = publish_with_gss_deadline(
-                                        responder_pubsub.as_ref(),
-                                        sync_topic.clone(),
-                                        bytes::Bytes::from(serialized),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    {
-                                        if !has_payload
-                                            && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                        {
-                                            responder_counters
-                                                .rejected_other
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        tracing::warn!(
-                                            "KvStore state-served marker publish failed: {e}"
-                                        );
-                                    } else if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .requests_answered
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(e) => {
-                                    if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .rejected_other
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    tracing::warn!(
-                                        "KvStore state-served marker serialize failed: {e}"
-                                    );
-                                }
-                            }
+                            Self::publish_state_served_markers(
+                                markers,
+                                false,
+                                responder_is_encrypted,
+                                local_peer_id,
+                                &responder_store_id,
+                                &sync_topic,
+                                responder_pubsub.as_ref(),
+                                responder_counters.as_ref(),
+                                responder_gss_publication_gate.as_ref(),
+                                responder_treekem.as_ref(),
+                                responder_secure.as_ref(),
+                                responder_refresh.as_ref(),
+                                responder_signing.as_ref(),
+                            )
+                            .await;
                         }
                     }
                     KvSyncMessage::StateServed {
@@ -4680,20 +4747,36 @@ impl KvStoreSync {
                         // requires the full-delta SENDER to be an
                         // authorized writer (see the listener), so a
                         // marker alone can never truncate anything.
-                        let Some(mut ev) = served_evidence_for_authorization(
-                            &responder_served,
-                            responder_public_changes.as_ref(),
-                            verified_authorization,
-                        ) else {
-                            continue;
-                        };
-                        ev.digests.insert(
-                            responder,
-                            ServedState {
-                                digest,
-                                entry_count,
-                            },
-                        );
+                        {
+                            let Some(mut ev) = served_evidence_for_authorization(
+                                &responder_served,
+                                responder_public_changes.as_ref(),
+                                verified_authorization,
+                            ) else {
+                                continue;
+                            };
+                            ev.digests.insert(
+                                responder,
+                                ServedState {
+                                    digest,
+                                    entry_count,
+                                },
+                            );
+                        }
+                        if pending_serve.is_some() && entry_count > 0 {
+                            let (local_digest, local_entries) = {
+                                let s = responder_store.read().await;
+                                (s.served_digest(), s.checkpoint_pairs().len() as u32)
+                            };
+                            if digest == local_digest && entry_count == local_entries {
+                                pending_serve = None;
+                                tracing::debug!(
+                                    store_id = %responder_store_id,
+                                    %responder,
+                                    "cancelling pending StateRequest serve after matching StateServedV2"
+                                );
+                            }
+                        }
                     }
                     KvSyncMessage::StateDigestBeacon {
                         digest,
