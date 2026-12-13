@@ -4637,14 +4637,12 @@ impl KvStoreSync {
                         } else if has_payload {
                             if pending_serve.is_none() {
                                 #[cfg(test)]
-                                let override_holdoff = *responder_holdoff_override
+                                let holdoff = responder_holdoff_override
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .unwrap_or_else(state_serve_holdoff);
                                 #[cfg(not(test))]
-                                let override_holdoff: Option<
-                                    std::time::Duration,
-                                > = None;
-                                let holdoff = override_holdoff.unwrap_or_else(state_serve_holdoff);
+                                let holdoff = state_serve_holdoff();
                                 pending_serve = Some(tokio::time::Instant::now() + holdoff);
                             }
                         } else {
