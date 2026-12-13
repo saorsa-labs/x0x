@@ -1,9 +1,12 @@
 //! File transfer protocol for agent-to-agent file sharing.
 //!
 //! Transfers use direct messaging (QUIC streams) with chunked transfer
-//! and SHA-256 integrity verification. An offer from a `Blocked` contact is
-//! dropped. Any other offer waits as pending, and no bytes move until the
-//! receiver accepts it.
+//! and SHA-256 integrity verification. Incoming offers pass the same
+//! inbound DM gate as other user-facing DMs: offers from a `Blocked`
+//! contact (or failing pin/revocation) are dropped, and offers from
+//! senders not admitted as `Trusted`, same-owner, or `Dm` grant holders
+//! are queued in `/direct/requests` or refused. Any admitted offer waits
+//! as pending, and no bytes move until the receiver accepts it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
