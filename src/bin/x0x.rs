@@ -748,16 +748,28 @@ enum Commands {
 /// `x0x plugin` sub-actions.
 #[derive(Subcommand)]
 enum PluginSub {
-    /// Install or update an out-of-process companion plugin (e.g. `fae`).
+    /// Install or update a signed out-of-process companion plugin (e.g. `fae`).
     Install {
         /// Plugin identifier (`fae` or alias `personal-helper`).
         name: String,
-        /// Git repository URL override.
+        /// Path or HTTPS URL to a signed `.tar.gz` plugin release archive.
         #[arg(long)]
-        repo: Option<String>,
-        /// Install from a local checkout directory instead of cloning from GitHub.
+        artifact: Option<String>,
+        /// Path or HTTPS URL to the detached ML-DSA-65 `.sig` for `--artifact`
+        /// (defaults to `<artifact>.sig`).
+        #[arg(long, requires = "artifact")]
+        artifact_sig: Option<String>,
+        /// Path or HTTPS URL to the signed `weights.manifest.json`.
         #[arg(long)]
-        from_path: Option<PathBuf>,
+        weights_manifest: Option<String>,
+        /// Path or HTTPS URL to the detached ML-DSA-65 `.sig` for `--weights-manifest`
+        /// (defaults to `<weights-manifest>.sig`).
+        #[arg(long, requires = "weights_manifest")]
+        weights_manifest_sig: Option<String>,
+        /// Directory containing weight files to verify against `weights.manifest.json`
+        /// (defaults to the extracted plugin directory).
+        #[arg(long)]
+        weights_dir: Option<PathBuf>,
         /// Skip Python virtual environment creation.
         #[arg(long)]
         skip_venv: bool,
@@ -3279,23 +3291,32 @@ async fn run(
             return match sub {
                 PluginSub::Install {
                     name,
-                    repo,
-                    from_path,
+                    artifact,
+                    artifact_sig,
+                    weights_manifest,
+                    weights_manifest_sig,
+                    weights_dir,
                     skip_venv,
                     model,
                     adapter,
-                } => commands::plugin::install(
-                    &x0x_home,
-                    &commands::plugin::PluginInstallOpts {
-                        name,
-                        repo: repo.as_deref(),
-                        from_path: from_path.as_deref(),
-                        skip_venv: *skip_venv,
-                        model: model.as_deref(),
-                        adapter: adapter.as_deref(),
-                    },
-                    format,
-                ),
+                } => {
+                    commands::plugin::install(
+                        &x0x_home,
+                        &commands::plugin::PluginInstallOpts {
+                            name,
+                            artifact: artifact.as_deref(),
+                            artifact_sig: artifact_sig.as_deref(),
+                            weights_manifest: weights_manifest.as_deref(),
+                            weights_manifest_sig: weights_manifest_sig.as_deref(),
+                            weights_dir: weights_dir.as_deref(),
+                            skip_venv: *skip_venv,
+                            model: model.as_deref(),
+                            adapter: adapter.as_deref(),
+                        },
+                        format,
+                    )
+                    .await
+                }
                 PluginSub::List => commands::plugin::list(&x0x_home, format),
                 PluginSub::Status { name } => commands::plugin::status(&x0x_home, name, format),
                 PluginSub::Remove { name } => commands::plugin::remove(&x0x_home, name, format),

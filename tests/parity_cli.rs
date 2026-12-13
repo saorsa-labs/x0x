@@ -487,10 +487,9 @@ fn plugin_and_voice_subcommands_operate_hermetically_offline() {
 
     let scratch = tempfile::tempdir().expect("scratch home");
     let scratch_str = scratch.path().to_string_lossy().to_string();
-    let fake_repo = scratch.path().join("src_fae");
-    std::fs::create_dir_all(&fake_repo).expect("create fake plugin repo");
-    std::fs::write(fake_repo.join("README.md"), "# x0x-Fae\n").expect("write readme");
-    let fake_repo_str = fake_repo.to_string_lossy().to_string();
+    let unsigned_archive = scratch.path().join("unsigned-fae.tar.gz");
+    std::fs::write(&unsigned_archive, b"not-a-signed-archive").expect("write unsigned archive");
+    let unsigned_archive_str = unsigned_archive.to_string_lossy().to_string();
 
     let run_hermetic = |args: &[&str]| {
         Command::new(bin_path())
@@ -503,23 +502,63 @@ fn plugin_and_voice_subcommands_operate_hermetically_offline() {
             .expect("spawn x0x")
     };
 
-    let inst = run_hermetic(&[
+    // Unsigned plugin artifacts must be rejected by default without mutating state.
+    let bad_inst = run_hermetic(&[
         "plugin",
         "install",
         "personal-helper",
-        "--from-path",
-        &fake_repo_str,
+        "--artifact",
+        &unsigned_archive_str,
         "--skip-venv",
         "--json",
     ]);
     assert!(
-        inst.status.success(),
-        "plugin install failed: {}",
-        String::from_utf8_lossy(&inst.stderr)
+        !bad_inst.status.success(),
+        "unsigned plugin install must be rejected"
     );
-    let inst_json: serde_json::Value =
-        serde_json::from_slice(&inst.stdout).expect("install stdout json");
-    assert_eq!(inst_json["id"], "fae");
+    assert!(!x0x_api::plugins::fae_dir(scratch.path()).exists());
+    assert!(!x0x_api::plugins::plugins_lock_path(scratch.path()).exists());
+
+    // Seed a lockfile record directly (matching the ai_models pattern above) to
+    // verify `plugin list`, `plugin status`, `voice status`, `fae status`, and `plugin remove`.
+    let install_dir = x0x_api::plugins::fae_dir(scratch.path());
+    std::fs::create_dir_all(&install_dir).expect("create seeded fae dir");
+    std::fs::write(install_dir.join("README.md"), "# x0x-Fae\n").expect("write seeded readme");
+    let cfg = x0x_api::plugins::FaePluginConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let cfg_path = x0x_api::plugins::fae_config_path(scratch.path());
+    std::fs::write(
+        &cfg_path,
+        x0x_api::plugins::render_fae_toml(&cfg, scratch.path()),
+    )
+    .expect("write seeded fae.toml");
+    let mut lock = x0x_api::plugins::PluginsLock {
+        version: 1,
+        plugins: std::collections::BTreeMap::new(),
+    };
+    lock.plugins.insert(
+        "fae".to_string(),
+        x0x_api::plugins::PluginInstallRecord {
+            id: "fae".to_string(),
+            source: unsigned_archive_str,
+            install_dir,
+            venv_dir: None,
+            config_path: cfg_path,
+            socket_path: x0x_api::plugins::fae_socket_path(scratch.path()),
+            model: x0x_api::plugins::DEFAULT_FAE_MODEL.to_string(),
+            adapter_path: None,
+            verified_signature: true,
+            manifest_sha256: Some("a".repeat(64)),
+            artifact_sha256: Some("b".repeat(64)),
+        },
+    );
+    x0x_api::plugins::write_plugins_lock(
+        &x0x_api::plugins::plugins_lock_path(scratch.path()),
+        &lock,
+    )
+    .expect("write seeded plugins.lock");
 
     let list = run_hermetic(&["plugin", "list", "--json"]);
     assert!(list.status.success());

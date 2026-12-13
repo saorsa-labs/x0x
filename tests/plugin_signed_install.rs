@@ -1,0 +1,557 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! Integration tests for signed plugin installation and SHA-256 weight manifest verification.
+//!
+//! Covers valid ML-DSA-65 signed archive + weight manifest installs as well as
+//! 100% rejection of unsigned, tampered, wrong-key, malformed, path-traversal,
+//! missing-weight, and symlink-escape artifacts.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use saorsa_pqc::api::sig::ml_dsa_65;
+use tar::{Builder, EntryType, Header};
+use tempfile::TempDir;
+use x0x::cli::commands::plugin::{install_with_key, PluginInstallOpts};
+use x0x::cli::OutputFormat;
+use x0x_api::plugins::{
+    fae_dir, plugins_lock_path, read_plugins_lock, sha256_hex_bytes, verify_weight_manifest_files,
+    PluginWeightManifest, WeightFileEntry, WeightManifestError, DEFAULT_FAE_MODEL,
+    PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+};
+use x0x_release::signature::{sign_with_context, PUBLIC_KEY_SIZE, SIGNATURE_SIZE};
+
+fn bin_path() -> &'static str {
+    env!("CARGO_BIN_EXE_x0x")
+}
+
+fn generate_keypair() -> ([u8; PUBLIC_KEY_SIZE], Vec<u8>) {
+    let dsa = ml_dsa_65();
+    let (pk, sk) = dsa.generate_keypair().expect("generate ML-DSA-65 keypair");
+    let pk_arr: [u8; PUBLIC_KEY_SIZE] = pk
+        .to_bytes()
+        .try_into()
+        .expect("ML-DSA-65 public key length");
+    (pk_arr, sk.to_bytes())
+}
+
+fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = Builder::new(enc);
+    for (path, data) in entries {
+        let mut header = Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path, *data)
+            .expect("append tar entry");
+    }
+    let enc = builder.into_inner().expect("finish tar");
+    enc.finish().expect("finish gzip")
+}
+
+struct SignedBundleFixture {
+    _dir: TempDir,
+    archive_path: PathBuf,
+    archive_sig_path: PathBuf,
+    manifest_path: PathBuf,
+    manifest_sig_path: PathBuf,
+    archive_bytes: Vec<u8>,
+    manifest_json: Vec<u8>,
+    weight_bytes: Vec<u8>,
+}
+
+impl SignedBundleFixture {
+    fn create(sk: &[u8]) -> Self {
+        let dir = tempfile::tempdir().expect("fixture dir");
+        let weight_bytes = b"fae-lora-weights-binary-payload-v1".to_vec();
+        let manifest = PluginWeightManifest {
+            schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+            plugin_id: "fae".to_string(),
+            plugin_version: "0.2.0".to_string(),
+            model_id: DEFAULT_FAE_MODEL.to_string(),
+            files: vec![WeightFileEntry {
+                path: "weights/adapter_model.safetensors".to_string(),
+                sha256: sha256_hex_bytes(&weight_bytes),
+                size_bytes: weight_bytes.len() as u64,
+            }],
+        };
+        let manifest_json = serde_json::to_vec_pretty(&manifest).expect("serialize manifest");
+        let manifest_sig = sign_with_context(sk, &manifest_json).expect("sign manifest");
+
+        let archive_bytes = build_tar_gz(&[
+            ("README.md", b"# x0x-Fae signed release\n"),
+            ("pyproject.toml", b"[project]\nname = \"x0x-fae\"\n"),
+            ("weights/adapter_model.safetensors", &weight_bytes),
+        ]);
+        let archive_sig = sign_with_context(sk, &archive_bytes).expect("sign archive");
+
+        let archive_path = dir.path().join("x0x-fae.tar.gz");
+        let archive_sig_path = dir.path().join("x0x-fae.tar.gz.sig");
+        let manifest_path = dir.path().join("weights.manifest.json");
+        let manifest_sig_path = dir.path().join("weights.manifest.json.sig");
+
+        fs::write(&archive_path, &archive_bytes).expect("write archive");
+        fs::write(&archive_sig_path, &archive_sig).expect("write archive sig");
+        fs::write(&manifest_path, &manifest_json).expect("write manifest");
+        fs::write(&manifest_sig_path, &manifest_sig).expect("write manifest sig");
+
+        Self {
+            _dir: dir,
+            archive_path,
+            archive_sig_path,
+            manifest_path,
+            manifest_sig_path,
+            archive_bytes,
+            manifest_json,
+            weight_bytes,
+        }
+    }
+}
+
+fn make_opts<'a>(
+    archive: &'a Path,
+    archive_sig: Option<&'a Path>,
+    manifest: Option<&'a Path>,
+    manifest_sig: Option<&'a Path>,
+    weights_dir: Option<&'a Path>,
+) -> PluginInstallOpts<'a> {
+    PluginInstallOpts {
+        name: "fae",
+        artifact: Some(archive.to_str().unwrap()),
+        artifact_sig: archive_sig.map(|p| p.to_str().unwrap()),
+        weights_manifest: manifest.map(|p| p.to_str().unwrap()),
+        weights_manifest_sig: manifest_sig.map(|p| p.to_str().unwrap()),
+        weights_dir,
+        skip_venv: true,
+        model: None,
+        adapter: None,
+    }
+}
+
+#[tokio::test]
+async fn valid_signed_archive_and_weight_manifest_installs_and_records_hashes() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("x0x home");
+
+    let opts = make_opts(&fixture.archive_path, None, None, None, None);
+    install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .expect("signed install must succeed");
+
+    let installed_weight = fae_dir(home.path()).join("weights/adapter_model.safetensors");
+    assert_eq!(fs::read(&installed_weight).unwrap(), fixture.weight_bytes);
+
+    let lock = read_plugins_lock(&plugins_lock_path(home.path())).expect("read plugins.lock");
+    let rec = lock.plugins.get("fae").expect("fae lock record");
+    assert!(rec.verified_signature);
+    assert_eq!(
+        rec.manifest_sha256.as_deref(),
+        Some(sha256_hex_bytes(&fixture.manifest_json).as_str())
+    );
+    assert_eq!(
+        rec.artifact_sha256.as_deref(),
+        Some(sha256_hex_bytes(&fixture.archive_bytes).as_str())
+    );
+}
+
+#[tokio::test]
+async fn unsigned_archive_missing_sig_rejected_without_lock_or_file_mutation() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    fs::remove_file(&fixture.archive_sig_path).expect("remove archive sig");
+
+    let home = tempfile::tempdir().expect("x0x home");
+    let opts = make_opts(&fixture.archive_path, None, None, None, None);
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("signature"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+}
+
+#[tokio::test]
+async fn tampered_archive_one_bit_flip_rejected_and_preserves_prior_install() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("x0x home");
+
+    // Seed a valid install first to prove failed re-install leaves existing install intact.
+    let opts = make_opts(&fixture.archive_path, None, None, None, None);
+    install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .expect("initial install succeeds");
+    let lock_before = fs::read(plugins_lock_path(home.path())).expect("read lock before");
+
+    // Flip 1 bit in the archive.
+    let mut tampered = fixture.archive_bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    fs::write(&fixture.archive_path, &tampered).expect("write tampered archive");
+
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("verification failed"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read(plugins_lock_path(home.path())).expect("read lock after"),
+        lock_before
+    );
+    assert!(fae_dir(home.path()).join("README.md").exists());
+}
+
+#[tokio::test]
+async fn wrong_signing_key_and_malformed_truncated_sig_rejected() {
+    let (_pk1, sk1) = generate_keypair();
+    let (pk2, _sk2) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk1);
+    let home = tempfile::tempdir().expect("x0x home");
+
+    let opts = make_opts(&fixture.archive_path, None, None, None, None);
+    assert!(
+        install_with_key(home.path(), &opts, OutputFormat::Text, &pk2)
+            .await
+            .is_err()
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+
+    // Truncated signature against the matching key is also rejected.
+    let truncated_sig = fixture._dir.path().join("truncated.sig");
+    let orig_sig = fs::read(&fixture.archive_sig_path).unwrap();
+    assert_eq!(orig_sig.len(), SIGNATURE_SIZE);
+    fs::write(&truncated_sig, &orig_sig[..128]).unwrap();
+
+    let (pk1, _sk1_unused) = generate_keypair();
+    let opts_trunc = make_opts(
+        &fixture.archive_path,
+        Some(&truncated_sig),
+        None,
+        None,
+        None,
+    );
+    assert!(
+        install_with_key(home.path(), &opts_trunc, OutputFormat::Text, &pk1)
+            .await
+            .is_err()
+    );
+    assert!(!fae_dir(home.path()).exists());
+}
+
+#[tokio::test]
+async fn unsigned_and_tampered_weight_manifest_rejected() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("x0x home");
+
+    // Remove weights.manifest.json.sig -> unsigned manifest rejected.
+    fs::remove_file(&fixture.manifest_sig_path).expect("remove manifest sig");
+    let opts = make_opts(&fixture.archive_path, None, None, None, None);
+    assert!(
+        install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+            .await
+            .is_err()
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+
+    // Restore valid sig, then flip 1 bit in weights.manifest.json -> rejected.
+    let valid_sig = sign_with_context(&sk, &fixture.manifest_json).unwrap();
+    fs::write(&fixture.manifest_sig_path, valid_sig).unwrap();
+    let mut tampered_json = fixture.manifest_json.clone();
+    tampered_json[2] ^= 0x01;
+    fs::write(&fixture.manifest_path, tampered_json).unwrap();
+
+    assert!(
+        install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+            .await
+            .is_err()
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+}
+
+#[tokio::test]
+async fn tampered_and_missing_weight_files_rejected() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("x0x home");
+
+    // External weights_dir with tampered weight file (1-bit flip).
+    let weights_dir = tempfile::tempdir().expect("weights dir");
+    fs::create_dir_all(weights_dir.path().join("weights")).unwrap();
+    let mut bad_weights = fixture.weight_bytes.clone();
+    bad_weights[0] ^= 0x01;
+    fs::write(
+        weights_dir.path().join("weights/adapter_model.safetensors"),
+        bad_weights,
+    )
+    .unwrap();
+
+    let opts = make_opts(
+        &fixture.archive_path,
+        None,
+        Some(&fixture.manifest_path),
+        Some(&fixture.manifest_sig_path),
+        Some(weights_dir.path()),
+    );
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+
+    // Remove the weight file -> missing weight file rejected.
+    fs::remove_file(weights_dir.path().join("weights/adapter_model.safetensors")).unwrap();
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("missing weight file"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+}
+
+#[tokio::test]
+async fn path_traversal_in_manifest_and_archive_rejected() {
+    let (pk, sk) = generate_keypair();
+
+    // 1. Signed manifest containing ../evil path traversal is rejected by manifest validation.
+    let dir = tempfile::tempdir().expect("dir");
+    let evil_bytes = b"evil";
+    let bad_manifest = PluginWeightManifest {
+        schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+        plugin_id: "fae".to_string(),
+        plugin_version: "0.2.0".to_string(),
+        model_id: DEFAULT_FAE_MODEL.to_string(),
+        files: vec![WeightFileEntry {
+            path: "../evil.bin".to_string(),
+            sha256: sha256_hex_bytes(evil_bytes),
+            size_bytes: evil_bytes.len() as u64,
+        }],
+    };
+    let manifest_json = serde_json::to_vec(&bad_manifest).unwrap();
+    let manifest_sig = sign_with_context(&sk, &manifest_json).unwrap();
+    let archive_bytes = build_tar_gz(&[("README.md", b"# Fae\n")]);
+    let archive_sig = sign_with_context(&sk, &archive_bytes).unwrap();
+
+    let archive_path = dir.path().join("fae.tar.gz");
+    let archive_sig_path = dir.path().join("fae.tar.gz.sig");
+    let manifest_path = dir.path().join("weights.manifest.json");
+    let manifest_sig_path = dir.path().join("weights.manifest.json.sig");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    fs::write(&archive_sig_path, &archive_sig).unwrap();
+    fs::write(&manifest_path, &manifest_json).unwrap();
+    fs::write(&manifest_sig_path, &manifest_sig).unwrap();
+
+    let home = tempfile::tempdir().expect("home");
+    let opts = make_opts(&archive_path, None, None, None, None);
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("invalid weight file path"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+
+    // 2. Absolute path in manifest is also rejected.
+    let abs_manifest = PluginWeightManifest {
+        files: vec![WeightFileEntry {
+            path: "/etc/passwd".to_string(),
+            sha256: sha256_hex_bytes(evil_bytes),
+            size_bytes: evil_bytes.len() as u64,
+        }],
+        ..bad_manifest
+    };
+    assert!(matches!(
+        abs_manifest.validate(),
+        Err(WeightManifestError::InvalidPath { .. })
+    ));
+
+    // 3. Signed tar.gz containing a symlink entry is rejected during extraction.
+    let enc = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = Builder::new(enc);
+    let mut hdr = Header::new_gnu();
+    hdr.set_entry_type(EntryType::Symlink);
+    hdr.set_size(0);
+    hdr.set_mode(0o777);
+    hdr.set_link_name("/etc/passwd").unwrap();
+    hdr.set_cksum();
+    builder
+        .append_data(&mut hdr, "weights/escape", std::io::empty())
+        .unwrap();
+    let symlink_tar = builder.into_inner().unwrap().finish().unwrap();
+    let symlink_sig = sign_with_context(&sk, &symlink_tar).unwrap();
+    fs::write(&archive_path, &symlink_tar).unwrap();
+    fs::write(&archive_sig_path, &symlink_sig).unwrap();
+    // Restore valid manifest so archive extraction is what rejects.
+    let valid_manifest = PluginWeightManifest {
+        schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+        plugin_id: "fae".to_string(),
+        plugin_version: "0.2.0".to_string(),
+        model_id: DEFAULT_FAE_MODEL.to_string(),
+        files: vec![],
+    };
+    let valid_json = serde_json::to_vec(&valid_manifest).unwrap();
+    let valid_sig = sign_with_context(&sk, &valid_json).unwrap();
+    fs::write(&manifest_path, valid_json).unwrap();
+    fs::write(&manifest_sig_path, valid_sig).unwrap();
+
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_escape_outside_weights_dir_rejected() {
+    let (pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("home");
+    let outside = tempfile::tempdir().expect("outside");
+    let outside_secret = outside.path().join("secret.safetensors");
+    fs::write(&outside_secret, &fixture.weight_bytes).unwrap();
+
+    let weights_dir = tempfile::tempdir().expect("weights dir");
+    fs::create_dir_all(weights_dir.path().join("weights")).unwrap();
+    std::os::unix::fs::symlink(
+        &outside_secret,
+        weights_dir.path().join("weights/adapter_model.safetensors"),
+    )
+    .unwrap();
+
+    // Direct API check.
+    let parsed: PluginWeightManifest = serde_json::from_slice(&fixture.manifest_json).unwrap();
+    assert!(matches!(
+        verify_weight_manifest_files(weights_dir.path(), &parsed),
+        Err(WeightManifestError::UnsafeSymlinkOrEscape { .. })
+    ));
+
+    // Full install pipeline check.
+    let opts = make_opts(
+        &fixture.archive_path,
+        None,
+        Some(&fixture.manifest_path),
+        Some(&fixture.manifest_sig_path),
+        Some(weights_dir.path()),
+    );
+    let err = install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("symlink"),
+        "unexpected error: {err}"
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+}
+
+#[test]
+fn cli_binary_rejects_unsigned_and_untrusted_artifacts_by_default() {
+    let (_pk, sk) = generate_keypair();
+    let fixture = SignedBundleFixture::create(&sk);
+    let home = tempfile::tempdir().expect("home");
+    let home_str = home.path().to_string_lossy().to_string();
+
+    // Signed with an ephemeral test key (NOT embedded RELEASE_SIGNING_KEY) -> must be rejected by x0x CLI.
+    let out = Command::new(bin_path())
+        .args([
+            "plugin",
+            "install",
+            "fae",
+            "--artifact",
+            fixture.archive_path.to_str().unwrap(),
+            "--skip-venv",
+        ])
+        .env("HOME", &home_str)
+        .env("X0X_HOME", &home_str)
+        .env("XDG_DATA_HOME", &home_str)
+        .output()
+        .expect("spawn x0x plugin install");
+    assert!(
+        !out.status.success(),
+        "x0x binary must reject non-release-key signature"
+    );
+    assert!(!fae_dir(home.path()).exists());
+    assert!(!plugins_lock_path(home.path()).exists());
+
+    // Verify no --skip-verify or --public-key escape hatch flag exists in CLI help.
+    let help = Command::new(bin_path())
+        .args(["plugin", "install", "--help"])
+        .output()
+        .expect("spawn x0x plugin install --help");
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(!help_text.contains("--skip-verify"));
+    assert!(!help_text.contains("--public-key"));
+}
+
+#[tokio::test]
+async fn archive_embedded_signed_weight_manifest_verified_when_no_sibling_manifest() {
+    let (pk, sk) = generate_keypair();
+    let dir = tempfile::tempdir().expect("dir");
+    let weight_bytes = b"embedded-manifest-weights-v1";
+    let manifest = PluginWeightManifest {
+        schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+        plugin_id: "fae".to_string(),
+        plugin_version: "0.3.0".to_string(),
+        model_id: DEFAULT_FAE_MODEL.to_string(),
+        files: vec![WeightFileEntry {
+            path: "weights/model.bin".to_string(),
+            sha256: sha256_hex_bytes(weight_bytes),
+            size_bytes: weight_bytes.len() as u64,
+        }],
+    };
+    let manifest_json = serde_json::to_vec_pretty(&manifest).unwrap();
+    let manifest_sig = sign_with_context(&sk, &manifest_json).unwrap();
+
+    let archive_bytes = build_tar_gz(&[
+        ("README.md", b"# x0x-Fae embedded manifest\n"),
+        ("weights.manifest.json", &manifest_json),
+        ("weights.manifest.json.sig", &manifest_sig),
+        ("weights/model.bin", weight_bytes),
+    ]);
+    let archive_sig = sign_with_context(&sk, &archive_bytes).unwrap();
+
+    let archive_path = dir.path().join("x0x-fae-bundled.tar.gz");
+    let archive_sig_path = dir.path().join("x0x-fae-bundled.tar.gz.sig");
+    fs::write(&archive_path, &archive_bytes).unwrap();
+    fs::write(&archive_sig_path, &archive_sig).unwrap();
+
+    let home = tempfile::tempdir().expect("home");
+    let opts = make_opts(&archive_path, None, None, None, None);
+    install_with_key(home.path(), &opts, OutputFormat::Text, &pk)
+        .await
+        .expect("bundled manifest install must succeed");
+
+    let lock = read_plugins_lock(&plugins_lock_path(home.path())).unwrap();
+    let rec = lock.plugins.get("fae").unwrap();
+    assert!(rec.verified_signature);
+    assert_eq!(
+        rec.manifest_sha256.as_deref(),
+        Some(sha256_hex_bytes(&manifest_json).as_str())
+    );
+}

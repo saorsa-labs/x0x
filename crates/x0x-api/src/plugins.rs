@@ -1,11 +1,12 @@
 //! Shared plugin configuration, registry lockfile, and path helpers for x0x companion plugins.
 
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Canonical plugin identifier for `x0x-Fae`.
 pub const FAE_PLUGIN_ID: &str = "fae";
@@ -24,6 +25,14 @@ pub const DEFAULT_FAE_SPEAKER: &str = "Chelsie";
 
 /// Default wake phrase when `trigger_mode = "wake_word"`.
 pub const DEFAULT_FAE_WAKE_WORD: &str = "hey fae";
+
+/// Supported schema version for [`PluginWeightManifest`].
+pub const PLUGIN_WEIGHT_MANIFEST_SCHEMA: u32 = 1;
+
+const SHA256_HEX_LEN: usize = 64;
+const MAX_PLUGIN_ID_LEN: usize = 64;
+const MAX_WEIGHT_PATH_LEN: usize = 512;
+const HASH_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Supported microphone activation modes for `x0x-Fae` (ADR-A13).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,9 +221,9 @@ impl PluginsConfig {
 pub struct PluginInstallRecord {
     /// Canonical plugin ID (e.g. `fae`).
     pub id: String,
-    /// Source repository or local path used to install the plugin.
+    /// Source repository, artifact path/URL, or local bundle used to install the plugin.
     pub source: String,
-    /// Checkout directory on disk.
+    /// Checkout or installed directory on disk.
     pub install_dir: PathBuf,
     /// Path to the plugin's isolated virtual environment, if created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,6 +237,499 @@ pub struct PluginInstallRecord {
     /// Optional LoRA adapter path configured at install time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_path: Option<PathBuf>,
+    /// Whether the installed plugin artifact and weight manifest signatures were verified.
+    #[serde(default)]
+    pub verified_signature: bool,
+    /// Lowercase hex SHA-256 digest of the verified `weights.manifest.json`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_sha256: Option<String>,
+    /// Lowercase hex SHA-256 digest of the verified plugin archive artifact, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
+}
+
+/// Validation and on-disk verification errors for [`PluginWeightManifest`].
+#[derive(Debug, thiserror::Error)]
+pub enum WeightManifestError {
+    /// Manifest `schema_version` is unsupported.
+    #[error("unsupported weight manifest schema_version: expected {expected}, got {actual}")]
+    UnsupportedSchema {
+        /// Expected schema version.
+        expected: u32,
+        /// Actual schema version in the manifest.
+        actual: u32,
+    },
+
+    /// Required metadata field (`plugin_id`, `plugin_version`, or `model_id`) is invalid.
+    #[error("invalid {field} in weight manifest: {reason}")]
+    InvalidField {
+        /// Name of the invalid field.
+        field: &'static str,
+        /// Reason validation failed.
+        reason: String,
+    },
+
+    /// Weight file path failed safety validation.
+    #[error("invalid weight file path {path:?}: {reason}")]
+    InvalidPath {
+        /// Offending relative path.
+        path: String,
+        /// Reason validation failed.
+        reason: &'static str,
+    },
+
+    /// Duplicate weight file path in manifest.
+    #[error("duplicate weight file path in manifest: {0:?}")]
+    DuplicatePath(String),
+
+    /// SHA-256 digest is not 64 lowercase hexadecimal characters.
+    #[error("invalid sha256 {0:?}: must be 64 lowercase hexadecimal characters")]
+    InvalidSha256(String),
+
+    /// Filesystem I/O failure.
+    #[error("I/O error at {}: {source}", path.display())]
+    Io {
+        /// Path where the I/O error occurred.
+        path: PathBuf,
+        /// Underlying OS error.
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// Weights root directory is missing or not a directory.
+    #[error("weights root is not a directory: {}", path.display())]
+    InvalidWeightsRoot {
+        /// Path checked as weights root.
+        path: PathBuf,
+    },
+
+    /// Weight file declared in the manifest does not exist on disk.
+    #[error("missing weight file: {}", path.display())]
+    MissingFile {
+        /// Missing file path.
+        path: PathBuf,
+    },
+
+    /// Weight file or an ancestor component is a symlink or resolves outside `weights_root`.
+    #[error(
+        "unsafe weight file path (symlink or escape outside weights root): {}",
+        path.display()
+    )]
+    UnsafeSymlinkOrEscape {
+        /// Offending path.
+        path: PathBuf,
+    },
+
+    /// Weight path exists on disk but is not a regular file.
+    #[error("weight path is not a regular file: {}", path.display())]
+    NotAFile {
+        /// Offending path.
+        path: PathBuf,
+    },
+
+    /// Weight file size does not match `size_bytes`.
+    #[error(
+        "weight file size mismatch at {}: expected {expected} bytes, got {actual} bytes",
+        path.display()
+    )]
+    SizeMismatch {
+        /// Checked file path.
+        path: PathBuf,
+        /// Expected byte length.
+        expected: u64,
+        /// Actual byte length observed on disk.
+        actual: u64,
+    },
+
+    /// Weight file SHA-256 digest does not match `sha256`.
+    #[error(
+        "weight file SHA-256 mismatch at {}: expected {expected}, got {actual}",
+        path.display()
+    )]
+    Sha256Mismatch {
+        /// Checked file path.
+        path: PathBuf,
+        /// Expected 64-char lowercase hex SHA-256.
+        expected: String,
+        /// Computed 64-char lowercase hex SHA-256.
+        actual: String,
+    },
+}
+
+/// One weight file entry inside a signed [`PluginWeightManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WeightFileEntry {
+    /// Relative POSIX path under the plugin weights root.
+    pub path: String,
+    /// Exact 64-character lowercase hexadecimal SHA-256 digest.
+    pub sha256: String,
+    /// Exact byte length of the file.
+    pub size_bytes: u64,
+}
+
+/// Signed SHA-256 manifest covering plugin model/adapter weights (`weights.manifest.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginWeightManifest {
+    /// Manifest schema version (must be `1`).
+    pub schema_version: u32,
+    /// Canonical plugin identifier (e.g. `fae`).
+    pub plugin_id: String,
+    /// Plugin release version string.
+    pub plugin_version: String,
+    /// Model identifier covered by these weights.
+    pub model_id: String,
+    /// Weight files and their expected SHA-256 digests and sizes.
+    pub files: Vec<WeightFileEntry>,
+}
+
+impl PluginWeightManifest {
+    /// Validate manifest schema, metadata, relative paths, uniqueness, and SHA-256 digests.
+    ///
+    /// # Errors
+    /// Returns [`WeightManifestError`] if any field, path, or digest violates safety rules.
+    pub fn validate(&self) -> Result<(), WeightManifestError> {
+        if self.schema_version != PLUGIN_WEIGHT_MANIFEST_SCHEMA {
+            return Err(WeightManifestError::UnsupportedSchema {
+                expected: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+                actual: self.schema_version,
+            });
+        }
+        validate_plugin_id(&self.plugin_id)?;
+        validate_nonempty_label("plugin_version", &self.plugin_version, 128)?;
+        validate_nonempty_label("model_id", &self.model_id, 256)?;
+
+        let mut seen = BTreeSet::new();
+        for entry in &self.files {
+            validate_weight_relative_path(&entry.path)?;
+            validate_sha256_lower_hex(&entry.sha256)?;
+            if !seen.insert(entry.path.as_str()) {
+                return Err(WeightManifestError::DuplicatePath(entry.path.clone()));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_plugin_id(id: &str) -> Result<(), WeightManifestError> {
+    let bytes = id.as_bytes();
+    let valid = !bytes.is_empty()
+        && bytes.len() <= MAX_PLUGIN_ID_LEN
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && !bytes.iter().all(|&b| b == b'.')
+        && bytes.iter().all(|&b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        });
+    if !valid {
+        return Err(WeightManifestError::InvalidField {
+            field: "plugin_id",
+            reason: format!("invalid plugin identifier {id:?}"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_nonempty_label(
+    field: &'static str,
+    value: &str,
+    max_len: usize,
+) -> Result<(), WeightManifestError> {
+    if value.trim().is_empty()
+        || value != value.trim()
+        || value.len() > max_len
+        || value.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(WeightManifestError::InvalidField {
+            field,
+            reason: format!("invalid value {value:?}"),
+        });
+    }
+    Ok(())
+}
+
+/// Validate a relative POSIX path inside a [`PluginWeightManifest`].
+///
+/// Rejects empty paths, absolute paths, `..` traversal, `.` segments, empty
+/// segments, backslashes, colons, null bytes, and ASCII control characters.
+///
+/// # Errors
+/// Returns [`WeightManifestError::InvalidPath`] if the path is unsafe.
+pub fn validate_weight_relative_path(path: &str) -> Result<(), WeightManifestError> {
+    let invalid = |reason: &'static str| WeightManifestError::InvalidPath {
+        path: path.to_string(),
+        reason,
+    };
+
+    if path.is_empty() {
+        return Err(invalid("path cannot be empty"));
+    }
+    if path.len() > MAX_WEIGHT_PATH_LEN {
+        return Err(invalid("path exceeds maximum length"));
+    }
+    if path.contains('\0') {
+        return Err(invalid("path cannot contain null bytes"));
+    }
+    if path.bytes().any(|b| b.is_ascii_control()) {
+        return Err(invalid("path cannot contain control characters"));
+    }
+    if path.contains('\\') {
+        return Err(invalid("path cannot contain backslashes"));
+    }
+    if path.contains(':') {
+        return Err(invalid("path cannot contain colons"));
+    }
+    if path.starts_with('/') || Path::new(path).is_absolute() {
+        return Err(invalid("path must be relative, not absolute"));
+    }
+    if path.ends_with('/') {
+        return Err(invalid("path cannot end with '/'"));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            return Err(invalid("path cannot contain empty segments"));
+        }
+        if segment == "." {
+            return Err(invalid("path cannot contain '.' segments"));
+        }
+        if segment == ".." {
+            return Err(invalid("path cannot contain '..' traversal segments"));
+        }
+    }
+    for comp in Path::new(path).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(invalid("path must contain only normal relative components"));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a 64-character lowercase hexadecimal SHA-256 digest string.
+///
+/// # Errors
+/// Returns [`WeightManifestError::InvalidSha256`] when the digest format is invalid.
+pub fn validate_sha256_lower_hex(sha256: &str) -> Result<(), WeightManifestError> {
+    if sha256.len() == SHA256_HEX_LEN
+        && sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(())
+    } else {
+        Err(WeightManifestError::InvalidSha256(sha256.to_string()))
+    }
+}
+
+/// Compute lowercase hexadecimal SHA-256 digest for an in-memory byte slice.
+#[must_use]
+pub fn sha256_hex_bytes(data: &[u8]) -> String {
+    hex::encode(Sha256::digest(data))
+}
+
+/// Compute lowercase hexadecimal SHA-256 digest for a regular file by streaming.
+///
+/// # Errors
+/// Returns [`WeightManifestError`] if the path is not a regular file or cannot be read.
+pub fn sha256_hex_file(path: &Path) -> Result<String, WeightManifestError> {
+    let meta = fs::symlink_metadata(path).map_err(|source| WeightManifestError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(WeightManifestError::UnsafeSymlinkOrEscape {
+            path: path.to_path_buf(),
+        });
+    }
+    if !meta.file_type().is_file() {
+        return Err(WeightManifestError::NotAFile {
+            path: path.to_path_buf(),
+        });
+    }
+    let mut file = File::open(path).map_err(|source| WeightManifestError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_SIZE];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|source| WeightManifestError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Verify all weight files declared in `manifest` under `weights_root`.
+///
+/// Enforces:
+/// - manifest validation (`schema_version`, safe relative paths, unique entries, lowercase hex SHA-256)
+/// - no symlink components or escapes outside canonical `weights_root`
+/// - every entry resolves to an existing regular file
+/// - exact byte length matches `size_bytes`
+/// - streaming SHA-256 matches `sha256`
+///
+/// # Errors
+/// Returns [`WeightManifestError`] on the first validation, path, size, or digest failure.
+pub fn verify_weight_manifest_files(
+    weights_root: &Path,
+    manifest: &PluginWeightManifest,
+) -> Result<(), WeightManifestError> {
+    manifest.validate()?;
+
+    let root_meta = fs::metadata(weights_root).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            WeightManifestError::InvalidWeightsRoot {
+                path: weights_root.to_path_buf(),
+            }
+        } else {
+            WeightManifestError::Io {
+                path: weights_root.to_path_buf(),
+                source: err,
+            }
+        }
+    })?;
+    if !root_meta.is_dir() {
+        return Err(WeightManifestError::InvalidWeightsRoot {
+            path: weights_root.to_path_buf(),
+        });
+    }
+
+    let canonical_root =
+        fs::canonicalize(weights_root).map_err(|source| WeightManifestError::Io {
+            path: weights_root.to_path_buf(),
+            source,
+        })?;
+
+    for entry in &manifest.files {
+        verify_single_weight_file(weights_root, &canonical_root, entry)?;
+    }
+    Ok(())
+}
+
+fn verify_single_weight_file(
+    weights_root: &Path,
+    canonical_root: &Path,
+    entry: &WeightFileEntry,
+) -> Result<(), WeightManifestError> {
+    let mut cur = weights_root.to_path_buf();
+    let segments: Vec<&str> = entry.path.split('/').collect();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let meta = match fs::symlink_metadata(&cur) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(WeightManifestError::MissingFile {
+                    path: weights_root.join(&entry.path),
+                });
+            }
+            Err(source) => {
+                return Err(WeightManifestError::Io { path: cur, source });
+            }
+        };
+        if meta.file_type().is_symlink() {
+            return Err(WeightManifestError::UnsafeSymlinkOrEscape { path: cur });
+        }
+        if idx + 1 < segments.len() && !meta.is_dir() {
+            return Err(WeightManifestError::NotAFile {
+                path: weights_root.join(&entry.path),
+            });
+        }
+    }
+
+    let canonical_file = fs::canonicalize(&cur).map_err(|source| WeightManifestError::Io {
+        path: cur.clone(),
+        source,
+    })?;
+    if !canonical_file.starts_with(canonical_root) || canonical_file == *canonical_root {
+        return Err(WeightManifestError::UnsafeSymlinkOrEscape { path: cur });
+    }
+
+    let lmeta = fs::symlink_metadata(&cur).map_err(|source| WeightManifestError::Io {
+        path: cur.clone(),
+        source,
+    })?;
+    if lmeta.file_type().is_symlink() {
+        return Err(WeightManifestError::UnsafeSymlinkOrEscape { path: cur });
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(WeightManifestError::NotAFile { path: cur });
+    }
+
+    let reported_size = lmeta.len();
+    if reported_size != entry.size_bytes {
+        return Err(WeightManifestError::SizeMismatch {
+            path: cur,
+            expected: entry.size_bytes,
+            actual: reported_size,
+        });
+    }
+
+    let mut file = File::open(&cur).map_err(|source| WeightManifestError::Io {
+        path: cur.clone(),
+        source,
+    })?;
+    let opened_meta = file.metadata().map_err(|source| WeightManifestError::Io {
+        path: cur.clone(),
+        source,
+    })?;
+    if !opened_meta.is_file() {
+        return Err(WeightManifestError::NotAFile { path: cur });
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; HASH_CHUNK_SIZE];
+    let mut total_read = 0u64;
+    loop {
+        let max_remaining = entry
+            .size_bytes
+            .saturating_sub(total_read)
+            .saturating_add(1);
+        let to_read = (buf.len() as u64).min(max_remaining) as usize;
+        let n = file
+            .read(&mut buf[..to_read])
+            .map_err(|source| WeightManifestError::Io {
+                path: cur.clone(),
+                source,
+            })?;
+        if n == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(n as u64);
+        if total_read > entry.size_bytes {
+            return Err(WeightManifestError::SizeMismatch {
+                path: cur,
+                expected: entry.size_bytes,
+                actual: total_read,
+            });
+        }
+        hasher.update(&buf[..n]);
+    }
+
+    if total_read != entry.size_bytes {
+        return Err(WeightManifestError::SizeMismatch {
+            path: cur,
+            expected: entry.size_bytes,
+            actual: total_read,
+        });
+    }
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if actual_sha256 != entry.sha256 {
+        return Err(WeightManifestError::Sha256Mismatch {
+            path: cur,
+            expected: entry.sha256.clone(),
+            actual: actual_sha256,
+        });
+    }
+
+    Ok(())
 }
 
 /// Lockfile tracking installed x0x companion plugins.
@@ -425,11 +927,209 @@ mod tests {
                 socket_path: fae_socket_path(&dir),
                 model: DEFAULT_FAE_MODEL.to_string(),
                 adapter_path: None,
+                verified_signature: true,
+                manifest_sha256: Some("a".repeat(64)),
+                artifact_sha256: Some("b".repeat(64)),
             },
         );
         write_plugins_lock(&lock_path, &lock).expect("write lock");
         let loaded = read_plugins_lock(&lock_path).expect("read lock");
         assert_eq!(loaded, lock);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_lock_backward_compat_deserializes_legacy_records() {
+        let legacy_json = r#"{
+            "version": 1,
+            "plugins": {
+                "fae": {
+                    "id": "fae",
+                    "source": "https://github.com/saorsa-labs/x0x-Fae.git",
+                    "install_dir": "/tmp/fae",
+                    "config_path": "/tmp/fae.toml",
+                    "socket_path": "/tmp/fae.sock",
+                    "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+                }
+            }
+        }"#;
+        let parsed: PluginsLock = serde_json::from_str(legacy_json).expect("parse legacy lock");
+        let rec = parsed.plugins.get("fae").expect("fae record");
+        assert!(!rec.verified_signature);
+        assert!(rec.manifest_sha256.is_none());
+        assert!(rec.artifact_sha256.is_none());
+    }
+
+    #[test]
+    fn weight_manifest_rejects_unsafe_paths_duplicates_and_bad_hashes() {
+        let valid_hash = sha256_hex_bytes(b"weights");
+        let base_manifest = |files: Vec<WeightFileEntry>| PluginWeightManifest {
+            schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+            plugin_id: "fae".to_string(),
+            plugin_version: "0.1.0".to_string(),
+            model_id: DEFAULT_FAE_MODEL.to_string(),
+            files,
+        };
+
+        for bad_path in [
+            "",
+            "/etc/passwd",
+            "../evil.bin",
+            "weights/../../evil.bin",
+            "./weights.bin",
+            "weights/./a.bin",
+            "weights//a.bin",
+            "weights/",
+            "weights\\a.bin",
+            "C:weights.bin",
+            "bad\0path.bin",
+            "bad\npath.bin",
+        ] {
+            let m = base_manifest(vec![WeightFileEntry {
+                path: bad_path.to_string(),
+                sha256: valid_hash.clone(),
+                size_bytes: 7,
+            }]);
+            assert!(
+                matches!(m.validate(), Err(WeightManifestError::InvalidPath { .. })),
+                "expected InvalidPath for {bad_path:?}, got {:?}",
+                m.validate()
+            );
+        }
+
+        let dup = base_manifest(vec![
+            WeightFileEntry {
+                path: "weights/model.safetensors".to_string(),
+                sha256: valid_hash.clone(),
+                size_bytes: 7,
+            },
+            WeightFileEntry {
+                path: "weights/model.safetensors".to_string(),
+                sha256: valid_hash.clone(),
+                size_bytes: 7,
+            },
+        ]);
+        assert!(matches!(
+            dup.validate(),
+            Err(WeightManifestError::DuplicatePath(_))
+        ));
+
+        for bad_sha in [
+            "",
+            "abc",
+            &valid_hash.to_ascii_uppercase(),
+            &format!("{}g", &valid_hash[..63]),
+        ] {
+            let m = base_manifest(vec![WeightFileEntry {
+                path: "weights/model.safetensors".to_string(),
+                sha256: bad_sha.to_string(),
+                size_bytes: 7,
+            }]);
+            assert!(
+                matches!(m.validate(), Err(WeightManifestError::InvalidSha256(_))),
+                "expected InvalidSha256 for {bad_sha:?}"
+            );
+        }
+
+        let bad_schema = PluginWeightManifest {
+            schema_version: 2,
+            ..base_manifest(vec![])
+        };
+        assert!(matches!(
+            bad_schema.validate(),
+            Err(WeightManifestError::UnsupportedSchema {
+                expected: 1,
+                actual: 2
+            })
+        ));
+    }
+
+    #[test]
+    fn verify_weight_manifest_files_checks_hash_size_missing_and_symlink_escape() {
+        let root = PathBuf::from(format!(
+            "/tmp/x0x_api_weights_verify_test_{}",
+            std::process::id()
+        ));
+        let outside = PathBuf::from(format!(
+            "/tmp/x0x_api_weights_outside_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+
+        fs::create_dir_all(root.join("weights")).expect("create weights dir");
+        fs::create_dir_all(&outside).expect("create outside dir");
+
+        let data = b"model-weight-bytes-v1";
+        let weight_path = root.join("weights/adapter.safetensors");
+        fs::write(&weight_path, data).expect("write weight file");
+        let outside_file = outside.join("secret.bin");
+        fs::write(&outside_file, data).expect("write outside file");
+
+        let manifest = PluginWeightManifest {
+            schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
+            plugin_id: "fae".to_string(),
+            plugin_version: "0.1.0".to_string(),
+            model_id: DEFAULT_FAE_MODEL.to_string(),
+            files: vec![WeightFileEntry {
+                path: "weights/adapter.safetensors".to_string(),
+                sha256: sha256_hex_bytes(data),
+                size_bytes: data.len() as u64,
+            }],
+        };
+        verify_weight_manifest_files(&root, &manifest).expect("valid weights verify");
+
+        // Tamper 1 bit
+        let mut tampered = data.to_vec();
+        tampered[0] ^= 0x01;
+        fs::write(&weight_path, &tampered).expect("write tampered");
+        assert!(matches!(
+            verify_weight_manifest_files(&root, &manifest),
+            Err(WeightManifestError::Sha256Mismatch { .. })
+        ));
+
+        // Size mismatch
+        fs::write(&weight_path, b"short").expect("write short");
+        assert!(matches!(
+            verify_weight_manifest_files(&root, &manifest),
+            Err(WeightManifestError::SizeMismatch { .. })
+        ));
+
+        // Missing file
+        fs::remove_file(&weight_path).expect("remove weight");
+        assert!(matches!(
+            verify_weight_manifest_files(&root, &manifest),
+            Err(WeightManifestError::MissingFile { .. })
+        ));
+
+        // Symlink escape outside weights root
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, &weight_path).expect("create symlink");
+            assert!(matches!(
+                verify_weight_manifest_files(&root, &manifest),
+                Err(WeightManifestError::UnsafeSymlinkOrEscape { .. })
+            ));
+            let _ = fs::remove_file(&weight_path);
+
+            // Symlinked directory escape
+            let link_dir = root.join("linked_dir");
+            std::os::unix::fs::symlink(&outside, &link_dir).expect("create dir symlink");
+            let dir_escape_manifest = PluginWeightManifest {
+                files: vec![WeightFileEntry {
+                    path: "linked_dir/secret.bin".to_string(),
+                    sha256: sha256_hex_bytes(data),
+                    size_bytes: data.len() as u64,
+                }],
+                ..manifest.clone()
+            };
+            assert!(matches!(
+                verify_weight_manifest_files(&root, &dir_escape_manifest),
+                Err(WeightManifestError::UnsafeSymlinkOrEscape { .. })
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }
