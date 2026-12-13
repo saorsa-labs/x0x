@@ -461,3 +461,90 @@ fn root_help_and_group_space_mls_doctor_aliases_work() {
         "mls list and group list help must be distinct"
     );
 }
+
+#[test]
+fn plugin_and_voice_subcommands_operate_hermetically_offline() {
+    for sub in [
+        &["plugin", "--help"][..],
+        &["plugin", "install", "--help"][..],
+        &["plugin", "list", "--help"][..],
+        &["plugin", "status", "--help"][..],
+        &["plugin", "remove", "--help"][..],
+        &["voice", "--help"][..],
+        &["voice", "start", "--help"][..],
+        &["voice", "stop", "--help"][..],
+        &["voice", "status", "--help"][..],
+        &["fae", "status", "--help"][..],
+    ] {
+        let out = run_cli(sub).expect("spawn x0x plugin/voice --help");
+        assert!(
+            out.status.success(),
+            "`x0x {}` failed: {}",
+            sub.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let scratch = tempfile::tempdir().expect("scratch home");
+    let scratch_str = scratch.path().to_string_lossy().to_string();
+    let fake_repo = scratch.path().join("src_fae");
+    std::fs::create_dir_all(&fake_repo).expect("create fake plugin repo");
+    std::fs::write(fake_repo.join("README.md"), "# x0x-Fae\n").expect("write readme");
+    let fake_repo_str = fake_repo.to_string_lossy().to_string();
+
+    let run_hermetic = |args: &[&str]| {
+        Command::new(bin_path())
+            .args(args)
+            .env("HOME", &scratch_str)
+            .env("X0X_HOME", &scratch_str)
+            .env("XDG_DATA_HOME", &scratch_str)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("spawn x0x")
+    };
+
+    let inst = run_hermetic(&[
+        "plugin",
+        "install",
+        "personal-helper",
+        "--from-path",
+        &fake_repo_str,
+        "--skip-venv",
+        "--json",
+    ]);
+    assert!(
+        inst.status.success(),
+        "plugin install failed: {}",
+        String::from_utf8_lossy(&inst.stderr)
+    );
+    let inst_json: serde_json::Value =
+        serde_json::from_slice(&inst.stdout).expect("install stdout json");
+    assert_eq!(inst_json["id"], "fae");
+
+    let list = run_hermetic(&["plugin", "list", "--json"]);
+    assert!(list.status.success());
+    let list_json: serde_json::Value =
+        serde_json::from_slice(&list.stdout).expect("list stdout json");
+    assert_eq!(list_json["plugins"].as_array().map(Vec::len), Some(1));
+
+    let st = run_hermetic(&["plugin", "status", "fae", "--json"]);
+    assert!(st.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).expect("status json");
+    assert_eq!(st_json["installed"], true);
+    assert_eq!(st_json["config_exists"], true);
+
+    let voice_st = run_hermetic(&["voice", "status", "--json"]);
+    assert!(voice_st.status.success());
+    let voice_json: serde_json::Value =
+        serde_json::from_slice(&voice_st.stdout).expect("voice status json");
+    assert_eq!(voice_json["running"], false);
+    assert_eq!(voice_json["installed"], true);
+
+    let fae_st = run_hermetic(&["fae", "status", "--json"]);
+    assert!(fae_st.status.success());
+
+    let rm = run_hermetic(&["plugin", "remove", "fae", "--json"]);
+    assert!(rm.status.success());
+    let rm_json: serde_json::Value = serde_json::from_slice(&rm.stdout).expect("remove json");
+    assert_eq!(rm_json["removed"], true);
+}

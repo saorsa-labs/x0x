@@ -189,6 +189,8 @@ m2-launcher = []
 # Hostile gossip injector (`x0xd-forge-injector`) for the convergence harness
 # (#2435). Held out of default builds and `cargo install`.
 forge-injector = []
+# Marker feature for the out-of-process `x0x-Fae` voice-helper sidecar integration.
+voice-helper = []
 
 [dev-dependencies]
 x0x-release = { path = "crates/x0x-release", version = "=0.64.0", features = ["test-api-base-override"] }
