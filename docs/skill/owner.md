@@ -114,7 +114,7 @@ curl -X POST "http://$API/owner/riders" -H "Authorization: Bearer $TOKEN" -H "Co
 # -> {token, token_id, expires_at_unix} — token is stored hashed, lives ≤90 days, default 7
 ```
 
-`groups` is the rider's COMPLETE grant list — **there is no implicit Home grant**: to let a rider reach the Home space you must list the Home group id explicitly (it is delegated like any other group, or not reachable at all). The delegation capability you sign must cover exactly the same scopes. Max 32 granted groups.
+`groups` is the rider's COMPLETE grant list — **there is no implicit Home grant**: to let a rider reach the Home space you must list the Home group id explicitly. The delegation capability you sign must cover exactly the same scopes. Max 32 granted groups.
 
 ### 3.3 What a rider CAN and CANNOT do
 
@@ -124,7 +124,7 @@ Rider tokens are **deny-by-default**: every route not listed returns **403** bef
 |---|---|
 | `POST /groups/:id/send`, `POST /groups/:id/secure/send`, `POST /groups/:id/secure/encrypt` — granted groups | `/groups/:id/secure/decrypt`, `/agent/sign`, `/exec/*` |
 | `/rider/inbox`, `/rider/inbox/ack`, `/rider/events`, `/rider/directory`, `/rider/status`, `/rider/refresh`, `/rider/veto` (`inbox:read`) | `/owner/*`, `/identity/*`, `/sync/*`, `/shutdown` |
-| `/rider/dm/send` (`dm:send`), group-scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
+| `/rider/dm/send` (`dm:send`; target must be `trusted`, same-owner or a `Dm` grant holder), group-scoped `/task-lists/:id/tasks*` (`tasks:read`/`tasks:write`) | `/files/*`, unscoped task lists, owner DMs, admin/diagnostics |
 | `/v1/*` (`infer:use`; 503 `inference_disabled` with no backend) | `/v1/*` without `infer:use` |
 
 Riders auto-refresh via `POST /rider/refresh` with fresh ML-DSA-65 v2 PoP signatures within immutable family ceilings; rotated-token reuse revokes the family (run `x0x harness renew <label>` to recover after a dropped refresh response), and peer riders can pause auto-refresh via `POST /rider/veto` (owner clears with `x0x owner riders clear-vetoes <id>`).

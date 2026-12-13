@@ -27,7 +27,9 @@ use crate::server::rider_inbox::MAX_ACK_MSG_IDS;
 use crate::server::routes::direct::direct_message_send_config;
 use crate::server::sse::SseEvent;
 use crate::server::state::AppState;
-use crate::server::{api_error, api_error_with_reason, forbidden, parse_agent_id_hex};
+use crate::server::{
+    api_error, api_error_with_reason, forbidden, parse_agent_id_hex, parse_machine_id_hex,
+};
 
 pub(in crate::server) const MAX_RIDER_SSE_PER_TOKEN: usize = 4;
 pub(in crate::server) const RIDER_DM_CONTENT_TYPE: &str = "application/x0x-rider-dm+json";
@@ -307,18 +309,36 @@ async fn visible_rows_for_rider(
 
     let revocations = state.agent.revocation_records().await;
     let mut filtered = Vec::with_capacity(raw_rows.len());
+    let mut batch_max_id = batch_max_id;
     for row in raw_rows {
         if matches!(row.record.scope, Scope::Dm(_)) {
-            if let Some(env) = parse_and_verify_rider_dm_envelope(&row, &record.sub_agent_id) {
-                let sender_revoked = revocations.iter().any(|rec| {
-                    rec.subject_kind() == "agent"
-                        && rec.subject_hex() == env.rider_provenance.sub_agent_id
-                });
-                if sender_revoked {
+            let Some((env, rider_owner)) = verified_rider_dm(&row, &record.sub_agent_id) else {
+                continue;
+            };
+            let sender_revoked = revocations.iter().any(|rec| {
+                rec.subject_kind() == "agent"
+                    && rec.subject_hex() == env.rider_provenance.sub_agent_id
+            });
+            if sender_revoked {
+                continue;
+            }
+            match sending_daemon_owner(state, &row.record).await {
+                SenderOwner::Verified(owner) if owner == rider_owner => {}
+                SenderOwner::Verified(_) | SenderOwner::Unverified => {
+                    tracing::debug!(
+                        row_id = row.id,
+                        author = row.record.author_agent.as_deref().unwrap_or(""),
+                        "rider DM hidden: the rider's certificate is not from the sending daemon's verified owner"
+                    );
                     continue;
                 }
-            } else {
-                continue;
+                SenderOwner::Busy => {
+                    // Not a verdict. This row and the rows after it wait for
+                    // the next read, so a stream cursor cannot pass a row
+                    // that was never judged.
+                    batch_max_id = row_id_u64(row.id).saturating_sub(1);
+                    break;
+                }
             }
         }
         if !crate::server::delivery_gate::history_record_delivery_refused(state, &row.record).await
@@ -329,10 +349,76 @@ async fn visible_rows_for_rider(
     Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
 }
 
+/// The user that owns the daemon which sent a stored rider DM.
+enum SenderOwner {
+    Verified(x0x::identity::UserId),
+    /// No certificate for the sender verifies, or the row does not name it.
+    Unverified,
+    /// The evidence store could not be read now. Ask again.
+    Busy,
+}
+
+/// The verified owner of the daemon that authored `record`.
+///
+/// A row this daemon authored is a rider DM between two of its own riders,
+/// and its owner is the local user. Every other author needs a certificate
+/// in the discovery cache or the evidence store that binds exactly that agent.
+async fn sending_daemon_owner(
+    state: &AppState,
+    record: &x0x::history::HistoryRecord,
+) -> SenderOwner {
+    let Some(author) = record
+        .author_agent
+        .as_deref()
+        .and_then(|hex| parse_agent_id_hex(hex).ok())
+    else {
+        return SenderOwner::Unverified;
+    };
+    if author == state.agent.agent_id() {
+        return state
+            .agent
+            .identity()
+            .user_id()
+            .map_or(SenderOwner::Unverified, SenderOwner::Verified);
+    }
+    let Some(machine) = record
+        .author_machine
+        .as_deref()
+        .and_then(|hex| parse_machine_id_hex(hex).ok())
+    else {
+        return SenderOwner::Unverified;
+    };
+    let cache = state.agent.identity_discovery_cache();
+    let revoked = state.agent.revocation_set();
+    match state
+        .agent
+        .owner_trust()
+        .try_verified_sender_owner(cache.as_ref(), revoked.as_ref(), &author, &machine)
+        .await
+    {
+        crate::owner_trust::NonblockingEval::Done(Some(owner)) => SenderOwner::Verified(owner),
+        crate::owner_trust::NonblockingEval::Done(None) => SenderOwner::Unverified,
+        crate::owner_trust::NonblockingEval::Busy => SenderOwner::Busy,
+    }
+}
+
 fn parse_and_verify_rider_dm_envelope(
     row: &StoredRecord,
     target_sub_agent_id: &str,
 ) -> Option<RiderDmEnvelope> {
+    verified_rider_dm(row, target_sub_agent_id).map(|(env, _rider_owner)| env)
+}
+
+/// A rider DM envelope addressed to `target_sub_agent_id` whose provenance
+/// verifies against the row's author, and the user that certified the
+/// sending rider.
+///
+/// That user is not yet bound to the sending daemon. `visible_rows_for_rider`
+/// shows the row only when it is the daemon's verified owner.
+fn verified_rider_dm(
+    row: &StoredRecord,
+    target_sub_agent_id: &str,
+) -> Option<(RiderDmEnvelope, x0x::identity::UserId)> {
     let env: RiderDmEnvelope = serde_json::from_slice(&row.record.payload).ok()?;
     if env.version != RIDER_DM_ENVELOPE_VERSION || env.content_type != RIDER_DM_CONTENT_TYPE {
         return None;
@@ -347,7 +433,7 @@ fn parse_and_verify_rider_dm_envelope(
     let author_agent = row.record.author_agent.as_deref()?;
     // Verify expiry against local daemon ingest time (never trusting remote sent_at_ms).
     let seen_at_secs = u64::try_from(row.record.seen_at_ms.max(0)).unwrap_or(0) / 1_000;
-    x0x::groups::verify_rider_provenance(
+    let (_sub_agent_id, rider_owner) = x0x::groups::public_message::verify_rider_provenance_owner(
         &env.rider_provenance,
         author_agent,
         &expected_scope,
@@ -355,7 +441,7 @@ fn parse_and_verify_rider_dm_envelope(
         seen_at_secs,
     )
     .ok()?;
-    Some(env)
+    Some((env, rider_owner))
 }
 
 async fn latest_visible_id_for_rider(
@@ -1591,8 +1677,151 @@ fn verify_refresh_v2_pop(
     ))
 }
 
+/// The owner's allow policy for a rider DM to the daemon `target`.
+///
+/// It is the ladder the DM gate runs on inbound DMs, so a rider can write
+/// only to a daemon whose DMs this daemon delivers: this daemon, a same-owner
+/// agent (owner trust), a `Trusted` or pinned contact, or a holder of a
+/// current `Dm` ShareGrant. Every other target is refused with `403` and a
+/// reason.
+#[allow(clippy::result_large_err)]
+async fn require_owner_allows_dm(
+    state: &AppState,
+    target: &x0x::identity::AgentId,
+) -> Result<(), Response> {
+    {
+        let revoked = state.agent.revocation_set();
+        let revoked = revoked.read().await;
+        if revoked.revocation_resync_required() {
+            return Err(api_error_with_reason(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "revocation state requires resync; retry the send",
+                "trust_evidence_busy",
+            )
+            .into_response());
+        }
+        if revoked.is_agent_revoked(target) {
+            return Err(api_error_with_reason(
+                StatusCode::FORBIDDEN,
+                "the target daemon is revoked",
+                "target_blocked",
+            )
+            .into_response());
+        }
+    }
+    if *target == state.agent.agent_id() {
+        return Ok(());
+    }
+    if state.contacts.read().await.is_revoked(target) {
+        return Err(api_error_with_reason(
+            StatusCode::FORBIDDEN,
+            "the target daemon is revoked",
+            "target_blocked",
+        )
+        .into_response());
+    }
+    let (decision, evidence_busy) = match state
+        .agent
+        .owner_trust()
+        .try_authority_machine(target)
+        .await
+    {
+        crate::owner_trust::NonblockingEval::Done(Some(machine)) => {
+            {
+                let revoked = state.agent.revocation_set();
+                let revoked = revoked.read().await;
+                if revoked.revocation_resync_required() {
+                    return Err(api_error_with_reason(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "revocation state requires resync; retry the send",
+                        "trust_evidence_busy",
+                    )
+                    .into_response());
+                }
+                if revoked.is_agent_revoked(target)
+                    || revoked.is_machine_revoked(&machine)
+                    || revoked.is_binding_revoked(target, &machine)
+                {
+                    return Err(api_error_with_reason(
+                        StatusCode::FORBIDDEN,
+                        "the target daemon is revoked",
+                        "target_blocked",
+                    )
+                    .into_response());
+                }
+            }
+            state
+                .agent
+                .dm_allow_decision_nonblocking(target, &machine)
+                .await
+        }
+        crate::owner_trust::NonblockingEval::Done(None) => {
+            let contacts = state.contacts.read().await;
+            let decision = match contacts.get(target) {
+                None => x0x::trust::TrustDecision::Unknown,
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Blocked => {
+                    x0x::trust::TrustDecision::RejectBlocked
+                }
+                Some(c) if c.identity_type == x0x::contacts::IdentityType::Pinned => {
+                    x0x::trust::TrustDecision::RejectMachineMismatch
+                }
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Trusted => {
+                    x0x::trust::TrustDecision::Accept
+                }
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Known => {
+                    x0x::trust::TrustDecision::AcceptWithFlag
+                }
+                Some(_) => x0x::trust::TrustDecision::Unknown,
+            };
+            (decision, false)
+        }
+        crate::owner_trust::NonblockingEval::Busy => {
+            let contacts = state.contacts.read().await;
+            let decision = match contacts.get(target) {
+                Some(c) if c.trust_level == x0x::contacts::TrustLevel::Blocked => {
+                    x0x::trust::TrustDecision::RejectBlocked
+                }
+                Some(c)
+                    if c.identity_type != x0x::contacts::IdentityType::Pinned
+                        && c.trust_level == x0x::contacts::TrustLevel::Trusted =>
+                {
+                    x0x::trust::TrustDecision::Accept
+                }
+                _ => x0x::trust::TrustDecision::Unknown,
+            };
+            (decision, true)
+        }
+    };
+    let (reason, detail) = match decision {
+        x0x::trust::TrustDecision::Accept => return Ok(()),
+        x0x::trust::TrustDecision::RejectBlocked => (
+            "target_blocked",
+            "the owner has blocked the target daemon",
+        ),
+        _ if evidence_busy => {
+            return Err(api_error_with_reason(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "owner trust evidence is busy; retry the send",
+                "trust_evidence_busy",
+            )
+            .into_response());
+        }
+        x0x::trust::TrustDecision::RejectMachineMismatch => (
+            "target_machine_mismatch",
+            "the target daemon is pinned to a machine that no authority store names for it",
+        ),
+        x0x::trust::TrustDecision::Unknown | x0x::trust::TrustDecision::AcceptWithFlag => (
+            "target_not_allowed",
+            "the owner's allow policy does not cover the target daemon: it is not a Trusted contact, a same-owner agent or a Dm grant holder",
+        ),
+    };
+    Err(api_error_with_reason(StatusCode::FORBIDDEN, detail, reason).into_response())
+}
+
 /// `POST /rider/dm/send` — scoped rider direct message carrying verified
 /// `RiderProvenance` inside the envelope so a rider never impersonates the owner.
+/// The target daemon must be inside the owner's DM allow policy
+/// ([`require_owner_allows_dm`]).
 pub(in crate::server) async fn rider_dm_send(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -1648,6 +1877,15 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
+    if let Err(refusal) = require_owner_allows_dm(&state, &target_daemon).await {
+        tracing::info!(
+            sub_agent = %sub_agent_id,
+            target_daemon = %req.daemon_agent_id,
+            status = %refusal.status(),
+            "rider DM not sent: the owner's allow policy did not admit the target daemon"
+        );
+        return refusal;
+    }
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
@@ -1695,6 +1933,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    mod issue2471_owner_policy;
 
     #[test]
     fn verify_refresh_v2_pop_enforces_sequence_binding_and_signature() {

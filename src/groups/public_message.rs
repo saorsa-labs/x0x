@@ -408,6 +408,24 @@ pub fn verify_rider_provenance(
     agent_revoked: bool,
     now_unix: u64,
 ) -> Result<String, String> {
+    verify_rider_provenance_owner(provenance, author_agent_id, scope, agent_revoked, now_unix)
+        .map(|(sub_agent_id, _owner)| sub_agent_id)
+}
+
+/// [`verify_rider_provenance`], and the user whose key certified the
+/// sub-agent.
+///
+/// Any user key can sign a certificate, so a chain that verifies says only
+/// that some user vouches for the sub-agent. A receiver that attributes the
+/// rider to the sending daemon's owner must compare this user with that
+/// owner.
+pub(crate) fn verify_rider_provenance_owner(
+    provenance: &RiderProvenance,
+    author_agent_id: &str,
+    scope: &str,
+    agent_revoked: bool,
+    now_unix: u64,
+) -> Result<(String, crate::identity::UserId), String> {
     use base64::Engine as _;
     let cert_bytes = base64::engine::general_purpose::STANDARD
         .decode(&provenance.delegation.cert_b64)
@@ -483,7 +501,10 @@ pub fn verify_rider_provenance(
             "target group is not in the delegation scopes".to_string()
         });
     }
-    Ok(certified_sub)
+    let certifying_user = cert
+        .user_id()
+        .map_err(|_| "delegation certificate has no user id".to_string())?;
+    Ok((certified_sub, certifying_user))
 }
 
 /// Harness-side helper for the delegation flow (review r3): builds the
