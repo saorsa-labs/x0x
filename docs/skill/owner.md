@@ -131,6 +131,8 @@ Riders auto-refresh via `POST /rider/refresh` with fresh ML-DSA-65 v2 PoP signat
 
 Rider sends are signed by the daemon's key but carry a provenance envelope **inside the signed bytes** (sub_agent_id, token id/hash, scope, and the sub-agent-signed delegation capability, ~10 KB) — receivers verify the embedded owner certificate and capability signature, then enforce policy against the **sub-agent**. A daemon can only speak for sub-agents that explicitly authorized it. For Home (`MlsEncrypted`/TreeKEM) the sub-agent must also hold a roster role; TreeKEM member adds need a `treekem_key_package_b64` from the target (an ACP-attached instance provides one).
 
+Rider DMs stay inside your allow policy. `POST /rider/dm/send` reaches only this daemon, your own agents on enrolled machines, `Trusted` or pinned contacts, and holders of a current `Dm` grant; any other target gets `403` with a `reason`. A rider sees an inbound rider DM only when the sending rider's certificate is from the verified owner of the daemon that sent it.
+
 **Lifecycle:** revoke a token (`DELETE /owner/riders/:id`) → it fails on the next request, no restart. Revoke the sub-agent (`DELETE /owner/agents/:id`, ADR-0018 issuer revocation) → its tokens die too and the roster shows `revoked: true`.
 
 **Lost device:** on another of your devices, find the machine id with `x0x owner machines`, then:

@@ -9360,6 +9360,41 @@ async fn evaluate_raw_direct_post_phase_a_trust(
     (decision, false)
 }
 
+impl Agent {
+    /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
+    /// listener runs it after its early drops: a same-owner agent (owner
+    /// trust), a `Trusted` or pinned contact, or a holder of a current `Dm`
+    /// ShareGrant gives [`trust::TrustDecision::Accept`].
+    ///
+    /// The second value is true when the evidence runtime was busy. The
+    /// decision is then not final, and the caller must retry, not refuse.
+    ///
+    /// Pass `origin_authenticated = false` unless the transport or a fresh
+    /// attestation proved that `machine` is where `agent` runs now.
+    pub(crate) async fn dm_allow_decision(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+        origin_authenticated: bool,
+    ) -> (trust::TrustDecision, bool) {
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            self.owner_trust.clone(),
+            std::sync::Arc::clone(&self.identity_discovery_cache),
+        );
+        evaluate_raw_direct_post_phase_a_trust(
+            &self.contact_store,
+            &self.owner_trust,
+            &self.identity_discovery_cache,
+            &self.revocation_set,
+            &share_grant_gate,
+            agent,
+            machine,
+            origin_authenticated,
+        )
+        .await
+    }
+}
+
 async fn dispatch_raw_direct_after_gates_with_policy(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,

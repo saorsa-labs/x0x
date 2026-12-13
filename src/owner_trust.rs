@@ -861,6 +861,35 @@ impl OwnerTrust {
         devices.is_enrolled(machine_id, &owner).await
     }
 
+    /// The machine that an authority store names for `agent_id`: its
+    /// authenticated binding or, when it has none, its usable ADR 0089
+    /// evidence record. A restart empties the bindings and keeps the
+    /// evidence. The discovery cache is announce-only and is not read.
+    ///
+    /// The result is a candidate and grants nothing: the caller still
+    /// evaluates the pair. `Busy` while the evidence store is loading or
+    /// contended.
+    pub(crate) async fn try_authority_machine(
+        &self,
+        agent_id: &AgentId,
+    ) -> NonblockingEval<Option<MachineId>> {
+        let bound = self.bindings.read().await.peek(agent_id);
+        if let Some(binding) = bound {
+            return NonblockingEval::Done(Some(binding.machine_id));
+        }
+        let Some(runtime) = self.evidence() else {
+            return NonblockingEval::Done(None);
+        };
+        if !runtime.ready_now() {
+            return NonblockingEval::Busy;
+        }
+        let now_ms = self.now_unix_secs().saturating_mul(1000);
+        match runtime.try_usable_agent(*agent_id, now_ms) {
+            Ok(view) => NonblockingEval::Done(view.map(|view| view.announcement.machine_id)),
+            Err(()) => NonblockingEval::Busy,
+        }
+    }
+
     /// Look up and verify the sender's `AgentCertificate` from
     /// `discovery_cache`, falling back to `EvidenceRuntime::try_usable`
     /// (non-blocking budget). Returns `NonblockingEval::Busy` when the
