@@ -2274,6 +2274,28 @@ mod tests {
     }
 
     #[test]
+    fn format_inbox_output_shows_owner_for_owner_rider_dm_rows() {
+        let peers = HashMap::new();
+        let items = vec![serde_json::json!({
+            "id": 3,
+            "is_self": false,
+            "same_owner": true,
+            "content_type": "application/x0x-owner-rider-dm+json",
+            "body_b64": BASE64.encode("please review"),
+            "rider_provenance": null,
+            "owner_provenance": {
+                "owner_user_id": "a1b2c3d4".repeat(8),
+                "daemon_agent_id": "bb".repeat(32),
+                "verified_at_ingest": true
+            }
+        })];
+        let out = format_inbox_output("claude", &items, &peers, "plain").unwrap();
+        assert!(out.contains("please review"), "{out}");
+        assert!(out.contains("owner"), "{out}");
+        assert!(!out.contains("unknown"), "{out}");
+    }
+
+    #[test]
     fn resolve_enrol_bin_path_validates_explicit_and_warns_when_missing() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("claude");

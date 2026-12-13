@@ -2259,4 +2259,864 @@ mod tests {
         let missing_author_row = make_row(bytes, None);
         assert!(parse_and_verify_rider_dm_envelope(&missing_author_row, &target_sub_hex).is_none());
     }
+
+    async fn owner_certified_test_state(
+        owner_kp: &x0x::identity::UserKeypair,
+    ) -> anyhow::Result<(Arc<AppState>, tempfile::TempDir)> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+        let (pk, sk) = owner_kp.to_bytes();
+        let owner_clone = x0x::identity::UserKeypair::from_bytes(&pk, &sk)?;
+        let agent = Arc::new(
+            x0x::Agent::builder()
+                .with_machine_key(data_dir.join("machine.key"))
+                .with_agent_key(x0x::identity::AgentKeypair::generate()?)
+                .with_user_key(owner_clone)
+                .with_agent_cert_path(data_dir.join("agent.cert"))
+                .with_peer_cache_disabled()
+                .with_contact_store_path(data_dir.join("contacts.json"))
+                .with_history(x0x::history::HistoryConfig {
+                    enabled: true,
+                    db_path: Some(data_dir.join("history.db")),
+                    ..x0x::history::HistoryConfig::default()
+                })
+                .build()
+                .await?,
+        );
+        let state =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state_at(data_dir, agent)
+                .await?;
+        Ok((state, dir))
+    }
+
+    async fn issue_rider_token_for_test(
+        state: &AppState,
+        sub_agent_id: &str,
+        scopes: &[&str],
+    ) -> RiderTokenRecord {
+        let now = unix_now_secs();
+        let (_tok, record) = state
+            .rider_tokens
+            .lock()
+            .await
+            .issue(
+                sub_agent_id.to_string(),
+                Vec::new(),
+                Some("test-rider".to_string()),
+                3_600,
+                "00".repeat(32),
+                None,
+                None,
+                now,
+                scopes.iter().map(|s| (*s).to_string()).collect(),
+            )
+            .await
+            .expect("issue rider token");
+        record
+    }
+
+    fn rider_actor_from_record(record: &RiderTokenRecord) -> ActorContext {
+        ActorContext::Rider {
+            sub_agent_id: record.sub_agent_id.clone(),
+            token_id: record.token_id,
+            token_hash: record.token_hash.clone(),
+            groups: record.groups.clone(),
+            scopes: record.scopes.clone(),
+        }
+    }
+
+    fn build_owner_rider_dm_payload(
+        cert: &x0x::identity::AgentCertificate,
+        owner_user_id: &str,
+        daemon_agent_id: &str,
+        target_sub_agent_id: &str,
+        body_bytes: &[u8],
+    ) -> Vec<u8> {
+        let cert_b64 = BASE64.encode(cert.to_storage_bytes().expect("cert storage bytes"));
+        let mut out = b"x0x-owner-rider-dm-v1\0".to_vec();
+        let json = serde_json::json!({
+            "v": 1,
+            "target_sub_agent_id": target_sub_agent_id,
+            "body_b64": BASE64.encode(body_bytes),
+            "owner_provenance": {
+                "cert_b64": cert_b64,
+                "owner_user_id": owner_user_id,
+                "daemon_agent_id": daemon_agent_id,
+            }
+        });
+        out.extend_from_slice(&serde_json::to_vec(&json).expect("serialize envelope"));
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn insert_dm_history_row(
+        state: &AppState,
+        _msg_id_seed: u8,
+        scope_agent_hex: &str,
+        author_agent: Option<&str>,
+        author_machine: Option<&str>,
+        direction: x0x::history::Direction,
+        seen_at_secs: u64,
+        payload: Vec<u8>,
+    ) {
+        let msg_id = x0x::history::HistoryRecord::compute_msg_id(None, &payload);
+        let record = x0x::history::HistoryRecord {
+            msg_id,
+            scope: Scope::Dm(scope_agent_hex.to_string()),
+            author_agent: author_agent.map(str::to_string),
+            author_machine: author_machine.map(str::to_string),
+            author_pubkey: None,
+            sent_at_ms: i64::try_from(seen_at_secs * 1_000).unwrap(),
+            seen_at_ms: i64::try_from(seen_at_secs * 1_000).unwrap(),
+            direction,
+            content_type: "application/octet-stream".to_string(),
+            payload,
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: x0x::history::Provenance::VerifiedEnvelope,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        };
+        state
+            .agent
+            .history()
+            .expect("history enabled")
+            .record_committed(record)
+            .await
+            .expect("commit dm history row");
+    }
+
+    async fn read_json_response(resp: Response) -> (StatusCode, serde_json::Value) {
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read response body");
+        let body = serde_json::from_slice(&bytes).expect("parse json response");
+        (status, body)
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_loopback_lands_in_inbox_with_row_shape_wake_and_history() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+
+        let mut wake_rx = state.rider_wake_tx.subscribe();
+        let req: crate::server::routes::direct::DirectSendRequest =
+            serde_json::from_value(serde_json::json!({
+                "agent_id": local_daemon_hex,
+                "payload": BASE64.encode(b"hello own rider"),
+                "target_sub_agent_id": sub_hex,
+            }))
+            .expect("deserialize DirectSendRequest");
+
+        let resp = crate::server::routes::direct::direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(req),
+        )
+        .await
+        .into_response();
+        let (status, send_body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "direct_send body: {send_body}");
+
+        let woken = tokio::time::timeout(Duration::from_millis(200), wake_rx.recv()).await;
+        assert!(woken.is_ok(), "loopback owner->rider DM must signal rider_wake_tx");
+
+        // An outbound DM to a different remote daemon must never appear in the local rider inbox.
+        let remote_daemon_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let remote_daemon_hex = hex::encode(remote_daemon_kp.agent_id().as_bytes());
+        let local_cert = state.agent.identity().agent_certificate().unwrap();
+        let remote_outbound_payload = build_owner_rider_dm_payload(
+            local_cert,
+            &owner_hex,
+            &local_daemon_hex,
+            &sub_hex,
+            b"outbound to remote",
+        );
+        insert_dm_history_row(
+            &state,
+            99,
+            &remote_daemon_hex,
+            Some(&local_daemon_hex),
+            None,
+            x0x::history::Direction::Outbound,
+            unix_now_secs(),
+            remote_outbound_payload,
+        )
+        .await;
+
+        let inbox_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (inbox_status, inbox_body) = read_json_response(inbox_resp).await;
+        assert_eq!(inbox_status, StatusCode::OK, "{inbox_body}");
+        let items = inbox_body["items"].as_array().expect("items array");
+        assert_eq!(items.len(), 1, "expected only loopback row: {inbox_body}");
+        let item = &items[0];
+        assert_eq!(item["content_type"], "application/x0x-owner-rider-dm+json");
+        assert_eq!(item["body_b64"], BASE64.encode(b"hello own rider"));
+        assert!(item["rider_provenance"].is_null(), "{item}");
+        assert_eq!(item["owner_provenance"]["owner_user_id"], owner_hex);
+        assert_eq!(item["owner_provenance"]["daemon_agent_id"], local_daemon_hex);
+        assert_eq!(item["owner_provenance"]["verified_at_ingest"], true);
+        assert_eq!(item["addressed_to_me"], true);
+        assert_eq!(item["is_self"], false);
+        assert_eq!(item["same_owner"], true);
+
+        // Verify GET /history shows the outgoing DM with additive content_type and target_sub_agent_id.
+        use tower::ServiceExt as _;
+        let app = axum::Router::new()
+            .route(
+                "/history",
+                axum::routing::get(crate::server::routes::history::history_list),
+            )
+            .layer(axum::extract::Extension(ActorContext::Owner {
+                durable: true,
+            }))
+            .with_state(Arc::clone(&state));
+        let hist_req = axum::http::Request::get(format!("/history?scope=dm:{local_daemon_hex}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let hist_resp = app.oneshot(hist_req).await.unwrap();
+        let (hist_status, hist_body) = read_json_response(hist_resp).await;
+        assert_eq!(hist_status, StatusCode::OK, "{hist_body}");
+        let records = hist_body["records"].as_array().expect("records array");
+        assert_eq!(records.len(), 1, "{hist_body}");
+        assert_eq!(
+            records[0]["content_type"],
+            "application/x0x-owner-rider-dm+json"
+        );
+        assert_eq!(records[0]["target_sub_agent_id"], sub_hex);
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_inbound_rejects_other_user_cert_and_ownerless_daemon() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let other_owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let other_owner_hex = hex::encode(other_owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_own = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_own_hex = hex::encode(sender_own.agent_id().as_bytes());
+        let own_cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_own).unwrap();
+
+        let sender_other = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_other_hex = hex::encode(sender_other.agent_id().as_bytes());
+        let other_cert =
+            x0x::identity::AgentCertificate::issue(&other_owner_kp, &sender_other).unwrap();
+
+        let sub_hex = "ab".repeat(32);
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+        let now = unix_now_secs();
+
+        let own_payload = build_owner_rider_dm_payload(
+            &own_cert,
+            &owner_hex,
+            &sender_own_hex,
+            &sub_hex,
+            b"from own owner",
+        );
+        let other_payload = build_owner_rider_dm_payload(
+            &other_cert,
+            &other_owner_hex,
+            &sender_other_hex,
+            &sub_hex,
+            b"from other user",
+        );
+        insert_dm_history_row(
+            &state,
+            1,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            own_payload.clone(),
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            2,
+            &sender_other_hex,
+            Some(&sender_other_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            other_payload,
+        )
+        .await;
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1, "must reject other user cert: {body}");
+        assert_eq!(items[0]["body_b64"], BASE64.encode(b"from own owner"));
+        assert_eq!(items[0]["same_owner"], true);
+
+        // Ownerless daemon must fail closed (0 items).
+        let (ownerless_state, _dir2) =
+            crate::server::routes::named_groups::tests::secure_endpoint_test_state()
+                .await
+                .unwrap();
+        let ownerless_rider =
+            issue_rider_token_for_test(&ownerless_state, &sub_hex, &["inbox:read", "dm:read"])
+                .await;
+        insert_dm_history_row(
+            &ownerless_state,
+            3,
+            &sender_own_hex,
+            Some(&sender_own_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            own_payload,
+        )
+        .await;
+        let resp2 = rider_inbox(
+            State(Arc::clone(&ownerless_state)),
+            axum::extract::Extension(rider_actor_from_record(&ownerless_rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status2, body2) = read_json_response(resp2).await;
+        assert_eq!(status2, StatusCode::OK, "{body2}");
+        assert_eq!(body2["items"].as_array().unwrap().len(), 0, "{body2}");
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_rejects_expired_cert_at_seen_at() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let now = unix_now_secs();
+        let expired_cert = x0x::identity::AgentCertificate::issue_with_expiry(
+            &owner_kp,
+            &sender_kp,
+            Some(now - 3_600),
+        )
+        .unwrap();
+        assert!(expired_cert.verify().is_ok());
+        assert!(expired_cert.is_expired(now));
+
+        let fresh_cert =
+            x0x::identity::AgentCertificate::issue_with_expiry(&owner_kp, &sender_kp, None)
+                .unwrap();
+
+        let sub_hex = "cd".repeat(32);
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+
+        let expired_payload = build_owner_rider_dm_payload(
+            &expired_cert,
+            &owner_hex,
+            &sender_hex,
+            &sub_hex,
+            b"expired cert message",
+        );
+        let fresh_payload = build_owner_rider_dm_payload(
+            &fresh_cert,
+            &owner_hex,
+            &sender_hex,
+            &sub_hex,
+            b"fresh cert message",
+        );
+        insert_dm_history_row(
+            &state,
+            10,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            expired_payload,
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            11,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            fresh_payload,
+        )
+        .await;
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let items = body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "expired cert must be rejected: {body}");
+        assert_eq!(items[0]["body_b64"], BASE64.encode(b"fresh cert message"));
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_rejects_revoked_sender_and_revoked_rider() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let sender_cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_kp).unwrap();
+        let sub_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sub_hex = hex::encode(sub_kp.agent_id().as_bytes());
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+        let now = unix_now_secs();
+
+        let payload = build_owner_rider_dm_payload(
+            &sender_cert,
+            &owner_hex,
+            &sender_hex,
+            &sub_hex,
+            b"from revoked sender",
+        );
+        insert_dm_history_row(
+            &state,
+            20,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            payload,
+        )
+        .await;
+
+        let resp_before = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status_before, body_before) = read_json_response(resp_before).await;
+        assert_eq!(status_before, StatusCode::OK, "{body_before}");
+        assert_eq!(
+            body_before["items"].as_array().unwrap().len(),
+            1,
+            "unrevoked sender row must be visible before revocation: {body_before}"
+        );
+
+        // Revoke sender agent.
+        let sender_rev = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::Agent(sender_kp.agent_id()),
+            sender_kp.public_key(),
+            sender_kp.secret_key(),
+            now,
+            None,
+        )
+        .unwrap();
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(sender_rev, None)
+            .unwrap();
+
+        let resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"].as_array().unwrap().len(), 0, "{body}");
+
+        // Revoke target rider.
+        let rider_rev = x0x::revocation::RevocationRecord::sign(
+            x0x::revocation::RevokedSubject::Agent(sub_kp.agent_id()),
+            sub_kp.public_key(),
+            sub_kp.secret_key(),
+            now,
+            None,
+        )
+        .unwrap();
+        state
+            .agent
+            .revocation_set()
+            .write()
+            .await
+            .verify_and_insert(rider_rev, None)
+            .unwrap();
+
+        let resp_revoked = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        assert_eq!(resp_revoked.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_requires_dm_read_scope() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_kp).unwrap();
+        let now = unix_now_secs();
+
+        let sub_no_dm = "11".repeat(32);
+        let sub_with_dm = "22".repeat(32);
+        let rider_no_dm = issue_rider_token_for_test(&state, &sub_no_dm, &["inbox:read"]).await;
+        let rider_with_dm =
+            issue_rider_token_for_test(&state, &sub_with_dm, &["inbox:read", "dm:read"]).await;
+
+        let p1 = build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_no_dm, b"secret");
+        let p2 =
+            build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_with_dm, b"visible");
+        insert_dm_history_row(
+            &state,
+            30,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            p1,
+        )
+        .await;
+        insert_dm_history_row(
+            &state,
+            31,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            p2,
+        )
+        .await;
+
+        let resp_no = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider_no_dm)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (_, body_no) = read_json_response(resp_no).await;
+        assert_eq!(body_no["items"].as_array().unwrap().len(), 0, "{body_no}");
+
+        let resp_yes = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider_with_dm)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (_, body_yes) = read_json_response(resp_yes).await;
+        assert_eq!(body_yes["items"].as_array().unwrap().len(), 1, "{body_yes}");
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_ack_and_latest_id_include_owner_rows() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let owner_hex = hex::encode(owner_kp.user_id().as_bytes());
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+
+        let sender_kp = x0x::identity::AgentKeypair::generate().unwrap();
+        let sender_hex = hex::encode(sender_kp.agent_id().as_bytes());
+        let cert = x0x::identity::AgentCertificate::issue(&owner_kp, &sender_kp).unwrap();
+        let now = unix_now_secs();
+        let sub_hex = "33".repeat(32);
+        let rider = issue_rider_token_for_test(&state, &sub_hex, &["inbox:read", "dm:read"]).await;
+
+        for (seed, msg) in [(40u8, b"m1".as_slice()), (41u8, b"m2".as_slice())] {
+            let p = build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_hex, msg);
+            insert_dm_history_row(
+                &state,
+                seed,
+                &sender_hex,
+                Some(&sender_hex),
+                None,
+                x0x::history::Direction::Inbound,
+                now,
+                p,
+            )
+            .await;
+        }
+
+        let inbox_resp = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (_, inbox_body) = read_json_response(inbox_resp).await;
+        let items = inbox_body["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{inbox_body}");
+        let second_id = items[1]["id"].as_u64().unwrap();
+
+        let ack_resp = rider_inbox_ack(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Json(RiderAckRequest {
+                up_to_id: Some(u64::MAX),
+                msg_ids: Vec::new(),
+            }),
+        )
+        .await;
+        let (ack_status, ack_body) = read_json_response(ack_resp).await;
+        assert_eq!(ack_status, StatusCode::OK, "{ack_body}");
+        assert_eq!(ack_body["cursor"].as_u64(), Some(second_id), "{ack_body}");
+
+        let p3 = build_owner_rider_dm_payload(&cert, &owner_hex, &sender_hex, &sub_hex, b"m3");
+        insert_dm_history_row(
+            &state,
+            42,
+            &sender_hex,
+            Some(&sender_hex),
+            None,
+            x0x::history::Direction::Inbound,
+            now,
+            p3,
+        )
+        .await;
+        let inbox_resp2 = rider_inbox(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Query(RiderInboxParams {
+                after_id: None,
+                limit: None,
+                scope: None,
+                include_acked: None,
+            }),
+        )
+        .await;
+        let (_, inbox_body2) = read_json_response(inbox_resp2).await;
+        let third_msg_id = inbox_body2["items"][0]["msg_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let ack_resp2 = rider_inbox_ack(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(rider_actor_from_record(&rider)),
+            Json(RiderAckRequest {
+                up_to_id: None,
+                msg_ids: vec![third_msg_id],
+            }),
+        )
+        .await;
+        let (_, ack_body2) = read_json_response(ack_resp2).await;
+        assert_eq!(ack_body2["acked_msg_ids"], 1, "{ack_body2}");
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_plain_send_with_prefix_or_content_type_rejected() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let local_daemon_hex = hex::encode(state.agent.agent_id().as_bytes());
+
+        for payload in [
+            b"x0x-owner-rider-dm-v1\0{\"v\":1}".to_vec(),
+            br#"{"content_type":"application/x0x-owner-rider-dm+json","body":"spoof"}"#.to_vec(),
+        ] {
+            let req: crate::server::routes::direct::DirectSendRequest =
+                serde_json::from_value(serde_json::json!({
+                    "agent_id": local_daemon_hex,
+                    "payload": BASE64.encode(&payload),
+                }))
+                .unwrap();
+            let resp = crate::server::routes::direct::direct_send(
+                State(Arc::clone(&state)),
+                axum::extract::Extension(ActorContext::Owner { durable: true }),
+                Json(req),
+            )
+            .await
+            .into_response();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_remote_target_lacking_capability_bit_returns_409() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let sub_hex = "44".repeat(32);
+
+        let old_peer = x0x::identity::AgentKeypair::generate().unwrap().agent_id();
+        let kem = x0x::groups::kem_envelope::AgentKemKeypair::generate().unwrap();
+        let mut caps = x0x::dm::DmCapabilities::v2_durable_gossip_ready(kem.public_bytes);
+        caps.application_registry = x0x::dm::CapabilityRegistry {
+            version: 1,
+            bits: x0x::dm::CapabilityRegistry::current().bits & !(1u64 << 28),
+        };
+        assert!(state.agent.capability_store().insert(
+            old_peer,
+            x0x::identity::MachineId([7; 32]),
+            caps,
+            x0x::dm_capability::now_unix_ms(),
+        ));
+
+        let req_old: crate::server::routes::direct::DirectSendRequest =
+            serde_json::from_value(serde_json::json!({
+                "agent_id": hex::encode(old_peer.as_bytes()),
+                "payload": BASE64.encode(b"hi old daemon"),
+                "target_sub_agent_id": sub_hex,
+            }))
+            .unwrap();
+        let resp_old = crate::server::routes::direct::direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(req_old),
+        )
+        .await
+        .into_response();
+        let (status_old, body_old) = read_json_response(resp_old).await;
+        assert_eq!(status_old, StatusCode::CONFLICT, "{body_old}");
+        assert_eq!(body_old["error"], "recipient_upgrade_required", "{body_old}");
+        assert!(
+            body_old["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("owner_rider_dm_v1"),
+            "{body_old}"
+        );
+
+        let unknown_peer = x0x::identity::AgentKeypair::generate().unwrap().agent_id();
+        let req_unk: crate::server::routes::direct::DirectSendRequest =
+            serde_json::from_value(serde_json::json!({
+                "agent_id": hex::encode(unknown_peer.as_bytes()),
+                "payload": BASE64.encode(b"hi unknown daemon"),
+                "target_sub_agent_id": sub_hex,
+            }))
+            .unwrap();
+        let resp_unk = crate::server::routes::direct::direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(req_unk),
+        )
+        .await
+        .into_response();
+        let (status_unk, body_unk) = read_json_response(resp_unk).await;
+        assert_eq!(status_unk, StatusCode::CONFLICT, "{body_unk}");
+        assert_eq!(
+            body_unk["error"], "recipient_capability_unavailable",
+            "{body_unk}"
+        );
+        assert!(
+            body_unk["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("owner_rider_dm_v1"),
+            "{body_unk}"
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_rider_dm_queued_send_wraps_envelope_in_outbox() {
+        let owner_kp = x0x::identity::UserKeypair::generate().unwrap();
+        let (state, _dir) = owner_certified_test_state(&owner_kp).await.unwrap();
+        let remote_peer = x0x::identity::AgentKeypair::generate().unwrap().agent_id();
+        let sub_hex = "55".repeat(32);
+        let now_ms = x0x::dm::now_unix_ms();
+
+        let req: crate::server::routes::direct::DirectSendRequest =
+            serde_json::from_value(serde_json::json!({
+                "agent_id": hex::encode(remote_peer.as_bytes()),
+                "payload": BASE64.encode(b"queued to rider"),
+                "logical_id": "owner-rider-queued-1",
+                "deliver_until_ms": now_ms + 60_000,
+                "target_sub_agent_id": sub_hex,
+            }))
+            .unwrap();
+        let resp = crate::server::routes::direct::direct_send(
+            State(Arc::clone(&state)),
+            axum::extract::Extension(ActorContext::Owner { durable: true }),
+            Json(req),
+        )
+        .await
+        .into_response();
+        let (status, body) = read_json_response(resp).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+
+        let queued = state.direct_send_outbox.snapshot().await;
+        assert_eq!(queued.len(), 1);
+        assert!(
+            queued[0].payload.starts_with(b"x0x-owner-rider-dm-v1\0"),
+            "outbox payload must carry the owner-rider envelope"
+        );
+    }
 }

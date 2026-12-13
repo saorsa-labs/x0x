@@ -6222,4 +6222,31 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn direct_send_parses_to_rider_with_required_daemon_and_message() {
+        let sub = "aa".repeat(32);
+        let daemon = "bb".repeat(32);
+        let ok = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            "--to-rider",
+            &sub,
+            &daemon,
+            "hello rider",
+        ]);
+        assert!(
+            ok.is_ok(),
+            "expected --to-rider <sub_agent_id> <daemon_agent_id> <msg> to parse: {:?}",
+            ok.err()
+        );
+
+        let missing_daemon =
+            Cli::try_parse_from(["x0x", "direct", "send", "--to-rider", &sub, "hello rider"]);
+        assert!(
+            missing_daemon.is_err(),
+            "daemon_agent_id must remain required when --to-rider is set"
+        );
+    }
 }
