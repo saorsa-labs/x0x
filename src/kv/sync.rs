@@ -457,6 +457,7 @@ struct RetainedPruneRepair<'a> {
     gate: Option<&'a GssPublicationGate>,
     signing: Option<&'a Arc<AuthorSigning>>,
     encrypted: bool,
+    parked_converged: &'a std::sync::atomic::AtomicBool,
     cancel: &'a tokio_util::sync::CancellationToken,
     #[cfg(test)]
     retry_override: &'a AtomicU64,
@@ -518,6 +519,11 @@ impl RetainedImageRepair {
         self.in_flight = false;
     }
 
+    fn clear(&mut self) {
+        self.remaining = 0;
+        self.not_before = None;
+    }
+
     fn retry_deadline(&self) -> Option<std::time::Instant> {
         if self.remaining == 0 || self.in_flight {
             None
@@ -565,12 +571,31 @@ async fn reap_pruned_retained_images(repair: &RetainedPruneRepair<'_>) -> Retain
             .counters
             .incomplete_retained_images_pruned
             .fetch_add(dropped, Ordering::Relaxed);
+        if repair
+            .parked_converged
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tracing::debug!(
+                store_id = %repair.store_id,
+                dropped,
+                "pruned incomplete retained image on parked store; skipping re-request (beacons own repair)"
+            );
+            lock_retained_repair(repair.repair_state).clear();
+            return RetainedRepairPoll::Continue;
+        }
         tracing::warn!(
             store_id = %repair.store_id,
             dropped,
             "pruned incomplete retained image after the inflight TTL; re-requesting full state"
         );
         lock_retained_repair(repair.repair_state).note_drop();
+    }
+    if repair
+        .parked_converged
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        lock_retained_repair(repair.repair_state).clear();
+        return RetainedRepairPoll::Continue;
     }
     if repair.cancel.is_cancelled() {
         return RetainedRepairPoll::Cancelled;
@@ -1223,6 +1248,7 @@ struct RequestSlotScheduler {
     initialized: bool,
     refresh_tick: tokio::time::Interval,
     digest_beacon: Option<DigestBeaconPlan>,
+    parked_converged: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct RequestSlotContext<'a> {
@@ -1252,7 +1278,13 @@ impl RequestSlotScheduler {
             initialized: false,
             refresh_tick,
             digest_beacon: None,
+            parked_converged: None,
         }
+    }
+
+    fn with_parked_converged(mut self, parked: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.parked_converged = Some(parked);
+        self
     }
 
     fn with_encrypted_reader(mut self, ctx: SharedKvSecureContext, reader: AgentId) -> Self {
@@ -1434,7 +1466,12 @@ impl RequestSlotScheduler {
                         } => {
                             if changed.is_err() { return false; }
                             match self.observe_change(evidence) {
-                                Some(true) => continue 'schedule,
+                                Some(true) => {
+                                    if let Some(parked) = self.parked_converged.as_ref() {
+                                        parked.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                    continue 'schedule;
+                                }
                                 Some(false) => {},
                                 None => return false,
                             }
@@ -1462,6 +1499,9 @@ impl RequestSlotScheduler {
                                 let _ = divergence.borrow_and_update();
                             }
                             reset_public_served_evidence(evidence, self.version);
+                            if let Some(parked) = self.parked_converged.as_ref() {
+                                parked.store(false, std::sync::atomic::Ordering::Release);
+                            }
                             bootstrap_active.store(true, std::sync::atomic::Ordering::Relaxed);
                             self.attempt = 0;
                             self.published_requests = 0;
@@ -1614,6 +1654,9 @@ impl RequestSlotScheduler {
                     // other plain stores keep the legacy exit.
                     if self.changes.is_some() || self.digest_beacon.is_some() {
                         bootstrap_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(parked) = self.parked_converged.as_ref() {
+                            parked.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if let Some(plan) = self.digest_beacon.as_mut() {
                             if let Some(divergence) = plan.divergence.as_mut() {
                                 // Divergence heard before parking was handled
@@ -1625,6 +1668,9 @@ impl RequestSlotScheduler {
                         }
                         self.converged = true;
                         continue 'schedule;
+                    }
+                    if let Some(parked) = self.parked_converged.as_ref() {
+                        parked.store(true, std::sync::atomic::Ordering::Release);
                     }
                     return false;
                 }
@@ -1796,6 +1842,10 @@ pub struct KvStoreSync {
     /// Bounded re-request still owed after an incomplete retained image is
     /// pruned. The listener and a direct reap share it.
     retained_image_repair: Arc<std::sync::Mutex<RetainedImageRepair>>,
+    /// `true` once the requester has converged/parked and no divergence wake
+    /// is active. Used by `reap_pruned_retained_images` to suppress post-heal
+    /// repair requests (beacons own post-convergence repair).
+    parked_converged: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     retained_publish_test: Arc<std::sync::Mutex<RetainedPublishTestState>>,
     #[cfg(test)]
@@ -2014,6 +2064,7 @@ impl KvStoreSync {
             author_signing: None,
             retained_pages: Arc::new(std::sync::Mutex::new(RetainedPagePool::default())),
             retained_image_repair: Arc::new(std::sync::Mutex::new(RetainedImageRepair::default())),
+            parked_converged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             retained_publish_test: Arc::new(std::sync::Mutex::new(
                 RetainedPublishTestState::default(),
@@ -2401,8 +2452,17 @@ impl KvStoreSync {
             .ok_or_else(|| {
                 KvError::Gossip("group history topic is too large for signed V3".to_string())
             })?;
-        let frames =
-            crate::kv::retained_paging::split_image(retained, max_wire.saturating_sub(16 * 1024))?;
+        let max_payload = max_wire.saturating_sub(16 * 1024);
+        let (frames, is_paged) = if retained.len() <= max_payload
+            && !crate::kv::retained_paging::has_paged_magic(retained)
+        {
+            (vec![retained.to_vec()], false)
+        } else {
+            (
+                crate::kv::retained_paging::split_image(retained, max_payload)?,
+                true,
+            )
+        };
         let trace_store_id = if tracing::enabled!(
             target: "x0x.kv.gss_trace",
             tracing::Level::DEBUG
@@ -2490,7 +2550,7 @@ impl KvStoreSync {
             result.map_err(|error| {
                 KvError::Gossip(format!("retained image publish failed: {error}"))
             })?;
-            if frame_index > 0 {
+            if !is_paged || frame_index > 0 {
                 if let Some(counters) = publish.counters {
                     counters
                         .retained_pages_served
@@ -3474,6 +3534,8 @@ impl KvStoreSync {
         // count match the served content, so a beacon alone can never
         // truncate state a converged replica legitimately holds.
         let bootstrap_active = Arc::new(std::sync::atomic::AtomicBool::new(bootstrap_needed));
+        self.parked_converged
+            .store(!bootstrap_needed, std::sync::atomic::Ordering::Release);
         let store_is_sealed = store_is_encrypted || store_is_treekem;
         // Sealed stores watch peer beacons on all replicas; plain Signed stores
         // watch owner beacons on non-owner replicas only (#2502).
@@ -3635,6 +3697,7 @@ impl KvStoreSync {
         let listener_gate = self.gss_publication_gate.clone();
         let listener_state_topic = self.state_sync_topic();
         let listener_repair = Arc::clone(&self.retained_image_repair);
+        let listener_parked_converged = Arc::clone(&self.parked_converged);
         #[cfg(test)]
         let listener_prune_wait_override = Arc::clone(&self.retained_prune_wait_override);
         #[cfg(test)]
@@ -3672,6 +3735,7 @@ impl KvStoreSync {
                         gate: listener_gate.as_ref(),
                         signing: listener_signing.as_ref(),
                         encrypted: listener_is_encrypted,
+                        parked_converged: listener_parked_converged.as_ref(),
                         cancel: &listener_cancel,
                         #[cfg(test)]
                         retry_override: listener_retry_override.as_ref(),
@@ -3985,6 +4049,7 @@ impl KvStoreSync {
         let local_agent_id = self.local_agent_id;
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
+        let responder_parked_converged = Arc::clone(&self.parked_converged);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
         // store is encrypted (enforced by the startup guard above).
@@ -4706,6 +4771,8 @@ impl KvStoreSync {
                                 local_digest,
                             )
                         {
+                            responder_parked_converged
+                                .store(false, std::sync::atomic::Ordering::Release);
                             tracing::debug!(
                                 store_id = %responder_store_id,
                                 "peer digest beacon disagrees with local state; \
@@ -4849,6 +4916,7 @@ impl KvStoreSync {
             let requester_digest_beacon = digest_beacon_hook;
             let requester_beacon_idle_backoff = is_plain_signed && local_is_owner;
             let requester_start_parked = !bootstrap_needed;
+            let requester_parked_converged = Arc::clone(&self.parked_converged);
             #[cfg(test)]
             let requester_loop_exits = Arc::clone(&self.loop_exits);
             // #765 r4: the loop-exit tracker wraps the WHOLE loop future,
@@ -4860,7 +4928,8 @@ impl KvStoreSync {
                 // cancelled, torn down) — the listener's verified
                 // full-replace adopt must never fire outside bootstrap.
                 let _guard = BootstrapGuard(Arc::clone(&requester_bootstrap_active));
-                let mut schedule = RequestSlotScheduler::new(requester_public_changes);
+                let mut schedule = RequestSlotScheduler::new(requester_public_changes)
+                    .with_parked_converged(requester_parked_converged);
                 if requester_digest_beacon.is_some() || requester_digest_divergence.is_some() {
                     schedule = schedule
                         .with_digest_beacon(requester_digest_beacon, requester_digest_divergence);
@@ -5537,6 +5606,7 @@ impl KvStoreSync {
             gate: self.gss_publication_gate.as_ref(),
             signing: self.author_signing.as_ref(),
             encrypted,
+            parked_converged: self.parked_converged.as_ref(),
             cancel: &self.cancel,
             #[cfg(test)]
             retry_override: self.retained_repair_retry_override.as_ref(),
