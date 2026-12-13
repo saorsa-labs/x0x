@@ -1456,6 +1456,12 @@ jobs:
       - name: Run the upgrade journal integration tests
         run: cargo test --test upgrade_journal
 
+      # #2352: durable private-file writes and the consent clear fsync their
+      # parent directory. A read-only directory open fails on Windows with
+      # os error 5. Temp dirs only, no daemon and no network.
+      - name: Run the durable storage suite
+        run: cargo test --lib windows_durable_storage
+
       # #1764: process-level acceptance of the flush owner on this hosted
       # Windows Server runner. The real x0xd runs under the real
       # `x0x autostart` v2 wrapper with an isolated loopback config (no seeds,

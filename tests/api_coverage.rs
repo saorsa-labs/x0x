@@ -356,6 +356,11 @@ const COVERED: &[CoveredEndpoint] = &[
     covered!(Get, "/contacts", daemon_api_list_contacts),
     covered!(Post, "/contacts", daemon_api_add_contact),
     covered!(Post, "/contacts/trust", daemon_api_quick_trust),
+    covered!(
+        Post,
+        "/contacts/prune",
+        contacts_prune_lists_then_removes_announce_only_contacts
+    ),
     covered!(Patch, "/contacts/:agent_id", daemon_api_update_contact),
     covered!(Delete, "/contacts/:agent_id", daemon_api_delete_contact),
     covered!(
@@ -828,6 +833,12 @@ const COVERAGE_MARKER_SOURCES: &[(&str, &str)] = &[
     (
         "src/server/routes/named_groups/tests/issue646_base_roster_fetch.rs",
         include_str!("../src/server/routes/named_groups/tests/issue646_base_roster_fetch.rs"),
+    ),
+    // #2384: the contact prune route's coverage lives in the contacts
+    // route lib tests.
+    (
+        "src/server/routes/contacts/tests.rs",
+        include_str!("../src/server/routes/contacts/tests.rs"),
     ),
     // #1109: the queued-send cancel route's coverage lives in the direct
     // route lib tests.

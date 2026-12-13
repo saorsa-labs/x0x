@@ -692,6 +692,8 @@ pub(super) fn requires_durable_owner(method: &Method, path: &str) -> bool {
                     | "/groups/secure/open-envelope"
                     // ADR 0116 §4: the runtime history trim.
                     | "/history/retain"
+                    // #2384: the prune removes contacts in bulk.
+                    | "/contacts/prune"
                     // ADR-0074 §1: named forwards resolve (and pin) a name.
                     | "/forwards"
                     // #1392: David approved 22 Oct 2026 13:30 BST. An owner

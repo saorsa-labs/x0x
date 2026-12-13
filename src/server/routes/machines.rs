@@ -320,8 +320,29 @@ pub(in crate::server) async fn pin_machine(
     };
     let machine_id = MachineId(machine_bytes);
 
-    let mut store = state.contacts.write().await;
-    let pinned = store.pin_machine(&agent_id, &machine_id);
+    let mut pinned = state
+        .contacts
+        .write()
+        .await
+        .pin_machine(&agent_id, &machine_id);
+    if !pinned {
+        // An announcement leaves no machine record for an agent that is
+        // not a contact (#2384). The pin takes the record from the
+        // discovery cache when that cache names this machine for the agent
+        // (its last authenticated announcement, or an imported card).
+        let discovered_here = {
+            let cache = state.agent.identity_discovery_cache();
+            let cache = cache.read().await;
+            cache
+                .get(&agent_id)
+                .is_some_and(|seen| seen.machine_id == machine_id)
+        };
+        if discovered_here && machine_id.0 != [0; 32] {
+            let mut store = state.contacts.write().await;
+            store.add_machine(&agent_id, MachineRecord::new(machine_id, None));
+            pinned = store.pin_machine(&agent_id, &machine_id);
+        }
+    }
 
     (
         StatusCode::OK,

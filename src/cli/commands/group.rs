@@ -82,6 +82,15 @@ pub async fn info(client: &DaemonClient, group_id: &str) -> Result<()> {
     client.run_get(&format!("/groups/{group_id}")).await
 }
 
+/// Validate `x0x group update` flags before daemon discovery.
+pub fn validate_update_args(name: Option<&str>, description: Option<&str>) -> Result<()> {
+    ensure!(
+        name.is_some() || description.is_some(),
+        "group update requires at least one of: --new-name, --description"
+    );
+    Ok(())
+}
+
 /// `x0x group update` — PATCH /groups/:id.
 pub async fn update(
     client: &DaemonClient,
@@ -89,10 +98,7 @@ pub async fn update(
     name: Option<&str>,
     description: Option<&str>,
 ) -> Result<()> {
-    ensure!(
-        name.is_some() || description.is_some(),
-        "group update requires at least one of: --new-name, --description"
-    );
+    validate_update_args(name, description)?;
     client.ensure_running().await?;
     let mut body = json!({});
     if let Some(n) = name {
@@ -256,6 +262,27 @@ pub async fn leave(client: &DaemonClient, group_id: &str) -> Result<()> {
 
 // ── Policy / roles / bans ───────────────────────────────────────────────
 
+/// Validate `x0x group policy` flags before daemon discovery.
+pub fn validate_policy_args(
+    preset: Option<&str>,
+    discoverability: Option<&str>,
+    admission: Option<&str>,
+    confidentiality: Option<&str>,
+    read_access: Option<&str>,
+    write_access: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        preset.is_some()
+            || discoverability.is_some()
+            || admission.is_some()
+            || confidentiality.is_some()
+            || read_access.is_some()
+            || write_access.is_some(),
+        "group policy requires at least one of: --preset, --discoverability, --admission, --confidentiality, --read-access, --write-access"
+    );
+    Ok(())
+}
+
 /// `x0x group policy` — PATCH /groups/:id/policy.
 ///
 /// Accepts either a preset name via `--preset` or individual axes via the
@@ -273,15 +300,14 @@ pub async fn policy(
     read_access: Option<&str>,
     write_access: Option<&str>,
 ) -> Result<()> {
-    ensure!(
-        preset.is_some()
-            || discoverability.is_some()
-            || admission.is_some()
-            || confidentiality.is_some()
-            || read_access.is_some()
-            || write_access.is_some(),
-        "group policy requires at least one of: --preset, --discoverability, --admission, --confidentiality, --read-access, --write-access"
-    );
+    validate_policy_args(
+        preset,
+        discoverability,
+        admission,
+        confidentiality,
+        read_access,
+        write_access,
+    )?;
     client.ensure_running().await?;
     let mut body = json!({});
     if let Some(v) = preset {
