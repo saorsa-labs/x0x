@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -861,13 +862,14 @@ def tasks(local_token: str, studio_token: str) -> None:
 def kv_store(local_token: str, studio_token: str) -> None:
     store_id = f"live-kv-{RUN_ID}"
     http_json(LOCAL_API, local_token, "POST", "/stores", {"name": "Live KV", "topic": store_id})
-    http_json(TUNNEL_PORT, studio_token, "POST", f"/stores/{store_id}/join")
+    store_seg = urllib.parse.quote(store_id, safe="")
+    http_json(TUNNEL_PORT, studio_token, "POST", f"/stores/{store_seg}/join")
     value = f"kv from macbook {RUN_ID}"
     http_json(
         LOCAL_API,
         local_token,
         "PUT",
-        f"/stores/{store_id}/proof",
+        f"/stores/{store_seg}/proof",
         {"value": b64(value), "content_type": "text/plain"},
     )
     got = None
@@ -877,7 +879,7 @@ def kv_store(local_token: str, studio_token: str) -> None:
                 TUNNEL_PORT,
                 studio_token,
                 "GET",
-                f"/stores/{store_id}/proof",
+                f"/stores/{store_seg}/proof",
                 require_ok=False,
             )
             if response.get("value"):
@@ -889,7 +891,11 @@ def kv_store(local_token: str, studio_token: str) -> None:
     if got != value:
         die("studio reads macbook KV value after join", repr(got))
     ok("studio reads macbook KV value after join", value)
-    http_json(LOCAL_API, local_token, "DELETE", f"/stores/{store_id}/proof")
+    listed = http_json(TUNNEL_PORT, studio_token, "GET", f"/stores/{store_seg}/keys")
+    if "proof" not in json.dumps(listed):
+        die("studio lists the KV keys after join", repr(listed))
+    ok("studio lists the KV keys after join", "proof")
+    http_json(LOCAL_API, local_token, "DELETE", f"/stores/{store_seg}/proof")
 
 
 def spaces(local_token: str, studio_token: str) -> None:

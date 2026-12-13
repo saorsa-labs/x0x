@@ -5,7 +5,7 @@
 //! `cli_name` in the registry matches the clap subcommand in
 //! `src/bin/x0x.rs`. The `parity_cli` integration test guards this.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient};
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 
@@ -207,6 +207,8 @@ pub async fn join_status(client: &DaemonClient, group_id: &str) -> Result<()> {
 
 /// `x0x group join --wait <secs>` — poll join-status until terminal or the
 /// window closes; prints the typed refusal when one is recorded (#477).
+/// `awaiting_keys` keeps waiting: the seat exists but its TreeKEM Welcome
+/// has not been applied yet.
 pub async fn join_wait(client: &DaemonClient, group_id: &str, seconds: u64) -> Result<()> {
     client.ensure_running().await?;
     // #477 (r1 review item 11): checked — `Instant + Duration` panics on
@@ -226,7 +228,7 @@ pub async fn join_wait(client: &DaemonClient, group_id: &str, seconds: u64) -> R
         let pending = resp
             .get("join_state")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| s == "pending_authority_commit");
+            .is_some_and(|s| matches!(s, "pending_authority_commit" | "awaiting_keys"));
         if !pending || std::time::Instant::now() >= deadline {
             print_value(client.format(), &resp);
             return Ok(());
@@ -463,12 +465,33 @@ pub async fn cancel_request(client: &DaemonClient, group_id: &str, request_id: &
 
 // ── Discovery ───────────────────────────────────────────────────────────
 
-/// `x0x group discover` — GET /groups/discover?q=...
-pub async fn discover(client: &DaemonClient, query: Option<&str>) -> Result<()> {
+/// `x0x group discover` — GET /groups/discover?q=...&tag=...&limit=...&after=...
+pub async fn discover(
+    client: &DaemonClient,
+    query: Option<&str>,
+    tags: &[String],
+    limit: Option<usize>,
+    after: Option<&str>,
+) -> Result<()> {
     client.ensure_running().await?;
-    let resp = match query {
-        Some(q) if !q.is_empty() => client.get_query("/groups/discover", &[("q", q)]).await?,
-        _ => client.get("/groups/discover").await?,
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        params.push(("q", q.to_string()));
+    }
+    for tag in tags {
+        params.push(("tag", tag.clone()));
+    }
+    if let Some(limit) = limit {
+        params.push(("limit", limit.to_string()));
+    }
+    if let Some(after) = after {
+        params.push(("after", after.to_string()));
+    }
+    let resp = if params.is_empty() {
+        client.get("/groups/discover").await?
+    } else {
+        let refs: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        client.get_query("/groups/discover", &refs).await?
     };
     print_value(client.format(), &resp);
     Ok(())
@@ -543,6 +566,26 @@ pub async fn card_import(client: &DaemonClient, path: &str) -> Result<()> {
 
 // ── Public messaging (Phase E) ──────────────────────────────────────────
 
+/// The daemon's 400 sentences for `send` and `messages` on an MlsEncrypted
+/// group. They name HTTP routes; a CLI user needs the supported next step.
+const NOT_SIGNED_PUBLIC: &str = "group is not SignedPublic";
+const NO_PLAINTEXT_HISTORY: &str = "MlsEncrypted groups do not publish a plaintext message history";
+
+/// Replace the daemon's encrypted-group refusal with the step a CLI user
+/// can take. The daemon's sentence is kept at the end for scripts and bug
+/// reports; every other error is returned unchanged.
+fn explain_encrypted_space(err: anyhow::Error, verb: &str) -> anyhow::Error {
+    let text = err.to_string();
+    if !(text.contains(NOT_SIGNED_PUBLIC) || text.contains(NO_PLAINTEXT_HISTORY)) {
+        return err;
+    }
+    anyhow::anyhow!(
+        "this is an encrypted Space, and `x0x group {verb}` only works in signed-public \
+         Spaces (presets public_open and public_announce). To chat in an encrypted Space, \
+         open the web app with `x0x gui`.\n  daemon said: {text}"
+    )
+}
+
 /// `x0x group send` — POST /groups/:id/send.
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
@@ -574,7 +617,8 @@ pub async fn send(
     }
     let resp = client
         .post(&format!("/groups/{group_id}/send"), &req)
-        .await?;
+        .await
+        .map_err(|e| explain_encrypted_space(e, "send"))?;
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -656,7 +700,7 @@ pub async fn messages(
     if let Some(before) = before {
         query.push(("before", before.to_string()));
     }
-    if query.is_empty() {
+    let result = if query.is_empty() {
         client
             .run_get(&format!("/groups/{group_id}/messages"))
             .await
@@ -665,7 +709,8 @@ pub async fn messages(
         client
             .run_get_query(&format!("/groups/{group_id}/messages"), &refs)
             .await
-    }
+    };
+    result.map_err(|e| explain_encrypted_space(e, "messages"))
 }
 
 // ── State-commit chain (Phase D.3) ──────────────────────────────────────
@@ -682,7 +727,10 @@ pub async fn group_store_create(client: &DaemonClient, group_id: &str, name: &st
     client.ensure_running().await?;
     let body = serde_json::json!({ "name": name });
     let resp = client
-        .post(&format!("/groups/{group_id}/stores"), &body)
+        .post(
+            &format!("/groups/{}/stores", encode_segment(group_id)?),
+            &body,
+        )
         .await?;
     print_value(client.format(), &resp);
     Ok(())
@@ -690,9 +738,7 @@ pub async fn group_store_create(client: &DaemonClient, group_id: &str, name: &st
 
 /// `x0x group store legacy imports` — enumerate exact local migration sources.
 pub async fn legacy_store_imports(client: &DaemonClient, group_id: &str, app: &str) -> Result<()> {
-    client
-        .run_get(&format!("/groups/{group_id}/stores/{app}/legacy-imports"))
-        .await
+    client.run_get(&legacy_imports_path(group_id, app)?).await
 }
 
 /// `x0x group store legacy download` — retrieve an unchanged source snapshot.
@@ -713,13 +759,29 @@ pub async fn legacy_store_download(
         .await
 }
 
+fn legacy_imports_path(group_id: &str, app: &str) -> Result<String> {
+    Ok(format!(
+        "/groups/{}/stores/{}/legacy-imports",
+        encode_segment(group_id)?,
+        encode_segment(app)?
+    ))
+}
+
+fn legacy_source_path(group_id: &str, app: &str, source_id: &str) -> Result<String> {
+    Ok(format!(
+        "{}/{}",
+        legacy_imports_path(group_id, app)?,
+        encode_segment(source_id)?
+    ))
+}
+
 fn legacy_download_path(
     group_id: &str,
     app: &str,
     source_id: &str,
     idempotency_key: Option<&str>,
 ) -> Result<String> {
-    let mut path = format!("/groups/{group_id}/stores/{app}/legacy-imports/{source_id}");
+    let mut path = legacy_source_path(group_id, app, source_id)?;
     if let Some(key) = idempotency_key {
         let mut url = reqwest::Url::parse("http://localhost")?;
         url.query_pairs_mut().append_pair("idempotency_key", key);
@@ -746,10 +808,7 @@ pub async fn legacy_store_import(
         "idempotency_key": idempotency_key,
     });
     let response = client
-        .post(
-            &format!("/groups/{group_id}/stores/{app}/legacy-imports/{source_id}"),
-            &body,
-        )
+        .post(&legacy_source_path(group_id, app, source_id)?, &body)
         .await?;
     print_value(client.format(), &response);
     Ok(())
@@ -888,9 +947,115 @@ pub async fn secure_open_envelope(client: &DaemonClient, path: &str) -> Result<(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// S1 (fresh-install test, 10 Dec 2026): the README's private Space
+    /// example ended in an error that named an HTTP route. The CLI must name
+    /// the step a user can take, and keep the daemon's sentence.
+    #[test]
+    fn encrypted_space_send_refusal_names_the_web_app() {
+        let err = anyhow::anyhow!(
+            "group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
+        );
+        let rendered = explain_encrypted_space(err, "send").to_string();
+        assert!(
+            rendered.starts_with("this is an encrypted Space"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("`x0x group send`"), "{rendered}");
+        assert!(rendered.contains("`x0x gui`"), "{rendered}");
+        assert!(
+            rendered.ends_with(
+                "daemon said: group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn encrypted_space_messages_refusal_names_the_web_app() {
+        let err = anyhow::anyhow!(
+            "MlsEncrypted groups do not publish a plaintext message history (HTTP 400)"
+        );
+        let rendered = explain_encrypted_space(err, "messages").to_string();
+        assert!(rendered.contains("`x0x group messages`"), "{rendered}");
+        assert!(rendered.contains("`x0x gui`"), "{rendered}");
+    }
+
+    /// The daemon's real 400 bodies, through the commands a user runs.
+    #[tokio::test]
+    async fn encrypted_space_send_through_the_command_names_the_web_app() {
+        use crate::cli::commands::test_support::start_mock_server_with_status;
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "group is not SignedPublic — use /groups/:id/secure/encrypt",
+        });
+        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
+        let err = send(&client, "abcd", "hello", None, None, None, &[], None)
+            .await
+            .expect_err("the daemon refused the send");
+        let rendered = err.to_string();
+        assert!(
+            rendered.starts_with("this is an encrypted Space"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("`x0x group send`"), "{rendered}");
+        assert!(rendered.contains("`x0x gui`"), "{rendered}");
+        assert!(
+            rendered.ends_with(
+                "daemon said: group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
+            ),
+            "{rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn encrypted_space_messages_through_the_command_names_the_web_app() {
+        use crate::cli::commands::test_support::start_mock_server_with_status;
+        let body = serde_json::json!({
+            "ok": false,
+            "error": "MlsEncrypted groups do not publish a plaintext message history",
+        });
+        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
+        for limit in [None, Some(5)] {
+            let rendered = messages(&client, "abcd", None, limit, None)
+                .await
+                .expect_err("the daemon refused the read")
+                .to_string();
+            assert!(rendered.contains("`x0x group messages`"), "{rendered}");
+            assert!(rendered.contains("`x0x gui`"), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn other_group_errors_are_unchanged() {
+        let err = anyhow::anyhow!("members-only read policy (HTTP 403)");
+        assert_eq!(
+            explain_encrypted_space(err, "messages").to_string(),
+            "members-only read policy (HTTP 403)"
+        );
+    }
+
     use crate::cli::DaemonClient;
 
     use crate::cli::commands::test_support::{start_capturing_mock_server, start_mock_server};
+
+    #[tokio::test]
+    async fn group_store_create_keeps_a_slash_bearing_group_id_one_segment() {
+        let (url, _shutdown, captured) =
+            start_capturing_mock_server(serde_json::json!({"ok": true})).await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        group_store_create(&client, "a/b c", "wiki").await.unwrap();
+        let reqs = captured.lock().unwrap().clone();
+        let (path, body) = reqs.iter().find(|(path, _)| path != "/health").unwrap();
+        assert_eq!(path, "/groups/a%2Fb%20c/stores");
+        assert_eq!(body["name"], "wiki");
+        assert_eq!(
+            legacy_imports_path("a/b", "app/x").unwrap(),
+            "/groups/a%2Fb/stores/app%2Fx/legacy-imports"
+        );
+    }
 
     /// WHY (review r2, finding 2): help-text probes cannot prove the
     /// dispatch serializes the ADR-0040 fields — capture the wire body.
@@ -1002,7 +1167,7 @@ mod tests {
         let mock_resp = serde_json::json!([{"id": "group-1"}]);
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
-        let result = discover(&client, Some("test")).await;
+        let result = discover(&client, Some("test"), &[], None, None).await;
         assert!(result.is_ok(), "discover should succeed: {:?}", result);
     }
 
@@ -1257,6 +1422,21 @@ mod tests {
             legacy_download_path("group", "wiki", "source", Some("retry key&digest"))?,
             format!("{base}?idempotency_key=retry+key%26digest")
         );
+        Ok(())
+    }
+
+    /// Mootstone defect 9: every store path part stays one segment.
+    #[test]
+    fn group_store_paths_encode_every_segment() -> anyhow::Result<()> {
+        assert_eq!(
+            legacy_source_path("g", "my app", "a/b")?,
+            "/groups/g/stores/my%20app/legacy-imports/a%2Fb"
+        );
+        assert_eq!(
+            legacy_imports_path("g", "w/x")?,
+            "/groups/g/stores/w%2Fx/legacy-imports"
+        );
+        assert!(legacy_imports_path("g", "..").is_err());
         Ok(())
     }
 }

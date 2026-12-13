@@ -663,6 +663,9 @@ pub struct RevocationSet {
     /// would drop each round when a part of the other arrives. Not
     /// serialized.
     publish_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Active local-revoke pre-emption signal for on-connect snapshot rounds.
+    /// Not serialized.
+    snapshot_preempt: Arc<RevocationSnapshotPreempt>,
     /// ADR-0043 tombstone epochs from ad-hoc binding `RevocationRecord`s
     /// (`x0x.revocation.v2` carrier). Grow-only; never swept.
     binding_epochs: HashMap<(AgentId, MachineId), u64>,
@@ -736,6 +739,56 @@ pub const REVOCATION_RESYNC_STATUS: &str = "A revocation store could not be deco
 
 /// Status text when the bad bytes could not be moved off the live path.
 pub const REVOCATION_ARCHIVE_FAILED: &str = "A revocation store could not be decoded. x0xd could not archive the bad bytes. The live path still holds them. Membership stays closed until the group resyncs revocations. A member whose non-revocation is not verified is revoked.";
+
+/// Pre-emption signal raised by local revokes while waiting for
+/// `publish_lock`, so an in-flight on-connect snapshot yields immediately.
+#[derive(Debug, Default)]
+pub(crate) struct RevocationSnapshotPreempt {
+    active: std::sync::atomic::AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl RevocationSnapshotPreempt {
+    pub(crate) fn raise(self: &Arc<Self>) -> RevocationSnapshotPreemptGuard {
+        self.active
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.notify.notify_waiters();
+        RevocationSnapshotPreemptGuard {
+            state: Arc::clone(self),
+        }
+    }
+
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
+
+    pub(crate) async fn wait_preempted(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            // Register before loading `active` so a concurrent `raise` cannot
+            // land between the check and the wait.
+            notified.as_mut().enable();
+            if self.is_active() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RevocationSnapshotPreemptGuard {
+    state: Arc<RevocationSnapshotPreempt>,
+}
+
+impl Drop for RevocationSnapshotPreemptGuard {
+    fn drop(&mut self) {
+        self.state
+            .active
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// Who may reopen a waiting revocation carrier (#1116).
 ///
@@ -1952,6 +2005,11 @@ impl RevocationSet {
     #[must_use]
     pub(crate) fn publish_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         Arc::clone(&self.publish_lock)
+    }
+
+    #[must_use]
+    pub(crate) fn snapshot_preempt(&self) -> Arc<RevocationSnapshotPreempt> {
+        Arc::clone(&self.snapshot_preempt)
     }
 
     /// Whether the set already gives everything `record` would give

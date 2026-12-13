@@ -51,9 +51,15 @@ Why diagnostics printed `unknown-hex`: `PubSubManager::egress_diagnostics`
 checked only `topic_id_by_name`, which holds topics this node subscribes to.
 Full nodes (and auto-promoted nodes in `0.62.0`, before D5/#2310) relay
 unsubscribed topics, including other agents' DM inboxes and identity/machine
-discovery shards. Since D5 (#2310), an auto-promoted node stays a Leaf
-(`mode = leaf`, `reason = auto_promoted_relay`, `auto_promoted = true`) and
-serves bounded relay only instead of joining Full gossip pass-through.
+discovery shards. Since D5 (#2310) and #2366, an auto-promoted node stays a Leaf
+(`mode = leaf`, `reason = auto_promoted_relay`, `auto_promoted = true`), keeps
+the default `3.0` Mbps upload cap (or the live per-site share
+`min(3.0, max(site_max_upload_mbps / N_site, 1.0))` with default `8.0` Mbps
+site budget when co-located peers share a site), enforces a `256/512 KiB/s`
+`shed_normal` egress budget (unless an explicit `shed_normal` budget is
+configured), and serves bounded relay only when elected as the site's single
+promoter (lowest eligible `MachineId`) after 15 min (30 consecutive 30 s
+checks) of global direct reachability.
 
 Diagnostics change: `GET /diagnostics/gossip` now enriches
 `outbound_by_topic_named` with fallback names derived from fixed system topics,
@@ -117,6 +123,10 @@ Supporting code path and uncommitted raw-capture observations:
      to gossip could trigger another Full relay holding a lease for the same
      Leaf to wrap it again (up to the 49,152 B cap). This amplification loop is
      inferred from the code path and has not yet been directly measured.
+   - **Fixed in #2487:** a Full relay now sends `X0XFLT` Push over raw QUIC
+     only (no inbox or bus fallback; a Leaf with no live connection is skipped
+     and counted in `leaf_protocol.push_skipped_no_direct`), and
+     `leaf_push_tap` never copies bus or DM inbox frames.
 
 ### Diagnostics counter (`dm_bus_payload_kinds`)
 
@@ -173,6 +183,13 @@ just a0-baseline
 
 Auto-promotion on loopback (`127.0.0.1`) is enabled only when a daemon binds a
 loopback address and `X0X_TEST_AUTO_PROMOTE_LOOPBACK=1` is set in the
-environment; production runs are unaffected. Under D5 (#2310), auto-promoted
-nodes stay in `mode = leaf` with `reason = auto_promoted_relay`
-(`auto_promoted = true`) and serve bounded relay only.
+environment; `X0X_TEST_AUTO_PROMOTE_INTERVAL_SECS` is honoured only under that
+same loopback opt-in (harness runs with `warmup_secs < 960` set a 1 s loopback
+tick), so non-loopback runs on production, testnet, ephemeral, and private
+networks always enforce 30 consecutive 30 s checks (15 min). Under D5 (#2310)
+and #2366, auto-promoted nodes stay in `mode = leaf` with
+`reason = auto_promoted_relay` (`auto_promoted = true`), enforce a
+`256/512 KiB/s` `shed_normal` egress budget by default, share the per-site
+upload budget (`[network] site_max_upload_mbps = 8.0`, `1.0` Mbps floor), and
+elect at most one promoter per site (lowest eligible `MachineId`) to serve
+bounded MASQUE relay.

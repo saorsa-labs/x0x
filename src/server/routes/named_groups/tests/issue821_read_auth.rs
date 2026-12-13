@@ -30,6 +30,7 @@ async fn named_group_reads_enforce_session_membership_through_auth_middleware() 
         foreign_creator,
         group_id.to_string(),
     );
+    let expected_state_hash = info.state_hash.clone();
     state
         .named_groups
         .write()
@@ -101,7 +102,12 @@ async fn named_group_reads_enforce_session_membership_through_auth_middleware() 
         serde_json::json!({
             "ok": true,
             "group_id": group_id,
+            "stable_group_id": group_id,
             "membership_state": "pending_authority_commit",
+            "keys_state": "not_applicable",
+            "state_revision": 0,
+            "state_hash": expected_state_hash,
+            "prev_state_hash": serde_json::Value::Null,
         })
     );
     let (status, body) = read(&app, &members, Some(&session)).await?;

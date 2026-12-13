@@ -17,8 +17,8 @@
 //! (forged task absent, no list version/fence churn) plus a legit post-attack
 //! claim still resolving.
 //!
-//! Built by `just convergence-release` (and `cargo build --release --bin
-//! x0xd-forge-injector`); located deterministically at
+//! Built by `just convergence-release` (and `cargo build --release --features
+//! forge-injector --bin x0xd-forge-injector`); located deterministically at
 //! `target/release/x0xd-forge-injector`. Its SHA-256 + `--version` are recorded
 //! in the soak's provenance.
 

@@ -153,6 +153,68 @@ pub async fn events(client: &DaemonClient, backfill: Option<usize>) -> Result<()
     Ok(())
 }
 
+/// `x0x direct requests list` — GET /direct/requests
+pub async fn requests_list(
+    client: &DaemonClient,
+    sender_agent_id: Option<&str>,
+    sender_user_id: Option<&str>,
+    limit: Option<usize>,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let limit_str = limit.map(|n| n.to_string());
+    let mut query: Vec<(&str, &str)> = Vec::new();
+    if let Some(agent) = sender_agent_id {
+        query.push(("sender_agent_id", agent));
+    }
+    if let Some(user) = sender_user_id {
+        query.push(("sender_user_id", user));
+    }
+    if let Some(lim) = limit_str.as_deref() {
+        query.push(("limit", lim));
+    }
+    let resp = if query.is_empty() {
+        client.get("/direct/requests").await?
+    } else {
+        client.get_query("/direct/requests", &query).await?
+    };
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x direct requests accept` — POST /direct/requests/:id/accept
+pub async fn requests_accept(
+    client: &DaemonClient,
+    id: &str,
+    trust_sender: Option<bool>,
+    accept_all_from_sender: bool,
+) -> Result<()> {
+    client.ensure_running().await?;
+    let mut body = serde_json::json!({
+        "accept_all_from_sender": accept_all_from_sender,
+    });
+    if let Some(trust) = trust_sender {
+        body["trust_sender"] = serde_json::json!(trust);
+    }
+    let resp = client
+        .post(&format!("/direct/requests/{id}/accept"), &body)
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
+/// `x0x direct requests drop` — DELETE /direct/requests/:id
+pub async fn requests_drop(client: &DaemonClient, id: &str, block_sender: bool) -> Result<()> {
+    client.ensure_running().await?;
+    let body = serde_json::json!({
+        "block_sender": block_sender,
+    });
+    let resp = client
+        .delete_with_body(&format!("/direct/requests/{id}"), &body)
+        .await?;
+    print_value(client.format(), &resp);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]

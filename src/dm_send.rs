@@ -438,62 +438,72 @@ pub(crate) async fn send_via_gossip_with_provenance(
                 }
             }
 
-            tracing::debug!(
-                target: "dm.trace",
-                stage = "legacy_bus_fallback_publish",
-                request_id = %hex::encode(request_id),
-                recipient = %hex::encode(recipient_agent_id.as_bytes()),
-                attempt,
-                primary_publish_ok,
-                bus_fallback_delay_ms = bus_fallback_delay.as_millis() as u64,
-                bus_topic = DM_BUS_TOPIC,
-            );
-            if let Some(diagnostics) = bus_diagnostics {
-                diagnostics.record_bus_fallback_publish(if primary_publish_ok {
-                    crate::direct::BusFallbackReason::NoAckInTime
-                } else {
-                    crate::direct::BusFallbackReason::PrimaryPublishFailed
-                });
-            }
-            attempt_tracker.switch(StageTracker::PUBLISH);
-            let bus_topic_id = saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes());
-            match pubsub
-                .publish_topic_id_with_class(
-                    DM_BUS_TOPIC.to_string(),
-                    bus_topic_id,
-                    Bytes::from(wire.clone()),
-                    config.upload_class,
-                    hold_back_pre_paced,
-                )
-                .await
-            {
-                Ok(()) => {
-                    if let Some(diagnostics) = bus_diagnostics {
-                        let kind = *bus_payload_kind.get_or_insert_with(|| {
-                            crate::direct::classify_dm_bus_payload_kind(&payload)
-                        });
-                        diagnostics.record_dm_bus_local_sent(
-                            kind,
-                            u64::try_from(wire.len()).unwrap_or(u64::MAX),
-                        );
-                    }
+            // #2487: a node that opted out of the bus never publishes on it;
+            // the inbox publish is the whole send.
+            if pubsub.skip_legacy_dm_bus() {
+                if !primary_publish_ok {
+                    return Err(DmError::LocalGossipUnavailable(
+                        "primary inbox publish failed".to_string(),
+                    ));
                 }
-                Err(e) => {
-                    if primary_publish_ok {
-                        tracing::warn!(
-                            target: "dm.trace",
-                            stage = "legacy_bus_fallback_publish_failed",
-                            request_id = %hex::encode(request_id),
-                            recipient = %crate::logging::LogAgentId::from(&recipient_agent_id),
-                            attempt,
-                            error = %e,
-                        );
+            } else {
+                tracing::debug!(
+                    target: "dm.trace",
+                    stage = "legacy_bus_fallback_publish",
+                    request_id = %hex::encode(request_id),
+                    recipient = %hex::encode(recipient_agent_id.as_bytes()),
+                    attempt,
+                    primary_publish_ok,
+                    bus_fallback_delay_ms = bus_fallback_delay.as_millis() as u64,
+                    bus_topic = DM_BUS_TOPIC,
+                );
+                if let Some(diagnostics) = bus_diagnostics {
+                    diagnostics.record_bus_fallback_publish(if primary_publish_ok {
+                        crate::direct::BusFallbackReason::NoAckInTime
                     } else {
-                        return Err(DmError::LocalGossipUnavailable(e.to_string()));
+                        crate::direct::BusFallbackReason::PrimaryPublishFailed
+                    });
+                }
+                attempt_tracker.switch(StageTracker::PUBLISH);
+                let bus_topic_id =
+                    saorsa_gossip_types::TopicId::from_entity(DM_BUS_TOPIC.as_bytes());
+                match pubsub
+                    .publish_topic_id_with_class(
+                        DM_BUS_TOPIC.to_string(),
+                        bus_topic_id,
+                        Bytes::from(wire.clone()),
+                        config.upload_class,
+                        hold_back_pre_paced,
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        if let Some(diagnostics) = bus_diagnostics {
+                            let kind = *bus_payload_kind.get_or_insert_with(|| {
+                                crate::direct::classify_dm_bus_payload_kind(&payload)
+                            });
+                            diagnostics.record_dm_bus_local_sent(
+                                kind,
+                                u64::try_from(wire.len()).unwrap_or(u64::MAX),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if primary_publish_ok {
+                            tracing::warn!(
+                                target: "dm.trace",
+                                stage = "legacy_bus_fallback_publish_failed",
+                                request_id = %hex::encode(request_id),
+                                recipient = %crate::logging::LogAgentId::from(&recipient_agent_id),
+                                attempt,
+                                error = %e,
+                            );
+                        } else {
+                            return Err(DmError::LocalGossipUnavailable(e.to_string()));
+                        }
                     }
                 }
             }
-
             attempt_tracker.switch(StageTracker::ACK_WAIT);
             (&mut rx).await.map(Some).map_err(|_| {
                 DmError::PublishFailed("in-flight ACK registry replaced our waiter".to_string())
@@ -789,6 +799,70 @@ impl Drop for InFlightGuard {
             self.inflight.abandon(&self.request_id);
         }
     }
+}
+
+/// The lifetime of an envelope published by [`publish_inbox_envelope_once`].
+pub(crate) const ADMITTED_INBOX_ENVELOPE_LIFETIME_MS: u64 = 30_000;
+
+/// Seal `payload` to the recipient's KEM key and publish it ONCE on the
+/// recipient's gossip inbox: no ACK wait, no retry, no bus copy, no relay.
+/// `seam` runs immediately before the envelope is sealed; `false` writes
+/// nothing and returns `Ok(false)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn publish_inbox_envelope_once(
+    pubsub: &PubSubManager,
+    signing: &SigningContext,
+    self_agent_id: AgentId,
+    self_machine_id: MachineId,
+    machine_keypair: &MachineKeypair,
+    recipient_agent_id: AgentId,
+    recipient_machine_id: MachineId,
+    recipient_kem_public_key: &[u8],
+    payload: &[u8],
+    seam: impl FnOnce() -> bool,
+) -> Result<bool, DmError> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(DmError::PayloadTooLarge {
+            len: payload.len(),
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+    if recipient_kem_public_key.is_empty() {
+        return Err(DmError::RecipientKeyUnavailable(
+            "recipient has no published KEM public key".to_string(),
+        ));
+    }
+    if !seam() {
+        return Ok(false);
+    }
+    let created = now_unix_ms();
+    let envelope = EnvelopeBuilder::build_payload_envelope_with_version_ref(
+        DM_PROTOCOL_V1,
+        fresh_request_id(),
+        &self_agent_id,
+        &self_machine_id,
+        machine_keypair,
+        &recipient_agent_id,
+        recipient_kem_public_key,
+        created,
+        created.saturating_add(ADMITTED_INBOX_ENVELOPE_LIFETIME_MS),
+        payload,
+        |bytes| signing.sign(bytes).map_err(|e| e.to_string()),
+    )?;
+    let wire = envelope.to_wire_bytes().map_err(map_identity_err)?;
+    let topic_id = dm_inbox_topic(&recipient_agent_id);
+    pubsub.note_dm_inbox_owner(topic_id, recipient_machine_id);
+    pubsub
+        .publish_topic_id_with_class(
+            DmInboxService::inbox_topic_name(&recipient_agent_id),
+            topic_id,
+            Bytes::from(wire),
+            crate::network::upload_cap::UploadClass::BriefWait,
+            false,
+        )
+        .await
+        .map_err(|e| DmError::LocalGossipUnavailable(format!("inbox publish failed: {e}")))?;
+    Ok(true)
 }
 
 pub(crate) fn fresh_request_id() -> [u8; 16] {
@@ -1237,6 +1311,105 @@ mod tests {
             format!("{:?}", err).contains("not trusted"),
             "error should contain reason"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct BusFallbackWitness(Arc<Mutex<usize>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for BusFallbackWitness {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Stage(bool);
+            impl tracing::field::Visit for Stage {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    if field.name() == "stage" && value == "legacy_bus_fallback_publish" {
+                        self.0 = true;
+                    }
+                }
+                fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+            }
+            let mut stage = Stage(false);
+            event.record(&mut stage);
+            if stage.0 {
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            }
+        }
+    }
+
+    async fn bus_fallback_publishes(
+        skip_legacy_dm_bus: bool,
+    ) -> (usize, Result<DmReceipt, DmError>) {
+        use tracing::instrument::WithSubscriber;
+        use tracing_subscriber::layer::SubscriberExt;
+        let node = Arc::new(
+            crate::network::NetworkNode::new(
+                crate::network::NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..crate::network::NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("loopback node"),
+        );
+        let signing = crate::gossip::pubsub::test_support::signing_context();
+        let pubsub = Arc::new(PubSubManager::new(node, Arc::clone(&signing)).expect("pubsub"));
+        pubsub.set_skip_legacy_dm_bus(skip_legacy_dm_bus);
+        let machine = MachineKeypair::generate().expect("machine key");
+        let kem = crate::groups::kem_envelope::AgentKemKeypair::generate().expect("kem");
+        let mut stages = DurableSendStages::default();
+        let config = DmSendConfig {
+            max_retries: 0,
+            timeout_per_attempt: Duration::from_millis(800),
+            ..DmSendConfig::default()
+        };
+        let witness = BusFallbackWitness::default();
+        let result = send_via_gossip(
+            DmSendContext {
+                pubsub,
+                signing: &signing,
+                self_agent_id: signing.agent_id,
+                self_machine_id: machine.machine_id(),
+                machine_keypair: &machine,
+                inflight: Arc::new(InFlightAcks::new()),
+                stages: &mut stages,
+            },
+            AgentId([0x03; 32]),
+            None,
+            &kem.public_bytes,
+            b"no ack will come".to_vec(),
+            &config,
+            None,
+        )
+        .with_subscriber(tracing_subscriber::registry().with(witness.clone()))
+        .await;
+        let count = *witness.0.lock().unwrap_or_else(|e| e.into_inner());
+        (count, result)
+    }
+
+    /// #2487: a node with `skip_legacy_dm_bus` never falls back to the bus;
+    /// a default node still does once the inbox ACK wait lapses.
+    #[tokio::test]
+    async fn issue2487_skip_legacy_dm_bus_sender_never_publishes_on_the_bus() {
+        let (skipped, skipped_result) = bus_fallback_publishes(true).await;
+        assert_eq!(
+            skipped, 0,
+            "skip-node published on the bus: {skipped_result:?}"
+        );
+        assert!(
+            matches!(skipped_result, Err(DmError::Timeout { .. })),
+            "the send ran to its ACK wait: {skipped_result:?}"
+        );
+
+        let (default, default_result) = bus_fallback_publishes(false).await;
+        assert_eq!(default, 1, "default node bus fallback: {default_result:?}");
     }
 
     // ── send_via_gossip early validation ──────────────────────────────

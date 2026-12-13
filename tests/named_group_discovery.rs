@@ -62,6 +62,8 @@ fn make_card(
         authority_public_key: String::new(),
         withdrawn,
         signature: String::new(),
+        delegation: None,
+        delegation_floor: None,
     }
 }
 

@@ -75,11 +75,24 @@ pub const MAX_PENDING_LEAF_REQUESTS: usize = 32;
 
 const LIGHTPUSH_WINDOW: Duration = Duration::from_secs(60);
 
+/// Result of [`crate::Agent::send_leaf_filter_push`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LeafPushSendOutcome {
+    /// Sent over raw QUIC.
+    Sent,
+    /// The Leaf had no live direct connection; nothing was sent.
+    NoDirectConnection,
+    /// The raw-QUIC send failed; no fallback ran.
+    Failed,
+}
+
 /// Live counters for the leaf-protocol subsystem.
 #[derive(Debug, Default)]
 pub struct LeafProtocolMetrics {
     pub push_forwarded: AtomicU64,
     pub push_send_failed: AtomicU64,
+    pub push_skipped_no_direct: AtomicU64,
     pub push_dropped_full: std::sync::Arc<AtomicU64>,
     pub push_received: AtomicU64,
     pub push_deduped: AtomicU64,
@@ -96,6 +109,7 @@ pub struct LeafProtocolDiagnostics {
     pub suppressing_global_relay: bool,
     pub push_forwarded: u64,
     pub push_send_failed: u64,
+    pub push_skipped_no_direct: u64,
     pub push_dropped_full: u64,
     pub push_received: u64,
     pub push_deduped: u64,
@@ -172,6 +186,7 @@ impl LeafProtocolHandle {
             suppressing_global_relay,
             push_forwarded: self.metrics.push_forwarded.load(Ordering::Relaxed),
             push_send_failed: self.metrics.push_send_failed.load(Ordering::Relaxed),
+            push_skipped_no_direct: self.metrics.push_skipped_no_direct.load(Ordering::Relaxed),
             push_dropped_full: self.metrics.push_dropped_full.load(Ordering::Relaxed),
             push_received: self.metrics.push_received.load(Ordering::Relaxed),
             push_deduped: self.metrics.push_deduped.load(Ordering::Relaxed),

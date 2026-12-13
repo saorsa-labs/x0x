@@ -12,7 +12,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::record::HistoryRecord;
+use super::record::{DmDeliveryState, HistoryRecord, OutboundDmInsert, OutboundDmWrite};
 use super::store::{InsertOutcome, Store};
 use crate::error::{HistoryError, HistoryResult};
 
@@ -22,6 +22,18 @@ enum WriteCommand {
         record: HistoryRecord,
         reply: tokio::sync::oneshot::Sender<HistoryResult<InsertOutcome>>,
     },
+    OutboundDm {
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+        reply: Option<tokio::sync::oneshot::Sender<HistoryResult<OutboundDmInsert>>>,
+    },
+    DmDelivery {
+        request_id: [u8; 16],
+        only: Option<[u8; 32]>,
+        state: DmDeliveryState,
+    },
+    RemoveOutboundDm([u8; 32]),
 }
 
 /// Channel capacity (records) between producers and the writer thread.
@@ -143,6 +155,91 @@ impl WriterHandle {
         match receipt.await {
             Ok(result) => result,
             Err(_) => Err(HistoryError::WriterClosed),
+        }
+    }
+
+    /// Enqueue a locally-sent DM row with its send under `request_id`
+    /// (#2454). Sheds on a full queue like [`Self::record`].
+    pub(crate) fn record_outbound_dm(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) {
+        if let Some(store) = &self.inline_store {
+            let result = store.insert_outbound_dm(&record, request_id, write);
+            note_outbound_dm(&self.counters, &result);
+            return;
+        }
+        self.enqueue(WriteCommand::OutboundDm {
+            record,
+            request_id,
+            write,
+            reply: None,
+        });
+    }
+
+    /// [`Self::record_outbound_dm`], waiting until the row has committed
+    /// (#2454). A full or closed queue is an error, as in
+    /// [`Self::record_committed`].
+    pub(crate) async fn record_outbound_dm_committed(
+        &self,
+        record: HistoryRecord,
+        request_id: [u8; 16],
+        write: OutboundDmWrite,
+    ) -> HistoryResult<OutboundDmInsert> {
+        if let Some(store) = &self.inline_store {
+            let result = store.insert_outbound_dm(&record, request_id, write);
+            note_outbound_dm(&self.counters, &result);
+            return result;
+        }
+        let (reply, receipt) = tokio::sync::oneshot::channel();
+        let command = WriteCommand::OutboundDm {
+            record,
+            request_id,
+            write,
+            reply: Some(reply),
+        };
+        match self.tx.try_send(command) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => return Err(HistoryError::WriterBackpressured),
+            Err(mpsc::TrySendError::Disconnected(_)) => return Err(HistoryError::WriterClosed),
+        }
+        receipt.await.unwrap_or(Err(HistoryError::WriterClosed))
+    }
+
+    /// Enqueue a delivery-state change for the DM rows sent under
+    /// `request_id`, or only for row `only` (#2454). Queue order keeps it
+    /// after the row it updates.
+    pub(crate) fn mirror_dm_delivery(
+        &self,
+        request_id: [u8; 16],
+        only: Option<[u8; 32]>,
+        state: DmDeliveryState,
+    ) {
+        if let Some(store) = &self.inline_store {
+            apply_dm_delivery(store, &self.counters, request_id, only, state);
+            return;
+        }
+        self.enqueue(WriteCommand::DmDelivery {
+            request_id,
+            only,
+            state,
+        });
+    }
+
+    /// Enqueue the removal of the locally-sent DM row `msg_id` (#2454).
+    pub(crate) fn remove_outbound_dm(&self, msg_id: [u8; 32]) {
+        if let Some(store) = &self.inline_store {
+            apply_remove_outbound_dm(store, &self.counters, msg_id);
+            return;
+        }
+        self.enqueue(WriteCommand::RemoveOutboundDm(msg_id));
+    }
+
+    fn enqueue(&self, command: WriteCommand) {
+        if self.tx.try_send(command).is_err() {
+            self.counters.dropped_full.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -484,12 +581,80 @@ fn process_command(
             note_insert(counters, &result);
             let _ = reply.send(result);
         }
+        WriteCommand::OutboundDm {
+            record,
+            request_id,
+            write,
+            reply,
+        } => {
+            flush(store, batch, counters);
+            let result = store.insert_outbound_dm(&record, request_id, write);
+            note_outbound_dm(counters, &result);
+            if let Some(reply) = reply {
+                let _ = reply.send(result);
+            }
+        }
+        WriteCommand::DmDelivery {
+            request_id,
+            only,
+            state,
+        } => {
+            flush(store, batch, counters);
+            apply_dm_delivery(store, counters, request_id, only, state);
+        }
+        WriteCommand::RemoveOutboundDm(msg_id) => {
+            flush(store, batch, counters);
+            apply_remove_outbound_dm(store, counters, msg_id);
+        }
+    }
+}
+
+fn note_outbound_dm(counters: &HistoryCounters, result: &HistoryResult<OutboundDmInsert>) {
+    match result {
+        Ok(OutboundDmInsert::Created) => {
+            counters.written_total.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(OutboundDmInsert::Existing | OutboundDmInsert::Conflict) => {
+            counters.dedup_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(error) => {
+            counters.write_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(%error, "[history] outbound DM write failed");
+        }
+    }
+}
+
+fn apply_dm_delivery(
+    store: &Store,
+    counters: &HistoryCounters,
+    request_id: [u8; 16],
+    only: Option<[u8; 32]>,
+    state: DmDeliveryState,
+) {
+    if let Err(error) = store.advance_dm_delivery(request_id, only, state) {
+        counters.write_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(%error, "[history] delivery-state update failed");
+    }
+}
+
+fn apply_remove_outbound_dm(store: &Store, counters: &HistoryCounters, msg_id: [u8; 32]) {
+    if let Err(error) = store.remove_outbound_dm(msg_id) {
+        counters.write_errors.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(%error, "[history] outbound DM row removal failed");
     }
 }
 
 fn abandon_command(command: WriteCommand) {
-    if let WriteCommand::Commit { reply, .. } = command {
-        let _ = reply.send(Err(HistoryError::WriterClosed));
+    match command {
+        WriteCommand::Commit { reply, .. } => {
+            let _ = reply.send(Err(HistoryError::WriterClosed));
+        }
+        WriteCommand::OutboundDm {
+            reply: Some(reply), ..
+        } => {
+            let _ = reply.send(Err(HistoryError::WriterClosed));
+        }
+        _ => {}
     }
 }
 

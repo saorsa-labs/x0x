@@ -388,12 +388,15 @@ const RETAINED_IMAGE_REPAIR_ATTEMPTS: u8 = 2;
 /// Same spacing as a key-gap repair: past `STATE_RESPONSE_COOLDOWN_SECS`.
 const RETAINED_IMAGE_REPAIR_RETRY_AFTER: std::time::Duration = KEY_GAP_REPAIR_RETRY_AFTER;
 
-/// Spacing between one sealed store's `StateDigestBeacon` publications
-/// (#1117). The beacon piggybacks on the parked requester's existing
-/// liveness tick — no new periodic loop — so the interval only paces that
-/// ride, matching the presence beacon default (30 s): one tiny sealed
-/// side-topic message per store per interval at rest.
+/// Spacing between `StateDigestBeacon` publications (#1117, #2502). The
+/// beacon piggybacks on the requester's existing liveness tick (no separate
+/// timer), matching the presence beacon default (30 s).
 const DIGEST_BEACON_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Idle back-off schedule (seconds) for plain `AccessPolicy::Signed` owner
+/// digest beacons while the local served digest is unchanged (#2502).
+/// Stays inside the 150 s convergence gate (120 s + 5 s tick + slot 0).
+const PLAIN_SIGNED_BEACON_BACKOFF_SECS: [u64; 3] = [30, 60, 120];
 
 const MAX_RETAINED_GROUP_IMAGE_BYTES: usize = crate::kv::retained_paging::MAX_RETAINED_IMAGE_BYTES;
 
@@ -454,6 +457,7 @@ struct RetainedPruneRepair<'a> {
     gate: Option<&'a GssPublicationGate>,
     signing: Option<&'a Arc<AuthorSigning>>,
     encrypted: bool,
+    parked_converged: &'a std::sync::atomic::AtomicBool,
     cancel: &'a tokio_util::sync::CancellationToken,
     #[cfg(test)]
     retry_override: &'a AtomicU64,
@@ -515,6 +519,11 @@ impl RetainedImageRepair {
         self.in_flight = false;
     }
 
+    fn clear(&mut self) {
+        self.remaining = 0;
+        self.not_before = None;
+    }
+
     fn retry_deadline(&self) -> Option<std::time::Instant> {
         if self.remaining == 0 || self.in_flight {
             None
@@ -562,12 +571,31 @@ async fn reap_pruned_retained_images(repair: &RetainedPruneRepair<'_>) -> Retain
             .counters
             .incomplete_retained_images_pruned
             .fetch_add(dropped, Ordering::Relaxed);
+        if repair
+            .parked_converged
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            tracing::debug!(
+                store_id = %repair.store_id,
+                dropped,
+                "pruned incomplete retained image on parked store; skipping re-request (beacons own repair)"
+            );
+            lock_retained_repair(repair.repair_state).clear();
+            return RetainedRepairPoll::Continue;
+        }
         tracing::warn!(
             store_id = %repair.store_id,
             dropped,
             "pruned incomplete retained image after the inflight TTL; re-requesting full state"
         );
         lock_retained_repair(repair.repair_state).note_drop();
+    }
+    if repair
+        .parked_converged
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        lock_retained_repair(repair.repair_state).clear();
+        return RetainedRepairPoll::Continue;
     }
     if repair.cancel.is_cancelled() {
         return RetainedRepairPoll::Cancelled;
@@ -743,6 +771,15 @@ async fn publish_retained_image_repair(repair: &RetainedPruneRepair<'_>) -> Repa
     }
 }
 
+/// Random pre-serve hold-off ceiling (microseconds) so one holder answers a
+/// `StateRequest` and peer holders cancel on its `StateServedV2`.
+const STATE_SERVE_HOLDOFF_MAX_MICROS: u64 = 2_000_000;
+
+fn state_serve_holdoff() -> std::time::Duration {
+    let micros = (rand::random::<f64>() * STATE_SERVE_HOLDOFF_MAX_MICROS as f64) as u64;
+    std::time::Duration::from_micros(micros.min(STATE_SERVE_HOLDOFF_MAX_MICROS))
+}
+
 /// Sleep duration for a scheduled delay with ±20% jitter, so a fleet of
 /// replicas restarted together does not phase-lock its request (and thus
 /// full-state response) schedule. Mirrors the reconnect-backoff jitter in
@@ -852,27 +889,20 @@ enum KvSyncMessage {
         /// verified full-replace adopt path (and useful in logs).
         entry_count: u32,
     },
-    /// A converged sealed-plane replica's periodic digest declaration
-    /// (#1117 beacon half, ruled 20 Oct 2026 as ADR 0092's
-    /// liveness-piggybacked beacon). Unlike `StateServedV2`, it is
-    /// unsolicited: it rides the requester's existing liveness tick
-    /// (no new periodic loop), continuously once armed — at the first
-    /// convergence, or for a non-empty lone holder stuck in the
-    /// persistent tail — and is published ONLY on sealed stores
-    /// (encrypted or TreeKEM), where it is sign-then-encrypt sealed and
-    /// membership-gated like every other control message. It deliberately
-    /// carries NO transport identity: the sealed author IS the declarer,
-    /// so nothing in it can be attributed to another peer. A receiver
-    /// whose own served digest differs re-enters the bounded
-    /// `StateRequest` tail — damped per verified author and digest pair —
-    /// so a lost live update is repaired without a restart. Detection is
-    /// symmetric — either side of a divergence wakes — because the digest
-    /// carries no ordering.
+    /// Periodic digest declaration (#1117, #2502) piggybacked on the
+    /// requester's existing liveness tick.
     ///
-    /// Wire compatibility: additive variant, same precedent as
-    /// `OwnerAnnounce`/`StateServed`/`StateServedV2` — older peers fail to
-    /// deserialize it and skip the message. It never reaches a plaintext
-    /// store: senders seal it, and non-sealed open paths reject it.
+    /// Published on sealed stores (encrypted or TreeKEM, by every converged
+    /// replica, sign-then-encrypt sealed) and on plain `AccessPolicy::Signed`
+    /// stores (by the anchored owner only, authenticated via the PubSub V2
+    /// envelope). Never published on `GroupSigned`, `AppendOnly`,
+    /// `Allowlisted`, or unanchored stores. Wake-only: receivers whose served
+    /// digest differs re-enter the bounded `StateRequest` tail damped by
+    /// `BeaconWakeGate`.
+    ///
+    /// Wire compatibility: v0.62/v0.63 peers decode this variant cleanly on
+    /// plain stores and drop it into `rejected_unauthorized_control` without
+    /// logging.
     StateDigestBeacon {
         /// Canonical BLAKE3 digest over the declaring replica's full entry
         /// set (same computation as `StateServedV2`).
@@ -1002,38 +1032,31 @@ fn state_request_delay_at(attempt: usize) -> u64 {
     }
 }
 
-/// Publishes one sealed `StateDigestBeacon` for the parked requester
-/// (#1117). The scheduler owns the cadence; the hook owns sealing and
-/// publication, so socket-free scheduler tests can observe calls without
-/// any wire.
+/// Publishes one `StateDigestBeacon` for the parked requester (#1117, #2502).
+/// The scheduler owns cadence; the hook owns framing and publication so
+/// scheduler unit tests can observe calls without wire I/O.
 type DigestBeaconHook = std::sync::Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
-/// Sealed-plane digest-beacon state for the requester (#1117). The beacon
-/// piggybacks on the requester's EXISTING liveness tick — this adds no
-/// timer of its own. From the first convergence on, the replica keeps
-/// declaring its digest whether parked or repairing: an ahead replica that
-/// stopped declaring while its own repair tail ran would leave a stale
-/// peer with no wake-up left (lost-update deadlock).
+#[derive(Default)]
+struct DigestBeaconBackoff {
+    last_sent_at: Option<tokio::time::Instant>,
+    last_sent_digest: Option<[u8; 32]>,
+    cached_digest: Option<(u64, [u8; 32])>,
+    step: usize,
+}
+
+/// Digest-beacon state for the requester (#1117, #2502). Piggybacks on the
+/// requester's existing liveness tick (no timer of its own). Either `hook`
+/// (emitter, e.g. sealed replica or plain `Signed` owner) or `divergence`
+/// (watcher, e.g. sealed replica or plain `Signed` non-owner) may be omitted.
 struct DigestBeaconPlan {
-    hook: DigestBeaconHook,
-    /// Bumped by the responder loop for every peer beacon that disagrees
-    /// with local state; the parked requester watches it.
-    divergence: tokio::sync::watch::Receiver<u64>,
-    /// When the next beacon may leave; `None` means the next liveness tick
-    /// carries one immediately (a fresh divergence is noticed fast).
-    /// `tokio::time::Instant` — same clock as the tick it rides.
+    hook: Option<DigestBeaconHook>,
+    divergence: Option<tokio::sync::watch::Receiver<u64>>,
     next_at: Option<tokio::time::Instant>,
-    /// Whether this replica's digest declarations are meaningful yet:
-    /// armed at the first convergence (park), or when a NON-EMPTY holder
-    /// reaches the persistent tail — the lone holder whose peers cannot
-    /// answer it (the sole writer of an `AdminOnly` group, whose readers
-    /// cannot publish serve markers, and a restarted writer holding a
-    /// missed update). Before arming, a bootstrapping replica's partial
-    /// digest would only wake converged peers needlessly, and an empty
-    /// tailer's emptiness is already declared by the empty-holder markers.
     armed: bool,
+    idle_backoff: Option<DigestBeaconBackoff>,
 }
 
 /// Damps beacon-divergence wakes per VERIFIED author (#1117). One wake per
@@ -1234,6 +1257,7 @@ struct RequestSlotScheduler {
     initialized: bool,
     refresh_tick: tokio::time::Interval,
     digest_beacon: Option<DigestBeaconPlan>,
+    parked_converged: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct RequestSlotContext<'a> {
@@ -1263,7 +1287,13 @@ impl RequestSlotScheduler {
             initialized: false,
             refresh_tick,
             digest_beacon: None,
+            parked_converged: None,
         }
+    }
+
+    fn with_parked_converged(mut self, parked: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.parked_converged = Some(parked);
+        self
     }
 
     fn with_encrypted_reader(mut self, ctx: SharedKvSecureContext, reader: AgentId) -> Self {
@@ -1272,46 +1302,119 @@ impl RequestSlotScheduler {
         self
     }
 
-    /// Arm the sealed-plane digest beacon (#1117). A scheduler with a
-    /// beacon plan parks after convergence instead of exiting, so it can
-    /// keep declaring its digest and watching for divergence.
+    /// Attach a digest-beacon plan (#1117, #2502). A scheduler with a beacon
+    /// plan parks after convergence instead of exiting so it can emit digests
+    /// (when `hook` is `Some`) and/or wake on divergence (when `divergence` is
+    /// `Some`).
     fn with_digest_beacon(
         mut self,
-        hook: DigestBeaconHook,
-        divergence: tokio::sync::watch::Receiver<u64>,
+        hook: Option<DigestBeaconHook>,
+        divergence: Option<tokio::sync::watch::Receiver<u64>>,
     ) -> Self {
         self.digest_beacon = Some(DigestBeaconPlan {
             hook,
             divergence,
             next_at: None,
             armed: false,
+            idle_backoff: None,
         });
         self
     }
 
-    /// Whether the liveness tick that just fired carries a beacon.
-    fn digest_beacon_due(&self) -> bool {
-        self.digest_beacon.as_ref().is_some_and(|plan| {
-            plan.armed
-                && plan
-                    .next_at
-                    .is_none_or(|at| tokio::time::Instant::now() >= at)
-        })
+    /// Enable 30 s -> 60 s -> 120 s idle back-off on unchanged local digest
+    /// (plain `AccessPolicy::Signed` owner beacons, #2502).
+    fn with_digest_beacon_idle_backoff(mut self) -> Self {
+        if let Some(plan) = self.digest_beacon.as_mut() {
+            plan.idle_backoff = Some(DigestBeaconBackoff::default());
+        }
+        self
     }
 
-    /// Mark this tick's beacon as taken and return its publish future.
-    fn take_digest_beacon_publish(
+    /// Start directly in the parked state with beacons armed (used by a
+    /// non-empty plain `Signed` owner that needs zero startup `StateRequest`s).
+    fn start_parked(mut self) -> Self {
+        self.converged = true;
+        if let Some(plan) = self.digest_beacon.as_mut() {
+            plan.armed = true;
+            plan.next_at = None;
+        }
+        self
+    }
+
+    fn has_beacon_hook(&self) -> bool {
+        self.digest_beacon
+            .as_ref()
+            .is_some_and(|plan| plan.hook.is_some())
+    }
+
+    async fn take_digest_beacon_if_due(
         &mut self,
+        store: &std::sync::Weak<RwLock<KvStore>>,
     ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
         let plan = self.digest_beacon.as_mut()?;
-        plan.next_at = Some(tokio::time::Instant::now() + DIGEST_BEACON_INTERVAL);
-        Some((plan.hook)())
+        if !plan.armed || plan.hook.is_none() {
+            return None;
+        }
+        let now = tokio::time::Instant::now();
+        if let Some(backoff) = plan.idle_backoff.as_mut() {
+            let needs_check = plan.next_at.is_none_or(|at| now >= at) || backoff.step > 0;
+            if !needs_check {
+                return None;
+            }
+            let strong = store.upgrade()?;
+            let current_digest = {
+                let s = strong.read().await;
+                let ver = saorsa_gossip_crdt_sync::DeltaCrdt::version(&*s);
+                match backoff.cached_digest {
+                    Some((cached_ver, digest)) if cached_ver == ver => digest,
+                    _ => {
+                        let digest = s.served_digest();
+                        backoff.cached_digest = Some((ver, digest));
+                        digest
+                    }
+                }
+            };
+            let digest_changed = backoff
+                .last_sent_digest
+                .is_some_and(|prev| prev != current_digest);
+            if digest_changed && backoff.step > 0 {
+                backoff.step = 0;
+                if let Some(last_sent) = backoff.last_sent_at {
+                    plan.next_at = Some(last_sent + DIGEST_BEACON_INTERVAL);
+                }
+            }
+            if plan.next_at.is_some_and(|at| now < at) {
+                return None;
+            }
+            let next_interval = match backoff.last_sent_digest {
+                Some(prev) if prev == current_digest => {
+                    backoff.step =
+                        (backoff.step + 1).min(PLAIN_SIGNED_BEACON_BACKOFF_SECS.len() - 1);
+                    std::time::Duration::from_secs(PLAIN_SIGNED_BEACON_BACKOFF_SECS[backoff.step])
+                }
+                _ => {
+                    backoff.last_sent_digest = Some(current_digest);
+                    backoff.step = 0;
+                    std::time::Duration::from_secs(PLAIN_SIGNED_BEACON_BACKOFF_SECS[0])
+                }
+            };
+            backoff.last_sent_at = Some(now);
+            plan.next_at = Some(now + next_interval);
+            let hook = plan.hook.as_ref()?;
+            return Some(hook());
+        }
+        if plan.next_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        plan.next_at = Some(now + DIGEST_BEACON_INTERVAL);
+        let hook = plan.hook.as_ref()?;
+        Some(hook())
     }
 
-    /// Whether the unparked wait loop also rides beacons on its tick —
-    /// true once the replica's declarations are armed.
     fn digest_beacon_declares_while_tailing(&self) -> bool {
-        self.digest_beacon.as_ref().is_some_and(|plan| plan.armed)
+        self.digest_beacon
+            .as_ref()
+            .is_some_and(|plan| plan.hook.is_some() && plan.armed)
     }
 
     fn request_unavailable(&mut self) {
@@ -1372,40 +1475,51 @@ impl RequestSlotScheduler {
                         } => {
                             if changed.is_err() { return false; }
                             match self.observe_change(evidence) {
-                                Some(true) => continue 'schedule,
+                                Some(true) => {
+                                    if let Some(parked) = self.parked_converged.as_ref() {
+                                        parked.store(false, std::sync::atomic::Ordering::Release);
+                                    }
+                                    continue 'schedule;
+                                }
                                 Some(false) => {},
                                 None => return false,
                             }
                         },
                         changed = async {
-                            match self.digest_beacon.as_mut() {
-                                Some(plan) => plan.divergence.changed().await,
+                            match self
+                                .digest_beacon
+                                .as_mut()
+                                .and_then(|plan| plan.divergence.as_mut())
+                            {
+                                Some(divergence) => divergence.changed().await,
                                 None => std::future::pending().await,
                             }
                         } => {
                             if changed.is_err() { return false; }
-                            // A sealed peer's beacon disagreed with local
-                            // state (#1117). Re-run the bounded discovery
-                            // tail. The served-evidence reset matters: the
-                            // digests that retired the previous tail
-                            // describe the OLD local state and must not
-                            // re-retire this one before a fresh serve
-                            // verifies the repair. The adopt window re-arms
-                            // so the digest-verified full-replace adopt can
-                            // prune keys the repair serve no longer carries
-                            // (a missed tombstone cannot converge by merge
-                            // alone).
-                            if let Some(plan) = self.digest_beacon.as_mut() {
-                                let _ = plan.divergence.borrow_and_update();
+                            // An authorized peer's beacon disagreed with local
+                            // state (#1117, #2502). Re-run the bounded discovery
+                            // tail and reset served evidence so stale digests
+                            // cannot retire the repair before a fresh serve.
+                            if let Some(divergence) = self
+                                .digest_beacon
+                                .as_mut()
+                                .and_then(|plan| plan.divergence.as_mut())
+                            {
+                                let _ = divergence.borrow_and_update();
                             }
                             reset_public_served_evidence(evidence, self.version);
+                            if let Some(parked) = self.parked_converged.as_ref() {
+                                parked.store(false, std::sync::atomic::Ordering::Release);
+                            }
                             bootstrap_active.store(true, std::sync::atomic::Ordering::Relaxed);
                             self.attempt = 0;
                             self.published_requests = 0;
                             self.converged = false;
                             continue 'schedule;
                         },
-                        _ = self.refresh_tick.tick() => {
+                        _ = self.refresh_tick.tick(),
+                            if refresh.is_some() || self.has_beacon_hook() =>
+                        {
                             if stopped.load(std::sync::atomic::Ordering::Relaxed) { return false; }
                             if let Some(refresh) = refresh {
                                 tokio::select! {
@@ -1415,17 +1529,18 @@ impl RequestSlotScheduler {
                                     () = refresh() => {},
                                 }
                             }
-                            // Piggyback the digest beacon on this existing
-                            // liveness tick (#1117): no timer of its own,
-                            // one sealed side-topic message per interval.
-                            if self.digest_beacon_due() {
-                                if let Some(publish) = self.take_digest_beacon_publish() {
-                                    tokio::select! {
-                                        biased;
-                                        () = cancel.cancelled() => return false,
-                                        () = bootstrap_cancel.cancelled() => return false,
-                                        () = publish => {},
-                                    }
+                            let publish = tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return false,
+                                () = bootstrap_cancel.cancelled() => return false,
+                                publish = self.take_digest_beacon_if_due(store) => publish,
+                            };
+                            if let Some(publish) = publish {
+                                tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => return false,
+                                    () = bootstrap_cancel.cancelled() => return false,
+                                    () = publish => {},
                                 }
                             }
                         },
@@ -1485,19 +1600,18 @@ impl RequestSlotScheduler {
                                 () = refresh() => {},
                             }
                         }
-                        // A replica repairing post-convergence divergence
-                        // KEEPS declaring its digest on the same tick: the
-                        // ahead side of a divergence must never go silent
-                        // while its own tail runs, or the stale peer loses
-                        // its only wake-up (#1117 lost-update deadlock).
-                        if self.digest_beacon_due() {
-                            if let Some(publish) = self.take_digest_beacon_publish() {
-                                tokio::select! {
-                                    biased;
-                                    () = cancel.cancelled() => return false,
-                                    () = bootstrap_cancel.cancelled() => return false,
-                                    () = publish => {},
-                                }
+                        let publish = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return false,
+                            () = bootstrap_cancel.cancelled() => return false,
+                            publish = self.take_digest_beacon_if_due(store) => publish,
+                        };
+                        if let Some(publish) = publish {
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => return false,
+                                () = bootstrap_cancel.cancelled() => return false,
+                                () = publish => {},
                             }
                         }
                     },
@@ -1544,22 +1658,28 @@ impl RequestSlotScheduler {
                     }
                 }
                 if bootstrap_converged(&ev, is_empty, cp_hwm, local_digest) {
-                    // A sealed-plane beacon scheduler parks instead of
-                    // exiting (#1117): the parked loop keeps declaring the
-                    // local digest and repairs divergence. Plain stores
-                    // keep the legacy exit.
+                    // Schedulers with a beacon plan (sealed stores and plain
+                    // Signed stores, #1117/#2502) park instead of exiting;
+                    // other plain stores keep the legacy exit.
                     if self.changes.is_some() || self.digest_beacon.is_some() {
                         bootstrap_active.store(false, std::sync::atomic::Ordering::Relaxed);
+                        if let Some(parked) = self.parked_converged.as_ref() {
+                            parked.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if let Some(plan) = self.digest_beacon.as_mut() {
-                            // Divergence heard BEFORE parking was handled by
-                            // the then-active tail; it must not fire the
-                            // instant this replica parks.
-                            let _ = plan.divergence.borrow_and_update();
+                            if let Some(divergence) = plan.divergence.as_mut() {
+                                // Divergence heard before parking was handled
+                                // by the active tail; do not fire immediately.
+                                let _ = divergence.borrow_and_update();
+                            }
                             plan.next_at = None;
                             plan.armed = true;
                         }
                         self.converged = true;
                         continue 'schedule;
+                    }
+                    if let Some(parked) = self.parked_converged.as_ref() {
+                        parked.store(true, std::sync::atomic::Ordering::Release);
                     }
                     return false;
                 }
@@ -1731,6 +1851,10 @@ pub struct KvStoreSync {
     /// Bounded re-request still owed after an incomplete retained image is
     /// pruned. The listener and a direct reap share it.
     retained_image_repair: Arc<std::sync::Mutex<RetainedImageRepair>>,
+    /// `true` once the requester has converged/parked and no divergence wake
+    /// is active. Used by `reap_pruned_retained_images` to suppress post-heal
+    /// repair requests (beacons own post-convergence repair).
+    parked_converged: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     retained_publish_test: Arc<std::sync::Mutex<RetainedPublishTestState>>,
     #[cfg(test)]
@@ -1772,6 +1896,8 @@ pub struct KvStoreSync {
     /// Fired when a retained-image repair publish future starts.
     #[cfg(test)]
     retained_repair_started: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
+    state_serve_holdoff_override: Arc<std::sync::Mutex<Option<std::time::Duration>>>,
 }
 
 #[cfg(test)]
@@ -1949,6 +2075,7 @@ impl KvStoreSync {
             author_signing: None,
             retained_pages: Arc::new(std::sync::Mutex::new(RetainedPagePool::default())),
             retained_image_repair: Arc::new(std::sync::Mutex::new(RetainedImageRepair::default())),
+            parked_converged: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             retained_publish_test: Arc::new(std::sync::Mutex::new(
                 RetainedPublishTestState::default(),
@@ -1971,6 +2098,8 @@ impl KvStoreSync {
             fail_retained_repair_publishes: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             retained_repair_started: Arc::new(tokio::sync::Notify::new()),
+            #[cfg(test)]
+            state_serve_holdoff_override: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -2265,6 +2394,95 @@ impl KvStoreSync {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_state_served_markers(
+        markers: Vec<KvSyncMessage>,
+        has_payload: bool,
+        is_encrypted: bool,
+        local_peer_id: PeerId,
+        store_id: &KvStoreId,
+        sync_topic: &str,
+        pubsub: &PubSubManager,
+        counters: &StateSyncCounters,
+        gate: Option<&GssPublicationGate>,
+        treekem: Option<&SharedTreeKemKvProtector>,
+        secure: Option<&SharedKvSecureContext>,
+        refresh: Option<&SecureRefreshFn>,
+        signing: Option<&Arc<AuthorSigning>>,
+    ) {
+        for marker in markers {
+            let _publication_guard = if is_encrypted {
+                match gate {
+                    Some(gate) => Some(gate.read().await),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let publication_deadline = gss_deadline(_publication_guard.is_some());
+            let serialized = if let (Some(protector), Some(signing)) = (treekem, signing) {
+                Self::seal_treekem_control(protector, signing, store_id, local_peer_id, &marker)
+                    .await
+                    .ok_or_else(|| "TreeKEM control seal failed".to_string())
+            } else if let (Some(ctx), Some(signing)) = (secure, signing) {
+                if is_encrypted {
+                    within_gss_deadline(
+                        Self::seal_control_message(
+                            ctx,
+                            refresh,
+                            signing,
+                            store_id,
+                            local_peer_id,
+                            &marker,
+                        ),
+                        publication_deadline,
+                    )
+                    .await
+                    .flatten()
+                } else {
+                    Self::sign_public_control_message(
+                        ctx,
+                        refresh,
+                        signing,
+                        store_id,
+                        local_peer_id,
+                        &marker,
+                    )
+                    .await
+                }
+                .ok_or_else(|| "seal failed".to_string())
+            } else {
+                bincode::serialize(&marker).map_err(|e| e.to_string())
+            };
+            match serialized {
+                Ok(serialized) => {
+                    if let Err(e) = publish_with_gss_deadline(
+                        pubsub,
+                        sync_topic.to_string(),
+                        bytes::Bytes::from(serialized),
+                        publication_deadline,
+                    )
+                    .await
+                    {
+                        if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                            counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::warn!("KvStore state-served marker publish failed: {e}");
+                    } else if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. })
+                    {
+                        counters.requests_answered.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    if !has_payload && matches!(marker, KvSyncMessage::StateServedV2 { .. }) {
+                        counters.rejected_other.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::warn!("KvStore state-served marker serialize failed: {e}");
+                }
+            }
+        }
+    }
+
     async fn sign_publication(
         store: &Arc<RwLock<KvStore>>,
         ctx: &SharedKvSecureContext,
@@ -2336,8 +2554,17 @@ impl KvStoreSync {
             .ok_or_else(|| {
                 KvError::Gossip("group history topic is too large for signed V3".to_string())
             })?;
-        let frames =
-            crate::kv::retained_paging::split_image(retained, max_wire.saturating_sub(16 * 1024))?;
+        let max_payload = max_wire.saturating_sub(16 * 1024);
+        let (frames, is_paged) = if retained.len() <= max_payload
+            && !crate::kv::retained_paging::has_paged_magic(retained)
+        {
+            (vec![retained.to_vec()], false)
+        } else {
+            (
+                crate::kv::retained_paging::split_image(retained, max_payload)?,
+                true,
+            )
+        };
         let trace_store_id = if tracing::enabled!(
             target: "x0x.kv.gss_trace",
             tracing::Level::DEBUG
@@ -2425,7 +2652,7 @@ impl KvStoreSync {
             result.map_err(|error| {
                 KvError::Gossip(format!("retained image publish failed: {error}"))
             })?;
-            if frame_index > 0 {
+            if !is_paged || frame_index > 0 {
                 if let Some(counters) = publish.counters {
                     counters
                         .retained_pages_served
@@ -3035,9 +3262,8 @@ impl KvStoreSync {
         if matches!(msg, KvSyncMessage::OwnerAnnounce { .. }) {
             return Err(ControlOpenFailure::UnauthorizedControl);
         }
-        // Digest beacons are sealed-plane only (#1117). A beacon on a
-        // signed-public store was never published by a conforming sender,
-        // so it is rejected rather than trusted to a writer check.
+        // Signed-public (GroupSigned) stores never publish digest beacons
+        // (#1117, #2502), so reject them rather than trusting a writer check.
         if matches!(msg, KvSyncMessage::StateDigestBeacon { .. }) {
             return Err(ControlOpenFailure::UnauthorizedControl);
         }
@@ -3349,11 +3575,18 @@ impl KvStoreSync {
         // cache only replays ~60s of history). Owners are authoritative and
         // request only when EMPTY — that is snapshot-loss recovery from
         // their replicas.
-        let bootstrap_needed = {
+        let (bootstrap_needed, is_plain_signed, local_is_owner) = {
             let s = store.read().await;
             let local_is_owner =
                 self.local_agent_id.is_some() && s.owner() == self.local_agent_id.as_ref();
-            store_is_encrypted || store_is_group_signed || !local_is_owner || s.is_empty()
+            let is_plain_signed = !store_is_encrypted
+                && !store_is_treekem
+                && !store_is_group_signed
+                && matches!(s.policy(), AccessPolicy::Signed)
+                && s.owner().is_some();
+            let bootstrap_needed =
+                store_is_encrypted || store_is_group_signed || !local_is_owner || s.is_empty();
+            (bootstrap_needed, is_plain_signed, local_is_owner)
         };
         let public_changes = if store_is_group_signed {
             self.secure
@@ -3403,17 +3636,18 @@ impl KvStoreSync {
         // count match the served content, so a beacon alone can never
         // truncate state a converged replica legitimately holds.
         let bootstrap_active = Arc::new(std::sync::atomic::AtomicBool::new(bootstrap_needed));
-        // #1117 beacon half (ruled 20 Oct 2026, option A): sealed-plane
-        // digest beacon, piggybacked on the parked requester's existing
-        // liveness tick. The responder loop bumps `digest_divergence` for
-        // every peer beacon that disagrees with local state; the parked
-        // requester watches it and re-enters its bounded request tail.
+        self.parked_converged
+            .store(!bootstrap_needed, std::sync::atomic::Ordering::Release);
         let store_is_sealed = store_is_encrypted || store_is_treekem;
-        let (digest_divergence_tx, digest_divergence_rx) = tokio::sync::watch::channel(0u64);
-        let responder_digest_divergence = if store_is_sealed {
-            Some(digest_divergence_tx)
+        // Sealed stores watch peer beacons on all replicas; plain Signed stores
+        // watch owner beacons on non-owner replicas only (#2502).
+        let watch_digest_divergence = store_is_sealed || (is_plain_signed && !local_is_owner);
+        let (responder_digest_divergence, requester_digest_divergence) = if watch_digest_divergence
+        {
+            let (tx, rx) = tokio::sync::watch::channel(0u64);
+            (Some(tx), Some(rx))
         } else {
-            None
+            (None, None)
         };
         let digest_beacon_hook: Option<DigestBeaconHook> = if store_is_sealed {
             let pubsub = Arc::clone(&self.pubsub);
@@ -3513,6 +3747,47 @@ impl KvStoreSync {
                     }
                 })
             }))
+        } else if is_plain_signed && local_is_owner {
+            let pubsub = Arc::clone(&self.pubsub);
+            // Weak handle: must not retain store or persist state past teardown (#765).
+            let store = Arc::downgrade(&self.store);
+            let counters = Arc::clone(&self.state_sync_counters);
+            let sync_topic = self.state_sync_topic();
+            let local_agent_id = self.local_agent_id;
+            Some(Arc::new(move || {
+                let (pubsub, store, counters) =
+                    (Arc::clone(&pubsub), store.clone(), Arc::clone(&counters));
+                let sync_topic = sync_topic.clone();
+                Box::pin(async move {
+                    let Some(store) = store.upgrade() else {
+                        return;
+                    };
+                    let (digest, entry_count) = {
+                        let s = store.read().await;
+                        if !matches!(s.policy(), AccessPolicy::Signed)
+                            || s.owner() != local_agent_id.as_ref()
+                        {
+                            return;
+                        }
+                        (s.served_digest(), s.checkpoint_pairs().len() as u32)
+                    };
+                    let beacon = KvSyncMessage::StateDigestBeacon {
+                        digest,
+                        entry_count,
+                        orset_digest: None,
+                    };
+                    let Ok(serialized) = bincode::serialize(&beacon) else {
+                        return;
+                    };
+                    if pubsub
+                        .publish(sync_topic, bytes::Bytes::from(serialized))
+                        .await
+                        .is_ok()
+                    {
+                        counters.digest_beacons_sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            }))
         } else {
             None
         };
@@ -3524,6 +3799,7 @@ impl KvStoreSync {
         let listener_gate = self.gss_publication_gate.clone();
         let listener_state_topic = self.state_sync_topic();
         let listener_repair = Arc::clone(&self.retained_image_repair);
+        let listener_parked_converged = Arc::clone(&self.parked_converged);
         #[cfg(test)]
         let listener_prune_wait_override = Arc::clone(&self.retained_prune_wait_override);
         #[cfg(test)]
@@ -3561,6 +3837,7 @@ impl KvStoreSync {
                         gate: listener_gate.as_ref(),
                         signing: listener_signing.as_ref(),
                         encrypted: listener_is_encrypted,
+                        parked_converged: listener_parked_converged.as_ref(),
                         cancel: &listener_cancel,
                         #[cfg(test)]
                         retry_override: listener_retry_override.as_ref(),
@@ -3874,6 +4151,7 @@ impl KvStoreSync {
         let local_agent_id = self.local_agent_id;
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
+        let responder_parked_converged = Arc::clone(&self.parked_converged);
         let responder_lifecycle = Arc::clone(&self.lifecycle);
         // Encrypted-path handles (#341 Phase B): Some together whenever the
         // store is encrypted (enforced by the startup guard above).
@@ -3889,6 +4167,8 @@ impl KvStoreSync {
         let responder_store_id = { *self.store.read().await.id() };
         #[cfg(test)]
         let responder_loop_exits = Arc::clone(&self.loop_exits);
+        #[cfg(test)]
+        let responder_holdoff_override = Arc::clone(&self.state_serve_holdoff_override);
         // #765 r4: the loop-exit tracker wraps the WHOLE loop future, so
         // termination is recorded only after this future — and every
         // capture it holds, including the persist context — is destroyed
@@ -3899,18 +4179,262 @@ impl KvStoreSync {
             // are requesting — the response is a broadcast, so it serves
             // them all.
             let mut last_full_response: Option<tokio::time::Instant> = None;
+            let mut pending_serve: Option<tokio::time::Instant> = None;
             // Beacon-wake damping (#1117): a lasting difference that this
             // replica's repair cannot close (pruning off, or a checkpointed
             // store where the prune-adopt never runs) must not re-arm the
             // request tail forever.
             let mut beacon_wakes = BeaconWakeGate::default();
             loop {
-                let msg = tokio::select! {
+                enum ResponderEvent {
+                    Message(Option<crate::gossip::PubSubMessage>),
+                    ServeDue,
+                }
+                let serve_deadline = pending_serve;
+                let serve_wait = async move {
+                    match serve_deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(serve_wait);
+                let event = tokio::select! {
                     // Cancel-first (#757), as in the listener above.
                     biased;
                     // cancel_sync tears down every loop (round-4 review).
                     () = responder_cancel.cancelled() => return,
-                    msg = sync_sub.recv() => msg,
+                    msg = sync_sub.recv() => ResponderEvent::Message(msg),
+                    () = &mut serve_wait, if serve_deadline.is_some() => ResponderEvent::ServeDue,
+                };
+                let msg = match event {
+                    ResponderEvent::Message(msg) => msg,
+                    ResponderEvent::ServeDue => {
+                        pending_serve = None;
+                        let cooled_down = last_full_response.is_some_and(|t| {
+                            t.elapsed()
+                                < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
+                        });
+                        let (
+                            full,
+                            retained,
+                            is_empty,
+                            is_owner,
+                            checkpoint_seq,
+                            has_payload,
+                            no_retained,
+                            served,
+                        ) = {
+                            let s = responder_store.read().await;
+                            let is_owner =
+                                local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
+                            let cp =
+                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
+                            let has_payload = if responder_uses_retained {
+                                s.has_retained_group_history()
+                            } else {
+                                !s.is_empty() || s.latest_checkpoint.is_some()
+                            };
+                            let no_retained = responder_uses_retained
+                                && !has_payload
+                                && (!s.is_empty() || s.latest_checkpoint.is_some());
+                            let full = if has_payload && !cooled_down && !responder_uses_retained {
+                                match s.full_delta() {
+                                    Ok(delta) => Some(delta),
+                                    Err(error) => {
+                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let retained = if has_payload && !cooled_down && responder_uses_retained
+                            {
+                                match serialize_retained_group_image(&s) {
+                                    Ok(bytes) => Some(bytes),
+                                    Err(error) => {
+                                        if matches!(error, KvError::StoreFull { .. }) {
+                                            responder_counters.note_refused_store_full_serve();
+                                        }
+                                        tracing::warn!(%error, "cannot serve complete group history");
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
+                            (
+                                full,
+                                retained,
+                                s.is_empty(),
+                                is_owner,
+                                cp,
+                                has_payload,
+                                no_retained,
+                                served,
+                            )
+                        };
+                        if cooled_down && has_payload {
+                            responder_counters
+                                .rejected_cooldown
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if no_retained {
+                            responder_counters
+                                .rejected_no_retained
+                                .fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let mut markers: Vec<KvSyncMessage> = Vec::new();
+                        if let Some(retained) = retained {
+                            let Some(signing) = responder_signing.as_ref() else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let published = Self::publish_retained_history_frames(
+                                RetainedHistoryPublish {
+                                    gate: responder_gss_publication_gate.as_ref(),
+                                    seal: GroupHistorySeal {
+                                        store: &responder_store,
+                                        treekem: responder_treekem.as_ref(),
+                                        secure: responder_secure.as_ref(),
+                                        refresh: responder_refresh.as_ref(),
+                                        signing,
+                                        encrypted: responder_is_encrypted,
+                                        local_peer_id,
+                                    },
+                                    pubsub: responder_pubsub.as_ref(),
+                                    topic: &responder_topic,
+                                    counters: Some(&responder_counters),
+                                    #[cfg(test)]
+                                    test_state: None,
+                                },
+                                &retained,
+                            )
+                            .await;
+                            if published.is_ok() {
+                                responder_counters
+                                    .requests_answered
+                                    .fetch_add(1, Ordering::Relaxed);
+                                last_full_response = Some(tokio::time::Instant::now());
+                                markers.push(KvSyncMessage::StateServedV2 {
+                                    responder: local_peer_id,
+                                    digest: served.0,
+                                    entry_count: served.1,
+                                });
+                            } else if let Err(error) = published {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                                tracing::warn!(%error, "cannot publish complete group history");
+                            }
+                        } else if let Some(full) = full {
+                            let _publication_guard = if responder_is_encrypted {
+                                match responder_gss_publication_gate.as_ref() {
+                                    Some(gate) => Some(gate.read().await),
+                                    None => None,
+                                }
+                            } else {
+                                None
+                            };
+                            let publication_deadline = gss_deadline(_publication_guard.is_some());
+                            let serialized = if let (Some(ctx), Some(signing)) =
+                                (responder_secure.as_ref(), responder_signing.as_ref())
+                            {
+                                within_gss_deadline(
+                                    Self::seal_publication(
+                                        &responder_store,
+                                        ctx,
+                                        responder_refresh.as_ref(),
+                                        signing,
+                                        KvMutationKind::FullState,
+                                        local_peer_id,
+                                        &full,
+                                    ),
+                                    publication_deadline,
+                                )
+                                .await
+                                .map(|result| result.map_err(|e| e.to_string()))
+                                .unwrap_or_else(|| {
+                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
+                                })
+                            } else {
+                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
+                            };
+                            if let Ok(serialized) = serialized {
+                                if let Err(e) = publish_with_gss_deadline(
+                                    responder_pubsub.as_ref(),
+                                    responder_topic.clone(),
+                                    bytes::Bytes::from(serialized),
+                                    publication_deadline,
+                                )
+                                .await
+                                {
+                                    responder_counters
+                                        .rejected_other
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!("KvStore state-response publish failed: {e}");
+                                } else {
+                                    responder_counters
+                                        .requests_answered
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    last_full_response = Some(tokio::time::Instant::now());
+                                    markers.push(KvSyncMessage::StateServed {
+                                        responder: local_peer_id,
+                                        empty: is_empty,
+                                        checkpoint_seq,
+                                    });
+                                    markers.push(KvSyncMessage::StateServedV2 {
+                                        responder: local_peer_id,
+                                        digest: served.0,
+                                        entry_count: served.1,
+                                    });
+                                }
+                            } else {
+                                responder_counters
+                                    .rejected_other
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else if has_payload {
+                            responder_counters
+                                .rejected_other
+                                .fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            markers.push(KvSyncMessage::StateServedV2 {
+                                responder: local_peer_id,
+                                digest: served.0,
+                                entry_count: 0,
+                            });
+                            if is_owner {
+                                markers.push(KvSyncMessage::StateServed {
+                                    responder: local_peer_id,
+                                    empty: true,
+                                    checkpoint_seq: None,
+                                });
+                            }
+                        }
+                        Self::publish_state_served_markers(
+                            markers,
+                            has_payload,
+                            responder_is_encrypted,
+                            local_peer_id,
+                            &responder_store_id,
+                            &sync_topic,
+                            responder_pubsub.as_ref(),
+                            responder_counters.as_ref(),
+                            responder_gss_publication_gate.as_ref(),
+                            responder_treekem.as_ref(),
+                            responder_secure.as_ref(),
+                            responder_refresh.as_ref(),
+                            responder_signing.as_ref(),
+                        )
+                        .await;
+                        continue;
+                    }
                 };
                 let Some(msg) = msg else {
                     // The side-topic subscription is gone: this sync can no
@@ -4084,49 +4608,14 @@ impl KvStoreSync {
                                 }
                             }
                         }
-                        // Cooldown gates the full-state broadcast. The
-                        // StateServed marker is published ONLY alongside an
-                        // actual full-delta publish (or for an owner's
-                        // checkpoint-less empty store, which has no payload
-                        // at all): a marker must witness a real broadcast —
-                        // a marker for a cooldown-suppressed response could
-                        // convince a requester that never received the state
-                        // to stop asking (round-3 review). Checked BEFORE
-                        // building the full delta — no point cloning the
-                        // whole store for a suppressed response.
                         let cooled_down = last_full_response.is_some_and(|t| {
                             t.elapsed()
                                 < std::time::Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS)
                         });
-                        // Snapshot state once for the full-delta and the
-                        // StateServed markers below. A full response is
-                        // served when the store is non-empty, OR when it is
-                        // empty but holds an owner checkpoint: the
-                        // checkpoint-adopt merge path is a full REPLACE
-                        // (keys absent from the signed set are removed), so
-                        // a checkpoint-bearing empty delta is exactly how a
-                        // deleted-to-empty store cold-syncs to a stale
-                        // replica (round-3 review — an empty owner must not
-                        // be silent while stale holders keep advertising
-                        // obsolete state). The v2 digest is computed over
-                        // the SAME snapshot as the full delta, so the
-                        // declaration always commits to exactly what was
-                        // broadcast.
-                        let (
-                            full,
-                            retained,
-                            is_empty,
-                            is_owner,
-                            checkpoint_seq,
-                            has_payload,
-                            no_retained,
-                            served,
-                        ) = {
+                        let (is_owner, has_payload, no_retained, empty_digest) = {
                             let s = responder_store.read().await;
                             let is_owner =
                                 local_agent_id.is_some() && s.owner() == local_agent_id.as_ref();
-                            let cp =
-                                (s.highest_checkpoint_seq > 0).then_some(s.highest_checkpoint_seq);
                             let has_payload = if responder_uses_retained {
                                 s.has_retained_group_history()
                             } else {
@@ -4135,48 +4624,7 @@ impl KvStoreSync {
                             let no_retained = responder_uses_retained
                                 && !has_payload
                                 && (!s.is_empty() || s.latest_checkpoint.is_some());
-                            let full = if has_payload && !cooled_down && !responder_uses_retained {
-                                match s.full_delta() {
-                                    Ok(delta) => Some(delta),
-                                    Err(error) => {
-                                        tracing::warn!(%error, "cannot allocate full-state delta tags");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let retained = if has_payload && !cooled_down && responder_uses_retained
-                            {
-                                match serialize_retained_group_image(&s) {
-                                    Ok(bytes) => Some(bytes),
-                                    Err(error) => {
-                                        // #1970: this holder is already past
-                                        // the limit — the typed refusal
-                                        // surfaces in the store's
-                                        // diagnostics; the warn and the
-                                        // serve skip are unchanged.
-                                        if matches!(error, KvError::StoreFull { .. }) {
-                                            responder_counters.note_refused_store_full_serve();
-                                        }
-                                        tracing::warn!(%error, "cannot serve complete group history");
-                                        None
-                                    }
-                                }
-                            } else {
-                                None
-                            };
-                            let served = (s.served_digest(), s.checkpoint_pairs().len() as u32);
-                            (
-                                full,
-                                retained,
-                                s.is_empty(),
-                                is_owner,
-                                cp,
-                                has_payload,
-                                no_retained,
-                                served,
-                            )
+                            (is_owner, has_payload, no_retained, s.served_digest())
                         };
                         if cooled_down && has_payload {
                             responder_counters
@@ -4186,251 +4634,46 @@ impl KvStoreSync {
                             responder_counters
                                 .rejected_no_retained
                                 .fetch_add(1, Ordering::Relaxed);
-                        }
-                        let mut markers: Vec<KvSyncMessage> = Vec::new();
-                        if let Some(retained) = retained {
-                            let Some(signing) = responder_signing.as_ref() else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            };
-                            let published = Self::publish_retained_history_frames(
-                                RetainedHistoryPublish {
-                                    gate: responder_gss_publication_gate.as_ref(),
-                                    seal: GroupHistorySeal {
-                                        store: &responder_store,
-                                        treekem: responder_treekem.as_ref(),
-                                        secure: responder_secure.as_ref(),
-                                        refresh: responder_refresh.as_ref(),
-                                        signing,
-                                        encrypted: responder_is_encrypted,
-                                        local_peer_id,
-                                    },
-                                    pubsub: responder_pubsub.as_ref(),
-                                    topic: &responder_topic,
-                                    counters: Some(&responder_counters),
-                                    #[cfg(test)]
-                                    test_state: None,
-                                },
-                                &retained,
-                            )
-                            .await;
-                            if published.is_ok() {
-                                responder_counters
-                                    .requests_answered
-                                    .fetch_add(1, Ordering::Relaxed);
-                                last_full_response = Some(tokio::time::Instant::now());
-                                markers.push(KvSyncMessage::StateServedV2 {
-                                    responder: local_peer_id,
-                                    digest: served.0,
-                                    entry_count: served.1,
-                                });
-                            } else if let Err(error) = published {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                                tracing::warn!(%error, "cannot publish complete group history");
+                        } else if has_payload {
+                            if pending_serve.is_none() {
+                                #[cfg(test)]
+                                let holdoff = responder_holdoff_override
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .unwrap_or_else(state_serve_holdoff);
+                                #[cfg(not(test))]
+                                let holdoff = state_serve_holdoff();
+                                pending_serve = Some(tokio::time::Instant::now() + holdoff);
                             }
-                        } else if let Some(full) = full {
-                            // #341 Phase B: the full-state serve on the main
-                            // topic is SEALED for encrypted stores — never a
-                            // plaintext delta.
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                within_gss_deadline(
-                                    Self::seal_publication(
-                                        &responder_store,
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        KvMutationKind::FullState,
-                                        local_peer_id,
-                                        &full,
-                                    ),
-                                    publication_deadline,
-                                )
-                                .await
-                                .map(|result| result.map_err(|e| e.to_string()))
-                                .unwrap_or_else(|| {
-                                    Err("GSS full-state seal exceeded 30 seconds".to_string())
-                                })
-                            } else {
-                                encode_delta(local_peer_id, &full).map_err(|e| e.to_string())
-                            };
-                            if let Ok(serialized) = serialized {
-                                if let Err(e) = publish_with_gss_deadline(
-                                    responder_pubsub.as_ref(),
-                                    responder_topic.clone(),
-                                    bytes::Bytes::from(serialized),
-                                    publication_deadline,
-                                )
-                                .await
-                                {
-                                    responder_counters
-                                        .rejected_other
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    tracing::warn!("KvStore state-response publish failed: {e}");
-                                } else {
-                                    responder_counters
-                                        .requests_answered
-                                        .fetch_add(1, Ordering::Relaxed);
-                                    last_full_response = Some(tokio::time::Instant::now());
-                                    markers.push(KvSyncMessage::StateServed {
-                                        responder: local_peer_id,
-                                        empty: is_empty,
-                                        checkpoint_seq,
-                                    });
-                                    // The v2 marker rides along with the
-                                    // broadcast it commits to — never
-                                    // separately (response-storm damping,
-                                    // issue #240).
-                                    markers.push(KvSyncMessage::StateServedV2 {
-                                        responder: local_peer_id,
-                                        digest: served.0,
-                                        entry_count: served.1,
-                                    });
-                                }
-                            } else {
-                                responder_counters
-                                    .rejected_other
-                                    .fetch_add(1, Ordering::Relaxed);
-                            }
-                        } else if has_payload && !cooled_down {
-                            responder_counters
-                                .rejected_other
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if !has_payload && !no_retained {
-                            // Checkpoint-less empty. The v2 digest of the
-                            // empty set is universally computable, so ANY
-                            // empty holder may declare it — an empty
-                            // requester verifies locally and stops (issue
-                            // #240; no broadcast to witness because there
-                            // is nothing to serve).
-                            markers.push(KvSyncMessage::StateServedV2 {
+                        } else {
+                            let mut markers = vec![KvSyncMessage::StateServedV2 {
                                 responder: local_peer_id,
-                                digest: served.0,
+                                digest: empty_digest,
                                 entry_count: 0,
-                            });
+                            }];
                             if is_owner {
-                                // v1 behavior for older peers is unchanged:
-                                // only the OWNER declares emptiness — an
-                                // empty non-owner replica stays silent on
-                                // v1 so bootstrapping replicas can never
-                                // talk each other into a false "converged
-                                // empty".
                                 markers.push(KvSyncMessage::StateServed {
                                     responder: local_peer_id,
                                     empty: true,
                                     checkpoint_seq: None,
                                 });
                             }
-                        }
-                        for marker in markers {
-                            let _publication_guard = if responder_is_encrypted {
-                                match responder_gss_publication_gate.as_ref() {
-                                    Some(gate) => Some(gate.read().await),
-                                    None => None,
-                                }
-                            } else {
-                                None
-                            };
-                            let publication_deadline = gss_deadline(_publication_guard.is_some());
-                            let serialized = if let (Some(protector), Some(signing)) =
-                                (responder_treekem.as_ref(), responder_signing.as_ref())
-                            {
-                                Self::seal_treekem_control(
-                                    protector,
-                                    signing,
-                                    &responder_store_id,
-                                    local_peer_id,
-                                    &marker,
-                                )
-                                .await
-                                .ok_or_else(|| "TreeKEM control seal failed".to_string())
-                            } else if let (Some(ctx), Some(signing)) =
-                                (responder_secure.as_ref(), responder_signing.as_ref())
-                            {
-                                if responder_is_encrypted {
-                                    within_gss_deadline(
-                                        Self::seal_control_message(
-                                            ctx,
-                                            responder_refresh.as_ref(),
-                                            signing,
-                                            &responder_store_id,
-                                            local_peer_id,
-                                            &marker,
-                                        ),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    .flatten()
-                                } else {
-                                    Self::sign_public_control_message(
-                                        ctx,
-                                        responder_refresh.as_ref(),
-                                        signing,
-                                        &responder_store_id,
-                                        local_peer_id,
-                                        &marker,
-                                    )
-                                    .await
-                                }
-                                .ok_or_else(|| "seal failed".to_string())
-                            } else {
-                                bincode::serialize(&marker).map_err(|e| e.to_string())
-                            };
-                            match serialized {
-                                Ok(serialized) => {
-                                    if let Err(e) = publish_with_gss_deadline(
-                                        responder_pubsub.as_ref(),
-                                        sync_topic.clone(),
-                                        bytes::Bytes::from(serialized),
-                                        publication_deadline,
-                                    )
-                                    .await
-                                    {
-                                        if !has_payload
-                                            && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                        {
-                                            responder_counters
-                                                .rejected_other
-                                                .fetch_add(1, Ordering::Relaxed);
-                                        }
-                                        tracing::warn!(
-                                            "KvStore state-served marker publish failed: {e}"
-                                        );
-                                    } else if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .requests_answered
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                                Err(e) => {
-                                    if !has_payload
-                                        && matches!(marker, KvSyncMessage::StateServedV2 { .. })
-                                    {
-                                        responder_counters
-                                            .rejected_other
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                    tracing::warn!(
-                                        "KvStore state-served marker serialize failed: {e}"
-                                    );
-                                }
-                            }
+                            Self::publish_state_served_markers(
+                                markers,
+                                false,
+                                responder_is_encrypted,
+                                local_peer_id,
+                                &responder_store_id,
+                                &sync_topic,
+                                responder_pubsub.as_ref(),
+                                responder_counters.as_ref(),
+                                responder_gss_publication_gate.as_ref(),
+                                responder_treekem.as_ref(),
+                                responder_secure.as_ref(),
+                                responder_refresh.as_ref(),
+                                responder_signing.as_ref(),
+                            )
+                            .await;
                         }
                     }
                     KvSyncMessage::StateServed {
@@ -4504,60 +4747,75 @@ impl KvStoreSync {
                         // requires the full-delta SENDER to be an
                         // authorized writer (see the listener), so a
                         // marker alone can never truncate anything.
-                        let Some(mut ev) = served_evidence_for_authorization(
-                            &responder_served,
-                            responder_public_changes.as_ref(),
-                            verified_authorization,
-                        ) else {
-                            continue;
-                        };
-                        ev.digests.insert(
-                            responder,
-                            ServedState {
-                                digest,
-                                entry_count,
-                            },
-                        );
+                        {
+                            let Some(mut ev) = served_evidence_for_authorization(
+                                &responder_served,
+                                responder_public_changes.as_ref(),
+                                verified_authorization,
+                            ) else {
+                                continue;
+                            };
+                            ev.digests.insert(
+                                responder,
+                                ServedState {
+                                    digest,
+                                    entry_count,
+                                },
+                            );
+                        }
+                        if pending_serve.is_some() && entry_count > 0 {
+                            let (local_digest, local_entries) = {
+                                let s = responder_store.read().await;
+                                (s.served_digest(), s.checkpoint_pairs().len() as u32)
+                            };
+                            if digest == local_digest && entry_count == local_entries {
+                                pending_serve = None;
+                                tracing::debug!(
+                                    store_id = %responder_store_id,
+                                    %responder,
+                                    "cancelling pending StateRequest serve after matching StateServedV2"
+                                );
+                            }
+                        }
                     }
                     KvSyncMessage::StateDigestBeacon {
                         digest,
                         entry_count: _,
                         orset_digest,
                     } => {
-                        // Beacons are sealed-plane only (#1117). One that
-                        // decoded on a plaintext store was never published
-                        // by a conforming sender; the public-signed open
-                        // path rejects them before this match.
-                        if responder_treekem.is_none() && !responder_is_encrypted {
+                        let is_sealed = responder_treekem.is_some() || responder_is_encrypted;
+                        if !is_sealed && responder_is_group_signed {
                             responder_counters
                                 .rejected_unauthorized_control
                                 .fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
-                        // The sealed author IS the declarer — the variant
-                        // carries no transport claim, so nothing here can
-                        // be attributed to another peer.
                         let Some(author) = verified_sender else {
+                            if !is_sealed {
+                                responder_counters
+                                    .rejected_unauthorized_control
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
                             continue;
                         };
                         if local_agent_id.is_some_and(|me| me == author) {
                             continue; // our own beacon echoed back
                         }
-                        // Wake-only by design (the 20 Oct ruling's
-                        // detection role): a beacon NEVER feeds convergence
-                        // evidence. A stale reader's digest matches another
-                        // stale replica's local state, so it could retire a
-                        // repair before a verified writer's fresh serve
-                        // arrives; convergence stays owned by writer-tier
-                        // serve markers. A beacon's sole effect is the
-                        // divergence wake below.
-                        //
-                        // Trust note: a forged mismatch at worst starts one
-                        // bounded re-request tail; the repair serve is
-                        // itself verified, so a beacon can neither inject
-                        // nor truncate state.
+                        // Wake-only by design: a beacon never feeds
+                        // convergence evidence. For plain stores, only the
+                        // anchored owner of an AccessPolicy::Signed store is
+                        // authorized to wake replicas (#2502).
                         let (local_digest, wake) = {
                             let store = responder_store.read().await;
+                            if !is_sealed
+                                && (!matches!(store.policy(), AccessPolicy::Signed)
+                                    || store.owner() != Some(&author))
+                            {
+                                responder_counters
+                                    .rejected_unauthorized_control
+                                    .fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
                             let local_digest = store.served_digest();
                             let wake = beacon_wake(
                                 local_digest,
@@ -4596,6 +4854,8 @@ impl KvStoreSync {
                                 local_digest,
                             )
                         {
+                            responder_parked_converged
+                                .store(false, std::sync::atomic::Ordering::Release);
                             tracing::debug!(
                                 store_id = %responder_store_id,
                                 "peer digest beacon disagrees with local state; \
@@ -4713,13 +4973,13 @@ impl KvStoreSync {
         // responses they trigger are idempotent CRDT merges, so the
         // chatter is harmless; a genuinely-new empty store costs one tiny
         // side-topic message per backoff interval until its first write.
-        if bootstrap_needed {
+        if bootstrap_needed || (is_plain_signed && local_is_owner) {
             let requester_pubsub = Arc::clone(&self.pubsub);
             let requester_counters = Arc::clone(&self.state_sync_counters);
             let sync_topic = self.state_sync_topic();
             // Weak: the requester must not keep the store alive on its own.
             // (Belt-and-braces — the sibling loops hold strong Arcs, so the
-            // authoritative kill switch is the `stopped` flag below.)
+            // authoritative kill switch is `stopped` + `bootstrap_cancel` below.)
             let requester_store = Arc::downgrade(&self.store);
             let stopped = Arc::clone(&self.stopped);
             let bootstrap_cancel = self.bootstrap_cancel.clone();
@@ -4736,11 +4996,10 @@ impl KvStoreSync {
             let requester_store_id = { *self.store.read().await.id() };
             let requester_is_encrypted = store_is_encrypted;
             let requester_public_changes = public_changes;
-            // #1117: sealed stores keep a parked beacon publisher after
-            // convergence. Both handles move into the requester task; the
-            // responder keeps the divergence sender.
             let requester_digest_beacon = digest_beacon_hook;
-            let requester_digest_divergence = digest_divergence_rx;
+            let requester_beacon_idle_backoff = is_plain_signed && local_is_owner;
+            let requester_start_parked = !bootstrap_needed;
+            let requester_parked_converged = Arc::clone(&self.parked_converged);
             #[cfg(test)]
             let requester_loop_exits = Arc::clone(&self.loop_exits);
             // #765 r4: the loop-exit tracker wraps the WHOLE loop future,
@@ -4752,10 +5011,17 @@ impl KvStoreSync {
                 // cancelled, torn down) — the listener's verified
                 // full-replace adopt must never fire outside bootstrap.
                 let _guard = BootstrapGuard(Arc::clone(&requester_bootstrap_active));
-                let mut schedule = RequestSlotScheduler::new(requester_public_changes);
-                if let Some(hook) = requester_digest_beacon.as_ref() {
-                    schedule =
-                        schedule.with_digest_beacon(Arc::clone(hook), requester_digest_divergence);
+                let mut schedule = RequestSlotScheduler::new(requester_public_changes)
+                    .with_parked_converged(requester_parked_converged);
+                if requester_digest_beacon.is_some() || requester_digest_divergence.is_some() {
+                    schedule = schedule
+                        .with_digest_beacon(requester_digest_beacon, requester_digest_divergence);
+                    if requester_beacon_idle_backoff {
+                        schedule = schedule.with_digest_beacon_idle_backoff();
+                    }
+                }
+                if requester_start_parked {
+                    schedule = schedule.start_parked();
                 }
                 if requester_is_encrypted {
                     if let (Some(ctx), Some(signing)) =
@@ -5423,6 +5689,7 @@ impl KvStoreSync {
             gate: self.gss_publication_gate.as_ref(),
             signing: self.author_signing.as_ref(),
             encrypted,
+            parked_converged: self.parked_converged.as_ref(),
             cancel: &self.cancel,
             #[cfg(test)]
             retry_override: self.retained_repair_retry_override.as_ref(),
@@ -5446,6 +5713,15 @@ impl KvStoreSync {
     fn set_retained_repair_retry_override_for_test(&self, wait: std::time::Duration) {
         self.retained_repair_retry_override
             .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Override the responder's random pre-serve hold-off in tests.
+    #[cfg(test)]
+    fn set_state_serve_holdoff_for_test(&self, holdoff: Option<std::time::Duration>) {
+        *self
+            .state_serve_holdoff_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = holdoff;
     }
 
     /// Fail the next `count` retained-image repair publishes.
@@ -7906,7 +8182,8 @@ mod tests {
             store: &weak_store,
             bootstrap_active: &active,
         };
-        let mut schedule = RequestSlotScheduler::new(None).with_digest_beacon(hook, divergence_rx);
+        let mut schedule =
+            RequestSlotScheduler::new(None).with_digest_beacon(Some(hook), Some(divergence_rx));
         for slot in 0..STATE_REQUEST_DISCOVERY_MIN_SLOTS {
             assert!(
                 schedule.next_slot(context()).await,
@@ -8144,7 +8421,8 @@ mod tests {
             let weak_store = Arc::downgrade(&store);
             let (divergence, divergence_rx) = tokio::sync::watch::channel(0u64);
             let hook: DigestBeaconHook = Arc::new(|| Box::pin(std::future::ready(())));
-            let schedule = RequestSlotScheduler::new(None).with_digest_beacon(hook, divergence_rx);
+            let schedule =
+                RequestSlotScheduler::new(None).with_digest_beacon(Some(hook), Some(divergence_rx));
             Self {
                 schedule,
                 evidence: Arc::new(std::sync::Mutex::new(ServedEvidence::default())),
@@ -8415,7 +8693,8 @@ mod tests {
             store: &weak_store,
             bootstrap_active: &active,
         };
-        let mut schedule = RequestSlotScheduler::new(None).with_digest_beacon(hook, divergence_rx);
+        let mut schedule =
+            RequestSlotScheduler::new(None).with_digest_beacon(Some(hook), Some(divergence_rx));
         // Drive past the front-loaded schedule into the persistent tail.
         for slot in 0..=STATE_REQUEST_RETRY_SECS.len() {
             assert!(
@@ -15979,5 +16258,2525 @@ mod tests {
         f.beacon(1, [0xC3; 32], f.orset).await;
         f.wait_for((base.0 + 2, base.1 + 1)).await;
         f.p_sync.stop().await.expect("stop p");
+    }
+
+    // ------------------------------------------------------------------
+    // Issue #2502: post-convergence digest-beacon repair for plain Signed KV stores
+    // ------------------------------------------------------------------
+
+    /// Forward locally published frames (`raw_envelope.is_some()`) from `src`
+    /// to `dst` while `partitioned` is false. Frames delivered via
+    /// `deliver_terminal_local` have `raw_envelope == None`, so bidirectional
+    /// bridges never echo-loop; frames published while partitioned are dropped
+    /// without buffering (simulating a cut beyond idle and message-cache age).
+    async fn spawn_partition_bridge(
+        src: Arc<PubSubManager>,
+        dst: Arc<PubSubManager>,
+        topics: &[String],
+        partitioned: Arc<std::sync::atomic::AtomicBool>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(topics.len());
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for topic in topics {
+            let mut sub = src.subscribe(topic.clone()).await;
+            let dst = Arc::clone(&dst);
+            let partitioned = Arc::clone(&partitioned);
+            let cancel = cancel.clone();
+            let seq = Arc::clone(&seq);
+            let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        msg = sub.recv() => msg,
+                    };
+                    let Some(msg) = msg else {
+                        return;
+                    };
+                    if msg.raw_envelope.is_none() || partitioned.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (Some(sender), Some(pk)) = (msg.sender, msg.sender_public_key) else {
+                        continue;
+                    };
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    let mut msg_id = [0u8; 32];
+                    msg_id[..8].copy_from_slice(&n.to_le_bytes());
+                    let _ = dst
+                        .deliver_terminal_local(topic_id, sender, pk, msg.payload, msg_id)
+                        .await;
+                }
+            }));
+        }
+        handles
+    }
+
+    async fn put_and_publish(
+        sync: &KvStoreSync,
+        local_peer: PeerId,
+        key: &str,
+        value: Vec<u8>,
+        seq: u64,
+    ) {
+        let delta = {
+            let mut s = sync.write().await;
+            s.put(key.to_string(), value, "text/plain".to_string(), local_peer)
+                .expect("put");
+            let entry = s.get(key).expect("entry").clone();
+            KvStoreDelta::for_put(
+                key.to_string(),
+                entry,
+                (local_peer, seq),
+                saorsa_gossip_crdt_sync::DeltaCrdt::version(&*s),
+            )
+        };
+        sync.publish_delta(local_peer, delta)
+            .await
+            .expect("publish_delta");
+    }
+
+    async fn remove_and_publish(sync: &KvStoreSync, local_peer: PeerId, key: &str) {
+        let delta = {
+            let mut s = sync.write().await;
+            s.remove(key).expect("remove");
+            let mut d = KvStoreDelta::new(saorsa_gossip_crdt_sync::DeltaCrdt::version(&*s));
+            d.removed
+                .insert(key.to_string(), std::collections::HashSet::new());
+            d
+        };
+        sync.publish_delta(local_peer, delta)
+            .await
+            .expect("publish_delta");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_partition_reconverges_via_owner_digest_beacon() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+
+        let topic_west = "kv-2502-west".to_string();
+        let topic_east = "kv-2502-east".to_string();
+        let all_topics = vec![
+            topic_west.clone(),
+            format!("{topic_west}{STATE_SYNC_TOPIC_SUFFIX}"),
+            topic_east.clone(),
+            format!("{topic_east}{STATE_SYNC_TOPIC_SUFFIX}"),
+        ];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut bridge_handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &all_topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        bridge_handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &all_topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let west_owner = KvStoreSync::new(
+            KvStore::new(
+                store_id(251),
+                "west".to_string(),
+                id_w,
+                AccessPolicy::Signed,
+            )
+            .expect("west owner store"),
+            Arc::clone(&pubsub_w),
+            topic_west.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("west owner sync");
+        let west_replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(251),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic_west,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("west replica sync");
+        let east_owner = KvStoreSync::new(
+            KvStore::new(
+                store_id(252),
+                "east".to_string(),
+                id_e,
+                AccessPolicy::Signed,
+            )
+            .expect("east owner store"),
+            Arc::clone(&pubsub_e),
+            topic_east.clone(),
+            peer(2),
+            Some(id_e),
+        )
+        .expect("east owner sync");
+        let east_replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(252),
+                String::new(),
+                Some(id_e),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_w),
+            topic_east,
+            peer(1),
+            Some(id_w),
+        )
+        .expect("east replica sync");
+
+        west_owner.start().await.expect("start west owner");
+        west_replica.start().await.expect("start west replica");
+        east_owner.start().await.expect("start east owner");
+        east_replica.start().await.expect("start east replica");
+
+        for (owner, p, prefix) in [(&west_owner, peer(1), "w"), (&east_owner, peer(2), "e")] {
+            put_and_publish(owner, p, "init", format!("{prefix}-init").into_bytes(), 1).await;
+            put_and_publish(
+                owner,
+                p,
+                "to_delete",
+                format!("{prefix}-del").into_bytes(),
+                2,
+            )
+            .await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let w_ok = west_owner.read().await.served_digest()
+                    == west_replica.read().await.served_digest()
+                    && west_replica.read().await.get("to_delete").is_some();
+                let e_ok = east_owner.read().await.served_digest()
+                    == east_replica.read().await.served_digest()
+                    && east_replica.read().await.get("to_delete").is_some();
+                if w_ok && e_ok {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial convergence before partition");
+
+        // Let bootstrap finish its discovery slots and park (on origin/main,
+        // plain requesters exit permanently here).
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        // Partition longer than connection idle (30 s) and message-cache window (60 s).
+        partitioned.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(300)).await;
+
+        for (owner, p, prefix) in [(&west_owner, peer(1), "w"), (&east_owner, peer(2), "e")] {
+            for i in 0..10u64 {
+                put_and_publish(
+                    owner,
+                    p,
+                    &format!("post_{i}"),
+                    format!("{prefix}-val-{i}").into_bytes(),
+                    10 + i,
+                )
+                .await;
+            }
+            remove_and_publish(owner, p, "to_delete").await;
+        }
+
+        // Wait past the 60 s message-cache window after the writes before healing.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(west_replica.read().await.get("post_0").is_none());
+        assert!(west_replica.read().await.get("to_delete").is_some());
+        assert!(east_replica.read().await.get("post_0").is_none());
+        assert!(east_replica.read().await.get("to_delete").is_some());
+
+        // Heal the partition and assert both stores reconverge (including deletion pruning).
+        partitioned.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(150), async {
+            loop {
+                let w_ok = {
+                    let ow = west_owner.read().await;
+                    let rw = west_replica.read().await;
+                    ow.served_digest() == rw.served_digest()
+                        && rw.get("to_delete").is_none()
+                        && (0..10).all(|i| rw.get(&format!("post_{i}")).is_some())
+                };
+                let e_ok = {
+                    let oe = east_owner.read().await;
+                    let re = east_replica.read().await;
+                    oe.served_digest() == re.served_digest()
+                        && re.get("to_delete").is_none()
+                        && (0..10).all(|i| re.get(&format!("post_{i}")).is_some())
+                };
+                if w_ok && e_ok {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("both plain Signed stores must reconverge after partition heal");
+
+        assert!(west_owner.state_sync_snapshot().digest_beacons_sent >= 1);
+        assert!(east_owner.state_sync_snapshot().digest_beacons_sent >= 1);
+        assert_eq!(west_replica.state_sync_snapshot().digest_beacons_sent, 0);
+        assert_eq!(east_replica.state_sync_snapshot().digest_beacons_sent, 0);
+        assert!(west_replica.state_sync_snapshot().digest_beacon_divergences >= 1);
+        assert!(east_replica.state_sync_snapshot().digest_beacon_divergences >= 1);
+
+        // Allow the 4-slot repair tail to re-park, then verify zero steady-state
+        // StateRequests over 180 s of idle time.
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let w_reqs_before = west_replica.state_sync_snapshot().requests_sent;
+        let e_reqs_before = east_replica.state_sync_snapshot().requests_sent;
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert_eq!(
+            west_replica.state_sync_snapshot().requests_sent,
+            w_reqs_before,
+            "converged west replica must emit zero StateRequests at rest"
+        );
+        assert_eq!(
+            east_replica.state_sync_snapshot().requests_sent,
+            e_reqs_before,
+            "converged east replica must emit zero StateRequests at rest"
+        );
+
+        bridge_cancel.cancel();
+        for h in bridge_handles {
+            let _ = h.await;
+        }
+        west_owner.stop().await.expect("stop west owner");
+        west_replica.stop().await.expect("stop west replica");
+        east_owner.stop().await.expect("stop east owner");
+        east_replica.stop().await.expect("stop east replica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_forged_non_owner_beacon_is_rejected() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let kp_rogue = AgentKeypair::generate().expect("kp_rogue");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+        let pubsub_rogue = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_rogue)),
+            )
+            .expect("pubsub_rogue"),
+        );
+
+        let topic = "kv-2502-forged".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_rogue),
+                Arc::clone(&pubsub_e),
+                std::slice::from_ref(&side),
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let mut owner_store =
+            KvStore::new(store_id(253), "w".to_string(), id_w, AccessPolicy::Signed)
+                .expect("owner store");
+        owner_store
+            .put(
+                "k1".to_string(),
+                b"v1".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(253),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("replica sync");
+        owner.start().await.expect("start owner");
+        replica.start().await.expect("start replica");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica.read().await.get("k1").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        let reqs_before = replica.state_sync_snapshot().requests_sent;
+        let rej_before = replica.state_sync_snapshot().rejected_unauthorized_control;
+        let forged = KvSyncMessage::StateDigestBeacon {
+            digest: [0xDE; 32],
+            entry_count: 99,
+            orset_digest: None,
+        };
+        pubsub_rogue
+            .publish(
+                side,
+                bytes::Bytes::from(bincode::serialize(&forged).expect("serialize forged")),
+            )
+            .await
+            .expect("publish forged");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while replica.state_sync_snapshot().rejected_unauthorized_control <= rej_before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("forged non-owner beacon must increment rejected_unauthorized_control");
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(replica.state_sync_snapshot().digest_beacon_divergences, 0);
+        assert_eq!(replica.state_sync_snapshot().requests_sent, reqs_before);
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        owner.stop().await.expect("stop owner");
+        replica.stop().await.expect("stop replica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_nonempty_owner_parks_immediately_and_beacons() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+        let topic = "kv-2502-nonempty-owner".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let mut owner_store = KvStore::new(
+            store_id(254),
+            "preseeded".to_string(),
+            id_w,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "pre_seeded".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("pre-seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let mut probe = pubsub_w.subscribe(side).await;
+        owner.start().await.expect("start owner");
+
+        tokio::time::sleep(Duration::from_secs(40)).await;
+        assert_eq!(
+            drain_state_requests(&mut probe, peer(1)).await,
+            0,
+            "non-empty plain Signed owner must send zero startup StateRequests"
+        );
+        assert_eq!(owner.state_sync_snapshot().requests_sent, 0);
+        assert!(
+            owner.state_sync_snapshot().digest_beacons_sent >= 1,
+            "non-empty plain Signed owner must emit digest beacons within 40 s"
+        );
+
+        let replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(254),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("replica sync");
+        replica.start().await.expect("start replica");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica.read().await.get("pre_seeded").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("replica bootstrap");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        partitioned.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        put_and_publish(&owner, peer(1), "after_cut", b"v1".to_vec(), 2).await;
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        partitioned.store(false, Ordering::Relaxed);
+
+        tokio::time::timeout(Duration::from_secs(150), async {
+            while replica.read().await.get("after_cut").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("non-empty owner's beacon must repair partitioned replica");
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        owner.stop().await.expect("stop owner");
+        replica.stop().await.expect("stop replica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn scheduler_watcher_only_plan_parks_without_emitting_beacons() {
+        let mut store = KvStore::new(
+            store_id(255),
+            "watcher".to_string(),
+            agent(1),
+            AccessPolicy::Signed,
+        )
+        .expect("store");
+        store
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("put");
+        let digest = store.served_digest();
+        let store = Arc::new(RwLock::new(store));
+        let weak_store = Arc::downgrade(&store);
+        let evidence = Arc::new(std::sync::Mutex::new(ServedEvidence::default()));
+        evidence.lock().expect("evidence").digests.insert(
+            peer(1),
+            ServedState {
+                digest,
+                entry_count: 1,
+            },
+        );
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let bootstrap_cancel = tokio_util::sync::CancellationToken::new();
+        let (divergence_tx, divergence_rx) = tokio::sync::watch::channel(0u64);
+        let context = || RequestSlotContext {
+            cancel: &cancel,
+            bootstrap_cancel: &bootstrap_cancel,
+            stopped: &stopped,
+            refresh: None,
+            evidence: &evidence,
+            store: &weak_store,
+            bootstrap_active: &active,
+        };
+
+        let mut schedule =
+            RequestSlotScheduler::new(None).with_digest_beacon(None, Some(divergence_rx));
+        assert!(!schedule.has_beacon_hook());
+        for _ in 0..STATE_REQUEST_DISCOVERY_MIN_SLOTS {
+            assert!(schedule.next_slot(context()).await);
+            schedule.request_published();
+        }
+
+        let woke = {
+            let parked = schedule.next_slot(context());
+            tokio::pin!(parked);
+            // Advance past slot 4's delay so the scheduler checks convergence and parks,
+            // then stays parked across the rest of the 120 s window.
+            let stayed_parked = tokio::time::timeout(Duration::from_secs(120), parked.as_mut())
+                .await
+                .is_err();
+            assert!(
+                stayed_parked,
+                "watcher-only parked scheduler must park and not emit slots"
+            );
+            assert!(
+                !active.load(Ordering::Relaxed),
+                "parking must disarm bootstrap_active"
+            );
+
+            // Prove zero periodic wakeups while parked: poll with a counting waker,
+            // advance virtual time by 60 s (12 x 5 s refresh ticks), and assert 0 wakes.
+            struct CountingWaker(std::sync::atomic::AtomicUsize);
+            impl std::task::Wake for CountingWaker {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let wake_counter = Arc::new(CountingWaker(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = std::task::Waker::from(Arc::clone(&wake_counter));
+            let mut cx = std::task::Context::from_waker(&waker);
+            assert!(parked.as_mut().poll(&mut cx).is_pending());
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(
+                wake_counter.0.load(Ordering::Relaxed),
+                0,
+                "parked watcher-only plain loop must suffer zero periodic timer wakeups"
+            );
+
+            assert!(divergence_tx.send_if_modified(|e| {
+                *e += 1;
+                true
+            }));
+            tokio::time::timeout(Duration::from_secs(5), parked)
+                .await
+                .expect("divergence signal must wake watcher-only scheduler")
+        };
+        assert!(woke);
+        assert!(active.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_parked_scheduler_keeps_fixed_30s_beacon_and_refresh_cadence() {
+        let mut store = KvStore::new(
+            store_id(230),
+            "sealed-cadence".to_string(),
+            agent(1),
+            AccessPolicy::Signed,
+        )
+        .expect("store");
+        store
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("put");
+        let digest = store.served_digest();
+        let store = Arc::new(RwLock::new(store));
+        let weak_store = Arc::downgrade(&store);
+        let evidence = Arc::new(std::sync::Mutex::new(ServedEvidence::default()));
+        evidence.lock().expect("evidence").digests.insert(
+            peer(1),
+            ServedState {
+                digest,
+                entry_count: 1,
+            },
+        );
+        let active = std::sync::atomic::AtomicBool::new(true);
+        let stopped = std::sync::atomic::AtomicBool::new(false);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let bootstrap_cancel = tokio_util::sync::CancellationToken::new();
+        let (_divergence_tx, divergence_rx) = tokio::sync::watch::channel(0u64);
+        let beacon_times = Arc::new(std::sync::Mutex::new(Vec::<tokio::time::Instant>::new()));
+        let beacon_times_cb = Arc::clone(&beacon_times);
+        let hook: DigestBeaconHook = Arc::new(move || {
+            beacon_times_cb
+                .lock()
+                .expect("times")
+                .push(tokio::time::Instant::now());
+            Box::pin(std::future::ready(()))
+        });
+        let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let refresh_cb = Arc::clone(&refresh_calls);
+        let refresh_fn: SecureRefreshFn = Arc::new(move || {
+            refresh_cb.fetch_add(1, Ordering::Relaxed);
+            Box::pin(std::future::ready(()))
+        });
+
+        let mut schedule =
+            RequestSlotScheduler::new(None).with_digest_beacon(Some(hook), Some(divergence_rx));
+        assert!(schedule.has_beacon_hook());
+        let context = || RequestSlotContext {
+            cancel: &cancel,
+            bootstrap_cancel: &bootstrap_cancel,
+            stopped: &stopped,
+            refresh: Some(&refresh_fn),
+            evidence: &evidence,
+            store: &weak_store,
+            bootstrap_active: &active,
+        };
+        for _ in 0..STATE_REQUEST_DISCOVERY_MIN_SLOTS {
+            assert!(schedule.next_slot(context()).await);
+            schedule.request_published();
+        }
+
+        let parked = schedule.next_slot(context());
+        tokio::pin!(parked);
+        let wait_4 = std::future::poll_fn(|cx| {
+            if beacon_times.lock().expect("times").len() >= 4 {
+                return std::task::Poll::Ready(());
+            }
+            match parked.as_mut().poll(cx) {
+                std::task::Poll::Ready(_) => panic!("sealed parked scheduler exited unexpectedly"),
+                std::task::Poll::Pending => {
+                    if beacon_times.lock().expect("times").len() >= 4 {
+                        std::task::Poll::Ready(())
+                    } else {
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(160), wait_4)
+            .await
+            .expect("sealed scheduler must emit 4 beacons at fixed 30 s spacing");
+
+        let times = beacon_times.lock().expect("times").clone();
+        for pair in times.windows(2) {
+            let gap = pair[1].duration_since(pair[0]);
+            assert!(
+                gap >= DIGEST_BEACON_INTERVAL && gap <= DIGEST_BEACON_INTERVAL + Duration::from_secs(5),
+                "sealed beacon spacing must stay fixed at ~30 s (no plain idle back-off), got {gap:?}"
+            );
+        }
+        // Once aligned to the 5 s refresh_tick grid, subsequent gaps are exact 30 s.
+        for pair in times[1..].windows(2) {
+            assert_eq!(
+                pair[1].duration_since(pair[0]),
+                DIGEST_BEACON_INTERVAL,
+                "sealed beacon spacing must remain exact 30 s on the tick grid"
+            );
+        }
+        assert!(
+            refresh_calls.load(Ordering::Relaxed) >= 18,
+            "sealed parked refresh_tick must keep invoking refresh every 5 s"
+        );
+    }
+
+    /// Exercises `BeaconWakeGate` damping on repeated owner-attributed beacons
+    /// injected via `deliver_terminal_local` (bypasses PubSub signature verification).
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_replayed_owner_beacons_are_damped_by_wake_gate() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+
+        let topic = "kv-2502-replay".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let mut owner_store = KvStore::new(
+            store_id(231),
+            "replay".to_string(),
+            id_w,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "k1".to_string(),
+                b"v1".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(231),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("replica sync");
+        owner.start().await.expect("start owner");
+        replica.start().await.expect("start replica");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica.read().await.get("k1").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        // Partition owner away so only our injected owner-attributed beacons arrive.
+        partitioned.store(true, Ordering::Relaxed);
+
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let owner_pk = kp_w.public_key().as_bytes().to_vec();
+        let deliver_owner_beacon = |digest: [u8; 32], seq: u64| {
+            let pubsub_e = Arc::clone(&pubsub_e);
+            let owner_pk = owner_pk.clone();
+            async move {
+                let wire = bincode::serialize(&KvSyncMessage::StateDigestBeacon {
+                    digest,
+                    entry_count: 1,
+                    orset_digest: None,
+                })
+                .expect("serialize beacon");
+                let mut msg_id = [0u8; 32];
+                msg_id[..8].copy_from_slice(&seq.to_le_bytes());
+                msg_id[31] = 0xEE;
+                let _ = pubsub_e
+                    .deliver_terminal_local(
+                        side_id,
+                        id_w,
+                        owner_pk,
+                        bytes::Bytes::from(wire),
+                        msg_id,
+                    )
+                    .await;
+            }
+        };
+
+        let before = replica.state_sync_snapshot();
+        // 1) Inject the same old owner digest 10 times (past the 16 s
+        //    per-author cap, still inside the 300 s pair-suppression window).
+        let old_digest = [0x11; 32];
+        for i in 0..10u64 {
+            deliver_owner_beacon(old_digest, 100 + i).await;
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        let after_same = replica.state_sync_snapshot();
+        assert_eq!(
+            after_same.digest_beacon_divergences - before.digest_beacon_divergences,
+            1,
+            "identical replayed owner beacon must wake at most once per 300 s window"
+        );
+        assert_eq!(
+            after_same.digest_beacon_wakes_deferred - before.digest_beacon_wakes_deferred,
+            9,
+            "repeated identical replayed beacons must be deferred"
+        );
+
+        // 2) Rotate 6 distinct old owner digests inside one 16 s window:
+        //    defeats pair damping, but per-author 1/16 s cap allows at most 1 wake.
+        let before_rotate = replica.state_sync_snapshot();
+        for i in 0..6u64 {
+            let mut d = [0x20; 32];
+            d[0] = i as u8;
+            deliver_owner_beacon(d, 200 + i).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after_rotate = replica.state_sync_snapshot();
+        let rotate_wakes =
+            after_rotate.digest_beacon_divergences - before_rotate.digest_beacon_divergences;
+        let rotate_deferred =
+            after_rotate.digest_beacon_wakes_deferred - before_rotate.digest_beacon_wakes_deferred;
+        assert_eq!(
+            rotate_wakes, 1,
+            "cycling distinct replayed owner digests must be capped at 1 wake per 16 s"
+        );
+        assert_eq!(rotate_deferred, 5);
+        assert_eq!(
+            replica.read().await.get("k1").map(|e| e.value.as_slice()),
+            Some(b"v1".as_slice()),
+            "replayed beacons must never truncate local state"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        owner.stop().await.expect("stop owner");
+        replica.stop().await.expect("stop replica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_old_receiver_decodes_and_rejects_new_owner_beacon() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let id_w = kp_w.agent_id();
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let topic = "kv-2502-old-rx".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let mut owner_store = KvStore::new(
+            store_id(232),
+            "oldrx".to_string(),
+            id_w,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "k1".to_string(),
+                b"v1".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let expected_digest = owner_store.served_digest();
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic,
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let mut sub = pubsub_w.subscribe(side).await;
+        owner.start().await.expect("start owner");
+
+        let unknown_before = crate::wire_compat::unknown_variant_count("KvSyncMessage");
+        let payload = tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let msg = sub.recv().await.expect("sub msg");
+                if let Ok(KvSyncMessage::StateDigestBeacon { .. }) =
+                    crate::wire_compat::decode_bincode::<KvSyncMessage>(
+                        "KvSyncMessage",
+                        &msg.payload,
+                    )
+                {
+                    return msg.payload;
+                }
+            }
+        })
+        .await
+        .expect("new owner must emit a StateDigestBeacon");
+
+        let decoded: KvSyncMessage = crate::wire_compat::decode_bincode("KvSyncMessage", &payload)
+            .expect("v0.62/v0.63 decode_bincode must succeed without unknown-variant error");
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("KvSyncMessage"),
+            unknown_before,
+            "decoding a plain-store StateDigestBeacon must not increment wire_compat unknown-variant counter"
+        );
+        match decoded {
+            KvSyncMessage::StateDigestBeacon {
+                digest,
+                entry_count,
+                orset_digest,
+            } => {
+                assert_eq!(digest, expected_digest);
+                assert_eq!(entry_count, 1);
+                assert_eq!(orset_digest, None);
+            }
+            other => panic!("expected StateDigestBeacon, got {other:?}"),
+        }
+
+        owner.stop().await.expect("stop owner");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_new_replica_with_old_owner_parks_silently() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+
+        let topic = "kv-2502-old-owner".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        // Simulated v0.62/v0.63 owner: silence_bootstrap() cancels the requester/beacon
+        // loop before start so the owner answers StateRequest with full_delta + StateServedV2
+        // while emitting zero StateDigestBeacons.
+        let mut old_owner_store = KvStore::new(
+            store_id(233),
+            "old-owner".to_string(),
+            id_w,
+            AccessPolicy::Signed,
+        )
+        .expect("old owner store");
+        old_owner_store
+            .put(
+                "k1".to_string(),
+                b"v1".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let old_owner = KvStoreSync::new(
+            old_owner_store,
+            Arc::clone(&pubsub_w),
+            topic.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("old owner sync");
+        old_owner.silence_bootstrap();
+        old_owner.start().await.expect("start old owner");
+
+        let replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(233),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("replica sync");
+        replica.start().await.expect("start replica");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica.read().await.get("k1").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("new replica must converge from old owner");
+        // Allow discovery slots to complete and park.
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        let snap_before = replica.state_sync_snapshot();
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        let snap_after = replica.state_sync_snapshot();
+        assert_eq!(
+            old_owner.state_sync_snapshot().digest_beacons_sent,
+            0,
+            "simulated old owner must emit zero beacons"
+        );
+        assert_eq!(
+            snap_after.requests_sent, snap_before.requests_sent,
+            "new replica parked next to an old owner must send zero StateRequests"
+        );
+        assert_eq!(snap_after.digest_beacons_sent, 0);
+        assert_eq!(snap_after.digest_beacon_divergences, 0);
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        old_owner.stop().await.expect("stop old owner");
+        replica.stop().await.expect("stop replica");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_teardown_765_exits_parked_loops_and_drops_owner_hook() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+        let topic = "kv-2502-teardown-765".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_w),
+            Arc::clone(&pubsub_e),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_e),
+                Arc::clone(&pubsub_w),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let mut owner_store =
+            KvStore::new(store_id(234), "td".to_string(), id_w, AccessPolicy::Signed)
+                .expect("owner store");
+        owner_store
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic.clone(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let replica = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(234),
+                String::new(),
+                Some(id_w),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("replica sync");
+        let owner_exits = owner.loop_exit_tracker();
+        let replica_exits = replica.loop_exit_tracker();
+        let owner_store_weak = Arc::downgrade(&owner.store);
+        let replica_store_weak = Arc::downgrade(&replica.store);
+
+        owner.start().await.expect("start owner");
+        replica.start().await.expect("start replica");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica.read().await.get("k").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("converge");
+        // Advance so both non-empty owner (beacon hook) and non-owner replica (watcher) are parked.
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        assert!(owner.state_sync_snapshot().digest_beacons_sent >= 1);
+
+        // silence_bootstrap() must immediately terminate the parked non-owner requester loop.
+        replica.silence_bootstrap();
+        tokio::time::timeout(Duration::from_secs(5), replica_exits.wait_for(1))
+            .await
+            .expect("silence_bootstrap must exit the parked plain requester loop");
+
+        // Full teardown via stop() + drop must terminate all 3 loops on both sides and release
+        // the stores (proving the owner's beacon hook holds no strong reference).
+        replica.stop().await.expect("stop replica");
+        owner.stop().await.expect("stop owner");
+        tokio::time::timeout(Duration::from_secs(5), replica_exits.wait_for(3))
+            .await
+            .expect("all 3 replica loops must exit on teardown (#765)");
+        tokio::time::timeout(Duration::from_secs(5), owner_exits.wait_for(3))
+            .await
+            .expect("all 3 owner loops must exit on teardown (#765)");
+
+        drop(replica);
+        drop(owner);
+        assert!(
+            owner_store_weak.upgrade().is_none(),
+            "owner store must be released once owner sync and its beacon hook drop"
+        );
+        assert!(
+            replica_store_weak.upgrade().is_none(),
+            "replica store must be released once replica sync drops"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_non_plain_stores_get_no_beacon_hook() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let kp_e = AgentKeypair::generate().expect("kp_e");
+        let (id_w, id_e) = (kp_w.agent_id(), kp_e.agent_id());
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let pubsub_e = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_e)),
+            )
+            .expect("pubsub_e"),
+        );
+
+        let beacon_wire = bytes::Bytes::from(
+            bincode::serialize(&KvSyncMessage::StateDigestBeacon {
+                digest: [0xAB; 32],
+                entry_count: 1,
+                orset_digest: None,
+            })
+            .expect("serialize beacon"),
+        );
+        let owner_pk = kp_w.public_key().as_bytes().to_vec();
+
+        // 1) AppendOnly and 2) Allowlisted owners emit 0 beacons and their replicas reject beacons.
+        for (idx, policy) in [
+            (235u8, AccessPolicy::AppendOnly),
+            (236u8, AccessPolicy::Allowlisted),
+        ] {
+            let topic = format!("kv-2502-nonplain-{idx}");
+            let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+            let mut owner_store =
+                KvStore::new(store_id(idx), "np".to_string(), id_w, policy.clone())
+                    .expect("owner store");
+            owner_store
+                .put(
+                    "k".to_string(),
+                    b"v".to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("seed");
+            let owner = KvStoreSync::new(
+                owner_store,
+                Arc::clone(&pubsub_w),
+                topic.clone(),
+                peer(1),
+                Some(id_w),
+            )
+            .expect("owner sync");
+            let mut replica_store =
+                KvStore::new(store_id(idx), "np".to_string(), id_w, policy).expect("replica");
+            replica_store
+                .put(
+                    "k".to_string(),
+                    b"v".to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("seed replica");
+            let replica = KvStoreSync::new(
+                replica_store,
+                Arc::clone(&pubsub_e),
+                topic,
+                peer(2),
+                Some(id_e),
+            )
+            .expect("replica sync");
+            owner.start().await.expect("start owner");
+            replica.start().await.expect("start replica");
+
+            tokio::time::sleep(Duration::from_secs(90)).await;
+            assert_eq!(
+                owner.state_sync_snapshot().digest_beacons_sent,
+                0,
+                "non-Signed policy store {idx} must get no beacon hook"
+            );
+
+            let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+            let mut msg_id = [0u8; 32];
+            msg_id[0] = idx;
+            let _ = pubsub_e
+                .deliver_terminal_local(
+                    side_id,
+                    id_w,
+                    owner_pk.clone(),
+                    beacon_wire.clone(),
+                    msg_id,
+                )
+                .await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while replica.state_sync_snapshot().rejected_unauthorized_control == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("non-Signed store must reject incoming StateDigestBeacon");
+            assert_eq!(replica.state_sync_snapshot().digest_beacon_divergences, 0);
+
+            owner.stop().await.expect("stop owner");
+            replica.stop().await.expect("stop replica");
+        }
+
+        // 3) GroupSigned owner gets no beacon hook.
+        let mut group =
+            crate::groups::GroupInfo::new("pub".to_string(), String::new(), id_w, "26".repeat(16));
+        group.migrate_from_v1();
+        group.policy.confidentiality = crate::groups::GroupConfidentiality::SignedPublic;
+        group.policy.read_access = crate::groups::GroupReadAccess::Public;
+        let ctx =
+            Arc::new(crate::groups::PublicGroupKvContext::from_group(&group).expect("public ctx"));
+        let mut gs_store = KvStore::new_group_signed(
+            store_id(237),
+            "gs".to_string(),
+            id_w,
+            group.stable_group_id().as_bytes().to_vec(),
+            ctx.clone() as Arc<dyn KvSecureContext>,
+        )
+        .expect("gs store");
+        gs_store
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed gs");
+        let mut gs_sync = KvStoreSync::new(
+            gs_store,
+            Arc::clone(&pubsub_w),
+            "kv-2502-gs".to_string(),
+            peer(1),
+            Some(id_w),
+        )
+        .expect("gs sync");
+        gs_sync.set_secure_context(ctx, None);
+        gs_sync.set_author_signing(AuthorSigning::from_keypair(&kp_w).expect("signing"));
+        gs_sync.start().await.expect("start gs");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(
+            gs_sync.state_sync_snapshot().digest_beacons_sent,
+            0,
+            "GroupSigned store must get no beacon hook"
+        );
+        gs_sync.stop().await.expect("stop gs");
+
+        // 4) Unanchored replica (owner == None) gets no beacon hook and rejects beacons.
+        let unanchored_topic = "kv-2502-unanchored".to_string();
+        let unanchored_side = format!("{unanchored_topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let unanchored = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(238),
+                String::new(),
+                None,
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_e),
+            unanchored_topic,
+            peer(2),
+            Some(id_e),
+        )
+        .expect("unanchored sync");
+        unanchored.start().await.expect("start unanchored");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert_eq!(unanchored.state_sync_snapshot().digest_beacons_sent, 0);
+        let side_id = saorsa_gossip_types::TopicId::from_entity(unanchored_side.as_bytes());
+        let mut msg_id = [0u8; 32];
+        msg_id[0] = 244;
+        let _ = pubsub_e
+            .deliver_terminal_local(side_id, id_w, owner_pk, beacon_wire, msg_id)
+            .await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while unanchored
+                .state_sync_snapshot()
+                .rejected_unauthorized_control
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("unanchored replica must reject incoming StateDigestBeacon");
+        assert_eq!(
+            unanchored.state_sync_snapshot().digest_beacon_divergences,
+            0
+        );
+        unanchored.stop().await.expect("stop unanchored");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_owner_beacon_backs_off_to_120s_and_resets_on_digest_change() {
+        let kp_w = AgentKeypair::generate().expect("kp_w");
+        let id_w = kp_w.agent_id();
+        let pubsub_w = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_w)),
+            )
+            .expect("pubsub_w"),
+        );
+        let topic = "kv-2502-backoff".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let mut owner_store =
+            KvStore::new(store_id(239), "bo".to_string(), id_w, AccessPolicy::Signed)
+                .expect("owner store");
+        owner_store
+            .put(
+                "k0".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_w),
+            topic,
+            peer(1),
+            Some(id_w),
+        )
+        .expect("owner sync");
+        let mut sub = pubsub_w.subscribe(side).await;
+        owner.start().await.expect("start owner");
+
+        async fn next_beacon_at(
+            sub: &mut crate::gossip::Subscription,
+            timeout: Duration,
+        ) -> (tokio::time::Instant, [u8; 32]) {
+            tokio::time::timeout(timeout, async {
+                loop {
+                    let msg = sub.recv().await.expect("sub msg");
+                    if let Ok(KvSyncMessage::StateDigestBeacon { digest, .. }) =
+                        bincode::deserialize::<KvSyncMessage>(&msg.payload)
+                    {
+                        return (tokio::time::Instant::now(), digest);
+                    }
+                }
+            })
+            .await
+            .expect("expected StateDigestBeacon within timeout")
+        }
+
+        // Unchanged digest: spacing must grow 30 s -> 60 s -> 120 s -> 120 s (capped).
+        let (t0, d0) = next_beacon_at(&mut sub, Duration::from_secs(10)).await;
+        let (t1, d1) = next_beacon_at(&mut sub, Duration::from_secs(40)).await;
+        let (t2, d2) = next_beacon_at(&mut sub, Duration::from_secs(70)).await;
+        let (t3, d3) = next_beacon_at(&mut sub, Duration::from_secs(130)).await;
+        let (t4, d4) = next_beacon_at(&mut sub, Duration::from_secs(130)).await;
+        assert_eq!(d0, d1);
+        assert_eq!(d1, d2);
+        assert_eq!(d2, d3);
+        assert_eq!(d3, d4);
+        assert_eq!(t1.duration_since(t0), Duration::from_secs(30));
+        assert_eq!(t2.duration_since(t1), Duration::from_secs(60));
+        assert_eq!(t3.duration_since(t2), Duration::from_secs(120));
+        assert_eq!(t4.duration_since(t3), Duration::from_secs(120));
+
+        // Local digest change 10 s into the 120 s idle window must reset spacing to 30 s
+        // (next beacon at t4 + 30 s, then +30 s -> +60 s -> +120 s).
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        put_and_publish(&owner, peer(1), "k1", b"v1".to_vec(), 2).await;
+        let (t5, d5) = next_beacon_at(&mut sub, Duration::from_secs(30)).await;
+        assert_ne!(d5, d4);
+        assert_eq!(
+            t5.duration_since(t4),
+            Duration::from_secs(30),
+            "digest change inside 120 s window must pull next beacon back to +30 s"
+        );
+        let (t6, d6) = next_beacon_at(&mut sub, Duration::from_secs(40)).await;
+        let (t7, d7) = next_beacon_at(&mut sub, Duration::from_secs(70)).await;
+        let (t8, d8) = next_beacon_at(&mut sub, Duration::from_secs(130)).await;
+        assert_eq!(d5, d6);
+        assert_eq!(d6, d7);
+        assert_eq!(d7, d8);
+        assert_eq!(t6.duration_since(t5), Duration::from_secs(30));
+        assert_eq!(t7.duration_since(t6), Duration::from_secs(60));
+        assert_eq!(t8.duration_since(t7), Duration::from_secs(120));
+
+        // Local digest change 50 s into the 120 s window (> 30 s since last beacon) fires
+        // on the very next 5 s tick, then restarts at +30 s.
+        tokio::time::sleep(Duration::from_secs(50)).await;
+        let write_at = tokio::time::Instant::now();
+        put_and_publish(&owner, peer(1), "k2", b"v2".to_vec(), 3).await;
+        let (t9, d9) = next_beacon_at(&mut sub, Duration::from_secs(10)).await;
+        assert_ne!(d9, d8);
+        assert!(
+            t9.duration_since(write_at) <= Duration::from_secs(5),
+            "digest change >30 s after last beacon must fire on next 5 s tick"
+        );
+        let (t10, _) = next_beacon_at(&mut sub, Duration::from_secs(40)).await;
+        assert_eq!(t10.duration_since(t9), Duration::from_secs(30));
+
+        owner.stop().await.expect("stop owner");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn plain_signed_owner_offline_replicas_do_not_repair_each_other() {
+        let kp_owner = AgentKeypair::generate().expect("kp_owner");
+        let kp_a = AgentKeypair::generate().expect("kp_a");
+        let kp_b = AgentKeypair::generate().expect("kp_b");
+        let (id_owner, id_a, id_b) = (kp_owner.agent_id(), kp_a.agent_id(), kp_b.agent_id());
+        let pubsub_owner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_owner)),
+            )
+            .expect("pubsub_owner"),
+        );
+        let pubsub_a = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_a"),
+        );
+        let pubsub_b = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_b)),
+            )
+            .expect("pubsub_b"),
+        );
+
+        let topic = "kv-2502-owner-offline".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side];
+        let cut_b = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = Vec::new();
+        for (src, dst, gate) in [
+            (&pubsub_owner, &pubsub_a, &open),
+            (&pubsub_a, &pubsub_owner, &open),
+            (&pubsub_owner, &pubsub_b, &cut_b),
+            (&pubsub_b, &pubsub_owner, &cut_b),
+            (&pubsub_a, &pubsub_b, &cut_b),
+            (&pubsub_b, &pubsub_a, &cut_b),
+        ] {
+            handles.extend(
+                spawn_partition_bridge(
+                    Arc::clone(src),
+                    Arc::clone(dst),
+                    &topics,
+                    Arc::clone(gate),
+                    bridge_cancel.clone(),
+                )
+                .await,
+            );
+        }
+
+        let mut owner_store = KvStore::new(
+            store_id(240),
+            "offline".to_string(),
+            id_owner,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        owner_store
+            .put(
+                "k0".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_owner),
+            topic.clone(),
+            peer(1),
+            Some(id_owner),
+        )
+        .expect("owner sync");
+        let replica_a = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(240),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_a),
+            topic.clone(),
+            peer(2),
+            Some(id_a),
+        )
+        .expect("replica_a");
+        let replica_b = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(240),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_b),
+            topic,
+            peer(3),
+            Some(id_b),
+        )
+        .expect("replica_b");
+
+        owner.start().await.expect("start owner");
+        replica_a.start().await.expect("start a");
+        replica_b.start().await.expect("start b");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while replica_a.read().await.get("k0").is_none()
+                || replica_b.read().await.get("k0").is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        // Partition replica_b, owner writes k1 (reaches replica_a), then owner goes offline.
+        cut_b.store(true, Ordering::Relaxed);
+        put_and_publish(&owner, peer(1), "k1", b"v1".to_vec(), 2).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while replica_a.read().await.get("k1").is_none() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("replica_a gets k1");
+        owner.stop().await.expect("owner goes offline");
+
+        // Heal replica_a <-> replica_b while owner remains offline: neither beacons, so
+        // replica_b does not repair from replica_a (documented A10 known limit).
+        cut_b.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_secs(180)).await;
+        assert_eq!(replica_a.state_sync_snapshot().digest_beacons_sent, 0);
+        assert_eq!(replica_b.state_sync_snapshot().digest_beacons_sent, 0);
+        assert!(
+            replica_b.read().await.get("k1").is_none(),
+            "known limit: replicas do not beacon or repair each other while owner is offline"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        replica_a.stop().await.expect("stop a");
+        replica_b.stop().await.expect("stop b");
+    }
+
+    async fn spawn_delayed_partition_bridge(
+        src: Arc<PubSubManager>,
+        dst: Arc<PubSubManager>,
+        topics: &[String],
+        partitioned: Arc<std::sync::atomic::AtomicBool>,
+        link_delay: Duration,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut handles = Vec::with_capacity(topics.len());
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        for topic in topics {
+            let mut sub = src.subscribe(topic.clone()).await;
+            let dst = Arc::clone(&dst);
+            let partitioned = Arc::clone(&partitioned);
+            let cancel = cancel.clone();
+            let seq = Arc::clone(&seq);
+            let topic_id = saorsa_gossip_types::TopicId::from_entity(topic.as_bytes());
+            handles.push(tokio::spawn(async move {
+                loop {
+                    let msg = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        msg = sub.recv() => msg,
+                    };
+                    let Some(msg) = msg else {
+                        return;
+                    };
+                    if msg.raw_envelope.is_none() || partitioned.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let (Some(sender), Some(pk)) = (msg.sender, msg.sender_public_key) else {
+                        continue;
+                    };
+                    if !link_delay.is_zero() {
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => return,
+                            () = tokio::time::sleep(link_delay) => {},
+                        }
+                        if partitioned.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                    }
+                    let n = seq.fetch_add(1, Ordering::Relaxed);
+                    let mut msg_id = [0u8; 32];
+                    msg_id[..8].copy_from_slice(&n.to_le_bytes());
+                    let _ = dst
+                        .deliver_terminal_local(topic_id, sender, pk, msg.payload, msg_id)
+                        .await;
+                }
+            }));
+        }
+        handles
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sealed_post_heal_quiet_tail_has_no_repair_loop_and_bounded_serves() {
+        const N: usize = 6;
+        let kps: Vec<AgentKeypair> = (0..N)
+            .map(|_| AgentKeypair::generate().expect("kp"))
+            .collect();
+        let ids: Vec<AgentId> = kps.iter().map(AgentKeypair::agent_id).collect();
+        let (group_info, contexts, group_id) = encrypted_group(&ids);
+        let group_hex = hex::encode(group_info.stable_group_id().as_bytes());
+        let id = store_id(241);
+        let store_hex = hex::encode(id.as_bytes());
+        let topic = format!("x0x/group/{group_hex}/kv/{store_hex}");
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side.clone()];
+
+        let mut pubsubs = Vec::with_capacity(N);
+        for kp in &kps {
+            let ps = Arc::new(
+                PubSubManager::new(
+                    make_node().await,
+                    Arc::new(crate::gossip::SigningContext::from_keypair(kp)),
+                )
+                .expect("pubsub"),
+            );
+            pubsubs.push(ps);
+        }
+
+        let always_open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut bridge_handles = Vec::new();
+        for i in 0..N {
+            for j in 0..N {
+                if i == j {
+                    continue;
+                }
+                let same_side = (i < 3 && j < 3) || (i >= 3 && j >= 3);
+                let gate = if same_side {
+                    Arc::clone(&always_open)
+                } else {
+                    Arc::clone(&partitioned)
+                };
+                bridge_handles.extend(
+                    spawn_delayed_partition_bridge(
+                        Arc::clone(&pubsubs[i]),
+                        Arc::clone(&pubsubs[j]),
+                        &topics,
+                        gate,
+                        Duration::from_millis(5),
+                        bridge_cancel.clone(),
+                    )
+                    .await,
+                );
+            }
+        }
+
+        let mut syncs = Vec::with_capacity(N);
+        for i in 0..N {
+            let sync = make_encrypted_sync(
+                &topic,
+                Arc::clone(&pubsubs[i]),
+                241,
+                ids[0],
+                ids[i],
+                &kps[i],
+                Arc::clone(&contexts[i]),
+                group_id.clone(),
+                peer((i + 1) as u8),
+            )
+            .await;
+            syncs.push(sync);
+        }
+
+        {
+            let mut s = syncs[0].write().await;
+            s.put(
+                "init".to_string(),
+                b"v0".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        }
+        for sync in &syncs {
+            sync.start().await.expect("start");
+        }
+
+        tokio::time::timeout(Duration::from_secs(90), async {
+            loop {
+                let mut all_have = true;
+                for sync in &syncs {
+                    if sync.read().await.get("init").is_none() {
+                        all_have = false;
+                        break;
+                    }
+                }
+                if all_have {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("initial 6-node convergence");
+        tokio::time::sleep(Duration::from_secs(120)).await;
+
+        // Partition West (0..3) from East (3..6) and write on both sides.
+        partitioned.store(true, Ordering::Relaxed);
+        put_and_publish(&syncs[0], peer(1), "west-key", b"west-val".to_vec(), 2).await;
+        put_and_publish(&syncs[3], peer(4), "east-key", b"east-val".to_vec(), 2).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        for (idx, sync) in syncs.iter().enumerate() {
+            let s = sync.read().await;
+            if idx < 3 {
+                assert!(s.get("west-key").is_some(), "west node {idx} has west-key");
+                assert!(
+                    s.get("east-key").is_none(),
+                    "west node {idx} partitioned from east"
+                );
+            } else {
+                assert!(s.get("east-key").is_some(), "east node {idx} has east-key");
+                assert!(
+                    s.get("west-key").is_none(),
+                    "east node {idx} partitioned from west"
+                );
+            }
+        }
+
+        // Heal partition and wait for convergence + parking.
+        partitioned.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let mut converged = true;
+                for sync in &syncs {
+                    let s = sync.read().await;
+                    if s.get("west-key").is_none() || s.get("east-key").is_none() {
+                        converged = false;
+                        break;
+                    }
+                }
+                if converged {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("post-heal convergence");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+
+        let snapshot_sum = |syncs: &[KvStoreSync]| -> (u64, u64, u64) {
+            syncs.iter().fold((0, 0, 0), |(req, ans, pruned), s| {
+                let snap = s.state_sync_snapshot();
+                (
+                    req + snap.requests_sent,
+                    ans + snap.requests_answered,
+                    pruned + snap.incomplete_retained_images_pruned,
+                )
+            })
+        };
+
+        let (start_req, start_ans, start_pruned) = snapshot_sum(&syncs);
+
+        // Quiet tail past 3x INFLIGHT_TTL (390s) with no writes.
+        for _ in 0..3 {
+            for sync in &syncs {
+                sync.expire_pending_retained_images_for_test();
+            }
+            tokio::time::sleep(Duration::from_secs(130)).await;
+        }
+
+        let (end_req, end_ans, end_pruned) = snapshot_sum(&syncs);
+        let quiet_requests_sent = end_req - start_req;
+        let quiet_requests_answered = end_ans - start_ans;
+        let quiet_prunes = end_pruned - start_pruned;
+
+        // Also send one fresh StateRequest from a probe peer to verify bounded serves.
+        let before_probe_ans = end_ans;
+        let probe_signing = Arc::new(AuthorSigning::from_keypair(&kps[0]).expect("probe signing"));
+        let probe_ctx = contexts[0].clone() as SharedKvSecureContext;
+        let probe_req = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let probe_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &probe_ctx,
+                None,
+                &probe_signing,
+                &id,
+                peer(99),
+                &probe_req,
+            )
+            .await
+            .expect("seal probe request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let sender_pk = kps[0].public_key().as_bytes().to_vec();
+        for (idx, ps) in pubsubs.iter().enumerate() {
+            let mut msg_id = [0xEEu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(
+                    side_id,
+                    ids[0],
+                    sender_pk.clone(),
+                    probe_wire.clone(),
+                    msg_id,
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let (_, after_probe_ans, _) = snapshot_sum(&syncs);
+        let probe_answers = after_probe_ans - before_probe_ans;
+
+        assert_eq!(
+            quiet_prunes, 0,
+            "quiet tail must not prune incomplete retained images (quiet_prunes={quiet_prunes}, quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_sent, 0,
+            "quiet tail must send 0 StateRequests after convergence (quiet_requests_sent={quiet_requests_sent}, quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert_eq!(
+            quiet_requests_answered, 0,
+            "quiet tail must serve 0 images after convergence (quiet_requests_answered={quiet_requests_answered}, probe_answers={probe_answers})"
+        );
+        assert!(
+            probe_answers <= 2,
+            "a single StateRequest must be answered by at most 2 holders (got {probe_answers} of {N})"
+        );
+
+        bridge_cancel.cancel();
+        for h in bridge_handles {
+            let _ = h.await;
+        }
+        for sync in &syncs {
+            sync.stop().await.expect("stop");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_store_with_pruned_partial_sends_zero_requests() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_info, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+
+        let pubsub_holder = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub_holder"),
+        );
+        let pubsub_reader = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_reader)),
+            )
+            .expect("pubsub_reader"),
+        );
+        let topic = "x0x/group/ab/kv/cd";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_holder),
+            Arc::clone(&pubsub_reader),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_reader),
+                Arc::clone(&pubsub_holder),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder = make_encrypted_sync(
+            topic,
+            pubsub_holder,
+            242,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let reader = make_encrypted_sync(
+            topic,
+            pubsub_reader,
+            242,
+            id_holder,
+            id_reader,
+            &kp_reader,
+            ctx_reader,
+            group_id,
+            peer(2),
+        )
+        .await;
+        holder.start().await.expect("start holder");
+        reader.start().await.expect("start reader");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while reader.read().await.get("k").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reader converged");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(
+            reader.parked_converged.load(Ordering::Acquire),
+            "reader must be parked after convergence"
+        );
+
+        reader.seed_incomplete_retained_page_for_test().await;
+        let before = reader.state_sync_snapshot();
+        reader.expire_and_reap_retained_images_for_test().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        reader.reap_pruned_retained_images_now().await;
+        let after = reader.state_sync_snapshot();
+
+        assert_eq!(
+            after.incomplete_retained_images_pruned - before.incomplete_retained_images_pruned,
+            1,
+            "prune must still be counted on parked store"
+        );
+        assert_eq!(
+            after.requests_sent - before.requests_sent,
+            0,
+            "parked store must send 0 StateRequests after pruning a partial retained image"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder.stop().await.expect("stop holder");
+        reader.stop().await.expect("stop reader");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_holders_one_request_produces_one_serve() {
+        let kp_a = AgentKeypair::generate().expect("kp_a");
+        let kp_b = AgentKeypair::generate().expect("kp_b");
+        let kp_req = AgentKeypair::generate().expect("kp_req");
+        let (id_a, id_b, id_req) = (kp_a.agent_id(), kp_b.agent_id(), kp_req.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_a, id_b, id_req]);
+        let ctx_req = ctxs.pop().expect("ctx_req");
+        let ctx_b = ctxs.pop().expect("ctx_b");
+        let ctx_a = ctxs.pop().expect("ctx_a");
+
+        let pubsub_a = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_a"),
+        );
+        let pubsub_b = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_b)),
+            )
+            .expect("pubsub_b"),
+        );
+
+        let topic = "x0x/group/2522/kv/two-holders";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side.clone()];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_a),
+            Arc::clone(&pubsub_b),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_b),
+                Arc::clone(&pubsub_a),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder_a = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_a),
+            243,
+            id_a,
+            id_a,
+            &kp_a,
+            ctx_a,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        let holder_b = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_b),
+            243,
+            id_a,
+            id_b,
+            &kp_b,
+            ctx_b,
+            group_id,
+            peer(2),
+        )
+        .await;
+        for holder in [&holder_a, &holder_b] {
+            holder
+                .write()
+                .await
+                .put(
+                    "shared".to_string(),
+                    b"value".to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("seed");
+            holder.silence_bootstrap();
+        }
+        holder_a.set_state_serve_holdoff_for_test(Some(Duration::from_millis(50)));
+        holder_b.set_state_serve_holdoff_for_test(Some(Duration::from_millis(500)));
+        holder_a.start().await.expect("start a");
+        holder_b.start().await.expect("start b");
+
+        let req_signing = Arc::new(AuthorSigning::from_keypair(&kp_req).expect("req signing"));
+        let req_ctx = ctx_req as SharedKvSecureContext;
+        let request = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let req_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &req_ctx,
+                None,
+                &req_signing,
+                &store_id(243),
+                peer(99),
+                &request,
+            )
+            .await
+            .expect("seal request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let req_pk = kp_req.public_key().as_bytes().to_vec();
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xAAu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let a1 = holder_a.state_sync_snapshot().requests_answered;
+        let b1 = holder_b.state_sync_snapshot().requests_answered;
+        assert_eq!(a1, 1, "earlier holder must answer");
+        assert_eq!(b1, 0, "later holder must cancel on StateServedV2");
+
+        // Also check with default random 0-2 s hold-off after cooldown elapses.
+        holder_a.set_state_serve_holdoff_for_test(None);
+        holder_b.set_state_serve_holdoff_for_test(None);
+        tokio::time::sleep(Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS + 1)).await;
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xBBu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let second_answers = (holder_a.state_sync_snapshot().requests_answered - a1)
+            + (holder_b.state_sync_snapshot().requests_answered - b1);
+        assert_eq!(
+            second_answers, 1,
+            "two holders with random hold-off must produce 1 serve per request"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder_a.stop().await.expect("stop a");
+        holder_b.stop().await.expect("stop b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_frame_unpaged_retained_serve_roundtrips_without_paging() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub"),
+        );
+        let topic = "x0x/group/2522/kv/unpaged";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let mut main_probe = pubsub.subscribe(topic.to_string()).await;
+
+        let holder = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub),
+            244,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "small".to_string(),
+                b"payload".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        holder.silence_bootstrap();
+        holder.set_state_serve_holdoff_for_test(Some(Duration::ZERO));
+        holder.start().await.expect("start holder");
+
+        let reader_signing =
+            Arc::new(AuthorSigning::from_keypair(&kp_reader).expect("reader signing"));
+        let reader_ctx = ctx_reader.clone() as SharedKvSecureContext;
+        let req = KvSyncMessage::StateRequest { requester: peer(2) };
+        let req_bytes = KvStoreSync::seal_control_message(
+            &reader_ctx,
+            None,
+            &reader_signing,
+            &store_id(244),
+            peer(2),
+            &req,
+        )
+        .await
+        .expect("seal request");
+        pubsub
+            .publish(side, bytes::Bytes::from(req_bytes))
+            .await
+            .expect("publish request");
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), main_probe.recv())
+            .await
+            .expect("serve frame timeout")
+            .expect("serve frame");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), main_probe.recv())
+                .await
+                .is_err(),
+            "small retained serve must emit 1 unpaged frame, not 2 paged frames"
+        );
+        let (_, record) = decode_delta::<EncryptedKvStoreRecordV1>(&frame.payload).expect("decode");
+        let opened = open_mutation(reader_ctx.as_ref(), &store_id(244), &record).expect("open");
+        assert_eq!(opened.kind, KvMutationKind::RetainedState);
+        assert!(
+            decode_page(&opened.payload).expect("decode_page").is_none(),
+            "small retained serve payload must not carry PAGED_RETAINED_MAGIC"
+        );
+        assert_eq!(holder.state_sync_snapshot().retained_pages_served, 1);
+
+        let replica_store = Arc::new(RwLock::new(
+            KvStore::new_encrypted(
+                store_id(244),
+                "Enc".to_string(),
+                id_holder,
+                group_id,
+                ctx_reader.clone() as Arc<dyn KvSecureContext>,
+            )
+            .expect("replica store"),
+        ));
+        let pages = Arc::new(std::sync::Mutex::new(RetainedPagePool::default()));
+        assert!(
+            KvStoreSync::merge_encrypted_record(
+                &reader_ctx,
+                None,
+                &replica_store,
+                &store_id(244),
+                peer(2),
+                &frame.payload,
+                &pages,
+            )
+            .await
+        );
+        assert_eq!(
+            replica_store
+                .read()
+                .await
+                .get("small")
+                .expect("merged key")
+                .value,
+            b"payload"
+        );
+        holder.stop().await.expect("stop holder");
+    }
+
+    #[tokio::test]
+    async fn state_digest_beacon_encoded_frame_length() {
+        let kp = AgentKeypair::generate().expect("kp");
+        let id = kp.agent_id();
+        let (_, mut ctxs, _) = encrypted_group(&[id]);
+        let ctx = ctxs.pop().expect("ctx") as SharedKvSecureContext;
+        let signing = Arc::new(AuthorSigning::from_keypair(&kp).expect("signing"));
+        let store = store_id(245);
+        let topic = format!(
+            "x0x/group/{}/kv/{}/state-sync",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+
+        let beacon = KvSyncMessage::StateDigestBeacon {
+            digest: [0x11; 32],
+            entry_count: 42,
+            orset_digest: Some([0x22; 32]),
+        };
+        let raw_bincode = bincode::serialize(&beacon).expect("raw beacon");
+        assert_eq!(
+            raw_bincode.len(),
+            73,
+            "StateDigestBeacon raw bincode length"
+        );
+
+        let sealed_delta =
+            KvStoreSync::seal_control_message(&ctx, None, &signing, &store, peer(1), &beacon)
+                .await
+                .expect("sealed beacon");
+        let (opened_author, opened_beacon) =
+            KvStoreSync::open_control_message(&ctx, None, &store, &sealed_delta)
+                .await
+                .expect("open sealed beacon");
+        assert_eq!(opened_author, id);
+        assert!(matches!(
+            opened_beacon,
+            KvSyncMessage::StateDigestBeacon {
+                digest,
+                entry_count: 42,
+                orset_digest: Some(orset),
+            } if digest == [0x11; 32] && orset == [0x22; 32]
+        ));
+
+        let max_v3_payload =
+            crate::gossip::pubsub::max_signed_v3_payload_bytes(&topic).expect("max v3 payload");
+        assert!(sealed_delta.len() <= max_v3_payload);
+
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp)),
+            )
+            .expect("pubsub"),
+        );
+        let mut sub = pubsub.subscribe(topic.clone()).await;
+        pubsub
+            .publish(topic.clone(), bytes::Bytes::from(sealed_delta.clone()))
+            .await
+            .expect("publish beacon");
+        let delivered = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("beacon recv timeout")
+            .expect("beacon msg");
+        let signed_v3_envelope_len = delivered
+            .raw_envelope
+            .as_ref()
+            .expect("raw Signed V3 envelope")
+            .len();
+
+        println!(
+            "StateDigestBeacon encoded lengths: raw_bincode={} bytes, sealed_delta={} bytes, signed_v3_envelope={} bytes (topic_len={})",
+            raw_bincode.len(),
+            sealed_delta.len(),
+            signed_v3_envelope_len,
+            topic.len()
+        );
+        assert!(signed_v3_envelope_len > sealed_delta.len());
     }
 }

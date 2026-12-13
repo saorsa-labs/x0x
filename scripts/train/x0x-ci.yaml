@@ -1,0 +1,66 @@
+# Lima VM config for x0x CI
+# aarch64 vz Ubuntu 24.04 — 24 CPU, 96 GiB RAM, 200 GiB disk
+minimumLimaVersion: "2.0.0"
+
+vmType: vz
+os: Linux
+arch: aarch64
+cpus: 24
+memory: "96GiB"
+disk: "200GiB"
+
+containerd:
+  system: false
+  user: false
+
+images:
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+    digest: "sha256:50e24e1fb79e89116e939d90aa7738f7af48c442fa1bc2510131e0b39c50348e"
+    variant: "server"
+  - location: "https://cloud-images.ubuntu.com/releases/noble/release/ubuntu-24.04-server-cloudimg-arm64.img"
+    arch: aarch64
+    variant: "server"
+
+mounts:
+  - location: "~"
+    writable: false
+  - location: "~/x0x-ci"
+    mountPoint: "/x0x-ci"
+    writable: true
+
+mountType: virtiofs
+
+rosetta:
+  enabled: false
+
+provision:
+  - mode: system
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      export DEBIAN_FRONTEND=noninteractive
+      # Add amd64 apt source (ports.ubuntu.com is arm64-only; archive.ubuntu.com serves amd64)
+      sed -i 's/^Types: deb$/Types: deb\nArchitectures: arm64/' /etc/apt/sources.list.d/ubuntu.sources
+      printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu\nSuites: noble noble-updates noble-security\nComponents: main universe\nArchitectures: amd64\n' > /etc/apt/sources.list.d/amd64.sources
+      dpkg --add-architecture amd64
+      apt-get update -qq
+      apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev lld clang python3 iproute2 util-linux coreutils ca-certificates curl git cmake qemu-user-static binfmt-support libc6:amd64 libgcc-s1:amd64 nodejs
+
+  - mode: user
+    script: |
+      #!/bin/bash
+      set -eux -o pipefail
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain 1.95.0
+      export PATH="$HOME/.cargo/bin:$PATH"
+      rustup component add rustfmt clippy
+      cargo install cargo-nextest --version 0.9.144 --locked
+      mkdir -p ~/.cargo
+      printf '\n[target.aarch64-unknown-linux-gnu]\nlinker = "clang"\nrustflags = ["-C", "link-arg=-fuse-ld=lld"]\n' >> ~/.cargo/config.toml
+      echo "Done: $(cargo nextest --version)"
+
+probes:
+  - script: |
+      #!/bin/bash
+      test -x "$HOME/.cargo/bin/cargo-nextest"
+    hint: "Waiting for cargo-nextest..."

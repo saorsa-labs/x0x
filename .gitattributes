@@ -3,3 +3,4 @@ Cargo.lock text eol=lf
 # sides, so two PRs that each add an entry do not conflict (local merges and
 # studio1 trains honour this; GitHub's own merge check does not).
 CHANGELOG.md merge=union
+docs/adr/consolidated/*.md merge=union

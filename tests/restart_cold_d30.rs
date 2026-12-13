@@ -413,8 +413,9 @@ async fn member_active(node: &Node, group_id: &str, agent_hex: &str) -> bool {
     })
 }
 
-/// Poll B's join-status + own-roster until the Welcome is installed and
-/// the seat has left `pending_authority_commit`, or `bound` elapses.
+/// Poll B's join-status + own-roster until the Welcome is installed
+/// (`keys_state: ready`) and the seat has left `pending_authority_commit`
+/// and `awaiting_keys`, or `bound` elapses.
 async fn join_completes(b: &Node, group_id: &str, bound: Duration) -> (bool, bool, Duration) {
     let started = Instant::now();
     let b_hex = b.agent_id_hex().await;
@@ -428,7 +429,8 @@ async fn join_completes(b: &Node, group_id: &str, bound: Duration) -> (bool, boo
             .await
             .expect("join-status json");
         let state = status["join_state"].as_str().unwrap_or("unknown");
-        left_pending = state != "pending_authority_commit";
+        left_pending = !matches!(state, "pending_authority_commit" | "awaiting_keys")
+            && status["keys_state"].as_str() == Some("ready");
         seated = member_active(b, group_id, &b_hex).await;
         if left_pending && seated {
             break;
@@ -522,7 +524,7 @@ async fn restart_cold_treekem_join_existing_peer_within_30s() {
         join_completes(&b, &group_id, Duration::from_secs(30)).await;
     assert!(
         left_pending,
-        "D30(a): the seat must leave pending_authority_commit within 30 s (elapsed {elapsed:?})"
+        "D30(a): the seat must leave pending_authority_commit and awaiting_keys within 30 s (elapsed {elapsed:?})"
     );
     assert!(
         seated,
@@ -853,7 +855,7 @@ async fn restart_cold_treekem_join_new_relationship_within_30s() {
         join_completes(&b, &group_id, Duration::from_secs(30)).await;
     assert!(
         left_pending,
-        "D30(b): the seat must leave pending_authority_commit within 30 s (elapsed {elapsed:?})"
+        "D30(b): the seat must leave pending_authority_commit and awaiting_keys within 30 s (elapsed {elapsed:?})"
     );
     assert!(
         seated,

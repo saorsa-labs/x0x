@@ -19,6 +19,7 @@ on:
       - 'scripts/ci/isolated-runtime.py'
       - 'scripts/ci/apt-install.sh'
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'examples/python-client/**'
       - '.github/workflows/python-client-example.yml'
@@ -53,7 +54,7 @@ env:
 jobs:
   typecheck-lint:
     name: Python Example Typecheck & Lint
-    if: &run-unless-train-bundle ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
+    if: &run-unless-member-draft ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -70,7 +71,7 @@ jobs:
 
   demo-e2e:
     name: Python Example Demo (two-daemon DM)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     needs: typecheck-lint
     # One debug build of x0xd plus a demo of about 3 minutes.

@@ -4451,18 +4451,15 @@ async fn end_on_welcome_loss(
         &local,
     )
     .await;
-    state
-        .last_join_outcomes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(
-            group_key.to_string(),
-            super::LastJoinOutcome {
-                outcome: "timed_out",
-                reason: Some(super::JOIN_REARM_TIMEOUT_REASON),
-                finished_at_ms: now_ms(),
-            },
-        );
+    super::record_last_join_outcome(
+        state,
+        group_key,
+        super::LastJoinOutcome {
+            outcome: "timed_out",
+            reason: Some(super::JOIN_REARM_TIMEOUT_REASON),
+            finished_at_ms: now_ms(),
+        },
+    );
     tracing::warn!(group_id = %LogHexId::group(group_key), "ADR 0109 S3: the sealer's staged Welcome is gone after readmission; the join attempt ends timed_out (rearm_original_result_unavailable), readmission_required (base_beyond_retention)");
     true
 }
@@ -4473,7 +4470,7 @@ async fn end_on_welcome_loss(
 /// plane an Active seat alone is not keys: the tree comes only from the
 /// node's Welcome. An unknown plane has no other keys.
 async fn holds_keys(state: &AppState, group_key: &str, info: &GroupInfo) -> bool {
-    if state.treekem_groups.read().await.contains_key(group_key) {
+    if super::holds_treekem_keys(state, group_key, info).await {
         return true;
     }
     info.secure_plane == x0x::mls::SecureGroupPlane::Gss
@@ -7622,7 +7619,7 @@ async fn open_staging(state: &Arc<AppState>, group_key: &str, info: &GroupInfo) 
     discard_staging(state, group_key, &stable).await;
     let aliases = super::join_artifact_group_aliases(state, group_key).await;
     super::retire_local_group_join_artifacts(state, &aliases).await;
-    state.group_card_cache.write().await.remove(group_key);
+    super::remove_cached_group_cards(state, [group_key]).await;
     let mut cache_aliases = aliases;
     cache_aliases.insert(group_key.to_string());
     cache_aliases.insert(stable.clone());
@@ -14712,6 +14709,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -14788,6 +14786,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -14887,6 +14886,7 @@ mod tests {
             agent_id: "44".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(links[1].commit.clone()),
+            card_delegation: None,
         };
         let terminal_json = serde_json::to_vec(&terminal)?;
         let stable = base.stable_group_id().to_string();
@@ -15884,6 +15884,7 @@ mod tests {
                         x0x::groups::GroupRole::Admin
                     },
                     commit: Some(link.commit.clone()),
+                    card_delegation: None,
                 },
             )
             .collect();
@@ -15984,6 +15985,7 @@ mod tests {
                     agent_id: agent.clone(),
                     role: x0x::groups::GroupRole::Admin,
                     commit: Some(link.commit.clone()),
+                    card_delegation: None,
                 },
             )
             .collect();
@@ -19767,6 +19769,7 @@ mod tests {
                     tasks: Vec::new(),
                     listener_token: None,
                     held_pending_notice: None,
+                    artifact_failure: None,
                 },
             );
     }

@@ -252,8 +252,24 @@ fn group_card_is_expired(card: &x0x::groups::GroupCard, now_ms: u64) -> bool {
     group_card_expiry_millis(card) < now_ms
 }
 
+#[cfg(test)]
 fn prune_expired_group_cards(cache: &mut HashMap<String, x0x::groups::GroupCard>, now_ms: u64) {
     cache.retain(|_, card| !group_card_is_expired(card, now_ms));
+}
+
+fn prune_expired_group_cards_with_trust(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+    now_ms: u64,
+) {
+    cache.retain(|key, card| {
+        let keep = !group_card_is_expired(card, now_ms);
+        if !keep {
+            trust.remove(key);
+        }
+        keep
+    });
+    trust.retain(|key, _| cache.contains_key(key));
 }
 
 fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCard>) {
@@ -285,12 +301,886 @@ fn enforce_group_card_cache_cap(cache: &mut HashMap<String, x0x::groups::GroupCa
     }
 }
 
-fn prune_and_bound_group_card_cache(
+fn enforce_group_card_cache_cap_with_trust(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+) {
+    enforce_group_card_cache_cap(cache);
+    trust.retain(|key, _| cache.contains_key(key));
+}
+
+fn stub_genesis_owner(stub: &x0x::groups::GroupInfo) -> String {
+    stub.genesis
+        .as_ref()
+        .map(|g| g.creator_agent_id.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hex::encode(stub.creator.as_bytes()))
+}
+
+fn stub_matches_genesis_owner(
+    stub: &x0x::groups::GroupInfo,
+    card: &x0x::groups::GroupCard,
+) -> bool {
+    let genesis_owner = stub_genesis_owner(stub);
+    !genesis_owner.is_empty() && card.owner_agent_id.eq_ignore_ascii_case(&genesis_owner)
+}
+
+fn rebuild_stub_members_from_card(
+    stub: &mut x0x::groups::GroupInfo,
+    card: &x0x::groups::GroupCard,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) {
+    stub.members_v2.clear();
+    stub.members_v2.insert(
+        card.owner_agent_id.clone(),
+        x0x::groups::GroupMember::new_admin(card.owner_agent_id.clone(), None, card.created_at),
+    );
+    match admitted_trust {
+        Some(x0x::groups::CachedCardTrust::Delegated {
+            delegate,
+            granted_at_revision,
+            expires_at,
+        }) => {
+            stub.members_v2.insert(
+                delegate.clone(),
+                x0x::groups::GroupMember::new_admin(delegate.clone(), None, card.created_at),
+            );
+            stub.stub_delegated_authority = Some(x0x::groups::StubDelegatedAuthority {
+                delegate_agent_id: delegate.clone(),
+                granted_at_revision: *granted_at_revision,
+                expires_at: *expires_at,
+            });
+        }
+        _ => {
+            stub.stub_delegated_authority = None;
+        }
+    }
+}
+
+fn is_delegation_eligible_owner(info: &x0x::groups::GroupInfo, caller_hex: &str) -> bool {
+    !info.withdrawn
+        && info.policy.admission.owner_certified_user_id().is_none()
+        && !matches!(info.policy.admission, x0x::groups::GroupAdmission::Unknown)
+        && info.card_owner_agent_id().eq_ignore_ascii_case(caller_hex)
+}
+
+async fn stub_delegate_provenance_is_live(
+    state: &AppState,
+    info: &x0x::groups::GroupInfo,
+    prov: &x0x::groups::StubDelegatedAuthority,
+    now_ms: u64,
+) -> bool {
+    if now_ms >= prov.expires_at {
+        return false;
+    }
+    let group_id = info.stable_group_id();
+    let owner_hex = stub_genesis_owner(info);
+    if owner_hex.is_empty() {
+        return false;
+    }
+    let reg_floor = state
+        .delegation_floors
+        .read()
+        .await
+        .get_at(group_id, &owner_hex, now_ms)
+        .unwrap_or(0);
+    let cached_owner_floor = {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        cache
+            .get(group_id)
+            .filter(|cached| {
+                let effective = trust.get(group_id).cloned().unwrap_or_else(|| {
+                    x0x::groups::CachedCardTrust::inferred_without_delegation(cached)
+                });
+                matches!(effective, x0x::groups::CachedCardTrust::OwnerSigned)
+                    && cached.group_id.eq_ignore_ascii_case(group_id)
+                    && cached.owner_agent_id.eq_ignore_ascii_case(&owner_hex)
+            })
+            .and_then(|cached| {
+                cached
+                    .delegation_floor
+                    .filter(|&f| f > 0 && f <= cached.revision)
+            })
+            .unwrap_or(0)
+    };
+    let effective_floor = reg_floor.max(cached_owner_floor);
+    if prov.granted_at_revision < effective_floor {
+        return false;
+    }
+    let revocation_set = state.agent.revocation_set();
+    let revocations = revocation_set.read().await;
+    if let Ok(delegate_id) = parse_agent_id_hex(&prov.delegate_agent_id) {
+        if revocations.is_agent_revoked(&delegate_id) {
+            return false;
+        }
+    }
+    if let Ok(owner_id) = parse_agent_id_hex(&owner_hex) {
+        if revocations.is_agent_revoked(&owner_id) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Minimum interval between disk persists of `delegation-floors.json` driven
+/// by unpinned gossip cards. Pinned groups and explicit HTTP imports persist
+/// immediately; debounced writes and failed saves are flushed by the periodic
+/// worker and on shutdown.
+const DELEGATION_FLOORS_SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct PinnedFloorKeys {
+    held: HashSet<(String, String)>,
+    live_cache: HashSet<(String, String)>,
+}
+
+async fn collect_pinned_floor_keys(state: &AppState, now_ms: u64) -> PinnedFloorKeys {
+    let mut held = HashSet::new();
+    {
+        let groups = state.named_groups.read().await;
+        for (key, info) in groups.iter() {
+            let group_ids = [
+                key.to_ascii_lowercase(),
+                info.stable_group_id().to_ascii_lowercase(),
+            ];
+            let owners = [
+                info.card_owner_agent_id().to_ascii_lowercase(),
+                stub_genesis_owner(info).to_ascii_lowercase(),
+            ];
+            for g in &group_ids {
+                for o in owners.iter().filter(|o| !o.is_empty()) {
+                    held.insert((g.clone(), o.clone()));
+                }
+            }
+        }
+    }
+    let mut live_cache = HashSet::new();
+    {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        for (key, card) in cache.iter() {
+            if live_cache.len() >= GROUP_CARD_CACHE_CAP {
+                break;
+            }
+            if group_card_is_expired(card, now_ms)
+                || card.group_id.is_empty()
+                || card.owner_agent_id.is_empty()
+            {
+                continue;
+            }
+            let effective_trust = trust
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| x0x::groups::CachedCardTrust::inferred_without_delegation(card));
+            if matches!(
+                effective_trust,
+                x0x::groups::CachedCardTrust::OwnerSigned
+                    | x0x::groups::CachedCardTrust::Delegated { .. }
+            ) {
+                live_cache.insert((
+                    card.group_id.to_ascii_lowercase(),
+                    card.owner_agent_id.to_ascii_lowercase(),
+                ));
+            }
+        }
+    }
+    PinnedFloorKeys { held, live_cache }
+}
+
+async fn persist_delegation_floors(state: &AppState, target_gen: Option<u64>, immediate: bool) {
+    let mut persist_state = state.delegation_floors_persistence_lock.lock().await;
+    if let Some(target) = target_gen {
+        if persist_state.persisted_gen >= target {
+            return;
+        }
+    }
+    if !immediate
+        && persist_state
+            .last_save_at
+            .is_some_and(|last| last.elapsed() < DELEGATION_FLOORS_SAVE_DEBOUNCE)
+    {
+        return;
+    }
+    let (floors_snapshot, snap_gen) = {
+        let floors = state.delegation_floors.read().await;
+        let current_gen = floors.mutation_gen();
+        if current_gen <= persist_state.persisted_gen {
+            return;
+        }
+        (floors.clone(), current_gen)
+    };
+    match floors_snapshot.save_to(&state.delegation_floors_path).await {
+        Ok(()) => {
+            persist_state.persisted_gen = persist_state.persisted_gen.max(snap_gen);
+            persist_state.last_save_at = Some(std::time::Instant::now());
+        }
+        Err(e) => {
+            tracing::warn!(
+                path = %state.delegation_floors_path.display(),
+                "failed to persist delegation floor register: {e}"
+            );
+        }
+    }
+}
+
+/// Flush any debounced or previously failed `delegation_floors` mutations to
+/// disk, and clear an expired fail-closed marker if its TTL window has elapsed.
+pub(in crate::server) async fn flush_delegation_floors_if_dirty(state: &AppState) {
+    let now_ms = now_millis_u64();
+    let expired_fail_closed = {
+        let floors = state.delegation_floors.read().await;
+        floors.is_fail_closed() && !floors.is_fail_closed_at(now_ms)
+    };
+    if expired_fail_closed {
+        let mut floors = state.delegation_floors.write().await;
+        floors.prune_expired(now_ms);
+    }
+    persist_delegation_floors(state, None, true).await;
+}
+
+async fn maybe_record_floor_from_card(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    was_admitted_replace: bool,
+    cached_owner_matches: bool,
+    stub_genesis_owner_matches: bool,
+    now_ms: u64,
+    immediate_if_unpinned: bool,
+) {
+    let is_owner_self = !card.owner_agent_id.is_empty()
+        && card
+            .authority_agent_id
+            .eq_ignore_ascii_case(&card.owner_agent_id);
+    if !is_owner_self {
+        return;
+    }
+    if card.delegation_floor.is_none() && !state.delegation_floors.read().await.is_fail_closed() {
+        return;
+    }
+    let pinned = collect_pinned_floor_keys(state, now_ms).await;
+    let is_group_pinned = pinned.held.contains(&(
+        card.group_id.to_ascii_lowercase(),
+        card.owner_agent_id.to_ascii_lowercase(),
+    ));
+    let target_gen = {
+        let mut floors = state.delegation_floors.write().await;
+        let changed = floors.record_from_verified_card_with_global_pin(
+            card,
+            was_admitted_replace,
+            cached_owner_matches,
+            stub_genesis_owner_matches,
+            now_ms,
+            |g, o| pinned.held.contains(&(g.to_owned(), o.to_owned())),
+            |g, o| pinned.live_cache.contains(&(g.to_owned(), o.to_owned())),
+        );
+        if !changed {
+            return;
+        }
+        floors.mutation_gen()
+    };
+    if let Some(floor) = card
+        .delegation_floor
+        .filter(|&f| f > 0 && f <= card.revision)
+    {
+        state
+            .directory_cache
+            .write()
+            .await
+            .evict_floored_delegations_for_group(&card.group_id, &card.owner_agent_id, floor);
+    }
+    persist_delegation_floors(
+        state,
+        Some(target_gen),
+        immediate_if_unpinned || is_group_pinned,
+    )
+    .await;
+}
+
+async fn stub_genesis_owner_in_state(state: &AppState, group_id: &str) -> Option<String> {
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let groups = state.named_groups.read().await;
+    groups
+        .get(group_id)
+        .into_iter()
+        .chain(
+            groups
+                .values()
+                .filter(|info| info.stable_group_id().eq_ignore_ascii_case(group_id)),
+        )
+        .find(|info| !info.has_active_member(&local_agent_hex))
+        .map(stub_genesis_owner)
+        .filter(|owner| !owner.is_empty())
+}
+
+async fn admit_remote_group_card_for_state(
+    state: &AppState,
+    key: String,
+    card: x0x::groups::GroupCard,
+    roster_admins: Option<&BTreeSet<String>>,
+    surface: &'static str,
+    now_ms: u64,
+) -> x0x::groups::CardVerdict {
+    let stub_owner = if roster_admins.is_none() {
+        stub_genesis_owner_in_state(state, &card.group_id).await
+    } else {
+        None
+    };
+    let stub_genesis_owner_matches = stub_owner
+        .as_deref()
+        .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
+
+    // Snapshot cache entry under a read lock and evaluate delegation ML-DSA
+    // outside the cache write locks so spammed delegated cards cannot stall
+    // concurrent `discover_groups` / `get_group_card` readers (#1224).
+    let (snapshot_card, snapshot_trust) = {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        match cache.get(&key) {
+            Some(existing) if !group_card_is_expired(existing, now_ms) => {
+                (Some(existing.clone()), trust.get(&key).cloned())
+            }
+            _ => (None, None),
+        }
+    };
+    let (precomputed_verdict, precomputed_rev_gen, precomputed_floor_gen) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let ctx = x0x::groups::DelegationContext {
+            cached_card: snapshot_card.as_ref(),
+            cached_trust: snapshot_trust.as_ref(),
+            stub_genesis_owner: stub_owner.as_deref(),
+        };
+        let verdict = card.replacement_verdict_with_context(
+            &ctx,
+            roster_admins,
+            now_ms,
+            &revocations,
+            &floors,
+        );
+        (verdict, revocations.generation(), floors.mutation_gen())
+    };
+
+    let (verdict, cached_owner_matches) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+        let cached_owner_matches = cache.get(&key).is_some_and(|cached| {
+            !cached.owner_agent_id.is_empty()
+                && card
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&cached.owner_agent_id)
+        });
+        let snapshot_matches = revocations.generation() == precomputed_rev_gen
+            && floors.mutation_gen() == precomputed_floor_gen
+            && cache.get(&key) == snapshot_card.as_ref()
+            && trust.get(&key) == snapshot_trust.as_ref();
+        let verdict = if snapshot_matches {
+            precomputed_verdict
+        } else {
+            let ctx = x0x::groups::DelegationContext {
+                cached_card: cache.get(&key),
+                cached_trust: trust.get(&key),
+                stub_genesis_owner: stub_owner.as_deref(),
+            };
+            card.replacement_verdict_with_context(
+                &ctx,
+                roster_admins,
+                now_ms,
+                &revocations,
+                &floors,
+            )
+        };
+        match verdict.replacement {
+            x0x::groups::CardReplacement::Replace => {
+                let admitted_trust = verdict.admitted_trust.clone().unwrap_or_else(|| {
+                    x0x::groups::CachedCardTrust::inferred_without_delegation(&card)
+                });
+                cache.insert(key.clone(), card.clone());
+                trust.insert(key, admitted_trust);
+                enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
+            }
+            x0x::groups::CardReplacement::Stale => {}
+            x0x::groups::CardReplacement::Refused(refusal) => {
+                note_group_card_refusal(surface, &card, refusal);
+            }
+        }
+        (verdict, cached_owner_matches)
+    };
+    maybe_record_floor_from_card(
+        state,
+        &card,
+        verdict.replacement == x0x::groups::CardReplacement::Replace,
+        cached_owner_matches,
+        stub_genesis_owner_matches,
+        now_ms,
+        surface == "import",
+    )
+    .await;
+    verdict
+}
+
+async fn withdraw_remote_group_card_for_state(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    roster_admins: Option<&BTreeSet<String>>,
+    surface: &'static str,
+    now_ms: u64,
+) -> (x0x::groups::CardVerdict, bool) {
+    let stub_owner = if roster_admins.is_none() {
+        stub_genesis_owner_in_state(state, &card.group_id).await
+    } else {
+        None
+    };
+    let stub_genesis_owner_matches = stub_owner
+        .as_deref()
+        .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
+    let (verdict, existed, cached_owner_matches) = {
+        let revocation_set = state.agent.revocation_set();
+        let revocations = revocation_set.read().await;
+        let floors = state.delegation_floors.read().await;
+        let mut cache = state.group_card_cache.write().await;
+        let mut trust = state.group_card_trust.write().await;
+        prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+        let existed = cache.contains_key(&card.group_id);
+        let cached_owner_matches = cache.get(&card.group_id).is_some_and(|cached| {
+            !cached.owner_agent_id.is_empty()
+                && card
+                    .owner_agent_id
+                    .eq_ignore_ascii_case(&cached.owner_agent_id)
+        });
+        let verdict = card.withdrawal_verdict_with_delegation(
+            cache.get(&card.group_id),
+            trust.get(&card.group_id),
+            roster_admins,
+            now_ms,
+            &revocations,
+            &floors,
+        );
+        match verdict.replacement {
+            x0x::groups::CardReplacement::Replace => {
+                cache.remove(&card.group_id);
+                trust.remove(&card.group_id);
+            }
+            x0x::groups::CardReplacement::Stale => {}
+            x0x::groups::CardReplacement::Refused(refusal) => {
+                note_group_card_refusal(surface, card, refusal);
+            }
+        }
+        (verdict, existed, cached_owner_matches)
+    };
+    maybe_record_floor_from_card(
+        state,
+        card,
+        verdict.replacement == x0x::groups::CardReplacement::Replace,
+        cached_owner_matches,
+        stub_genesis_owner_matches,
+        now_ms,
+        surface == "import",
+    )
+    .await;
+    (verdict, existed)
+}
+
+fn stub_delegated_authority_from_trust(
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) -> Option<x0x::groups::StubDelegatedAuthority> {
+    match admitted_trust {
+        Some(x0x::groups::CachedCardTrust::Delegated {
+            delegate,
+            granted_at_revision,
+            expires_at,
+        }) => Some(x0x::groups::StubDelegatedAuthority {
+            delegate_agent_id: delegate.clone(),
+            granted_at_revision: *granted_at_revision,
+            expires_at: *expires_at,
+        }),
+        _ => None,
+    }
+}
+
+async fn refresh_existing_stub_from_gossip_card(
+    state: &AppState,
+    card: &x0x::groups::GroupCard,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) {
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let next_authority = stub_delegated_authority_from_trust(admitted_trust);
+    let has_matching_stub = {
+        let groups = state.named_groups.read().await;
+        groups.get(&card.group_id).is_some_and(|info| {
+            !info.withdrawn
+                && !info.has_active_member(&local_agent_hex)
+                && stub_matches_genesis_owner(info, card)
+                && info.stub_delegated_authority != next_authority
+        })
+    };
+    if !has_matching_stub {
+        return;
+    }
+    let _ = persist_named_groups_mutation(state, |groups| {
+        let Some(existing) = groups.get_mut(&card.group_id) else {
+            return false;
+        };
+        if existing.withdrawn
+            || existing.has_active_member(&local_agent_hex)
+            || !stub_matches_genesis_owner(existing, card)
+            || existing.stub_delegated_authority == next_authority
+        {
+            return false;
+        }
+        if let Some(prev) = existing.stub_delegated_authority.take() {
+            let kept = next_authority.as_ref().is_some_and(|next| {
+                next.delegate_agent_id
+                    .eq_ignore_ascii_case(&prev.delegate_agent_id)
+            });
+            if !kept
+                && !prev
+                    .delegate_agent_id
+                    .eq_ignore_ascii_case(&card.owner_agent_id)
+            {
+                existing
+                    .members_v2
+                    .retain(|k, _| !k.eq_ignore_ascii_case(&prev.delegate_agent_id));
+            }
+        }
+        existing
+            .members_v2
+            .entry(card.owner_agent_id.clone())
+            .or_insert_with(|| {
+                x0x::groups::GroupMember::new_admin(
+                    card.owner_agent_id.clone(),
+                    None,
+                    card.created_at,
+                )
+            });
+        if let Some(next) = next_authority.clone() {
+            existing.members_v2.insert(
+                next.delegate_agent_id.clone(),
+                x0x::groups::GroupMember::new_admin(
+                    next.delegate_agent_id.clone(),
+                    None,
+                    card.created_at,
+                ),
+            );
+            existing.stub_delegated_authority = Some(next);
+        }
+        true
+    })
+    .await;
+}
+
+/// Record delegation floor + drop a lost admin from `minted_delegations` on `next`.
+///
+/// Must run after the demotion/ban/remove/self-leave commit has set `next.state_revision`
+/// and BEFORE any survivor re-mint advances `max_minted_delegation_expires_at`.
+/// Returns `Some(r_loss)` when surviving active admins should be re-minted after persistence.
+fn record_admin_loss_delegation_floor(
+    next: &mut x0x::groups::GroupInfo,
+    lost_admin_hex: &str,
+    owner_hex: &str,
+    now_ms: u64,
+) -> Option<u64> {
+    if !is_delegation_eligible_owner(next, owner_hex)
+        || lost_admin_hex.eq_ignore_ascii_case(owner_hex)
+    {
+        return None;
+    }
+    next.minted_delegations
+        .remove(&lost_admin_hex.to_ascii_lowercase());
+    let pre_loss_watermark = next.max_minted_delegation_expires_at?;
+    let r_loss = next.state_revision;
+    if r_loss > 0 && pre_loss_watermark > now_ms {
+        next.delegation_floor = Some(next.delegation_floor.unwrap_or(0).max(r_loss));
+        next.delegation_floor_until = Some(
+            next.delegation_floor_until
+                .unwrap_or(0)
+                .max(pre_loss_watermark),
+        );
+    }
+    Some(r_loss)
+}
+
+/// Re-mint card delegations for surviving active non-owner admins at
+/// `granted_at_revision = r_floor`, persist, and publish/deliver the signed
+/// `MemberRoleUpdated` events. Caller must hold the group's membership lock and
+/// must NOT hold `state.named_groups`.
+async fn remint_surviving_admins_after_admin_loss(
+    state: &AppState,
+    group_id: &str,
+    r_floor: u64,
     now_ms: u64,
 ) {
-    prune_expired_group_cards(cache, now_ms);
-    enforce_group_card_cache_cap(cache);
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let signing_kp = state.agent.identity().agent_keypair();
+    let (mut next, survivors) = {
+        let groups = state.named_groups.read().await;
+        let Some(info) = groups.get(group_id) else {
+            return;
+        };
+        if !is_delegation_eligible_owner(info, &caller_hex)
+            || group_recovery::is_card_held_back(state, info.stable_group_id())
+        {
+            return;
+        }
+        let survivors: Vec<String> = info
+            .members_v2
+            .iter()
+            .filter(|(aid, m)| {
+                m.is_active()
+                    && m.role.at_least(x0x::groups::GroupRole::Admin)
+                    && !aid.eq_ignore_ascii_case(&caller_hex)
+            })
+            .map(|(aid, _)| aid.clone())
+            .collect();
+        if survivors.is_empty() {
+            return;
+        }
+        (info.clone(), survivors)
+    };
+
+    let event_group_id = next.stable_group_id().to_string();
+    let mut survivor_events = Vec::with_capacity(survivors.len());
+    for survivor_id in survivors {
+        let Ok(del) = x0x::groups::CardDelegation::mint(
+            signing_kp,
+            &event_group_id,
+            &survivor_id,
+            r_floor,
+            now_ms,
+            x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+        ) else {
+            continue;
+        };
+        next.set_member_role(&survivor_id, x0x::groups::GroupRole::Admin);
+        next.roster_revision = next.roster_revision.saturating_add(1);
+        let survivor_rev = next.roster_revision;
+        let Ok(survivor_commit) =
+            seal_commit_owner_certified(state, &mut next, signing_kp, now_ms).await
+        else {
+            break;
+        };
+        next.minted_delegations
+            .insert(survivor_id.to_ascii_lowercase(), del.clone());
+        next.max_minted_delegation_expires_at = Some(
+            next.max_minted_delegation_expires_at
+                .unwrap_or(0)
+                .max(del.expires_at),
+        );
+        survivor_events.push(NamedGroupMetadataEvent::MemberRoleUpdated {
+            group_id: event_group_id.clone(),
+            revision: survivor_rev,
+            actor: caller_hex.clone(),
+            agent_id: survivor_id,
+            role: x0x::groups::GroupRole::Admin,
+            commit: Some(survivor_commit),
+            card_delegation: Some(del),
+        });
+    }
+    if survivor_events.is_empty() {
+        return;
+    }
+    let metadata_topic = next.metadata_topic.clone();
+    let delivery_roster = next.clone();
+    if !matches!(
+        persist_named_group_info(state, group_id, next).await,
+        Ok(AtomicWriteOutcome::Durable)
+    ) {
+        return;
+    }
+    for survivor_event in survivor_events {
+        publish_named_group_metadata_event(state, &metadata_topic, &survivor_event).await;
+        remember_treekem_membership_event(state, &survivor_event).await;
+        spawn_named_group_event_delivery_to_active_members(
+            state,
+            &delivery_roster,
+            &survivor_event,
+            &[],
+        );
+    }
+}
+
+/// Select groups eligible for periodic card-delegation minting/re-minting:
+/// owner-held, non-withdrawn, non-owner-axis groups with at least one active
+/// non-owner Admin.
+pub(in crate::server) fn group_ids_eligible_for_card_delegation_remint(
+    groups: &HashMap<String, x0x::groups::GroupInfo>,
+    caller_hex: &str,
+) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|(_, info)| {
+            is_delegation_eligible_owner(info, caller_hex)
+                && info.members_v2.iter().any(|(agent_id, m)| {
+                    m.is_active()
+                        && m.role.at_least(x0x::groups::GroupRole::Admin)
+                        && !agent_id.eq_ignore_ascii_case(caller_hex)
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Automatically re-mint card delegations for active non-owner admins whose
+/// delegation is missing (e.g. promoted before upgrade), floored, or has less
+/// than 50% lifetime remaining.
+pub(in crate::server) async fn remint_expiring_card_delegations(state: &AppState, group_id: &str) {
+    remint_expiring_card_delegations_at(state, group_id, now_millis_u64()).await;
+}
+
+pub(in crate::server) async fn remint_expiring_card_delegations_at(
+    state: &AppState,
+    group_id: &str,
+    now_ms: u64,
+) {
+    let caller_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let signing_kp = state.agent.identity().agent_keypair();
+    let membership_lock = group_membership_lock(state, group_id).await;
+    let membership_guard = membership_lock.lock().await;
+
+    let (mut next, due_admins) = {
+        let groups = state.named_groups.read().await;
+        let Some(info) = groups.get(group_id) else {
+            return;
+        };
+        if !is_delegation_eligible_owner(info, &caller_hex)
+            || group_recovery::is_card_held_back(state, info.stable_group_id())
+        {
+            return;
+        }
+        let floor = info.delegation_floor.unwrap_or(0);
+        let due_admins: Vec<String> = info
+            .members_v2
+            .iter()
+            .filter(|(agent_id, m)| {
+                m.is_active()
+                    && m.role.at_least(x0x::groups::GroupRole::Admin)
+                    && !agent_id.eq_ignore_ascii_case(&caller_hex)
+            })
+            .filter_map(|(agent_id, _)| {
+                let due = match info.minted_delegations.get(&agent_id.to_ascii_lowercase()) {
+                    None => true,
+                    Some(del) => {
+                        let total_life = del.expires_at.saturating_sub(del.issued_at);
+                        let remaining = del.expires_at.saturating_sub(now_ms);
+                        remaining < total_life / 2 || del.granted_at_revision < floor
+                    }
+                };
+                due.then(|| agent_id.clone())
+            })
+            .collect();
+        if due_admins.is_empty() {
+            return;
+        }
+        (info.clone(), due_admins)
+    };
+
+    let mut remint_events = Vec::with_capacity(due_admins.len());
+    let event_group_id = next.stable_group_id().to_string();
+    for admin_id in due_admins {
+        let grant_rev = next.state_revision.saturating_add(1);
+        let Ok(del) = x0x::groups::CardDelegation::mint(
+            signing_kp,
+            &event_group_id,
+            &admin_id,
+            grant_rev,
+            now_ms,
+            x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+        ) else {
+            continue;
+        };
+        next.set_member_role(&admin_id, x0x::groups::GroupRole::Admin);
+        next.roster_revision = next.roster_revision.saturating_add(1);
+        let rev = next.roster_revision;
+        let Ok(commit) = seal_commit_owner_certified(state, &mut next, signing_kp, now_ms).await
+        else {
+            return;
+        };
+        next.minted_delegations
+            .insert(admin_id.to_ascii_lowercase(), del.clone());
+        next.max_minted_delegation_expires_at = Some(
+            next.max_minted_delegation_expires_at
+                .unwrap_or(0)
+                .max(del.expires_at),
+        );
+        remint_events.push(NamedGroupMetadataEvent::MemberRoleUpdated {
+            group_id: event_group_id.clone(),
+            revision: rev,
+            actor: caller_hex.clone(),
+            agent_id: admin_id,
+            role: x0x::groups::GroupRole::Admin,
+            commit: Some(commit),
+            card_delegation: Some(del),
+        });
+    }
+    if remint_events.is_empty() {
+        return;
+    }
+    let metadata_topic = next.metadata_topic.clone();
+    let delivery_roster = next.clone();
+
+    if !matches!(
+        persist_named_group_info(state, group_id, next).await,
+        Ok(AtomicWriteOutcome::Durable)
+    ) {
+        return;
+    }
+    drop(membership_guard);
+
+    for event in remint_events {
+        publish_named_group_metadata_event(state, &metadata_topic, &event).await;
+        remember_treekem_membership_event(state, &event).await;
+        spawn_named_group_event_delivery_to_active_members(state, &delivery_roster, &event, &[]);
+    }
+}
+
+fn prune_and_bound_group_card_cache_with_trust(
+    cache: &mut HashMap<String, x0x::groups::GroupCard>,
+    trust: &mut HashMap<String, x0x::groups::CachedCardTrust>,
+    now_ms: u64,
+) {
+    prune_expired_group_cards_with_trust(cache, trust, now_ms);
+    enforce_group_card_cache_cap_with_trust(cache, trust);
+}
+
+pub(in crate::server) async fn remove_cached_group_cards<'a>(
+    state: &AppState,
+    keys: impl IntoIterator<Item = &'a str>,
+) {
+    let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
+    for key in keys {
+        cache.remove(key);
+        trust.remove(key);
+    }
+}
+
+async fn prune_and_remove_cached_group_card(state: &AppState, key: &str, now_ms: u64) {
+    let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
+    prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+    cache.remove(key);
+    trust.remove(key);
+}
+
+async fn cache_local_group_cards_with_trust(
+    state: &AppState,
+    entries: Vec<(String, x0x::groups::GroupCard)>,
+    now_ms: u64,
+) {
+    let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
+    prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
+    for (key, card) in entries {
+        let inferred = x0x::groups::CachedCardTrust::inferred_without_delegation(&card);
+        if cache_local_group_card(&mut cache, key.clone(), card) {
+            trust.insert(key, inferred);
+        }
+    }
+    enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
 }
 
 /// Group cards from other nodes that were refused by the card authority
@@ -403,6 +1293,7 @@ fn imported_card_authority(
 /// Cache a card received from another node. A cached card is replaced only
 /// by its own authority (`GroupCard::replacement_verdict`). The caller
 /// prunes expired cards first and verifies the signature of a signed card.
+#[cfg(test)]
 fn admit_remote_group_card(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     key: String,
@@ -426,6 +1317,7 @@ fn admit_remote_group_card(
 /// Apply a withdrawal card received from another node. A cached card is
 /// withdrawn only by its own authority. On `Replace` the cached card, if
 /// there is one, is removed.
+#[cfg(test)]
 fn withdraw_remote_group_card(
     cache: &mut HashMap<String, x0x::groups::GroupCard>,
     card: &x0x::groups::GroupCard,
@@ -1138,6 +2030,8 @@ pub(in crate::server) struct PendingWelcome {
     joiner_agent: String,
     bytes: Vec<u8>,
     created_at: Instant,
+    epoch: u64,
+    complete_sent: bool,
 }
 
 pub(in crate::server) struct PendingWelcomeReceive {
@@ -1745,6 +2639,9 @@ pub(in crate::server) struct PendingJoinRefusal {
 /// the wire half below.
 const JOIN_PENDING_CAUSE_OWNER_CERTIFICATE_PENDING: &str = "owner_certificate_pending";
 const JOIN_PENDING_CAUSE_NO_ELIGIBLE_ADMIN: &str = "no_eligible_admin";
+/// A08 (amendment of 10 Dec 2026): the joiner's seat is Active on the
+/// admin's roster but the admin no longer holds a staged Welcome for it.
+const JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED: &str = "already_active_keys_expired";
 
 /// Engineer ruling, 27 Oct 2026 (PR #1639 review round 3): staging for the
 /// D154 cause `no_eligible_admin` stays OFF until the notice-only rotation
@@ -2090,6 +2987,118 @@ async fn stage_no_eligible_admin_notice_for_withheld_join(
     .await;
 }
 
+/// A08 (amendment of 10 Dec 2026): the answer to a self-delivered
+/// `MemberJoined` from a member already Active on a TreeKEM group. The
+/// roster does not change. A joiner the serving guard refuses gets nothing
+/// (no oracle), and so does a joiner whose Welcome already completed. A
+/// live Welcome inside the retained epoch window is served again over the
+/// join-artifact rule ([`JoinArtifactDelivery::PinnedThenAdmittedInbox`])
+/// through the Welcome fetch admission; a staged join result is served on
+/// the joiner's own poll. With neither, a joiner that advertises
+/// `join_pending_notice_v1` gets a notice with cause
+/// [`JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED`], staged under the
+/// stable group id its fetch names; any other joiner gets nothing.
+async fn answer_active_member_joined_replay(
+    state: &Arc<AppState>,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+    member_agent_id: &str,
+    attempt_id: Option<String>,
+    inviter_agent_id: Option<String>,
+) {
+    let Ok(member) = parse_agent_id_hex(member_agent_id) else {
+        return;
+    };
+    if join_artifact_serving_refusal(state, group_key, member_agent_id)
+        .await
+        .is_some()
+    {
+        return;
+    }
+    let names = [
+        group_key,
+        info.stable_group_id(),
+        info.mls_group_id.as_str(),
+    ];
+    let staged_welcome = {
+        let welcomes = state.pending_welcomes.read().await;
+        let live: Vec<_> = welcomes
+            .iter()
+            .filter(|(_, pending)| {
+                pending.joiner_agent == member_agent_id
+                    && names.contains(&pending.group_id.as_str())
+                    && pending.created_at.elapsed() < PENDING_WELCOME_TTL
+            })
+            .collect();
+        if live.iter().any(|(_, pending)| pending.complete_sent) {
+            return;
+        }
+        live.into_iter()
+            .filter(|(_, pending)| !welcome_epoch_is_stale(pending.epoch, info.secret_epoch))
+            .max_by_key(|(_, pending)| pending.created_at)
+            .map(|(id, pending)| (id.clone(), pending.group_id.clone()))
+    };
+    if let Some((welcome_id, welcome_group)) = staged_welcome {
+        let streaming = state
+            .pending_welcome_streams
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|streams| streams.contains_key(&welcome_id));
+        if streaming {
+            return;
+        }
+        let Ok(ticket) = state
+            .welcome_fetch_admission
+            .try_admit(&welcome_id, &welcome_group)
+        else {
+            return;
+        };
+        let task_state = Arc::clone(state);
+        state.spawn_detached(async move {
+            let _ticket = ticket;
+            let _ = tokio::time::timeout(
+                WELCOME_FETCH_HANDLER_TIMEOUT,
+                handle_welcome_fetch_request(&task_state, &member, welcome_group, welcome_id, None),
+            )
+            .await;
+        });
+        return;
+    }
+    {
+        let results = state.pending_join_results.read().await;
+        let result_staged = names.iter().any(|name| {
+            results
+                .get(&join_result_key(name, member_agent_id))
+                .is_some_and(|pending| pending.created_at.elapsed() < PENDING_JOIN_RESULT_TTL)
+        });
+        if result_staged {
+            return;
+        }
+    }
+    let Some(attempt_id) = attempt_id else {
+        return;
+    };
+    if !state
+        .agent
+        .capability_store()
+        .verified_registry_supports(&member, x0x::dm::CapabilityRegistry::JOIN_PENDING_NOTICE_V1)
+        .unwrap_or(false)
+    {
+        return;
+    }
+    stage_join_pending_notice(
+        state,
+        info.stable_group_id(),
+        member_agent_id,
+        &attempt_id,
+        JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED,
+        JoinPendingNoticeDetail::default(),
+        inviter_agent_id,
+    )
+    .await;
+}
+
 /// ADR 0108 §8: a staged notice is dropped the moment a Result or Refused
 /// is staged for the same `(group, member, attempt)` — either terminal
 /// answer replaces it — or when its cause clears at the next poll-time
@@ -2331,6 +3340,10 @@ pub(in crate::server) struct PendingJoinAttempt {
     /// as `held_notice_hash` on every poll. Cleared by a later Result or
     /// Refused, and removed with the attempt at finalize.
     pub held_pending_notice: Option<HeldJoinPendingNotice>,
+    /// The typed cause of a join artifact this attempt failed to receive
+    /// (`welcome_undeliverable`, `welcome_fetch_failed`); a `TimedOut`
+    /// names it when no notice is held.
+    pub artifact_failure: Option<&'static str>,
 }
 
 /// #477 — the joiner-side terminal outcome for a group.
@@ -2339,6 +3352,28 @@ pub(in crate::server) struct LastJoinOutcome {
     pub outcome: &'static str,
     pub reason: Option<&'static str>,
     pub finished_at_ms: u64,
+}
+
+/// Record `outcome` as the group's `join-status` outcome and append it to
+/// the group's diagnostics history, which a later attempt does not clear.
+pub(in crate::server) fn record_last_join_outcome(
+    state: &AppState,
+    group_key: &str,
+    outcome: LastJoinOutcome,
+) {
+    state.groups_diagnostics.record_join_outcome(
+        group_key,
+        x0x::groups::diagnostics::JoinOutcomeRecord {
+            outcome: outcome.outcome.to_string(),
+            reason: outcome.reason.map(str::to_string),
+            finished_at_ms: outcome.finished_at_ms,
+        },
+    );
+    state
+        .last_join_outcomes
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(group_key.to_string(), outcome);
 }
 
 pub(in crate::server) fn named_group_metadata_event_kind(
@@ -2610,6 +3645,8 @@ pub(in crate::server) enum NamedGroupMetadataEvent {
         role: x0x::groups::GroupRole,
         #[serde(default)]
         commit: Option<x0x::groups::GroupStateCommit>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card_delegation: Option<x0x::groups::CardDelegation>,
     },
     MemberBanned {
         group_id: String,
@@ -3178,6 +4215,7 @@ fn spawn_secure_share_delivery_notifying(
                     "secure_share",
                     admission,
                     deadline,
+                    JoinArtifactDelivery::PinnedOnly,
                 )
                 .await;
                 let written = match &outcome {
@@ -3418,11 +4456,14 @@ async fn publish_group_card_to_discovery_inner(
         } else {
             None
         };
-        let mut card = candidate.to_group_card()?;
-        if let Err(e) = card.sign(signing_kp) {
-            tracing::warn!(group_id, "card sign failed: {e}");
-            return None;
-        }
+        let card = match candidate.to_signed_group_card_at(signing_kp, now_ms) {
+            Ok(Some(card)) => card,
+            Ok(None) => return None,
+            Err(e) => {
+                tracing::warn!(group_id, "card sign failed: {e}");
+                return None;
+            }
+        };
         (card, commit, reseal.then_some(candidate))
     };
 
@@ -3491,9 +4532,28 @@ async fn publish_group_card_to_discovery_inner(
     let shards =
         x0x::groups::shards_for_public(&signed_card.tags, &signed_card.name, &signed_card.group_id);
     {
+        let local_trust = match signed_card.delegation.as_ref() {
+            Some(del)
+                if signed_card
+                    .authority_agent_id
+                    .eq_ignore_ascii_case(&del.delegate_agent_id) =>
+            {
+                x0x::groups::CachedCardTrust::Delegated {
+                    delegate: del.delegate_agent_id.clone(),
+                    granted_at_revision: del.granted_at_revision,
+                    expires_at: del.expires_at,
+                }
+            }
+            _ => x0x::groups::CachedCardTrust::inferred_without_delegation(&signed_card),
+        };
         let mut cache = state.directory_cache.write().await;
         for (kind, shard, _) in &shards {
-            let _ = cache.insert(*kind, *shard, signed_card.clone());
+            let _ = cache.insert_with_verified_trust(
+                *kind,
+                *shard,
+                signed_card.clone(),
+                local_trust.clone(),
+            );
         }
     }
     for (kind, shard, key) in shards {
@@ -3518,13 +4578,16 @@ async fn publish_group_card_to_discovery_inner(
     commit
 }
 
-/// Roster trust for a card from another node: the active admins in this
-/// node's own roster for the card's group, or an empty set when this node is
-/// not a member.
-async fn remote_group_card_roster_admins(state: &AppState, group_id: &str) -> BTreeSet<String> {
+/// Roster trust for a card from another node: `Some(admins)` when this node is
+/// an active member of a live local record for the group, or `None` for a
+/// non-member (including an import stub).
+async fn remote_group_card_roster_admins(
+    state: &AppState,
+    group_id: &str,
+) -> Option<BTreeSet<String>> {
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     let groups = state.named_groups.read().await;
-    group_card_roster_admins(&groups, group_id, &local_agent_hex).unwrap_or_default()
+    group_card_roster_admins(&groups, group_id, &local_agent_hex)
 }
 
 /// #1224: unsigned and unverifiable GroupCards refused on discovery, shard,
@@ -3601,15 +4664,18 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
     // Phase D.3: withdrawal supersession. A withdrawal card evicts the
     // cached entry when it is not stale and comes from that entry's own
     // authority.
+    let now_ms = now_millis_u64();
     if card.withdrawn {
         let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        let existed = cache.contains_key(&card.group_id);
-        if existed
-            && withdraw_remote_group_card(&mut cache, &card, &roster_admins, "discovery")
-                == x0x::groups::directory::CardReplacement::Replace
-        {
+        let (verdict, existed) = withdraw_remote_group_card_for_state(
+            state,
+            &card,
+            roster_admins.as_ref(),
+            "discovery",
+            now_ms,
+        )
+        .await;
+        if existed && verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
             tracing::info!(
                 group_id = %card.group_id,
                 revision = card.revision,
@@ -3642,15 +4708,16 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
     // of TTL). On ties, higher issued_at wins. A cached card is replaced
     // only by its own authority.
     let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-    let mut cache = state.group_card_cache.write().await;
-    prune_expired_group_cards(&mut cache, now_millis_u64());
-    match admit_remote_group_card(
-        &mut cache,
+    let verdict = admit_remote_group_card_for_state(
+        state,
         card.group_id.clone(),
         card.clone(),
-        &roster_admins,
+        roster_admins.as_ref(),
         "discovery",
-    ) {
+        now_ms,
+    )
+    .await;
+    match verdict.replacement {
         x0x::groups::directory::CardReplacement::Replace => {
             tracing::info!(
                 group_id = %card.group_id,
@@ -3659,7 +4726,14 @@ pub(in crate::server) async fn apply_global_discovery_payload(state: &AppState, 
                 "D.3: caching discovered group card (signed={})",
                 !card.signature.is_empty()
             );
-            enforce_group_card_cache_cap(&mut cache);
+            if roster_admins.is_none() {
+                refresh_existing_stub_from_gossip_card(
+                    state,
+                    &card,
+                    verdict.admitted_trust.as_ref(),
+                )
+                .await;
+            }
         }
         x0x::groups::directory::CardReplacement::Stale => {
             tracing::debug!(
@@ -4189,14 +5263,35 @@ pub(in crate::server) async fn handle_directory_message(
             // A cached card, in any shard, is replaced or withdrawn only by
             // its own authority.
             let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
-            let accepted = match state.directory_cache.write().await.insert_checked(
-                kind,
-                shard,
-                (*card).clone(),
-                &roster_admins,
-                now_millis_u64(),
-            ) {
-                Ok(accepted) => accepted,
+            let stub_owner = if roster_admins.is_none() {
+                stub_genesis_owner_in_state(state, &card.group_id).await
+            } else {
+                None
+            };
+            let now_ms = now_millis_u64();
+            let shard_verdict = {
+                let revocation_set = state.agent.revocation_set();
+                let revocations = revocation_set.read().await;
+                let floors = state.delegation_floors.read().await;
+                state
+                    .directory_cache
+                    .write()
+                    .await
+                    .insert_checked_with_stub_owner(
+                        kind,
+                        shard,
+                        (*card).clone(),
+                        stub_owner.as_deref(),
+                        roster_admins.as_ref(),
+                        now_ms,
+                        &revocations,
+                        &floors,
+                    )
+            };
+            let accepted = match shard_verdict {
+                Ok(verdict) => {
+                    verdict.replacement == x0x::groups::directory::CardReplacement::Replace
+                }
                 Err(refusal) => {
                     note_group_card_refusal("shard", &card, refusal);
                     false
@@ -4207,23 +5302,36 @@ pub(in crate::server) async fn handle_directory_message(
                 // /groups/discover responses continue to reflect shard
                 // discoveries until D.4 deprecates that path.
                 if card.withdrawn {
-                    let mut cache = state.group_card_cache.write().await;
-                    prune_expired_group_cards(&mut cache, now_millis_u64());
-                    withdraw_remote_group_card(&mut cache, &card, &roster_admins, "shard");
+                    let _ = withdraw_remote_group_card_for_state(
+                        state,
+                        &card,
+                        roster_admins.as_ref(),
+                        "shard",
+                        now_ms,
+                    )
+                    .await;
                 } else if card.policy_summary.discoverability
                     != x0x::groups::GroupDiscoverability::Hidden
                 {
-                    let mut cache = state.group_card_cache.write().await;
-                    prune_expired_group_cards(&mut cache, now_millis_u64());
-                    if admit_remote_group_card(
-                        &mut cache,
+                    let bridge_verdict = admit_remote_group_card_for_state(
+                        state,
                         card.group_id.clone(),
                         (*card).clone(),
-                        &roster_admins,
+                        roster_admins.as_ref(),
                         "shard",
-                    ) == x0x::groups::directory::CardReplacement::Replace
+                        now_ms,
+                    )
+                    .await;
+                    if bridge_verdict.replacement
+                        == x0x::groups::directory::CardReplacement::Replace
+                        && roster_admins.is_none()
                     {
-                        enforce_group_card_cache_cap(&mut cache);
+                        refresh_existing_stub_from_gossip_card(
+                            state,
+                            &card,
+                            bridge_verdict.admitted_trust.as_ref(),
+                        )
+                        .await;
                     }
                 }
                 tracing::info!(
@@ -4233,6 +5341,31 @@ pub(in crate::server) async fn handle_directory_message(
                     revision = card.revision,
                     "C.2: cached shard-delivered signed card"
                 );
+            } else if card.delegation_floor.is_some()
+                || state.delegation_floors.read().await.is_fail_closed()
+            {
+                let stub_genesis_owner_matches = stub_owner
+                    .as_deref()
+                    .is_some_and(|owner| card.owner_agent_id.eq_ignore_ascii_case(owner));
+                let cached_owner_matches = {
+                    let cache = state.group_card_cache.read().await;
+                    cache.get(&card.group_id).is_some_and(|cached| {
+                        !cached.owner_agent_id.is_empty()
+                            && card
+                                .owner_agent_id
+                                .eq_ignore_ascii_case(&cached.owner_agent_id)
+                    })
+                };
+                maybe_record_floor_from_card(
+                    state,
+                    &card,
+                    false,
+                    cached_owner_matches,
+                    stub_genesis_owner_matches,
+                    now_ms,
+                    false,
+                )
+                .await;
             }
         }
         x0x::groups::DirectoryMessage::Digest {
@@ -4333,6 +5466,9 @@ async fn publish_listed_to_contacts_card(state: &AppState, card: x0x::groups::Gr
 
     // Enumerate Trusted + Known contacts. Blocked and Unknown are skipped.
     for contact in contacts.list() {
+        if state.shutdown_started.is_cancelled() {
+            return;
+        }
         if contact.trust_level == TrustLevel::Blocked || contact.trust_level == TrustLevel::Unknown
         {
             continue;
@@ -4341,15 +5477,16 @@ async fn publish_listed_to_contacts_card(state: &AppState, card: x0x::groups::Gr
         if hex_id == my_hex {
             continue;
         }
-        match state
-            .agent
-            .send_direct_with_config(
+        let result = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            res = state.agent.send_direct_with_config(
                 &contact.agent_id,
                 payload.clone(),
                 direct_message_send_config(),
-            )
-            .await
-        {
+            ) => res,
+        };
+        match result {
             Ok(receipt) => tracing::info!(
                 group_id = %card.group_id,
                 recipient = %hex_id,
@@ -4404,14 +5541,17 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
         return;
     }
     let roster_admins = remote_group_card_roster_admins(state, &card.group_id).await;
+    let now_ms = now_millis_u64();
     if card.withdrawn {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        let existed = cache.contains_key(&card.group_id);
-        if existed
-            && withdraw_remote_group_card(&mut cache, &card, &roster_admins, "contacts")
-                == x0x::groups::directory::CardReplacement::Replace
-        {
+        let (verdict, existed) = withdraw_remote_group_card_for_state(
+            state,
+            &card,
+            roster_admins.as_ref(),
+            "contacts",
+            now_ms,
+        )
+        .await;
+        if existed && verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
             tracing::info!(
                 group_id = %card.group_id,
                 "C.2/LTC: evicted withdrawn card from contact cache"
@@ -4430,23 +5570,26 @@ pub(in crate::server) async fn apply_listed_to_contacts_frame(
         );
         return;
     }
-    let mut cache = state.group_card_cache.write().await;
-    prune_expired_group_cards(&mut cache, now_millis_u64());
-    let insert = admit_remote_group_card(
-        &mut cache,
+    let verdict = admit_remote_group_card_for_state(
+        state,
         card.group_id.clone(),
         card.clone(),
-        &roster_admins,
+        roster_admins.as_ref(),
         "contacts",
-    ) == x0x::groups::directory::CardReplacement::Replace;
-    if insert {
+        now_ms,
+    )
+    .await;
+    if verdict.replacement == x0x::groups::directory::CardReplacement::Replace {
         tracing::info!(
             group_id = %card.group_id,
             sender = %sender_hex,
             revision = card.revision,
             "C.2/LTC: cached ListedToContacts card from contact"
         );
-        enforce_group_card_cache_cap(&mut cache);
+        if roster_admins.is_none() {
+            refresh_existing_stub_from_gossip_card(state, &card, verdict.admitted_trust.as_ref())
+                .await;
+        }
     }
 }
 
@@ -4948,7 +6091,14 @@ pub(in crate::server) fn spawn_named_group_event_delivery(
 ) {
     if let Some(delivery) = named_group_event_delivery_future(state, recipient_hex, event, "direct")
     {
-        state.spawn_detached(delivery);
+        let shutdown = state.shutdown_started.clone();
+        state.spawn_detached(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = delivery => {}
+            }
+        });
     }
 }
 
@@ -4963,9 +6113,18 @@ fn spawn_named_group_event_delivery_after(
     if let Some(delivery) =
         named_group_event_delivery_future(state, recipient_hex, event, "delayed")
     {
+        let shutdown = state.shutdown_started.clone();
         state.spawn_detached(async move {
-            tokio::time::sleep(delay).await;
-            delivery.await;
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(delay) => {}
+            }
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {}
+                () = delivery => {}
+            }
         });
     }
 }
@@ -5117,8 +6276,16 @@ fn spawn_group_control_event_redelivery(
         let state = task_state;
         let start = tokio::time::Instant::now();
         for (index, offset) in schedule.iter().enumerate() {
-            tokio::time::sleep_until(start + *offset).await;
-            publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = tokio::time::sleep_until(start + *offset) => {}
+            }
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = publish_named_group_metadata_event(&state, &metadata_topic, &event) => {}
+            }
             for recipient in &recipients {
                 spawn_named_group_event_delivery(&state, recipient, &event);
             }
@@ -5193,6 +6360,12 @@ pub(in crate::server) fn signed_public_bootstrap_snapshot(
     // #1650: displaced rebind certificates are local evidence retention —
     // they never ride an outbound snapshot.
     group.displaced_certificates.clear();
+    group.card_delegation = None;
+    group.delegation_floor = None;
+    group.delegation_floor_until = None;
+    group.max_minted_delegation_expires_at = None;
+    group.minted_delegations.clear();
+    group.stub_delegated_authority = None;
     group.join_requests.clear();
     group.shared_secret = None;
     group.secret_epoch = 0;
@@ -5245,6 +6418,12 @@ pub(in crate::server) fn validate_public_group_bootstrap(
         // evidence retention, never legitimately minted into an outbound
         // snapshot.
         || !group.displaced_certificates.is_empty()
+        || group.card_delegation.is_some()
+        || group.delegation_floor.is_some()
+        || group.delegation_floor_until.is_some()
+        || group.max_minted_delegation_expires_at.is_some()
+        || !group.minted_delegations.is_empty()
+        || group.stub_delegated_authority.is_some()
         || !group.has_active_member(local_agent_hex)
         || !group
             .caller_role(sender_hex)
@@ -5555,6 +6734,12 @@ pub(in crate::server) fn apply_signed_public_revision_catchup(
         // #1650: displaced rebind certificates are local evidence
         // retention — an inbound snapshot never legitimately carries them.
         || !snapshot.displaced_certificates.is_empty()
+        || snapshot.card_delegation.is_some()
+        || snapshot.delegation_floor.is_some()
+        || snapshot.delegation_floor_until.is_some()
+        || snapshot.max_minted_delegation_expires_at.is_some()
+        || !snapshot.minted_delegations.is_empty()
+        || snapshot.stub_delegated_authority.is_some()
         || snapshot.stable_group_id() != local.stable_group_id()
         || snapshot.state_revision != local.state_revision.saturating_add(1)
         || snapshot.prev_state_hash.as_deref() != Some(local.state_hash.as_str())
@@ -7380,8 +8565,9 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     info: &x0x::groups::GroupInfo,
 ) {
     let mut cache = state.group_card_cache.write().await;
+    let mut trust = state.group_card_trust.write().await;
     let now_ms = now_millis_u64();
-    prune_expired_group_cards(&mut cache, now_ms);
+    prune_expired_group_cards_with_trust(&mut cache, &mut trust, now_ms);
     let stable_key = info.stable_group_id().to_string();
     // #506: the cache feeds `GET /groups/discover` and card republishing, so it
     // must never hold a Hidden card — including the withdrawn tombstone
@@ -7390,6 +8576,8 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     if !group_card_is_listable(info) {
         cache.remove(key);
         cache.remove(&stable_key);
+        trust.remove(key);
+        trust.remove(&stable_key);
         return;
     }
     // #1570: a held-back group's live record is ahead of its durable form,
@@ -7402,18 +8590,27 @@ pub(in crate::server) async fn refresh_group_card_cache_from_info(
     }
     match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
         Ok(Some(card)) => {
-            cache_local_group_card(&mut cache, key.to_string(), card.clone());
-            cache_local_group_card(&mut cache, stable_key, card);
-            enforce_group_card_cache_cap(&mut cache);
+            let inferred = x0x::groups::CachedCardTrust::inferred_without_delegation(&card);
+            if cache_local_group_card(&mut cache, key.to_string(), card.clone()) {
+                trust.insert(key.to_string(), inferred.clone());
+            }
+            if cache_local_group_card(&mut cache, stable_key.clone(), card) {
+                trust.insert(stable_key, inferred);
+            }
+            enforce_group_card_cache_cap_with_trust(&mut cache, &mut trust);
         }
         Ok(None) => {
             cache.remove(key);
             cache.remove(&stable_key);
+            trust.remove(key);
+            trust.remove(&stable_key);
         }
         Err(e) => {
             tracing::warn!(group_key = %key, "failed to sign group card for cache refresh: {e}");
             cache.remove(key);
             cache.remove(&stable_key);
+            trust.remove(key);
+            trust.remove(&stable_key);
         }
     }
 }
@@ -9561,7 +10758,6 @@ mod issue506_local_discovery {
     use super::*;
     use axum::extract::{Query, State};
     use axum::response::IntoResponse;
-    use std::collections::HashMap;
 
     fn local_group(
         state: &crate::server::AppState,
@@ -9585,7 +10781,7 @@ mod issue506_local_discovery {
     async fn discover_groups_response(
         state: &std::sync::Arc<crate::server::AppState>,
     ) -> anyhow::Result<(axum::http::StatusCode, serde_json::Value)> {
-        let resp = discover_groups(State(state.clone()), Query(HashMap::new()))
+        let resp = discover_groups(State(state.clone()), Query(Vec::new()))
             .await
             .into_response();
         let status = resp.status();
@@ -9805,9 +11001,7 @@ async fn maybe_publish_group_card_after_state_change(state: &AppState, group_id:
             publish_group_card_to_discovery(state, group_id).await;
         }
     } else {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        cache.remove(group_id);
+        prune_and_remove_cached_group_card(state, group_id, now_millis_u64()).await;
     }
 }
 
@@ -13714,6 +14908,40 @@ pub(in crate::server) async fn w3h_rebind_delivery_report(state: &Arc<AppState>)
     revocation_eviction::rebind_delivery_report(state).await
 }
 
+/// Strict decoder for server-owned internal protocol plumbing frames
+/// (`WelcomeBlobMessage`, `JoinResultMessage`, `ControlBlobMessage`,
+/// `NamedGroupMetadataEvent`, `PublicGroupBootstrap`, and `TreeKemCatchup*`).
+///
+/// Only payloads that decode into a real protocol struct are exempt from the
+/// stranger DM requests queue; user-facing content (`file-*`, reports, plain
+/// text, or arbitrary JSON carrying only a tag field) never matches.
+pub(in crate::server) fn is_server_internal_plumbing_payload(payload: &[u8]) -> bool {
+    if payload.first() != Some(&b'{') {
+        return false;
+    }
+    if serde_json::from_slice::<WelcomeBlobMessage>(payload).is_ok()
+        || serde_json::from_slice::<JoinResultMessage>(payload).is_ok()
+        || crate::wire_compat::decode_json::<control_blob::ControlBlobMessage>(
+            "ControlBlobMessage",
+            "control_blob_",
+            payload,
+        )
+        .is_ok()
+        || serde_json::from_slice::<NamedGroupMetadataEvent>(payload).is_ok()
+        || serde_json::from_slice::<PublicGroupBootstrap>(payload)
+            .is_ok_and(|b| b.message_type == "public_group_bootstrap")
+        || serde_json::from_slice::<TreeKemCatchupRequest>(payload)
+            .is_ok_and(|r| r.message_type == "treekem_catchup_request")
+        || serde_json::from_slice::<TreeKemCatchupResponse>(payload)
+            .is_ok_and(|r| r.message_type == "treekem_catchup_response")
+        || serde_json::from_slice::<TreeKemCatchupRefusal>(payload)
+            .is_ok_and(|r| r.message_type == TreeKemCatchupRefusal::MESSAGE_TYPE)
+    {
+        return true;
+    }
+    false
+}
+
 pub(in crate::server) async fn dispatch_treekem_catchup_message(
     state: &Arc<AppState>,
     sender: &AgentId,
@@ -16315,11 +17543,17 @@ async fn request_treekem_catchup_page(
             return false;
         }
     };
-    if let Err(e) = state
-        .agent
-        .send_direct_with_config(peer, payload, direct_message_send_config())
-        .await
-    {
+    if state.shutdown_started.is_cancelled() {
+        return false;
+    }
+    let send_result = tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => return false,
+        res = state
+            .agent
+            .send_direct_with_config(peer, payload, direct_message_send_config()) => res,
+    };
+    if let Err(e) = send_result {
         tracing::debug!(group_id = %group_id, peer = %hex::encode(peer.as_bytes()), "paged TreeKEM catch-up request failed: {e}");
         return false;
     }
@@ -16378,6 +17612,9 @@ async fn request_treekem_catchup_for_epoch_ahead(
     observed_epoch: u64,
     observed: bool,
 ) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     let key = {
         let groups = state.named_groups.read().await;
         let Some(key) = groups
@@ -16412,8 +17649,15 @@ async fn request_treekem_catchup_for_epoch_ahead(
     let mut since = tokio::time::Instant::now();
     let mut round = 0;
     loop {
+        if state.shutdown_started.is_cancelled() {
+            break;
+        }
         if round > 0 {
-            tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE).await;
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => break,
+                () = tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE) => {}
+            }
         }
         let latest = state
             .treekem_epoch_ahead_targets
@@ -16438,6 +17682,9 @@ async fn request_treekem_catchup_for_epoch_ahead(
         covered = latest.observations;
         let outcome =
             request_treekem_catchup_round(state, &key, target, round, since, &mut asked).await;
+        if state.shutdown_started.is_cancelled() {
+            break;
+        }
         round += 1;
         let more = outcome
             .is_some_and(|all_asked| round < TREEKEM_EPOCH_AHEAD_CATCHUP_ROUNDS || !all_asked);
@@ -16457,6 +17704,7 @@ async fn request_treekem_catchup_for_epoch_ahead(
         targets.remove(&key);
         return;
     }
+    state.treekem_epoch_ahead_targets.lock().await.remove(&key);
 }
 
 /// #1427: the epoch-ahead traffic seen for one group while its catch-up
@@ -16597,15 +17845,21 @@ async fn request_treekem_catchup_round(
         }));
         chosen
     };
+    if state.shutdown_started.is_cancelled() {
+        return None;
+    }
     // Send to the chosen peers together. A send to an offline peer runs
     // until its DM timeouts end, and in series it would hold back the
     // next round, which asks the peers that can answer.
-    let _sent = futures::future::join_all(
-        chosen
-            .iter()
-            .map(|peer| request_treekem_catchup_page(state, &key, peer)),
-    )
-    .await;
+    tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => return None,
+        _sent = futures::future::join_all(
+            chosen
+                .iter()
+                .map(|peer| request_treekem_catchup_page(state, &key, peer)),
+        ) => {}
+    }
     Some(peers.iter().all(|peer| asked.contains(peer)))
 }
 
@@ -16805,6 +18059,9 @@ where
 /// while the group moves. The group stays pending until the pass is done,
 /// a member reports the local head, or this member leaves the group.
 async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     state
         .treekem_start_catchup_passes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -16824,14 +18081,19 @@ async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
                 // Judge the cycle only after that task ends, or a cycle that
                 // asked nobody would look like "no newer epoch".
                 let deadline = tokio::time::Instant::now() + TREEKEM_START_CATCHUP_HANDOFF_WAIT;
-                while tokio::time::Instant::now() < deadline
+                while !state.shutdown_started.is_cancelled()
+                    && tokio::time::Instant::now() < deadline
                     && state
                         .treekem_epoch_ahead_targets
                         .lock()
                         .await
                         .contains_key(&key)
                 {
-                    tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE).await;
+                    tokio::select! {
+                        biased;
+                        () = state.shutdown_started.cancelled() => break,
+                        () = tokio::time::sleep(TREEKEM_CATCHUP_THROTTLE) => {}
+                    }
                 }
             }
         },
@@ -16844,6 +18106,10 @@ async fn request_treekem_catchup_after_start(state: &Arc<AppState>, key: &str) {
         },
     )
     .await;
+    // Do not clear the outage record if shutdown cut the pass short.
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     if end == TreeKemStartCatchupEnd::Done
         || !treekem_start_catchup_groups(state)
             .await
@@ -16866,7 +18132,19 @@ fn spawn_treekem_start_catchup(state: &Arc<AppState>, keys: Vec<String>) {
         let mut join_ended = state.treekem_network_join_ended.subscribe();
         let _admitted = state.spawn_detached(async move {
             request_treekem_catchup_after_start(&task_state, &key).await;
-            if join_ended.wait_for(|ended| *ended).await.is_err() {
+            if task_state.shutdown_started.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                () = task_state.shutdown_started.cancelled() => return,
+                res = join_ended.wait_for(|ended| *ended) => {
+                    if res.is_err() {
+                        return;
+                    }
+                }
+            }
+            if task_state.shutdown_started.is_cancelled() {
                 return;
             }
             let still_pending = task_state
@@ -17337,7 +18615,9 @@ pub(in crate::server) async fn run_treekem_reconnect_catchup(state: Arc<AppState
         let admitted = state.spawn_detached(async move {
             loop {
                 run_treekem_reconnect_pass(&pass_state).await;
-                if !pass_state.treekem_reconnect_gate.finish() {
+                if pass_state.shutdown_started.is_cancelled()
+                    || !pass_state.treekem_reconnect_gate.finish()
+                {
                     return;
                 }
             }
@@ -17373,11 +18653,17 @@ async fn mark_treekem_reconnect_pass(state: &AppState, keys: &[String]) {
 /// [`TREEKEM_RECONNECT_TURN`], and the groups that stay pending again
 /// after each wait of [`TREEKEM_RECONNECT_RETRY`].
 async fn run_treekem_reconnect_pass(state: &Arc<AppState>) {
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     let keys = treekem_start_catchup_groups(state).await;
     if keys.is_empty() {
         return;
     }
     mark_treekem_reconnect_pass(state, &keys).await;
+    if state.shutdown_started.is_cancelled() {
+        return;
+    }
     state
         .treekem_reconnect_catchup_passes
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -17392,33 +18678,36 @@ async fn run_treekem_reconnect_pass(state: &Arc<AppState>) {
     let spawn = move |task: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>| {
         spawn_state.spawn_detached(task)
     };
-    drive_treekem_reconnect_pass(
-        keys,
-        (TREEKEM_RECONNECT_CONCURRENCY, TREEKEM_RECONNECT_TURN),
-        || {
-            use rand::Rng;
-            let max_ms = u64::try_from(TREEKEM_RECONNECT_JITTER.as_millis()).unwrap_or(u64::MAX);
-            Duration::from_millis(rand::thread_rng().gen_range(0..=max_ms))
-        },
-        {
-            let run_state = Arc::clone(state);
-            move |key: String| {
-                let state = Arc::clone(&run_state);
-                async move { request_treekem_catchup_after_start(&state, &key).await }
-            }
-        },
-        &spawn,
-        |key| {
-            state
-                .treekem_start_catchup_pending
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .contains(key)
-        },
-        &TREEKEM_RECONNECT_RETRY,
-        &state.treekem_reconnect_gate,
-    )
-    .await;
+    tokio::select! {
+        biased;
+        () = state.shutdown_started.cancelled() => {}
+        () = drive_treekem_reconnect_pass(
+            keys,
+            (TREEKEM_RECONNECT_CONCURRENCY, TREEKEM_RECONNECT_TURN),
+            || {
+                use rand::Rng;
+                let max_ms = u64::try_from(TREEKEM_RECONNECT_JITTER.as_millis()).unwrap_or(u64::MAX);
+                Duration::from_millis(rand::thread_rng().gen_range(0..=max_ms))
+            },
+            {
+                let run_state = Arc::clone(state);
+                move |key: String| {
+                    let state = Arc::clone(&run_state);
+                    async move { request_treekem_catchup_after_start(&state, &key).await }
+                }
+            },
+            &spawn,
+            |key| {
+                state
+                    .treekem_start_catchup_pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(key)
+            },
+            &TREEKEM_RECONNECT_RETRY,
+            &state.treekem_reconnect_gate,
+        ) => {}
+    }
 }
 
 /// ADR 0110 §3: the one route for missing leaf evidence. Every S4 path
@@ -17506,6 +18795,9 @@ async fn request_member_key_package_catchup(
     };
     let from_epoch = treekem_catchup_cursor_epoch(state, &fence_ids, head_epoch).await;
     for candidate_hex in candidates {
+        if state.shutdown_started.is_cancelled() {
+            return;
+        }
         if candidate_hex.eq_ignore_ascii_case(&local_agent_hex) {
             continue;
         }
@@ -17548,11 +18840,14 @@ async fn request_member_key_package_catchup(
             member_agent_id,
         ))
         .await;
-        if let Err(e) = state
-            .agent
-            .send_direct_with_config(&peer, payload, direct_message_send_config())
-            .await
-        {
+        let send_result = tokio::select! {
+            biased;
+            () = state.shutdown_started.cancelled() => return,
+            res = state
+                .agent
+                .send_direct_with_config(&peer, payload, direct_message_send_config()) => res,
+        };
+        if let Err(e) = send_result {
             tracing::debug!(group_id = %group_id, member = %LogHexId::agent(&member_agent_id), peer = %candidate_hex, "member-keyed TreeKEM catch-up request failed: {e}");
         }
     }
@@ -18888,6 +20183,28 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
         return declined;
     }
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    // Re-check seeded stub delegate provenance at event time (§4.6): a
+    // gossip-learned floor, expiry, or revocation immediately revokes trust.
+    if !info.has_active_member(&local_agent_hex) {
+        if let Some(prov) = info.stub_delegated_authority.as_ref() {
+            let commit_signer =
+                named_group_metadata_event_commit(&event).map(|c| c.committed_by.as_str());
+            let from_seeded_delegate = sender_hex.eq_ignore_ascii_case(&prov.delegate_agent_id)
+                || commit_signer
+                    .is_some_and(|signer| signer.eq_ignore_ascii_case(&prov.delegate_agent_id));
+            if from_seeded_delegate
+                && !stub_delegate_provenance_is_live(state, &info, prov, now_millis_u64()).await
+            {
+                tracing::info!(
+                    group_id = %LogHexId::group(&resolved_group_key),
+                    delegate = %LogHexId::agent(&prov.delegate_agent_id),
+                    event = event_kind,
+                    "group metadata event dropped: seeded stub delegate provenance is no longer live"
+                );
+                return declined;
+            }
+        }
+    }
     if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem
         && treekem_metadata_event_requires_phase3(&event)
     {
@@ -19670,6 +20987,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             Ok(bytes) => bytes,
                             Err(e) => {
                                 tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), welcome_id = %welcome_ref.welcome_id, "failed to fetch TreeKEM Welcome blob after retries: {e}");
+                                note_join_artifact_failure(
+                                    state,
+                                    &[group_id.as_str(), resolved_group_key.as_str()],
+                                    welcome_fetch_failure_reason(&e),
+                                );
                                 // #1661: an own seal whose staged Welcome
                                 // is not served; the S3 record times it.
                                 group_recovery::note_welcome_unfetched(
@@ -20039,11 +21361,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 let artifact_aliases =
                     join_artifact_group_aliases(state, &resolved_group_key).await;
                 retire_local_group_join_artifacts(state, &artifact_aliases).await;
-                state
-                    .group_card_cache
-                    .write()
-                    .await
-                    .remove(&resolved_group_key);
+                remove_cached_group_cards(state, [resolved_group_key.as_str()]).await;
                 state.mls_groups.write().await.remove(&resolved_group_key);
                 state
                     .treekem_groups
@@ -20132,6 +21450,19 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     return ApplyMetadataResult::REJECTED;
                 }
             }
+            let target_was_admin = info
+                .caller_role(&agent_id)
+                .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
+            let remint_floor = if !removed_self && target_was_admin {
+                record_admin_loss_delegation_floor(
+                    &mut next,
+                    &agent_id,
+                    &local_agent_hex,
+                    now_millis_u64(),
+                )
+            } else {
+                None
+            };
             // ADR 0107 (review r2): inside this apply's critical section
             // (the group membership lock), on every path — gossip, direct,
             // causal and TreeKEM replay — stop the removed member's in-flight
@@ -20209,6 +21540,18 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             *replay_group_id = Some(resolved_group_key.clone());
             save_mls_groups(state).await;
             remember_treekem_membership_event(state, &event_for_log).await;
+            if let Some(r_floor) = remint_floor {
+                if !self_leave_rekey_batch_held() && !roster_lock_already_held {
+                    remint_surviving_admins_after_admin_loss(
+                        state,
+                        &resolved_group_key,
+                        r_floor,
+                        now_millis_u64(),
+                    )
+                    .await;
+                    maybe_publish_group_card_after_state_change(state, &resolved_group_key).await;
+                }
+            }
             // Keep the leaver's join package until the rekey MemberRemoved
             // blanks the leaf. The predecessor itself was saved before the
             // epoch commit. Pruning a hash-only admin here leaves no peer
@@ -20357,6 +21700,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             agent_id,
             role,
             commit,
+            card_delegation,
             ..
         } => {
             let Some(commit) = commit else {
@@ -20411,7 +21755,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 Err(_) => return ApplyMetadataResult::REJECTED,
             };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let Ok(mut next) = apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -20426,6 +21770,51 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             else {
                 return ApplyMetadataResult::REJECTED;
             };
+            let target_was_admin = info
+                .caller_role(&agent_id)
+                .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
+            let remint_floor = if target_was_admin && !role.at_least(x0x::groups::GroupRole::Admin)
+            {
+                record_admin_loss_delegation_floor(
+                    &mut next,
+                    &agent_id,
+                    &local_agent_hex,
+                    now_millis_u64(),
+                )
+            } else {
+                None
+            };
+            if agent_id.eq_ignore_ascii_case(&local_agent_hex) {
+                if !role.at_least(x0x::groups::GroupRole::Admin) {
+                    next.card_delegation = None;
+                } else if let Some(del) = card_delegation {
+                    let owner_hex = next.card_owner_agent_id();
+                    let revocation_set = state.agent.revocation_set();
+                    let revocations = revocation_set.read().await;
+                    let floors = state.delegation_floors.read().await;
+                    if del
+                        .verify_for_admin_delivery(
+                            next.stable_group_id(),
+                            &owner_hex,
+                            &local_agent_hex,
+                            next.state_revision,
+                            next.policy.admission,
+                            now_millis_u64(),
+                            &revocations,
+                            &floors,
+                        )
+                        .is_ok()
+                    {
+                        let should_install = next.card_delegation.as_ref().is_none_or(|cur| {
+                            (del.granted_at_revision, del.expires_at, del.issued_at)
+                                >= (cur.granted_at_revision, cur.expires_at, cur.issued_at)
+                        });
+                        if should_install {
+                            next.card_delegation = Some(del);
+                        }
+                    }
+                }
+            }
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
@@ -20435,6 +21824,18 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             // #2003: keep the applied state-only link, so this node can serve it.
             remember_treekem_membership_event(state, &event_for_log).await;
+            if let Some(r_floor) = remint_floor {
+                if !self_leave_rekey_batch_held() && !roster_lock_already_held {
+                    remint_surviving_admins_after_admin_loss(
+                        state,
+                        &resolved_group_key,
+                        r_floor,
+                        now_millis_u64(),
+                    )
+                    .await;
+                    maybe_publish_group_card_after_state_change(state, &resolved_group_key).await;
+                }
+            }
             *replay_group_id = Some(resolved_group_key.clone());
             ApplyMetadataResult::ACCEPTED_CONTINUE
         }
@@ -20668,6 +22069,19 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // every path (gossip, direct, causal and TreeKEM replay), stop
             // the banned member's in-flight join-artifact egress BEFORE the
             // ban commits, then drop what stays staged AFTER it.
+            let target_was_admin = info
+                .caller_role(&agent_id)
+                .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
+            let remint_floor = if !banned_self && target_was_admin {
+                record_admin_loss_delegation_floor(
+                    &mut next,
+                    &agent_id,
+                    &local_agent_hex,
+                    now_millis_u64(),
+                )
+            } else {
+                None
+            };
             if !banned_self {
                 quiesce_member_join_egress(state, &resolved_group_key, &agent_id).await;
             }
@@ -20690,6 +22104,18 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             *replay_group_id = Some(resolved_group_key.clone());
             remember_treekem_membership_event(state, &event_for_log).await;
+            if let Some(r_floor) = remint_floor {
+                if !self_leave_rekey_batch_held() && !roster_lock_already_held {
+                    remint_surviving_admins_after_admin_loss(
+                        state,
+                        &resolved_group_key,
+                        r_floor,
+                        now_millis_u64(),
+                    )
+                    .await;
+                    maybe_publish_group_card_after_state_change(state, &resolved_group_key).await;
+                }
+            }
             if banned_self {
                 let _ =
                     prune_treekem_cache_groups(state, &cache_aliases, "member_banned_self").await;
@@ -21039,6 +22465,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             else {
                 return ApplyMetadataResult::REJECTED;
             };
+            if next.has_active_member(&local_agent_hex) {
+                next.stub_delegated_authority = None;
+            }
             if let Some((commit_b64, welcome_b64, welcome_ref, _epoch, _package_hash)) =
                 treekem_payload
             {
@@ -21060,6 +22489,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             Ok(bytes) => bytes,
                             Err(e) => {
                                 tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), welcome_id = %welcome_ref.welcome_id, "failed to fetch TreeKEM Welcome blob after retries: {e}");
+                                note_join_artifact_failure(
+                                    state,
+                                    &[group_id.as_str(), resolved_group_key.as_str()],
+                                    welcome_fetch_failure_reason(&e),
+                                );
                                 // #1661: an own seal whose staged Welcome
                                 // is not served; the S3 record times it.
                                 group_recovery::note_welcome_unfetched(
@@ -21356,21 +22790,37 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 return ApplyMetadataResult::REJECTED;
             }
             let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-            let roster_admins =
-                group_record_roster_admins(&info, &local_agent_hex).unwrap_or_default();
-            let mut cache = state.group_card_cache.write().await;
-            prune_expired_group_cards(&mut cache, now_millis_u64());
+            let roster_admins = group_record_roster_admins(&info, &local_agent_hex);
+            let now_ms = now_millis_u64();
             if card.withdrawn {
-                withdraw_remote_group_card(&mut cache, &card, &roster_admins, "metadata");
-            } else if admit_remote_group_card(
-                &mut cache,
-                card.group_id.clone(),
-                card,
-                &roster_admins,
-                "metadata",
-            ) == x0x::groups::directory::CardReplacement::Replace
-            {
-                enforce_group_card_cache_cap(&mut cache);
+                let _ = withdraw_remote_group_card_for_state(
+                    state,
+                    &card,
+                    roster_admins.as_ref(),
+                    "metadata",
+                    now_ms,
+                )
+                .await;
+            } else {
+                let verdict = admit_remote_group_card_for_state(
+                    state,
+                    card.group_id.clone(),
+                    card.clone(),
+                    roster_admins.as_ref(),
+                    "metadata",
+                    now_ms,
+                )
+                .await;
+                if verdict.replacement == x0x::groups::directory::CardReplacement::Replace
+                    && roster_admins.is_none()
+                {
+                    refresh_existing_stub_from_gossip_card(
+                        state,
+                        &card,
+                        verdict.admitted_trust.as_ref(),
+                    )
+                    .await;
+                }
             }
             ApplyMetadataResult::ACCEPTED_CONTINUE
         }
@@ -21963,6 +23413,20 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             //    MemberJoined after the inviter committed the add is a no-op and
             //    must not consume any fresh invite record.
             if info.has_active_member(&member_agent_id) {
+                state
+                    .groups_diagnostics
+                    .record_member_joined_active_replay(&resolved_group_key);
+                if self_delivered && info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
+                    answer_active_member_joined_replay(
+                        state,
+                        &resolved_group_key,
+                        &info,
+                        &member_agent_id,
+                        member_joined_event_attempt_id(&event_for_log),
+                        member_joined_event_inviter(&event_for_log),
+                    )
+                    .await;
+                }
                 return ApplyMetadataResult::REJECTED;
             }
 
@@ -22503,7 +23967,16 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 save_mls_groups(state).await;
             }
             let welcome_ref = if let Some(welcome) = treekem_welcome.take() {
-                Some(stage_treekem_welcome(state, &event_group_id, &member_agent_id, welcome).await)
+                Some(
+                    stage_treekem_welcome(
+                        state,
+                        &event_group_id,
+                        &member_agent_id,
+                        welcome,
+                        treekem_epoch.unwrap_or_default(),
+                    )
+                    .await,
+                )
             } else {
                 None
             };
@@ -23301,22 +24774,32 @@ pub(in crate::server) async fn create_named_group(
                 match info.to_signed_group_card(state.agent.identity().agent_keypair()) {
                     Ok(Some(card)) => {
                         let stable_group_id = info.stable_group_id().to_string();
-                        let mut cache = state.group_card_cache.write().await;
-                        prune_expired_group_cards(&mut cache, now_millis_u64());
-                        cache_local_group_card(&mut cache, group_id_hex.clone(), card.clone());
-                        cache_local_group_card(&mut cache, stable_group_id, card);
-                        enforce_group_card_cache_cap(&mut cache);
-                        drop(cache);
+                        cache_local_group_cards_with_trust(
+                            state.as_ref(),
+                            vec![
+                                (group_id_hex.clone(), card.clone()),
+                                (stable_group_id, card),
+                            ],
+                            now_millis_u64(),
+                        )
+                        .await;
                         let state_for_card = Arc::clone(&state);
                         let group_id_for_card = group_id_hex.clone();
                         // #1269: shutdown-owned; it holds the AppState.
                         state.spawn_detached(async move {
-                            tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
-                            publish_group_card_to_discovery(
-                                state_for_card.as_ref(),
-                                &group_id_for_card,
-                            )
-                            .await;
+                            tokio::select! {
+                                biased;
+                                () = state_for_card.shutdown_started.cancelled() => return,
+                                () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
+                            }
+                            tokio::select! {
+                                biased;
+                                () = state_for_card.shutdown_started.cancelled() => {}
+                                () = publish_group_card_to_discovery(
+                                    state_for_card.as_ref(),
+                                    &group_id_for_card,
+                                ) => {}
+                            }
                         });
                     }
                     Ok(None) => {}
@@ -23353,12 +24836,19 @@ pub(in crate::server) async fn create_named_group(
             let announcement_bytes = announcement.to_string().into_bytes();
             // #1269: shutdown-owned; it holds the AppState across the delay.
             state.spawn_detached(async move {
-                tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY).await;
-                if let Err(e) = state_for_chat
-                    .agent
-                    .publish(&chat_topic_for_chat, announcement_bytes)
-                    .await
-                {
+                tokio::select! {
+                    biased;
+                    () = state_for_chat.shutdown_started.cancelled() => return,
+                    () = tokio::time::sleep(GROUP_BACKGROUND_PUBLISH_DELAY) => {}
+                }
+                let result = tokio::select! {
+                    biased;
+                    () = state_for_chat.shutdown_started.cancelled() => return,
+                    res = state_for_chat
+                        .agent
+                        .publish(&chat_topic_for_chat, announcement_bytes) => res,
+                };
+                if let Err(e) = result {
                     tracing::debug!(topic = %chat_topic_for_chat, "chat-create publish failed: {e}");
                 }
             });
@@ -23440,28 +24930,35 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         None => None,
     };
     let _persistence_guard = state.named_groups_persistence_lock.lock().await;
-    let (pending, outcome, pending_cause) = {
-        let groups = state.named_groups.read().await;
-        let resolved = groups
-            .get(id)
-            .map(|info| (info.stable_group_id().to_string(), info))
-            .or_else(|| {
-                groups
-                    .values()
-                    .find(|info| info.stable_group_id() == id || info.mls_group_id == id)
-                    .map(|info| (info.stable_group_id().to_string(), info))
-            });
+    let (join_state, membership_state, keys_state, outcome, pending_cause) = {
+        let resolved = {
+            let groups = state.named_groups.read().await;
+            groups
+                .get(id)
+                .or_else(|| {
+                    groups
+                        .values()
+                        .find(|info| info.stable_group_id() == id || info.mls_group_id == id)
+                })
+                .map(|info| (info.stable_group_id().to_string(), info.clone()))
+        };
         // #1166 S5 ceiling: the join-status BODY field (`join_state`),
         // not route admission — the PublicRead row never refuses.
         #[allow(clippy::disallowed_methods)]
-        let pending = match resolved.as_ref() {
+        let (join_state, membership_state, keys_state) = match resolved.as_ref() {
             Some((_, info)) => {
                 let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
-                local_join_membership_state(state, info, &agent_hex).await
-                    == "pending_authority_commit"
+                let (label, keys_state) =
+                    local_join_membership_and_keys_state(state, id, info, &agent_hex).await;
+                let join_state = match label {
+                    "pending_authority_commit" | "awaiting_keys" => label,
+                    _ => "idle",
+                };
+                (join_state, label, Some(keys_state))
             }
-            None => false,
+            None => ("idle", "not_member", None),
         };
+        let pending = join_state != "idle";
         let outcome = state
             .last_join_outcomes
             .lock()
@@ -23508,7 +25005,13 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         } else {
             None
         };
-        (pending, outcome, pending_cause)
+        (
+            join_state,
+            membership_state,
+            keys_state,
+            outcome,
+            pending_cause,
+        )
     };
     let group_exists = state.named_groups.read().await.contains_key(id);
     if !group_exists {
@@ -23530,7 +25033,9 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
     (
         StatusCode::OK,
         serde_json::json!({
-            "join_state": if pending { "pending_authority_commit" } else { "idle" },
+            "join_state": join_state,
+            "membership_state": membership_state,
+            "keys_state": keys_state,
             // §8: the key is always present and null unless a verified
             // notice is held for the current attempt; a later Result or
             // Refused replaces it.
@@ -23547,12 +25052,13 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
 /// ADR 0108 §8: the §8 registry rows this tree knows. A well-formed name
 /// outside the registry displays as `unrecognized_cause` with the raw name
 /// (`raw_cause`) — never a decode failure.
-const KNOWN_JOIN_PENDING_CAUSES: [&str; 5] = [
+const KNOWN_JOIN_PENDING_CAUSES: [&str; 6] = [
     "owner_certificate_pending",
     "evidence_pending",
     "prerequisite_commit_pending",
     "authority_catching_up",
     "no_eligible_admin",
+    JOIN_PENDING_CAUSE_ALREADY_ACTIVE_KEYS_EXPIRED,
 ];
 
 /// §8 display rule: a known registry name passes through; anything else
@@ -23576,22 +25082,21 @@ pub(in crate::server) async fn get_named_group(
     // stub persisted, authority never committed its MemberAdded) can see
     // "pending_authority_commit" instead of a bare 200 that reads as full
     // membership.
-    let (info, membership_state, level) = {
-        let groups = state.named_groups.read().await;
-        let Some(info) = groups.get(&id) else {
+    let (info, membership_state, keys_state, level) = {
+        let Some(info) = state.named_groups.read().await.get(&id).cloned() else {
             return not_found("group not found");
         };
-        let info = info.clone();
         // #1166 S1: admission moved to the group-access chokepoint. This
         // handler keeps its (State, Path, Extension) signature — the
         // withdrawn-tombstone regression test calls it directly with
         // positional extractor arguments — so it runs the shared decision
-        // core with the seat label resolved under the same lock read
+        // core with the seat label resolved on the same roster snapshot
         // (S5: inside `admit_named_group_details_of_state`, which also
         // returns the label — the 200 body below embeds it).
-        let (membership_state, level) =
-            group_access::admit_named_group_details_of_state(state.as_ref(), &info, &actor).await;
-        (info, membership_state, level)
+        let (membership_state, keys_state, level) =
+            group_access::admit_named_group_details_of_state(state.as_ref(), &id, &info, &actor)
+                .await;
+        (info, membership_state, keys_state, level)
     };
     let level = match level {
         Ok(level) => level,
@@ -23603,7 +25108,27 @@ pub(in crate::server) async fn get_named_group(
             Json(serde_json::json!({
                 "ok": true,
                 "group_id": info.mls_group_id,
+                "stable_group_id": info.stable_group_id(),
                 "membership_state": "pending_authority_commit",
+                "keys_state": keys_state,
+                "state_revision": info.state_revision,
+                "state_hash": info.state_hash,
+                "prev_state_hash": info.prev_state_hash,
+            })),
+        );
+    }
+    if level == AccessLevel::Member(MemberState::AwaitingKeys) {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "group_id": info.mls_group_id,
+                "stable_group_id": info.stable_group_id(),
+                "membership_state": "awaiting_keys",
+                "keys_state": keys_state,
+                "state_revision": info.state_revision,
+                "state_hash": info.state_hash,
+                "prev_state_hash": info.prev_state_hash,
             })),
         );
     }
@@ -23623,7 +25148,12 @@ pub(in crate::server) async fn get_named_group(
         Json(serde_json::json!({
             "ok": true,
             "group_id": info.mls_group_id,
+            "stable_group_id": info.stable_group_id(),
             "membership_state": membership_state,
+            "keys_state": keys_state,
+            "state_revision": info.state_revision,
+            "state_hash": info.state_hash,
+            "prev_state_hash": info.prev_state_hash,
             "revocation_evictions": s4_status.rows,
             "revocation_eviction_store": s4_status.store,
             "admin_availability": s4_status.admin_availability,
@@ -23915,13 +25445,80 @@ fn join_seat_key_marker_only(info: &x0x::groups::GroupInfo, joiner_hex: &str) ->
     info.join_seat_key_marker_only(joiner_hex)
 }
 
+/// Whether this node holds a TreeKEM ratchet for `info`, under its map key
+/// or either of its ids. On the TreeKEM plane an Active roster seat alone is
+/// not keys: the tree comes only from the node's Welcome.
+pub(in crate::server) async fn holds_treekem_keys(
+    state: &AppState,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+) -> bool {
+    treekem_map_holds_keys(&*state.treekem_groups.read().await, group_key, info)
+}
+
+fn treekem_map_holds_keys<T>(
+    treekem: &HashMap<String, T>,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+) -> bool {
+    treekem.contains_key(group_key)
+        || treekem.contains_key(&info.mls_group_id)
+        || treekem.contains_key(info.stable_group_id())
+}
+
+/// The top-level `keys_state` of the group status views: `ready` or
+/// `awaiting_keys` on the TreeKEM plane, `not_applicable` on any other.
+fn keys_state_label(info: &x0x::groups::GroupInfo, keys_held: bool) -> &'static str {
+    if info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem {
+        "not_applicable"
+    } else if keys_held {
+        "ready"
+    } else {
+        "awaiting_keys"
+    }
+}
+
+/// The seat label and `keys_state` of one status response, both derived
+/// from ONE read of the TreeKEM map so a Welcome that lands mid-response
+/// cannot tear them. The caller holds no `named_groups` lock (TreeKEM
+/// orders before it).
+pub(in crate::server) async fn local_join_membership_and_keys_state(
+    state: &AppState,
+    group_key: &str,
+    info: &x0x::groups::GroupInfo,
+    local_agent_hex: &str,
+) -> (&'static str, &'static str) {
+    let keys_held = holds_treekem_keys(state, group_key, info).await;
+    (
+        local_join_membership_state_with_keys(state, info, local_agent_hex, keys_held),
+        keys_state_label(info, keys_held),
+    )
+}
+
+/// The caller holds no `named_groups` lock: the label reads the TreeKEM
+/// map, which orders before it.
 pub(in crate::server) async fn local_join_membership_state(
     state: &AppState,
     info: &x0x::groups::GroupInfo,
     local_agent_hex: &str,
 ) -> &'static str {
+    let keys_held = holds_treekem_keys(state, &info.mls_group_id, info).await;
+    local_join_membership_state_with_keys(state, info, local_agent_hex, keys_held)
+}
+
+fn local_join_membership_state_with_keys(
+    state: &AppState,
+    info: &x0x::groups::GroupInfo,
+    local_agent_hex: &str,
+    keys_held: bool,
+) -> &'static str {
+    let active_seat = if keys_state_label(info, keys_held) == "awaiting_keys" {
+        "awaiting_keys"
+    } else {
+        "active"
+    };
     if info.has_active_member(local_agent_hex) {
-        return "active";
+        return active_seat;
     }
     let stable = info.stable_group_id().to_string();
     // #1699: outside the scope of an open re-seat staging, the attempt
@@ -23939,7 +25536,7 @@ pub(in crate::server) async fn local_join_membership_state(
         return "pending_authority_commit";
     }
     match info.members_v2.get(local_agent_hex) {
-        Some(member) if member.is_active() => "active",
+        Some(member) if member.is_active() => active_seat,
         // #1578 rc8: the join's own-key marker row holds no admission
         // state, so it reads as `not_member` (see
         // [`join_seat_key_marker_only`]).
@@ -23970,20 +25567,19 @@ pub(in crate::server) async fn get_named_group_members(
     Extension(actor): Extension<crate::server::rider_auth::ActorContext>,
     _access: crate::server::group_access::GroupAccess,
 ) -> impl IntoResponse {
-    let groups = state.named_groups.read().await;
-    let Some(info) = groups.get(&id) else {
+    let Some(info) = state.named_groups.read().await.get(&id).cloned() else {
         return not_found("group not found");
     };
-    // Re-run the pure core on THIS lock's roster (r2/P2-1). The label is
-    // only read for session bearers; the other actor arms ignore it —
-    // both inside `admit_named_group_members_of_state` (S5
+    // Re-run the pure core on THIS read's roster snapshot (r2/P2-1). The
+    // label is only read for session bearers; the other actor arms ignore
+    // it — both inside `admit_named_group_members_of_state` (S5
     // single-sourced the arm the extractor runs too).
     let admission =
-        group_access::admit_named_group_members_of_state(state.as_ref(), info, &actor).await;
+        group_access::admit_named_group_members_of_state(state.as_ref(), &info, &actor).await;
     if let Err(resp) = admission {
         return resp;
     }
-    let members = named_group_member_values(&state, info);
+    let members = named_group_member_values(&state, &info);
     (
         StatusCode::OK,
         Json(serde_json::json!({
@@ -25364,8 +26960,17 @@ fn spawn_delegation_carrier_redelivery(
         let state = task_state;
         let start = tokio::time::Instant::now();
         for (index, offset) in schedule.iter().enumerate() {
-            tokio::time::sleep_until(start + *offset).await;
-            if let Err(e) = state.agent.publish_with_fanout(&topic, bytes.clone()).await {
+            tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                () = tokio::time::sleep_until(start + *offset) => {}
+            }
+            let fanout_res = tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                res = state.agent.publish_with_fanout(&topic, bytes.clone()) => res,
+            };
+            if let Err(e) = fanout_res {
                 tracing::debug!(
                     topic = %LogHexId::topic(&topic),
                     "delegation carrier resend publish failed: {e}"
@@ -25376,11 +26981,14 @@ fn spawn_delegation_carrier_redelivery(
             // PER-GROUP public listener only lazily, so a resend confined to
             // the group topic reaches nobody who was rebuilt since the grant
             // — exactly the delegate this repair exists for.
-            if let Err(e) = state
-                .agent
-                .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, bytes.clone())
-                .await
-            {
+            let global_res = tokio::select! {
+                biased;
+                () = state.shutdown_started.cancelled() => return,
+                res = state
+                    .agent
+                    .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, bytes.clone()) => res,
+            };
+            if let Err(e) = global_res {
                 tracing::debug!(
                     topic = GLOBAL_PUBLIC_MESSAGE_TOPIC,
                     "delegation carrier resend global fallback failed: {e}"
@@ -25903,11 +27511,14 @@ fn spawn_group_public_message_fanout_race(
         // when `global_copy` (a fresh per-group topic, or a delegation
         // carrier's first send).
         if global_copy {
-            if let Err(e) = gossip_state
-                .agent
-                .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, gossip_bytes)
-                .await
-            {
+            let publish_res = tokio::select! {
+                biased;
+                () = gossip_state.shutdown_started.cancelled() => return,
+                res = gossip_state
+                    .agent
+                    .publish(GLOBAL_PUBLIC_MESSAGE_TOPIC, gossip_bytes) => res,
+            };
+            if let Err(e) = publish_res {
                 tracing::warn!(
                     topic = GLOBAL_PUBLIC_MESSAGE_TOPIC,
                     group_id = %gossip_group,
@@ -25951,8 +27562,13 @@ fn spawn_group_public_message_delivery(
             );
             // #1274: drained like the real unicast it stands in for.
             let hung = Arc::clone(&outstanding);
+            let shutdown = state.shutdown_started.clone();
             if !state.spawn_detached(async move {
-                tokio::time::sleep(Duration::from_secs(24)).await;
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {}
+                    () = tokio::time::sleep(Duration::from_secs(24)) => {}
+                }
                 hung.fetch_sub(1, Ordering::Relaxed);
             }) {
                 outstanding.fetch_sub(1, Ordering::Relaxed);
@@ -25993,6 +27609,7 @@ fn spawn_group_public_message_delivery(
     let recipient_label = recipient_hex.to_string();
     let group_id = msg.group_id.clone();
     let task_outstanding = Arc::clone(&outstanding);
+    let shutdown = state.shutdown_started.clone();
     // #1274: a send only (see `spawn_group_public_message_fanout_race`), so
     // it is detached and the shutdown drain may abort it. A send that
     // shutdown refuses is never started and no longer counts as outstanding.
@@ -26004,14 +27621,19 @@ fn spawn_group_public_message_delivery(
             &recipient_label,
         ))
         .await;
-        match agent
-            .send_direct_with_config(
+        let send_res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                outstanding.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            res = agent.send_direct_with_config(
                 &recipient,
                 payload,
                 group_public_message_direct_delivery_config(),
-            )
-            .await
-        {
+            ) => res,
+        };
+        match send_res {
             Ok(_) => {}
             Err(e) if !group_public_unicast_is_retryable(&e) => {
                 tracing::info!(
@@ -26916,6 +28538,37 @@ pub(in crate::server) async fn create_group_invite(
         .into_response()
 }
 
+/// Member timestamps at or above this are milliseconds; below it (and
+/// non-zero) a stored row was written in seconds.
+const MEMBER_TIMESTAMP_MILLIS_FLOOR: u64 = 1_000_000_000_000;
+
+/// Read-time migration of member rows an older build wrote in seconds:
+/// `joined_at` and `updated_at` below [`MEMBER_TIMESTAMP_MILLIS_FLOOR`]
+/// are multiplied by 1000. Neither field is hashed.
+pub(in crate::server) fn migrate_member_timestamps_to_millis(
+    groups: &mut HashMap<String, x0x::groups::GroupInfo>,
+) -> usize {
+    let to_millis = |value: &mut u64| {
+        if *value != 0 && *value < MEMBER_TIMESTAMP_MILLIS_FLOOR {
+            *value = value.saturating_mul(1000);
+            true
+        } else {
+            false
+        }
+    };
+    let mut migrated = 0;
+    for info in groups.values_mut() {
+        for member in info.members_v2.values_mut() {
+            let joined = to_millis(&mut member.joined_at);
+            let updated = to_millis(&mut member.updated_at);
+            if joined || updated {
+                migrated += 1;
+            }
+        }
+    }
+    migrated
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invite_join_group_info(
     invite: &x0x::groups::invite::SignedInvite,
@@ -26983,7 +28636,8 @@ fn invite_join_group_info(
     }
     // #469 A2/v6 E2: seat the stub from the PROJECTION. Members are
     // materialized with (id, role, state, treekem key-package hash,
-    // certificate digest) — `added_by`/timestamps are None/now (not
+    // certificate digest) — `added_by` is the inviter (None for the
+    // creator) and the timestamps are now in milliseconds (not
     // hashed, display-only) — so `compute_roster_root` over the stub
     // equals the authority's root WITHOUT certificate bytes: D2 makes a
     // digest-only member hash identically to its byte-bearing form, and
@@ -26994,13 +28648,11 @@ fn invite_join_group_info(
         .clone()
         .or_else(|| fetched_base_roster.cloned())
     {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or_default();
+        let now_ms = now_millis_u64();
         info.members_v2 = base_roster
             .into_iter()
             .map(|(agent_hex, snap)| {
+                let added_by = (agent_hex != creator_hex).then(|| invite.inviter.clone());
                 (
                     agent_hex.clone(),
                     x0x::groups::GroupMember {
@@ -27009,9 +28661,9 @@ fn invite_join_group_info(
                         role: snap.role,
                         state: snap.state,
                         display_name: None,
-                        joined_at: now_secs,
-                        updated_at: now_secs,
-                        added_by: None,
+                        joined_at: now_ms,
+                        updated_at: now_ms,
+                        added_by,
                         removed_by: None,
                         kem_public_key_b64: None,
                         kem_key_sequence: None,
@@ -27673,7 +29325,11 @@ async fn rearm_sealed_unconfirmed_join(
     };
     // A leftover TreeKEM group must not confirm the poll: confirmation
     // requires installing the recovered Welcome in THIS attempt.
-    state.treekem_groups.write().await.remove(&remnant_key);
+    let keys_held = {
+        let mut treekem = state.treekem_groups.write().await;
+        treekem.remove(&remnant_key);
+        treekem_map_holds_keys(&treekem, &remnant_key, &remnant)
+    };
     let attempt_id = hex::encode(rand::random::<[u8; 32]>());
     {
         // The same membership → persistence critical section as a fresh
@@ -27708,6 +29364,7 @@ async fn rearm_sealed_unconfirmed_join(
                     tasks: Vec::new(),
                     listener_token: None,
                     held_pending_notice: None,
+                    artifact_failure: None,
                 },
             );
     }
@@ -27752,6 +29409,7 @@ async fn rearm_sealed_unconfirmed_join(
             "ok": true,
             "already_joined": false,
             "join_state": "pending_authority_commit",
+            "keys_state": keys_state_label(&remnant, keys_held),
             "group_id": group_id_hex,
             "group_name": invite.group_name,
             "chat_topic": remnant.general_chat_topic(),
@@ -28638,6 +30296,7 @@ pub(super) async fn join_group_via_invite_inner(
     };
     let mut stale_not_member_row = false;
     let mut rearm_remnant: Option<x0x::groups::GroupInfo> = None;
+    let keyed_groups: HashSet<String> = state.treekem_groups.read().await.keys().cloned().collect();
     {
         let groups = state.named_groups.read().await;
         if has_withdrawn_group_record(&groups, &group_id_hex)
@@ -28686,10 +30345,19 @@ pub(super) async fn join_group_via_invite_inner(
                             .map(|(k, _)| k.clone())
                     })
                     .unwrap_or_else(|| group_id_hex.clone());
-                #[allow(clippy::disallowed_methods)]
-                // #1166 S5: join-flow classification, not route admission
-                let membership_state =
-                    local_join_membership_state(state.as_ref(), &info, &joiner_hex).await;
+                let local_keys_held = [
+                    local_key.as_str(),
+                    info.mls_group_id.as_str(),
+                    info.stable_group_id(),
+                ]
+                .iter()
+                .any(|key| keyed_groups.contains(*key));
+                let membership_state = local_join_membership_state_with_keys(
+                    state.as_ref(),
+                    &info,
+                    &joiner_hex,
+                    local_keys_held,
+                );
                 let not_member_row = (membership_state == "not_member")
                     .then(|| classify_not_member_join_row(&info, &joiner_hex));
                 if let Some(response) = not_member_row.and_then(|row| row.refusal_response(&info)) {
@@ -28804,6 +30472,7 @@ pub(super) async fn join_group_via_invite_inner(
                         drop(membership_guard);
                     }
                     let confirmed = membership_state == "active";
+                    let keys_state = keys_state_label(&info, local_keys_held);
                     return (
                         StatusCode::OK,
                         Json(serde_json::json!({
@@ -28815,6 +30484,7 @@ pub(super) async fn join_group_via_invite_inner(
                             // above is already repairing it.
                             "already_joined": confirmed,
                             "join_state": membership_state,
+                            "keys_state": keys_state,
                             "group_id": group_id_hex,
                             "group_name": info.name,
                             "chat_topic": info.general_chat_topic(),
@@ -29071,10 +30741,10 @@ pub(super) async fn join_group_via_invite_inner(
                 kem_public_key_b64: Some(kem_b64),
                 member_agent_id,
                 ts_ms,
+                inviter_agent_id,
                 ..
             } = &member_joined_resend.event
             {
-                let at_secs = ts_ms / 1000;
                 info.members_v2
                     .entry(member_agent_id.clone())
                     .and_modify(|m| m.kem_public_key_b64 = Some(kem_b64.clone()))
@@ -29084,9 +30754,9 @@ pub(super) async fn join_group_via_invite_inner(
                         role: x0x::groups::GroupRole::Member,
                         state: x0x::groups::GroupMemberState::Pending,
                         display_name: None,
-                        joined_at: at_secs,
-                        updated_at: at_secs,
-                        added_by: None,
+                        joined_at: *ts_ms,
+                        updated_at: *ts_ms,
+                        added_by: Some(inviter_agent_id.clone()),
                         removed_by: None,
                         kem_public_key_b64: Some(kem_b64.clone()),
                         kem_key_sequence: None,
@@ -29119,7 +30789,13 @@ pub(super) async fn join_group_via_invite_inner(
             // marker, no pin, no attempt, no outcome clear). join-status
             // reads under the same locks, so no intermediate install
             // state is ever observable.
-            let base_seats_joiner = info.has_active_member(&joiner_hex);
+            let base_lists_joiner = info.has_active_member(&joiner_hex);
+            // One keys read decides both the install shape and the
+            // response's `join_state`/`keys_state`: a Welcome that lands
+            // during the publish below must not tear the response.
+            let local_keys_held = holds_treekem_keys(&state, &group_id_hex, &info).await;
+            let base_seats_joiner = base_lists_joiner
+                && (info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem || local_keys_held);
             let installed_attempt_id = join_attempt_id_from_resend(&member_joined_resend);
             {
                 let _persistence_guard = state.named_groups_persistence_lock.lock().await;
@@ -29346,6 +31022,7 @@ pub(super) async fn join_group_via_invite_inner(
                             tasks: Vec::new(),
                             listener_token: None,
                             held_pending_notice: None,
+                            artifact_failure: None,
                         },
                     );
             }
@@ -29610,6 +31287,7 @@ pub(super) async fn join_group_via_invite_inner(
                 // member is a no-op), so double-publish is safe.
                 publish_named_group_metadata_event(&state, &info.metadata_topic, &event).await;
             }
+            let join_keys_state = keys_state_label(&info, local_keys_held);
 
             (
                 StatusCode::OK,
@@ -29622,7 +31300,14 @@ pub(super) async fn join_group_via_invite_inner(
                     // invite's committed base already seated us (self-rejoin
                     // shape); a fresh join stays pending until our own
                     // MemberAdded lands in the chain.
-                    "join_state": if base_seats_joiner { "active" } else { "pending_authority_commit" },
+                    "join_state": if base_seats_joiner {
+                        "active"
+                    } else if base_lists_joiner {
+                        "awaiting_keys"
+                    } else {
+                        "pending_authority_commit"
+                    },
+                    "keys_state": join_keys_state,
                 })),
             )
         }
@@ -30140,7 +31825,14 @@ async fn add_treekem_named_group_member(
     }
     drop(guard);
 
-    let welcome_ref = stage_treekem_welcome(&state, &event_group_id, &agent_hex, out.welcome).await;
+    let welcome_ref = stage_treekem_welcome(
+        &state,
+        &event_group_id,
+        &agent_hex,
+        out.welcome,
+        treekem_epoch,
+    )
+    .await;
     let mut event = NamedGroupMetadataEvent::MemberAdded {
         roster_certificates_b64: Vec::new(),
         group_id: event_group_id,
@@ -30322,7 +32014,15 @@ pub(in crate::server) async fn remove_named_group_member(
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
 
-    let (metadata_topic, event, members, epoch, buffered_survivor_envelopes, delivery_roster) = {
+    let (
+        metadata_topic,
+        event,
+        members,
+        epoch,
+        buffered_survivor_envelopes,
+        delivery_roster,
+        remint_floor,
+    ) = {
         let named_groups = state.named_groups.read().await;
         // #1166 S3: the admin trio runs in the group-access core, under
         // this lock take (after the TreeKEM pre-dispatch above).
@@ -30338,8 +32038,12 @@ pub(in crate::server) async fn remove_named_group_member(
         if let Some(resp) = last_admin_precheck(info, |g| g.remove_member(&agent_id_hex, None)) {
             return resp;
         }
+        let target_was_admin = info
+            .caller_role(&agent_id_hex)
+            .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
 
         let mut next = info.clone();
+        drop(named_groups);
         next.roster_revision = next.roster_revision.saturating_add(1);
         let revision = next.roster_revision;
         next.remove_member(&agent_id_hex, Some(local_agent_hex.clone()));
@@ -30422,10 +32126,14 @@ pub(in crate::server) async fn remove_named_group_member(
                 );
             }
         };
+        let remint_floor = if target_was_admin {
+            record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &local_agent_hex, now_ms)
+        } else {
+            None
+        };
         let metadata_topic = next.metadata_topic.clone();
         let members = named_group_member_values(&state, &next);
         let delivery_roster = next.clone();
-        drop(named_groups);
         let event = NamedGroupMetadataEvent::MemberRemoved {
             target_key_package_b64: None,
             group_id: event_group_id,
@@ -30498,6 +32206,7 @@ pub(in crate::server) async fn remove_named_group_member(
             epoch,
             buffered_survivor_envelopes,
             delivery_roster,
+            remint_floor,
         )
     };
 
@@ -30542,6 +32251,9 @@ pub(in crate::server) async fn remove_named_group_member(
        // fresh epoch-bound admission per write; never a gossip publish.
     for (_recipient_hex, ev) in &buffered_survivor_envelopes {
         spawn_secure_share_delivery(&state, ev);
+    }
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
     }
     maybe_publish_group_card_after_state_change(&state, &id).await;
     (
@@ -31061,12 +32773,7 @@ async fn wipe_local_group_crypto_material(
         let groups = state.named_groups.read().await;
         collect_same_stable_group_aliases(&groups, id, stable_group_id)
     };
-    {
-        let mut cache = state.group_card_cache.write().await;
-        for alias in &aliases {
-            cache.remove(alias);
-        }
-    }
+    remove_cached_group_cards(state, aliases.iter().map(String::as_str)).await;
     {
         let mut mls_groups = state.mls_groups.write().await;
         for alias in &aliases {
@@ -31441,13 +33148,7 @@ async fn drop_local_named_group_state(
         return false;
     }
     let _ = prune_treekem_cache_groups(state, &cache_aliases, reason).await;
-    {
-        let mut cache = state.group_card_cache.write().await;
-        cache.remove(id);
-        if let Some(stable_group_id) = stable_group_id {
-            cache.remove(stable_group_id);
-        }
-    }
+    remove_cached_group_cards(state, std::iter::once(id).chain(stable_group_id)).await;
     {
         let mut mls_groups = state.mls_groups.write().await;
         mls_groups.remove(id);
@@ -34383,7 +36084,7 @@ async fn leave_treekem_group(
             .remove(alias);
     }
     let _ = prune_treekem_cache_groups(&state, &cache_aliases, "treekem_leave").await;
-    state.group_card_cache.write().await.remove(&id);
+    remove_cached_group_cards(&state, [id.as_str()]).await;
     state.mls_groups.write().await.remove(&id);
     state.treekem_groups.write().await.remove(&id);
     remove_treekem_persistence_for_group_id(&state, &id, "treekem_leave").await;
@@ -34447,7 +36148,7 @@ async fn remove_treekem_named_group_member(
         }
     };
 
-    let (mut next, metadata_topic, event_group_id) = {
+    let (mut next, metadata_topic, event_group_id, target_was_admin) = {
         let groups = state.named_groups.read().await;
         let Some(info) = groups.get(&id) else {
             return (
@@ -34469,10 +36170,14 @@ async fn remove_treekem_named_group_member(
         if let Some(resp) = last_admin_precheck(info, |g| g.remove_member(&agent_id_hex, None)) {
             return resp;
         }
+        let target_was_admin = info
+            .caller_role(&agent_id_hex)
+            .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
         (
             info.clone(),
             info.metadata_topic.clone(),
             info.stable_group_id().to_string(),
+            target_was_admin,
         )
     };
     // #2197: a seat that provably holds no leaf has no TreeKEM removal.
@@ -34615,6 +36320,11 @@ async fn remove_treekem_named_group_member(
             );
         }
     };
+    let remint_floor = if target_was_admin {
+        record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &local_agent_hex, now_ms)
+    } else {
+        None
+    };
     let event = NamedGroupMetadataEvent::MemberRemoved {
         target_key_package_b64: None,
         group_id: event_group_id,
@@ -34720,6 +36430,9 @@ async fn remove_treekem_named_group_member(
         &event,
         std::slice::from_ref(&agent_id_hex),
     );
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
 
     (
@@ -36089,14 +37802,11 @@ pub(in crate::server) async fn leave_group(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(alias);
     }
-    let mut cache = state.group_card_cache.write().await;
-    prune_expired_group_cards(&mut cache, now_millis_u64());
-    cache.remove(&id);
     // #1366: release the card cache before the listener reconcile below,
     // which reads `named_groups`. Another path holds `named_groups` while it
     // waits for this cache (`refresh_group_card_cache_from_info`), so
     // holding both here in the other order could deadlock.
-    drop(cache);
+    prune_and_remove_cached_group_card(&state, &id, now_millis_u64()).await;
     state.mls_groups.write().await.remove(&id);
     // ADR-0012: drop the live TreeKEM group and wipe at-rest TreeKEM
     // persistence (snapshot plus replay journal, both containing private key
@@ -38024,7 +39734,10 @@ pub(in crate::server) async fn update_member_role(
     // Role changes are metadata-only: they do not add/remove TreeKEM leaves or
     // require Commit/Welcome transport, so TreeKEM groups may apply them before
     // Phase 3 membership transport lands.
+    let was_admin = target_entry.role.at_least(x0x::groups::GroupRole::Admin);
+    let is_now_admin = new_role.at_least(x0x::groups::GroupRole::Admin);
     let mut next = info.clone();
+    drop(groups);
     next.set_member_role(&agent_id_hex, new_role);
     next.roster_revision = next.roster_revision.saturating_add(1);
     let revision = next.roster_revision;
@@ -38037,10 +39750,36 @@ pub(in crate::server) async fn update_member_role(
             );
         }
     };
-    let metadata_topic = next.metadata_topic.clone();
     let event_group_id = next.stable_group_id().to_string();
+    let owner_eligible = is_delegation_eligible_owner(&next, &caller_hex);
+    let mut minted_for_target = None;
+    let mut remint_floor = None;
+    if owner_eligible {
+        if is_now_admin && !agent_id_hex.eq_ignore_ascii_case(&caller_hex) {
+            if let Ok(del) = x0x::groups::CardDelegation::mint(
+                signing_kp,
+                &event_group_id,
+                &agent_id_hex,
+                next.state_revision,
+                now_ms,
+                x0x::groups::DEFAULT_DELEGATION_VALIDITY_MS,
+            ) {
+                next.minted_delegations
+                    .insert(agent_id_hex.to_ascii_lowercase(), del.clone());
+                next.max_minted_delegation_expires_at = Some(
+                    next.max_minted_delegation_expires_at
+                        .unwrap_or(0)
+                        .max(del.expires_at),
+                );
+                minted_for_target = Some(del);
+            }
+        } else if was_admin && !is_now_admin {
+            remint_floor =
+                record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &caller_hex, now_ms);
+        }
+    }
+    let metadata_topic = next.metadata_topic.clone();
     let delivery_roster = next.clone();
-    drop(groups);
     if !matches!(
         persist_named_group_info(&state, &id, next).await,
         Ok(AtomicWriteOutcome::Durable)
@@ -38050,7 +39789,6 @@ pub(in crate::server) async fn update_member_role(
             "named-group state is not directory-durable",
         );
     }
-    drop(membership_guard);
 
     let event = NamedGroupMetadataEvent::MemberRoleUpdated {
         group_id: event_group_id,
@@ -38059,11 +39797,16 @@ pub(in crate::server) async fn update_member_role(
         agent_id: agent_id_hex,
         role: new_role,
         commit: Some(commit),
+        card_delegation: minted_for_target,
     };
     publish_named_group_metadata_event(&state, &metadata_topic, &event).await;
     // #1623: the catch-up log serves this signed link to a joiner whose gap holds it.
     remember_treekem_membership_event(&state, &event).await;
     spawn_named_group_event_delivery_to_active_members(&state, &delivery_roster, &event, &[]);
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
+    drop(membership_guard);
     maybe_publish_group_card_after_state_change(&state, &id).await;
     // The membership guard is already dropped. A demotion can make this
     // daemon the responsive-rekey committer. The author's own event is not
@@ -38154,7 +39897,11 @@ pub(in crate::server) async fn ban_group_member(
     if let Some(resp) = last_admin_precheck(info, |g| g.ban_member(&agent_id_hex, None)) {
         return resp;
     }
+    let target_was_admin = info
+        .caller_role(&agent_id_hex)
+        .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
     let mut next = info.clone();
+    drop(groups);
     next.ban_member(&agent_id_hex, Some(caller_hex.clone()));
     next.roster_revision = next.roster_revision.saturating_add(1);
     let revision = next.roster_revision;
@@ -38190,7 +39937,11 @@ pub(in crate::server) async fn ban_group_member(
             );
         }
     };
-    drop(groups);
+    let remint_floor = if target_was_admin {
+        record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &caller_hex, now_ms)
+    } else {
+        None
+    };
     // Roster snapshot for the #344 redelivery below: the persist consumes
     // `next`, and the resend schedule must not read live group state.
     let delivery_roster = next.clone();
@@ -38316,6 +40067,9 @@ pub(in crate::server) async fn ban_group_member(
         &event,
         std::slice::from_ref(&agent_id_hex),
     );
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
 
     (
@@ -38343,7 +40097,7 @@ async fn ban_treekem_group_member(
             );
         }
     };
-    let (mut next, metadata_topic, event_group_id) = {
+    let (mut next, metadata_topic, event_group_id, target_was_admin) = {
         let groups = state.named_groups.read().await;
         let Some(info) = groups.get(&id) else {
             return (
@@ -38359,10 +40113,14 @@ async fn ban_treekem_group_member(
         if let Some(resp) = last_admin_precheck(info, |g| g.ban_member(&agent_id_hex, None)) {
             return resp;
         }
+        let target_was_admin = info
+            .caller_role(&agent_id_hex)
+            .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
         (
             info.clone(),
             info.metadata_topic.clone(),
             info.stable_group_id().to_string(),
+            target_was_admin,
         )
     };
     // #1540: a target with no seat and no leaf is banned roster-only: no
@@ -38520,6 +40278,11 @@ async fn ban_treekem_group_member(
             );
         }
     };
+    let remint_floor = if target_was_admin {
+        record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &caller_hex, now_ms)
+    } else {
+        None
+    };
     let event = NamedGroupMetadataEvent::MemberBanned {
         group_id: event_group_id,
         revision,
@@ -38622,6 +40385,9 @@ async fn ban_treekem_group_member(
         &event,
         std::slice::from_ref(&agent_id_hex),
     );
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
 
     (
@@ -38826,20 +40592,28 @@ async fn remove_treekem_leafless_seat(
         return leafless_seat_upgrade_wait(lacking);
     }
     let signing_kp = state.agent.identity().agent_keypair();
+    let now_ms = now_millis_u64();
+    let target_was_admin = next
+        .caller_role(&agent_id_hex)
+        .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
     let before_removal = next.clone();
     next.roster_revision = next.roster_revision.saturating_add(1);
     let revision = next.roster_revision;
     next.remove_member(&agent_id_hex, Some(local_agent_hex.clone()));
-    let commit =
-        match seal_commit_owner_certified(&state, &mut next, signing_kp, now_millis_u64()).await {
-            Ok(commit) => commit,
-            Err(e) => {
-                return api_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("seal failed: {e}"),
-                );
-            }
-        };
+    let commit = match seal_commit_owner_certified(&state, &mut next, signing_kp, now_ms).await {
+        Ok(commit) => commit,
+        Err(e) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("seal failed: {e}"),
+            );
+        }
+    };
+    let remint_floor = if target_was_admin {
+        record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &local_agent_hex, now_ms)
+    } else {
+        None
+    };
     let event = NamedGroupMetadataEvent::MemberRemoved {
         target_key_package_b64: roster_only_ban_key_package(&before_removal, &agent_id_hex),
         group_id: event_group_id,
@@ -38900,6 +40674,9 @@ async fn remove_treekem_leafless_seat(
         &event,
         std::slice::from_ref(&agent_id_hex),
     );
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
     (
         StatusCode::OK,
@@ -39039,6 +40816,9 @@ async fn ban_treekem_member_roster_only(
     }
     let signing_kp = state.agent.identity().agent_keypair();
     let now_ms = now_millis_u64();
+    let target_was_admin = next
+        .caller_role(&agent_id_hex)
+        .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
     let target_key_package_b64 = roster_only_ban_key_package(&next, &agent_id_hex);
     next.roster_revision = next.roster_revision.saturating_add(1);
     let revision = next.roster_revision;
@@ -39051,6 +40831,11 @@ async fn ban_treekem_member_roster_only(
                 format!("seal failed: {e}"),
             );
         }
+    };
+    let remint_floor = if target_was_admin {
+        record_admin_loss_delegation_floor(&mut next, &agent_id_hex, &caller_hex, now_ms)
+    } else {
+        None
     };
     quiesce_member_join_egress(&state, &id, &agent_id_hex).await;
     let persisted = persist_named_group_info(&state, &id, next.clone()).await;
@@ -39087,6 +40872,9 @@ async fn ban_treekem_member_roster_only(
         &event,
         std::slice::from_ref(&agent_id_hex),
     );
+    if let Some(r_floor) = remint_floor {
+        remint_surviving_admins_after_admin_loss(&state, &id, r_floor, now_ms).await;
+    }
     maybe_publish_group_card_after_state_change(&state, &id).await;
     (
         StatusCode::OK,
@@ -39430,6 +41218,7 @@ fn spawn_predecessor_relay_fallback_offer(
     dm_payload.extend_from_slice(GROUP_PREDECESSOR_RELAY_DM_PREFIX);
     dm_payload.extend_from_slice(envelope);
     let agent = Arc::clone(&state.agent);
+    let shutdown = state.shutdown_started.clone();
     let creator = creator_hex.to_string();
     let fallback_digest: [u8; 32] = blake3::hash(envelope).into();
     let group = group_id.to_string();
@@ -39438,14 +41227,16 @@ fn spawn_predecessor_relay_fallback_offer(
     let admitted = state.spawn_detached(async move {
         #[cfg(test)]
         detached_send_test_seam::park(&pause_key).await;
-        if let Err(e) = agent
-            .send_direct_with_config(
+        let send_res = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            res = agent.send_direct_with_config(
                 &creator_id,
                 dm_payload,
                 predecessor_relay_delivery_config(&fallback_digest, &creator_id),
-            )
-            .await
-        {
+            ) => res,
+        };
+        if let Err(e) = send_res {
             tracing::warn!(
                 group_id = %LogHexId::group(&group),
                 creator = %LogHexId::agent(&creator),
@@ -40383,8 +42174,14 @@ async fn approve_treekem_join_request(
     let treekem_welcome = out.welcome;
     drop(guard);
 
-    let welcome_ref =
-        stage_treekem_welcome(&state, &event_group_id, &requester_hex, treekem_welcome).await;
+    let welcome_ref = stage_treekem_welcome(
+        &state,
+        &event_group_id,
+        &requester_hex,
+        treekem_welcome,
+        treekem_epoch,
+    )
+    .await;
     let event = NamedGroupMetadataEvent::JoinRequestApproved {
         group_id: event_group_id,
         request_id,
@@ -40636,11 +42433,126 @@ pub(in crate::server) async fn cancel_join_request(
     (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
+const DISCOVER_GROUPS_MAX_LIMIT: usize = 500;
+
+struct DiscoverGroupsQuery {
+    q: Option<String>,
+    tags: Vec<String>,
+    limit: Option<usize>,
+    after: Option<String>,
+}
+
+fn parse_discover_groups_query(
+    params: Vec<(String, String)>,
+) -> Result<DiscoverGroupsQuery, (StatusCode, Json<serde_json::Value>)> {
+    let mut q: Option<String> = None;
+    let mut limit_raw: Option<String> = None;
+    let mut after: Option<String> = None;
+    let mut raw_tags: Vec<String> = Vec::new();
+
+    for (key, value) in params {
+        match key.as_str() {
+            "q" => {
+                if q.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'q'",
+                        "duplicate_param",
+                    ));
+                }
+                q = Some(value);
+            }
+            "limit" => {
+                if limit_raw.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'limit'",
+                        "duplicate_param",
+                    ));
+                }
+                limit_raw = Some(value);
+            }
+            "after" => {
+                if after.is_some() {
+                    return Err(api_error_with_reason(
+                        StatusCode::BAD_REQUEST,
+                        "duplicate query parameter 'after'",
+                        "duplicate_param",
+                    ));
+                }
+                after = Some(value);
+            }
+            "tag" => raw_tags.push(value),
+            _ => {}
+        }
+    }
+
+    if raw_tags.len() > x0x::groups::MAX_TAGS_PER_GROUP {
+        return Err(api_error_with_reason(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "too many tag filters (max {})",
+                x0x::groups::MAX_TAGS_PER_GROUP
+            ),
+            "too_many_tags",
+        ));
+    }
+
+    let mut tags: Vec<String> = Vec::with_capacity(raw_tags.len());
+    for raw in raw_tags {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > x0x::groups::invite::INVITE_MAX_TAG_LEN {
+            return Err(api_error_with_reason(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "tag filter must be 1..={} bytes after trim",
+                    x0x::groups::invite::INVITE_MAX_TAG_LEN
+                ),
+                "invalid_tag",
+            ));
+        }
+        let normalized = x0x::groups::normalize_tag(trimmed);
+        if !tags.contains(&normalized) {
+            tags.push(normalized);
+        }
+    }
+
+    let limit = match limit_raw {
+        Some(raw) => {
+            let parsed = raw
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=DISCOVER_GROUPS_MAX_LIMIT).contains(n));
+            let Some(valid) = parsed else {
+                return Err(api_error_with_reason(
+                    StatusCode::BAD_REQUEST,
+                    format!("limit must be an integer between 1 and {DISCOVER_GROUPS_MAX_LIMIT}"),
+                    "invalid_limit",
+                ));
+            };
+            Some(valid)
+        }
+        None => None,
+    };
+
+    Ok(DiscoverGroupsQuery {
+        q,
+        tags,
+        limit,
+        after,
+    })
+}
+
 /// GET /groups/discover — list locally known discoverable groups.
 pub(in crate::server) async fn discover_groups(
     State(state): State<Arc<AppState>>,
-    Query(params): Query<HashMap<String, String>>,
+    Query(params): Query<Vec<(String, String)>>,
 ) -> impl IntoResponse {
+    let query = match parse_discover_groups_query(params) {
+        Ok(query) => query,
+        Err(resp) => return resp,
+    };
+
     let mut cards: HashMap<String, x0x::groups::GroupCard> = HashMap::new();
     let mut merge_card = |card: &x0x::groups::GroupCard| {
         // #506: a Hidden card never appears on this listing surface, no matter
@@ -40676,7 +42588,12 @@ pub(in crate::server) async fn discover_groups(
     // the same signed card under both the local MLS id and the stable group id.
     {
         let mut card_cache = state.group_card_cache.write().await;
-        prune_and_bound_group_card_cache(&mut card_cache, now_millis_u64());
+        let mut card_trust = state.group_card_trust.write().await;
+        prune_and_bound_group_card_cache_with_trust(
+            &mut card_cache,
+            &mut card_trust,
+            now_millis_u64(),
+        );
         for card in card_cache.values() {
             merge_card(card);
         }
@@ -40712,7 +42629,7 @@ pub(in crate::server) async fn discover_groups(
     let mut list: Vec<x0x::groups::GroupCard> = cards.into_values().collect();
     // Phase C.2: honour `?q=` by filtering cards through the shard-cache
     // search helper (matches tag/name/id case-insensitively).
-    if let Some(q) = params.get("q") {
+    if let Some(q) = query.q.as_deref() {
         if !q.trim().is_empty() {
             let q_lc = q.trim().to_lowercase();
             list.retain(|c| {
@@ -40722,9 +42639,33 @@ pub(in crate::server) async fn discover_groups(
             });
         }
     }
+    if !query.tags.is_empty() {
+        list.retain(|c| {
+            query.tags.iter().all(|ft| {
+                c.tags
+                    .iter()
+                    .any(|ct| x0x::groups::normalize_tag(ct) == *ft)
+            })
+        });
+    }
+    list.sort_by(|a, b| a.group_id.cmp(&b.group_id));
+    if let Some(cursor) = query.after.as_deref() {
+        list.retain(|c| c.group_id.as_str() > cursor);
+    }
+    let next_after = match query.limit {
+        Some(lim) if list.len() > lim => {
+            list.truncate(lim);
+            list.last().map(|c| c.group_id.clone())
+        }
+        _ => None,
+    };
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "groups": list })),
+        Json(serde_json::json!({
+            "ok": true,
+            "groups": list,
+            "next_after": next_after,
+        })),
     )
 }
 
@@ -40875,7 +42816,8 @@ pub(in crate::server) async fn get_group_card(
     // Prefer cached card; fall back to synthesising from a locally-owned group.
     {
         let mut cache = state.group_card_cache.write().await;
-        prune_and_bound_group_card_cache(&mut cache, now_millis_u64());
+        let mut trust = state.group_card_trust.write().await;
+        prune_and_bound_group_card_cache_with_trust(&mut cache, &mut trust, now_millis_u64());
         if let Some(card) = cache.get(&id) {
             // #1224: ingress already verified. Do not run ML-DSA under this
             // cache lock; a card with no signature material is not served.
@@ -40918,106 +42860,139 @@ pub(in crate::server) async fn get_group_card(
 const GROUP_CARD_AUTHORITY_CONFLICT: &str =
     "card is not signed by an authority of the group already known to this node";
 
+const GROUP_CARD_AUTHORITY_CONFLICT_HINT: &str =
+    "wait for the group owner to come online, or import a currently valid delegated card from an authorised admin";
+
+fn card_authority_conflict_response(detail: &'static str) -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::CONFLICT,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": GROUP_CARD_AUTHORITY_CONFLICT,
+            "detail": detail,
+            "hint": GROUP_CARD_AUTHORITY_CONFLICT_HINT,
+        })),
+    )
+}
+
 /// Create or refresh the local record for an imported card.
 ///
 /// A record that this node holds as a member changes only when the card's
 /// signer is an active admin in that record's roster (or is this node).
 /// Otherwise a missing record becomes a stub, and an existing stub is
-/// refreshed from the card.
+/// refreshed only on `Replace` and only when `card.owner_agent_id` matches the
+/// stub's genesis owner (§4.6). Returns `Ok(true)` if `groups` was mutated.
 fn import_card_into_groups(
     groups: &mut HashMap<String, x0x::groups::GroupInfo>,
     card: &x0x::groups::GroupCard,
     creator: AgentId,
     policy: &x0x::groups::GroupPolicy,
     local_agent_hex: &str,
-) -> Result<(), x0x::groups::directory::CardRefusal> {
+    cache_replaced: bool,
+    admitted_trust: Option<&x0x::groups::CachedCardTrust>,
+) -> Result<bool, x0x::groups::directory::CardRefusal> {
     let group_id = card.group_id.clone();
     imported_card_authority(
         group_card_roster_admins(groups, &group_id, local_agent_hex).as_ref(),
         card,
         local_agent_hex,
     )?;
-    if !groups.contains_key(&group_id) {
-        let mut stub = x0x::groups::GroupInfo::with_policy(
-            card.name.clone(),
-            card.description.clone(),
-            creator,
-            group_id.clone(),
-            policy.clone(),
-        );
-        if let Some(metadata_topic) = card.metadata_topic.clone() {
-            stub.metadata_topic = metadata_topic;
-        }
-        // Imported stubs must preserve the authority's stable `group_id`
-        // from the card. Recomputing a fresh genesis here would mint a new
-        // local-only stable id, breaking public-topic alignment and any
-        // state-hash / revision metadata copied from the discovered card.
-        stub.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
-            group_id.clone(),
-            card.owner_agent_id.clone(),
-            card.created_at,
-            String::new(),
-        ));
-        stub.created_at = card.created_at;
-        stub.updated_at = card.updated_at;
-        stub.state_revision = card.revision;
-        if !card.state_hash.is_empty() {
-            stub.state_hash = card.state_hash.clone();
-        }
-        stub.prev_state_hash = card.prev_state_hash.clone();
-        stub.withdrawn = card.withdrawn;
-        // The stub should not treat the caller as an admin — reset members_v2
-        // and store the authority (from card) as the active Admin.
-        stub.members_v2.clear();
-        stub.members_v2.insert(
-            card.owner_agent_id.clone(),
-            x0x::groups::GroupMember::new_admin(card.owner_agent_id.clone(), None, card.created_at),
-        );
-        // Phase D.2: the importer is NOT a member yet. They must not have a
-        // shared secret until a SecureShareDelivered envelope arrives after
-        // approval.
-        stub.shared_secret = None;
-        stub.secret_epoch = 0;
-        groups.insert(group_id.clone(), stub);
-    } else if let Some(existing) = groups.get_mut(&group_id) {
-        existing.name = card.name.clone();
-        existing.description = card.description.clone();
-        existing.policy = policy.clone();
-        existing.created_at = card.created_at;
-        existing.updated_at = card.updated_at;
-        if let Some(metadata_topic) = card.metadata_topic.clone() {
-            existing.metadata_topic = metadata_topic;
-        }
-        existing.state_revision = card.revision;
-        if !card.state_hash.is_empty() {
-            existing.state_hash = card.state_hash.clone();
-        }
-        existing.prev_state_hash = card.prev_state_hash.clone();
-        existing.withdrawn = card.withdrawn;
-        if existing
-            .genesis
-            .as_ref()
-            .is_none_or(|genesis| genesis.group_id != group_id)
-        {
-            existing.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+    match groups.entry(group_id.clone()) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            let mut stub = x0x::groups::GroupInfo::with_policy(
+                card.name.clone(),
+                card.description.clone(),
+                creator,
                 group_id.clone(),
+                policy.clone(),
+            );
+            if let Some(metadata_topic) = card.metadata_topic.clone() {
+                stub.metadata_topic = metadata_topic;
+            }
+            // Imported stubs must preserve the authority's stable `group_id`
+            // from the card. Recomputing a fresh genesis here would mint a new
+            // local-only stable id, breaking public-topic alignment and any
+            // state-hash / revision metadata copied from the discovered card.
+            stub.genesis = Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+                group_id,
                 card.owner_agent_id.clone(),
                 card.created_at,
                 String::new(),
             ));
+            stub.created_at = card.created_at;
+            stub.updated_at = card.updated_at;
+            stub.state_revision = card.revision;
+            if !card.state_hash.is_empty() {
+                stub.state_hash = card.state_hash.clone();
+            }
+            stub.prev_state_hash = card.prev_state_hash.clone();
+            stub.withdrawn = card.withdrawn;
+            rebuild_stub_members_from_card(&mut stub, card, admitted_trust);
+            // Phase D.2: the importer is NOT a member yet. They must not have a
+            // shared secret until a SecureShareDelivered envelope arrives after
+            // approval.
+            stub.shared_secret = None;
+            stub.secret_epoch = 0;
+            slot.insert(stub);
+            Ok(true)
         }
-        existing
-            .members_v2
-            .entry(card.owner_agent_id.clone())
-            .or_insert_with(|| {
-                x0x::groups::GroupMember::new_admin(
-                    card.owner_agent_id.clone(),
-                    None,
-                    card.created_at,
-                )
-            });
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            let existing = slot.get_mut();
+            let is_non_member_stub = !existing.has_active_member(local_agent_hex);
+            if is_non_member_stub {
+                // Unconditional genesis-owner gate (§4.6): a card naming a
+                // different owner never touches an existing stub.
+                if !stub_matches_genesis_owner(existing, card) {
+                    return Ok(false);
+                }
+                if !cache_replaced {
+                    return Ok(false);
+                }
+            }
+            existing.name = card.name.clone();
+            existing.description = card.description.clone();
+            existing.policy = policy.clone();
+            existing.created_at = card.created_at;
+            existing.updated_at = card.updated_at;
+            if let Some(metadata_topic) = card.metadata_topic.clone() {
+                existing.metadata_topic = metadata_topic;
+            }
+            existing.state_revision = card.revision;
+            if !card.state_hash.is_empty() {
+                existing.state_hash = card.state_hash.clone();
+            }
+            existing.prev_state_hash = card.prev_state_hash.clone();
+            existing.withdrawn = card.withdrawn;
+            if is_non_member_stub {
+                rebuild_stub_members_from_card(existing, card, admitted_trust);
+            } else {
+                if existing
+                    .genesis
+                    .as_ref()
+                    .is_none_or(|genesis| genesis.group_id != group_id)
+                {
+                    existing.genesis =
+                        Some(x0x::groups::state_commit::GroupGenesis::with_existing_id(
+                            group_id,
+                            card.owner_agent_id.clone(),
+                            card.created_at,
+                            String::new(),
+                        ));
+                }
+                existing
+                    .members_v2
+                    .entry(card.owner_agent_id.clone())
+                    .or_insert_with(|| {
+                        x0x::groups::GroupMember::new_admin(
+                            card.owner_agent_id.clone(),
+                            None,
+                            card.created_at,
+                        )
+                    });
+            }
+            Ok(true)
+        }
     }
-    Ok(())
 }
 
 /// POST /groups/cards/import — accept a discoverable card into the local cache.
@@ -41050,19 +43025,25 @@ pub(in crate::server) async fn import_group_card(
     };
     if let Err(refusal) = imported_card_authority(roster_admins.as_ref(), &card, &local_agent_hex) {
         note_group_card_refusal("import", &card, refusal);
-        return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        return card_authority_conflict_response("authority_unknown");
     }
-    let roster_admins = roster_admins.unwrap_or_default();
+    let now_ms = now_millis_u64();
 
     if card.withdrawn {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        if let x0x::groups::directory::CardReplacement::Refused(_) =
-            withdraw_remote_group_card(&mut cache, &card, &roster_admins, "import")
-        {
-            return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        let (verdict, _) = withdraw_remote_group_card_for_state(
+            &state,
+            &card,
+            roster_admins.as_ref(),
+            "import",
+            now_ms,
+        )
+        .await;
+        if matches!(
+            verdict.replacement,
+            x0x::groups::directory::CardReplacement::Refused(_)
+        ) {
+            return card_authority_conflict_response(verdict.conflict_detail());
         }
-        drop(cache);
 
         let local = {
             let groups = state.named_groups.read().await;
@@ -41080,13 +43061,21 @@ pub(in crate::server) async fn import_group_card(
             })
         };
         if let Some((key, info, aliases)) = local {
+            let is_non_member_stub = !info.has_active_member(&local_agent_hex);
+            let allowed_on_stub = !is_non_member_stub
+                || (stub_matches_genesis_owner(&info, &card)
+                    && card
+                        .authority_agent_id
+                        .eq_ignore_ascii_case(&stub_genesis_owner(&info)));
             let protects_keyed_local_group =
                 local_group_has_protected_crypto_material(state.as_ref(), &info, &aliases).await;
-            if withdrawn_card_can_terminally_mark_local_group(
-                &info,
-                &card,
-                protects_keyed_local_group,
-            ) {
+            if allowed_on_stub
+                && withdrawn_card_can_terminally_mark_local_group(
+                    &info,
+                    &card,
+                    protects_keyed_local_group,
+                )
+            {
                 let mut next = info;
                 if apply_withdrawn_group_card_to_group_info(&mut next, &card)
                     && !retain_withdrawn_group_tombstone(
@@ -41147,25 +43136,37 @@ pub(in crate::server) async fn import_group_card(
         }
     }
 
-    {
-        let mut cache = state.group_card_cache.write().await;
-        prune_expired_group_cards(&mut cache, now_millis_u64());
-        match admit_remote_group_card(
-            &mut cache,
-            group_id.clone(),
-            card.clone(),
-            &roster_admins,
-            "import",
-        ) {
-            x0x::groups::directory::CardReplacement::Replace => {
-                enforce_group_card_cache_cap(&mut cache);
-            }
-            x0x::groups::directory::CardReplacement::Stale => {}
-            x0x::groups::directory::CardReplacement::Refused(_) => {
-                return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
-            }
+    let verdict = admit_remote_group_card_for_state(
+        &state,
+        group_id.clone(),
+        card.clone(),
+        roster_admins.as_ref(),
+        "import",
+        now_ms,
+    )
+    .await;
+    let cache_replaced = match verdict.replacement {
+        x0x::groups::directory::CardReplacement::Replace => true,
+        x0x::groups::directory::CardReplacement::Stale => false,
+        x0x::groups::directory::CardReplacement::Refused(_) => {
+            return card_authority_conflict_response(verdict.conflict_detail());
         }
-    }
+    };
+    let stub_trust = if cache_replaced {
+        verdict.admitted_trust.clone()
+    } else {
+        let cache = state.group_card_cache.read().await;
+        let trust = state.group_card_trust.read().await;
+        cache
+            .get(&group_id)
+            .filter(|cached| {
+                cached.revision == card.revision
+                    && cached
+                        .authority_agent_id
+                        .eq_ignore_ascii_case(&card.authority_agent_id)
+            })
+            .and_then(|_| trust.get(&group_id).cloned())
+    };
 
     // ADR-0023 §4: group cards are Replaceable — latest per group id.
     if let Some(history) = state.agent.history() {
@@ -41199,9 +43200,21 @@ pub(in crate::server) async fn import_group_card(
     // stable group id from the card under the same global roster transaction
     // as every other production writer.
     let mut import_refusal = None;
+    let mut stub_mutated = false;
     let persist_outcome = persist_named_groups_mutation(&state, |groups| {
-        match import_card_into_groups(groups, &card, creator, &policy, &local_agent_hex) {
-            Ok(()) => true,
+        match import_card_into_groups(
+            groups,
+            &card,
+            creator,
+            &policy,
+            &local_agent_hex,
+            cache_replaced,
+            stub_trust.as_ref(),
+        ) {
+            Ok(mutated) => {
+                stub_mutated = mutated;
+                mutated
+            }
             Err(refusal) => {
                 import_refusal = Some(refusal);
                 false
@@ -41211,9 +43224,9 @@ pub(in crate::server) async fn import_group_card(
     .await;
     if let Some(refusal) = import_refusal {
         note_group_card_refusal("import", &card, refusal);
-        return api_error(StatusCode::CONFLICT, GROUP_CARD_AUTHORITY_CONFLICT);
+        return card_authority_conflict_response("authority_unknown");
     }
-    if !matches!(persist_outcome, Ok(AtomicWriteOutcome::Durable)) {
+    if stub_mutated && !matches!(persist_outcome, Ok(AtomicWriteOutcome::Durable)) {
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "named-group state is not directory-durable",
@@ -51823,6 +53836,36 @@ pub(in crate::server) const JOIN_REARM_TIMEOUT_REASON: &str = "rearm_original_re
 /// reason is that notice's cause instead.
 pub(in crate::server) const JOIN_NO_ADMISSION_RESULT_REASON: &str = "no_admission_result";
 
+pub(in crate::server) const JOIN_WELCOME_UNDELIVERABLE_REASON: &str = "welcome_undeliverable";
+
+pub(in crate::server) const JOIN_WELCOME_FETCH_FAILED_REASON: &str = "welcome_fetch_failed";
+
+const WELCOME_FETCH_TIMED_OUT: &str = "timed out waiting for TreeKEM Welcome blob";
+
+/// The typed join-status cause of a failed Welcome fetch.
+fn welcome_fetch_failure_reason(error: &str) -> &'static str {
+    if error == WELCOME_FETCH_TIMED_OUT {
+        JOIN_WELCOME_UNDELIVERABLE_REASON
+    } else {
+        JOIN_WELCOME_FETCH_FAILED_REASON
+    }
+}
+
+/// Record `reason` on the local pending join attempt for any of `groups`.
+fn note_join_artifact_failure(state: &AppState, groups: &[&str], reason: &'static str) {
+    let mut attempts = state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for attempt in attempts.values_mut() {
+        if groups.contains(&attempt.local_group_key.as_str())
+            || groups.contains(&attempt.invite_group_id.as_str())
+        {
+            attempt.artifact_failure = Some(reason);
+        }
+    }
+}
+
 /// #477 C5 — the SEAT finalizer at the `MemberAdded` apply site (the
 /// caller holds the group's membership guard): whatever attempt is pending
 /// for `(event_group_id, member)` is finalized as `Seated` — its polls and
@@ -51959,18 +54002,31 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
         Some(state.named_groups_persistence_lock.lock().await)
     };
     let mut outcome_applies = true;
+    let mut keyless_seat = false;
     // #477 (r6 item 2, re-checked AFTER both locks per r7): a DURABLE
     // SEAT always wins — if the local roster already seats the member
     // actively, a delayed Refused or a TimedOut whose deadline expired
     // before the seat landed must never record a terminal refusal
-    // outcome or tear the (now durable) group down.
+    // outcome or tear the (now durable) group down. On the TreeKEM plane
+    // the seat wins only with the local ratchet: a keyless seat ends with
+    // its typed outcome.
     if outcome != JoinAttemptOutcome::Seated {
-        let seated = {
-            let groups = state.named_groups.read().await;
-            groups
-                .get(local_group_key)
-                .is_some_and(|info| info.has_active_member(member_agent_id))
+        let seat = state
+            .named_groups
+            .read()
+            .await
+            .get(local_group_key)
+            .filter(|info| info.has_active_member(member_agent_id))
+            .cloned();
+        let seat_listed = seat.is_some();
+        let seated = match seat {
+            Some(info) => {
+                info.secure_plane != x0x::mls::SecureGroupPlane::TreeKem
+                    || holds_treekem_keys(state, local_group_key, &info).await
+            }
+            None => false,
         };
+        keyless_seat = seat_listed && !seated;
         if seated {
             tracing::debug!(
                 group_id = %LogHexId::group(local_group_key),
@@ -52025,7 +54081,8 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             held_cause = entry
                 .held_pending_notice
                 .as_ref()
-                .map(|held| display_join_pending_cause(&held.cause).0);
+                .map(|held| display_join_pending_cause(&held.cause).0)
+                .or(entry.artifact_failure);
             (
                 std::mem::take(&mut entry.polls),
                 std::mem::take(&mut entry.tasks),
@@ -52133,23 +54190,22 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             (JoinAttemptOutcome::TimedOut, None) if fetch_only && !stub_is_pending => {
                 Some(JOIN_REARM_TIMEOUT_REASON)
             }
-            (JoinAttemptOutcome::TimedOut, None) => {
-                Some(held_cause.unwrap_or(JOIN_NO_ADMISSION_RESULT_REASON))
-            }
+            (JoinAttemptOutcome::TimedOut, None) => Some(held_cause.unwrap_or(if keyless_seat {
+                JOIN_WELCOME_UNDELIVERABLE_REASON
+            } else {
+                JOIN_NO_ADMISSION_RESULT_REASON
+            })),
             (_, reason) => reason,
         };
-        state
-            .last_join_outcomes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(
-                local_group_key.to_string(),
-                LastJoinOutcome {
-                    outcome: outcome_str,
-                    reason,
-                    finished_at_ms: now_millis_u64(),
-                },
-            );
+        record_last_join_outcome(
+            state,
+            local_group_key,
+            LastJoinOutcome {
+                outcome: outcome_str,
+                reason,
+                finished_at_ms: now_millis_u64(),
+            },
+        );
         // #477 T8 (r7 item 5): park INSIDE the persistence-guarded
         // terminal step so a concurrent join-status read is proven to
         // block on the same lock instead of observing a torn state.
@@ -54149,18 +56205,28 @@ fn welcome_frame_admission(
         let welcome_id = welcome_id.clone();
         let recipient_hex = recipient_hex.clone();
         async move {
-            let (group_id, staged_at) = state
+            let (group_id, staged_at, welcome_epoch) = state
                 .pending_welcomes
                 .read()
                 .await
                 .get(&welcome_id)
-                .map(|pending| (pending.group_id.clone(), pending.created_at))?;
+                .map(|pending| (pending.group_id.clone(), pending.created_at, pending.epoch))?;
             let lock = group_membership_lock_for_known_group(&state, &group_id).await?;
             let evidence = {
                 let _membership_guard = lock.lock().await;
                 let evidence = join_artifact_serving_check(&state, &group_id, &recipient_hex)
                     .await
                     .ok()?;
+                if welcome_stale_for_group(&state, &group_id, welcome_epoch).await {
+                    tracing::info!(
+                        group_id = %LogHexId::group(&group_id),
+                        recipient = %LogHexId::agent(&recipient_hex),
+                        welcome_epoch,
+                        refusal = WELCOME_STALE_EPOCH,
+                        "staged Welcome not served: its epoch left the retained catch-up window"
+                    );
+                    return None;
+                }
                 let staged = state
                     .pending_welcomes
                     .read()
@@ -54185,6 +56251,14 @@ fn welcome_frame_admission(
     })
 }
 
+/// Whether the group's current epoch is past the catch-up window of a
+/// Welcome that installs `welcome_epoch` ([`welcome_epoch_is_stale`]).
+async fn welcome_stale_for_group(state: &AppState, group_id: &str, welcome_epoch: u64) -> bool {
+    let groups = state.named_groups.read().await;
+    crate::server::resolve_group_entry_locked(&groups, group_id)
+        .is_some_and(|(_, info)| welcome_epoch_is_stale(welcome_epoch, info.secret_epoch))
+}
+
 /// ADR 0107 (r5, lifecycle note section 2.7 item 6): the bound on one
 /// class-R exchange (resolution, any redial, the pre-phase, stream
 /// allocation and writing), further capped by the artifact's deadline.
@@ -54194,12 +56268,15 @@ const JOIN_ARTIFACT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// frame (an inline join result, a Welcome chunk or a join-result chunk) to
 /// the transport in ONE admitted physical exchange.
 ///
-/// The only path is x0x's pinned single-exchange raw-QUIC send
-/// ([`Agent::send_direct_pinned_admitted`]): never the gossip inbox (whose
-/// stranded-publish retry runs detached), never an ACK-v2 exchange (whose
-/// internal retry and the X0X-0053 reissue write again without admission),
-/// never a retry. A failure never falls back; the joiner's fetch retries and
-/// every resend is admitted afresh. The exchange runs under
+/// The first path is x0x's pinned single-exchange raw-QUIC send
+/// ([`Agent::send_direct_pinned_admitted`]): never the general gossip inbox
+/// send (whose stranded-publish retry runs detached), never an ACK-v2
+/// exchange (whose internal retry and the X0X-0053 reissue write again
+/// without admission), never a retry. Under
+/// [`JoinArtifactDelivery::PinnedThenAdmittedInbox`], a transport failure
+/// of that exchange takes ONE admitted gossip-inbox publish (A08, amendment
+/// of 10 Dec 2026); an admission refusal never does. The joiner's fetch
+/// retries and every resend is admitted afresh. The exchange runs under
 /// `min(now + JOIN_ARTIFACT_EXCHANGE_TIMEOUT, deadline)`: on timeout the
 /// future is dropped, so an unfinished stream resets. The deadline only
 /// cancels; it never purges.
@@ -54211,6 +56288,7 @@ const JOIN_ARTIFACT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// `recipient_undiscovered` inside the deadline, and the rest of the budget
 /// is left for any repair, the pre-phase and the write. No membership lock
 /// is held while it waits: the pre-phase takes it after resolution.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_join_artifact(
     state: &AppState,
     recipient: &AgentId,
@@ -54219,9 +56297,10 @@ pub(super) async fn send_join_artifact(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     send_join_artifact_exchange(
-        state, recipient, None, payload, group_id, kind, admission, deadline,
+        state, recipient, None, payload, group_id, kind, admission, deadline, delivery,
     )
     .await
 }
@@ -54242,6 +56321,7 @@ pub(super) async fn send_join_artifact_to_machine(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     send_join_artifact_exchange(
         state,
@@ -54252,8 +56332,53 @@ pub(super) async fn send_join_artifact_to_machine(
         kind,
         admission,
         deadline,
+        delivery,
     )
     .await
+}
+
+/// How a join artifact reaches its recipient (A08, amendment of
+/// 10 Dec 2026).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JoinArtifactDelivery {
+    /// The pinned single exchange only: S4 removal delivery and the GSS
+    /// `secure_share`.
+    PinnedOnly,
+    /// The pinned single exchange, then, after a transport failure only,
+    /// one admitted gossip-inbox publish
+    /// ([`x0x::Agent::send_direct_inbox_admitted`]): the seven
+    /// admin-to-joiner join-artifact frames.
+    PinnedThenAdmittedInbox,
+}
+
+const JOIN_ARTIFACT_INBOX_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// An inbox leg that admission or the machine pin refused is a policy
+/// answer, not an undelivered artifact.
+fn join_artifact_inbox_leg_refused(inbox_error: &str) -> bool {
+    inbox_error.contains(x0x::dm::PINNED_ADMISSION_REFUSED)
+        || inbox_error.contains(x0x::dm::INBOX_FALLBACK_PIN_MISMATCH)
+}
+
+/// Whether a failed pinned exchange failed on transport, the only failure
+/// that may take the admitted inbox leg. An admission refusal, a pairing
+/// or revocation refusal and a signing-gate refusal never do.
+fn join_artifact_failure_is_transport(error: &x0x::dm::DmError) -> bool {
+    use x0x::dm::DmError;
+    match error {
+        DmError::NoConnectivity(reason) => {
+            #[cfg(test)]
+            if reason == x0x::dm::PINNED_STANDIN_ADMITTED {
+                return false;
+            }
+            reason != x0x::dm::PINNED_ADMISSION_REFUSED && !reason.contains("self-addressed")
+        }
+        DmError::RecipientUndiscovered(_)
+        | DmError::PeerDisconnected { .. }
+        | DmError::Timeout { .. }
+        | DmError::PublishFailed(_) => true,
+        _ => false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54266,6 +56391,7 @@ async fn send_join_artifact_exchange(
     kind: &'static str,
     admission: x0x::dm::ArtifactAdmission,
     deadline: Instant,
+    delivery: JoinArtifactDelivery,
 ) -> std::result::Result<(), String> {
     let exchange_deadline =
         std::cmp::min(Instant::now() + JOIN_ARTIFACT_EXCHANGE_TIMEOUT, deadline);
@@ -54300,10 +56426,86 @@ async fn send_join_artifact_exchange(
                 .await
         }
     };
-    let outcome = match tokio::time::timeout_at(tokio_deadline(exchange_deadline), exchange).await {
+    let pinned = match tokio::time::timeout_at(tokio_deadline(exchange_deadline), exchange).await {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err(format!("{kind} exchange deadline elapsed")),
+        Ok(Err(e)) => Err((join_artifact_failure_is_transport(&e), e.to_string())),
+        Err(_) => Err((true, format!("{kind} exchange deadline elapsed"))),
+    };
+    let outcome = match pinned {
+        Ok(()) => Ok(()),
+        Err((transport, reason)) => {
+            let fallback = if transport
+                && delivery == JoinArtifactDelivery::PinnedThenAdmittedInbox
+                && Instant::now() < deadline
+            {
+                let inbox_deadline =
+                    std::cmp::min(Instant::now() + JOIN_ARTIFACT_INBOX_TIMEOUT, deadline);
+                let inbox = state.agent.send_direct_inbox_admitted(
+                    recipient,
+                    pinned_machine,
+                    payload,
+                    &admission,
+                );
+                Some(
+                    match tokio::time::timeout_at(tokio_deadline(inbox_deadline), inbox).await {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err(format!("{kind} inbox leg deadline elapsed")),
+                    },
+                )
+            } else {
+                None
+            };
+            match fallback {
+                Some(Ok(())) => {
+                    state
+                        .groups_diagnostics
+                        .record_join_artifact_inbox_fallback(group_id);
+                    tracing::debug!(
+                        group_id = %LogHexId::group(group_id),
+                        recipient = %LogHexId::agent(&hex::encode(recipient.as_bytes())),
+                        kind,
+                        pinned_error = %reason,
+                        "join artifact took the admitted inbox leg after a pinned transport failure"
+                    );
+                    #[cfg(test)]
+                    if let Ok(mut transports) = state
+                        .named_group_test_recorders
+                        .join_artifact_transports
+                        .lock()
+                    {
+                        transports.push((recipient_hex.clone(), kind, "admitted_inbox"));
+                    }
+                    Ok(())
+                }
+                Some(Err(inbox_error)) => {
+                    tracing::debug!(
+                        group_id = %LogHexId::group(group_id),
+                        recipient = %LogHexId::agent(&hex::encode(recipient.as_bytes())),
+                        kind,
+                        pinned_error = %reason,
+                        inbox_error = %inbox_error,
+                        "join artifact undeliverable on the pinned and the admitted inbox legs"
+                    );
+                    if join_artifact_inbox_leg_refused(&inbox_error) {
+                        Err(inbox_error)
+                    } else {
+                        state
+                            .groups_diagnostics
+                            .record_join_artifact_send_failed(group_id);
+                        Err(reason)
+                    }
+                }
+                None => {
+                    if transport && delivery == JoinArtifactDelivery::PinnedThenAdmittedInbox {
+                        state
+                            .groups_diagnostics
+                            .record_join_artifact_send_failed(group_id);
+                    }
+                    Err(reason)
+                }
+            }
+        }
     };
     // Test builds: every exchange's outcome, in order (r7b).
     #[cfg(test)]
@@ -54329,8 +56531,6 @@ async fn send_join_artifact_exchange(
             egress.push((recipient_hex, group_id.to_string(), kind));
         }
     }
-    #[cfg(not(test))]
-    let _ = (group_id, kind);
     outcome
 }
 
@@ -54354,21 +56554,24 @@ async fn welcome_frame_servable(
             refusal.reason()
         ));
     }
-    let staged = state
+    let staged_epoch = state
         .pending_welcomes
         .read()
         .await
         .get(welcome_id)
-        .is_some_and(|pending| {
+        .filter(|pending| {
             pending.created_at == staged_at
                 && pending.created_at.elapsed() < PENDING_WELCOME_TTL
                 && pending.joiner_agent == recipient_hex
-        });
-    if staged {
-        Ok(())
-    } else {
-        Err("the staged Welcome was withdrawn".to_string())
+        })
+        .map(|pending| pending.epoch);
+    let Some(epoch) = staged_epoch else {
+        return Err("the staged Welcome was withdrawn".to_string());
+    };
+    if welcome_stale_for_group(state, group_id, epoch).await {
+        return Err(WELCOME_STALE_EPOCH.to_string());
     }
+    Ok(())
 }
 
 /// ADR 0107 (review r2): test-only, per-(recipient, point) barriers at the
@@ -55129,6 +57332,7 @@ async fn answer_join_pending_notice_fetch(
                         "join_pending_notice",
                         admission,
                         deadline,
+                        JoinArtifactDelivery::PinnedThenAdmittedInbox,
                     )
                     .await
                     {
@@ -55653,6 +57857,7 @@ async fn handle_join_result_message_bound(
                                             "join_result_reference",
                                             admission,
                                             artifact_deadline,
+                                            JoinArtifactDelivery::PinnedThenAdmittedInbox,
                                         )
                                         .await
                                     }
@@ -55748,6 +57953,7 @@ async fn handle_join_result_message_bound(
                         "join_result",
                         admission,
                         artifact_deadline,
+                        JoinArtifactDelivery::PinnedThenAdmittedInbox,
                     )
                     .await
                     {
@@ -56499,18 +58705,15 @@ async fn poll_join_result_until_membership_confirmed(
         };
         if let Some(join_state) = held {
             tracing::info!(group_id = %LogHexId::group(&group_id), join_state, "ADR 0109 S3: join poll ended on an attempt S3 holds; the stub stays");
-            state
-                .last_join_outcomes
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(
-                    group_id.clone(),
-                    LastJoinOutcome {
-                        outcome: join_state,
-                        reason: Some("adr0109_recovery_held"),
-                        finished_at_ms: now_millis_u64(),
-                    },
-                );
+            record_last_join_outcome(
+                state.as_ref(),
+                &group_id,
+                LastJoinOutcome {
+                    outcome: join_state,
+                    reason: Some("adr0109_recovery_held"),
+                    finished_at_ms: now_millis_u64(),
+                },
+            );
             return;
         }
         tracing::warn!(group_id = %LogHexId::group(&group_id), member = %LogHexId::agent(&member_agent_id), await_treekem, "timed out polling authority for join result; finalizing the attempt as timed_out");
@@ -56569,6 +58772,7 @@ async fn stage_treekem_welcome(
     group_id: &str,
     joiner_agent: &str,
     bytes: Vec<u8>,
+    epoch: u64,
 ) -> WelcomeRef {
     let welcome_id = welcome_id_for_bytes(&bytes);
     let byte_len = bytes.len() as u64;
@@ -56578,16 +58782,35 @@ async fn stage_treekem_welcome(
         joiner_agent: joiner_agent.to_string(),
         bytes,
         created_at: Instant::now(),
+        epoch,
+        complete_sent: false,
     };
     let mut welcomes = state.pending_welcomes.write().await;
     let mut expired_ids = Vec::new();
+    let mut unconfirmed_groups = Vec::new();
     welcomes.retain(|id, pending| {
         let live = pending.created_at.elapsed() < PENDING_WELCOME_TTL;
         if !live {
             expired_ids.push(id.clone());
+            if !pending.complete_sent {
+                unconfirmed_groups.push(pending.group_id.clone());
+            }
         }
         live
     });
+    for id in pending_welcome_evictions(&welcomes, &welcome_id, pending.bytes.len()) {
+        if let Some(evicted) = welcomes.remove(&id) {
+            if !evicted.complete_sent {
+                unconfirmed_groups.push(evicted.group_id);
+            }
+            expired_ids.push(id);
+        }
+    }
+    for group in &unconfirmed_groups {
+        state
+            .groups_diagnostics
+            .record_active_seat_welcome_unconfirmed(group);
+    }
     // Keep the staging lock through stream pruning. A concurrent staging of
     // the same content id must not be mistaken for the expired entry.
     let mut streams = state.pending_welcome_streams.lock().await;
@@ -56606,20 +58829,65 @@ async fn stage_treekem_welcome(
     }
 }
 
-fn welcome_blob_send_config(msg: &WelcomeBlobMessage) -> x0x::dm::DmSendConfig {
-    match msg {
-        WelcomeBlobMessage::Chunk { .. } => file_transfer_send_config(),
-        WelcomeBlobMessage::FetchRequest { .. }
-        | WelcomeBlobMessage::Offer { .. }
-        | WelcomeBlobMessage::ChunkAck { .. }
-        | WelcomeBlobMessage::Complete { .. } => x0x::dm::DmSendConfig {
-            // Welcome-blob control messages must keep the gossip-inbox path
-            // preferred: the raw-preferred default for user DMs does not
-            // apply here, because a welcome fetch races the very connection
-            // establishment that raw delivery depends on.
-            prefer_raw_quic_if_connected: false,
-            ..direct_message_send_config()
-        },
+const PENDING_WELCOME_MAX_ENTRIES: usize = 256;
+const PENDING_WELCOME_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// The staged Welcomes to evict, oldest staged first, so that one more of
+/// `incoming_len` bytes fits [`PENDING_WELCOME_MAX_ENTRIES`] and
+/// [`PENDING_WELCOME_MAX_BYTES`]. A restaging of `incoming_id` replaces its
+/// own entry and is not counted twice. A single Welcome larger than the
+/// byte bound evicts only for the entry bound: emptying the cache could not
+/// make it fit.
+fn pending_welcome_evictions(
+    welcomes: &HashMap<String, PendingWelcome>,
+    incoming_id: &str,
+    incoming_len: usize,
+) -> Vec<String> {
+    let mut kept: Vec<(&String, &PendingWelcome)> = welcomes
+        .iter()
+        .filter(|(id, _)| id.as_str() != incoming_id)
+        .collect();
+    kept.sort_by_key(|(id, pending)| (pending.created_at, (*id).clone()));
+    let mut entries = kept.len();
+    let mut bytes: usize = kept.iter().map(|(_, pending)| pending.bytes.len()).sum();
+    let mut evicted = Vec::new();
+    for (id, pending) in kept {
+        if entries < PENDING_WELCOME_MAX_ENTRIES
+            && (incoming_len > PENDING_WELCOME_MAX_BYTES
+                || bytes.saturating_add(incoming_len) <= PENDING_WELCOME_MAX_BYTES)
+        {
+            break;
+        }
+        entries -= 1;
+        bytes = bytes.saturating_sub(pending.bytes.len());
+        evicted.push(id.clone());
+    }
+    evicted
+}
+
+/// The catch-up window a staged Welcome must still be inside: the epochs
+/// the TreeKEM catch-up log can bridge from its install.
+const WELCOME_RETAINED_EPOCH_WINDOW: u64 = TREEKEM_EVENT_LOG_PER_GROUP_CAP as u64;
+
+/// The typed refusal of a staged Welcome whose epoch has left the retained
+/// catch-up window.
+const WELCOME_STALE_EPOCH: &str = "welcome_stale_epoch";
+
+/// A Welcome that installs `welcome_epoch` is stale once the group is more
+/// than [`WELCOME_RETAINED_EPOCH_WINDOW`] epochs past it: the joiner could
+/// not catch up from it.
+fn welcome_epoch_is_stale(welcome_epoch: u64, current_epoch: u64) -> bool {
+    current_epoch.saturating_sub(welcome_epoch) > WELCOME_RETAINED_EPOCH_WINDOW
+}
+
+/// The send config of the joiner-to-admin Welcome legs (`FetchRequest`,
+/// `ChunkAck`). The gossip inbox stays preferred: a Welcome fetch races
+/// the very connection establishment that raw delivery depends on. The
+/// admin-to-joiner frames never use it ([`send_join_artifact`]).
+fn joiner_welcome_leg_send_config() -> x0x::dm::DmSendConfig {
+    x0x::dm::DmSendConfig {
+        prefer_raw_quic_if_connected: false,
+        ..direct_message_send_config()
     }
 }
 
@@ -56643,7 +58911,7 @@ async fn send_welcome_blob_message(
     let payload = welcome_blob_payload(msg)?;
     state
         .agent
-        .send_direct_with_config(agent_id, payload, welcome_blob_send_config(msg))
+        .send_direct_with_config(agent_id, payload, joiner_welcome_leg_send_config())
         .await
         .map_err(|e| e.to_string())
 }
@@ -56692,7 +58960,7 @@ async fn send_welcome_fetch_request(
     }
     let error = match state
         .agent
-        .send_direct_with_config(agent_id, payload, welcome_blob_send_config(request))
+        .send_direct_with_config(agent_id, payload, joiner_welcome_leg_send_config())
         .await
     {
         Ok(_) => return Ok(()),
@@ -56960,7 +59228,7 @@ where
         Some(Err(_)) => return Err("TreeKEM Welcome waiter dropped".to_string()),
         None => {
             cleanup_welcome_fetch_state(state, &welcome_ref.welcome_id).await;
-            return Err("timed out waiting for TreeKEM Welcome blob".to_string());
+            return Err(WELCOME_FETCH_TIMED_OUT.to_string());
         }
     };
     if received.len() as u64 != welcome_ref.byte_len {
@@ -57227,9 +59495,17 @@ async fn handle_welcome_fetch_request(
                     kind,
                     admission,
                     deadline,
+                    JoinArtifactDelivery::PinnedThenAdmittedInbox,
                 )
                 .await;
-                welcome_frame_delivered(&state, outcome)
+                let outcome = welcome_frame_delivered(&state, outcome);
+                if kind == "welcome_complete" && outcome.is_ok() {
+                    if let Some(pending) = state.pending_welcomes.write().await.get_mut(welcome_id)
+                    {
+                        pending.complete_sent = true;
+                    }
+                }
+                outcome
             }
         },
     )
@@ -57302,7 +59578,13 @@ async fn handle_welcome_fetch_request_via<S, F>(
             .get(&welcome_id)
             .is_some_and(|current| current.created_at.elapsed() >= PENDING_WELCOME_TTL)
         {
-            welcomes.remove(&welcome_id);
+            if let Some(expired) = welcomes.remove(&welcome_id) {
+                if !expired.complete_sent {
+                    state
+                        .groups_diagnostics
+                        .record_active_seat_welcome_unconfirmed(&expired.group_id);
+                }
+            }
             let mut streams = state.pending_welcome_streams.lock().await;
             if let Some(stream) = streams
                 .as_mut()
@@ -57333,6 +59615,16 @@ async fn handle_welcome_fetch_request_via<S, F>(
             sender = %LogHexId::agent(&sender_hex),
             reason = refusal.reason(),
             "ADR 0107: staged Welcome withheld; the recipient is not eligible on the current committed roster"
+        );
+        return;
+    }
+    if welcome_stale_for_group(state, &pending.group_id, pending.epoch).await {
+        tracing::info!(
+            welcome_id = %LogHexId::new("welcome", &welcome_id),
+            sender = %LogHexId::agent(&sender_hex),
+            welcome_epoch = pending.epoch,
+            refusal = WELCOME_STALE_EPOCH,
+            "staged Welcome not streamed: its epoch left the retained catch-up window"
         );
         return;
     }
@@ -58212,6 +60504,7 @@ pub(in crate::server) mod tests {
     mod adr0068_task_buffer;
     mod adr0107_stuck_join_rearm;
     mod adr0110_certificate_rebind;
+    mod awaiting_keys_status;
     mod cache_hardening_followup;
     mod fork_quarantine;
     mod home_control_payload_size;
@@ -58260,16 +60553,19 @@ pub(in crate::server) mod tests {
     mod issue2135_removal_commit_binding;
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
+    mod issue2411_group_state_and_discover;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
     mod issue821_read_auth;
     mod issue877_error_body_session;
+    mod join_artifact_inbox_fallback;
     mod join_pending_no_eligible_admin_2135;
     mod join_pending_notice_1575;
     mod join_pending_notice_limiter_1575;
     mod join_pending_notice_wire_1575;
     mod owner_mandate;
+    mod owner_offline_delegation;
     pub(in crate::server) mod pr291_restart_marker_matrix;
     #[path = "issue1105_public_revision_catchup.rs"]
     mod public_revision_catchup_1105;
@@ -58344,6 +60640,8 @@ pub(in crate::server) mod tests {
             authority_public_key: String::new(),
             withdrawn: false,
             signature: String::new(),
+            delegation: None,
+            delegation_floor: None,
         }
     }
 
@@ -58997,6 +61295,17 @@ pub(in crate::server) mod tests {
         let exec_service =
             x0x::exec::ExecService::spawn(Arc::clone(&agent), exec_policy, exec_dm_rx);
 
+        let dm_requests = Arc::new(
+            x0x::dm_requests::DmRequestsStore::open(
+                &data_dir.join(x0x::dm_requests::DM_REQUESTS_DB_FILE),
+            )
+            .expect("open test dm_requests.db"),
+        );
+        agent.set_dm_requests_store(Arc::clone(&dm_requests));
+        agent.set_plumbing_validator(Arc::new(super::is_server_internal_plumbing_payload));
+
+        let (delegation_floors_path, delegation_floors) =
+            crate::server::load_delegation_floors_for_data_dir(data_dir).await;
         let state = Arc::new(AppState {
             inference: std::sync::RwLock::new(None),
             // ADR-0043 r4: the shared test state runs the ceremony ENABLED so
@@ -59041,6 +61350,12 @@ pub(in crate::server) mod tests {
             join_sequencer: Mutex::new(Default::default()),
             group_metadata_tasks: RwLock::new(HashMap::new()),
             group_card_cache: RwLock::new(HashMap::new()),
+            group_card_trust: RwLock::new(HashMap::new()),
+            delegation_floors: RwLock::new(delegation_floors),
+            delegation_floors_path,
+            delegation_floors_persistence_lock: Mutex::new(
+                crate::server::state::DelegationFloorsPersistenceState::default(),
+            ),
             directory_cache: RwLock::new(x0x::groups::DirectoryShardCache::default()),
             directory_subscriptions: RwLock::new(x0x::groups::SubscriptionSet::default()),
             directory_subscriptions_path: data_dir.join("directory-subscriptions.json"),
@@ -59087,6 +61402,7 @@ pub(in crate::server) mod tests {
             pending_welcome_acks: RwLock::new(HashMap::new()),
             pending_welcome_streams: Mutex::new(Some(HashMap::new())),
             detached_tasks: StdMutex::new(Some(Vec::new())),
+            detached_task_labels: StdMutex::new(HashMap::new()),
             shielded_tasks: StdMutex::new(Some(Vec::new())),
             shutdown_started: tokio_util::sync::CancellationToken::new(),
             join_artifact_egress: StdMutex::new(HashMap::new()),
@@ -59198,6 +61514,7 @@ pub(in crate::server) mod tests {
                 )
                 .expect("open test rider_inbox.db"),
             ),
+            dm_requests,
             rider_sse_counts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             rider_wake_tx: tokio::sync::broadcast::channel(64).0,
             harness_registry: Arc::new(tokio::sync::Mutex::new(
@@ -59659,6 +61976,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // Execute the PRODUCTION refire (stored-bytes branch) — with
@@ -60162,6 +62480,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             let _poll_window = set_join_poll_window_override(&group, "a7", 120);
@@ -61522,6 +63841,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // AUTHORITY-side caches that must survive.
@@ -61547,6 +63867,8 @@ pub(in crate::server) mod tests {
                     joiner_agent: member.clone(),
                     bytes: vec![1, 2, 3],
                     created_at: std::time::Instant::now(),
+                    epoch: 0,
+                    complete_sent: false,
                 },
             );
             // A listener registered with a NEWER token than the finalize's
@@ -61699,6 +64021,7 @@ pub(in crate::server) mod tests {
                         tasks: vec![task],
                         listener_token: token,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             let finalize_arc = group_membership_lock_for_known_group(&state, &group)
@@ -62123,6 +64446,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
             // A VALID receipt for the live attempt, signed by the
@@ -62228,6 +64552,7 @@ pub(in crate::server) mod tests {
                             tasks: Vec::new(),
                             listener_token: None,
                             held_pending_notice: None,
+                            artifact_failure: None,
                         },
                     );
             };
@@ -62465,6 +64790,7 @@ pub(in crate::server) mod tests {
                         tasks: Vec::new(),
                         listener_token: None,
                         held_pending_notice: None,
+                        artifact_failure: None,
                     },
                 );
         }
@@ -65022,6 +67348,7 @@ pub(in crate::server) mod tests {
             agent_id: member_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
 
         let applied = apply_named_group_metadata_event_inner(
@@ -65134,6 +67461,7 @@ pub(in crate::server) mod tests {
             agent_id: foreign.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit_role),
+            card_delegation: None,
         };
 
         // 1) The role update arrives FIRST: the member is not in the local
@@ -65302,6 +67630,7 @@ pub(in crate::server) mod tests {
             agent_id: foreign.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit_role),
+            card_delegation: None,
         };
 
         // 1) The role update arrives FIRST: the target's only row is
@@ -65419,6 +67748,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -65596,6 +67926,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -65740,6 +68071,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -65825,6 +68157,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -65949,6 +68282,7 @@ pub(in crate::server) mod tests {
             commit: Some(sign_metadata_terminality_commit(
                 &parent, &parent, &state, 1_000,
             )),
+            card_delegation: None,
         };
         let applied = apply_named_group_metadata_event(
             &state,
@@ -66129,6 +68463,7 @@ pub(in crate::server) mod tests {
             agent_id: requester_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(role_commit),
+            card_delegation: None,
         };
         let applied =
             apply_named_group_metadata_event(&state, role_event, admin_id, true, None).await;
@@ -67579,6 +69914,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         let mut b_share = f.envelope_event.clone();
         if let NamedGroupMetadataEvent::SecureShareDelivered { actor, .. } = &mut b_share {
@@ -67771,6 +70107,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
         Ok((rename, promotion, promoted.state_hash))
     }
@@ -67812,6 +70149,7 @@ pub(in crate::server) mod tests {
             agent_id: hex::encode(f.promotee.as_bytes()),
             role: x0x::groups::GroupRole::Admin,
             commit,
+            card_delegation: None,
         };
         let held =
             apply_named_group_metadata_event(&f.state, f.remove_event.clone(), admin, true, None)
@@ -67932,6 +70270,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68021,6 +70360,7 @@ pub(in crate::server) mod tests {
             agent_id: joiner_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
         let mut share = f.envelope_event.clone();
         if let NamedGroupMetadataEvent::SecureShareDelivered { actor, .. } = &mut share {
@@ -68239,6 +70579,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68314,6 +70655,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68384,6 +70726,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68461,6 +70804,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex,
             role: x0x::groups::GroupRole::Admin,
             commit: Some(promotion_commit),
+            card_delegation: None,
         };
 
         let held =
@@ -68519,6 +70863,7 @@ pub(in crate::server) mod tests {
             agent_id: promotee_hex.clone(),
             role: x0x::groups::GroupRole::Admin,
             commit: Some(commit),
+            card_delegation: None,
         };
         // B removes the bystander and rotates to the next epoch.
         let mut rotated = promoted.clone();
@@ -72927,6 +75272,7 @@ pub(in crate::server) mod tests {
             agent_id: "22".repeat(32),
             role: x0x::groups::GroupRole::Admin,
             commit: None,
+            card_delegation: None,
         };
         assert!(!treekem_metadata_event_requires_phase3(&event));
 
@@ -73714,6 +76060,8 @@ pub(in crate::server) mod tests {
             joiner_agent: hex::encode(joiner_id.as_bytes()),
             bytes: bytes.clone(),
             created_at: Instant::now(),
+            epoch: 0,
+            complete_sent: false,
         };
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -73844,6 +76192,8 @@ pub(in crate::server) mod tests {
             joiner_agent: hex::encode(joiner_id.as_bytes()),
             bytes: bytes.clone(),
             created_at: Instant::now(),
+            epoch: 0,
+            complete_sent: false,
         };
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -74009,6 +76359,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: hex::encode(joiner_id.as_bytes()),
                 bytes,
                 created_at: Instant::now(),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         // Hold the real stream just after ACK-slot registration. This gives
@@ -74120,6 +76472,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: hex::encode(joiner_id.as_bytes()),
                 bytes,
                 created_at: Instant::now() - PENDING_WELCOME_TTL - Duration::from_secs(1),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         let active = Arc::new(AtomicBool::new(false));
@@ -74279,7 +76633,7 @@ pub(in crate::server) mod tests {
         .await;
         assert!(matches!(
             result,
-            Err(ref error) if error == "timed out waiting for TreeKEM Welcome blob"
+            Err(ref error) if error == WELCOME_FETCH_TIMED_OUT
         ));
         let sent = sent_at.lock().await;
         assert_eq!(sent.len(), 2);
@@ -74358,6 +76712,8 @@ pub(in crate::server) mod tests {
                 joiner_agent: joiner_id.clone(),
                 bytes: bytes.clone(),
                 created_at: Instant::now() - PENDING_WELCOME_TTL - Duration::from_secs(1),
+                epoch: 0,
+                complete_sent: false,
             },
         );
         let active = Arc::new(AtomicBool::new(false));
@@ -74377,7 +76733,7 @@ pub(in crate::server) mod tests {
         tokio::task::yield_now().await;
         assert!(active.load(Ordering::SeqCst));
 
-        let staged = stage_treekem_welcome(&owner, &group_id, &joiner_id, bytes).await;
+        let staged = stage_treekem_welcome(&owner, &group_id, &joiner_id, bytes, 0).await;
         assert_eq!(staged.welcome_id, welcome_id);
         assert!(!active.load(Ordering::SeqCst));
         assert!(!owner
@@ -74390,31 +76746,10 @@ pub(in crate::server) mod tests {
     }
 
     #[test]
-    fn welcome_blob_control_messages_keep_gossip_fallback() {
-        let fetch = WelcomeBlobMessage::FetchRequest {
-            group_id: "aa".repeat(32),
-            welcome_id: "bb".repeat(32),
-            resume_from_sequence: None,
-        };
-        let fetch_config = welcome_blob_send_config(&fetch);
-        assert!(!fetch_config.prefer_raw_quic_if_connected);
-        assert!(!fetch_config.stop_fallback_on_raw_error);
-
-        let chunk = WelcomeBlobMessage::Chunk {
-            welcome_id: "bb".repeat(32),
-            sequence: 0,
-            data: "Yw==".to_string(),
-        };
-        let chunk_config = welcome_blob_send_config(&chunk);
-        assert!(chunk_config.prefer_raw_quic_if_connected);
-        // Welcome-blob chunks reuse `file_transfer_send_config()`, which keeps
-        // capability-aware gossip fallback enabled (`stop_fallback_on_raw_error
-        // == false`) — matching this test's intent ("keep gossip fallback").
-        // Issue #110 Phase 1: this assertion was inverted and the test never ran
-        // (binary `#[cfg(test)]` mods are skipped by nextest); moving the module
-        // into the library activated it and exposed the contradiction. Corrected
-        // to reflect the unchanged production behavior; the move itself is verbatim.
-        assert!(!chunk_config.stop_fallback_on_raw_error);
+    fn joiner_welcome_legs_keep_gossip_fallback() {
+        let config = joiner_welcome_leg_send_config();
+        assert!(!config.prefer_raw_quic_if_connected);
+        assert!(!config.stop_fallback_on_raw_error);
     }
 
     #[test]

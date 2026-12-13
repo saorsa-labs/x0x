@@ -24,7 +24,7 @@ use crate::network::NetworkNode;
 use bytes::Bytes;
 use saorsa_gossip_pubsub::{
     BytePolicy, ContentBoundMsgIdPolicy as SgContentBoundMsgIdPolicy, LeafEgressConfig,
-    PlumtreePubSub, PubSub, SignaturePolicy,
+    PlumtreePubSub, PubSub, SignaturePolicy, TargetedPublishOutcome,
 };
 use saorsa_gossip_transport::GossipTransport;
 #[cfg(test)]
@@ -43,6 +43,12 @@ pub(crate) const ZERO_FANOUT_WARN_WINDOW: Duration = Duration::from_secs(30);
 pub(crate) const MAX_LEAF_GOSSIP_FRAME_BYTES: usize = 4 * 1024 * 1024 - 1;
 
 const AUTO_PROMOTED_RELAY_REASON: &str = "auto_promoted_relay";
+
+/// Default Leaf egress soft threshold installed on auto-promotion (256 KiB/s).
+pub const AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC: u64 = 256 * 1024;
+
+/// Default Leaf egress hard threshold installed on auto-promotion (512 KiB/s).
+pub const AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC: u64 = 512 * 1024;
 
 const fn sg_content_bound_msg_id_policy(
     policy: ContentBoundMsgIdPolicy,
@@ -76,6 +82,89 @@ fn effective_byte_policy(accepted: Option<LeafEgressConfig>) -> LeafBytePolicy {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PromotedEgressPlan {
+    config: LeafEgressConfig,
+    auto_promoted_budget: bool,
+    below_promoted_floor: bool,
+}
+
+fn auto_promoted_egress_plan(config: &GossipConfig) -> PromotedEgressPlan {
+    let burst_bytes = config
+        .leaf_egress_burst_bytes
+        .max(MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+    if config.byte_policy == LeafBytePolicy::ShedNormal && config.leaf_egress_hard_bytes_per_sec > 0
+    {
+        let hard_bytes_per_second = config.leaf_egress_hard_bytes_per_sec;
+        let soft_bytes_per_second = config
+            .leaf_egress_soft_bytes_per_sec
+            .min(hard_bytes_per_second);
+        let below_promoted_floor = soft_bytes_per_second < AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+            || hard_bytes_per_second < AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC;
+        PromotedEgressPlan {
+            config: LeafEgressConfig {
+                soft_bytes_per_second,
+                hard_bytes_per_second,
+                burst_bytes,
+                max_serialized_frame_bytes: MAX_LEAF_GOSSIP_FRAME_BYTES,
+                policy: BytePolicy::ShedNormal,
+            },
+            auto_promoted_budget: false,
+            below_promoted_floor,
+        }
+    } else {
+        PromotedEgressPlan {
+            config: LeafEgressConfig {
+                soft_bytes_per_second: AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC,
+                hard_bytes_per_second: AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC,
+                burst_bytes,
+                max_serialized_frame_bytes: MAX_LEAF_GOSSIP_FRAME_BYTES,
+                policy: BytePolicy::ShedNormal,
+            },
+            auto_promoted_budget: true,
+            below_promoted_floor: false,
+        }
+    }
+}
+
+/// Topics a Leaf keeps: subscribed, or published inside the IWANT window.
+fn leaf_accepts_topic(
+    subscribed: &std::sync::RwLock<HashSet<TopicId>>,
+    published: &super::participation::PublisherTopics,
+    topic: &TopicId,
+) -> bool {
+    subscribed
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(topic)
+        || published.allows_iwant(topic, Instant::now())
+}
+
+/// `leaf_accepts` is `Some` only on a Leaf, which refuses every topic it does
+/// not accept.
+fn refused_topic(
+    topic: &TopicId,
+    dm_bus: &TopicId,
+    skip_dm_bus: bool,
+    leaf_accepts: Option<&dyn Fn(&TopicId) -> bool>,
+) -> bool {
+    (skip_dm_bus && topic == dm_bus) || leaf_accepts.is_some_and(|accepts| !accepts(topic))
+}
+
+fn same_leaf_egress_config(a: Option<LeafEgressConfig>, b: Option<LeafEgressConfig>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => {
+            lhs.soft_bytes_per_second == rhs.soft_bytes_per_second
+                && lhs.hard_bytes_per_second == rhs.hard_bytes_per_second
+                && lhs.burst_bytes == rhs.burst_bytes
+                && lhs.max_serialized_frame_bytes == rhs.max_serialized_frame_bytes
+                && lhs.policy == rhs.policy
+        }
+        _ => false,
+    }
+}
+
 /// Cumulative cost of x0x inner-envelope ML-DSA-65 verifies.
 ///
 /// Lets soak acceptance use verifies/s and ns/verify instead of host %CPU,
@@ -103,6 +192,15 @@ pub struct InnerVerifyStatsSnapshot {
     pub failed: u64,
     /// Cumulative wall-clock time inside the verify call, in nanoseconds.
     pub total_ns: u64,
+}
+
+/// sg refused-topic counters (#2487), cumulative since startup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RefusedTopicStats {
+    /// Wire PRUNEs sent to EAGER senders of a refused topic (rate-limited).
+    pub prune_sent: u64,
+    /// Inbound frames for a refused topic dropped before verification.
+    pub dropped: u64,
 }
 
 impl InnerVerifyStats {
@@ -400,6 +498,39 @@ impl InboundByTopicStats {
                 .insert(kind, InboundKindCounters { frames, bytes });
         }
         InboundByTopicSnapshot(classes)
+    }
+}
+
+/// Inbound SG hop-local control frames: Wave 2 unsigned control batches
+/// and key-cache control frames. `inbound_by_topic` excludes them because
+/// they carry no application topic. Exposed as `inbound_hop_local_control`
+/// on the `GET /diagnostics/gossip` snapshot.
+#[derive(Debug, Default)]
+pub struct HopLocalControlStats {
+    frames: AtomicU64,
+    bytes: AtomicU64,
+}
+
+/// Snapshot of [`HopLocalControlStats`] for JSON serialization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HopLocalControlSnapshot {
+    /// Hop-local control frames received whose header decoded.
+    pub frames: u64,
+    /// Wire bytes of those frames.
+    pub bytes: u64,
+}
+
+impl HopLocalControlStats {
+    fn record(&self, frame_len: u64) {
+        self.frames.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(frame_len, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> HopLocalControlSnapshot {
+        HopLocalControlSnapshot {
+            frames: self.frames.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -1386,6 +1517,8 @@ pub struct PubSubManager {
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
     transport: Arc<PubSubTransport>,
     egress_config: GossipConfig,
+    active_egress_config: std::sync::RwLock<Option<LeafEgressConfig>>,
+    auto_promoted_budget: AtomicBool,
     effective_byte_policy_raw: AtomicU8,
     egress_meter: Mutex<EgressMeter>,
     eager_ceiling_initialized: tokio::sync::OnceCell<()>,
@@ -1397,6 +1530,7 @@ pub struct PubSubManager {
         Arc<std::sync::OnceLock<Arc<tokio::sync::RwLock<crate::revocation::RevocationSet>>>>,
     stats: Arc<PubSubStats>,
     inbound_by_topic: InboundByTopicStats,
+    inbound_hop_local_control: HopLocalControlStats,
     local_topics: Arc<RwLock<HashMap<String, Vec<mpsc::Sender<PubSubNotification>>>>>,
     topic_deliveries: Arc<TopicDeliveryMap>,
     topic_producers: Arc<Mutex<HashMap<TopicId, Arc<AtomicUsize>>>>,
@@ -1410,6 +1544,10 @@ pub struct PubSubManager {
     participation_reason: std::sync::RwLock<String>,
     auto_promote_public: AtomicBool,
     auto_promoted: AtomicBool,
+    auto_promote_blocked_reason: std::sync::RwLock<Option<String>>,
+    site_promoter_elected: AtomicBool,
+    #[cfg(test)]
+    reject_runtime_leaf_egress: AtomicBool,
     passthrough_refresh_runs: AtomicU64,
     topic_id_by_name: Arc<std::sync::RwLock<HashMap<String, TopicId>>>,
     group_rosters: RwLock<HashMap<String, GroupEagerRoster>>,
@@ -1444,7 +1582,6 @@ pub struct PubSubManager {
         std::sync::Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
     subscribed_topic_ids: Arc<std::sync::RwLock<HashSet<TopicId>>>,
     relay_fanout: Arc<super::relay_fanout::RelayFanout>,
-    skip_legacy_dm_bus: AtomicBool,
     unsubscribed_refused_frames: AtomicU64,
     unsubscribed_refused_bytes: AtomicU64,
     unsubscribed_refused_graft_equiv: AtomicU64,
@@ -1461,6 +1598,7 @@ pub struct PubSubManager {
 struct PublishFanoutOutcome {
     fan_out: u32,
     envelope: Option<Bytes>,
+    target: Option<TargetedPublishOutcome>,
     #[cfg(test)]
     observed_counts: Option<saorsa_gossip_pubsub::FanoutCounts>,
 }
@@ -1492,6 +1630,7 @@ mod observed_fanout_controls {
             let outcome = PublishFanoutOutcome {
                 fan_out: 7,
                 envelope: None,
+                target: None,
                 observed_counts: Some(counts),
             };
             assert_eq!(outcome.observed_fanout(), (7, Some(counts)));
@@ -1504,6 +1643,7 @@ mod observed_fanout_controls {
             PublishFanoutOutcome {
                 fan_out: 0,
                 envelope: None,
+                target: None,
                 observed_counts: counts,
             }
             .observed_fanout()
@@ -1968,6 +2108,16 @@ impl PubSubManager {
         }
     }
 
+    fn group_preferred_eager_cap(&self) -> usize {
+        if self.participation().forwards_passthrough() {
+            FULL_EAGER_DEGREE_CEILING
+        } else if self.egress_config.leaf_max_eager_degree > 0 {
+            self.egress_config.leaf_max_eager_degree
+        } else {
+            FULL_EAGER_DEGREE_CEILING
+        }
+    }
+
     async fn preferred_roster_peers(&self, topic: TopicId, connected: &[PeerId]) -> Vec<PeerId> {
         let agents = self
             .group_topic_by_id
@@ -2004,7 +2154,11 @@ impl PubSubManager {
             }
         }
         ranked.sort_unstable_by_key(|(rank, peer)| (*rank, *peer.as_bytes()));
-        ranked.into_iter().take(8).map(|(_, peer)| peer).collect()
+        ranked
+            .into_iter()
+            .take(self.group_preferred_eager_cap())
+            .map(|(_, peer)| peer)
+            .collect()
     }
 
     async fn group_pairing_allowed(
@@ -2087,19 +2241,14 @@ impl PubSubManager {
     pub async fn set_participation(&self, mode: ParticipationMode, reason: impl Into<String>) {
         self.participation.store(mode.as_u8(), Ordering::Release);
         self.set_participation_reason(&reason.into());
+        self.set_auto_promote_blocked_reason(None);
         self.install_inbound_topic_filter();
 
         let mut cfg = self.egress_config.clone();
         cfg.participation = mode;
         let requested = leaf_egress_config(&cfg);
-        if self.plumtree.configure_leaf_egress(requested) {
-            self.effective_byte_policy_raw
-                .store(effective_byte_policy(requested) as u8, Ordering::Release);
-        } else {
-            tracing::warn!(
-                ?mode,
-                "saorsa-gossip rejected runtime leaf egress reconfiguration during participation transition"
-            );
+        if let Err(err) = self.install_runtime_leaf_egress(requested, false, "participation") {
+            tracing::warn!(?mode, reason = %err, "participation transition kept prior leaf egress budget");
         }
 
         let degree = if mode.forwards_passthrough() {
@@ -2130,15 +2279,43 @@ impl PubSubManager {
         self.auto_promoted.store(promoted, Ordering::Relaxed);
     }
 
+    /// Update single-promoter-per-site election state and deferral reason.
+    ///
+    /// When `deferred_by_site_peer` is true, records `site_peer_lower_machine_id`
+    /// in `participation.auto_promote_blocked_reason`. When false, clears that
+    /// reason only if it was previously set to `site_peer_lower_machine_id`,
+    /// preserving any runtime egress/relay failure reason.
+    pub fn set_site_promoter_state(&self, elected: bool, deferred_by_site_peer: bool) {
+        self.site_promoter_elected.store(elected, Ordering::Relaxed);
+        let mut guard = self
+            .auto_promote_blocked_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if deferred_by_site_peer {
+            *guard = Some(crate::network::site_budget::SITE_PROMOTER_DEFERRED_REASON.to_string());
+        } else if guard.as_deref()
+            == Some(crate::network::site_budget::SITE_PROMOTER_DEFERRED_REASON)
+        {
+            *guard = None;
+        }
+    }
+
     /// Apply a [`AutoPromoteTransition`] for an auto-promotable `Leaf` node.
     ///
-    /// Promotion keeps `Leaf` gossip participation, the `Leaf` egress
-    /// configuration and the upload cap, and only enables bounded community
-    /// MASQUE relay serving. It takes effect only on a `Leaf` node with
-    /// auto-promotion enabled, when relay serving is allowed (no explicit
-    /// `relay_service_enabled`, usable quota) and actually starts. Demotion
-    /// undoes a promotion that took effect. Returns `true` only when the
-    /// promotion state changed.
+    /// Promotion keeps `Leaf` gossip participation and the upload cap, enables
+    /// bounded community MASQUE relay serving, and installs the ruled
+    /// `256/512 KiB/s` `shed_normal` egress budget unless the operator already
+    /// configured an explicit `shed_normal` budget with a non-zero hard limit
+    /// (which is kept as-is, with a warning if below the 256/512 KiB/s floor).
+    /// Promotion takes effect only on a `Leaf` node with auto-promotion
+    /// enabled, when relay serving is allowed (no explicit
+    /// `relay_service_enabled`, usable quota), the `shed_normal` Leaf egress
+    /// budget installs cleanly, and relay serving starts. If egress budget
+    /// installation or relay activation fails, promotion fails closed: the node
+    /// stays in its baseline `Leaf` state with relay serving off and records
+    /// the reason in `participation.auto_promote_blocked_reason`. Demotion
+    /// undoes a promotion that took effect and restores the baseline Leaf
+    /// egress budget. Returns `true` only when the promotion state changed.
     pub async fn apply_auto_promote_transition(
         &self,
         transition: AutoPromoteTransition,
@@ -2165,17 +2342,53 @@ impl PubSubManager {
                 ) {
                     return false;
                 }
+                let plan = auto_promoted_egress_plan(&self.egress_config);
+                if let Err(reason) = self.install_runtime_leaf_egress(
+                    Some(plan.config),
+                    plan.auto_promoted_budget,
+                    "auto-promotion",
+                ) {
+                    self.set_auto_promote_blocked_reason(Some(reason.clone()));
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        reason = %reason,
+                        "auto-promotion blocked: failed to install shed_normal leaf egress budget"
+                    );
+                    return false;
+                }
+                if plan.below_promoted_floor {
+                    tracing::warn!(
+                        target: "x0x::auto_promote",
+                        configured_soft_bytes_per_sec = plan.config.soft_bytes_per_second,
+                        configured_hard_bytes_per_sec = plan.config.hard_bytes_per_second,
+                        promoted_soft_bytes_per_sec = AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC,
+                        promoted_hard_bytes_per_sec = AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC,
+                        "keeping explicit shed_normal egress budget below auto-promoted 256/512 KiB/s floor"
+                    );
+                }
                 if !self
                     .network
                     .set_relay_service_enabled_with_quota(true, quota)
                     .await
                 {
+                    let mut cfg = self.egress_config.clone();
+                    cfg.participation = self.participation();
+                    let baseline = leaf_egress_config(&cfg);
+                    let _ = self.install_runtime_leaf_egress(
+                        baseline,
+                        false,
+                        "auto-promotion rollback",
+                    );
+                    self.set_auto_promote_blocked_reason(Some(
+                        "community_relay_unavailable".to_string(),
+                    ));
                     tracing::warn!(
                         target: "x0x::auto_promote",
                         "auto-promotion could not enable community MASQUE relay (QUIC node unavailable)"
                     );
                     return false;
                 }
+                self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason(AUTO_PROMOTED_RELAY_REASON);
                 self.set_auto_promote_state(auto_promote_enabled, true);
                 true
@@ -2184,6 +2397,11 @@ impl PubSubManager {
                 if !promoted {
                     return false;
                 }
+                let mut cfg = self.egress_config.clone();
+                cfg.participation = self.participation();
+                let baseline = leaf_egress_config(&cfg);
+                let _ = self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
+                self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason("default_leaf");
                 self.set_auto_promote_state(auto_promote_enabled, false);
                 if !self.network.set_relay_service_enabled(false).await {
@@ -2197,6 +2415,89 @@ impl PubSubManager {
         }
     }
 
+    fn apply_plumtree_leaf_egress(&self, desired: Option<LeafEgressConfig>) -> bool {
+        #[cfg(test)]
+        if self.reject_runtime_leaf_egress.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.plumtree.configure_leaf_egress(desired)
+    }
+
+    fn install_runtime_leaf_egress(
+        &self,
+        desired: Option<LeafEgressConfig>,
+        auto_promoted_budget: bool,
+        context: &str,
+    ) -> Result<(), String> {
+        let mut active = self
+            .active_egress_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if same_leaf_egress_config(*active, desired) {
+            self.effective_byte_policy_raw
+                .store(effective_byte_policy(desired) as u8, Ordering::Release);
+            self.auto_promoted_budget
+                .store(auto_promoted_budget, Ordering::Release);
+            return Ok(());
+        }
+        if self.apply_plumtree_leaf_egress(desired) {
+            *active = desired;
+            self.effective_byte_policy_raw
+                .store(effective_byte_policy(desired) as u8, Ordering::Release);
+            self.auto_promoted_budget
+                .store(auto_promoted_budget, Ordering::Release);
+            Ok(())
+        } else {
+            let reason = match desired {
+                Some(cfg) => format!(
+                    "leaf_egress_rejected: saorsa-gossip rejected {context} leaf egress budget \
+                     (policy={}, soft={} B/s, hard={} B/s, burst={} B)",
+                    effective_byte_policy(desired).as_str(),
+                    cfg.soft_bytes_per_second,
+                    cfg.hard_bytes_per_second,
+                    cfg.burst_bytes,
+                ),
+                None => format!(
+                    "leaf_egress_rejected: saorsa-gossip rejected clearing leaf egress budget during {context}"
+                ),
+            };
+            tracing::warn!(
+                target: "x0x::auto_promote",
+                context,
+                reason = %reason,
+                "saorsa-gossip rejected runtime leaf egress reconfiguration"
+            );
+            Err(reason)
+        }
+    }
+
+    fn set_auto_promote_blocked_reason(&self, reason: Option<String>) {
+        *self
+            .auto_promote_blocked_reason
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = reason;
+    }
+
+    fn live_egress_limits(&self) -> (u64, u64, u64) {
+        if let Some(active) = *self
+            .active_egress_config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            (
+                active.soft_bytes_per_second,
+                active.hard_bytes_per_second,
+                active.burst_bytes,
+            )
+        } else {
+            (
+                self.egress_config.leaf_egress_soft_bytes_per_sec,
+                self.egress_config.leaf_egress_hard_bytes_per_sec,
+                self.egress_config.leaf_egress_burst_bytes,
+            )
+        }
+    }
+
     fn set_participation_reason(&self, reason: &str) {
         *self
             .participation_reason
@@ -2205,6 +2506,7 @@ impl PubSubManager {
     }
 
     fn install_inbound_topic_filter(&self) {
+        self.install_refused_topic_filter();
         if self.participation().forwards_passthrough() {
             self.plumtree.set_inbound_topic_filter(None);
             return;
@@ -2213,11 +2515,37 @@ impl PubSubManager {
         let published = Arc::clone(&self.publisher_topics);
         self.plumtree
             .set_inbound_topic_filter(Some(Arc::new(move |topic| {
-                subscribed
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .contains(topic)
-                    || published.allows_iwant(topic, Instant::now())
+                leaf_accepts_topic(&subscribed, &published, topic)
+            })));
+    }
+
+    /// Topics sg drops pre-verify and answers with a rate-limited wire PRUNE
+    /// (#2487). The closure reads the skip flag and the subscribed set live;
+    /// participation changes re-install it through
+    /// `install_inbound_topic_filter`.
+    fn install_refused_topic_filter(&self) {
+        let dm_bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let relay_fanout = Arc::clone(&self.relay_fanout);
+        let leaf = (!self.participation().forwards_passthrough()).then(|| {
+            (
+                Arc::clone(&self.subscribed_topic_ids),
+                Arc::clone(&self.publisher_topics),
+            )
+        });
+        self.plumtree
+            .set_refused_topic_filter(Some(Arc::new(move |topic| {
+                let accepts = |t: &TopicId| {
+                    leaf.as_ref().is_some_and(|(subscribed, published)| {
+                        leaf_accepts_topic(subscribed, published, t)
+                    })
+                };
+                refused_topic(
+                    topic,
+                    &dm_bus,
+                    relay_fanout.skip_legacy_dm_bus(),
+                    leaf.is_some()
+                        .then_some(&accepts as &dyn Fn(&TopicId) -> bool),
+                )
             })));
     }
 
@@ -2305,6 +2633,8 @@ impl PubSubManager {
             plumtree,
             transport,
             egress_config: GossipConfig::default(),
+            active_egress_config: std::sync::RwLock::new(None),
+            auto_promoted_budget: AtomicBool::new(false),
             effective_byte_policy_raw: AtomicU8::new(LeafBytePolicy::ObserveOnly as u8),
             egress_meter: Mutex::new(EgressMeter::default()),
             eager_ceiling_initialized: tokio::sync::OnceCell::new(),
@@ -2315,6 +2645,7 @@ impl PubSubManager {
             revocation_set: Arc::new(std::sync::OnceLock::new()),
             stats: Arc::new(PubSubStats::default()),
             inbound_by_topic: InboundByTopicStats::default(),
+            inbound_hop_local_control: HopLocalControlStats::default(),
             local_topics: Arc::new(RwLock::new(HashMap::new())),
             topic_deliveries: Arc::new(Mutex::new(HashMap::new())),
             topic_producers: Arc::new(Mutex::new(HashMap::new())),
@@ -2330,6 +2661,10 @@ impl PubSubManager {
             participation_reason: std::sync::RwLock::new("default_leaf".to_string()),
             auto_promote_public: AtomicBool::new(false),
             auto_promoted: AtomicBool::new(false),
+            auto_promote_blocked_reason: std::sync::RwLock::new(None),
+            site_promoter_elected: AtomicBool::new(false),
+            #[cfg(test)]
+            reject_runtime_leaf_egress: AtomicBool::new(false),
             passthrough_refresh_runs: AtomicU64::new(0),
             topic_id_by_name: Arc::new(std::sync::RwLock::new(HashMap::new())),
             group_rosters: RwLock::new(HashMap::new()),
@@ -2356,7 +2691,6 @@ impl PubSubManager {
             register_after_roster_read_pause: std::sync::Mutex::new(None),
             subscribed_topic_ids,
             relay_fanout,
-            skip_legacy_dm_bus: AtomicBool::new(false),
             unsubscribed_refused_frames: AtomicU64::new(0),
             unsubscribed_refused_bytes: AtomicU64::new(0),
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
@@ -2415,6 +2749,12 @@ impl PubSubManager {
                 "saorsa-gossip rejected the normalized Leaf egress budget".to_string(),
             ));
         }
+        *self
+            .active_egress_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = accepted;
+        self.auto_promoted_budget.store(false, Ordering::Release);
+        self.set_auto_promote_blocked_reason(None);
         let eff = effective_byte_policy(accepted);
         self.effective_byte_policy_raw
             .store(eff as u8, Ordering::Release);
@@ -2446,8 +2786,12 @@ impl PubSubManager {
     pub(crate) fn sample_egress(&self) {
         let now = Instant::now();
         let outbound_by_topic = self.plumtree.outbound_by_topic_stats();
+        let (soft, hard, burst) = self.live_egress_limits();
         let mut config = self.egress_config.clone();
         config.participation = self.participation();
+        config.leaf_egress_soft_bytes_per_sec = soft;
+        config.leaf_egress_hard_bytes_per_sec = hard;
+        config.leaf_egress_burst_bytes = burst;
         self.egress_meter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2491,14 +2835,11 @@ impl PubSubManager {
     /// on Full nodes and with a zero hard budget, where no budget applies).
     pub fn egress_budget_warning(&self) -> Option<super::EgressBudgetWarning> {
         let names = self.topic_names_by_id();
+        let (_, hard, _) = self.live_egress_limits();
         self.egress_meter
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .warning(
-                self.egress_config.leaf_egress_hard_bytes_per_sec,
-                self.effective_byte_policy().as_str(),
-                &names,
-            )
+            .warning(hard, self.effective_byte_policy().as_str(), &names)
     }
 
     /// Named subscription/outbound diagnostics. Names use stored IDs, including
@@ -2552,6 +2893,7 @@ impl PubSubManager {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let (soft, hard, burst) = self.live_egress_limits();
         let meter = self
             .egress_meter
             .lock()
@@ -2561,11 +2903,12 @@ impl PubSubManager {
             "outbound_by_topic_named": rows,
             "egress_budget": {
                 "leaf_max_eager_degree": self.egress_config.leaf_max_eager_degree,
-                "leaf_egress_soft_bytes_per_sec": self.egress_config.leaf_egress_soft_bytes_per_sec,
-                "leaf_egress_hard_bytes_per_sec": self.egress_config.leaf_egress_hard_bytes_per_sec,
-                "leaf_egress_burst_bytes": self.egress_config.leaf_egress_burst_bytes,
+                "leaf_egress_soft_bytes_per_sec": soft,
+                "leaf_egress_hard_bytes_per_sec": hard,
+                "leaf_egress_burst_bytes": burst,
                 "max_serialized_frame_bytes": MAX_LEAF_GOSSIP_FRAME_BYTES,
                 "applies_to_leaf": !self.participation().forwards_passthrough(),
+                "auto_promoted_budget": self.auto_promoted_budget.load(Ordering::Relaxed),
                 "sustained_cap_status": "experimental: published sg ceiling API; sustained-cap and field acceptance pending",
                 "byte_policy": self.effective_byte_policy().as_str(),
                 "byte_policy_requested": self.egress_config.byte_policy.as_str(),
@@ -2620,6 +2963,7 @@ impl PubSubManager {
             "topics": self.relay_fanout.registered_topics(),
             "forward_msgs": self.relay_fanout.forward_msgs(),
             "unsigned_inner_v1_dropped": self.relay_fanout.unsigned_inner_v1_dropped(),
+            "legacy_dm_bus_dropped": self.relay_fanout.legacy_dm_bus_dropped(),
             "lazy_msgs": stages.validator.lazy_forward,
             "withheld_eager_peers": stages.lazy_ihave_withheld_peers,
             "lazy_msgs_by_topic": lazy_by_topic,
@@ -2719,6 +3063,12 @@ impl PubSubManager {
             relay_bytes_semantics: RELAY_BYTES_SEMANTICS,
             auto_promote_public: self.auto_promote_public.load(Ordering::Relaxed),
             auto_promoted: self.auto_promoted.load(Ordering::Relaxed),
+            auto_promote_blocked_reason: self
+                .auto_promote_blocked_reason
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
+            site_promoter_elected: self.site_promoter_elected.load(Ordering::Relaxed),
         }
     }
 
@@ -2790,7 +3140,7 @@ impl PubSubManager {
         self.register_dynamic_topic_priority(&decoded.topic, topic_id);
         self.initialize_topic_peers(topic_id).await;
 
-        self.publish_plumtree_and_pump(topic_id, encoded)
+        self.publish_plumtree_and_pump(topic_id, encoded, None)
             .await
             .map(|_| ())
             .map_err(|e| NetworkError::ConnectionFailed(format!("carrier inject failed: {e}")))
@@ -2905,6 +3255,19 @@ impl PubSubManager {
     #[must_use]
     pub fn inbound_by_topic_snapshot(&self) -> InboundByTopicSnapshot {
         self.inbound_by_topic.snapshot()
+    }
+
+    /// Snapshot of inbound SG hop-local control frames/bytes.
+    #[must_use]
+    pub fn inbound_hop_local_control_snapshot(&self) -> HopLocalControlSnapshot {
+        self.inbound_hop_local_control.snapshot()
+    }
+
+    /// Snapshot of SG Wave 2 counters (unsigned control batches, PRUNE,
+    /// GRAFT, IDONTWANT, v3 content-bound).
+    #[must_use]
+    pub fn wave2_stats(&self) -> saorsa_gossip_pubsub::Wave2StatsSnapshot {
+        self.plumtree.wave2_stats()
     }
 
     /// Attach a contact store for trust-based message filtering.
@@ -3499,9 +3862,35 @@ impl PubSubManager {
             SignedVersion::V2,
             Some(upload_class),
             already_paced,
+            None,
         )
         .await
         .map(|_| ())
+    }
+
+    /// Publish to `topic` through the standard classed V2 pipeline and
+    /// concurrently send the same signed frame directly to `target` within
+    /// `deadline`.
+    pub(crate) async fn publish_with_target(
+        &self,
+        topic: String,
+        payload: Bytes,
+        target: PeerId,
+        deadline: Duration,
+    ) -> NetworkResult<TargetedPublishOutcome> {
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let outcome = self
+            .publish_topic_id_with_fanout_and_envelope_classed(
+                topic,
+                topic_id,
+                payload,
+                SignedVersion::V2,
+                None,
+                false,
+                Some((target, deadline)),
+            )
+            .await?;
+        Ok(outcome.target.unwrap_or(TargetedPublishOutcome::Failed))
     }
 
     async fn publish_topic_id_with_fanout_and_envelope(
@@ -3512,11 +3901,12 @@ impl PubSubManager {
         version: SignedVersion,
     ) -> NetworkResult<PublishFanoutOutcome> {
         self.publish_topic_id_with_fanout_and_envelope_classed(
-            topic, topic_id, payload, version, None, false,
+            topic, topic_id, payload, version, None, false, None,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn publish_topic_id_with_fanout_and_envelope_classed(
         &self,
         topic: String,
@@ -3525,12 +3915,14 @@ impl PubSubManager {
         version: SignedVersion,
         upload_class_override: Option<crate::network::upload_cap::UploadClass>,
         already_paced: bool,
+        target: Option<(PeerId, Duration)>,
     ) -> NetworkResult<PublishFanoutOutcome> {
         if is_local_topic(&topic) {
             self.publish_local(topic, payload).await?;
             return Ok(PublishFanoutOutcome {
                 fan_out: 0,
                 envelope: None,
+                target: target.map(|_| TargetedPublishOutcome::Failed),
                 #[cfg(test)]
                 observed_counts: None,
             });
@@ -3589,8 +3981,11 @@ impl PubSubManager {
         self.register_group_topic(&topic, topic_id).await;
         self.initialize_topic_peers(topic_id).await;
 
-        match self.publish_plumtree_and_pump(topic_id, encoded).await {
-            Ok(counts) => {
+        match self
+            .publish_plumtree_and_pump(topic_id, encoded, target)
+            .await
+        {
+            Ok((counts, target_outcome)) => {
                 self.stats.publish_total.fetch_add(1, Ordering::Relaxed);
                 crate::gossip::per_kind::per_kind_counters().record_published(MessageKind::Eager);
                 let attempted = counts.map(|c| c.attempted).unwrap_or(0);
@@ -3600,6 +3995,7 @@ impl PubSubManager {
                 Ok(PublishFanoutOutcome {
                     fan_out,
                     envelope: envelope_bytes,
+                    target: target_outcome,
                     #[cfg(test)]
                     observed_counts: counts,
                 })
@@ -3680,8 +4076,26 @@ impl PubSubManager {
             .filter(|header| !header.hop_local_control);
         if let Some(header) = ordinary_frame {
             self.inbound_by_topic.record(header, data.len() as u64);
+        } else if inspected.is_some() {
+            self.inbound_hop_local_control.record(data.len() as u64);
         }
         if self.refuse_leaf_unsubscribed_passthrough(ordinary_frame, &data) {
+            // sg refuses the same topic and sends the rate-limited PRUNE that
+            // stops the sender's EAGER push (#2487). A topic in the publisher
+            // window is not refused in sg, so it must not reach sg here.
+            if ordinary_frame.is_some_and(|header| {
+                header.kind == MessageKind::Eager
+                    && !self
+                        .publisher_topics
+                        .allows_iwant(&header.topic, Instant::now())
+            }) {
+                if let Err(e) = self.dispatch_inbound(peer, session, data).await {
+                    tracing::debug!(
+                        "refused EAGER dispatch from {}: {e}",
+                        crate::logging::LogPeerId::from(peer)
+                    );
+                }
+            }
             return;
         }
         // #674 C2/C3: first sight of a topic id on the inbound path
@@ -3826,11 +4240,29 @@ impl PubSubManager {
         &self,
         topic_id: TopicId,
         encoded: Bytes,
-    ) -> Result<Option<saorsa_gossip_pubsub::FanoutCounts>, anyhow::Error> {
+        target: Option<(PeerId, Duration)>,
+    ) -> Result<
+        (
+            Option<saorsa_gossip_pubsub::FanoutCounts>,
+            Option<TargetedPublishOutcome>,
+        ),
+        anyhow::Error,
+    > {
         let mut drain = self.producer_drain(topic_id, None);
         #[cfg(test)]
         Self::wait_test_pause(&self.before_admission_pause).await;
-        let result = self.plumtree.publish_with_fanout(topic_id, encoded).await;
+        let result = match target {
+            Some((peer, deadline)) => self
+                .plumtree
+                .publish_local_with_target(topic_id, encoded, peer, deadline)
+                .await
+                .map(|targeted| (Some(targeted.fanout), Some(targeted.target))),
+            None => self
+                .plumtree
+                .publish_with_fanout(topic_id, encoded)
+                .await
+                .map(|counts| (counts, None)),
+        };
         #[cfg(test)]
         Self::wait_test_pause(&self.after_publish_pause).await;
         #[cfg(test)]
@@ -4159,11 +4591,26 @@ impl PubSubManager {
     }
 
     pub(crate) fn set_skip_legacy_dm_bus(&self, skip: bool) {
-        self.skip_legacy_dm_bus.store(skip, Ordering::Release);
+        self.relay_fanout.set_skip_legacy_dm_bus(skip);
     }
 
     pub(crate) fn skip_legacy_dm_bus(&self) -> bool {
-        self.skip_legacy_dm_bus.load(Ordering::Acquire)
+        self.relay_fanout.skip_legacy_dm_bus()
+    }
+
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn refused_topic_stats(&self) -> RefusedTopicStats {
+        let wave2 = self.plumtree.wave2_stats();
+        RefusedTopicStats {
+            prune_sent: wave2.refused_topic_prune_sent,
+            dropped: wave2.refused_topic_dropped,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wire_prune_received_for_test(&self) -> u64 {
+        self.plumtree.wave2_stats().wire_prune_received
     }
 
     #[cfg(test)]
@@ -4276,14 +4723,17 @@ impl PubSubManager {
         if !self.group_topic_by_id.read().await.contains_key(&topic_id) {
             return;
         }
+        let cap = self.group_preferred_eager_cap();
         let connected = self.transport.connected_peer_ids().await;
         let roster = self.preferred_roster_peers(topic_id, &connected).await;
-        let mut preferred = Vec::with_capacity(8);
+        let mut preferred = Vec::with_capacity(cap);
         if let Some(bootstrap) = bootstrap.filter(|peer| connected.contains(peer)) {
-            preferred.push(bootstrap);
+            if preferred.len() < cap {
+                preferred.push(bootstrap);
+            }
         }
         for peer in roster {
-            if preferred.len() == 8 {
+            if preferred.len() >= cap {
                 break;
             }
             if !preferred.contains(&peer) {
@@ -4513,24 +4963,26 @@ async fn decode_for_delivery(
 /// applications pass to `PubSubManager::publish` / `subscribe`, before
 /// `TopicId::from_entity` hashes it). x0x's production topic set mixes
 /// two naming conventions:
-///   - **Slash-separated** (path style): `x0x/dm/v1/bus`, `x0x/release`,
-///     `x0x/caps/v1`. Used for DM bus, release manifests, capability
-///     adverts.
+///   - **Slash-separated** (path style): `x0x/dm/v1/inbox/<hash>`,
+///     `x0x/release`, `x0x/caps/v1`. Used for DM inboxes, release
+///     manifests, capability adverts.
 ///   - **Dot-separated**: `x0x.identity.shard.v2.<u16>`, `x0x.discovery.groups`,
 ///     etc. Used for identity/machine/user anti-entropy + discovery
 ///     shards.
 ///
 /// Both shapes are listed below so the classifier matches what x0x
 /// actually publishes. A previous version of this classifier had only
-/// the dot-style prefixes, which caused DM bus and release manifests to
+/// the dot-style prefixes, which caused DM inboxes and release manifests to
 /// silently fall through to Normal in production (reviewer P1.2,
 /// 2026-05-12).
 const CRITICAL_TOPIC_PREFIXES: &[&str] = &[
-    "x0x/dm/v1/", // DM bus + DM inbox (slash style — x0x/dm/v1/bus, x0x/dm/v1/inbox/...)
-    "x0x.dm.",    // Reserved for any future dot-style DM topics
+    // Only the per-recipient inbox. The legacy bus `x0x/dm/v1/bus` is a
+    // whole-mesh broadcast and stays Normal, so it can be shed (#2487).
+    "x0x/dm/v1/inbox/",
+    "x0x.dm.",                  // Reserved for any future dot-style DM topics
     "x0x.identity.announce.v2", // Identity announce — control-plane
-    "x0x.test.discover.v1", // Test orchestrator discover (X0X-0076 harness)
-    "x0x.test.control.v1", // Test orchestrator control commands
+    "x0x.test.discover.v1",     // Test orchestrator discover (X0X-0076 harness)
+    "x0x.test.control.v1",      // Test orchestrator control commands
     // ADR 0030 strict-send capability refresh. These share the `x0x/caps/v1`
     // prefix with the Bulk steady advert topic, so they rely on Critical being
     // matched first: a strict send has a three-second convergence window and
@@ -4609,11 +5061,7 @@ fn register_x0x_topic_priorities(
 ) {
     use saorsa_gossip_types::TopicId;
 
-    // Critical — DM bus + control plane + test orchestrator
-    registry.register(
-        TopicId::from_entity("x0x/dm/v1/bus".as_bytes()),
-        TopicPriority::Critical,
-    );
+    // Critical — control plane + test orchestrator
     registry.register(
         TopicId::from_entity("x0x.identity.announce.v2".as_bytes()),
         TopicPriority::Critical,
@@ -4650,7 +5098,7 @@ fn register_x0x_topic_priorities(
     // Per-recipient DM inbox topics (`x0x/dm/v1/inbox/<hash>`) are
     // dynamic — they're registered through `register_dynamic_topic_priority`
     // when the runtime subscribes to its own inbox. The prefix
-    // `x0x/dm/v1/` in CRITICAL_TOPIC_PREFIXES catches them.
+    // `x0x/dm/v1/inbox/` in CRITICAL_TOPIC_PREFIXES catches them.
 
     // Bulk — fleet-wide anti-entropy + manifests + capability adverts
     registry.register(
@@ -5234,24 +5682,35 @@ mod tests {
     }
 
     #[test]
-    fn classify_x0x_topic_routes_dm_bus_to_critical() {
-        // Why: x0x's DM bus is the canonical Critical class — never drop
-        // on admission load. The production topic uses slash-style
-        // naming (`x0x/dm/v1/bus`), and a previous classifier with only
-        // `x0x.dm.` dot-style prefix silently routed DM to Normal in
-        // production (reviewer P1.2, 2026-05-12).
+    fn classify_x0x_topic_routes_legacy_dm_bus_to_normal() {
+        // #2487: the legacy bus is a whole-mesh broadcast that carried
+        // leaf-filter push floods. Normal lets admission and ShedNormal
+        // shed it; the per-recipient inbox carries the DM.
         assert_eq!(
-            classify_x0x_topic("x0x/dm/v1/bus"),
-            TopicPriority::Critical,
-            "DM_BUS_TOPIC string from src/dm_inbox.rs must classify as Critical"
+            classify_x0x_topic(crate::dm_inbox::DM_BUS_TOPIC),
+            TopicPriority::Normal
+        );
+        assert_eq!(classify_x0x_topic("x0x/dm/v1/other"), TopicPriority::Normal);
+    }
+
+    #[test]
+    fn register_x0x_topic_priorities_does_not_seed_the_legacy_dm_bus_critical() {
+        let registry = saorsa_gossip_pubsub::admission::TopicPriorityRegistry::default();
+        register_x0x_topic_priorities(&registry);
+        assert_eq!(
+            registry.priority_for(&TopicId::from_entity(
+                crate::dm_inbox::DM_BUS_TOPIC.as_bytes()
+            )),
+            TopicPriority::Normal
+        );
+        assert_eq!(
+            registry.priority_for(&TopicId::from_entity(b"x0x.identity.announce.v2")),
+            TopicPriority::Critical
         );
     }
 
     #[test]
     fn classify_x0x_topic_routes_dm_inbox_hash_to_critical() {
-        // Why: per-recipient DM inbox topics use the slash-prefix
-        // `x0x/dm/v1/inbox/<hash>`. The classifier prefix `x0x/dm/v1/`
-        // catches both the bus and per-recipient inbox topics.
         assert_eq!(
             classify_x0x_topic("x0x/dm/v1/inbox/abc123"),
             TopicPriority::Critical
@@ -6329,7 +6788,7 @@ mod tests {
     #[tokio::test]
     async fn slice1_named_meters_repair_and_thresholds_do_not_shed() {
         let manager = slice1_manager(2, false).await;
-        let name = "x0x/dm/v1/bus";
+        let name = "x0x/dm/v1/inbox/slice1-named-meters";
         let topic = TopicId::from_entity(name.as_bytes());
         let mut sub = manager.subscribe(name.into()).await;
         let cached_before = eager_outbound_attempt_msgs(&manager);
@@ -6363,7 +6822,7 @@ mod tests {
         assert_eq!(before["subscribed_topics"][0]["name"], name);
         assert_eq!(
             before["subscribed_topics"][0]["topic_id_hex8"],
-            "a746d680e31732d1"
+            topic.to_string()
         );
         assert_eq!(before["outbound_by_topic_named"][0]["name"], name);
         assert_eq!(
@@ -6583,9 +7042,9 @@ mod tests {
     #[tokio::test]
     async fn slice1_pinned_sg_concurrent_publishers_after_maintenance_timers() {
         let manager = slice1_manager(2, false).await;
-        // The measured DM bus is Critical and queues concurrent sends. Normal
+        // A DM inbox is Critical and queues concurrent sends. Normal
         // topics intentionally shed when their single sg send slot is occupied.
-        let name = "x0x/dm/v1/bus";
+        let name = "x0x/dm/v1/inbox/slice1-concurrent";
         let topic = TopicId::from_entity(name.as_bytes());
         let mut sub = manager.subscribe(name.into()).await;
         // Exercise two actual maintenance periods (including startup jitter).
@@ -7602,7 +8061,15 @@ mod tests {
             .await;
         let connected = manager.transport.connected_peer_ids().await;
         let chosen = manager.preferred_roster_peers(topic, &connected).await;
-        assert_eq!(chosen.len(), 8);
+        assert_eq!(chosen.len(), FULL_EAGER_DEGREE_CEILING);
+        let eager_count = connected
+            .iter()
+            .filter(|peer| role_for(&manager, topic, *peer.as_bytes()) == "eager")
+            .count();
+        assert!(
+            eager_count <= FULL_EAGER_DEGREE_CEILING,
+            "group KV topic eager count ({eager_count}) must not exceed FULL_EAGER_DEGREE_CEILING"
+        );
         let mut reversed = first;
         reversed.reverse();
         manager
@@ -7625,7 +8092,7 @@ mod tests {
             .replace_group_rosters(vec![(group_id, String::new(), updated)])
             .await;
         let refreshed = manager.preferred_roster_peers(topic, &connected).await;
-        assert_eq!(refreshed.len(), 8);
+        assert_eq!(refreshed.len(), FULL_EAGER_DEGREE_CEILING);
         assert!(!refreshed.contains(&chosen[0]));
         assert!(
             refreshed
@@ -7742,18 +8209,30 @@ mod tests {
             .replace_group_rosters(vec![(group_id, String::new(), members)])
             .await;
         let _sub = manager.subscribe(name.clone()).await;
+        let connected = manager.transport.connected_peer_ids().await;
+        let top_roster = manager.preferred_roster_peers(topic, &connected).await;
+        assert_eq!(top_roster.len(), 2);
+        let kept_roster = *top_roster[0].as_bytes();
         let before = manager.stage_stats().message_kinds;
         for _ in 0..2 {
             manager.refresh_topic_peers().await;
-            for id in 8..=11 {
-                assert_eq!(role_for(&manager, topic, [id; 32]), "eager");
+            for id in [[8; 32], kept_roster] {
+                assert_eq!(role_for(&manager, topic, id), "eager");
             }
+            let eager_count = connected
+                .iter()
+                .filter(|peer| role_for(&manager, topic, *peer.as_bytes()) == "eager")
+                .count();
+            assert!(
+                eager_count <= 2,
+                "leaf group topic eager count ({eager_count}) must not exceed leaf ceiling 2"
+            );
             manager
                 .publish(name.clone(), Bytes::from_static(b"leaf-group-write"))
                 .await
                 .expect("group publish");
-            for id in 8..=11 {
-                assert_eq!(role_for(&manager, topic, [id; 32]), "eager");
+            for id in [[8; 32], kept_roster] {
+                assert_eq!(role_for(&manager, topic, id), "eager");
             }
             let after = manager.stage_stats().message_kinds;
             assert_eq!(
@@ -7765,33 +8244,117 @@ mod tests {
                 "refresh/publish regrafted eager peers"
             );
         }
-        let _frame = await_frame_to(&manager, [9; 32], MessageKind::Eager).await;
+        let _frame = await_frame_to(&manager, kept_roster, MessageKind::Eager).await;
 
-        // Negative control: the former singular bootstrap wrapper collapses
-        // the four-peer preferred ceiling to two, then re-grafting the roster
-        // visibly churns the tree. The zero-delta assertions above would
-        // reject that order if restored to refresh or publish.
-        let connected = manager.transport.connected_peer_ids().await;
+        // Negative control: the former singular bootstrap wrapper collapses the
+        // preference to one peer and promoting a non-eager peer displaces the
+        // roster selection; restoring the capped two-peer set regrafts it.
         let before_old_order = manager.stage_stats().message_kinds;
         manager
             .plumtree
-            .set_topic_peers_with_preferred_eager(topic, connected, Some(PeerId::new([8; 32])))
+            .set_topic_peers_with_preferred_eager(topic, connected, Some(PeerId::new([1; 32])))
             .await;
         let after_singular = manager.stage_stats().message_kinds;
         assert!(after_singular.prune > before_old_order.prune);
         manager
             .plumtree
-            .set_topic_preferred_eager_set(
-                topic,
-                &[
-                    PeerId::new([8; 32]),
-                    PeerId::new([9; 32]),
-                    PeerId::new([10; 32]),
-                    PeerId::new([11; 32]),
-                ],
-            )
+            .set_topic_preferred_eager_set(topic, &[PeerId::new([8; 32]), PeerId::new(kept_roster)])
             .await;
         assert!(manager.stage_stats().message_kinds.graft > after_singular.graft);
+    }
+
+    #[tokio::test]
+    async fn group_kv_topic_preferred_eager_capped_at_full_and_leaf_ceilings() {
+        let group_id = "f1".repeat(32);
+        let store_hex = "e2".repeat(32);
+        let kv_data = format!("x0x/group/{group_id}/kv/{store_hex}");
+        let kv_sync = format!("{kv_data}/state-sync");
+        let kv_data_id = TopicId::from_entity(kv_data.as_bytes());
+        let kv_sync_id = TopicId::from_entity(kv_sync.as_bytes());
+
+        // 1. Full node with 10 authorized connected roster members: capped at FULL_EAGER_DEGREE_CEILING (3).
+        let full = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "full_cap_test",
+        )
+        .expect("full manager");
+        *full.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: Vec::new(),
+            sends: Vec::new(),
+        });
+        let full_id = group_identity_for_test(&full);
+        let members: Vec<AgentId> = (20..30).map(|n| AgentId([n; 32])).collect();
+        let mut full_plane: Vec<[u8; 32]> = Vec::with_capacity(10);
+        for n in 20..30 {
+            authorize_group_peer_for_test(
+                &full_id.bindings,
+                AgentId([n; 32]),
+                MachineId([n + 40; 32]),
+            )
+            .await;
+            full_plane.push([n + 40; 32]);
+        }
+        set_plane(&full, full_plane.clone());
+        let _full_data_sub = full.subscribe(kv_data.clone()).await;
+        let _full_sync_sub = full.subscribe(kv_sync.clone()).await;
+        full.replace_group_rosters(vec![(group_id.clone(), String::new(), members.clone())])
+            .await;
+        let connected = full.transport.connected_peer_ids().await;
+        for (name, topic) in [(&kv_data, kv_data_id), (&kv_sync, kv_sync_id)] {
+            let preferred = full.preferred_roster_peers(topic, &connected).await;
+            assert_eq!(
+                preferred.len(),
+                FULL_EAGER_DEGREE_CEILING,
+                "{name} preferred roster peers must be capped at FULL_EAGER_DEGREE_CEILING"
+            );
+            let eager_count = full_plane
+                .iter()
+                .filter(|peer| role_for(&full, topic, **peer) == "eager")
+                .count();
+            assert!(
+                eager_count <= FULL_EAGER_DEGREE_CEILING,
+                "{name} eager count ({eager_count}) must be <= {FULL_EAGER_DEGREE_CEILING}"
+            );
+        }
+
+        // 2. Leaf node (leaf_max_eager_degree = 2) with 10 roster members + bootstrap: capped at 2.
+        let leaf = slice1_manager(2, false).await;
+        let leaf_id = group_identity_for_test(&leaf);
+        for n in 20..30 {
+            authorize_group_peer_for_test(
+                &leaf_id.bindings,
+                AgentId([n; 32]),
+                MachineId([n + 40; 32]),
+            )
+            .await;
+        }
+        let mut leaf_plane = vec![[8; 32]];
+        leaf_plane.extend(full_plane);
+        set_plane(&leaf, leaf_plane.clone());
+        let _leaf_data_sub = leaf.subscribe(kv_data.clone()).await;
+        let _leaf_sync_sub = leaf.subscribe(kv_sync.clone()).await;
+        leaf.replace_group_rosters(vec![(group_id, String::new(), members)])
+            .await;
+        let connected = leaf.transport.connected_peer_ids().await;
+        for (name, topic) in [(&kv_data, kv_data_id), (&kv_sync, kv_sync_id)] {
+            let preferred = leaf.preferred_roster_peers(topic, &connected).await;
+            assert_eq!(
+                preferred.len(),
+                2,
+                "{name} preferred roster peers on leaf must be capped at leaf ceiling 2"
+            );
+            let eager_count = leaf_plane
+                .iter()
+                .filter(|peer| role_for(&leaf, topic, **peer) == "eager")
+                .count();
+            assert!(
+                eager_count <= 2,
+                "{name} eager count on leaf ({eager_count}) must be <= 2"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9328,6 +9891,7 @@ mod tests {
             .publish_plumtree_and_pump(
                 TopicId::from_entity(b"chat"),
                 encode_v1("chat", &Bytes::from("hello")).expect("unsigned fixture"),
+                None,
             )
             .await
             .expect("injected publish");
@@ -9619,6 +10183,30 @@ mod tests {
             snap.relay_bytes_semantics, RELAY_BYTES_SEMANTICS,
             "relay_bytes means non-subscribed forward"
         );
+    }
+
+    #[test]
+    fn refused_topic_covers_skipped_bus_and_leaf_unsubscribed_only() {
+        let bus = TopicId::from_entity(crate::dm_inbox::DM_BUS_TOPIC.as_bytes());
+        let mine = TopicId::from_entity(b"x0x/caps/v1");
+        let other = TopicId::from_entity(b"x0x.groups.public.v1");
+        let published = TopicId::from_entity(b"x0x/dm/v1/inbox/peer");
+        let subscribed = std::sync::RwLock::new(HashSet::from([mine, bus]));
+        let publisher = super::super::participation::PublisherTopics::default();
+        publisher.record(published, Instant::now());
+        let accepts = |t: &TopicId| leaf_accepts_topic(&subscribed, &publisher, t);
+        let leaf: Option<&dyn Fn(&TopicId) -> bool> = Some(&accepts);
+
+        assert!(!refused_topic(&bus, &bus, false, None));
+        assert!(!refused_topic(&other, &bus, false, None));
+        assert!(refused_topic(&bus, &bus, true, None));
+        assert!(!refused_topic(&other, &bus, true, None));
+
+        assert!(!refused_topic(&mine, &bus, true, leaf));
+        assert!(!refused_topic(&bus, &bus, false, leaf));
+        assert!(refused_topic(&bus, &bus, true, leaf));
+        assert!(refused_topic(&other, &bus, false, leaf));
+        assert!(!refused_topic(&published, &bus, false, leaf));
     }
 
     #[tokio::test]
@@ -9992,6 +10580,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hop_local_control_batch_counts_outside_inbound_by_topic() {
+        // #2487: Wave 2 unsigned control batches are hop-local, so
+        // inbound_by_topic skips them; their own counter must move.
+        #[derive(serde::Serialize)]
+        enum MirrorHopControlOp {
+            IHave {
+                topic: TopicId,
+                msg_ids: Vec<[u8; 32]>,
+            },
+        }
+        #[derive(serde::Serialize)]
+        struct MirrorUnsignedControlBatch {
+            ops: Vec<MirrorHopControlOp>,
+        }
+
+        let manager = PubSubManager::new(test_node().await, test_support::signing_context())
+            .expect("manager");
+        assert_eq!(
+            manager.inbound_hop_local_control_snapshot(),
+            HopLocalControlSnapshot::default()
+        );
+
+        let mut wire = Vec::from(crate::network::upload_cap::SG_CONTROL_BATCH_MARKER);
+        wire.extend_from_slice(
+            &postcard::to_stdvec(&MirrorUnsignedControlBatch {
+                ops: vec![MirrorHopControlOp::IHave {
+                    topic: TopicId::from_entity(b"x0x.wave2.counter"),
+                    msg_ids: vec![[0xCD; 32]],
+                }],
+            })
+            .expect("batch encodes"),
+        );
+        let frame = Bytes::from(wire);
+        let frame_len = frame.len() as u64;
+        assert!(
+            saorsa_gossip_pubsub::inspect_message_header(&frame)
+                .expect("control batch must be inspectable")
+                .hop_local_control
+        );
+
+        manager
+            .handle_incoming(PeerId::new([7; 32]), None, frame)
+            .await;
+
+        assert_eq!(
+            manager.inbound_hop_local_control_snapshot(),
+            HopLocalControlSnapshot {
+                frames: 1,
+                bytes: frame_len,
+            }
+        );
+        let by_topic = serde_json::to_value(manager.inbound_by_topic_snapshot()).unwrap();
+        assert_eq!(
+            by_topic,
+            serde_json::json!({}),
+            "inbound_by_topic unchanged"
+        );
+        let wave2 = serde_json::to_value(manager.wave2_stats()).unwrap();
+        for field in [
+            "unsigned_control_batches_sent",
+            "unsigned_control_batches_received",
+            "unsigned_control_bytes_sent",
+            "unsigned_control_bytes_received",
+            "v3_egress_skipped_legacy",
+        ] {
+            assert!(wave2[field].is_u64(), "wave2.{field} is u64: {wave2}");
+        }
+    }
+
+    #[tokio::test]
     async fn inbound_by_topic_counts_only_the_published_classes() {
         // Why (#674): /diagnostics/gossip could not attribute inbound cost
         // to a topic, so verify cost had to be inferred from cache eviction
@@ -10163,7 +10821,7 @@ mod tests {
             // The same bytes `publish` hands to PlumTree, including the pump
             // that moves the local delivery onto the fan-out queue.
             manager
-                .publish_plumtree_and_pump(topic_id, envelope.clone())
+                .publish_plumtree_and_pump(topic_id, envelope.clone(), None)
                 .await
                 .expect(attempt);
         }
@@ -13220,6 +13878,15 @@ mod auto_promote_tests {
         );
         assert_eq!(status.cap_bytes_per_sec, 375_000);
         assert!(manager.network.upload_cap().is_enabled());
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        let after_demote = manager.network.upload_cap_status();
+        assert!(after_demote.enabled);
+        assert_eq!(after_demote.cap_bytes_per_sec, 375_000);
     }
 
     #[tokio::test]
@@ -13387,7 +14054,7 @@ mod auto_promote_tests {
             .expect("configure");
 
         let mut tracker = crate::gossip::PublicAutoPromoteTracker::new(true, true);
-        for _ in 0..4 {
+        for _ in 0..(crate::gossip::participation::AUTO_PROMOTE_POSITIVE_THRESHOLD + 2) {
             assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
         }
         for transition in [
@@ -13406,6 +14073,10 @@ mod auto_promote_tests {
         assert!(!manager.participation_snapshot().auto_promoted);
         assert_eq!(manager.participation_snapshot().reason, "seed");
         assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(budget["applies_to_leaf"], false);
+        assert_eq!(budget["auto_promoted_budget"], false);
+        assert_eq!(budget["byte_policy"], "observe_only");
         assert!(!leaf_refuses_unsubscribed_passthrough(
             manager.participation(),
             false,
@@ -13414,6 +14085,504 @@ mod auto_promote_tests {
         let status = manager.network.upload_cap_status();
         assert!(!status.enabled);
         assert_eq!(status.max_upload_mbps, None);
+    }
+
+    #[test]
+    fn auto_promoted_egress_plan_applies_s2_rules() {
+        let default_leaf = GossipConfig::default();
+        let plan = auto_promoted_egress_plan(&default_leaf);
+        assert_eq!(
+            plan.config.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            plan.config.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(plan.config.burst_bytes >= MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+        assert!(plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+
+        // Unmetered Leaf (hard == 0, even with shed_normal and small burst) gets 256/512 KiB/s.
+        let unmetered = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 0,
+            leaf_egress_hard_bytes_per_sec: 0,
+            leaf_egress_burst_bytes: 1,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&unmetered);
+        assert_eq!(
+            plan.config.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            plan.config.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(plan.config.burst_bytes, MAX_LEAF_GOSSIP_FRAME_BYTES as u64);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+
+        // Explicit shed_normal below 256/512 KiB/s keeps operator budget and flags below_floor.
+        let mac_profile = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 128 * 1024,
+            leaf_egress_hard_bytes_per_sec: 256 * 1024,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&mac_profile);
+        assert_eq!(plan.config.soft_bytes_per_second, 128 * 1024);
+        assert_eq!(plan.config.hard_bytes_per_second, 256 * 1024);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(!plan.auto_promoted_budget);
+        assert!(plan.below_promoted_floor);
+
+        // Explicit shed_normal at or above 256/512 KiB/s keeps operator budget with no warning.
+        let high_explicit = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 512 * 1024,
+            leaf_egress_hard_bytes_per_sec: 1024 * 1024,
+            ..GossipConfig::default()
+        };
+        let plan = auto_promoted_egress_plan(&high_explicit);
+        assert_eq!(plan.config.soft_bytes_per_second, 512 * 1024);
+        assert_eq!(plan.config.hard_bytes_per_second, 1024 * 1024);
+        assert_eq!(plan.config.policy, BytePolicy::ShedNormal);
+        assert!(!plan.auto_promoted_budget);
+        assert!(!plan.below_promoted_floor);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_installs_and_restores_256_512_shed_normal_budget() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+
+        let before = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(before["byte_policy"], "observe_only");
+        assert_eq!(before["byte_policy_requested"], "observe_only");
+        assert_eq!(before["auto_promoted_budget"], false);
+        assert_eq!(
+            before["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            before["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["byte_policy"], "shed_normal");
+        assert_eq!(promoted["byte_policy_requested"], "observe_only");
+        assert_eq!(promoted["auto_promoted_budget"], true);
+        assert_eq!(
+            promoted["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active promoted egress config");
+        assert_eq!(
+            active.soft_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            active.hard_bytes_per_second,
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert_eq!(active.policy, BytePolicy::ShedNormal);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+        let quota = manager
+            .network
+            .relay_service_quota()
+            .await
+            .expect("relay quota");
+        assert_eq!(quota.max_global_bytes_per_sec, 250_000);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["byte_policy"], "observe_only");
+        assert_eq!(demoted["byte_policy_requested"], "observe_only");
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(
+            demoted["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            demoted["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        let restored = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("restored baseline egress config");
+        assert_eq!(
+            restored.soft_bytes_per_second,
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            restored.hard_bytes_per_second,
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        assert_eq!(restored.policy, BytePolicy::ObserveOnly);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_keeps_explicit_shed_normal_budget() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_soft_bytes_per_sec: 128 * 1024,
+                leaf_egress_hard_bytes_per_sec: 256 * 1024,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure explicit shed_normal");
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["byte_policy"], "shed_normal");
+        assert_eq!(promoted["byte_policy_requested"], "shed_normal");
+        assert_eq!(promoted["auto_promoted_budget"], false);
+        assert_eq!(promoted["leaf_egress_soft_bytes_per_sec"], 128 * 1024);
+        assert_eq!(promoted["leaf_egress_hard_bytes_per_sec"], 256 * 1024);
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active explicit egress config");
+        assert_eq!(active.soft_bytes_per_second, 128 * 1024);
+        assert_eq!(active.hard_bytes_per_second, 256 * 1024);
+        assert_eq!(active.policy, BytePolicy::ShedNormal);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(demoted["leaf_egress_soft_bytes_per_sec"], 128 * 1024);
+        assert_eq!(demoted["leaf_egress_hard_bytes_per_sec"], 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_installs_budget_when_baseline_hard_is_zero_and_restores_on_demote() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ObserveOnly,
+                leaf_egress_soft_bytes_per_sec: 0,
+                leaf_egress_hard_bytes_per_sec: 0,
+                leaf_egress_burst_bytes: 1,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure unmetered leaf");
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted["auto_promoted_budget"], true);
+        assert_eq!(
+            promoted["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["auto_promoted_budget"], false);
+        assert_eq!(demoted["leaf_egress_soft_bytes_per_sec"], 0);
+        assert_eq!(demoted["leaf_egress_hard_bytes_per_sec"], 0);
+    }
+
+    #[tokio::test]
+    async fn auto_promoted_sample_egress_uses_live_budget_without_false_exceed() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ObserveOnly,
+                leaf_egress_soft_bytes_per_sec: 1,
+                leaf_egress_hard_bytes_per_sec: 2,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure tiny observe-only leaf");
+
+        let peer = PeerId::new([0x44; 32]);
+        *manager.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: vec![peer],
+            sends: Vec::new(),
+        });
+        let topic = "x0x.autopromote.live.meter.v1";
+        let _sub = manager.subscribe(topic.to_string()).await;
+        manager
+            .set_topic_peers_for_test(TopicId::from_entity(topic.as_bytes()), vec![peer])
+            .await;
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        manager
+            .publish(
+                topic.to_string(),
+                Bytes::from_static(b"promoted-meter-check"),
+            )
+            .await
+            .expect("publish");
+        manager.sample_egress();
+        let promoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert!(
+            promoted["subscribed_outbound_bytes_per_sec_60s"]
+                .as_f64()
+                .unwrap_or(0.0)
+                > 2.0,
+            "outbound rate must exceed baseline 2 B/s"
+        );
+        assert_eq!(promoted["egress_budget_soft_exceeded"], 0);
+        assert_eq!(promoted["egress_budget_hard_exceeded"], 0);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        manager.sample_egress();
+        let demoted = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(demoted["egress_budget_soft_exceeded"], 1);
+        assert_eq!(demoted["egress_budget_hard_exceeded"], 1);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_fails_closed_when_egress_budget_rejected_and_retries() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+        manager
+            .reject_runtime_leaf_egress
+            .store(true, Ordering::Relaxed);
+
+        let mut tracker = crate::gossip::PublicAutoPromoteTracker::new(true, false);
+        for _ in 0..(crate::gossip::participation::AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+            assert_eq!(tracker.tick(true), AutoPromoteTransition::None);
+        }
+        let transition = tracker.tick(true);
+        assert_eq!(transition, AutoPromoteTransition::Promote);
+
+        let applied = manager
+            .apply_auto_promote_transition(transition, true, None, None)
+            .await;
+        assert!(!applied);
+        tracker.revert_promote();
+        assert!(!tracker.is_promoted());
+
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Leaf);
+        assert_eq!(snap.reason, "default_leaf");
+        assert!(!snap.auto_promoted);
+        assert!(snap
+            .auto_promote_blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("leaf_egress_rejected")));
+        assert!(!relay_serving(&manager).await);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(budget["auto_promoted_budget"], false);
+        assert_eq!(budget["byte_policy"], "observe_only");
+        assert_eq!(
+            budget["leaf_egress_soft_bytes_per_sec"],
+            default_cfg.leaf_egress_soft_bytes_per_sec
+        );
+        assert_eq!(
+            budget["leaf_egress_hard_bytes_per_sec"],
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+
+        // Once the rejection clears, a subsequent positive tick retries and promotes.
+        manager
+            .reject_runtime_leaf_egress
+            .store(false, Ordering::Relaxed);
+        let retry = tracker.tick(true);
+        assert_eq!(retry, AutoPromoteTransition::Promote);
+        assert!(
+            manager
+                .apply_auto_promote_transition(retry, true, None, None)
+                .await
+        );
+        assert!(tracker.is_promoted());
+        let promoted_snap = manager.participation_snapshot();
+        assert_eq!(promoted_snap.mode, ParticipationMode::Leaf);
+        assert_eq!(promoted_snap.reason, "auto_promoted_relay");
+        assert!(promoted_snap.auto_promoted);
+        assert_eq!(promoted_snap.auto_promote_blocked_reason, None);
+        assert!(relay_serving(&manager).await);
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ShedNormal);
+        let promoted_budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted_budget["auto_promoted_budget"], true);
+        assert_eq!(promoted_budget["byte_policy"], "shed_normal");
+        assert_eq!(
+            promoted_budget["leaf_egress_soft_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_SOFT_BYTES_PER_SEC
+        );
+        assert_eq!(
+            promoted_budget["leaf_egress_hard_bytes_per_sec"],
+            AUTO_PROMOTED_EGRESS_HARD_BYTES_PER_SEC
+        );
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_fails_closed_when_explicit_shed_normal_budget_rejected() {
+        let leaf_cap =
+            crate::network::upload_cap::resolve_max_upload_mbps(None, ParticipationMode::Leaf);
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(leaf_cap).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager.egress_config = GossipConfig {
+            byte_policy: LeafBytePolicy::ShedNormal,
+            leaf_egress_soft_bytes_per_sec: 128 * 1024,
+            leaf_egress_hard_bytes_per_sec: 256 * 1024,
+            ..GossipConfig::default()
+        };
+        manager
+            .reject_runtime_leaf_egress
+            .store(true, Ordering::Relaxed);
+
+        assert!(
+            !manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let snap = manager.participation_snapshot();
+        assert_eq!(snap.mode, ParticipationMode::Leaf);
+        assert_eq!(snap.reason, "default_leaf");
+        assert!(!snap.auto_promoted);
+        assert!(snap
+            .auto_promote_blocked_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("leaf_egress_rejected")));
+        assert!(!relay_serving(&manager).await);
+        assert!(manager.network.upload_cap_status().enabled);
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
+
+        manager
+            .reject_runtime_leaf_egress
+            .store(false, Ordering::Relaxed);
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted_snap = manager.participation_snapshot();
+        assert!(promoted_snap.auto_promoted);
+        assert_eq!(promoted_snap.reason, "auto_promoted_relay");
+        assert_eq!(promoted_snap.auto_promote_blocked_reason, None);
+        assert!(relay_serving(&manager).await);
+        let promoted_budget = manager.egress_diagnostics()["egress_budget"].clone();
+        assert_eq!(promoted_budget["auto_promoted_budget"], false);
+        assert_eq!(promoted_budget["byte_policy"], "shed_normal");
+        assert_eq!(
+            promoted_budget["leaf_egress_soft_bytes_per_sec"],
+            128 * 1024
+        );
+        assert_eq!(
+            promoted_budget["leaf_egress_hard_bytes_per_sec"],
+            256 * 1024
+        );
+        assert_eq!(
+            manager.network.upload_cap_status().cap_bytes_per_sec,
+            375_000
+        );
     }
 
     #[tokio::test]
@@ -13762,5 +14931,229 @@ mod auto_promote_tests {
             .inject_carrier_payload(&leaf_topic_id(&ltp_topic), Bytes::from(ltp_payload))
             .await
             .expect("verbatim lightpush injects");
+    }
+}
+
+#[cfg(test)]
+mod publish_with_target_tests {
+    use super::*;
+    use crate::network::upload_cap::UploadClass;
+    use crate::network::NetworkConfig;
+
+    async fn loopback_node() -> Arc<NetworkNode> {
+        Arc::new(
+            NetworkNode::new(
+                NetworkConfig {
+                    bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                    bootstrap_nodes: Vec::new(),
+                    mdns_enabled: false,
+                    port_mapping_enabled: false,
+                    ..NetworkConfig::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .expect("loopback node"),
+        )
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_keeps_envelope_priority_class_and_stats() {
+        let node = loopback_node().await;
+        let ctx = test_support::signing_context();
+        let manager = PubSubManager::new(node, Arc::clone(&ctx)).expect("manager");
+        assert_eq!(manager.participation(), ParticipationMode::Leaf);
+
+        let topic = crate::REVOCATION_TOPIC.to_string();
+        let topic_id = TopicId::from_entity(topic.as_bytes());
+        let payload = Bytes::from(
+            crate::revocation::encode_empty_set_statement().expect("empty-set statement"),
+        );
+
+        let mut sub = manager.subscribe(topic.clone()).await;
+
+        let stats_before = manager.stats();
+        let publish_env = manager
+            .publish_and_get_envelope(topic.clone(), payload.clone())
+            .await
+            .expect("ordinary publish")
+            .expect("non-local envelope");
+        let _ordinary_rx = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("ordinary local delivery")
+            .expect("sub open");
+
+        let pause_entered = Arc::new(tokio::sync::Barrier::new(2));
+        let pause_release = Arc::new(tokio::sync::Barrier::new(2));
+        *manager.after_producer_pause.lock().expect("pause lock") =
+            Some((Arc::clone(&pause_entered), Arc::clone(&pause_release)));
+
+        let target_peer = PeerId::new([0xAA; 32]);
+        let manager_task = {
+            let topic = topic.clone();
+            let payload = payload.clone();
+            async {
+                manager
+                    .publish_with_target(topic, payload, target_peer, Duration::from_secs(4))
+                    .await
+            }
+        };
+        let observer = async {
+            tokio::time::timeout(Duration::from_secs(2), pause_entered.wait())
+                .await
+                .expect("producer_drain must run on publish_with_target");
+            pause_release.wait().await;
+        };
+        let (outcome, ()) = tokio::join!(manager_task, observer);
+        *manager.after_producer_pause.lock().expect("pause lock") = None;
+
+        let outcome = outcome.expect("targeted publish");
+        assert_ne!(
+            outcome,
+            TargetedPublishOutcome::Sent,
+            "unconnected peer cannot report Sent"
+        );
+
+        let targeted_rx = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("targeted local delivery")
+            .expect("sub open");
+        let targeted_env = targeted_rx
+            .raw_envelope
+            .expect("targeted publish must carry V2 envelope");
+
+        let decoded_pub = decode_v2(&publish_env).expect("decode publish envelope");
+        let decoded_tgt = decode_v2(&targeted_env).expect("decode targeted envelope");
+        assert!(decoded_pub.verified && decoded_tgt.verified);
+        assert_eq!(decoded_tgt.topic, decoded_pub.topic);
+        assert_eq!(decoded_tgt.sender, decoded_pub.sender);
+        assert_eq!(decoded_tgt.sender_public_key, decoded_pub.sender_public_key);
+        assert_eq!(decoded_tgt.payload, decoded_pub.payload);
+        assert_eq!(targeted_env[0], 0x02, "inner V2 format preserved");
+
+        assert_eq!(
+            manager.topic_priority_for(&topic_id),
+            TopicPriority::Critical
+        );
+        let env_hash = *blake3::hash(targeted_env.as_ref()).as_bytes();
+        assert_eq!(
+            manager
+                .network
+                .upload_cap()
+                .lookup_local_publish_class(&env_hash),
+            Some(UploadClass::NeverWait),
+            "targeted revocation publish must record NeverWait keyed by blake3(encoded)"
+        );
+        assert!(
+            manager
+                .publisher_topics
+                .allows_iwant(&topic_id, Instant::now()),
+            "Leaf publisher_topics must be recorded so later IWANTs pass"
+        );
+        assert!(
+            manager.relay_fanout.registered_topics() > 0,
+            "initialize_topic_peers must register topic with relay_fanout"
+        );
+        assert_eq!(
+            manager.stats().publish_total,
+            stats_before.publish_total + 2,
+            "publish_total must count targeted publish identically to publish()"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_skips_legacy_target_under_publish_v3() {
+        let node = loopback_node().await;
+        let ctx = test_support::signing_context();
+        let manager = PubSubManager::new(node, ctx).expect("manager");
+        manager
+            .plumtree
+            .set_content_bound_msg_id_policy(SgContentBoundMsgIdPolicy::PublishV3);
+
+        let legacy_peer = PeerId::new([0xBB; 32]);
+        let before = manager.plumtree.wave2_stats().v3_egress_skipped_legacy;
+        let outcome = manager
+            .publish_with_target(
+                crate::REVOCATION_V2_TOPIC.to_string(),
+                Bytes::from_static(b"v2-payload"),
+                legacy_peer,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("publish_with_target");
+        assert_eq!(
+            outcome,
+            TargetedPublishOutcome::Failed,
+            "legacy peer without CAP_CONTENT_BOUND_MSG_ID must fail v3 targeted egress"
+        );
+        let after = manager.plumtree.wave2_stats().v3_egress_skipped_legacy;
+        assert!(
+            after > before,
+            "v3_egress_skipped_legacy must increment: before={before}, after={after}"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_with_target_reaches_connected_loopback_peer_and_returns_sent() {
+        let node_a = loopback_node().await;
+        let node_b = loopback_node().await;
+        let mut addr_b = node_b.bound_addr().await.expect("node_b bound");
+        if addr_b.ip().is_unspecified() {
+            addr_b.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        }
+        let peer_b = PeerId::new(node_b.peer_id().0);
+
+        let runtime_a = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_a),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime a");
+        let runtime_b = crate::gossip::GossipRuntime::new(
+            GossipConfig::default(),
+            Arc::clone(&node_b),
+            test_support::signing_context(),
+        )
+        .await
+        .expect("runtime b");
+        runtime_a.start().await.expect("start a");
+        runtime_b.start().await.expect("start b");
+
+        let mut sub_b = runtime_b
+            .pubsub()
+            .subscribe(crate::REVOCATION_TOPIC.to_string())
+            .await;
+
+        node_a.connect_addr(addr_b).await.expect("loopback connect");
+        // Outlive saorsa-gossip 0.7.10's 1 Hz connected_peers_snapshot refresh.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        let statement = Bytes::from(
+            crate::revocation::encode_empty_set_statement().expect("empty-set statement"),
+        );
+        let outcome = runtime_a
+            .pubsub()
+            .publish_with_target(
+                crate::REVOCATION_TOPIC.to_string(),
+                statement.clone(),
+                peer_b,
+                Duration::from_secs(4),
+            )
+            .await
+            .expect("publish_with_target");
+        assert_eq!(
+            outcome,
+            TargetedPublishOutcome::Sent,
+            "settled connected peer must return Sent"
+        );
+
+        let delivered = tokio::time::timeout(Duration::from_secs(4), sub_b.recv())
+            .await
+            .expect("peer B must receive targeted revocation frame")
+            .expect("sub B open");
+        assert_eq!(delivered.payload, statement);
+        assert!(delivered.verified);
     }
 }

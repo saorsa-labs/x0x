@@ -930,3 +930,405 @@ async fn issue1350_store_refuses_a_grant_that_starts_far_in_the_future() {
         .expect("accepted when it is due");
     assert_eq!(store.grants(GrantRole::Issued).len(), 2);
 }
+
+#[tokio::test]
+async fn issue2470_unaccepted_received_grant_does_not_raise_standing_or_dm_allowance() {
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
+    let stranger = AgentKeypair::generate().expect("stranger");
+    let stranger_cert =
+        crate::identity::AgentCertificate::issue(&foreign_owner, &stranger).expect("cert");
+
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let foreign_grant = ShareGrant::sign(
+        &foreign_owner,
+        [0x71; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        NOW - 10,
+        NOW + 3_600,
+    )
+    .expect("sign foreign grant");
+    store
+        .accept(foreign_grant, NOW)
+        .await
+        .expect("store received grant");
+    assert_eq!(store.grants(GrantRole::Received).len(), 1);
+    assert!(
+        store.candidates_for_local_agent(NOW).is_empty(),
+        "received grant must create zero inbound DM allowance"
+    );
+    let revoked = RevocationSet::new();
+    assert!(
+        !store.evidence_related(stranger.agent_id(), Some(&stranger_cert), &revoked, NOW),
+        "unaccepted foreign received grant must not raise evidence/attribution standing"
+    );
+}
+
+#[tokio::test]
+async fn issue2470_stranger_share_grant_rate_cap_and_per_owner_received_cap() {
+    let now = unix_now_secs();
+    let local_owner = UserKeypair::generate().expect("local owner");
+    let foreign_owner = UserKeypair::generate().expect("foreign owner");
+    let local_agent = AgentKeypair::generate().expect("local agent").agent_id();
+    let stranger = AgentKeypair::generate().expect("stranger");
+    let store = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+
+    // Stranger typed-DM rate cap (burst 4): first 4 succeed, 5th is rate-limited.
+    let mut accepted = 0usize;
+    let mut rate_limited = 0usize;
+    for i in 0..6u8 {
+        let mut grant_id = [0x80; 32];
+        grant_id[0] = i;
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            grant_id,
+            Grantee::Agent(local_agent),
+            vec![stranger.agent_id()],
+            vec![ShareCap::Dm],
+            now - 5,
+            now + 3_600,
+        )
+        .expect("sign");
+        let typed = DmTypedPayload {
+            sender: stranger.agent_id(),
+            machine_id: MachineId([0xCC; 32]),
+            payload: g.to_dm_payload().expect("encode"),
+            verified: true,
+            trust_decision: Some(crate::trust::TrustDecision::Unknown),
+            received_at_unix_ms: now * 1000,
+            request_id: [i; 16],
+            completion: None,
+        };
+        match handle_share_grant_dm(Some(&store), typed).await {
+            Ok(_) => accepted += 1,
+            Err(reason) if reason.contains("rate limit") => rate_limited += 1,
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(accepted, 4);
+    assert_eq!(rate_limited, 2);
+
+    // Per-foreign-owner received cap (32) inside MAX_STORED_GRANTS.
+    let store2 = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+        let mut grant_id = [0u8; 32];
+        grant_id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        let g = ShareGrant::sign(
+            &foreign_owner,
+            grant_id,
+            Grantee::Agent(local_agent),
+            vec![stranger.agent_id()],
+            vec![ShareCap::Dm],
+            now - 5,
+            now + 3_600,
+        )
+        .expect("sign");
+        store2.accept(g, now).await.expect("accept within cap");
+    }
+    let overflow = ShareGrant::sign(
+        &foreign_owner,
+        [0xFF; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("overflow");
+    assert!(
+        store2.accept(overflow, now).await.is_err(),
+        "33rd received grant from same foreign owner must be rejected"
+    );
+
+    // Stranger class cap (256) inside MAX_STORED_GRANTS (1024): 8 stranger
+    // owners x 32 grants fills the stranger budget, a 9th stranger owner is
+    // rejected, and an accepted/trusted grantor still fits in the reserved slots.
+    let store3 = ShareGrantStore::in_memory(local_agent, Some(local_owner.user_id()));
+    let owners_needed = MAX_STRANGER_RECEIVED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    for owner_idx in 0..owners_needed {
+        let owner = UserKeypair::generate().expect("stranger owner");
+        for i in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut grant_id = [0u8; 32];
+            grant_id[..4].copy_from_slice(&(owner_idx as u32).to_be_bytes());
+            grant_id[4..8].copy_from_slice(&(i as u32).to_be_bytes());
+            let g = ShareGrant::sign(
+                &owner,
+                grant_id,
+                Grantee::Agent(local_agent),
+                vec![stranger.agent_id()],
+                vec![ShareCap::Dm],
+                now - 5,
+                now + 3_600,
+            )
+            .expect("sign");
+            store3
+                .accept_reporting_with_class(g, now, true)
+                .await
+                .expect("accept within stranger class cap");
+        }
+    }
+    let extra_stranger_owner = UserKeypair::generate().expect("extra stranger owner");
+    let extra_stranger_grant = ShareGrant::sign(
+        &extra_stranger_owner,
+        [0xFE; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    assert!(
+        store3
+            .accept_reporting_with_class(extra_stranger_grant, now, true)
+            .await
+            .is_err(),
+        "stranger received grants must stop at MAX_STRANGER_RECEIVED_GRANTS"
+    );
+    let trusted_owner = UserKeypair::generate().expect("trusted owner");
+    let trusted_grant = ShareGrant::sign(
+        &trusted_owner,
+        [0xFD; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger.agent_id()],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    store3
+        .accept_reporting_with_class(trusted_grant, now, false)
+        .await
+        .expect("trusted grantor must still fit after stranger class cap is full");
+}
+
+fn discovered_with_cert(
+    agent: &AgentKeypair,
+    cert: crate::identity::AgentCertificate,
+    now_secs: u64,
+) -> crate::DiscoveredAgent {
+    crate::DiscoveredAgent {
+        agent_id: agent.agent_id(),
+        machine_id: crate::identity::MachineId([0x44; 32]),
+        user_id: cert.user_id().ok(),
+        addresses: Vec::new(),
+        announced_at: now_secs,
+        last_seen: now_secs,
+        machine_public_key: Vec::new(),
+        agent_public_key: agent.public_key().0.to_vec(),
+        nat_type: None,
+        can_receive_direct: None,
+        is_relay: None,
+        is_coordinator: None,
+        reachable_via: Vec::new(),
+        relay_candidates: Vec::new(),
+        cert_not_after: cert.not_after(),
+        cert_digest: None,
+        agent_certificate: Some(cert),
+        self_name: None,
+    }
+}
+
+#[tokio::test]
+async fn issue2470_stranger_received_cap_survives_restart_and_excludes_trusted_grantors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SHARE_GRANT_STORE_FILE);
+    let local_agent = agent(1);
+    let now = unix_now_secs();
+    let stranger_agent = AgentKeypair::generate().expect("stranger agent").agent_id();
+    let trusted_kp = AgentKeypair::generate().expect("trusted agent");
+    let trusted_agent = trusted_kp.agent_id();
+
+    let store = ShareGrantStore::load(path.clone(), local_agent, None).await;
+    let owners_needed = MAX_STRANGER_RECEIVED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    for owner_idx in 0..owners_needed {
+        let stranger_owner = UserKeypair::generate().expect("stranger owner");
+        for slot in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[0] = owner_idx as u8 + 1;
+            id[1] = slot as u8 + 1;
+            let g = ShareGrant::sign(
+                &stranger_owner,
+                id,
+                Grantee::Agent(local_agent),
+                vec![stranger_agent],
+                vec![ShareCap::Dm],
+                now - 5,
+                now + 3_600,
+            )
+            .expect("sign");
+            store
+                .accept_reporting_with_class(g, now, true)
+                .await
+                .expect("accept within stranger cap");
+        }
+    }
+    let trusted_owner = UserKeypair::generate().expect("trusted owner");
+    let trusted_grant_1 = ShareGrant::sign(
+        &trusted_owner,
+        [0xE1; 32],
+        Grantee::Agent(local_agent),
+        vec![trusted_agent],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    store
+        .accept_reporting_with_class(trusted_grant_1, now, false)
+        .await
+        .expect("trusted grant stored");
+
+    let reloaded = ShareGrantStore::load(path, local_agent, None).await;
+    let mut contacts = crate::contacts::ContactStore::new(dir.path().join("contacts.json"));
+    contacts.set_trust(&trusted_agent, crate::contacts::TrustLevel::Trusted);
+    let trusted_cert =
+        crate::identity::AgentCertificate::issue(&trusted_owner, &trusted_kp).expect("cert");
+    let mut discovery_cache = std::collections::HashMap::new();
+    discovery_cache.insert(
+        trusted_agent,
+        discovered_with_cert(&trusted_kp, trusted_cert, now),
+    );
+    let revocations = crate::revocation::RevocationSet::new();
+    reloaded.reclassify_stranger_received(&contacts, &discovery_cache, &revocations, now);
+
+    let extra_stranger_owner = UserKeypair::generate().expect("extra stranger");
+    let extra_stranger_grant = ShareGrant::sign(
+        &extra_stranger_owner,
+        [0xE2; 32],
+        Grantee::Agent(local_agent),
+        vec![stranger_agent],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    assert!(
+        reloaded
+            .accept_reporting_with_class(extra_stranger_grant, now, true)
+            .await
+            .is_err(),
+        "stranger received grant cap must remain enforced after restart"
+    );
+
+    let trusted_grant_2 = ShareGrant::sign(
+        &trusted_owner,
+        [0xE3; 32],
+        Grantee::Agent(local_agent),
+        vec![trusted_agent],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    reloaded
+        .accept_reporting_with_class(trusted_grant_2, now, false)
+        .await
+        .expect("trusted grantor remains outside stranger cap after restart");
+}
+
+#[tokio::test]
+async fn issue2470_stranger_grant_naming_trusted_agent_stays_capped_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join(SHARE_GRANT_STORE_FILE);
+    let local_agent = agent(1);
+    let now = unix_now_secs();
+    let trusted_kp = AgentKeypair::generate().expect("trusted agent");
+    let trusted_agent = trusted_kp.agent_id();
+    let trusted_owner = UserKeypair::generate().expect("trusted owner");
+
+    let store = ShareGrantStore::load(path.clone(), local_agent, None).await;
+    let owners_needed = MAX_STRANGER_RECEIVED_GRANTS / MAX_RECEIVED_GRANTS_PER_OWNER;
+    for owner_idx in 0..owners_needed {
+        let stranger_owner = UserKeypair::generate().expect("stranger owner");
+        for slot in 0..MAX_RECEIVED_GRANTS_PER_OWNER {
+            let mut id = [0u8; 32];
+            id[0] = owner_idx as u8 + 10;
+            id[1] = slot as u8 + 1;
+            let g = ShareGrant::sign(
+                &stranger_owner,
+                id,
+                Grantee::Agent(local_agent),
+                vec![trusted_agent],
+                vec![ShareCap::Dm],
+                now - 5,
+                now + 3_600,
+            )
+            .expect("sign");
+            store
+                .accept_reporting_with_class(g, now, true)
+                .await
+                .expect("accept spoofed-agents stranger grant within cap");
+        }
+    }
+
+    let reloaded = ShareGrantStore::load(path, local_agent, None).await;
+    let mut contacts = crate::contacts::ContactStore::new(dir.path().join("contacts.json"));
+    contacts.set_trust(&trusted_agent, crate::contacts::TrustLevel::Trusted);
+    let trusted_cert =
+        crate::identity::AgentCertificate::issue(&trusted_owner, &trusted_kp).expect("cert");
+    let mut discovery_cache = std::collections::HashMap::new();
+    discovery_cache.insert(
+        trusted_agent,
+        discovered_with_cert(&trusted_kp, trusted_cert, now),
+    );
+    let revocations = crate::revocation::RevocationSet::new();
+    reloaded.reclassify_stranger_received(&contacts, &discovery_cache, &revocations, now);
+
+    let extra_stranger_owner = UserKeypair::generate().expect("extra stranger");
+    let extra_stranger_grant = ShareGrant::sign(
+        &extra_stranger_owner,
+        [0xF9; 32],
+        Grantee::Agent(local_agent),
+        vec![trusted_agent],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    assert!(
+        reloaded
+            .accept_reporting_with_class(extra_stranger_grant, now, true)
+            .await
+            .is_err(),
+        "stranger grants naming a Trusted contact's AgentId must stay inside the 256 cap after restart"
+    );
+
+    let mut revoked_set = crate::revocation::RevocationSet::new();
+    let rev_rec = crate::revocation::RevocationRecord::sign(
+        crate::revocation::RevokedSubject::Agent(trusted_agent),
+        trusted_kp.public_key(),
+        trusted_kp.secret_key(),
+        now,
+        None,
+    )
+    .expect("sign revocation");
+    revoked_set
+        .verify_and_insert(rev_rec, None)
+        .expect("insert revocation");
+    let trusted_grant = ShareGrant::sign(
+        &trusted_owner,
+        [0xFA; 32],
+        Grantee::Agent(local_agent),
+        vec![trusted_agent],
+        vec![ShareCap::Dm],
+        now - 5,
+        now + 3_600,
+    )
+    .expect("sign");
+    reloaded
+        .accept_reporting_with_class(trusted_grant, now, false)
+        .await
+        .expect("trusted grant stored");
+    reloaded.reclassify_stranger_received(&contacts, &discovery_cache, &revoked_set, now);
+    assert!(
+        reloaded
+            .read_state()
+            .stranger_received_ids
+            .contains(&[0xFA; 32]),
+        "revoked Trusted contact certificate must not exempt grant from stranger class"
+    );
+}

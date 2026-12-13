@@ -93,6 +93,7 @@ pub mod key_move;
 
 pub mod names;
 
+pub mod dm_requests;
 /// ADR-0041 Tier-1 cross-machine owner-state sync (owner-signed versioned
 /// records over `SyncV1` streams between the owner's enrolled machines).
 pub mod owner_sync;
@@ -463,6 +464,47 @@ impl RawQuicTransport<'_> {
 #[derive(Debug, Clone, Copy)]
 struct ColdWait(std::time::Duration);
 
+/// #2454: who reports the outcome of a send to its outbound history row.
+#[derive(Debug, Clone, Copy)]
+enum OutboundHistoryOutcome {
+    /// The send funnel, from the send result.
+    Mirror,
+    /// The queued-send outbox, when the obligation ends.
+    Outbox,
+}
+
+/// #2454: the history delivery state a finished send reports. `proven` is
+/// whether the receipt ledger (or loopback) proves delivery: a send that
+/// returned without that proof, or a timeout (the `504`), leaves delivery
+/// unknown, and a late ACK can still prove it.
+fn sent_delivery_state<T>(
+    result: &Result<T, dm::DmError>,
+    proven: bool,
+) -> history::DmDeliveryState {
+    match result {
+        Ok(_) if proven => history::DmDeliveryState::Delivered,
+        Ok(_) | Err(dm::DmError::Timeout { .. }) => history::DmDeliveryState::AckUnknown,
+        Err(_) => history::DmDeliveryState::Failed,
+    }
+}
+
+/// #2454: reports a direct send's outcome to its row (only that row) when
+/// dropped. A send future dropped mid-flight reports `ack_unknown`, so its
+/// row is never left `pending`.
+struct OutboundDmMirror<'a> {
+    history: &'a history::HistoryHandle,
+    request_id: [u8; 16],
+    msg_id: [u8; 32],
+    state: history::DmDeliveryState,
+}
+
+impl Drop for OutboundDmMirror<'_> {
+    fn drop(&mut self) {
+        self.history
+            .mirror_dm_delivery(self.request_id, Some(self.msg_id), self.state);
+    }
+}
+
 /// Public sends keep the existing path. Removal sends use one deadline.
 #[derive(Debug, Clone, Copy)]
 enum ColdResolution {
@@ -639,6 +681,30 @@ static PINNED_STANDIN_STRICT: std::sync::LazyLock<
 > = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
+static INBOX_STANDIN: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<identity::AgentId>>,
+> = std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+type InboxStandinEgress = (
+    identity::AgentId,
+    identity::AgentId,
+    identity::MachineId,
+    Vec<u8>,
+);
+
+#[cfg(test)]
+static INBOX_STANDIN_EGRESS: std::sync::LazyLock<std::sync::Mutex<Vec<InboxStandinEgress>>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(test)]
+fn inbox_standin_enabled(agent: &identity::AgentId) -> bool {
+    INBOX_STANDIN
+        .lock()
+        .is_ok_and(|agents| agents.contains(agent))
+}
+
+#[cfg(test)]
 fn pinned_standin_is_strict(agent: &identity::AgentId) -> bool {
     PINNED_STANDIN_STRICT
         .lock()
@@ -791,6 +857,15 @@ pub struct Agent {
     contact_store: std::sync::Arc<tokio::sync::RwLock<contacts::ContactStore>>,
     /// Direct messaging infrastructure for point-to-point communication.
     direct_messaging: std::sync::Arc<direct::DirectMessaging>,
+    /// Local SQLite requests queue for verified non-trusted DMs.
+    dm_requests:
+        std::sync::Arc<std::sync::RwLock<Option<std::sync::Arc<dm_requests::DmRequestsStore>>>>,
+    /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
+    /// gossip DM inbox and raw-QUIC direct listener.
+    stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
+    /// Optional daemon-level strict decoder for server-owned internal plumbing frames.
+    plumbing_validator:
+        std::sync::Arc<std::sync::RwLock<Option<dm_inbox::InternalPlumbingValidator>>>,
     /// Ensures network event reconciliation listener is spawned once.
     network_event_listener_started: std::sync::atomic::AtomicBool,
     active_reconnects: ReconnectTracker,
@@ -892,6 +967,9 @@ pub struct Agent {
     /// and never await while holding it — write lock is taken only when
     /// applying a new revocation (rare) and when persisting to disk.
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
+    revocation_snapshot_gate: std::sync::Arc<std::sync::Mutex<RevocationSnapshotGate>>,
+    revocation_snapshot_wake: std::sync::Arc<tokio::sync::Notify>,
+    revocation_snapshot_worker_started: std::sync::atomic::AtomicBool,
     /// ADR 0110 §1: the S4 intake queue. Every route that inserts a
     /// verified revocation feeds it after `verify_and_insert` returns
     /// `Ok(true)`, and the startup load feeds it every loaded record.
@@ -5381,36 +5459,29 @@ struct AnnouncementAssistSnapshot {
 }
 
 impl AnnouncementAssistSnapshot {
-    fn from_node_status(status: &ant_quic::NodeStatus) -> Self {
-        // #398 announcement honesty: relay/coordinator capability is only
-        // advertised when OTHER nodes could plausibly reach us to use it.
-        // `relay_service_enabled` merely says the local MASQUE server /
-        // coordination logic is running — only Full-mode daemons (or an
-        // explicit `relay_service_enabled = true`) do —
-        // so gating on it alone made every NATed desktop advertise
-        // is_coordinator=true / is_relay=true, and coordinator/relay
-        // selection then picked nodes that cannot serve third parties.
-        //
-        // A node is plausibly publicly reachable when either:
-        // (a) inbound direct reachability was PEER-VERIFIED at global scope
-        //     (`direct_reachability_scope == Some(Global)` — an OBSERVED
-        //     reflexive address alone is NOT proof; it sets
-        //     has_global_address, which we deliberately do not trust), or
-        // (b) a router port mapping is active (UPnP/IGD listener-bound
-        //     external address), or
-        // (c) the operator explicitly opted in via X0X_RELAY_OPT_IN=1 /
-        //     --relay (the escape hatch for nodes that know better than we
-        //     do, e.g. a manually port-forwarded box).
-        let plausibly_public = status
-            .direct_reachability_scope
-            .is_some_and(|scope| matches!(scope, ant_quic::ReachabilityScope::Global))
-            || status.port_mapping_active
-            || relay_opt_in_explicit();
+    fn from_node_status(
+        status: &ant_quic::NodeStatus,
+        participation_mode: gossip::ParticipationMode,
+        auto_promoted: bool,
+        explicit_opt_in: bool,
+    ) -> Self {
+        // `port_mapping_active` and `has_global_address` are excluded: UPnP/PCP
+        // mappings succeed behind CGNAT and reflexive addresses do not prove
+        // inbound reachability. Coordinator duty also requires Full mode,
+        // auto-promotion, or explicit operator opt-in so ordinary Leaf nodes
+        // do not advertise coordinator capability.
+        let plausibly_public = network::is_plausibly_public(status, explicit_opt_in);
+        let coordinator_role_eligible =
+            matches!(participation_mode, gossip::ParticipationMode::Full)
+                || auto_promoted
+                || explicit_opt_in;
         Self {
             nat_type: Some(status.nat_type.to_string()),
             can_receive_direct: Some(status.can_receive_direct),
             relay_capable: Some(status.relay_service_enabled && plausibly_public),
-            coordinator_capable: Some(status.coordinator_service_enabled && plausibly_public),
+            coordinator_capable: Some(
+                status.coordinator_service_enabled && plausibly_public && coordinator_role_eligible,
+            ),
             relay_active: Some(status.is_relaying),
             coordinator_active: Some(status.is_coordinating),
         }
@@ -6866,6 +6937,754 @@ impl MoveActivationGate {
     }
 }
 
+const REVOCATION_SNAPSHOT_QUEUE_CAP: usize = 256;
+const REVOCATION_SNAPSHOT_ADMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const REVOCATION_SNAPSHOT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+const REVOCATION_SNAPSHOT_BOOT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+const REVOCATION_SNAPSHOT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(600);
+const REVOCATION_SNAPSHOT_LRU_CAP: usize = 4_096;
+const REVOCATION_SNAPSHOT_BUCKET_BURST: u32 = 2;
+const REVOCATION_SNAPSHOT_BUCKET_REFILL: std::time::Duration = std::time::Duration::from_secs(60);
+const REVOCATION_SNAPSHOT_MAX_BATCHES: usize = 4;
+const REVOCATION_SNAPSHOT_BATCH_PACING: std::time::Duration = std::time::Duration::from_millis(250);
+const REVOCATION_SNAPSHOT_BATCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+const REVOCATION_SNAPSHOT_ROUND_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
+const REVOCATION_SNAPSHOT_PLANE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+const REVOCATION_SNAPSHOT_FAULT_RECHECK: std::time::Duration = std::time::Duration::from_secs(5);
+const REVOCATION_SNAPSHOT_CARRIERS: [&str; 3] =
+    [REVOCATION_V2_TOPIC, REVOCATION_V3_TOPIC, REVOCATION_TOPIC];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotTrigger {
+    New,
+    Reconnect,
+    GenerationBypass,
+}
+
+impl SnapshotTrigger {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Reconnect => "reconnect",
+            Self::GenerationBypass => "generation_bypass",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotEnqueueOutcome {
+    Enqueued { dropped_oldest: Option<[u8; 32]> },
+    AlreadyQueued,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct QueuedSnapshotPeer {
+    machine_id: [u8; 32],
+    enqueued_at: std::time::Instant,
+    admitted_at: Option<std::time::Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SnapshotCooldownEntry {
+    last_sent_at: std::time::Instant,
+    last_sent_generation: u64,
+    lru_seq: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotRoundPlan {
+    target: [u8; 32],
+    trigger: SnapshotTrigger,
+    cohort: Vec<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotPollOutcome {
+    Publish(SnapshotRoundPlan),
+    BootGrace {
+        next_wake: std::time::Instant,
+    },
+    SkippedUploadFault {
+        target: [u8; 32],
+        next_wake: std::time::Instant,
+    },
+    BucketEmpty {
+        target: [u8; 32],
+        next_wake: std::time::Instant,
+    },
+    Idle {
+        next_wake: Option<std::time::Instant>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SnapshotPollResult {
+    outcome: SnapshotPollOutcome,
+    dropped_never_admitted: Vec<[u8; 32]>,
+    dropped_disconnected: Vec<[u8; 32]>,
+    skipped_cooldown: Vec<[u8; 32]>,
+}
+
+/// Deterministic scheduler and rate-limiter for on-connect revocation snapshots (#2369).
+#[derive(Debug)]
+struct RevocationSnapshotGate {
+    queue: std::collections::VecDeque<QueuedSnapshotPeer>,
+    boot_grace_until: Option<std::time::Instant>,
+    cooldown: std::collections::HashMap<[u8; 32], SnapshotCooldownEntry>,
+    cooldown_order: std::collections::BTreeMap<u64, [u8; 32]>,
+    next_lru_seq: u64,
+    tokens: u32,
+    last_refill: std::time::Instant,
+}
+
+impl RevocationSnapshotGate {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            boot_grace_until: None,
+            cooldown: std::collections::HashMap::new(),
+            cooldown_order: std::collections::BTreeMap::new(),
+            next_lru_seq: 0,
+            tokens: REVOCATION_SNAPSHOT_BUCKET_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn anchor_boot_grace(&mut self, now: std::time::Instant) {
+        if self.boot_grace_until.is_none() {
+            self.boot_grace_until = Some(now + REVOCATION_SNAPSHOT_BOOT_GRACE);
+        }
+    }
+
+    fn enqueue(&mut self, machine_id: [u8; 32], now: std::time::Instant) -> SnapshotEnqueueOutcome {
+        if self
+            .queue
+            .iter()
+            .any(|entry| entry.machine_id == machine_id)
+        {
+            return SnapshotEnqueueOutcome::AlreadyQueued;
+        }
+        let dropped_oldest = if self.queue.len() >= REVOCATION_SNAPSHOT_QUEUE_CAP {
+            self.queue.pop_front().map(|entry| entry.machine_id)
+        } else {
+            None
+        };
+        self.queue.push_back(QueuedSnapshotPeer {
+            machine_id,
+            enqueued_at: now,
+            admitted_at: None,
+        });
+        SnapshotEnqueueOutcome::Enqueued { dropped_oldest }
+    }
+
+    fn refill_bucket(&mut self, now: std::time::Instant) {
+        if self.tokens >= REVOCATION_SNAPSHOT_BUCKET_BURST {
+            self.last_refill = now;
+            return;
+        }
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        let refill_nanos = REVOCATION_SNAPSHOT_BUCKET_REFILL.as_nanos();
+        let added_u128 = elapsed.as_nanos() / refill_nanos;
+        if added_u128 > 0 {
+            let added = u32::try_from(added_u128).unwrap_or(u32::MAX);
+            self.tokens = self
+                .tokens
+                .saturating_add(added)
+                .min(REVOCATION_SNAPSHOT_BUCKET_BURST);
+            if self.tokens >= REVOCATION_SNAPSHOT_BUCKET_BURST {
+                self.last_refill = now;
+            } else {
+                let consumed_secs = u64::try_from(added_u128)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(REVOCATION_SNAPSHOT_BUCKET_REFILL.as_secs());
+                self.last_refill += std::time::Duration::from_secs(consumed_secs);
+            }
+        }
+    }
+
+    fn classify_cooldown(
+        &mut self,
+        machine_id: [u8; 32],
+        now: std::time::Instant,
+        current_generation: u64,
+    ) -> Option<SnapshotTrigger> {
+        let Some(entry) = self.cooldown.get_mut(&machine_id) else {
+            return Some(SnapshotTrigger::New);
+        };
+        if current_generation > entry.last_sent_generation {
+            return Some(SnapshotTrigger::GenerationBypass);
+        }
+        if now.saturating_duration_since(entry.last_sent_at) >= REVOCATION_SNAPSHOT_COOLDOWN {
+            return Some(SnapshotTrigger::Reconnect);
+        }
+        let old_seq = entry.lru_seq;
+        let new_seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
+        entry.lru_seq = new_seq;
+        self.cooldown_order.remove(&old_seq);
+        self.cooldown_order.insert(new_seq, machine_id);
+        None
+    }
+
+    fn arm_cooldown(&mut self, machine_id: [u8; 32], now: std::time::Instant, generation: u64) {
+        let seq = self.next_lru_seq;
+        self.next_lru_seq = self.next_lru_seq.wrapping_add(1);
+        if let Some(entry) = self.cooldown.get_mut(&machine_id) {
+            let old_seq = entry.lru_seq;
+            entry.last_sent_at = now;
+            entry.last_sent_generation = generation;
+            entry.lru_seq = seq;
+            self.cooldown_order.remove(&old_seq);
+            self.cooldown_order.insert(seq, machine_id);
+            return;
+        }
+        while self.cooldown.len() >= REVOCATION_SNAPSHOT_LRU_CAP {
+            let Some((_, oldest_id)) = self.cooldown_order.pop_first() else {
+                break;
+            };
+            self.cooldown.remove(&oldest_id);
+        }
+        self.cooldown.insert(
+            machine_id,
+            SnapshotCooldownEntry {
+                last_sent_at: now,
+                last_sent_generation: generation,
+                lru_seq: seq,
+            },
+        );
+        self.cooldown_order.insert(seq, machine_id);
+    }
+
+    fn next_queue_wake(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        let mut earliest: Option<std::time::Instant> = None;
+        for entry in &self.queue {
+            let candidate = match entry.admitted_at {
+                Some(admitted_at) => {
+                    let settle_at = admitted_at + REVOCATION_SNAPSHOT_SETTLE;
+                    if settle_at > now {
+                        settle_at
+                    } else {
+                        now
+                    }
+                }
+                None => now + REVOCATION_SNAPSHOT_PLANE_POLL,
+            };
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        }
+        earliest
+    }
+
+    fn poll(
+        &mut self,
+        now: std::time::Instant,
+        live_plane_peers: &std::collections::HashSet<[u8; 32]>,
+        current_generation: u64,
+        upload_cap_fault: bool,
+    ) -> SnapshotPollResult {
+        self.refill_bucket(now);
+
+        let mut dropped_never_admitted = Vec::new();
+        let mut dropped_disconnected = Vec::new();
+        let mut retained = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(mut entry) = self.queue.pop_front() {
+            if live_plane_peers.contains(&entry.machine_id) {
+                if entry.admitted_at.is_none() {
+                    entry.admitted_at = Some(now);
+                }
+                retained.push_back(entry);
+            } else if entry.admitted_at.is_some() {
+                dropped_disconnected.push(entry.machine_id);
+            } else if now.saturating_duration_since(entry.enqueued_at)
+                >= REVOCATION_SNAPSHOT_ADMIT_TIMEOUT
+            {
+                dropped_never_admitted.push(entry.machine_id);
+            } else {
+                retained.push_back(entry);
+            }
+        }
+        self.queue = retained;
+
+        if let Some(until) = self.boot_grace_until {
+            if now < until {
+                let has_unadmitted = self.queue.iter().any(|entry| entry.admitted_at.is_none());
+                let next_wake = if has_unadmitted {
+                    until.min(now + REVOCATION_SNAPSHOT_PLANE_POLL)
+                } else {
+                    until
+                };
+                return SnapshotPollResult {
+                    outcome: SnapshotPollOutcome::BootGrace { next_wake },
+                    dropped_never_admitted,
+                    dropped_disconnected,
+                    skipped_cooldown: Vec::new(),
+                };
+            }
+            self.boot_grace_until = None;
+        }
+
+        let mut skipped_cooldown = Vec::new();
+        let mut eligible = Vec::new();
+        let mut after_cooldown = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some(entry) = self.queue.pop_front() {
+            let settled = entry.admitted_at.is_some_and(|admitted_at| {
+                now.saturating_duration_since(admitted_at) >= REVOCATION_SNAPSHOT_SETTLE
+            }) && live_plane_peers.contains(&entry.machine_id);
+            if !settled {
+                after_cooldown.push_back(entry);
+                continue;
+            }
+            match self.classify_cooldown(entry.machine_id, now, current_generation) {
+                Some(trigger) => {
+                    eligible.push((entry.machine_id, trigger));
+                    after_cooldown.push_back(entry);
+                }
+                None => {
+                    skipped_cooldown.push(entry.machine_id);
+                }
+            }
+        }
+        self.queue = after_cooldown;
+
+        let Some(&(target, trigger)) = eligible.first() else {
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::Idle {
+                    next_wake: self.next_queue_wake(now),
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        };
+
+        if upload_cap_fault {
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::SkippedUploadFault {
+                    target,
+                    next_wake: now + REVOCATION_SNAPSHOT_FAULT_RECHECK,
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        }
+
+        if self.tokens == 0 {
+            let next_refill = self.last_refill + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+            return SnapshotPollResult {
+                outcome: SnapshotPollOutcome::BucketEmpty {
+                    target,
+                    next_wake: next_refill,
+                },
+                dropped_never_admitted,
+                dropped_disconnected,
+                skipped_cooldown,
+            };
+        }
+
+        if self.tokens == REVOCATION_SNAPSHOT_BUCKET_BURST {
+            self.last_refill = now;
+        }
+        self.tokens -= 1;
+
+        let cohort: Vec<[u8; 32]> = eligible.iter().map(|(id, _)| *id).collect();
+        self.queue.retain(|entry| entry.machine_id != target);
+
+        SnapshotPollResult {
+            outcome: SnapshotPollOutcome::Publish(SnapshotRoundPlan {
+                target,
+                trigger,
+                cohort,
+            }),
+            dropped_never_admitted,
+            dropped_disconnected,
+            skipped_cooldown,
+        }
+    }
+
+    fn finish_round(
+        &mut self,
+        plan: &SnapshotRoundPlan,
+        any_open_carrier_sent: bool,
+        published_generation: u64,
+        now: std::time::Instant,
+    ) {
+        if !any_open_carrier_sent {
+            return;
+        }
+        let cohort_set: std::collections::HashSet<[u8; 32]> = plan.cohort.iter().copied().collect();
+        self.queue
+            .retain(|entry| !cohort_set.contains(&entry.machine_id));
+        for &peer in &plan.cohort {
+            self.arm_cooldown(peer, now, published_generation);
+        }
+    }
+
+    fn next_wake_after_round(&self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        let has_settled = self.queue.iter().any(|entry| {
+            entry.admitted_at.is_some_and(|admitted_at| {
+                now.saturating_duration_since(admitted_at) >= REVOCATION_SNAPSHOT_SETTLE
+            })
+        });
+        if has_settled {
+            if self.tokens > 0 {
+                return Some(now);
+            }
+            return Some(self.last_refill + REVOCATION_SNAPSHOT_BUCKET_REFILL);
+        }
+        self.next_queue_wake(now)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotAbortReason {
+    Shutdown,
+    Preempted,
+    RoundDeadline,
+    TargetGone,
+}
+
+impl SnapshotAbortReason {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Preempted => "preempted",
+            Self::RoundDeadline => "round_deadline",
+            Self::TargetGone => "target_gone",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevocationSnapshotRoundReport {
+    generation: u64,
+    total_batches: usize,
+    any_open_carrier_sent: bool,
+    aborted_early: bool,
+    abort_reason: Option<SnapshotAbortReason>,
+    carrier_outcomes: [(&'static str, &'static str); 3],
+}
+
+async fn execute_revocation_snapshot_round<F, Fut, S, SFut>(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    publish_batch: F,
+    pace_between_batches: S,
+) -> RevocationSnapshotRoundReport
+where
+    F: FnMut(&'static str, Vec<u8>, saorsa_gossip_types::PeerId, std::time::Duration) -> Fut,
+    Fut: std::future::Future<
+        Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
+    >,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    execute_revocation_snapshot_round_with(
+        revocation_set,
+        target,
+        shutdown_token,
+        revocation_heartbeat_batches,
+        publish_batch,
+        pace_between_batches,
+    )
+    .await
+}
+
+async fn execute_revocation_snapshot_round_with<B, F, Fut, S, SFut>(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
+    mut build_batches: B,
+    mut publish_batch: F,
+    mut pace_between_batches: S,
+) -> RevocationSnapshotRoundReport
+where
+    B: FnMut(&revocation::RevocationSet, &'static str) -> Result<Vec<Vec<u8>>, bincode::Error>,
+    F: FnMut(&'static str, Vec<u8>, saorsa_gossip_types::PeerId, std::time::Duration) -> Fut,
+    Fut: std::future::Future<
+        Output = error::NetworkResult<saorsa_gossip_pubsub::TargetedPublishOutcome>,
+    >,
+    S: FnMut(std::time::Duration) -> SFut,
+    SFut: std::future::Future<Output = ()>,
+{
+    use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+    let (publish_lock, snapshot_preempt, initial_generation) = {
+        let set = revocation_set.read().await;
+        (set.publish_lock(), set.snapshot_preempt(), set.generation())
+    };
+
+    let mut carrier_outcomes = [
+        (REVOCATION_V2_TOPIC, "skipped"),
+        (REVOCATION_V3_TOPIC, "skipped"),
+        (REVOCATION_TOPIC, "skipped"),
+    ];
+
+    let one_round = {
+        let lock_fut = publish_lock.lock();
+        tokio::pin!(lock_fut);
+        tokio::select! {
+            biased;
+            () = shutdown_token.cancelled() => Err(SnapshotAbortReason::Shutdown),
+            () = snapshot_preempt.wait_preempted() => Err(SnapshotAbortReason::Preempted),
+            () = tokio::time::sleep(REVOCATION_SNAPSHOT_ROUND_DEADLINE) => {
+                Err(SnapshotAbortReason::RoundDeadline)
+            }
+            guard = &mut lock_fut => Ok(guard),
+        }
+    };
+
+    let one_round = match one_round {
+        Ok(guard) => guard,
+        Err(reason) => {
+            tracing::debug!(
+                target = %hex::encode(target),
+                generation = initial_generation,
+                batches = 0usize,
+                abort_reason = reason.as_str(),
+                "revocation snapshot: round aborted before acquiring publish_lock"
+            );
+            return RevocationSnapshotRoundReport {
+                generation: initial_generation,
+                total_batches: 0,
+                any_open_carrier_sent: false,
+                aborted_early: true,
+                abort_reason: Some(reason),
+                carrier_outcomes,
+            };
+        }
+    };
+
+    let round_deadline = tokio::time::Instant::now() + REVOCATION_SNAPSHOT_ROUND_DEADLINE;
+    let (generation, carriers) = {
+        let set = revocation_set.read().await;
+        (
+            set.generation(),
+            REVOCATION_SNAPSHOT_CARRIERS.map(|topic| (topic, build_batches(&set, topic))),
+        )
+    };
+
+    let target_peer = saorsa_gossip_types::PeerId::new(target);
+    let mut total_batches = 0usize;
+    let mut any_open_carrier_sent = false;
+    let mut abort_reason: Option<SnapshotAbortReason> = None;
+
+    for (idx, (topic, encoded)) in carriers.into_iter().enumerate() {
+        match encoded {
+            Err(e) => {
+                tracing::debug!(
+                    target = %hex::encode(target),
+                    topic,
+                    generation,
+                    "revocation snapshot: failed to serialize carrier: {e}"
+                );
+                carrier_outcomes[idx] = (topic, "serialize_error");
+            }
+            Ok(batches) if batches.is_empty() => {
+                carrier_outcomes[idx] = (topic, "closed");
+            }
+            Ok(batches) if batches.len() > REVOCATION_SNAPSHOT_MAX_BATCHES => {
+                tracing::debug!(
+                    target = %hex::encode(target),
+                    topic,
+                    generation,
+                    batches = batches.len(),
+                    max_batches = REVOCATION_SNAPSHOT_MAX_BATCHES,
+                    skipped_reason = "batch_cap",
+                    "revocation snapshot: carrier exceeds batch cap, skipping whole carrier"
+                );
+                carrier_outcomes[idx] = (topic, "batch_cap");
+            }
+            Ok(batches) => {
+                let batch_count = batches.len();
+                let mut all_sent = true;
+                let mut last_non_sent: Option<&'static str> = None;
+                for (batch_idx, bytes) in batches.into_iter().enumerate() {
+                    if batch_idx > 0 {
+                        let pacing_abort = {
+                            let pacing_fut = pace_between_batches(REVOCATION_SNAPSHOT_BATCH_PACING);
+                            tokio::pin!(pacing_fut);
+                            tokio::select! {
+                                biased;
+                                () = shutdown_token.cancelled() => {
+                                    Some(SnapshotAbortReason::Shutdown)
+                                }
+                                () = snapshot_preempt.wait_preempted() => {
+                                    Some(SnapshotAbortReason::Preempted)
+                                }
+                                () = tokio::time::sleep_until(round_deadline) => {
+                                    Some(SnapshotAbortReason::RoundDeadline)
+                                }
+                                () = &mut pacing_fut => None,
+                            }
+                        };
+                        if let Some(reason) = pacing_abort {
+                            abort_reason = Some(reason);
+                            all_sent = false;
+                            last_non_sent = Some(reason.as_str());
+                            break;
+                        }
+                    }
+
+                    if shutdown_token.is_cancelled() {
+                        let reason = SnapshotAbortReason::Shutdown;
+                        abort_reason = Some(reason);
+                        all_sent = false;
+                        last_non_sent = Some(reason.as_str());
+                        break;
+                    }
+                    if snapshot_preempt.is_active() {
+                        let reason = SnapshotAbortReason::Preempted;
+                        abort_reason = Some(reason);
+                        all_sent = false;
+                        last_non_sent = Some(reason.as_str());
+                        break;
+                    }
+                    let remaining =
+                        round_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        let reason = SnapshotAbortReason::RoundDeadline;
+                        abort_reason = Some(reason);
+                        all_sent = false;
+                        last_non_sent = Some(reason.as_str());
+                        break;
+                    }
+                    let batch_deadline = remaining.min(REVOCATION_SNAPSHOT_BATCH_DEADLINE);
+
+                    total_batches += 1;
+                    // Dropping an in-flight snapshot publish on shutdown, local-revoke
+                    // pre-emption, or the 8 s round deadline is accepted: sg 0.7.10 Drop
+                    // guards release send permits/streams, and the pre-empting revoke,
+                    // heartbeat, and 30 s anti-entropy heal any skipped IHAVE bookkeeping.
+                    let publish_result = {
+                        let publish_fut = publish_batch(topic, bytes, target_peer, batch_deadline);
+                        tokio::pin!(publish_fut);
+                        tokio::select! {
+                            biased;
+                            () = shutdown_token.cancelled() => Err(SnapshotAbortReason::Shutdown),
+                            () = snapshot_preempt.wait_preempted() => {
+                                Err(SnapshotAbortReason::Preempted)
+                            }
+                            () = tokio::time::sleep_until(round_deadline) => {
+                                Err(SnapshotAbortReason::RoundDeadline)
+                            }
+                            res = &mut publish_fut => Ok(res),
+                        }
+                    };
+                    let res = match publish_result {
+                        Ok(res) => res,
+                        Err(reason) => {
+                            abort_reason = Some(reason);
+                            all_sent = false;
+                            last_non_sent = Some(reason.as_str());
+                            break;
+                        }
+                    };
+                    match res {
+                        Ok(TargetedPublishOutcome::Sent) => {}
+                        Ok(TargetedPublishOutcome::Deferred) => {
+                            all_sent = false;
+                            last_non_sent = Some("deferred");
+                        }
+                        Ok(TargetedPublishOutcome::NotConnected) => {
+                            all_sent = false;
+                            last_non_sent = Some("not_connected");
+                            abort_reason = Some(SnapshotAbortReason::TargetGone);
+                            break;
+                        }
+                        Ok(TargetedPublishOutcome::TimedOut) => {
+                            all_sent = false;
+                            last_non_sent = Some("timed_out");
+                            abort_reason = Some(SnapshotAbortReason::TargetGone);
+                            break;
+                        }
+                        Ok(TargetedPublishOutcome::Failed) => {
+                            all_sent = false;
+                            last_non_sent = Some("failed");
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                target = %hex::encode(target),
+                                topic,
+                                generation,
+                                batch = batch_idx,
+                                batches = batch_count,
+                                "revocation snapshot: targeted publish error: {e}"
+                            );
+                            all_sent = false;
+                            last_non_sent = Some("error");
+                        }
+                    }
+                }
+                if all_sent {
+                    any_open_carrier_sent = true;
+                    carrier_outcomes[idx] = (topic, "sent");
+                } else {
+                    carrier_outcomes[idx] = (topic, last_non_sent.unwrap_or("failed"));
+                }
+                if abort_reason.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
+    drop(one_round);
+
+    if let Some(reason) = abort_reason {
+        tracing::debug!(
+            target = %hex::encode(target),
+            generation,
+            batches = total_batches,
+            abort_reason = reason.as_str(),
+            "revocation snapshot: round aborted early"
+        );
+    }
+
+    RevocationSnapshotRoundReport {
+        generation,
+        total_batches,
+        any_open_carrier_sent,
+        aborted_early: abort_reason.is_some(),
+        abort_reason,
+        carrier_outcomes,
+    }
+}
+
+async fn run_revocation_snapshot_round(
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    runtime: &gossip::GossipRuntime,
+    target: [u8; 32],
+    shutdown_token: &tokio_util::sync::CancellationToken,
+) -> RevocationSnapshotRoundReport {
+    execute_revocation_snapshot_round(
+        revocation_set,
+        target,
+        shutdown_token,
+        |topic, bytes, peer, deadline| {
+            let pubsub = runtime.pubsub();
+            async move {
+                pubsub
+                    .publish_with_target(
+                        topic.to_string(),
+                        bytes::Bytes::from(bytes),
+                        peer,
+                        deadline,
+                    )
+                    .await
+            }
+        },
+        tokio::time::sleep,
+    )
+    .await
+}
+
 struct HeartbeatContext {
     /// ADR-0043: this machine's enrolled ML-KEM public bytes (publishes
     /// on the V3 machine announce); `None` disables V3 publication.
@@ -6980,11 +7799,21 @@ impl HeartbeatContext {
         // Query reachability plus stable relay/coordinator capability from
         // the network layer. Runtime activity is logged separately so we do
         // not conflate "can help" with "is currently busy helping".
+        let participation = self.runtime.pubsub().participation_snapshot();
+        let explicit_opt_in =
+            self.network.config().force_advertise_public || relay_opt_in_explicit();
         let assist_snapshot = self
             .network
             .node_status()
             .await
-            .map(|status| AnnouncementAssistSnapshot::from_node_status(&status))
+            .map(|status| {
+                AnnouncementAssistSnapshot::from_node_status(
+                    &status,
+                    participation.mode,
+                    participation.auto_promoted,
+                    explicit_opt_in,
+                )
+            })
             .unwrap_or_default();
         let nat_type = assist_snapshot.nat_type.clone();
         let can_receive_direct = assist_snapshot.can_receive_direct;
@@ -7591,18 +8420,18 @@ fn revocation_heartbeat_batches(
     set: &revocation::RevocationSet,
     topic: &str,
 ) -> Result<Vec<Vec<u8>>, bincode::Error> {
-    let records = revocation_publish_records(set, topic);
     let carrier = match topic {
         REVOCATION_TOPIC => revocation::REVOCATION_CARRIER_V1,
         REVOCATION_V2_TOPIC => revocation::REVOCATION_CARRIER_V2,
         REVOCATION_V3_TOPIC => revocation::REVOCATION_CARRIER_V3,
         _ => return Ok(Vec::new()),
     };
-    if !records.is_empty() {
-        return revocation::encode_revocation_batches(&records);
-    }
     if set.carrier_closed(carrier) {
         return Ok(Vec::new());
+    }
+    let records = revocation_publish_records(set, topic);
+    if !records.is_empty() {
+        return revocation::encode_revocation_batches(&records);
     }
     Ok(vec![revocation::encode_empty_set_statement()?])
 }
@@ -8441,11 +9270,200 @@ fn raw_delivery_from_ingress(
     }
 }
 
+/// Policy context for the raw-QUIC direct listener (parity with
+/// `dm_inbox::InboxPipeline`).
+struct RawDirectPolicyGate<'a> {
+    owner_trust: &'a owner_trust::OwnerTrust,
+    discovery_cache:
+        &'a tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
+    revocation_set: &'a tokio::sync::RwLock<revocation::RevocationSet>,
+    dm_requests: Option<&'a std::sync::Arc<dm_requests::DmRequestsStore>>,
+    plumbing_validator: Option<&'a dm_inbox::InternalPlumbingValidator>,
+    evidence_busy: bool,
+}
+
+#[cfg(test)]
 async fn dispatch_raw_direct_after_gates(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,
     typed_routes: &[dm_inbox::DmTypedPayloadRoute],
     delivery: RawDirectDelivery,
+) -> dm_inbox::TypedRouteOutcome {
+    dispatch_raw_direct_after_gates_with_policy(dm, history_handle, typed_routes, delivery, None)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_raw_direct_post_phase_a_trust(
+    contact_store: &tokio::sync::RwLock<contacts::ContactStore>,
+    owner_trust: &owner_trust::OwnerTrust,
+    discovery_cache: &tokio::sync::RwLock<
+        std::collections::HashMap<identity::AgentId, DiscoveredAgent>,
+    >,
+    revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
+    share_grant_gate: &share_grant::ShareGrantDmGate,
+    sender: &identity::AgentId,
+    machine_id: &identity::MachineId,
+    verified: bool,
+) -> (trust::TrustDecision, bool) {
+    let base = {
+        let contacts = contact_store.read().await;
+        trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+            agent_id: sender,
+            machine_id,
+        })
+    };
+    if matches!(
+        base,
+        trust::TrustDecision::Accept
+            | trust::TrustDecision::RejectBlocked
+            | trust::TrustDecision::RejectMachineMismatch
+    ) {
+        return (base, false);
+    }
+    let mut decision = match owner_trust
+        .evaluate_pair_with_origin_eval(
+            contact_store,
+            discovery_cache,
+            revocation_set,
+            sender,
+            machine_id,
+            verified,
+        )
+        .await
+    {
+        owner_trust::NonblockingEval::Done(pair) => pair.decision,
+        owner_trust::NonblockingEval::Busy => {
+            let non_accept_base = if base == trust::TrustDecision::Accept {
+                trust::TrustDecision::Unknown
+            } else {
+                base
+            };
+            return (non_accept_base, true);
+        }
+    };
+    if matches!(
+        decision,
+        trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch
+    ) {
+        return (decision, false);
+    }
+    if matches!(
+        decision,
+        trust::TrustDecision::Unknown | trust::TrustDecision::AcceptWithFlag
+    ) && share_grant_gate
+        .dm_allowed(contact_store, revocation_set, sender, machine_id)
+        .await
+    {
+        decision = trust::TrustDecision::Accept;
+    }
+    (decision, false)
+}
+
+impl Agent {
+    /// The DM allow ladder for one `(agent, machine)` pair, as the raw-QUIC
+    /// listener runs it after its early drops: a same-owner agent (owner
+    /// trust), a `Trusted` or pinned contact, or a holder of a current `Dm`
+    /// ShareGrant gives [`trust::TrustDecision::Accept`].
+    ///
+    /// The second value is true when the evidence runtime was busy. The
+    /// decision is then not final, and the caller must retry, not refuse.
+    ///
+    /// Pass `origin_authenticated = false` unless the transport or a fresh
+    /// attestation proved that `machine` is where `agent` runs now.
+    #[cfg(test)]
+    pub(crate) async fn dm_allow_decision(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+        origin_authenticated: bool,
+    ) -> (trust::TrustDecision, bool) {
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            self.owner_trust.clone(),
+            std::sync::Arc::clone(&self.identity_discovery_cache),
+        );
+        evaluate_raw_direct_post_phase_a_trust(
+            &self.contact_store,
+            &self.owner_trust,
+            &self.identity_discovery_cache,
+            &self.revocation_set,
+            &share_grant_gate,
+            agent,
+            machine,
+            origin_authenticated,
+        )
+        .await
+    }
+
+    pub(crate) async fn dm_allow_decision_nonblocking(
+        &self,
+        agent: &identity::AgentId,
+        machine: &identity::MachineId,
+    ) -> (trust::TrustDecision, bool) {
+        let base = {
+            let contacts = self.contact_store.read().await;
+            trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                agent_id: agent,
+                machine_id: machine,
+            })
+        };
+        if matches!(
+            base,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (base, false);
+        }
+        let decision = match self
+            .owner_trust
+            .evaluate_pair_with_origin_eval(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+                false,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(pair) => pair.decision,
+            owner_trust::NonblockingEval::Busy => return (base, true),
+        };
+        if matches!(
+            decision,
+            trust::TrustDecision::Accept
+                | trust::TrustDecision::RejectBlocked
+                | trust::TrustDecision::RejectMachineMismatch
+        ) {
+            return (decision, false);
+        }
+        match self
+            .owner_trust
+            .grant_access_nonblocking(
+                &self.contact_store,
+                &self.identity_discovery_cache,
+                &self.revocation_set,
+                agent,
+                machine,
+            )
+            .await
+        {
+            owner_trust::NonblockingEval::Done(eval) if eval.access.dm => {
+                (trust::TrustDecision::Accept, false)
+            }
+            owner_trust::NonblockingEval::Done(_) => (decision, false),
+            owner_trust::NonblockingEval::Busy => (decision, true),
+        }
+    }
+}
+
+async fn dispatch_raw_direct_after_gates_with_policy(
+    dm: &direct::DirectMessaging,
+    history_handle: Option<&history::HistoryHandle>,
+    typed_routes: &[dm_inbox::DmTypedPayloadRoute],
+    delivery: RawDirectDelivery,
+    policy: Option<&RawDirectPolicyGate<'_>>,
 ) -> dm_inbox::TypedRouteOutcome {
     let RawDirectDelivery {
         sender,
@@ -8456,6 +9474,13 @@ async fn dispatch_raw_direct_after_gates(
         observed_origin,
         digest,
     } = delivery;
+    let trust_decision = if policy.is_some_and(|gate| gate.evidence_busy)
+        && trust_decision == Some(trust::TrustDecision::Accept)
+    {
+        Some(trust::TrustDecision::Unknown)
+    } else {
+        trust_decision
+    };
 
     // The raw transport has verified the AgentId→MachineId binding by this
     // point. A recognized typed payload follows the same prefix order as the
@@ -8469,6 +9494,17 @@ async fn dispatch_raw_direct_after_gates(
             Some(trust::TrustDecision::RejectBlocked | trust::TrustDecision::RejectMachineMismatch)
         )
     {
+        if policy.is_some_and(|gate| gate.evidence_busy)
+            && dm_inbox::is_share_grant_typed_payload(&data)
+        {
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_evidence_busy_dropped",
+                sender = %network::hex_prefix(&sender.0, 4),
+                "raw ShareGrant typed DM dropped while evidence runtime is busy"
+            );
+            return dm_inbox::TypedRouteOutcome::RejectedPrefix;
+        }
         let hash = blake3::hash(&data);
         let mut request_id = [0u8; 16];
         request_id.copy_from_slice(&hash.as_bytes()[..16]);
@@ -8567,19 +9603,151 @@ async fn dispatch_raw_direct_after_gates(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
-    if let (Some(history), Some(record)) = (
-        history_handle,
-        raw_dm_history_record(
-            sender,
-            machine_id,
-            &data,
-            verified,
-            trust_decision,
-            i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX),
-            route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix,
-        ),
-    ) {
-        history.record(record);
+    if let Some(gate) = policy {
+        let is_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
+            || gate
+                .plumbing_validator
+                .is_some_and(|validator| validator(&data));
+        if (gate.evidence_busy || trust_decision != Some(trust::TrustDecision::Accept))
+            && !is_plumbing
+        {
+            if gate.evidence_busy {
+                tracing::debug!(
+                    target: "x0x::direct",
+                    stage = "recv_evidence_busy_dropped",
+                    sender = %network::hex_prefix(&sender.0, 4),
+                    "raw direct message dropped while evidence runtime is busy"
+                );
+                return route_outcome;
+            }
+            if verified {
+                let verified_owner = match gate
+                    .owner_trust
+                    .try_verified_sender_owner(
+                        gate.discovery_cache,
+                        gate.revocation_set,
+                        &sender,
+                        &machine_id,
+                    )
+                    .await
+                {
+                    owner_trust::NonblockingEval::Done(owner) => owner,
+                    owner_trust::NonblockingEval::Busy => {
+                        tracing::debug!(
+                            target: "x0x::direct",
+                            stage = "recv_evidence_busy_dropped",
+                            sender = %network::hex_prefix(&sender.0, 4),
+                            "raw direct message dropped while evidence runtime is busy"
+                        );
+                        return route_outcome;
+                    }
+                };
+                if let (Some(sender_user_id), Some(requests)) = (verified_owner, gate.dm_requests) {
+                    if data.len() <= dm_requests::MAX_REQUEST_PAYLOAD_BYTES {
+                        // Raw QUIC carries no wire request_id; assign a fresh id per
+                        // stream delivery so identical messages are not collapsed.
+                        let mut request_id = [0u8; 16];
+                        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut request_id);
+                        let content_type =
+                            match if route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix {
+                                history::classify::classify_ordinary_dm_payload(&data)
+                            } else {
+                                history::classify::classify_dm_payload(&data)
+                            } {
+                                history::classify::DmPayloadClass::Durable(ct) => ct.to_string(),
+                                history::classify::DmPayloadClass::Ephemeral => {
+                                    "application/octet-stream".to_string()
+                                }
+                            };
+                        let sender_pubkey = {
+                            let cache = gate.discovery_cache.read().await;
+                            cache
+                                .get(&sender)
+                                .map(|entry| entry.agent_public_key.clone())
+                                .unwrap_or_default()
+                        };
+                        let now_ms = dm::now_unix_ms();
+                        let new_req = dm_requests::NewDmRequest {
+                            request_id,
+                            sender_agent_id: hex::encode(sender.as_bytes()),
+                            sender_machine_id: hex::encode(machine_id.as_bytes()),
+                            sender_user_id: hex::encode(sender_user_id.as_bytes()),
+                            origin_authenticated: true,
+                            sender_pubkey,
+                            payload: data,
+                            content_type,
+                            received_at_ms: now_ms,
+                            protocol_version: 0,
+                        };
+                        match requests.enqueue_async(new_req, now_ms).await {
+                            Ok(
+                                dm_requests::EnqueueOutcome::Inserted(_)
+                                | dm_requests::EnqueueOutcome::Duplicate(_),
+                            ) => {
+                                dm.record_incoming_queued_request();
+                                tracing::debug!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queued_pending_approval",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    "raw direct message from verified non-trusted sender queued"
+                                );
+                                return route_outcome;
+                            }
+                            Ok(dm_requests::EnqueueOutcome::DroppedAtCap) => {
+                                dm.record_incoming_queue_dropped_cap();
+                                tracing::debug!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queue_dropped_at_cap",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    "raw direct message dropped silently: requests queue at cap"
+                                );
+                                return route_outcome;
+                            }
+                            Ok(dm_requests::EnqueueOutcome::PayloadTooLarge) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "x0x::direct",
+                                    stage = "recv_queue_write_failed",
+                                    sender = %network::hex_prefix(&sender.0, 4),
+                                    error = %err,
+                                    "raw direct message queue write failed; dropped"
+                                );
+                                return route_outcome;
+                            }
+                        }
+                    }
+                }
+            }
+            dm.record_incoming_trust_rejected(sender);
+            tracing::debug!(
+                target: "x0x::direct",
+                stage = "recv_rejected_unverified_sender",
+                sender = %network::hex_prefix(&sender.0, 4),
+                verified,
+                "raw direct message from non-trusted sender without verified owner cert refused"
+            );
+            return route_outcome;
+        }
+    }
+
+    let record_in_history = policy.is_none()
+        || (policy.is_some_and(|gate| !gate.evidence_busy)
+            && trust_decision == Some(trust::TrustDecision::Accept));
+    if record_in_history {
+        if let (Some(history), Some(record)) = (
+            history_handle,
+            raw_dm_history_record(
+                sender,
+                machine_id,
+                &data,
+                verified,
+                trust_decision,
+                i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX),
+                route_outcome == dm_inbox::TypedRouteOutcome::RejectedPrefix,
+            ),
+        ) {
+            history.record(record);
+        }
     }
 
     let payload_bytes = data.len();
@@ -9435,6 +10603,14 @@ impl Agent {
             .map(|rt| rt.pubsub().participation_snapshot())
     }
 
+    /// sg refused-topic counters (#2487) for `GET /diagnostics/gossip`.
+    #[must_use]
+    pub fn gossip_refused_topic_stats(&self) -> Option<gossip::RefusedTopicStats> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().refused_topic_stats())
+    }
+
     /// #1964: `Some` while the Leaf hard egress budget has stayed exceeded
     /// for [`gossip::SUSTAINED_EGRESS_EXCEED_SECS`]; `None` without a gossip
     /// runtime or while the budget holds.
@@ -9652,6 +10828,21 @@ impl Agent {
         self.gossip_runtime
             .as_ref()
             .map(|rt| rt.pubsub().inbound_by_topic_snapshot())
+    }
+
+    /// Inbound SG hop-local control frames/bytes (Wave 2 unsigned control
+    /// batches and key-cache control). `None` without a gossip runtime.
+    pub fn gossip_inbound_hop_local_control(&self) -> Option<gossip::HopLocalControlSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().inbound_hop_local_control_snapshot())
+    }
+
+    /// SG Wave 2 protocol counters. `None` without a gossip runtime.
+    pub fn gossip_wave2_stats(&self) -> Option<saorsa_gossip_pubsub::Wave2StatsSnapshot> {
+        self.gossip_runtime
+            .as_ref()
+            .map(|rt| rt.pubsub().wave2_stats())
     }
 
     /// #674 C2/C3 relay fan-out snapshot (`topics` / `forward_msgs` /
@@ -11569,6 +12760,50 @@ impl Agent {
         self.history_handle.as_ref()
     }
 
+    /// Install the local SQLite requests queue (`dm_requests.db`) shared by the
+    /// gossip DM inbox and the raw-QUIC direct listener.
+    pub fn set_dm_requests_store(&self, store: std::sync::Arc<dm_requests::DmRequestsStore>) {
+        let mut guard = self
+            .dm_requests
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(store);
+    }
+
+    /// Current local DM requests queue, if installed.
+    #[must_use]
+    pub fn dm_requests_store(&self) -> Option<std::sync::Arc<dm_requests::DmRequestsStore>> {
+        self.dm_requests
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Shared pre-decrypt / pre-dispatch stranger rate limiter.
+    #[must_use]
+    pub fn stranger_rate_limiter(&self) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
+        std::sync::Arc::clone(&self.stranger_rate_limiter)
+    }
+
+    /// Install a daemon-level strict decoder for server-owned internal protocol
+    /// plumbing frames shared by the gossip DM inbox and raw-QUIC listener.
+    pub fn set_plumbing_validator(&self, validator: dm_inbox::InternalPlumbingValidator) {
+        let mut guard = self
+            .plumbing_validator
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(validator);
+    }
+
+    /// Current daemon-level internal plumbing validator, if installed.
+    #[must_use]
+    pub fn plumbing_validator(&self) -> Option<dm_inbox::InternalPlumbingValidator> {
+        self.plumbing_validator
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     // === Direct Messaging ===
 
     /// Send data directly to a connected agent.
@@ -11626,6 +12861,32 @@ impl Agent {
     ) -> Result<dm::DmReceipt, dm::DmError> {
         self.send_direct_with_config(to, payload, dm::DmSendConfig::default())
             .await
+    }
+
+    /// Send one encoded leaf-filter push frame to a Leaf over raw QUIC only
+    /// (#2487).
+    ///
+    /// A Leaf with no live direct connection is skipped, and a raw-QUIC
+    /// failure is final: a push never falls back to the DM inbox or the
+    /// legacy bus. The Leaf recovers missed frames through gossip repair.
+    pub async fn send_leaf_filter_push(
+        &self,
+        to: &identity::AgentId,
+        frame: Vec<u8>,
+    ) -> leaf_protocol::LeafPushSendOutcome {
+        if !self.has_live_direct_connection(to).await {
+            return leaf_protocol::LeafPushSendOutcome::NoDirectConnection;
+        }
+        let config = dm::DmSendConfig {
+            max_retries: 0,
+            stop_fallback_on_raw_error: true,
+            require_gossip_ack: false,
+            ..dm::DmSendConfig::default()
+        };
+        match self.send_direct_with_config(to, frame, config).await {
+            Ok(_) => leaf_protocol::LeafPushSendOutcome::Sent,
+            Err(_) => leaf_protocol::LeafPushSendOutcome::Failed,
+        }
     }
 
     async fn dm_peer_rtt_ms(&self, agent_id: &identity::AgentId) -> Option<u32> {
@@ -11769,9 +13030,16 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<dm::DmReceipt, dm::DmError> {
-        self.send_direct_with_history(to, payload, config, None, Some(machine))
-            .await
-            .map(|(receipt, _ingress)| receipt)
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            Some(machine),
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
     }
 
     /// #1657 (Claude round 3, finding 2; Codex P2 2): the refusal-only
@@ -12257,8 +13525,15 @@ impl Agent {
         payload: Vec<u8>,
         config: dm::DmSendConfig,
     ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
-        self.send_direct_with_history(to, payload, config, None, None)
-            .await
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
     }
 
     /// Owner removal notices may wait for a verified cold recipient (#1217).
@@ -12272,9 +13547,16 @@ impl Agent {
         config: dm::DmSendConfig,
         cold_wait: std::time::Duration,
     ) -> Result<dm::DmReceipt, dm::DmError> {
-        self.send_direct_with_history(to, payload, config, Some(ColdWait(cold_wait)), None)
-            .await
-            .map(|(receipt, _ingress)| receipt)
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            Some(ColdWait(cold_wait)),
+            None,
+            OutboundHistoryOutcome::Mirror,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
     }
 
     /// The single DM egress funnel with its ADR-0023 history wiring;
@@ -12284,23 +13566,44 @@ impl Agent {
         &self,
         to: &identity::AgentId,
         payload: Vec<u8>,
-        config: dm::DmSendConfig,
+        mut config: dm::DmSendConfig,
         cold_wait: Option<ColdWait>,
         bound_machine: Option<identity::MachineId>,
+        outcome: OutboundHistoryOutcome,
     ) -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
         // ADR-0023 §4: every DM egress surface (REST, WS, files, a2a,
         // internal senders) funnels through here — the single outbound
-        // history wiring point. Classify before the send so the payload is
-        // cloned only for durable rows on a history-enabled agent.
-        let history_payload = if self.history_handle.is_some()
-            && matches!(
-                history::classify::classify_dm_payload(&payload),
-                history::classify::DmPayloadClass::Durable(_)
-            ) {
-            Some(payload.clone())
-        } else {
-            None
-        };
+        // history wiring point. #2454: the row is written before the send,
+        // under the id the envelope carries, so an ACK, a late ACK or an
+        // outbox outcome can find it. Drawing that id here instead of in
+        // the send path changes nothing downstream: the send path only
+        // uses it as the envelope's request id.
+        let mut guard = None;
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            if let Some(record) = self.outbound_dm_record(to, &payload, || {
+                *config
+                    .logical_request_id
+                    .get_or_insert_with(dm_send::fresh_request_id)
+            }) {
+                let (record, request_id) = record;
+                let msg_id = record.msg_id;
+                // An outbox attempt only heals a missing row: the outbox
+                // owns the state, and may already have settled it.
+                let write = match outcome {
+                    OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
+                    OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
+                };
+                history_handle.record_outbound_dm(record, request_id, write);
+                if matches!(outcome, OutboundHistoryOutcome::Mirror) {
+                    guard = Some(OutboundDmMirror {
+                        history: history_handle,
+                        request_id,
+                        msg_id,
+                        state: history::DmDeliveryState::AckUnknown,
+                    });
+                }
+            }
+        }
         let result = self
             .send_direct_with_config_inner_with_provenance(
                 to,
@@ -12310,30 +13613,67 @@ impl Agent {
                 bound_machine,
             )
             .await;
-        if let (Ok((receipt, _ingress)), Some(recorded_payload)) = (&result, history_payload) {
-            self.record_dm_outbound(to, &recorded_payload, receipt.request_id);
+        if let Some(guard) = guard.as_mut() {
+            let proven = match &result {
+                Ok((receipt, _)) => {
+                    receipt.path == dm::DmPath::Loopback
+                        || matches!(
+                            self.dm_inflight_acks.receipt_status(&guard.request_id),
+                            dm::DmReceiptStatus::Delivered | dm::DmReceiptStatus::DeliveredLate
+                        )
+                }
+                Err(_) => false,
+            };
+            guard.state = sent_delivery_state(&result, proven);
         }
         result
     }
 
-    /// Record a durable outbound DM row after a successful send (ADR-0023).
+    /// #2454: one attempt of a queued (`deliver_until_ms`) send. It writes
+    /// the row only when it is missing, and never changes its state: a
+    /// retryable error keeps the send `pending`, and the outbox reports
+    /// `delivered`, `expired` or `failed` when the obligation ends.
+    pub(crate) async fn send_direct_queued_attempt(
+        &self,
+        to: &identity::AgentId,
+        payload: Vec<u8>,
+        config: dm::DmSendConfig,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
+        self.send_direct_with_history(
+            to,
+            payload,
+            config,
+            None,
+            None,
+            OutboundHistoryOutcome::Outbox,
+        )
+        .await
+        .map(|(receipt, _ingress)| receipt)
+    }
+
+    /// The durable outbound DM row for `payload` to `to` under the request
+    /// id `request_id` returns, or `None` for a non-durable payload
+    /// (ADR-0023, #2454). `request_id` runs only for a durable payload.
     ///
     /// Raw-QUIC sends never build a signed envelope, so outbound rows are
     /// artifact-less (`provenance = LocalSend`) with a nonce-keyed `msg_id`
-    /// (the receipt's `request_id`, so retries of one logical send dedupe).
+    /// (the request id, so retries of one logical send dedupe).
     /// The recipient's inbound row carries the re-verifiable artifact when
     /// an envelope path ran.
-    fn record_dm_outbound(&self, to: &identity::AgentId, payload: &[u8], request_id: [u8; 16]) {
-        let Some(history_handle) = self.history_handle.as_ref() else {
-            return;
-        };
+    fn outbound_dm_record(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: impl FnOnce() -> [u8; 16],
+    ) -> Option<(history::HistoryRecord, [u8; 16])> {
         let history::classify::DmPayloadClass::Durable(content_type) =
             history::classify::classify_dm_payload(payload)
         else {
-            return;
+            return None;
         };
+        let request_id = request_id();
         let now = i64::try_from(dm::now_unix_ms()).unwrap_or(i64::MAX);
-        history_handle.record(history::HistoryRecord {
+        let record = history::HistoryRecord {
             msg_id: history::HistoryRecord::compute_local_send_msg_id(&request_id, payload),
             scope: history::Scope::Dm(hex::encode(to.as_bytes())),
             author_agent: Some(hex::encode(self.identity.agent_id().as_bytes())),
@@ -12353,7 +13693,40 @@ impl Agent {
             thread_parent: None,
             ingress_sender_agent: None,
             logical_request_id: None,
-        });
+        };
+        Some((record, request_id))
+    }
+
+    /// #2454: write the `pending` row of a queued send before the queue
+    /// can act on it. Returns the row's `msg_id` when this call created
+    /// the row, so a refused enqueue can remove it with
+    /// [`Self::remove_queued_dm`]. An existing row keeps its state, and a
+    /// conflicting reuse of the logical id writes nothing.
+    pub(crate) async fn record_queued_dm(
+        &self,
+        to: &identity::AgentId,
+        payload: &[u8],
+        request_id: [u8; 16],
+    ) -> Option<[u8; 32]> {
+        let history_handle = self.history_handle.as_ref()?;
+        let (record, request_id) = self.outbound_dm_record(to, payload, || request_id)?;
+        let msg_id = record.msg_id;
+        match history_handle.record_queued_dm(record, request_id).await {
+            Ok(Some(history::OutboundDmInsert::Created)) => Some(msg_id),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::warn!(%error, "[history] queued DM row not written");
+                None
+            }
+        }
+    }
+
+    /// #2454: remove the row [`Self::record_queued_dm`] created for a send
+    /// the queue then refused.
+    pub(crate) fn remove_queued_dm(&self, msg_id: [u8; 32]) {
+        if let Some(history_handle) = self.history_handle.as_ref() {
+            history_handle.remove_outbound_dm(msg_id);
+        }
     }
 
     async fn send_direct_with_config_inner_with_provenance(
@@ -13638,6 +15011,151 @@ impl Agent {
         Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic))
     }
 
+    /// A08 (amendment of 10 Dec 2026): the single gossip-inbox leg a join
+    /// artifact takes after its pinned exchange failed on transport. The
+    /// recipient's machine and KEM key come from its verified capability
+    /// advert only. With `pinned_machine`, an advert that names another
+    /// machine is refused ([`dm::INBOX_FALLBACK_PIN_MISMATCH`]). The
+    /// admission pre-phase runs after the advert and pairing checks; its
+    /// seam, this agent's own revocation and pairing seam, and a re-read of
+    /// the advert run immediately before the envelope is sealed. One
+    /// publish with a 30 s envelope lifetime: no ACK wait, no retry or
+    /// reissue, no relay and no bus copy.
+    pub(crate) async fn send_direct_inbox_admitted(
+        &self,
+        to: &identity::AgentId,
+        pinned_machine: Option<identity::MachineId>,
+        payload: &[u8],
+        admission: &dm::ArtifactAdmission,
+    ) -> Result<dm::DmReceipt, dm::DmError> {
+        if !self.signing_gate_allows(&self.identity.agent_id()).await {
+            return Err(dm::DmError::EnvelopeConstruction(
+                "signing refused: this machine is not the agent's custodian (ADR-0043 signing gate)"
+                    .to_string(),
+            ));
+        }
+        if *to == self.identity.agent_id() {
+            return Err(dm::DmError::NoConnectivity(
+                "an admitted inbox send is never self-addressed".to_string(),
+            ));
+        }
+        let Some(binding) = self
+            .capability_store
+            .lookup_binding(to)
+            .filter(dm_capability::binding_is_gossip_usable)
+        else {
+            return Err(dm::DmError::RecipientKeyUnavailable(format!(
+                "recipient {} has no gossip-usable capability advert",
+                hex::encode(to.as_bytes())
+            )));
+        };
+        let machine = binding.machine_id;
+        if pinned_machine.is_some_and(|pinned| pinned != machine) {
+            return Err(dm::DmError::NoConnectivity(
+                dm::INBOX_FALLBACK_PIN_MISMATCH.to_string(),
+            ));
+        }
+        if self.recipient_machine_revoked(&machine).await {
+            return Err(dm::DmError::RecipientMachineRevoked { machine });
+        }
+        if let Some(denial) = self.recipient_pairing_denied(to, &machine).await {
+            return Err(dm::DmError::RecipientPairingDenied { denial });
+        }
+        #[cfg(test)]
+        if self.gossip_runtime.is_none() && inbox_standin_enabled(&self.identity.agent_id()) {
+            let Some(seam) = admission().await else {
+                return Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ));
+            };
+            if !self.inbox_seam(
+                to,
+                machine,
+                binding.capabilities.kem_public_key.clone(),
+                seam,
+            )() {
+                return Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ));
+            }
+            if let Ok(mut egress) = INBOX_STANDIN_EGRESS.lock() {
+                egress.push((self.identity.agent_id(), *to, machine, payload.to_vec()));
+            }
+            return Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::GossipInbox));
+        }
+        let Some(runtime) = self.gossip_runtime.as_ref() else {
+            return Err(dm::DmError::LocalGossipUnavailable(
+                "admitted inbox send: no gossip runtime configured".to_string(),
+            ));
+        };
+        let Some(seam) = admission().await else {
+            return Err(dm::DmError::NoConnectivity(
+                dm::PINNED_ADMISSION_REFUSED.to_string(),
+            ));
+        };
+        let seam = self.inbox_seam(
+            to,
+            machine,
+            binding.capabilities.kem_public_key.clone(),
+            seam,
+        );
+        let signing = gossip::SigningContext::from_keypair(self.identity.agent_keypair());
+        self.direct_messaging.record_outgoing_started(*to, None);
+        let published = dm_send::publish_inbox_envelope_once(
+            runtime.pubsub(),
+            &signing,
+            self.identity.agent_id(),
+            self.identity.machine_id(),
+            self.identity.machine_keypair(),
+            *to,
+            machine,
+            &binding.capabilities.kem_public_key,
+            payload,
+            seam,
+        )
+        .await;
+        match published {
+            Ok(true) => {
+                self.direct_messaging
+                    .record_outgoing_succeeded(*to, dm::DmPath::GossipInbox);
+                Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::GossipInbox))
+            }
+            Ok(false) => {
+                self.direct_messaging.record_outgoing_failed(*to);
+                Err(dm::DmError::NoConnectivity(
+                    dm::PINNED_ADMISSION_REFUSED.to_string(),
+                ))
+            }
+            Err(error) => {
+                self.direct_messaging.record_outgoing_failed(*to);
+                Err(error)
+            }
+        }
+    }
+
+    /// The seam of [`Self::send_direct_inbox_admitted`]: the recipient's
+    /// advert is still gossip-usable and names `machine` and the KEM key
+    /// the envelope is sealed to, then this agent's own revocation and
+    /// pairing checks, then the caller's. Synchronous; contention refuses.
+    fn inbox_seam(
+        &self,
+        to: &identity::AgentId,
+        machine: identity::MachineId,
+        kem_public_key: Vec<u8>,
+        caller: dm::SeamAdmission,
+    ) -> impl FnOnce() -> bool + Send + 'static {
+        let capability_store = std::sync::Arc::clone(&self.capability_store);
+        let to = *to;
+        let checks = self.pinned_admission_seam(to, machine, false, caller);
+        move || {
+            capability_store.lookup_binding(&to).is_some_and(|binding| {
+                binding.machine_id == machine
+                    && dm_capability::binding_is_gossip_usable(&binding)
+                    && binding.capabilities.kem_public_key == kem_public_key
+            }) && checks()
+        }
+    }
+
     /// The seam check for a pinned send to `(agent, machine)`: this agent's
     /// own revocation (agent AND resolved machine AND a pending revocation
     /// resync, #1664 review round 3) and ADR-0043 B/P pairing
@@ -13762,6 +15280,39 @@ impl Agent {
                 agents.remove(&self.identity.agent_id());
             }
         }
+    }
+
+    /// Test seam (A08, amendment of 10 Dec 2026): an agent without a gossip
+    /// runtime records each admitted inbox send it would publish, instead
+    /// of failing with no runtime. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn set_inbox_standin_for_testing(&self, enabled: bool) {
+        if let Ok(mut agents) = INBOX_STANDIN.lock() {
+            if enabled {
+                agents.insert(self.identity.agent_id());
+            } else {
+                agents.remove(&self.identity.agent_id());
+            }
+        }
+    }
+
+    /// Test seam: the `(recipient, machine, payload)` of every admitted
+    /// inbox send this agent's stand-in recorded. Test builds only.
+    #[cfg(test)]
+    pub(crate) fn inbox_standin_egress_for_testing(
+        &self,
+    ) -> Vec<(identity::AgentId, identity::MachineId, Vec<u8>)> {
+        let me = self.identity.agent_id();
+        INBOX_STANDIN_EGRESS
+            .lock()
+            .map(|egress| {
+                egress
+                    .iter()
+                    .filter(|(sender, ..)| *sender == me)
+                    .map(|(_, to, machine, payload)| (*to, *machine, payload.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Test seam (x0x #1150, r7h): whether this agent's pinned stand-in is
@@ -15853,9 +17404,22 @@ impl Agent {
         } else {
             None
         };
+        let participation = runtime.pubsub().participation_snapshot();
+        let explicit_opt_in = self
+            .network
+            .as_ref()
+            .is_some_and(|network| network.config().force_advertise_public)
+            || relay_opt_in_explicit();
         let assist_snapshot = network_status
             .as_ref()
-            .map(AnnouncementAssistSnapshot::from_node_status)
+            .map(|status| {
+                AnnouncementAssistSnapshot::from_node_status(
+                    status,
+                    participation.mode,
+                    participation.auto_promoted,
+                    explicit_opt_in,
+                )
+            })
             .unwrap_or_default();
 
         // Include ALL routable addresses (IPv4 and IPv6).
@@ -18335,6 +19899,10 @@ impl Agent {
                     );
                 }
             });
+            self.start_revocation_snapshot_worker(
+                std::sync::Arc::clone(runtime),
+                std::sync::Arc::clone(network),
+            );
         }
 
         if let Err(e) = self.start_capability_advert_service().await {
@@ -18582,10 +20150,11 @@ impl Agent {
         if self.shutdown_token.is_cancelled() {
             return Ok(());
         }
-        match announce_blob::spawn_blob_responder(
+        match announce_blob::spawn_blob_responder_with_consent(
             std::sync::Arc::clone(runtime.pubsub()),
             std::sync::Arc::clone(&self.announce_blob_cache),
             std::sync::Arc::clone(&self.own_cert_pair),
+            std::sync::Arc::clone(&self.user_identity_consented),
         )
         .await
         {
@@ -18674,11 +20243,24 @@ impl Agent {
                 sender_agent_id: self.identity.agent_id(),
             }) as std::sync::Arc<dyn dm_inbox::DirectAckHedge>
         });
-        // ADR-0070 §2: DM acceptance consults this agent's share grants.
-        let config = config.with_share_grant_gate(share_grant::ShareGrantDmGate::new(
-            self.owner_trust.clone(),
-            std::sync::Arc::clone(&self.identity_discovery_cache),
-        ));
+        // ADR-0070 §2: DM acceptance consults owner trust, share grants,
+        // the local requests queue, and the shared pre-decrypt stranger limiter.
+        let mut config = config
+            .with_share_grant_gate(share_grant::ShareGrantDmGate::new(
+                self.owner_trust.clone(),
+                std::sync::Arc::clone(&self.identity_discovery_cache),
+            ))
+            .with_owner_trust(
+                self.owner_trust.clone(),
+                std::sync::Arc::clone(&self.identity_discovery_cache),
+            )
+            .with_stranger_rate_limiter(std::sync::Arc::clone(&self.stranger_rate_limiter));
+        if let Some(requests) = self.dm_requests_store() {
+            config = config.with_dm_requests(requests);
+        }
+        if let Some(validator) = self.plumbing_validator() {
+            config = config.with_plumbing_validator(validator);
+        }
         let service = dm_inbox::DmInboxService::spawn_with_hedge_options(
             std::sync::Arc::clone(runtime.pubsub()),
             signing,
@@ -20224,8 +21806,16 @@ impl Agent {
 
         // 4. Publish on gossip (best-effort — local enforcement happens regardless).
         if let Some(rt) = &self.gossip_runtime {
-            let publish_lock = self.revocation_set.read().await.publish_lock();
-            let _one_round = publish_lock.lock().await;
+            let (publish_lock, snapshot_preempt) = {
+                let set = self.revocation_set.read().await;
+                (set.publish_lock(), set.snapshot_preempt())
+            };
+            // Drop the pre-emption guard as soon as the lock is acquired so
+            // queued snapshots wait on the lock instead of burning bucket tokens.
+            let _one_round = {
+                let _preempt = snapshot_preempt.raise();
+                publish_lock.lock().await
+            };
             let topic = match &record.subject {
                 revocation::RevokedSubject::AgentMachineBinding(_) => REVOCATION_V2_TOPIC,
                 revocation::RevokedSubject::ShareGrant(_) => REVOCATION_V3_TOPIC,
@@ -22167,6 +23757,159 @@ impl Agent {
         )
     }
 
+    fn start_revocation_snapshot_worker(
+        &self,
+        runtime: std::sync::Arc<gossip::GossipRuntime>,
+        network: std::sync::Arc<network::NetworkNode>,
+    ) {
+        if self
+            .revocation_snapshot_worker_started
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return;
+        }
+        if let Ok(mut gate) = self.revocation_snapshot_gate.lock() {
+            gate.anchor_boot_grace(std::time::Instant::now());
+        }
+        let gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
+        let wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
+        let revocation_set = std::sync::Arc::clone(&self.revocation_set);
+        let shutdown_token = self.shutdown_token.clone();
+
+        self.spawn_tracked(async move {
+            loop {
+                if shutdown_token.is_cancelled() {
+                    break;
+                }
+                let live_peers: std::collections::HashSet<[u8; 32]> = network
+                    .gossip_plane_peers()
+                    .await
+                    .into_iter()
+                    .map(|peer| peer.0)
+                    .collect();
+                let current_gen = revocation_set.read().await.generation();
+                let upload_fault = network.upload_cap().fault().is_some();
+                let now = std::time::Instant::now();
+
+                let poll = {
+                    let Ok(mut guard) = gate.lock() else {
+                        break;
+                    };
+                    guard.poll(now, &live_peers, current_gen, upload_fault)
+                };
+
+                for peer in &poll.dropped_never_admitted {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        skipped_reason = "never_admitted",
+                        "revocation snapshot: dropped peer never admitted to gossip plane"
+                    );
+                }
+                for peer in &poll.dropped_disconnected {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        skipped_reason = "disconnected",
+                        "revocation snapshot: dropped peer disconnected before snapshot"
+                    );
+                }
+                for peer in &poll.skipped_cooldown {
+                    tracing::debug!(
+                        target = %hex::encode(peer),
+                        generation = current_gen,
+                        skipped_reason = "cooldown",
+                        "revocation snapshot: skipped peer inside cooldown"
+                    );
+                }
+
+                let next_wake = match poll.outcome {
+                    SnapshotPollOutcome::Publish(plan) => {
+                        let report = run_revocation_snapshot_round(
+                            &revocation_set,
+                            &runtime,
+                            plan.target,
+                            &shutdown_token,
+                        )
+                        .await;
+                        tracing::info!(
+                            target = %hex::encode(plan.target),
+                            trigger = plan.trigger.as_str(),
+                            generation = report.generation,
+                            cohort_size = plan.cohort.len(),
+                            batches = report.total_batches,
+                            v2_outcome = report.carrier_outcomes[0].1,
+                            v3_outcome = report.carrier_outcomes[1].1,
+                            v1_outcome = report.carrier_outcomes[2].1,
+                            any_sent = report.any_open_carrier_sent,
+                            aborted_early = report.aborted_early,
+                            abort_reason = report
+                                .abort_reason
+                                .map(SnapshotAbortReason::as_str)
+                                .unwrap_or("none"),
+                            "revocation snapshot round finished"
+                        );
+                        let done_at = std::time::Instant::now();
+                        let Ok(mut guard) = gate.lock() else {
+                            break;
+                        };
+                        guard.finish_round(
+                            &plan,
+                            report.any_open_carrier_sent && !report.aborted_early,
+                            report.generation,
+                            done_at,
+                        );
+                        guard.next_wake_after_round(done_at)
+                    }
+                    SnapshotPollOutcome::SkippedUploadFault { target, next_wake } => {
+                        tracing::debug!(
+                            target = %hex::encode(target),
+                            generation = current_gen,
+                            skipped_reason = "fault",
+                            "revocation snapshot: skipped round due to upload_cap fault"
+                        );
+                        Some(next_wake)
+                    }
+                    SnapshotPollOutcome::BucketEmpty { target, next_wake } => {
+                        tracing::debug!(
+                            target = %hex::encode(target),
+                            generation = current_gen,
+                            skipped_reason = "bucket",
+                            "revocation snapshot: token bucket empty, peer waiting in queue"
+                        );
+                        Some(next_wake)
+                    }
+                    SnapshotPollOutcome::BootGrace { next_wake } => Some(next_wake),
+                    SnapshotPollOutcome::Idle { next_wake } => next_wake,
+                };
+
+                match next_wake {
+                    Some(when) => {
+                        let sleep_for = when.saturating_duration_since(std::time::Instant::now());
+                        if sleep_for.is_zero() {
+                            if shutdown_token.is_cancelled() {
+                                break;
+                            }
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::select! {
+                                biased;
+                                () = shutdown_token.cancelled() => break,
+                                () = wake.notified() => {}
+                                () = tokio::time::sleep(sleep_for) => {}
+                            }
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            biased;
+                            () = shutdown_token.cancelled() => break,
+                            () = wake.notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// Start the background identity heartbeat task.
     ///
     /// Idempotent — if the heartbeat is already running, returns `Ok(())` immediately.
@@ -22205,6 +23948,8 @@ impl Agent {
         let lifecycle_reconnects = std::sync::Arc::clone(&active_reconnects);
         let event_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
         let lifecycle_online_wake = std::sync::Arc::clone(&self.online_reconnector_wake);
+        let revocation_snapshot_gate = std::sync::Arc::clone(&self.revocation_snapshot_gate);
+        let revocation_snapshot_wake = std::sync::Arc::clone(&self.revocation_snapshot_wake);
         self.spawn_tracked(async move {
             let mut rx = network.subscribe();
             tracing::info!("Network event reconciliation listener started");
@@ -22272,6 +24017,22 @@ impl Agent {
                         }
                         network.clear_last_disconnect_reason(peer_id);
                         event_online_wake.notify_one();
+                        if let Ok(mut gate) = revocation_snapshot_gate.lock() {
+                            match gate.enqueue(peer_id, std::time::Instant::now()) {
+                                SnapshotEnqueueOutcome::Enqueued { dropped_oldest } => {
+                                    if let Some(dropped) = dropped_oldest {
+                                        tracing::debug!(
+                                            target = %hex::encode(peer_id),
+                                            dropped = %hex::encode(dropped),
+                                            skipped_reason = "queue_drop",
+                                            "revocation snapshot: queue full, dropped oldest peer"
+                                        );
+                                    }
+                                    revocation_snapshot_wake.notify_one();
+                                }
+                                SnapshotEnqueueOutcome::AlreadyQueued => {}
+                            }
+                        }
                         // Record the peer's observed remote address into the
                         // machine discovery cache so the proactive-reconnect
                         // path (lib.rs candidate_addrs loop) finds a non-empty
@@ -22541,6 +24302,14 @@ impl Agent {
         let revocation_set = std::sync::Arc::clone(&self.revocation_set);
         let move_state_direct = std::sync::Arc::clone(&self.move_state);
         let history_handle = self.history_handle.clone();
+        let owner_trust = self.owner_trust.clone();
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            self.owner_trust.clone(),
+            std::sync::Arc::clone(&self.identity_discovery_cache),
+        );
+        let dm_requests_slot = std::sync::Arc::clone(&self.dm_requests);
+        let stranger_rate_limiter = std::sync::Arc::clone(&self.stranger_rate_limiter);
+        let plumbing_validator_slot = std::sync::Arc::clone(&self.plumbing_validator);
         let token = self.shutdown_token.clone();
         let observed_prefix_enabled = self.observed_prefix_enabled;
         let dm_inbox_service = std::sync::Arc::clone(&self.dm_inbox_service);
@@ -22722,40 +24491,6 @@ impl Agent {
                     });
                     raw_delivery_from_ingress(entry, registry, evidence_ready.then_some(&evidence), sender, machine_id, dm_capability::now_unix_ms(), ingress)
                 };
-
-                // Evaluate trust for the (AgentId, MachineId) pair.
-                let trust_decision = {
-                    let contacts = contact_store.read().await;
-                    let evaluator = trust::TrustEvaluator::new(&contacts);
-                    let ctx = trust::TrustContext {
-                        agent_id: &sender,
-                        machine_id: &machine_id,
-                    };
-                    Some(evaluator.evaluate(&ctx))
-                };
-
-                tracing::debug!(
-                    target: "dm.trace",
-                    stage = "inbound_trust_evaluated",
-                    sender = %hex::encode(sender.as_bytes()),
-                    machine_id = %hex::encode(machine_id.as_bytes()),
-                    path = "raw_quic",
-                    verified,
-                    decision = ?trust_decision,
-                    digest = %digest,
-                );
-
-                tracing::info!(
-                    target: "x0x::direct",
-                    stage = "recv",
-                    sender_prefix = %network::hex_prefix(&sender.0, 4),
-                    machine_prefix = %network::hex_prefix(&machine_id.0, 4),
-                    raw_bytes,
-                    payload_bytes,
-                    verified,
-                    trust_decision = ?trust_decision,
-                    "direct message received; dispatching to subscribers"
-                );
 
                 // Enforcement point — direct path revocation gate (issue #179).
                 // Mirrors EP3 (dm_inbox) + the relay gate (peer_relay). EP5
@@ -22957,6 +24692,113 @@ impl Agent {
                     }
                 }
 
+                // Explicit denials and pre-dispatch stranger rate limit run
+                // before post-dispatch allowlist evaluation.
+                let base_decision = {
+                    let contacts = contact_store.read().await;
+                    let evaluator = trust::TrustEvaluator::new(&contacts);
+                    let ctx = trust::TrustContext {
+                        agent_id: &sender,
+                        machine_id: &machine_id,
+                    };
+                    evaluator.evaluate(&ctx)
+                };
+                if matches!(
+                    base_decision,
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                ) {
+                    dm.record_incoming_trust_rejected(sender);
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_rejected_phase_a",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        decision = ?base_decision,
+                        "raw direct message dropped by contact-store explicit deny"
+                    );
+                    continue;
+                }
+                let rate_exempt = matches!(
+                    base_decision,
+                    trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
+                ) || dm_inbox::is_relationship_peer_in(
+                    &authenticated_machine_bindings,
+                    sender,
+                )
+                .await
+                    || owner_trust
+                        .is_cached_same_owner(
+                            &discovery_cache,
+                            &revocation_set,
+                            &sender,
+                            &machine_id,
+                            verified,
+                        )
+                        .await;
+                if !rate_exempt && !stranger_rate_limiter.check_and_consume(sender) {
+                    dm.record_incoming_stranger_rate_limited();
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_stranger_rate_limited",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        "raw direct message silently dropped by stranger rate limiter"
+                    );
+                    continue;
+                }
+
+                let (evaluated_decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+                    &contact_store,
+                    &owner_trust,
+                    &discovery_cache,
+                    &revocation_set,
+                    &share_grant_gate,
+                    &sender,
+                    &machine_id,
+                    verified,
+                )
+                .await;
+                if !evidence_busy
+                    && matches!(
+                        evaluated_decision,
+                        trust::TrustDecision::RejectBlocked
+                            | trust::TrustDecision::RejectMachineMismatch
+                    )
+                {
+                    dm.record_incoming_trust_rejected(sender);
+                    tracing::debug!(
+                        target: "x0x::direct",
+                        stage = "recv_rejected_phase_b",
+                        sender_prefix = %network::hex_prefix(&sender.0, 4),
+                        decision = ?evaluated_decision,
+                        "raw direct message dropped by contact-store explicit deny"
+                    );
+                    continue;
+                }
+                let trust_decision = Some(evaluated_decision);
+
+                tracing::debug!(
+                    target: "dm.trace",
+                    stage = "inbound_trust_evaluated",
+                    sender = %hex::encode(sender.as_bytes()),
+                    machine_id = %hex::encode(machine_id.as_bytes()),
+                    path = "raw_quic",
+                    verified,
+                    decision = ?trust_decision,
+                    digest = %digest,
+                );
+
+                tracing::info!(
+                    target: "x0x::direct",
+                    stage = "recv",
+                    sender_prefix = %network::hex_prefix(&sender.0, 4),
+                    machine_prefix = %network::hex_prefix(&machine_id.0, 4),
+                    raw_bytes,
+                    payload_bytes,
+                    verified,
+                    trust_decision = ?trust_decision,
+                    "direct message received; dispatching to subscribers"
+                );
+
                 // Register and mark the sender as connected for future reverse
                 // direct sends — only with EVIDENCE (#898): the discovery-cache
                 // binding matches this transport-authentic machine, OR an
@@ -22993,7 +24835,23 @@ impl Agent {
                         .unwrap_or_default()
                         .to_vec()
                 };
-                dispatch_raw_direct_after_gates(
+                let dm_requests_snapshot = dm_requests_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let plumbing_validator_snapshot = plumbing_validator_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let policy_gate = RawDirectPolicyGate {
+                    owner_trust: &owner_trust,
+                    discovery_cache: &discovery_cache,
+                    revocation_set: &revocation_set,
+                    dm_requests: dm_requests_snapshot.as_ref(),
+                    plumbing_validator: plumbing_validator_snapshot.as_ref(),
+                    evidence_busy,
+                };
+                dispatch_raw_direct_after_gates_with_policy(
                     &dm,
                     history_handle.as_ref(),
                     &typed_routes,
@@ -23006,6 +24864,7 @@ impl Agent {
                         observed_origin,
                         digest,
                     },
+                    Some(&policy_gate),
                 )
                 .await;
             }
@@ -27868,6 +29727,12 @@ impl AgentBuilder {
         let user_consent_path = storage::user_consent_path(self.identity_dir.as_deref());
         let user_consent_loaded =
             load_applicable_user_consent(user_consent_path.as_deref(), &identity).await;
+        let dm_inflight_acks = std::sync::Arc::new(dm::InFlightAcks::new());
+        if let Some(handle) = history_handle.clone() {
+            dm_inflight_acks.set_late_delivery_hook(Box::new(move |request_id| {
+                handle.mirror_dm_delivery(request_id, None, history::DmDeliveryState::Delivered);
+            }));
+        }
         Ok(Agent {
             move_state,
             move_state_load_failed,
@@ -27914,7 +29779,17 @@ impl AgentBuilder {
             rendezvous_advertised: std::sync::atomic::AtomicBool::new(false),
             contact_store,
             direct_messaging,
+            dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
+            stranger_rate_limiter: std::sync::Arc::new(
+                dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
+            ),
+            plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
+            revocation_snapshot_gate: std::sync::Arc::new(std::sync::Mutex::new(
+                RevocationSnapshotGate::new(std::time::Instant::now()),
+            )),
+            revocation_snapshot_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
+            revocation_snapshot_worker_started: std::sync::atomic::AtomicBool::new(false),
             active_reconnects: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -27948,7 +29823,7 @@ impl AgentBuilder {
             verified_cert_tx: std::sync::Arc::new(tokio::sync::broadcast::Sender::new(
                 VERIFIED_CERT_EVENT_CAPACITY,
             )),
-            dm_inflight_acks: std::sync::Arc::new(dm::InFlightAcks::new()),
+            dm_inflight_acks,
             recent_delivery_cache: std::sync::Arc::new(dm::RecentDeliveryCache::with_defaults()),
             capability_advert_service: tokio::sync::Mutex::new(None),
             selection_skew: std::sync::Arc::new(SelectionSkew::default()),
@@ -32304,91 +34179,293 @@ mod tests {
 
     mod announcement_role_honesty {
         use super::*;
+        use crate::gossip::{AutoPromoteTransition, ParticipationMode, PublicAutoPromoteTracker};
+        use ant_quic::ReachabilityScope;
 
-        /// #398: a NATed desktop's DEFAULT announcement must not claim
-        /// relay/coordinator capability. `relay_service_enabled` is true on
-        /// every default daemon (the local MASQUE server always runs), so
-        /// gating on it alone advertised is_coordinator/is_relay = true for
-        /// nodes that cannot serve third parties — coordinator/relay
-        /// selection then picked NATed desktops. An OBSERVED reflexive
-        /// address alone (`has_global_address = true`, scope LocalNetwork)
-        /// must NOT flip the flags.
-        #[test]
-        fn nat_default_daemon_does_not_advertise_relay_or_coordinator() {
-            let status = ant_quic::NodeStatus {
-                // OBSERVED_ADDRESS reflexive candidate exists — address
-                // property, NOT verified inbound reachability.
-                has_global_address: true,
-                // No peer-verified inbound evidence at global scope.
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::LocalNetwork),
-                can_receive_direct: false,
-                port_mapping_active: false,
-                // Services running (they always are).
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
-                ..ant_quic::NodeStatus::default()
-            };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(
-                snapshot.relay_capable,
-                Some(false),
-                "NATed default must not advertise relay capability"
-            );
-            assert_eq!(
-                snapshot.coordinator_capable,
-                Some(false),
-                "NATed default must not advertise coordinator capability"
-            );
+        struct PredicateCase {
+            name: &'static str,
+            scope: Option<ReachabilityScope>,
+            port_mapping_active: bool,
+            has_global_address: bool,
+            relay_service_enabled: bool,
+            coordinator_service_enabled: bool,
+            mode: ParticipationMode,
+            auto_promoted: bool,
+            opt_in: bool,
+            expect_relay: bool,
+            expect_coordinator: bool,
         }
 
-        /// #398: peer-verified inbound reachability at GLOBAL scope is the
-        /// primary honest signal — a public node (VPS) may advertise both.
         #[test]
-        fn globally_verified_node_advertises_capabilities() {
-            let status = ant_quic::NodeStatus {
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::Global),
-                can_receive_direct: true,
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
-                ..ant_quic::NodeStatus::default()
-            };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(true));
-            assert_eq!(snapshot.coordinator_capable, Some(true));
+        fn announcement_assist_predicate_table() {
+            let cases = [
+                PredicateCase {
+                    name: "nat_local_leaf_default",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "port_mapping_only_leaf_does_not_qualify",
+                    scope: None,
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "port_mapping_only_full_does_not_qualify",
+                    scope: None,
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_leaf_relay_true_coordinator_false",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_leaf_relay_service_off_advertises_nothing",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: false,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "global_full_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "global_auto_promoted_leaf_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: true,
+                    opt_in: false,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "global_leaf_explicit_opt_in_advertises_both",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: false,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "local_network_full_without_opt_in_false",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: false,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "loopback_auto_promoted_without_opt_in_false",
+                    scope: Some(ReachabilityScope::Loopback),
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: true,
+                    opt_in: false,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+                PredicateCase {
+                    name: "none_scope_with_opt_in_advertises_both",
+                    scope: None,
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "local_scope_with_opt_in_advertises_both",
+                    scope: Some(ReachabilityScope::LocalNetwork),
+                    port_mapping_active: false,
+                    has_global_address: false,
+                    relay_service_enabled: true,
+                    coordinator_service_enabled: true,
+                    mode: ParticipationMode::Leaf,
+                    auto_promoted: false,
+                    opt_in: true,
+                    expect_relay: true,
+                    expect_coordinator: true,
+                },
+                PredicateCase {
+                    name: "services_disabled_never_advertised_even_with_global_full_opt_in",
+                    scope: Some(ReachabilityScope::Global),
+                    port_mapping_active: true,
+                    has_global_address: true,
+                    relay_service_enabled: false,
+                    coordinator_service_enabled: false,
+                    mode: ParticipationMode::Full,
+                    auto_promoted: true,
+                    opt_in: true,
+                    expect_relay: false,
+                    expect_coordinator: false,
+                },
+            ];
+
+            for case in cases {
+                let status = ant_quic::NodeStatus {
+                    has_global_address: case.has_global_address,
+                    direct_reachability_scope: case.scope,
+                    can_receive_direct: case.scope.is_some(),
+                    port_mapping_active: case.port_mapping_active,
+                    relay_service_enabled: case.relay_service_enabled,
+                    coordinator_service_enabled: case.coordinator_service_enabled,
+                    ..ant_quic::NodeStatus::default()
+                };
+                let snapshot = AnnouncementAssistSnapshot::from_node_status(
+                    &status,
+                    case.mode,
+                    case.auto_promoted,
+                    case.opt_in,
+                );
+                assert_eq!(
+                    snapshot.relay_capable,
+                    Some(case.expect_relay),
+                    "case {}: relay_capable mismatch",
+                    case.name
+                );
+                assert_eq!(
+                    snapshot.coordinator_capable,
+                    Some(case.expect_coordinator),
+                    "case {}: coordinator_capable mismatch",
+                    case.name
+                );
+            }
         }
 
-        /// #398: an active router port mapping (UPnP listener-bound
-        /// external address) is plausibly publicly reachable — may
-        /// advertise even without peer-verified scope.
         #[test]
-        fn port_mapped_node_advertises_capabilities() {
-            let status = ant_quic::NodeStatus {
+        fn auto_promote_tracker_rejects_port_mapping_only_and_honours_opt_in() {
+            use crate::gossip::participation::{
+                AUTO_PROMOTE_NEGATIVE_THRESHOLD, AUTO_PROMOTE_POSITIVE_THRESHOLD,
+            };
+
+            let port_mapped_only = ant_quic::NodeStatus {
                 direct_reachability_scope: None,
                 can_receive_direct: false,
                 port_mapping_active: true,
-                relay_service_enabled: true,
-                coordinator_service_enabled: true,
+                has_global_address: true,
                 ..ant_quic::NodeStatus::default()
             };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(true));
-            assert_eq!(snapshot.coordinator_capable, Some(true));
-        }
-
-        /// #398: capability still requires the service — reachability
-        /// alone is not enough when the service is off.
-        #[test]
-        fn reachable_node_without_service_advertises_nothing() {
-            let status = ant_quic::NodeStatus {
-                direct_reachability_scope: Some(ant_quic::ReachabilityScope::Global),
+            let global_verified = ant_quic::NodeStatus {
+                direct_reachability_scope: Some(ReachabilityScope::Global),
                 can_receive_direct: true,
-                relay_service_enabled: false,
-                coordinator_service_enabled: false,
+                port_mapping_active: false,
+                has_global_address: true,
                 ..ant_quic::NodeStatus::default()
             };
-            let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
-            assert_eq!(snapshot.relay_capable, Some(false));
-            assert_eq!(snapshot.coordinator_capable, Some(false));
+
+            let mut tracker = PublicAutoPromoteTracker::new(true, false);
+            for _ in 0..=AUTO_PROMOTE_POSITIVE_THRESHOLD {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert!(!tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&global_verified, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&global_verified, false)),
+                AutoPromoteTransition::Promote
+            );
+            assert!(tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_NEGATIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&port_mapped_only, false)),
+                AutoPromoteTransition::Demote
+            );
+            assert!(!tracker.is_promoted());
+
+            for _ in 0..(AUTO_PROMOTE_POSITIVE_THRESHOLD - 1) {
+                assert_eq!(
+                    tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
+                    AutoPromoteTransition::None
+                );
+            }
+            assert_eq!(
+                tracker.tick(network::is_plausibly_public(&port_mapped_only, true)),
+                AutoPromoteTransition::Promote
+            );
+            assert!(tracker.is_promoted());
         }
     }
 
@@ -33105,6 +35182,522 @@ mod tests {
             typed_rx.try_recv().is_err(),
             "rejected trust never reaches typed route"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_parity_queues_verified_stranger_and_refuses_ownerless() {
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let verified_stranger = identity::AgentKeypair::generate().expect("verified stranger");
+        let ownerless_stranger = identity::AgentKeypair::generate().expect("ownerless stranger");
+        let machine_v = identity::MachineId([0xB1; 32]);
+        let machine_o = identity::MachineId([0xB2; 32]);
+
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, tempdir.path()).expect("history");
+        let history_handle = history_svc.handle();
+
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(
+            Some(local_owner.user_id()),
+            std::sync::Arc::clone(&bindings),
+        );
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let dm_requests = std::sync::Arc::new(
+            dm_requests::DmRequestsStore::open_in_memory().expect("dm_requests"),
+        );
+
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &verified_stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            verified_stranger.agent_id(),
+            DiscoveredAgent {
+                agent_id: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: verified_stranger.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+
+        let policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: false,
+        };
+
+        // 1. Verified stranger with valid owner cert -> queued in dm_requests.db,
+        //    never reaches history or subscribe_direct().
+        let msg_v = b"raw-quic hello from verified stranger".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                digest: direct::dm_payload_digest_hex(&msg_v),
+                data: msg_v.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "queued raw DM must not fan out"
+        );
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 1);
+
+        // 1b. Malformed binary prefix or bare JSON tag smuggling MUST be queued,
+        //     never exempted.
+        for smuggled in [
+            b"X0XEVH1 stranger spam text".to_vec(),
+            br#"{"type":"offer","text":"stranger spam"}"#.to_vec(),
+            br#"{"type":"file-offer","filename":"spam.txt"}"#.to_vec(),
+        ] {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                RawDirectDelivery {
+                    sender: verified_stranger.agent_id(),
+                    machine_id: machine_v,
+                    digest: direct::dm_payload_digest_hex(&smuggled),
+                    data: smuggled,
+                    verified: true,
+                    trust_decision: Some(trust::TrustDecision::Unknown),
+                    observed_origin: None,
+                },
+                Some(&policy),
+            )
+            .await;
+            assert!(generic.try_recv().is_none());
+        }
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
+
+        // 2. Ownerless stranger -> refused, neither queued nor delivered.
+        let msg_o = b"raw-quic hello from ownerless stranger".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: ownerless_stranger.agent_id(),
+                machine_id: machine_o,
+                digest: direct::dm_payload_digest_hex(&msg_o),
+                data: msg_o,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "neither queued nor refused raw DMs enter history.db"
+        );
+
+        // 3. Valid decoded internal plumbing frame from non-Trusted peer skips
+        //    queue/refuse and NEVER enters history.db.
+        let handoff = groups::eviction::EvictionHandoffV1 {
+            stable_group_id: "g1".to_string(),
+            target: [1; 32],
+            observed_parent_head: "h1".to_string(),
+            revocation_records: Vec::new(),
+            self_leave_commit: Some("h1".to_string()),
+            expired_certificate: None,
+            renewed_certificate: None,
+        };
+        let plumbing = groups::eviction::encode_handoff(&handoff).expect("encode handoff");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                digest: direct::dm_payload_digest_hex(&plumbing),
+                data: plumbing.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        let delivered = generic
+            .try_recv()
+            .expect("decoded plumbing frame delivered on raw QUIC");
+        assert_eq!(delivered.payload, plumbing);
+        assert_eq!(
+            delivered.trust_decision,
+            Some(trust::TrustDecision::Unknown)
+        );
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 4);
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "non-Accept plumbing frame must never enter history.db"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_busy_evidence_dispatches_revocation_push_and_plumbing_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let stranger_machine = identity::MachineId([0x77; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+
+        let (rev_tx, mut rev_rx) = tokio::sync::mpsc::channel(4);
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel(4);
+        let typed_routes = vec![
+            dm_inbox::DmTypedPayloadRoute {
+                prefix: revocation_push::GRANT_REVOCATION_PUSH_PREFIX.to_vec(),
+                sender: rev_tx,
+                durable_completion: false,
+                validator: None,
+            },
+            dm_inbox::DmTypedPayloadRoute {
+                prefix: share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+                sender: grant_tx,
+                durable_completion: true,
+                validator: None,
+            },
+        ];
+
+        let busy_policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: true,
+        };
+
+        // 1. RevocationPush typed route still dispatches while evidence is busy.
+        let mut rev_payload = revocation_push::GRANT_REVOCATION_PUSH_PREFIX.to_vec();
+        rev_payload.extend_from_slice(b"raw-rev-push");
+        let out = dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&rev_payload),
+                data: rev_payload.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert_eq!(out, dm_inbox::TypedRouteOutcome::Recognized);
+        assert_eq!(rev_rx.try_recv().expect("rev routed").payload, rev_payload);
+
+        // 2. ShareGrant typed route is dropped while evidence is busy.
+        let mut grant_payload = share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        grant_payload.extend_from_slice(b"raw-grant");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&grant_payload),
+                data: grant_payload,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(grant_rx.try_recv().is_err());
+        assert!(generic.try_recv().is_none());
+
+        // 3. Valid internal plumbing still dispatches while evidence is busy
+        //    without entering history.db.
+        let handoff = groups::eviction::EvictionHandoffV1 {
+            stable_group_id: "g-raw-busy".to_string(),
+            target: [3; 32],
+            observed_parent_head: "h3".to_string(),
+            revocation_records: Vec::new(),
+            self_leave_commit: Some("h3".to_string()),
+            expired_certificate: None,
+            renewed_certificate: None,
+        };
+        let plumbing = groups::eviction::encode_handoff(&handoff).expect("encode");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&plumbing),
+                data: plumbing.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        let delivered = generic.try_recv().expect("plumbing delivered on raw Busy");
+        assert_eq!(delivered.payload, plumbing);
+        assert_eq!(
+            delivered.trust_decision,
+            Some(trust::TrustDecision::Unknown)
+        );
+
+        // 4. Generic stranger DM is dropped while evidence is busy (no queue, no history).
+        let plain = b"generic dm while busy".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: stranger.agent_id(),
+                machine_id: stranger_machine,
+                digest: direct::dm_payload_digest_hex(&plain),
+                data: plain,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+        assert!(history_handle
+            .store()
+            .query(&history::HistoryQuery::default())
+            .expect("query")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue2470_raw_quic_trusted_demoted_with_busy_evidence_never_delivers_accept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x79; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let devices = std::sync::Arc::new(
+            owner_sync::OwnerSyncStore::load(dir.path())
+                .await
+                .expect("owner sync store"),
+        );
+        owner_trust.install_device_store(std::sync::Arc::clone(&devices));
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let contacts = std::sync::Arc::new(tokio::sync::RwLock::new(contacts::ContactStore::new(
+            dir.path().join("contacts.json"),
+        )));
+        let share_grant_gate = share_grant::ShareGrantDmGate::new(
+            owner_trust.clone(),
+            std::sync::Arc::clone(&discovery_cache),
+        );
+
+        let now_ms = dm::now_unix_ms();
+        let policy = std::sync::Arc::new(peer_evidence::RuntimePolicy::new(
+            local_agent.agent_id(),
+            owner_trust.clone(),
+            std::sync::Arc::clone(&revocations),
+        ));
+        let evidence_store = std::sync::Arc::new(
+            peer_evidence::PeerEvidenceStore::open(
+                dir.path(),
+                peer_evidence::EvidenceConfig::default(),
+                policy,
+                now_ms,
+            )
+            .expect("open evidence"),
+        );
+        let (evidence_runtime, _ready) =
+            peer_evidence::EvidenceRuntime::loading_store_for_test(evidence_store);
+        owner_trust.install_evidence(&evidence_runtime);
+
+        contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Trusted);
+        contacts.write().await.remove(&sender.agent_id());
+
+        let (decision, evidence_busy) = evaluate_raw_direct_post_phase_a_trust(
+            &contacts,
+            &owner_trust,
+            &discovery_cache,
+            &revocations,
+            &share_grant_gate,
+            &sender.agent_id(),
+            &sender_machine,
+            true,
+        )
+        .await;
+        assert!(evidence_busy);
+        assert_eq!(decision, trust::TrustDecision::Unknown);
+
+        contacts
+            .write()
+            .await
+            .set_trust(&sender.agent_id(), contacts::TrustLevel::Known);
+        let (known_decision, known_busy) = evaluate_raw_direct_post_phase_a_trust(
+            &contacts,
+            &owner_trust,
+            &discovery_cache,
+            &revocations,
+            &share_grant_gate,
+            &sender.agent_id(),
+            &sender_machine,
+            true,
+        )
+        .await;
+        assert!(known_busy);
+        assert_eq!(known_decision, trust::TrustDecision::AcceptWithFlag);
+
+        let (grant_tx, mut grant_rx) = tokio::sync::mpsc::channel(4);
+        let typed_routes = vec![dm_inbox::DmTypedPayloadRoute {
+            prefix: share_grant::SHARE_GRANT_DM_PREFIX.to_vec(),
+            sender: grant_tx,
+            durable_completion: true,
+            validator: None,
+        }];
+        let busy_policy = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: true,
+        };
+
+        let plain = b"raw stale accept must withhold".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&plain),
+                data: plain,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+        assert_eq!(dm_requests.count(dm::now_unix_ms()).expect("count"), 0);
+        assert!(history_handle
+            .store()
+            .query(&history::HistoryQuery::default())
+            .expect("query")
+            .is_empty());
+
+        let mut grant_payload = share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        grant_payload.extend_from_slice(b"raw-grant-busy");
+        let grant_out = dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &typed_routes,
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&grant_payload),
+                data: grant_payload,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+            },
+            Some(&busy_policy),
+        )
+        .await;
+        assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
+        assert!(grant_rx.try_recv().is_err());
+        assert!(generic.try_recv().is_none());
     }
 
     #[tokio::test]
@@ -34664,6 +37257,425 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+    }
+
+    async fn issue2454_agent_with_history(dir: &std::path::Path) -> Agent {
+        Agent::builder()
+            .with_identity_dir(dir)
+            .with_machine_key(dir.join("machine.key"))
+            .with_agent_key_path(dir.join("agent.key"))
+            .with_contact_store_path(dir.join("contacts.json"))
+            .with_history(history::HistoryConfig {
+                enabled: true,
+                db_path: Some(dir.join("history.db")),
+                ..history::HistoryConfig::default()
+            })
+            .build()
+            .await
+            .expect("agent with history")
+    }
+
+    /// #2454: the outbound rows of the DM scope with `to`, each with its
+    /// delivery state, once `done` accepts them (the writer is async).
+    async fn issue2454_rows_until(
+        agent: &Agent,
+        to: &identity::AgentId,
+        done: impl Fn(&[(history::StoredRecord, Option<history::DmDeliveryState>)]) -> bool,
+    ) -> Vec<(history::StoredRecord, Option<history::DmDeliveryState>)> {
+        let store = agent.history_handle.as_ref().expect("history").store();
+        let query = history::HistoryQuery {
+            scope: Some(history::Scope::Dm(hex::encode(to.as_bytes()))),
+            ..Default::default()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let rows: Vec<_> = store
+                .query(&query)
+                .expect("query")
+                .into_iter()
+                .filter(|r| r.record.direction == history::Direction::Outbound)
+                .collect();
+            let ids: Vec<[u8; 32]> = rows.iter().map(|r| r.record.msg_id).collect();
+            let states = store.dm_delivery_states(&ids).expect("states");
+            let rows: Vec<_> = rows
+                .into_iter()
+                .map(|r| {
+                    let state = states.get(&r.record.msg_id).copied();
+                    (r, state)
+                })
+                .collect();
+            if done(&rows) || std::time::Instant::now() >= deadline {
+                return rows;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    /// #2454: a timeout (the `504`) reads `ack_unknown`; a refusal or hard
+    /// error reads `failed`; success reads `delivered` only with proof of
+    /// delivery, else `ack_unknown` (review B).
+    #[test]
+    fn issue2454_send_result_maps_to_delivery_state() {
+        let timeout: Result<(), dm::DmError> = Err(dm::DmError::Timeout {
+            retries: 1,
+            elapsed: std::time::Duration::from_secs(8),
+            reason: dm::TimeoutReason::Deadline,
+            stages: None,
+        });
+        assert_eq!(
+            sent_delivery_state(&timeout, false),
+            history::DmDeliveryState::AckUnknown
+        );
+        let refused: Result<(), dm::DmError> = Err(dm::DmError::RecipientCapabilityPending {
+            capability: "dm.v2",
+        });
+        assert_eq!(
+            sent_delivery_state(&refused, false),
+            history::DmDeliveryState::Failed
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), true),
+            history::DmDeliveryState::Delivered
+        );
+        assert_eq!(
+            sent_delivery_state::<()>(&Ok(()), false),
+            history::DmDeliveryState::AckUnknown,
+            "an Ok without a durable receipt is not proof of delivery"
+        );
+    }
+
+    /// #2454 review B: an Ok send without a durable receipt (a v1 send to
+    /// a peer) reads `ack_unknown`; the ledger's receipt reads `delivered`.
+    #[tokio::test]
+    async fn issue2454_ok_send_is_delivered_only_with_a_receipt() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let peer = identity::AgentId([0x33; 32]);
+        let acks = agent.dm_inflight_acks();
+        let ok = || -> Result<(dm::DmReceipt, Option<dm::DmAckIngress>), dm::DmError> {
+            Ok((
+                dm::DmReceipt {
+                    request_id: [0; 16],
+                    accepted_at: std::time::Instant::now(),
+                    retries_used: 0,
+                    path: dm::DmPath::GossipInbox,
+                },
+                None,
+            ))
+        };
+        for (request_id, durable) in [([0x46; 16], false), ([0x47; 16], true)] {
+            let (record, _) = agent
+                .outbound_dm_record(&peer, b"issue2454 ok", || request_id)
+                .expect("durable payload");
+            let msg_id = record.msg_id;
+            let history_handle = agent.history_handle.as_ref().expect("history");
+            history_handle.record_outbound_dm(
+                record,
+                request_id,
+                history::OutboundDmWrite::Attempt,
+            );
+            if durable {
+                let _waiter =
+                    acks.register_for_protocol(request_id, dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
+                assert!(acks.resolve_for_protocol(
+                    &request_id,
+                    dm::DM_PROTOCOL_DURABLE_ACK,
+                    peer,
+                    identity::MachineId([0x34; 32]),
+                    dm::DmAckOutcome::Accepted,
+                ));
+            }
+            let proven = matches!(
+                acks.receipt_status(&request_id),
+                dm::DmReceiptStatus::Delivered | dm::DmReceiptStatus::DeliveredLate
+            );
+            assert_eq!(proven, durable);
+            history_handle.mirror_dm_delivery(
+                request_id,
+                Some(msg_id),
+                sent_delivery_state(&ok(), proven),
+            );
+            let want = if durable {
+                history::DmDeliveryState::Delivered
+            } else {
+                history::DmDeliveryState::AckUnknown
+            };
+            let rows = issue2454_rows_until(&agent, &peer, |rows| {
+                rows.iter()
+                    .any(|(r, state)| r.record.msg_id == msg_id && *state == Some(want))
+            })
+            .await;
+            let row = rows.iter().find(|(r, _)| r.record.msg_id == msg_id);
+            assert_eq!(row.map(|(_, state)| *state), Some(Some(want)));
+        }
+    }
+
+    /// #2454 review E: a direct send whose future is dropped mid-flight
+    /// leaves its row `ack_unknown`, not `pending`.
+    #[tokio::test]
+    async fn issue2454_dropped_send_reads_ack_unknown() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5b; 32]);
+        let config = dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        // The send's discovery preflight waits on this writer, so the send
+        // is in flight when the timeout drops it.
+        let held = agent.identity_discovery_cache.write().await;
+        tokio::time::timeout(
+            std::time::Duration::ZERO,
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                b"issue2454 dropped".to_vec(),
+                config,
+            ),
+        )
+        .await
+        .expect_err("the send is still in flight when it is dropped");
+        drop(held);
+        let rows = issue2454_rows_until(&agent, &stranger, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::AckUnknown))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::AckUnknown));
+    }
+
+    /// #2454 review F: a non-durable payload writes no row and no state,
+    /// sent directly or queued.
+    #[tokio::test]
+    async fn issue2454_non_durable_payload_writes_no_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5c; 32]);
+        let mut payload = crate::gui::remote::SHOW_REQUEST_PREFIX.to_vec();
+        payload.extend_from_slice(b"plumbing");
+        assert!(agent
+            .outbound_dm_record(&stranger, &payload, || [0x48; 16])
+            .is_none());
+        assert_eq!(
+            agent
+                .record_queued_dm(&stranger, &payload, [0x48; 16])
+                .await,
+            None
+        );
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                payload,
+                dm::DmSendConfig::default(),
+            ),
+        )
+        .await;
+        agent
+            .history_handle
+            .as_ref()
+            .expect("history")
+            .record_committed(issue2454_marker_row())
+            .await
+            .expect("marker committed after every earlier write");
+        let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
+        assert!(rows.is_empty(), "no row for a non-durable payload");
+    }
+
+    /// #2454 round-2 review: an outbox attempt that runs after the outbox
+    /// settled the send (cancelled → `failed`, or `expired`) does not move
+    /// the row back to `pending`.
+    #[tokio::test]
+    async fn issue2454_outbox_attempt_never_downgrades_a_settled_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let history_handle = agent.history_handle.as_ref().expect("history");
+        for (request_id, settled) in [
+            ([0x49; 16], history::DmDeliveryState::Failed),
+            ([0x4a; 16], history::DmDeliveryState::Expired),
+        ] {
+            let stranger = identity::AgentId([request_id[0]; 32]);
+            let payload = b"issue2454 settled before the attempt".to_vec();
+            let msg_id = agent
+                .record_queued_dm(&stranger, &payload, request_id)
+                .await
+                .expect("the queued row is created");
+            // What the outbox reports when it settles the send.
+            history_handle.mirror_dm_delivery(request_id, None, settled);
+            let config = dm::DmSendConfig {
+                require_durable_app_ack: true,
+                logical_request_id: Some(request_id),
+                ..dm::DmSendConfig::default()
+            };
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                agent.send_direct_queued_attempt(&stranger, payload, config),
+            )
+            .await;
+            history_handle
+                .record_committed(issue2454_marker_row())
+                .await
+                .expect("marker committed after every earlier write");
+            let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0.record.msg_id, msg_id);
+            assert_eq!(rows[0].1, Some(settled), "the attempt kept {settled:?}");
+        }
+    }
+
+    /// An unrelated row; its commit means every write queued before it ran.
+    fn issue2454_marker_row() -> history::HistoryRecord {
+        history::HistoryRecord {
+            msg_id: [0x77; 32],
+            scope: history::Scope::Dm("ee".repeat(32)),
+            author_agent: None,
+            author_machine: None,
+            author_pubkey: None,
+            sent_at_ms: 1,
+            seen_at_ms: 1,
+            direction: history::Direction::Inbound,
+            content_type: "text/plain".into(),
+            payload: b"marker".to_vec(),
+            signed_artifact: None,
+            signature: None,
+            sig_context: None,
+            provenance: history::Provenance::LocalAppDecrypt,
+            replace_key: None,
+            thread_root: None,
+            thread_parent: None,
+            ingress_sender_agent: None,
+            logical_request_id: None,
+        }
+    }
+
+    /// #2454: an Ok send writes one row, `pending` at send and `delivered`
+    /// after; a resend under the same logical id updates that one row.
+    #[tokio::test]
+    async fn issue2454_ok_send_reads_delivered_and_resend_keeps_one_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let self_id = agent.agent_id();
+        let config = dm::DmSendConfig {
+            logical_request_id: Some([0x54; 16]),
+            ..dm::DmSendConfig::default()
+        };
+        for _ in 0..2 {
+            agent
+                .send_direct_with_config_with_provenance(
+                    &self_id,
+                    b"issue2454 delivered".to_vec(),
+                    config.clone(),
+                )
+                .await
+                .expect("self-DM");
+        }
+        let rows = issue2454_rows_until(&agent, &self_id, |rows| {
+            rows.iter()
+                .all(|(_, state)| *state == Some(history::DmDeliveryState::Delivered))
+                && !rows.is_empty()
+        })
+        .await;
+        assert_eq!(rows.len(), 1, "one logical send, one row");
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Delivered));
+        assert_eq!(
+            rows[0].0.record.msg_id,
+            history::HistoryRecord::compute_local_send_msg_id(&[0x54; 16], b"issue2454 delivered")
+        );
+    }
+
+    /// #2454: a send refused before publish leaves a `failed` row.
+    #[tokio::test]
+    async fn issue2454_refused_send_reads_failed() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let stranger = identity::AgentId([0x5a; 32]);
+        let config = dm::DmSendConfig {
+            require_durable_app_ack: true,
+            ..dm::DmSendConfig::default()
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            agent.send_direct_with_config_with_provenance(
+                &stranger,
+                b"issue2454 refused".to_vec(),
+                config,
+            ),
+        )
+        .await
+        .expect("an offline send to an unknown agent ends");
+        let error = result.expect_err("no route to an unknown agent");
+        assert!(
+            !matches!(error, dm::DmError::Timeout { .. }),
+            "expected a refusal, got {error:?}"
+        );
+        let rows = issue2454_rows_until(&agent, &stranger, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::Failed))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Failed));
+    }
+
+    /// #2454: after a 504 the row reads `ack_unknown`; the late ACK the
+    /// receipt ledger records flips the same row to `delivered`.
+    #[tokio::test]
+    async fn issue2454_late_ack_after_ack_unknown_reads_delivered() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        let peer = identity::AgentId([0x31; 32]);
+        let machine = identity::MachineId([0x32; 32]);
+        let request_id = [0x45; 16];
+        let acks = agent.dm_inflight_acks();
+        let _waiter =
+            acks.register_for_protocol(request_id, dm::DM_PROTOCOL_DURABLE_ACK, peer, None);
+        let (record, _) = agent
+            .outbound_dm_record(&peer, b"issue2454 late", || request_id)
+            .expect("durable payload");
+        let msg_id = record.msg_id;
+        let history_handle = agent.history_handle.as_ref().expect("history");
+        history_handle.record_outbound_dm(record, request_id, history::OutboundDmWrite::Attempt);
+        // What the send funnel reports when the ACK window runs out.
+        history_handle.mirror_dm_delivery(
+            request_id,
+            Some(msg_id),
+            sent_delivery_state::<()>(
+                &Err(dm::DmError::Timeout {
+                    retries: 0,
+                    elapsed: std::time::Duration::from_secs(8),
+                    reason: dm::TimeoutReason::Deadline,
+                    stages: None,
+                }),
+                false,
+            ),
+        );
+        acks.abandon(&request_id);
+        let rows = issue2454_rows_until(&agent, &peer, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::AckUnknown))
+        })
+        .await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::AckUnknown));
+
+        assert!(!acks.resolve_for_protocol(
+            &request_id,
+            dm::DM_PROTOCOL_DURABLE_ACK,
+            peer,
+            machine,
+            dm::DmAckOutcome::Accepted,
+        ));
+        assert_eq!(
+            acks.receipt_status(&request_id),
+            dm::DmReceiptStatus::DeliveredLate
+        );
+        let rows = issue2454_rows_until(&agent, &peer, |rows| {
+            rows.iter()
+                .any(|(_, state)| *state == Some(history::DmDeliveryState::Delivered))
+        })
+        .await;
+        assert_eq!(rows.len(), 1, "the late ACK updates the same row");
+        assert_eq!(rows[0].1, Some(history::DmDeliveryState::Delivered));
     }
 
     #[tokio::test]
@@ -39931,6 +42943,69 @@ mod tests {
         assert_eq!(deliveries[0].2, b"dialled".to_vec());
     }
 
+    /// #2487: a leaf-filter push reaches a Leaf over raw QUIC or not at
+    /// all. With no live connection it is skipped before any send: no raw
+    /// dial, no DM inbox publish, no bus. With a live connection it goes
+    /// over raw QUIC and still never touches the inbox.
+    #[tokio::test]
+    async fn issue2487_leaf_push_is_raw_quic_only_and_skips_unconnected_leaves() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+        assert!(agent.network.is_none());
+        agent.set_pinned_standin_strict_resolution_for_testing(true);
+        agent.set_inbox_standin_for_testing(true);
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[],
+            true,
+        ));
+        let leaf = identity::AgentId([0x6c; 32]);
+        let machine = identity::MachineId([0x6d; 32]);
+        agent.capability_store.insert(
+            leaf,
+            machine,
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        );
+        agent
+            .record_authenticated_binding_for_testing(leaf, machine, 1)
+            .await;
+        agent.direct_messaging().mark_connected(leaf, machine).await;
+
+        assert_eq!(
+            agent.send_leaf_filter_push(&leaf, b"push".to_vec()).await,
+            leaf_protocol::LeafPushSendOutcome::NoDirectConnection
+        );
+        assert!(agent
+            .general_raw_standin_deliveries_for_testing()
+            .is_empty());
+        assert!(agent.inbox_standin_egress_for_testing().is_empty());
+        assert!(
+            !agent.has_live_direct_connection(&leaf).await,
+            "a skipped push must not dial"
+        );
+
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[machine],
+            false,
+        ));
+        assert_eq!(
+            agent.send_leaf_filter_push(&leaf, b"live".to_vec()).await,
+            leaf_protocol::LeafPushSendOutcome::Sent
+        );
+        let deliveries = agent.general_raw_standin_deliveries_for_testing();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].2, b"live".to_vec());
+        assert!(agent.inbox_standin_egress_for_testing().is_empty());
+        agent.set_inbox_standin_for_testing(false);
+    }
+
     #[tokio::test]
     async fn send_direct_failure_records_failure_on_peer_relay() {
         // Why: the bookkeeping hook in `send_direct_with_config` is the
@@ -43106,6 +46181,1508 @@ mod tests {
         );
     }
 
+    fn test_machine_id(n: u32) -> [u8; 32] {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&n.to_le_bytes());
+        id
+    }
+
+    #[test]
+    fn revocation_snapshot_gate_cooldown_generation_bypass_and_lru_eviction() {
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationSnapshotGate::new(t0);
+        let peer_a = test_machine_id(1);
+        let live = std::collections::HashSet::from([peer_a]);
+
+        assert_eq!(
+            gate.enqueue(peer_a, t0),
+            SnapshotEnqueueOutcome::Enqueued {
+                dropped_oldest: None
+            }
+        );
+        // First poll stamps admitted_at; not settled yet.
+        let r0 = gate.poll(t0, &live, 10, false);
+        assert!(matches!(r0.outcome, SnapshotPollOutcome::Idle { .. }));
+
+        // After 2 s settle, new machine snapshots.
+        let t_send = t0 + REVOCATION_SNAPSHOT_SETTLE;
+        let r1 = gate.poll(t_send, &live, 10, false);
+        let SnapshotPollOutcome::Publish(plan) = r1.outcome else {
+            panic!("expected Publish for new peer, got {:?}", r1.outcome);
+        };
+        assert_eq!(plan.target, peer_a);
+        assert_eq!(plan.trigger, SnapshotTrigger::New);
+        assert_eq!(plan.cohort, vec![peer_a]);
+        gate.finish_round(&plan, true, 10, t_send);
+
+        // Repeat inside 600 s with unchanged generation is skipped by cooldown.
+        let t_repeat = t_send + std::time::Duration::from_secs(120);
+        gate.enqueue(peer_a, t_repeat);
+        let _ = gate.poll(t_repeat, &live, 10, false);
+        let r2 = gate.poll(t_repeat + REVOCATION_SNAPSHOT_SETTLE, &live, 10, false);
+        assert!(matches!(r2.outcome, SnapshotPollOutcome::Idle { .. }));
+        assert_eq!(r2.skipped_cooldown, vec![peer_a]);
+
+        // Generation bump inside 600 s bypasses the cooldown.
+        let t_bump = t_repeat + std::time::Duration::from_secs(10);
+        gate.enqueue(peer_a, t_bump);
+        let _ = gate.poll(t_bump, &live, 11, false);
+        let r3 = gate.poll(t_bump + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_bypass) = r3.outcome else {
+            panic!("expected GenerationBypass Publish, got {:?}", r3.outcome);
+        };
+        assert_eq!(plan_bypass.trigger, SnapshotTrigger::GenerationBypass);
+        gate.finish_round(&plan_bypass, true, 11, t_bump + REVOCATION_SNAPSHOT_SETTLE);
+
+        // Repeat after 600 s reconnects with SnapshotTrigger::Reconnect.
+        let t_after_cd = t_bump + REVOCATION_SNAPSHOT_SETTLE + REVOCATION_SNAPSHOT_COOLDOWN;
+        gate.enqueue(peer_a, t_after_cd);
+        let _ = gate.poll(t_after_cd, &live, 11, false);
+        let r4 = gate.poll(t_after_cd + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_reconnect) = r4.outcome else {
+            panic!("expected Reconnect Publish, got {:?}", r4.outcome);
+        };
+        assert_eq!(plan_reconnect.trigger, SnapshotTrigger::Reconnect);
+        gate.finish_round(
+            &plan_reconnect,
+            true,
+            11,
+            t_after_cd + REVOCATION_SNAPSHOT_SETTLE,
+        );
+
+        // LRU eviction at 4,096 re-arms peer_a inside its 600 s cooldown.
+        let t_lru = t_after_cd + REVOCATION_SNAPSHOT_SETTLE + std::time::Duration::from_secs(1);
+        for i in 10..=(10 + REVOCATION_SNAPSHOT_LRU_CAP as u32) {
+            gate.arm_cooldown(test_machine_id(i), t_lru, 11);
+        }
+        assert_eq!(gate.cooldown.len(), REVOCATION_SNAPSHOT_LRU_CAP);
+        assert!(
+            !gate.cooldown.contains_key(&peer_a),
+            "peer_a must be evicted once 4,096 newer entries fill the LRU"
+        );
+        // Wait for bucket refill so peer_a can be polled.
+        let t_rearm = t_lru + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+        gate.enqueue(peer_a, t_rearm);
+        let _ = gate.poll(t_rearm, &live, 11, false);
+        let r5 = gate.poll(t_rearm + REVOCATION_SNAPSHOT_SETTLE, &live, 11, false);
+        let SnapshotPollOutcome::Publish(plan_rearm) = r5.outcome else {
+            panic!("expected Publish after LRU eviction, got {:?}", r5.outcome);
+        };
+        assert_eq!(plan_rearm.trigger, SnapshotTrigger::New);
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_gate_cooldown_only_armed_on_sent() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let t0 = std::time::Instant::now();
+        for (idx, non_sent_outcome) in [
+            TargetedPublishOutcome::Deferred,
+            TargetedPublishOutcome::NotConnected,
+            TargetedPublishOutcome::TimedOut,
+            TargetedPublishOutcome::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut gate = RevocationSnapshotGate::new(t0);
+            let peer = test_machine_id(100 + idx as u32);
+            let live = std::collections::HashSet::from([peer]);
+            gate.enqueue(peer, t0);
+            let _ = gate.poll(t0, &live, 0, false);
+            let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+            let SnapshotPollOutcome::Publish(plan) = gate.poll(t1, &live, 0, false).outcome else {
+                panic!("expected Publish");
+            };
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let report = execute_revocation_snapshot_round(
+                &set,
+                plan.target,
+                &shutdown,
+                |_topic, _bytes, _peer, _deadline| async move { Ok(non_sent_outcome) },
+                |_pacing| async {},
+            )
+            .await;
+            assert!(
+                !report.any_open_carrier_sent,
+                "{non_sent_outcome:?} must not count as Sent"
+            );
+            gate.finish_round(
+                &plan,
+                report.any_open_carrier_sent && !report.aborted_early,
+                report.generation,
+                t1,
+            );
+            // No automatic retry: queue is empty.
+            let idle = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 0, false);
+            assert!(matches!(
+                idle.outcome,
+                SnapshotPollOutcome::Idle { next_wake: None }
+            ));
+            // Cooldown was NOT armed: reconnecting immediately snapshots again as New.
+            let t2 = t1 + std::time::Duration::from_secs(2);
+            gate.enqueue(peer, t2);
+            let _ = gate.poll(t2, &live, 0, false);
+            let retry = gate.poll(t2 + REVOCATION_SNAPSHOT_SETTLE, &live, 0, false);
+            let SnapshotPollOutcome::Publish(retry_plan) = retry.outcome else {
+                panic!(
+                    "cooldown must not be armed after {non_sent_outcome:?}, got {:?}",
+                    retry.outcome
+                );
+            };
+            assert_eq!(retry_plan.trigger, SnapshotTrigger::New);
+        }
+    }
+
+    #[test]
+    fn revocation_snapshot_gate_bucket_queue_grace_settle_cohort_and_admit_timeout() {
+        let t0 = std::time::Instant::now();
+
+        // 1. Queue cap 256 with drop-oldest and per-machine dedup.
+        let mut qgate = RevocationSnapshotGate::new(t0);
+        for i in 0..REVOCATION_SNAPSHOT_QUEUE_CAP as u32 {
+            assert_eq!(
+                qgate.enqueue(test_machine_id(i), t0),
+                SnapshotEnqueueOutcome::Enqueued {
+                    dropped_oldest: None
+                }
+            );
+        }
+        assert_eq!(
+            qgate.enqueue(test_machine_id(42), t0),
+            SnapshotEnqueueOutcome::AlreadyQueued
+        );
+        assert_eq!(qgate.queue.len(), REVOCATION_SNAPSHOT_QUEUE_CAP);
+        assert_eq!(
+            qgate.enqueue(test_machine_id(999), t0),
+            SnapshotEnqueueOutcome::Enqueued {
+                dropped_oldest: Some(test_machine_id(0))
+            }
+        );
+        assert_eq!(qgate.queue.len(), REVOCATION_SNAPSHOT_QUEUE_CAP);
+
+        // 2. 5 s boot grace enqueues (does not drop) and serves settled cohort after grace;
+        //    50-peer burst yields ONE round for the 40 settled peers and leaves 10 unsettled queued;
+        //    a never-admitted peer is dropped after 15 s.
+        let mut gate = RevocationSnapshotGate::new(t0);
+        gate.anchor_boot_grace(t0);
+        let settled_peers: Vec<[u8; 32]> = (1..=40).map(test_machine_id).collect();
+        let late_peers: Vec<[u8; 32]> = (41..=50).map(test_machine_id).collect();
+        let never_admitted = test_machine_id(51);
+
+        for &p in &settled_peers {
+            gate.enqueue(p, t0 + std::time::Duration::from_secs(1));
+        }
+        gate.enqueue(never_admitted, t0 + std::time::Duration::from_secs(1));
+        let mut live: std::collections::HashSet<[u8; 32]> = settled_peers.iter().copied().collect();
+
+        // At t+2s: still in 5 s boot grace, but admitted_at is stamped for settled_peers.
+        let during_grace = gate.poll(t0 + std::time::Duration::from_secs(2), &live, 1, false);
+        assert!(matches!(
+            during_grace.outcome,
+            SnapshotPollOutcome::BootGrace { .. }
+        ));
+
+        // At t+4s: late_peers connect and get admitted, so they will not be settled at t+5s.
+        for &p in &late_peers {
+            gate.enqueue(p, t0 + std::time::Duration::from_secs(4));
+            live.insert(p);
+        }
+        let during_grace2 = gate.poll(t0 + std::time::Duration::from_secs(4), &live, 1, false);
+        assert!(matches!(
+            during_grace2.outcome,
+            SnapshotPollOutcome::BootGrace { .. }
+        ));
+
+        // At t+5s: boot grace ends; 40 peers are settled (admitted at t+2s -> 3 s >= 2 s),
+        // 10 late peers are unsettled (admitted at t+4s -> 1 s < 2 s).
+        let t_grace_end = t0 + REVOCATION_SNAPSHOT_BOOT_GRACE;
+        let round1 = gate.poll(t_grace_end, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan1) = round1.outcome else {
+            panic!(
+                "expected Publish after boot grace, got {:?}",
+                round1.outcome
+            );
+        };
+        assert_eq!(
+            plan1.target, settled_peers[0],
+            "oldest settled peer targeted"
+        );
+        assert_eq!(
+            plan1.cohort, settled_peers,
+            "settled cohort served in one round"
+        );
+        gate.finish_round(&plan1, true, 1, t_grace_end);
+
+        // Immediately after round1: 10 unsettled peers + never_admitted remain queued.
+        let after_r1 = gate.poll(t_grace_end, &live, 1, false);
+        assert!(matches!(after_r1.outcome, SnapshotPollOutcome::Idle { .. }));
+        assert_eq!(gate.queue.len(), late_peers.len() + 1);
+
+        // At t+6s (4s + 2s): late_peers are now settled and served using burst token 2.
+        let t_late_settled = t0 + std::time::Duration::from_secs(6);
+        let round2 = gate.poll(t_late_settled, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan2) = round2.outcome else {
+            panic!(
+                "expected burst-2 Publish for late cohort, got {:?}",
+                round2.outcome
+            );
+        };
+        assert_eq!(plan2.target, late_peers[0]);
+        assert_eq!(plan2.cohort, late_peers);
+        gate.finish_round(&plan2, true, 1, t_late_settled);
+
+        // Bucket is now empty (burst 2 exhausted). A new peer settles at t+8s and waits in queue.
+        let peer_wait = test_machine_id(60);
+        gate.enqueue(peer_wait, t_late_settled);
+        live.insert(peer_wait);
+        let _ = gate.poll(t_late_settled, &live, 1, false);
+        let t_wait = t_late_settled + REVOCATION_SNAPSHOT_SETTLE;
+        let empty = gate.poll(t_wait, &live, 1, false);
+        assert!(
+            matches!(
+                empty.outcome,
+                SnapshotPollOutcome::BucketEmpty { target, .. } if target == peer_wait
+            ),
+            "expected BucketEmpty, got {:?}",
+            empty.outcome
+        );
+
+        // At t+16s (1s + 15s): never_admitted is dropped (15 s timeout without plane admission),
+        // while peer_wait is still waiting for the 60 s refill (t_grace_end + 60 s = t+65s).
+        let t_timeout = t0 + std::time::Duration::from_secs(1) + REVOCATION_SNAPSHOT_ADMIT_TIMEOUT;
+        let dropped_res = gate.poll(t_timeout, &live, 1, false);
+        assert_eq!(dropped_res.dropped_never_admitted, vec![never_admitted]);
+        assert!(matches!(
+            dropped_res.outcome,
+            SnapshotPollOutcome::BucketEmpty { .. }
+        ));
+
+        // 2 s settle is anchored at plane admission, NOT enqueue:
+        // peer_delayed is enqueued at t_timeout, admitted only at t_timeout + 5 s.
+        let peer_delayed = test_machine_id(61);
+        gate.enqueue(peer_delayed, t_timeout);
+        let _ = gate.poll(
+            t_timeout + std::time::Duration::from_secs(4),
+            &live,
+            1,
+            false,
+        );
+        live.insert(peer_delayed);
+        let t_admit = t_timeout + std::time::Duration::from_secs(5);
+        let _ = gate.poll(t_admit, &live, 1, false);
+        // After bucket refills at t_grace_end + 60s, peer_wait publishes; then at t_admit + 1s
+        // peer_delayed is NOT settled yet even though 6 s passed since enqueue.
+        let t_refill = t_grace_end + REVOCATION_SNAPSHOT_BUCKET_REFILL;
+        let refilled = gate.poll(t_refill, &live, 1, false);
+        let SnapshotPollOutcome::Publish(plan3) = refilled.outcome else {
+            panic!(
+                "expected Publish after 60 s refill, got {:?}",
+                refilled.outcome
+            );
+        };
+        assert_eq!(plan3.target, peer_wait);
+        gate.finish_round(&plan3, true, 1, t_refill);
+
+        // Separate fresh gate to verify plane-anchored settle directly without bucket interference.
+        let mut sgate = RevocationSnapshotGate::new(t0);
+        let p = test_machine_id(77);
+        sgate.enqueue(p, t0);
+        let empty_live = std::collections::HashSet::new();
+        let _ = sgate.poll(
+            t0 + std::time::Duration::from_secs(5),
+            &empty_live,
+            0,
+            false,
+        );
+        let live_p = std::collections::HashSet::from([p]);
+        // First seen in live plane at t+6s.
+        let r_admit = sgate.poll(t0 + std::time::Duration::from_secs(6), &live_p, 0, false);
+        assert!(matches!(r_admit.outcome, SnapshotPollOutcome::Idle { .. }));
+        // At t+7s (1 s after admission, 7 s after enqueue): still unsettled.
+        let r_early = sgate.poll(t0 + std::time::Duration::from_secs(7), &live_p, 0, false);
+        assert!(matches!(r_early.outcome, SnapshotPollOutcome::Idle { .. }));
+        // At t+8s (2 s after admission): settled!
+        let r_settled = sgate.poll(t0 + std::time::Duration::from_secs(8), &live_p, 0, false);
+        assert!(matches!(r_settled.outcome, SnapshotPollOutcome::Publish(_)));
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_bytes_match_heartbeat_and_handle_empty_and_all_closed() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        // 1. Empty open set yields exactly one empty-set statement per open carrier.
+        let empty_open = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let statement = revocation::encode_empty_set_statement().expect("statement");
+        let sent_empty = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ref = std::sync::Arc::clone(&sent_empty);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let report = execute_revocation_snapshot_round(
+            &empty_open,
+            test_machine_id(1),
+            &shutdown,
+            move |topic, bytes, _peer, deadline| {
+                assert_eq!(deadline, REVOCATION_SNAPSHOT_BATCH_DEADLINE);
+                sent_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(report.total_batches, 3);
+        assert_eq!(
+            *sent_empty.lock().unwrap(),
+            vec![
+                (REVOCATION_V2_TOPIC, statement.clone()),
+                (REVOCATION_V3_TOPIC, statement.clone()),
+                (REVOCATION_TOPIC, statement.clone()),
+            ]
+        );
+
+        // 2. Non-empty set: snapshot bytes equal heartbeat bytes per carrier.
+        let mut populated = revocation::RevocationSet::new();
+        let owner = identity::AgentKeypair::generate().expect("agent");
+        let v1_rec = self_revocation_at(&owner, 1_000);
+        assert!(populated.verify_and_insert(v1_rec, None).expect("v1"));
+        assert!(populated.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+
+        let user = identity::UserKeypair::generate().expect("user");
+        let v3_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
+                grant_id: [9u8; 32],
+                owner: user.user_id(),
+                grant_expiry: 9_999_999_999,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v3 sign");
+        assert!(populated.verify_and_insert(v3_rec, None).expect("v3"));
+
+        let expected: Vec<(&'static str, Vec<u8>)> = REVOCATION_SNAPSHOT_CARRIERS
+            .into_iter()
+            .flat_map(|topic| {
+                revocation_heartbeat_batches(&populated, topic)
+                    .expect("hb")
+                    .into_iter()
+                    .map(move |bytes| (topic, bytes))
+            })
+            .collect();
+
+        let populated_lock = tokio::sync::RwLock::new(populated);
+        let sent_pop = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_pop_ref = std::sync::Arc::clone(&sent_pop);
+        let report_pop = execute_revocation_snapshot_round(
+            &populated_lock,
+            test_machine_id(2),
+            &shutdown,
+            move |topic, bytes, _peer, _deadline| {
+                sent_pop_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        assert!(report_pop.any_open_carrier_sent);
+        assert_eq!(*sent_pop.lock().unwrap(), expected);
+
+        // 3. All carriers closed yields zero publishes.
+        let all_closed = tokio::sync::RwLock::new(revocation::RevocationSet::quarantined_carrier(
+            revocation::REVOCATION_CARRIER_V1
+                | revocation::REVOCATION_CARRIER_V2
+                | revocation::REVOCATION_CARRIER_V3,
+        ));
+        let sent_closed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_closed_ref = std::sync::Arc::clone(&sent_closed);
+        let report_closed = execute_revocation_snapshot_round(
+            &all_closed,
+            test_machine_id(3),
+            &shutdown,
+            move |topic, bytes, _peer, _deadline| {
+                sent_closed_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        assert!(!report_closed.any_open_carrier_sent);
+        assert_eq!(report_closed.total_batches, 0);
+        assert!(sent_closed.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_carrier_with_non_empty_records_emits_nothing_on_heartbeat_or_snapshot() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let agent = identity::AgentKeypair::generate().expect("agent");
+        let machine = identity::MachineKeypair::generate().expect("machine");
+        let user = identity::UserKeypair::generate().expect("user");
+        let cert = identity::AgentCertificate::issue(&user, &agent).expect("cert");
+
+        let v1_rec = self_revocation_at(&agent, 1_000);
+        let v2_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::AgentMachineBinding(revocation::AgentMachineBinding {
+                agent: agent.agent_id(),
+                machine: machine.machine_id(),
+                move_epoch: 1,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v2 sign");
+        let v3_rec = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::ShareGrant(revocation::ShareGrantRevocation {
+                grant_id: [3u8; 32],
+                owner: user.user_id(),
+                grant_expiry: 9_999_999_999,
+            }),
+            user.public_key(),
+            user.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("v3 sign");
+
+        let carriers = [
+            (REVOCATION_TOPIC, revocation::REVOCATION_CARRIER_V1),
+            (REVOCATION_V2_TOPIC, revocation::REVOCATION_CARRIER_V2),
+            (REVOCATION_V3_TOPIC, revocation::REVOCATION_CARRIER_V3),
+        ];
+
+        for (closed_topic, closed_carrier) in carriers {
+            for is_quarantined in [true, false] {
+                let mut set = if is_quarantined {
+                    revocation::RevocationSet::quarantined_carrier(closed_carrier)
+                } else {
+                    let mut s = revocation::RevocationSet::new();
+                    s.hold_carrier_until_reconciled(closed_carrier);
+                    s
+                };
+                assert!(set.verify_and_insert(v1_rec.clone(), None).expect("v1"));
+                assert!(set.mark_seen([revocation::SeenSubject::Agent(agent.agent_id())]));
+                assert!(set
+                    .verify_and_insert(v2_rec.clone(), Some(&cert))
+                    .expect("v2"));
+                assert!(set.verify_and_insert(v3_rec.clone(), None).expect("v3"));
+                assert!(
+                    !revocation_publish_records(&set, closed_topic).is_empty(),
+                    "{closed_topic}: preconditions require non-empty in-memory records"
+                );
+                assert!(set.carrier_closed(closed_carrier));
+
+                // Heartbeat helper must emit nothing for the closed carrier and keep open carriers intact.
+                for (topic, _) in carriers {
+                    let batches = revocation_heartbeat_batches(&set, topic).expect("batches");
+                    if topic == closed_topic {
+                        assert!(
+                            batches.is_empty(),
+                            "{closed_topic} (quarantined={is_quarantined}): closed carrier with records must emit nothing"
+                        );
+                    } else {
+                        assert_eq!(
+                            batches,
+                            revocation::encode_revocation_batches(&revocation_publish_records(
+                                &set, topic
+                            ))
+                            .expect("expected"),
+                            "{topic}: open carrier must be unchanged"
+                        );
+                    }
+                }
+
+                // Snapshot round must also emit nothing for the closed carrier while sending open carriers.
+                let lock = tokio::sync::RwLock::new(set);
+                let sent_topics = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+                let sent_ref = std::sync::Arc::clone(&sent_topics);
+                let shutdown = tokio_util::sync::CancellationToken::new();
+                let report = execute_revocation_snapshot_round(
+                    &lock,
+                    test_machine_id(7),
+                    &shutdown,
+                    move |topic, _bytes, _peer, _deadline| {
+                        sent_ref.lock().unwrap().push(topic);
+                        async { Ok(TargetedPublishOutcome::Sent) }
+                    },
+                    |_pacing| async {},
+                )
+                .await;
+                assert!(report.any_open_carrier_sent);
+                let topics = sent_topics.lock().unwrap();
+                assert!(!topics.contains(&closed_topic));
+                assert_eq!(topics.len(), 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_holds_publish_lock_preserves_set_generation_and_no_1857_round_reset(
+    ) {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let mut sender_set = revocation::RevocationSet::new();
+        let owner = identity::AgentKeypair::generate().expect("agent");
+        let rec = self_revocation_at(&owner, 1_000);
+        assert!(sender_set
+            .verify_and_insert(rec.clone(), None)
+            .expect("insert"));
+        assert!(sender_set.mark_seen([revocation::SeenSubject::Agent(owner.agent_id())]));
+
+        let generation_before = sender_set.generation();
+        assert!(generation_before > 0);
+        let sender_lock = std::sync::Arc::new(tokio::sync::RwLock::new(sender_set));
+        let entered_first = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_first = std::sync::Arc::new(tokio::sync::Notify::new());
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let published_events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_v1 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let snap_task = {
+            let sender_lock = std::sync::Arc::clone(&sender_lock);
+            let entered_first = std::sync::Arc::clone(&entered_first);
+            let release_first = std::sync::Arc::clone(&release_first);
+            let call_count = std::sync::Arc::clone(&call_count);
+            let published_events = std::sync::Arc::clone(&published_events);
+            let captured_v1 = std::sync::Arc::clone(&captured_v1);
+            tokio::spawn(async move {
+                let shutdown = tokio_util::sync::CancellationToken::new();
+                execute_revocation_snapshot_round(
+                    &sender_lock,
+                    test_machine_id(9),
+                    &shutdown,
+                    move |topic, bytes, _peer, _deadline| {
+                        let idx = call_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let entered_first = std::sync::Arc::clone(&entered_first);
+                        let release_first = std::sync::Arc::clone(&release_first);
+                        let published_events = std::sync::Arc::clone(&published_events);
+                        let captured_v1 = std::sync::Arc::clone(&captured_v1);
+                        async move {
+                            published_events
+                                .lock()
+                                .unwrap()
+                                .push(format!("snap:{topic}"));
+                            if topic == REVOCATION_TOPIC {
+                                captured_v1.lock().unwrap().push(bytes);
+                            }
+                            if idx == 0 {
+                                entered_first.notify_one();
+                                release_first.notified().await;
+                            }
+                            Ok(TargetedPublishOutcome::Sent)
+                        }
+                    },
+                    |_pacing| async {},
+                )
+                .await
+            })
+        };
+
+        entered_first.notified().await;
+
+        // Concurrent heartbeat / local revoke attempting to acquire publish_lock MUST block
+        // until the snapshot finishes all three carriers (no interleaving).
+        let publish_lock = sender_lock.read().await.publish_lock();
+        assert!(
+            publish_lock.try_lock().is_err(),
+            "publish_lock must be held across all three carriers"
+        );
+        let concurrent_task = {
+            let published_events = std::sync::Arc::clone(&published_events);
+            tokio::spawn(async move {
+                let _guard = publish_lock.lock().await;
+                published_events
+                    .lock()
+                    .unwrap()
+                    .push("concurrent".to_string());
+            })
+        };
+        tokio::task::yield_now().await;
+        release_first.notify_one();
+
+        let report = snap_task.await.expect("snap join");
+        concurrent_task.await.expect("concurrent join");
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            *published_events.lock().unwrap(),
+            vec![
+                format!("snap:{REVOCATION_V2_TOPIC}"),
+                format!("snap:{REVOCATION_V3_TOPIC}"),
+                format!("snap:{REVOCATION_TOPIC}"),
+                "concurrent".to_string(),
+            ],
+            "concurrent publisher must not interleave inside a snapshot round"
+        );
+        assert_eq!(
+            sender_lock.read().await.generation(),
+            generation_before,
+            "snapshot must not mutate RevocationSet generation"
+        );
+        assert_eq!(report.generation, generation_before);
+
+        // No #1857 round reset on the receiver when the same snapshot round arrives twice:
+        // receiver holds a quarantined carrier with an extra record so the candidate stays held
+        // without opening yet, and repeating the identical marked empty-set / round bytes must
+        // preserve the held candidate rather than resetting it.
+        let authority = identity::AgentKeypair::generate()
+            .expect("authority")
+            .agent_id();
+        let mut waiter =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        let v1_batches = captured_v1.lock().unwrap().clone();
+        assert_eq!(v1_batches.len(), 1);
+        let (records, round) =
+            revocation::decode_revocation_batch_with_round(&v1_batches[0]).expect("decode");
+        waiter.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &authority,
+            &records,
+            round,
+            true,
+        );
+        // Repeat the exact same snapshot batch BEFORE inserting the record: candidate stays intact.
+        waiter.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &authority,
+            &records,
+            round,
+            true,
+        );
+        assert!(
+            waiter.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "still waiting until the offered record verifies"
+        );
+        assert!(waiter.verify_and_insert(rec, None).expect("verify"));
+        assert!(
+            !waiter.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "repeating the held snapshot round must not reset the candidate"
+        );
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_1116_waiter_opens_from_trusted_only_and_repeat_does_not_thrash() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let trusted_sender = identity::AgentKeypair::generate()
+            .expect("trusted")
+            .agent_id();
+        let untrusted_sender = identity::AgentKeypair::generate()
+            .expect("untrusted")
+            .agent_id();
+
+        // 1. Empty-set statement snapshot: untrusted cannot open; trusted opens; repeat does not thrash.
+        let empty_source = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let empty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let empty_ref = std::sync::Arc::clone(&empty_batches);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _ = execute_revocation_snapshot_round(
+            &empty_source,
+            test_machine_id(11),
+            &shutdown,
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    empty_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        let stmt_bytes = empty_batches.lock().unwrap().pop().expect("v1 statement");
+        let (stmt_records, stmt_round) =
+            revocation::decode_revocation_batch_with_round(&stmt_bytes).expect("decode stmt");
+        assert!(stmt_records.is_empty());
+
+        let mut waiter_empty =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        waiter_empty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &untrusted_sender,
+            &stmt_records,
+            stmt_round,
+            false,
+        );
+        assert!(
+            waiter_empty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "untrusted empty-set snapshot must not open #1116 waiter"
+        );
+        waiter_empty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &stmt_records,
+            stmt_round,
+            true,
+        );
+        assert!(
+            !waiter_empty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "trusted empty-set snapshot must open #1116 waiter"
+        );
+
+        // 2. Non-empty snapshot round: untrusted cannot open; trusted opens; repeating a held
+        //    marked empty-set or non-empty round does not thrash candidates.
+        let mut nonempty_source = revocation::RevocationSet::new();
+        let subject = identity::AgentKeypair::generate().expect("subject");
+        let rec = self_revocation_at(&subject, 1_000);
+        assert!(nonempty_source
+            .verify_and_insert(rec.clone(), None)
+            .expect("insert"));
+        assert!(nonempty_source.mark_seen([revocation::SeenSubject::Agent(subject.agent_id())]));
+        let nonempty_lock = tokio::sync::RwLock::new(nonempty_source);
+        let nonempty_batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let nonempty_ref = std::sync::Arc::clone(&nonempty_batches);
+        let _ = execute_revocation_snapshot_round(
+            &nonempty_lock,
+            test_machine_id(12),
+            &shutdown,
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    nonempty_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        let round_bytes = nonempty_batches.lock().unwrap().pop().expect("v1 round");
+        let (round_records, round_marker) =
+            revocation::decode_revocation_batch_with_round(&round_bytes).expect("decode round");
+
+        let mut waiter_nonempty =
+            revocation::RevocationSet::quarantined_carrier(revocation::REVOCATION_CARRIER_V1);
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &untrusted_sender,
+            &round_records,
+            round_marker,
+            false,
+        );
+        assert!(waiter_nonempty
+            .verify_and_insert(rec.clone(), None)
+            .expect("verify"));
+        assert!(
+            waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "untrusted non-empty snapshot must not open #1116 waiter"
+        );
+
+        // Trusted non-empty snapshot opens the waiter; repeating after open stays open and clean.
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &round_records,
+            round_marker,
+            true,
+        );
+        assert!(
+            !waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1),
+            "trusted non-empty snapshot must open #1116 waiter"
+        );
+        waiter_nonempty.observe_remote_carrier_batch(
+            revocation::REVOCATION_CARRIER_V1,
+            &trusted_sender,
+            &round_records,
+            round_marker,
+            true,
+        );
+        assert!(!waiter_nonempty.carrier_resync_pending(revocation::REVOCATION_CARRIER_V1));
+    }
+
+    #[tokio::test]
+    async fn revocation_snapshot_1863_batch_cap_upload_fault_and_flat_pacing() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        // 1. #1863: strangers' self-revocations excluded from v1 snapshot batches.
+        let mut set = revocation::RevocationSet::new();
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let seen = identity::AgentKeypair::generate().expect("seen");
+        let stranger_rec = self_revocation_at(&stranger, 1_000);
+        let seen_rec = self_revocation_at(&seen, 1_000);
+        assert!(set
+            .verify_and_insert(stranger_rec.clone(), None)
+            .expect("s"));
+        assert!(set.verify_and_insert(seen_rec.clone(), None).expect("k"));
+        assert!(set.mark_seen([revocation::SeenSubject::Agent(seen.agent_id())]));
+
+        let set_lock = tokio::sync::RwLock::new(set);
+        let v1_sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let v1_ref = std::sync::Arc::clone(&v1_sent);
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let _ = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(20),
+            &shutdown,
+            move |topic, bytes, _peer, _deadline| {
+                if topic == REVOCATION_TOPIC {
+                    v1_ref.lock().unwrap().push(bytes);
+                }
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            |_pacing| async {},
+        )
+        .await;
+        let mut decoded_hashes = std::collections::HashSet::new();
+        for batch in v1_sent.lock().unwrap().iter() {
+            for rec in revocation::decode_revocation_batch(batch).expect("decode") {
+                decoded_hashes.insert(rec.record_hash());
+            }
+        }
+        assert_eq!(
+            decoded_hashes,
+            std::collections::HashSet::from([seen_rec.record_hash()]),
+            "#1863: stranger self-revocation must be excluded from snapshot"
+        );
+        assert!(!decoded_hashes.contains(&stranger_rec.record_hash()));
+
+        // 2. Carrier needing >4 batches is skipped whole (never truncated);
+        //    multi-batch carrier (<=4 batches) sleeps flat 250 ms between batches only;
+        //    single-batch carrier sleeps zero times.
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sleeps = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sent_ref = std::sync::Arc::clone(&sent);
+        let sleeps_ref = std::sync::Arc::clone(&sleeps);
+        let report = execute_revocation_snapshot_round_with(
+            &set_lock,
+            test_machine_id(21),
+            &shutdown,
+            |_set, topic| match topic {
+                // 5 batches -> exceeds cap of 4, must be skipped whole.
+                REVOCATION_V2_TOPIC => Ok(vec![vec![1], vec![2], vec![3], vec![4], vec![5]]),
+                // 3 batches -> publishes all 3 with 2 flat 250 ms sleeps between them.
+                REVOCATION_V3_TOPIC => Ok(vec![vec![10], vec![11], vec![12]]),
+                // 1 batch -> publishes 1 with 0 sleeps.
+                REVOCATION_TOPIC => Ok(vec![vec![20]]),
+                _ => Ok(Vec::new()),
+            },
+            move |topic, bytes, _peer, _deadline| {
+                sent_ref.lock().unwrap().push((topic, bytes));
+                async { Ok(TargetedPublishOutcome::Sent) }
+            },
+            move |pacing| {
+                sleeps_ref.lock().unwrap().push(pacing);
+                async {}
+            },
+        )
+        .await;
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "batch_cap")
+        );
+        assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "sent"));
+        assert_eq!(report.carrier_outcomes[2], (REVOCATION_TOPIC, "sent"));
+        assert_eq!(
+            *sent.lock().unwrap(),
+            vec![
+                (REVOCATION_V3_TOPIC, vec![10]),
+                (REVOCATION_V3_TOPIC, vec![11]),
+                (REVOCATION_V3_TOPIC, vec![12]),
+                (REVOCATION_TOPIC, vec![20]),
+            ],
+            ">4-batch carrier must be skipped whole with zero batches published"
+        );
+        assert_eq!(
+            *sleeps.lock().unwrap(),
+            vec![
+                REVOCATION_SNAPSHOT_BATCH_PACING,
+                REVOCATION_SNAPSHOT_BATCH_PACING,
+            ],
+            "flat 250 ms pacing between multi-batch sends only"
+        );
+
+        // 3. upload_cap.fault() skips the whole round without spending a bucket token
+        //    or arming cooldown; once fault clears, the peer is served.
+        let t0 = std::time::Instant::now();
+        let mut gate = RevocationSnapshotGate::new(t0);
+        let peer = test_machine_id(22);
+        let live = std::collections::HashSet::from([peer]);
+        gate.enqueue(peer, t0);
+        let _ = gate.poll(t0, &live, 1, false);
+        let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+
+        let skipped = gate.poll(t1, &live, 1, true);
+        assert!(
+            matches!(
+                skipped.outcome,
+                SnapshotPollOutcome::SkippedUploadFault { target, .. } if target == peer
+            ),
+            "upload_cap fault must skip the round"
+        );
+        assert_eq!(
+            gate.tokens, REVOCATION_SNAPSHOT_BUCKET_BURST,
+            "fault skip must not spend a token"
+        );
+        assert!(
+            !gate.cooldown.contains_key(&peer),
+            "fault skip must not arm cooldown"
+        );
+
+        let cleared = gate.poll(t1 + std::time::Duration::from_secs(1), &live, 1, false);
+        assert!(matches!(cleared.outcome, SnapshotPollOutcome::Publish(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_round_deadline_aborts_stalled_publish_and_releases_lock() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let publish_lock = set_lock.read().await.publish_lock();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(30),
+                    &shutdown,
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        async move {
+                            let _drop_flag = drop_flag;
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        entered.notified().await;
+        assert!(publish_lock.try_lock().is_err());
+
+        let waiter_task = {
+            let publish_lock = std::sync::Arc::clone(&publish_lock);
+            tokio::spawn(async move {
+                let _guard = publish_lock.lock().await;
+                tokio::time::Instant::now().saturating_duration_since(start)
+            })
+        };
+
+        tokio::time::advance(std::time::Duration::from_millis(7_900)).await;
+        tokio::task::yield_now().await;
+        assert!(!dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(publish_lock.try_lock().is_err());
+
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        let report = snap_task.await.expect("snap join");
+        let lock_released_after = waiter_task.await.expect("waiter join");
+        let finished_after = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(report.aborted_early);
+        assert_eq!(
+            report.abort_reason,
+            Some(SnapshotAbortReason::RoundDeadline)
+        );
+        assert_eq!(report.total_batches, 1);
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "round_deadline")
+        );
+        assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "skipped"));
+        assert!(
+            lock_released_after <= REVOCATION_SNAPSHOT_ROUND_DEADLINE,
+            "publish_lock released after {lock_released_after:?}, expected <= {:?}",
+            REVOCATION_SNAPSHOT_ROUND_DEADLINE
+        );
+        assert_eq!(finished_after, REVOCATION_SNAPSHOT_ROUND_DEADLINE);
+        assert!(publish_lock.try_lock().is_ok());
+
+        let deadlines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deadlines_ref = std::sync::Arc::clone(&deadlines);
+        let clamped_report = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(31),
+            &shutdown,
+            move |topic, _bytes, _peer, deadline| {
+                deadlines_ref.lock().unwrap().push((topic, deadline));
+                async move {
+                    let sleep_for = if topic == REVOCATION_V2_TOPIC {
+                        std::time::Duration::from_secs(5)
+                    } else {
+                        std::time::Duration::from_secs(3)
+                    };
+                    tokio::time::sleep(sleep_for).await;
+                    Ok(TargetedPublishOutcome::Sent)
+                }
+            },
+            tokio::time::sleep,
+        )
+        .await;
+
+        assert_eq!(
+            *deadlines.lock().unwrap(),
+            vec![
+                (REVOCATION_V2_TOPIC, std::time::Duration::from_secs(4)),
+                (REVOCATION_V3_TOPIC, std::time::Duration::from_secs(3)),
+            ]
+        );
+        assert_eq!(clamped_report.total_batches, 2);
+        assert!(clamped_report.any_open_carrier_sent);
+        assert!(clamped_report.aborted_early);
+        assert_eq!(
+            clamped_report.abort_reason,
+            Some(SnapshotAbortReason::RoundDeadline)
+        );
+        assert!(publish_lock.try_lock().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_preemption_drops_stalled_publish_without_interleaving() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            let events = std::sync::Arc::clone(&events);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(32),
+                    &shutdown,
+                    move |topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        let events = std::sync::Arc::clone(&events);
+                        async move {
+                            let _drop_flag = drop_flag;
+                            events.lock().unwrap().push(format!("snap:{topic}"));
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        entered.notified().await;
+
+        let revoke_task = {
+            let publish_lock = std::sync::Arc::clone(&publish_lock);
+            let snapshot_preempt = std::sync::Arc::clone(&snapshot_preempt);
+            let events = std::sync::Arc::clone(&events);
+            tokio::spawn(async move {
+                let _one_round = {
+                    let _preempt = snapshot_preempt.raise();
+                    publish_lock.lock().await
+                };
+                let acquired_after = tokio::time::Instant::now().saturating_duration_since(start);
+                assert!(!snapshot_preempt.is_active());
+                events.lock().unwrap().push("revoke:start".to_string());
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                events.lock().unwrap().push("revoke:done".to_string());
+                acquired_after
+            })
+        };
+
+        let report = snap_task.await.expect("snap join");
+        let revoke_acquired_after = revoke_task.await.expect("revoke join");
+
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(report.aborted_early);
+        assert_eq!(report.abort_reason, Some(SnapshotAbortReason::Preempted));
+        assert_eq!(report.total_batches, 1);
+        assert_eq!(revoke_acquired_after, std::time::Duration::ZERO);
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                format!("snap:{REVOCATION_V2_TOPIC}"),
+                "revoke:start".to_string(),
+                "revoke:done".to_string(),
+            ]
+        );
+
+        let g1 = snapshot_preempt.raise();
+        let g2 = snapshot_preempt.raise();
+        snapshot_preempt.wait_preempted().await;
+        drop(g1);
+        assert!(snapshot_preempt.is_active());
+        drop(g2);
+        assert!(!snapshot_preempt.is_active());
+
+        let waiter = {
+            let snapshot_preempt = std::sync::Arc::clone(&snapshot_preempt);
+            tokio::spawn(async move {
+                snapshot_preempt.wait_preempted().await;
+            })
+        };
+        tokio::task::yield_now().await;
+        let g3 = snapshot_preempt.raise();
+        waiter.await.expect("waiter join");
+        drop(g3);
+        assert!(!snapshot_preempt.is_active());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_shutdown_cancels_mid_publish_and_in_lock_wait() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        struct DropFlag(std::sync::Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+
+        let shutdown_mid = tokio_util::sync::CancellationToken::new();
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let start = tokio::time::Instant::now();
+        let mid_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown_mid.clone();
+            let entered = std::sync::Arc::clone(&entered);
+            let dropped = std::sync::Arc::clone(&dropped);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(33),
+                    &shutdown,
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let entered = std::sync::Arc::clone(&entered);
+                        let drop_flag = DropFlag(std::sync::Arc::clone(&dropped));
+                        async move {
+                            let _drop_flag = drop_flag;
+                            entered.notify_one();
+                            std::future::pending::<error::NetworkResult<TargetedPublishOutcome>>()
+                                .await
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        entered.notified().await;
+        shutdown_mid.cancel();
+        let mid_report = mid_task.await.expect("mid join");
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(mid_report.aborted_early);
+        assert_eq!(mid_report.abort_reason, Some(SnapshotAbortReason::Shutdown));
+        assert_eq!(
+            tokio::time::Instant::now().saturating_duration_since(start),
+            std::time::Duration::ZERO
+        );
+        assert!(publish_lock.try_lock().is_ok());
+
+        let held = publish_lock.lock().await;
+        let shutdown_lock = tokio_util::sync::CancellationToken::new();
+        let lock_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown_lock.clone();
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(34),
+                    &shutdown,
+                    |_topic, _bytes, _peer, _deadline| async { Ok(TargetedPublishOutcome::Sent) },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        shutdown_lock.cancel();
+        let lock_report = lock_task.await.expect("lock join");
+        assert!(lock_report.aborted_early);
+        assert_eq!(
+            lock_report.abort_reason,
+            Some(SnapshotAbortReason::Shutdown)
+        );
+        assert_eq!(lock_report.total_batches, 0);
+
+        let no_shutdown = tokio_util::sync::CancellationToken::new();
+        let preempt_lock_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = no_shutdown.clone();
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    test_machine_id(35),
+                    &shutdown,
+                    |_topic, _bytes, _peer, _deadline| async { Ok(TargetedPublishOutcome::Sent) },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+        tokio::task::yield_now().await;
+        let preempt_guard = snapshot_preempt.raise();
+        let preempt_lock_report = preempt_lock_task.await.expect("preempt lock join");
+        drop(preempt_guard);
+        drop(held);
+        assert!(preempt_lock_report.aborted_early);
+        assert_eq!(
+            preempt_lock_report.abort_reason,
+            Some(SnapshotAbortReason::Preempted)
+        );
+        assert_eq!(preempt_lock_report.total_batches, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_fail_fast_on_target_gone_and_continues_on_deferred_or_failed() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set_lock = tokio::sync::RwLock::new(revocation::RevocationSet::new());
+        let shutdown = tokio_util::sync::CancellationToken::new();
+
+        for (outcome, label) in [
+            (TargetedPublishOutcome::NotConnected, "not_connected"),
+            (TargetedPublishOutcome::TimedOut, "timed_out"),
+        ] {
+            let report = execute_revocation_snapshot_round(
+                &set_lock,
+                test_machine_id(36),
+                &shutdown,
+                move |_topic, _bytes, _peer, _deadline| async move { Ok(outcome) },
+                tokio::time::sleep,
+            )
+            .await;
+            assert!(report.aborted_early);
+            assert_eq!(report.abort_reason, Some(SnapshotAbortReason::TargetGone));
+            assert_eq!(report.total_batches, 1);
+            assert!(!report.any_open_carrier_sent);
+            assert_eq!(report.carrier_outcomes[0], (REVOCATION_V2_TOPIC, label));
+            assert_eq!(report.carrier_outcomes[1], (REVOCATION_V3_TOPIC, "skipped"));
+            assert_eq!(report.carrier_outcomes[2], (REVOCATION_TOPIC, "skipped"));
+        }
+
+        let report = execute_revocation_snapshot_round(
+            &set_lock,
+            test_machine_id(37),
+            &shutdown,
+            |topic, _bytes, _peer, _deadline| async move {
+                let outcome = match topic {
+                    REVOCATION_V2_TOPIC => TargetedPublishOutcome::Deferred,
+                    REVOCATION_V3_TOPIC => TargetedPublishOutcome::Failed,
+                    _ => TargetedPublishOutcome::Sent,
+                };
+                Ok(outcome)
+            },
+            tokio::time::sleep,
+        )
+        .await;
+        assert!(!report.aborted_early);
+        assert_eq!(report.abort_reason, None);
+        assert_eq!(report.total_batches, 3);
+        assert!(report.any_open_carrier_sent);
+        assert_eq!(
+            report.carrier_outcomes,
+            [
+                (REVOCATION_V2_TOPIC, "deferred"),
+                (REVOCATION_V3_TOPIC, "failed"),
+                (REVOCATION_TOPIC, "sent"),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_aborted_round_leaves_cooldown_unarmed_after_carrier0_sent() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        for (idx, expected_reason) in [
+            SnapshotAbortReason::RoundDeadline,
+            SnapshotAbortReason::Preempted,
+            SnapshotAbortReason::Shutdown,
+            SnapshotAbortReason::TargetGone,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let set_lock =
+                std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+            let snapshot_preempt = set_lock.read().await.snapshot_preempt();
+            let shutdown = tokio_util::sync::CancellationToken::new();
+            let t0 = std::time::Instant::now();
+            let mut gate = RevocationSnapshotGate::new(t0);
+            let peer = test_machine_id(40 + idx as u32);
+            let live = std::collections::HashSet::from([peer]);
+            gate.enqueue(peer, t0);
+            let _ = gate.poll(t0, &live, 0, false);
+            let t1 = t0 + REVOCATION_SNAPSHOT_SETTLE;
+            let SnapshotPollOutcome::Publish(plan) = gate.poll(t1, &live, 0, false).outcome else {
+                panic!("expected Publish");
+            };
+
+            let report = {
+                let shutdown_ref = shutdown.clone();
+                let preempt_ref = std::sync::Arc::clone(&snapshot_preempt);
+                execute_revocation_snapshot_round(
+                    &set_lock,
+                    plan.target,
+                    &shutdown,
+                    move |topic, _bytes, _peer, _deadline| {
+                        let shutdown_ref = shutdown_ref.clone();
+                        let preempt_ref = std::sync::Arc::clone(&preempt_ref);
+                        async move {
+                            if topic == REVOCATION_V2_TOPIC {
+                                return Ok(TargetedPublishOutcome::Sent);
+                            }
+                            match expected_reason {
+                                SnapshotAbortReason::RoundDeadline => {
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::Preempted => {
+                                    let _guard = preempt_ref.raise();
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::Shutdown => {
+                                    shutdown_ref.cancel();
+                                    std::future::pending::<
+                                        error::NetworkResult<TargetedPublishOutcome>,
+                                    >()
+                                    .await
+                                }
+                                SnapshotAbortReason::TargetGone => {
+                                    Ok(TargetedPublishOutcome::TimedOut)
+                                }
+                            }
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            };
+
+            assert!(report.any_open_carrier_sent);
+            assert!(report.aborted_early);
+            assert_eq!(report.abort_reason, Some(expected_reason));
+            gate.finish_round(
+                &plan,
+                report.any_open_carrier_sent && !report.aborted_early,
+                report.generation,
+                t1,
+            );
+            assert!(!gate.cooldown.contains_key(&peer));
+
+            let t2 = t1 + std::time::Duration::from_secs(1);
+            gate.enqueue(peer, t2);
+            let _ = gate.poll(t2, &live, 0, false);
+            let retry = gate.poll(t2 + REVOCATION_SNAPSHOT_SETTLE, &live, 0, false);
+            let SnapshotPollOutcome::Publish(retry_plan) = retry.outcome else {
+                panic!("expected unarmed cooldown after {expected_reason:?}");
+            };
+            assert_eq!(retry_plan.trigger, SnapshotTrigger::New);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn revocation_snapshot_pacing_wakes_immediately_on_preemption() {
+        use saorsa_gossip_pubsub::TargetedPublishOutcome;
+
+        let set_lock =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let (publish_lock, snapshot_preempt) = {
+            let set = set_lock.read().await;
+            (set.publish_lock(), set.snapshot_preempt())
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let batch0_done = std::sync::Arc::new(tokio::sync::Notify::new());
+        let start = tokio::time::Instant::now();
+
+        let snap_task = {
+            let set_lock = std::sync::Arc::clone(&set_lock);
+            let shutdown = shutdown.clone();
+            let batch0_done = std::sync::Arc::clone(&batch0_done);
+            tokio::spawn(async move {
+                execute_revocation_snapshot_round_with(
+                    &set_lock,
+                    test_machine_id(50),
+                    &shutdown,
+                    |_set, topic| match topic {
+                        REVOCATION_V2_TOPIC => Ok(vec![vec![1], vec![2], vec![3]]),
+                        _ => Ok(Vec::new()),
+                    },
+                    move |_topic, _bytes, _peer, _deadline| {
+                        let batch0_done = std::sync::Arc::clone(&batch0_done);
+                        async move {
+                            batch0_done.notify_one();
+                            Ok(TargetedPublishOutcome::Sent)
+                        }
+                    },
+                    tokio::time::sleep,
+                )
+                .await
+            })
+        };
+
+        batch0_done.notified().await;
+        tokio::time::advance(std::time::Duration::from_millis(10)).await;
+        let preempt_guard = snapshot_preempt.raise();
+        let report = snap_task.await.expect("snap join");
+        drop(preempt_guard);
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(start);
+
+        assert!(elapsed < REVOCATION_SNAPSHOT_BATCH_PACING);
+        assert_eq!(elapsed, std::time::Duration::from_millis(10));
+        assert_eq!(report.total_batches, 1);
+        assert!(report.aborted_early);
+        assert_eq!(report.abort_reason, Some(SnapshotAbortReason::Preempted));
+        assert_eq!(
+            report.carrier_outcomes[0],
+            (REVOCATION_V2_TOPIC, "preempted")
+        );
+        assert!(publish_lock.try_lock().is_ok());
+    }
+
     /// #1868 review: machine subjects. A machine on a Known contact is
     /// seen; a machine on an Unknown contact (what an announce leaves) is
     /// not.
@@ -45622,7 +50199,12 @@ mod tests {
             ..Default::default()
         };
 
-        let snapshot = AnnouncementAssistSnapshot::from_node_status(&status);
+        let snapshot = AnnouncementAssistSnapshot::from_node_status(
+            &status,
+            gossip::ParticipationMode::Full,
+            false,
+            false,
+        );
         assert_eq!(snapshot.nat_type.as_deref(), Some("Full Cone"));
         assert_eq!(snapshot.can_receive_direct, Some(true));
         assert_eq!(snapshot.relay_capable, Some(true));
@@ -51128,5 +55710,273 @@ mod bootstrap_happy_eyeballs_tests {
 
         let _ = client.shutdown().await;
         let _ = seed_net.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod announce_blob_consent_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    fn response_count(counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>, digest: &[u8; 32]) -> usize {
+        counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(digest)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    async fn wait_for_decoded(agent: &Agent, expected: u64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded
+            < expected
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "agent blob responder did not decode request (expected >= {expected})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_response_count(
+        counts: &Arc<Mutex<HashMap<[u8; 32], usize>>>,
+        digest: &[u8; 32],
+        expected: usize,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while response_count(counts, digest) < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} agent blob response(s)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_startup_blob_responder_tracks_live_consent_and_cert_renewal() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert_v1 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("initial cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert_v1, dir.path().join("agent.cert"))
+            .await
+            .expect("save initial cert");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-consent-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config)
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        assert!(!agent.user_identity_consented());
+        assert_eq!(agent.agent_certificate(), Some(&cert_v1));
+        let user_id = Some(user_kp.user_id());
+        let digest_v1 = announce_v3::cert_digest(&user_id, &Some(cert_v1));
+
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let mut sub = pubsub
+            .subscribe(announce_blob::ANNOUNCE_BLOB_TOPIC.to_string())
+            .await;
+        let counts = Arc::new(Mutex::new(HashMap::<[u8; 32], usize>::new()));
+        let task_counts = Arc::clone(&counts);
+        let observer = tokio::spawn(async move {
+            while let Some(message) = sub.recv().await {
+                let Some(payload) = message
+                    .payload
+                    .strip_prefix(announce_blob::ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                else {
+                    continue;
+                };
+                let Some(response) = announce_blob::decode_blob_response(payload) else {
+                    continue;
+                };
+                let digest: [u8; 32] = blake3::hash(&response.announcement_bytes).into();
+                *task_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(digest)
+                    .or_insert(0) += 1;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let requester = identity::AgentKeypair::generate()
+            .expect("requester keypair")
+            .agent_id();
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish never-consented request");
+        wait_for_decoded(&agent, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            0,
+            "never-consented agent must not serve its cert blob"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish consented request");
+        wait_for_response_count(&counts, &digest_v1, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "consented agent must serve its cert blob"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        agent
+            .withdraw_user_identity_consent()
+            .await
+            .expect("withdraw consent");
+        assert!(!agent.user_identity_consented());
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-withdrawal request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            1,
+            "agent must not serve after withdraw_user_identity_consent"
+        );
+
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("re-consent announce");
+        assert!(agent.user_identity_consented());
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish post-reconsent request");
+        wait_for_response_count(&counts, &digest_v1, 2).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "agent must serve again after re-consent"
+        );
+
+        let cert_v2 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 7_200))
+                .expect("renewed cert");
+        let digest_v2 = announce_v3::cert_digest(&user_id, &Some(cert_v2.clone()));
+        assert_ne!(digest_v1, digest_v2);
+        let adopted = agent
+            .adopt_own_certificate_renewal(&cert_v2)
+            .await
+            .expect("adopt cert renewal");
+        assert_eq!(adopted, CertificateRenewalAdoption::Adopted);
+
+        tokio::time::sleep(Duration::from_millis(1_100)).await;
+        let before = agent
+            .announce_blob_cache
+            .snapshot()
+            .diagnostics
+            .verified_requests_decoded;
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v1, &requester)),
+            )
+            .await
+            .expect("publish pre-renewal digest request");
+        wait_for_decoded(&agent, before + 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v1),
+            2,
+            "pre-renewal digest must get no reply after cert renewal"
+        );
+
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest_v2, &requester)),
+            )
+            .await
+            .expect("publish renewed digest request");
+        wait_for_response_count(&counts, &digest_v2, 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            response_count(&counts, &digest_v2),
+            1,
+            "renewed digest must be served while consented"
+        );
+
+        observer.abort();
+        agent.shutdown().await;
     }
 }

@@ -28,8 +28,8 @@ use std::collections::HashSet;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, AtomicUsize};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -76,7 +76,11 @@ pub(crate) const BLOB_FETCH_TIMEOUT_SECS: u64 = 5;
 const MIN_RESPONSE_INTERVAL_SECS: u64 = 1;
 
 /// The serving daemon's current `(user_id, agent_certificate)` pair, shared
-/// with the responder task so consent changes are picked up live.
+/// with the responder task so pair rotations are read live per request.
+///
+/// [`spawn_blob_responder`] serves this pair unconditionally; crate-internal
+/// `spawn_blob_responder_with_consent` gates serving on live user-identity
+/// consent.
 pub type SharedCertPair =
     Arc<std::sync::RwLock<(Option<identity::UserId>, Option<identity::AgentCertificate>)>>;
 
@@ -1324,12 +1328,29 @@ fn decode_blob_request_from(encoded: &[u8]) -> Option<AnnounceBlobRequest> {
 /// requests cannot turn into a blob storm without starving unrelated
 /// digests (#656).
 ///
-/// `own_pair` is read live per request, so consent changes (a new user→agent
-/// certificate) are served without a restart.
+/// `own_pair` is read live per request, so pair rotations are served without
+/// a restart. This function serves `own_pair` unconditionally; crate-internal
+/// callers that gate on live user-identity consent use
+/// `spawn_blob_responder_with_consent`.
 pub async fn spawn_blob_responder(
     pubsub: Arc<PubSubManager>,
     cache: Arc<AnnounceBlobCache>,
     own_pair: SharedCertPair,
+) -> crate::error::NetworkResult<tokio::task::JoinHandle<()>> {
+    spawn_blob_responder_with_consent(pubsub, cache, own_pair, Arc::new(AtomicBool::new(true)))
+        .await
+}
+
+/// Spawn the blob responder gated on live user-identity consent.
+///
+/// `own_pair` and `consented` are read live per decoded request. When
+/// `consented` is `false`, requests take the silent unknown-digest path
+/// without updating per-digest coalescing state.
+pub(crate) async fn spawn_blob_responder_with_consent(
+    pubsub: Arc<PubSubManager>,
+    cache: Arc<AnnounceBlobCache>,
+    own_pair: SharedCertPair,
+    consented: Arc<AtomicBool>,
 ) -> crate::error::NetworkResult<tokio::task::JoinHandle<()>> {
     let mut targeted = pubsub.subscribe(ANNOUNCE_BLOB_TOPIC.to_string()).await;
     let mut warm = pubsub
@@ -1364,14 +1385,18 @@ pub async fn spawn_blob_responder(
                 .diagnostics
                 .verified_requests_decoded
                 .fetch_add(1, Ordering::Relaxed);
-            let (own_user, own_cert) = own_pair
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone();
-            let Some(pair_bytes) = cache
-                .serve_request(&request.digest, &own_user, &own_cert)
-                .await
-            else {
+            let pair_bytes = if consented.load(Ordering::Acquire) {
+                let (own_user, own_cert) = own_pair
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                cache
+                    .serve_request(&request.digest, &own_user, &own_cert)
+                    .await
+            } else {
+                None
+            };
+            let Some(pair_bytes) = pair_bytes else {
                 #[cfg(test)]
                 cache
                     .diagnostics
@@ -2313,6 +2338,274 @@ mod tests {
                 fetching_cache.get(&anon_digest).await.is_none(),
                 "the anonymous digest must never be served"
             );
+        }
+
+        async fn spawn_response_counter(
+            pubsub: &Arc<PubSubManager>,
+        ) -> (
+            Arc<std::sync::Mutex<HashMap<[u8; 32], usize>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let mut sub = pubsub.subscribe(ANNOUNCE_BLOB_TOPIC.to_string()).await;
+            let counts = Arc::new(std::sync::Mutex::new(HashMap::<[u8; 32], usize>::new()));
+            let task_counts = Arc::clone(&counts);
+            let task = tokio::spawn(async move {
+                while let Some(message) = sub.recv().await {
+                    let Some(payload) = message.payload.strip_prefix(ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                    else {
+                        continue;
+                    };
+                    let Some(response) = decode_blob_response(payload) else {
+                        continue;
+                    };
+                    let digest: [u8; 32] = blake3::hash(&response.announcement_bytes).into();
+                    *task_counts
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(digest)
+                        .or_insert(0) += 1;
+                }
+            });
+            (counts, task)
+        }
+
+        fn response_count(
+            counts: &Arc<std::sync::Mutex<HashMap<[u8; 32], usize>>>,
+            digest: &[u8; 32],
+        ) -> usize {
+            counts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(digest)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        async fn wait_for_decoded(cache: &AnnounceBlobCache, expected: u64) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while cache.snapshot().diagnostics.verified_requests_decoded < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "responder did not decode request (expected >= {expected})"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        async fn wait_for_response_count(
+            counts: &Arc<std::sync::Mutex<HashMap<[u8; 32], usize>>>,
+            digest: &[u8; 32],
+            expected: usize,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while response_count(counts, digest) < expected {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {expected} blob response(s)"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn blob_responder_with_consent_gates_never_consented_withdraw_and_reconsent() {
+            let (cert, user_kp, _) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+
+            let pubsub = make_pubsub().await;
+            let (counts, counter_task) = spawn_response_counter(&pubsub).await;
+            let serving_cache = Arc::new(AnnounceBlobCache::new(None));
+            let own_pair = shared_cert_pair(user_id, Some(cert));
+            let consented = Arc::new(AtomicBool::new(false));
+            let responder = spawn_blob_responder_with_consent(
+                Arc::clone(&pubsub),
+                Arc::clone(&serving_cache),
+                own_pair,
+                Arc::clone(&consented),
+            )
+            .await
+            .expect("responder spawns");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let requester = crate::identity::AgentKeypair::generate()
+                .expect("requester keypair")
+                .agent_id();
+
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest, &requester)),
+                )
+                .await
+                .expect("publish unconsented request");
+            wait_for_decoded(&serving_cache, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest),
+                0,
+                "never-consented responder must stay silent"
+            );
+            assert_eq!(serving_cache.snapshot().diagnostics.coalesced_dropped, 0);
+
+            consented.store(true, Ordering::Release);
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest, &requester)),
+                )
+                .await
+                .expect("publish consented request");
+            wait_for_response_count(&counts, &digest, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest),
+                1,
+                "consented responder must serve immediately without coalescing interference"
+            );
+
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            consented.store(false, Ordering::Release);
+            let before = serving_cache
+                .snapshot()
+                .diagnostics
+                .verified_requests_decoded;
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest, &requester)),
+                )
+                .await
+                .expect("publish post-withdrawal request");
+            wait_for_decoded(&serving_cache, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest),
+                1,
+                "withdrawn responder must not reply for the same digest"
+            );
+
+            consented.store(true, Ordering::Release);
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest, &requester)),
+                )
+                .await
+                .expect("publish post-reconsent request");
+            wait_for_response_count(&counts, &digest, 2).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest),
+                2,
+                "re-consented responder must serve again past the coalescing window"
+            );
+
+            responder.abort();
+            counter_task.abort();
+        }
+
+        #[tokio::test]
+        async fn blob_responder_with_consent_stops_serving_old_digest_after_cert_renewal() {
+            let user_kp = crate::identity::UserKeypair::generate().expect("user keypair");
+            let agent_kp = crate::identity::AgentKeypair::generate().expect("agent keypair");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("unix time")
+                .as_secs();
+            let cert_old = crate::identity::AgentCertificate::issue_with_expiry(
+                &user_kp,
+                &agent_kp,
+                Some(now + 3_600),
+            )
+            .expect("initial cert");
+            let cert_new = crate::identity::AgentCertificate::issue_with_expiry(
+                &user_kp,
+                &agent_kp,
+                Some(now + 7_200),
+            )
+            .expect("renewed cert");
+            let user_id = Some(user_kp.user_id());
+            let digest_old = crate::announce_v3::cert_digest(&user_id, &Some(cert_old.clone()));
+            let digest_new = crate::announce_v3::cert_digest(&user_id, &Some(cert_new.clone()));
+            assert_ne!(digest_old, digest_new);
+
+            let pubsub = make_pubsub().await;
+            let (counts, counter_task) = spawn_response_counter(&pubsub).await;
+            let serving_cache = Arc::new(AnnounceBlobCache::new(None));
+            let own_pair = shared_cert_pair(user_id, Some(cert_old));
+            let consented = Arc::new(AtomicBool::new(true));
+            let responder = spawn_blob_responder_with_consent(
+                Arc::clone(&pubsub),
+                Arc::clone(&serving_cache),
+                Arc::clone(&own_pair),
+                Arc::clone(&consented),
+            )
+            .await
+            .expect("responder spawns");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            *own_pair
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = (user_id, Some(cert_new));
+
+            let requester = crate::identity::AgentKeypair::generate()
+                .expect("requester keypair")
+                .agent_id();
+
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest_old, &requester)),
+                )
+                .await
+                .expect("publish old digest request");
+            wait_for_decoded(&serving_cache, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest_old),
+                0,
+                "pre-renewal digest must receive no reply after cert renewal"
+            );
+
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest_new, &requester)),
+                )
+                .await
+                .expect("publish new digest request");
+            wait_for_response_count(&counts, &digest_new, 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest_new),
+                1,
+                "renewed digest must be served while consented"
+            );
+
+            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            consented.store(false, Ordering::Release);
+            let before = serving_cache
+                .snapshot()
+                .diagnostics
+                .verified_requests_decoded;
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest_new, &requester)),
+                )
+                .await
+                .expect("publish new digest request after withdrawal");
+            wait_for_decoded(&serving_cache, before + 1).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                response_count(&counts, &digest_new),
+                1,
+                "renewed digest must not be served after consent withdrawal"
+            );
+
+            responder.abort();
+            counter_task.abort();
         }
     }
 }

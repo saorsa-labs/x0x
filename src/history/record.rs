@@ -167,6 +167,100 @@ impl Direction {
     }
 }
 
+/// Delivery state of a locally-sent DM row (#2454).
+///
+/// It mirrors the DM receipt ledger and the queued-send outbox, which stay
+/// the sources of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DmDeliveryState {
+    /// Published or queued; no ACK yet.
+    Pending,
+    /// The send ended without proof of delivery (the ACK window passed, or
+    /// no durable receipt); delivery is not known.
+    AckUnknown,
+    /// A durable ACK arrived, in time or late, or the DM was loopback.
+    Delivered,
+    /// The queued send passed its `deliver_until_ms`.
+    Expired,
+    /// Refused before publish, or a hard error.
+    Failed,
+}
+
+impl DmDeliveryState {
+    /// Stable wire name for the REST API and the store.
+    #[must_use]
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::AckUnknown => "ack_unknown",
+            Self::Delivered => "delivered",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]. A value this build does not know reads
+    /// as `None`, so a row a newer build wrote is never rewritten.
+    #[must_use]
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "ack_unknown" => Some(Self::AckUnknown),
+            "delivered" => Some(Self::Delivered),
+            "expired" => Some(Self::Expired),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+
+    /// The state after `write` for a row whose state is `current`. Proof of
+    /// delivery is never hidden behind a fresh `pending`, and queueing never
+    /// changes a state the row already has.
+    #[must_use]
+    pub(crate) fn on_write(current: Option<Self>, write: OutboundDmWrite) -> Self {
+        match (current, write) {
+            (Some(Self::Delivered), _) => Self::Delivered,
+            (Some(current), OutboundDmWrite::Queue) => current,
+            _ => Self::Pending,
+        }
+    }
+
+    /// The state after `next` is observed, or `None` when `current` must
+    /// stay. Delivery proof wins over every other state and is final.
+    #[must_use]
+    pub(crate) fn advance(current: Self, next: Self) -> Option<Self> {
+        let allowed = match (current, next) {
+            (Self::Delivered, _) => false,
+            (_, Self::Delivered) => true,
+            (Self::Pending, Self::AckUnknown | Self::Expired | Self::Failed) => true,
+            (Self::AckUnknown, Self::Expired) => true,
+            _ => false,
+        };
+        allowed.then_some(next)
+    }
+}
+
+/// Why a locally-sent DM row is written (#2454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundDmWrite {
+    /// A send attempt starts: the row returns to `pending`.
+    Attempt,
+    /// A send is queued: a new row is `pending`, an existing row keeps its
+    /// state.
+    Queue,
+}
+
+/// What [`OutboundDmWrite`] did (#2454).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutboundDmInsert {
+    /// A new row was written.
+    Created,
+    /// The row was already there.
+    Existing,
+    /// Another row (other bytes) holds the request id. Nothing was written.
+    Conflict,
+}
+
 /// One durable (or replaceable) history row (ADR-0023 §3).
 ///
 /// ADR 0116 §3 (ruling Q5): a record with `scope: Scope::Dm(_)` and no
@@ -267,6 +361,26 @@ impl HistoryRecord {
         *hasher.finalize().as_bytes()
     }
 
+    /// Dedupe id for an artifact-less inbound DM row salted by sender agent and
+    /// logical request id so identical payloads from distinct senders or
+    /// distinct accepted requests do not collapse on `UNIQUE(msg_id)`.
+    #[must_use]
+    pub fn compute_inbound_request_msg_id(
+        sender_agent: &str,
+        request_id: &[u8; 16],
+        payload: &[u8],
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"x0x-history-inbound-request-v1");
+        let sender_bytes = sender_agent.as_bytes();
+        let sender_len = u32::try_from(sender_bytes.len()).unwrap_or(u32::MAX);
+        hasher.update(&sender_len.to_le_bytes());
+        hasher.update(sender_bytes);
+        hasher.update(request_id);
+        hasher.update(payload);
+        *hasher.finalize().as_bytes()
+    }
+
     /// Dedupe id for an unsigned MLS-plaintext row salted by group and epoch.
     ///
     /// `BLAKE3("x0x-history-mls-epoch-v2" ‖ u32_le(len(stable_id)) ‖
@@ -316,7 +430,16 @@ impl HistoryRecord {
             );
         if !opaque_unsigned {
             let expected = Self::compute_msg_id(self.signed_artifact.as_deref(), &self.payload);
-            if expected != self.msg_id {
+            let matches_inbound_request = self.signed_artifact.is_none()
+                && self
+                    .ingress_sender_agent
+                    .as_deref()
+                    .zip(self.logical_request_id.as_ref())
+                    .is_some_and(|(sender, req_id)| {
+                        self.msg_id
+                            == Self::compute_inbound_request_msg_id(sender, req_id, &self.payload)
+                    });
+            if expected != self.msg_id && !matches_inbound_request {
                 return Err(HistoryError::InvalidRecord(
                     "msg_id does not match signed_artifact/payload".into(),
                 ));

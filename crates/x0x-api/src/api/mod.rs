@@ -1301,6 +1301,37 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         category: "direct",
         request: RequestSpec::Fields(&[RequestField::query("backfill", false)]),
     },
+    EndpointDef {
+        method: Method::Get,
+        path: "/direct/requests",
+        cli_name: "direct requests list",
+        description: "List pending direct-message requests from verified non-trusted senders",
+        category: "direct",
+        request: RequestSpec::Fields(&[
+            RequestField::query("sender_agent_id", false),
+            RequestField::query("sender_user_id", false),
+            RequestField::query("limit", false),
+        ]),
+    },
+    EndpointDef {
+        method: Method::Post,
+        path: "/direct/requests/:id/accept",
+        cli_name: "direct requests accept",
+        description: "Accept a pending direct-message request and replay it into DM history and events",
+        category: "direct",
+        request: RequestSpec::Fields(&[
+            RequestField::body_bool_default_true("trust_sender"),
+            RequestField::body("accept_all_from_sender", false),
+        ]),
+    },
+    EndpointDef {
+        method: Method::Delete,
+        path: "/direct/requests/:id",
+        cli_name: "direct requests drop",
+        description: "Drop a pending direct-message request without delivering it",
+        category: "direct",
+        request: RequestSpec::Fields(&[RequestField::body("block_sender", false)]),
+    },
     // ── Exec ───────────────────────────────────────────────────────────
     EndpointDef {
         method: Method::Post,
@@ -1737,7 +1768,12 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "group discover",
         description: "List locally known discoverable groups",
         category: "named-groups",
-        request: RequestSpec::None,
+        request: RequestSpec::Fields(&[
+            RequestField::query("q", false),
+            RequestField::query("tag", false),
+            RequestField::query("limit", false),
+            RequestField::query("after", false),
+        ]),
     },
     // ── Phase C.2: shard-based distributed discovery ─────────────────────
     EndpointDef {

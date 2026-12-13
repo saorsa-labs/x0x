@@ -233,6 +233,49 @@ Stable kind keys (matching the lowercase naming of `pubsub_stages`
 `presence`, `anti_entropy`, `shuffle`. Frames whose header does not decode
 are unclassifiable and are not counted.
 
+SG hop-local control frames (Wave 2 unsigned control batches, marker
+`\xffSGCB\x01`, and key-cache control frames) carry no application topic and
+are not in `inbound_by_topic`. They are counted in
+`inbound_hop_local_control` (#2487):
+
+```bash
+# "inbound_hop_local_control": { "frames": 912, "bytes": 140321 }
+```
+
+`frames` and `bytes` count inbound hop-local control frames whose header
+decoded. The count is taken before SG checks the session capability, so a
+batch that SG later rejects still counts.
+
+## Wave 2 counters (#2487)
+
+`GET /diagnostics/gossip` carries a `wave2` object. It is saorsa-gossip's
+`wave2_stats()` snapshot, unchanged. All fields are cumulative `u64`
+counters since the daemon started:
+
+| Field | Meaning |
+|---|---|
+| `unsigned_control_batches_sent` / `_received` | Unsigned 1-hop control batch frames sent, and received and accepted. |
+| `unsigned_control_ops_sent` / `_received` | Control ops (IHAVE, PRUNE, GRAFT, IDONTWANT) inside those batches. |
+| `unsigned_control_bytes_sent` / `_received` | Wire bytes of those batches. |
+| `wire_prune_sent` / `_received`, `wire_graft_sent` / `_received` | Wire PRUNE and GRAFT ops. |
+| `graft_timer_armed`, `graft_timer_cancelled_by_eager`, `graft_timer_primary_fired`, `graft_timer_fallback_fired` | GRAFT timers armed on Wave 2 IHAVE receipt, and their outcome. |
+| `idontwant_sent` / `_received`, `idontwant_eager_suppressed` | IDONTWANT ops, and EAGER pushes skipped because of them. |
+| `v3_content_bound_published`, `v3_content_bound_accepted`, `v3_content_bound_forged_rejected`, `v3_content_bound_stale_rejected`, `v3_policy_rejected` | MessageHeader v3 content-bound EAGER counters. |
+| `v3_egress_skipped_legacy` | Outbound v3 EAGER sends skipped because the peer lacks `CAP_CONTENT_BOUND_MSG_ID`. |
+| `duplicate_rate_limited` | Duplicate EAGER frames ignored by the per-sender duplicate limit. |
+
+saorsa-gossip 0.7.10 does not expose how many peers negotiated
+`CAP_UNSIGNED_CONTROL_V1`, so there is no negotiation count.
+
+IHAVE bytes per direction:
+
+- Outbound: `pubsub_stages.outbound_by_kind.ihave` (`msgs`, `bytes`) counts
+  signed IHAVE frames and IHAVE ops in unsigned batches. For a batch, SG
+  divides the batch bytes between its ops by weight.
+- Inbound, signed: `inbound_by_topic.<class>.ihave`.
+- Inbound, in unsigned batches: there is no per-kind split. Use
+  `wave2.unsigned_control_bytes_received` and `inbound_hop_local_control`.
+
 The companion `/diagnostics/dm` counter `caps_advert_prefiltered_stale`
 counts capability adverts and digest extensions that were dropped by the
 freshness pre-check (#674) without an ML-DSA-65 verify because the store
@@ -369,3 +412,32 @@ shutdown begins, and one probe success resets the miss count.
 Every missed probe also emits a `WARN` (`x0x::api_watchdog` target) with the
 miss count and probe outcome, so a developing wedge is visible in the
 journal before the trip fires.
+
+## Refused-topic counters (#2487)
+
+`GET /diagnostics/gossip` carries a `refused_topic` object. It holds the
+saorsa-gossip refused-topic counters (`saorsa-gossip-pubsub` 0.7.11). Both
+fields are cumulative `u64` counts since startup.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/gossip
+# "refused_topic": { "prune_sent": 3, "dropped": 41 }
+```
+
+| Field | Meaning |
+|---|---|
+| `prune_sent` | Wire PRUNEs sent to a peer that pushed `EAGER` for a refused topic. The rate limit is one per topic and peer per 10 s, and 16 per peer per 10 s. Only peers that negotiated `CAP_WIRE_PRUNE_GRAFT` get a PRUNE. |
+| `dropped` | Inbound frames for a refused topic that saorsa-gossip dropped before signature verification (`EAGER`, `IHAVE`, `GRAFT`, `PRUNE`, `IDONTWANT`, anti-entropy, and `IWANT` with no local topic state). |
+
+A node refuses these topics:
+
+- `x0x/dm/v1/bus`, when `skip_legacy_dm_bus` is `true` (Full or Leaf).
+- On a Leaf, every topic that the node does not subscribe to and did not
+  publish to in the last 60 s. These frames also increment
+  `participation.unsubscribed_refused_frames`.
+
+A PRUNE moves the refusing node out of the sender's eager set for that topic.
+The sender can still send lazy `IHAVE`, which the node drops and counts in
+`dropped`. On a Full node with `skip_legacy_dm_bus = false`, both counters
+stay `0`. No wire change: the PRUNE is the existing Wave 2 wire
+PRUNE.

@@ -360,6 +360,8 @@ jobs:
   publish-crates:
     name: Publish to crates.io
     needs: validate-promoted-release
+    # Off for 0.63.x: the exact-pinned split crates are not published to crates.io yet. Enable on the 0.64 post-split publish checklist.
+    if: vars.PUBLISH_CRATES_IO == 'true'
     environment: release
     runs-on: ubuntu-latest
     steps:

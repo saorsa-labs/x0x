@@ -81,6 +81,24 @@ fn membership_protects(group: &GroupInfo, local_hex: &str, peer_hex: &str) -> bo
             .is_some_and(|member| member.is_active())
 }
 
+/// Whether `peer` is an active admin/authority of any non-withdrawn locally
+/// tracked group (including pending join stubs and OpenJoin groups). Used only
+/// to exempt multi-chunk welcome/bootstrap plumbing from the pre-decrypt
+/// stranger DM rate limit — never grants #1659 attribution standing.
+pub(crate) fn is_group_authority_for_rate_limit(
+    groups: Option<&HashMap<String, GroupInfo>>,
+    peer: AgentId,
+) -> Option<bool> {
+    let groups = groups?;
+    let peer_hex = hex::encode(peer.as_bytes());
+    Some(groups.values().any(|group| {
+        !group.withdrawn
+            && group.members_v2.get(&peer_hex).is_some_and(|member| {
+                member.is_active() && member.role.at_least(crate::groups::GroupRole::Admin)
+            })
+    }))
+}
+
 /// `None` when a needed lock was busy and no certificate was found.
 /// `Some` is the certificate to pass to grant matching, which may itself be absent.
 fn certificate_for_grant(
@@ -473,8 +491,8 @@ mod tests {
         });
         assert_eq!(
             grantor_party,
-            Some(true),
-            "the verified grantor is protected"
+            Some(false),
+            "an unaccepted received grant must not self-promote its grantor's attribution standing"
         );
         let busy_revocation = answer(AttributionProbeInput {
             groups: Some(&empty),
@@ -528,6 +546,110 @@ mod tests {
             state.contacts.read().await.trust_level(&member),
             TrustLevel::Known,
             "an invalid identity type must not change trust"
+        );
+    }
+
+    #[test]
+    fn group_authority_for_rate_limit_exempts_pending_stub_and_open_join_admin_without_changing_1659(
+    ) {
+        let local = AgentKeypair::generate().expect("local").agent_id();
+        let authority = AgentKeypair::generate().expect("authority").agent_id();
+        let open_member = AgentKeypair::generate().expect("member").agent_id();
+        let revoked = RevocationSet::new();
+
+        // 1. Pending InviteOnly join stub: local is NOT in members_v2 yet, only
+        //    the authority is present as active Admin.
+        let mut stub = GroupInfo::with_policy(
+            "pending-invite".to_string(),
+            String::new(),
+            authority,
+            "pending-mls".to_string(),
+            GroupPolicy {
+                admission: GroupAdmission::InviteOnly,
+                ..GroupPolicy::default()
+            },
+        );
+        stub.members_v2.clear();
+        let auth_hex = hex::encode(authority.as_bytes());
+        stub.members_v2.insert(
+            auth_hex.clone(),
+            GroupMember::new_admin(auth_hex.clone(), None, 1),
+        );
+
+        let stub_map = map_of(stub);
+        assert_eq!(
+            answer(AttributionProbeInput {
+                groups: Some(&stub_map),
+                local,
+                peer: authority,
+                grants: None,
+                revoked: Some(&revoked),
+                discovery_cert: Some(None),
+                evidence: None,
+                now_secs: 100,
+            }),
+            Some(false),
+            "#1659 attribution standing must stay false for a pending join stub"
+        );
+        assert_eq!(
+            is_group_authority_for_rate_limit(Some(&stub_map), authority),
+            Some(true),
+            "pending join stub authority must be exempt from pre-decrypt stranger rate limit"
+        );
+
+        // 2. OpenJoin group: admin is rate-limit exempt, ordinary non-admin member is not,
+        //    and #1659 attribution standing stays false for both.
+        let mut open = GroupInfo::with_policy(
+            "open".to_string(),
+            String::new(),
+            authority,
+            "open-mls".to_string(),
+            GroupPolicy {
+                admission: GroupAdmission::OpenJoin,
+                ..GroupPolicy::default()
+            },
+        );
+        let local_hex = hex::encode(local.as_bytes());
+        let open_member_hex = hex::encode(open_member.as_bytes());
+        open.members_v2.insert(
+            local_hex.clone(),
+            GroupMember::new_member(local_hex, None, None, 1),
+        );
+        open.members_v2.insert(
+            open_member_hex.clone(),
+            GroupMember::new_member(open_member_hex, None, None, 1),
+        );
+        let open_map = map_of(open.clone());
+        assert_eq!(
+            answer(AttributionProbeInput {
+                groups: Some(&open_map),
+                local,
+                peer: authority,
+                grants: None,
+                revoked: Some(&revoked),
+                discovery_cert: Some(None),
+                evidence: None,
+                now_secs: 100,
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            is_group_authority_for_rate_limit(Some(&open_map), authority),
+            Some(true)
+        );
+        assert_eq!(
+            is_group_authority_for_rate_limit(Some(&open_map), open_member),
+            Some(false),
+            "ordinary non-admin OpenJoin member must not be exempted"
+        );
+
+        // 3. Withdrawn group or banned admin is never exempt.
+        let mut withdrawn = open;
+        withdrawn.withdrawn = true;
+        let withdrawn_map = map_of(withdrawn);
+        assert_eq!(
+            is_group_authority_for_rate_limit(Some(&withdrawn_map), authority),
+            Some(false)
         );
     }
 }

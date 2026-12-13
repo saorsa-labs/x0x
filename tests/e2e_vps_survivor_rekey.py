@@ -140,8 +140,9 @@ GATE_CLASSES = frozenset({"not_member", "group_not_found"})
 # Everything else (transport errors, 5xx, fork quarantine, other 4xx) is an
 # error: no evidence, so the check is inconclusive.
 RESEAL_REFUSALS = frozenset({"recipient_not_member", "recipient_not_active"})
-JOIN_STATES = frozenset({"active", "pending_authority_commit", "idle", "timed_out"})
-JOIN_STATUS_STATES = frozenset({"pending_authority_commit", "idle"})
+JOIN_STATES = frozenset({"active", "awaiting_keys", "pending_authority_commit", "idle", "timed_out"})
+JOIN_STATUS_STATES = frozenset({"pending_authority_commit", "awaiting_keys", "idle"})
+LOCAL_SEATED_STATES = frozenset({"active", "awaiting_keys"})
 # Typed `POST /groups/join` refusals: a 409 whose `error` (or `reason`) is one of
 # these codes (docs/api-reference.md, join_group_via_invite). Untyped 4xx are not
 # refusals. Fork quarantine is deliberately absent: it is inconclusive everywhere,
@@ -464,7 +465,7 @@ def classify_local_membership(status: Optional[int], body: Any) -> str:
         return "unseated"
     if status == 200 and isinstance(body, dict):
         state = body.get("membership_state")
-        if state == "active":
+        if state in LOCAL_SEATED_STATES:
             return "seat"
         if state in LOCAL_UNSEATED_STATES:
             return "unseated"
@@ -482,7 +483,8 @@ def rejoin_verdict(attempt: Dict[str, Any], roster_reads: Sequence[Optional[bool
         return "fail", "seated_on_remover_roster"
     if local == "seat":
         return "fail", "target_reports_active"
-    if accepted and (attempt.get("join_state") == "active" or attempt.get("already_joined") is True):
+    if accepted and (attempt.get("join_state") in LOCAL_SEATED_STATES
+                     or attempt.get("already_joined") is True):
         return "fail", "join_reported_active"
     if isinstance(status, int) and 400 <= status < 500 and not typed_refusal:
         return "inconclusive", "untyped_join_refusal"

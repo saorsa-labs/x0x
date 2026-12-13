@@ -311,19 +311,29 @@ where
     let crate::dm_inbox::DmTypedPayload {
         sender,
         payload,
+        trust_decision,
         completion,
         ..
     } = typed;
-    let result = handle_v2_bytes(
-        store,
-        revocations,
-        name_store,
-        local_user,
-        owner_trusted,
-        verified_hosts,
-        &payload,
-    )
-    .await;
+    let is_stranger = matches!(
+        trust_decision,
+        Some(crate::trust::TrustDecision::Unknown | crate::trust::TrustDecision::AcceptWithFlag)
+    );
+    let result = if is_stranger && store.is_some_and(|s| !s.admit_stranger_dm_grant(sender)) {
+        Err("share grant rate limit exceeded".to_string())
+    } else {
+        handle_v2_bytes(
+            store,
+            revocations,
+            name_store,
+            local_user,
+            owner_trusted,
+            verified_hosts,
+            &payload,
+            is_stranger,
+        )
+        .await
+    };
     match &result {
         Ok(outcome) => tracing::info!(
             sender = %hex::encode(sender.as_bytes()),
@@ -342,6 +352,7 @@ where
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_v2_bytes<F, Fut, H, HFut>(
     store: Option<&super::ShareGrantStore>,
     revocations: Option<&tokio::sync::RwLock<crate::revocation::RevocationSet>>,
@@ -350,6 +361,7 @@ async fn handle_v2_bytes<F, Fut, H, HFut>(
     owner_trusted: F,
     verified_hosts: H,
     payload: &[u8],
+    from_stranger: bool,
 ) -> crate::dm_inbox::DmTypedPayloadCompletionResult
 where
     F: FnOnce(UserId) -> Fut,
@@ -373,7 +385,11 @@ where
     envelope.verify().map_err(|e| e.to_string())?;
     let owner = envelope.grant.owner;
     let outcome = store
-        .accept_reporting(envelope.grant.clone(), super::unix_now_secs())
+        .accept_reporting_with_class(
+            envelope.grant.clone(),
+            super::unix_now_secs(),
+            from_stranger,
+        )
         .await
         .map_err(|refusal| refusal.error.to_string())?;
     // ADR 0079 §2/§3: the names go only into the grantee's name store. The

@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: '0 3 * * 1'  # Weekly Monday 3am UTC (soak)
 
@@ -33,7 +34,7 @@ jobs:
   # ── Guardian: API coverage enforcement (every PR, ~30s) ────────────────
   api-coverage:
     name: API Coverage Guard
-    if: &run-unless-train-bundle ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
+    if: &run-unless-member-draft ${{ !(github.event_name == 'pull_request' && github.event.pull_request.draft && !startsWith(github.head_ref, 'train/') && github.event.pull_request.head.repo.full_name == github.repository && contains(fromJSON('["dirvine"]'), github.event.pull_request.user.login)) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -59,10 +60,10 @@ jobs:
           cargo test --all-features --test api_coverage --no-run
           python3 scripts/ci/isolated-runtime.py cargo test --offline --locked --all-features --test api_coverage
 
-  # ── Property tests (every PR, ~2min) ──────────────────────────────────
+  # ── Property tests (every PR; ci-hosted build, short test run) ────────
   proptest:
     name: Property Tests
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -77,39 +78,65 @@ jobs:
           ln -sf "$(pwd)/.deps/saorsa-gossip" ../saorsa-gossip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          # Separate from the legacy `target/debug` cache so old debuginfo
+          # artifacts (~5.8 GiB vs ~2.8 GiB for `target/ci-hosted`, measured
+          # locally on macOS aarch64 in the `/usr/bin/time -l` benchmark, not
+          # on the hosted runner) are not restored alongside `target/ci-hosted`
+          # and the 12 GB build swap file.
+          key: ci-hosted
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
+      # The x0x library test crate (`--lib`) is a single rustc unit and the
+      # dominant memory peak of this build (about 17 GiB RSS measured locally
+      # on macOS aarch64 via `/usr/bin/time -l`, not on the hosted runner,
+      # where RSS accounting differs from Linux). Every failed hosted run of
+      # this job died inside that rustc invocation, and `ci.yml` `Test Suite`
+      # uses the same `ci-hosted` profile plus 12 GB swap for the same crate
+      # (as does `integration-core` for swap). Pairing them here is expected
+      # to remove the SIGTERM (143) / lost-runner kills, to be confirmed by
+      # the first runs of this PR and the next `main` runs.
+      - name: Add build swap
+        shell: bash
+        run: |
+          sudo fallocate -l 12G /x0x-build.swap
+          sudo chmod 600 /x0x-build.swap
+          sudo mkswap /x0x-build.swap
+          sudo swapon /x0x-build.swap
+          free -m
+          df -h /
       - name: Run property tests
         # Scope compilation to ONLY the targets that host property tests
         # (--lib + the eight tests/proptest_*.rs binaries) instead of the
         # whole workspace. The full-workspace build links ~72 debug binaries
-        # in parallel, which OOM-kills the runner at ~4m45s; this caps it to
-        # ~9 targets and is several times faster.
+        # in parallel, which OOM-kills the runner; this caps it to 9 targets.
         #
         # The filter is binary-scoped on purpose: the tests/proptest_*.rs
         # suites name their test functions descriptively (e.g.
         # `blocked_overrides_all`), NOT `proptest_*`, so a name filter like
-        # `test(/proptest/)` silently matched only the 2 proptest-named tests
-        # in src/presence.rs and skipped all 58 integration-file property
-        # tests. `test(/^proptest_/) | test(/proptest/)` is kept to pull in
-        # those presence lib tests; the eight `binary(...)` clauses cover the
-        # rest. (60 tests total vs the prior 2.)
-        # --build-jobs 1: one rustc/linker at a time. Each proptest binary
-        # links the (large) x0x crate, and with two running at once the
-        # build is this job's peak-memory high-water mark. Run 40530790509
-        # (27 Oct 2026, head e89d8124) was killed by an external SIGTERM
-        # (exit 143) 9m50s into the `cargo nextest list` build — before any
-        # test ran — on runner image 20261025.353.1, the first wave of the
-        # kernel 6.17→7.0-azure bump, while every Property Tests run that
-        # passed the same afternoon (including this branch on 25 Oct and
-        # sibling jobs of the same run) drew the older 20261012.334.1
-        # image. A tree-identical earlier head passed with a 14-minute
-        # build, so the kill is environmental, under build load.
-        # Serialising the build halves the peak; the job's default
-        # 360-minute ceiling absorbs the few extra minutes.
+        # `test(/proptest/)` silently matched only the proptest-named tests
+        # in src/presence.rs and skipped the integration-file property tests.
+        # `test(/^proptest_/) | test(/proptest/)` pulls in those lib tests;
+        # the eight `binary(...)` clauses cover the rest (63 tests total).
+        #
+        # Build memory & profile (`--build-jobs 1 --cargo-profile ci-hosted`):
+        # Serialising the build prevents concurrent rustc/linker peaks (added
+        # after run 40530790509). In local macOS aarch64 A/B benchmarks
+        # (`/usr/bin/time -l`, rustc 1.95.0, CARGO_INCREMENTAL=0 — measured
+        # locally, not on the hosted runner), `ci-hosted` (debug=0, lto=off,
+        # x0x opt-level=0, codegen-units=256) cut `target/` disk usage by 51.8%
+        # (5,974 -> 2,879 MiB), cold wall time by 10.5% (873 -> 781 s), and
+        # max RSS by ~494 MiB (18,038 -> 17,543 MiB; peak single `rustc` on
+        # `x0x` lib test 17,894 -> 17,383 MiB, about 17 GiB RSS on macOS,
+        # where RSS accounting differs from Linux). Every failed hosted run
+        # died inside that lib-test `rustc`, and `ci.yml` `Test Suite` uses
+        # the same `ci-hosted` profile plus 12 GB swap for the same crate;
+        # combining them here is expected to remove the SIGTERM (143) /
+        # lost-runner kills, to be confirmed by the first runs of this PR and
+        # the next `main` runs.
         run: |
-          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --lib \
+          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --cargo-profile ci-hosted --lib \
             --test proptest_connectivity --test proptest_crdt --test proptest_files \
             --test proptest_groups --test proptest_kv --test proptest_mls \
             --test proptest_presence --test proptest_trust \
@@ -134,7 +161,7 @@ jobs:
   # Core: daemon API + D4 signed-commit suites (light load).
   integration-core:
     name: Integration (core)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     # Cold all-feature compilation consumed the former 20-minute job budget
     # before the final selector ran; inner runtime bounds remain unchanged.
@@ -181,12 +208,12 @@ jobs:
 
   # Agent-usability eval (#1174): a fresh agent driven only by `x0x onboard`
   # output plus the core SKILL.md must send a DM, join a group and write a
-  # scratch KV value, and the inviter's daemon must hold proof the actions
+  # KV store value, and the inviter's daemon must hold proof the actions
   # landed. A doc or API-surface regression fails the job by name. The fast
   # no-daemon half (doc-surface check) also runs in the ordinary Test Suite.
   agent-usability:
     name: Agent usability eval (#1174)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -221,7 +248,7 @@ jobs:
   # build without --all-features), inside the loopback-only namespace.
   onboarding-recipe:
     name: Onboarding recipe (quickstart-two-agents)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -257,7 +284,7 @@ jobs:
   # --no-start and install.ps1 simply omits -Start.
   installer-smoke:
     name: Installer smoke (${{ matrix.os }})
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -303,7 +330,7 @@ jobs:
   # instead of a silent early-return pass (tests/common/network_gate.rs).
   tailnet:
     name: Integration (tailnet)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -344,7 +371,7 @@ jobs:
   # the same job as the release build on a cold rust-cache.
   integration-groups:
     name: Integration (groups)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     # Preserve headroom for cold compilation and artifact finalization while
     # retaining each test harness's existing runtime deadline.
@@ -561,7 +588,7 @@ jobs:
   # scheduling stall into a false counter mismatch.
   integration-voice-datagram:
     name: 'Integration (voice datagram, #277)'
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -667,7 +694,7 @@ jobs:
   #    published-registry validation.
   typed-server-shutdown:
     name: Typed server shutdown (${{ matrix.case }})
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -731,7 +758,7 @@ jobs:
   # Net: GUI smoke + WebSocket + kv bootstrap + local-topic routing.
   integration-net:
     name: Integration (net)
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -804,7 +831,7 @@ jobs:
   # rekey, restart, and application-payload capture after QUIC/gossip delivery.
   encrypted-kv-transport:
     name: Encrypted KV transport proof
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -868,7 +895,7 @@ jobs:
   # Full -> Ref counters and exact remote delivery before and after restart.
   gossip-key-cache-transport:
     name: Gossip key-cache transport proof
-    if: *run-unless-train-bundle
+    if: *run-unless-member-draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

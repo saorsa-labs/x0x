@@ -1,5 +1,5 @@
 {
-  "endpoint_count": 249,
+  "endpoint_count": 252,
   "endpoints": [
     {
       "category": "status",
@@ -2280,6 +2280,78 @@
       }
     },
     {
+      "category": "direct",
+      "cli_name": "direct requests list",
+      "description": "List pending direct-message requests from verified non-trusted senders",
+      "method": "GET",
+      "path": "/direct/requests",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "sender_agent_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "sender_user_id",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "direct",
+      "cli_name": "direct requests accept",
+      "description": "Accept a pending direct-message request and replay it into DM history and events",
+      "method": "POST",
+      "path": "/direct/requests/:id/accept",
+      "request": {
+        "fields": [
+          {
+            "cli": "bool-value",
+            "in": "body",
+            "name": "trust_sender",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "accept_all_from_sender",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
+      "category": "direct",
+      "cli_name": "direct requests drop",
+      "description": "Drop a pending direct-message request without delivering it",
+      "method": "DELETE",
+      "path": "/direct/requests/:id",
+      "request": {
+        "fields": [
+          {
+            "cli": "default",
+            "in": "body",
+            "name": "block_sender",
+            "required": false
+          }
+        ],
+        "kind": "fields"
+      }
+    },
+    {
       "category": "exec",
       "cli_name": "exec",
       "description": "Run a strictly allowlisted non-interactive command on a remote daemon",
@@ -3224,7 +3296,33 @@
       "method": "GET",
       "path": "/groups/discover",
       "request": {
-        "kind": "none"
+        "fields": [
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "q",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "tag",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "limit",
+            "required": false
+          },
+          {
+            "cli": "default",
+            "in": "query",
+            "name": "after",
+            "required": false
+          }
+        ],
+        "kind": "fields"
       }
     },
     {
