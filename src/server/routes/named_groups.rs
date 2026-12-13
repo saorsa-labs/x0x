@@ -20358,6 +20358,15 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let actor_authorized = actor == sender_hex
                 && actor_role.is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
             if !actor_authorized {
+                tracing::warn!(
+                    group_id = %resolved_group_key,
+                    revision,
+                    actor = %actor,
+                    sender = %sender_hex,
+                    actor_role = ?actor_role,
+                    reason = "member_added_actor_unauthorized",
+                    "MemberAdded rejected: actor not authorized"
+                );
                 return ApplyMetadataResult::REJECTED;
             }
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
@@ -20600,8 +20609,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 )
                                 .await;
                             }
-                            tracing::debug!(
-                                target: "treekem.trace",
+                            tracing::warn!(
                                 stage = "apply_metadata_event_reject",
                                 reason = "member_added_state_commit_apply_failed",
                                 group_id = %resolved_group_key,
@@ -20614,6 +20622,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 local_state_hash = %current.state_hash,
                                 commit_prev_state_hash = ?commit.prev_state_hash,
                                 error = %e,
+                                "MemberAdded rejected: state commit apply failed"
                             );
                             state
                                 .groups_diagnostics
@@ -28596,6 +28605,11 @@ fn invite_join_group_info(
         group_id_hex.to_string(),
         invite.policy.clone().unwrap_or_default(),
     );
+    if let Some(public_meta) = invite.public_meta.as_ref() {
+        info.tags = public_meta.tags.clone();
+        info.avatar_url = public_meta.avatar_url.clone();
+        info.banner_url = public_meta.banner_url.clone();
+    }
     if let Some(group_created_at) = invite.group_created_at {
         info.created_at = group_created_at;
     }
@@ -30595,6 +30609,22 @@ pub(super) async fn join_group_via_invite_inner(
                 treekem_key_package_b64.clone(),
                 fetched_base_roster.as_ref(),
             );
+            if let (Some(expected), Some(_)) = (
+                invite.base_state_hash.as_deref(),
+                invite.public_meta.as_ref(),
+            ) {
+                let mut check = info.clone();
+                check.recompute_state_hash();
+                if check.state_hash != expected {
+                    tracing::warn!(
+                        group_id = %group_id_hex,
+                        expected_state_hash = %expected,
+                        recomputed_state_hash = %check.state_hash,
+                        "join refused: invite stub state hash failed to reproduce signed base_state_hash"
+                    );
+                    return refuse_invite(&state, &invite, "invite_base_inconsistent");
+                }
+            }
             // #468 A5: PENDING lineage marker at stub creation — the base
             // the authenticated invite committed to, before any seat.
             // Intermediate commits that apply before our own seat cannot
@@ -42906,6 +42936,9 @@ fn import_card_into_groups(
                 group_id.clone(),
                 policy.clone(),
             );
+            stub.tags = card.tags.clone();
+            stub.avatar_url = card.avatar_url.clone();
+            stub.banner_url = card.banner_url.clone();
             if let Some(metadata_topic) = card.metadata_topic.clone() {
                 stub.metadata_topic = metadata_topic;
             }
@@ -42951,6 +42984,9 @@ fn import_card_into_groups(
             }
             existing.name = card.name.clone();
             existing.description = card.description.clone();
+            existing.tags = card.tags.clone();
+            existing.avatar_url = card.avatar_url.clone();
+            existing.banner_url = card.banner_url.clone();
             existing.policy = policy.clone();
             existing.created_at = card.created_at;
             existing.updated_at = card.updated_at;
@@ -60554,6 +60590,7 @@ pub(in crate::server) mod tests {
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
+    mod issue2508_invite_public_meta;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
