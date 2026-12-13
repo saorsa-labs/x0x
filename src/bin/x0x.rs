@@ -166,6 +166,7 @@ const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "AI, Harnesses & UI",
         &[
+            ("setup", "Connect the AI agents on this computer"),
             ("gui", "Open the x0x GUI in your browser"),
             ("show", "Show a GUI view to the human"),
             ("harness", "Manage and message local AI agent harnesses"),
