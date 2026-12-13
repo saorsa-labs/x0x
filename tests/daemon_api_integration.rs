@@ -1401,7 +1401,7 @@ async fn daemon_api_import_card_invalid_trust_level_rejected() -> Result<()> {
     // announcement-processing loop registered any OBSERVED agent — including
     // itself on rebroadcast — at `TrustLevel::Unknown`, which raced this
     // assertion. #145 closed that root cause: the announce loop now
-    // self-skips (see `register_announced_machine` in lib.rs), so the
+    // self-skips (see `refresh_announced_contact` in lib.rs), so the
     // daemon's own agent (`card_agent_id`, served from `/agent/card`) is
     // never registered as a contact. The strong absence assertion is
     // therefore valid again and is the correct invariant to pin.

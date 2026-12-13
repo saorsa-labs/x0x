@@ -2339,19 +2339,29 @@ async fn handle_ws_command(
                 return;
             }
 
-            if let Err(e) = state
+            // #2384: a message makes its recipient a contact, as on REST
+            // `/direct/send`. An exec frame is not a message.
+            let makes_contact = !bytes.starts_with(crate::exec::EXEC_DM_PREFIX);
+            match state
                 .agent
                 .send_direct_with_config(&aid, bytes, direct_message_send_config())
                 .await
             {
-                tracing::error!("ws send_direct failed: {e}");
-                feed_droppable(
-                    tx,
-                    WsOutbound::Error {
-                        message: "send failed".to_string(),
-                    },
-                    stats,
-                );
+                Ok(_) => {
+                    if makes_contact {
+                        super::routes::contacts::note_dm_interaction(state, aid).await;
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("ws send_direct failed: {e}");
+                    feed_droppable(
+                        tx,
+                        WsOutbound::Error {
+                            message: "send failed".to_string(),
+                        },
+                        stats,
+                    );
+                }
             }
         }
 
