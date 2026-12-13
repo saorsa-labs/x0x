@@ -8264,6 +8264,100 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_kv_topic_preferred_eager_capped_at_full_and_leaf_ceilings() {
+        let group_id = "f1".repeat(32);
+        let store_hex = "e2".repeat(32);
+        let kv_data = format!("x0x/group/{group_id}/kv/{store_hex}");
+        let kv_sync = format!("{kv_data}/state-sync");
+        let kv_data_id = TopicId::from_entity(kv_data.as_bytes());
+        let kv_sync_id = TopicId::from_entity(kv_sync.as_bytes());
+
+        // 1. Full node with 10 authorized connected roster members: capped at FULL_EAGER_DEGREE_CEILING (3).
+        let full = PubSubManager::new_with_participation(
+            test_node().await,
+            test_support::signing_context(),
+            None,
+            ParticipationMode::Full,
+            "full_cap_test",
+        )
+        .expect("full manager");
+        *full.transport.recorder.lock().unwrap() = Some(super::super::egress::Recorder {
+            peers: Vec::new(),
+            sends: Vec::new(),
+        });
+        let full_id = group_identity_for_test(&full);
+        let members: Vec<AgentId> = (20..30).map(|n| AgentId([n; 32])).collect();
+        let mut full_plane: Vec<[u8; 32]> = Vec::with_capacity(10);
+        for n in 20..30 {
+            authorize_group_peer_for_test(
+                &full_id.bindings,
+                AgentId([n; 32]),
+                MachineId([n + 40; 32]),
+            )
+            .await;
+            full_plane.push([n + 40; 32]);
+        }
+        set_plane(&full, full_plane.clone());
+        let _full_data_sub = full.subscribe(kv_data.clone()).await;
+        let _full_sync_sub = full.subscribe(kv_sync.clone()).await;
+        full.replace_group_rosters(vec![(group_id.clone(), String::new(), members.clone())])
+            .await;
+        let connected = full.transport.connected_peer_ids().await;
+        for (name, topic) in [(&kv_data, kv_data_id), (&kv_sync, kv_sync_id)] {
+            let preferred = full.preferred_roster_peers(topic, &connected).await;
+            assert_eq!(
+                preferred.len(),
+                FULL_EAGER_DEGREE_CEILING,
+                "{name} preferred roster peers must be capped at FULL_EAGER_DEGREE_CEILING"
+            );
+            let eager_count = full_plane
+                .iter()
+                .filter(|peer| role_for(&full, topic, **peer) == "eager")
+                .count();
+            assert!(
+                eager_count <= FULL_EAGER_DEGREE_CEILING,
+                "{name} eager count ({eager_count}) must be <= {FULL_EAGER_DEGREE_CEILING}"
+            );
+        }
+
+        // 2. Leaf node (leaf_max_eager_degree = 2) with 10 roster members + bootstrap: capped at 2.
+        let leaf = slice1_manager(2, false).await;
+        let leaf_id = group_identity_for_test(&leaf);
+        for n in 20..30 {
+            authorize_group_peer_for_test(
+                &leaf_id.bindings,
+                AgentId([n; 32]),
+                MachineId([n + 40; 32]),
+            )
+            .await;
+        }
+        let mut leaf_plane = vec![[8; 32]];
+        leaf_plane.extend(full_plane);
+        set_plane(&leaf, leaf_plane.clone());
+        let _leaf_data_sub = leaf.subscribe(kv_data.clone()).await;
+        let _leaf_sync_sub = leaf.subscribe(kv_sync.clone()).await;
+        leaf.replace_group_rosters(vec![(group_id, String::new(), members)])
+            .await;
+        let connected = leaf.transport.connected_peer_ids().await;
+        for (name, topic) in [(&kv_data, kv_data_id), (&kv_sync, kv_sync_id)] {
+            let preferred = leaf.preferred_roster_peers(topic, &connected).await;
+            assert_eq!(
+                preferred.len(),
+                2,
+                "{name} preferred roster peers on leaf must be capped at leaf ceiling 2"
+            );
+            let eager_count = leaf_plane
+                .iter()
+                .filter(|peer| role_for(&leaf, topic, **peer) == "eager")
+                .count();
+            assert!(
+                eager_count <= 2,
+                "{name} eager count on leaf ({eager_count}) must be <= 2"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn group_topic_classification_clears_on_drop_unsubscribe_and_withdrawal() {
         let manager = PubSubManager::new(test_node().await, test_support::signing_context())
             .expect("manager");

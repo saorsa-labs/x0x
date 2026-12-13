@@ -4641,7 +4641,9 @@ impl KvStoreSync {
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 #[cfg(not(test))]
-                                let override_holdoff: Option<std::time::Duration> = None;
+                                let override_holdoff: Option<
+                                    std::time::Duration,
+                                > = None;
                                 let holdoff = override_holdoff.unwrap_or_else(state_serve_holdoff);
                                 pending_serve = Some(tokio::time::Instant::now() + holdoff);
                             }
@@ -5713,6 +5715,15 @@ impl KvStoreSync {
     fn set_retained_repair_retry_override_for_test(&self, wait: std::time::Duration) {
         self.retained_repair_retry_override
             .store(wait.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Override the responder's random pre-serve hold-off in tests.
+    #[cfg(test)]
+    fn set_state_serve_holdoff_for_test(&self, holdoff: Option<std::time::Duration>) {
+        *self
+            .state_serve_holdoff_override
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = holdoff;
     }
 
     /// Fail the next `count` retained-image repair publishes.
@@ -18174,10 +18185,16 @@ mod tests {
             let s = sync.read().await;
             if idx < 3 {
                 assert!(s.get("west-key").is_some(), "west node {idx} has west-key");
-                assert!(s.get("east-key").is_none(), "west node {idx} partitioned from east");
+                assert!(
+                    s.get("east-key").is_none(),
+                    "west node {idx} partitioned from east"
+                );
             } else {
                 assert!(s.get("east-key").is_some(), "east node {idx} has east-key");
-                assert!(s.get("west-key").is_none(), "east node {idx} partitioned from west");
+                assert!(
+                    s.get("west-key").is_none(),
+                    "east node {idx} partitioned from west"
+                );
             }
         }
 
@@ -18254,7 +18271,13 @@ mod tests {
             let mut msg_id = [0xEEu8; 32];
             msg_id[0] = idx as u8;
             let _ = ps
-                .deliver_terminal_local(side_id, ids[0], sender_pk.clone(), probe_wire.clone(), msg_id)
+                .deliver_terminal_local(
+                    side_id,
+                    ids[0],
+                    sender_pk.clone(),
+                    probe_wire.clone(),
+                    msg_id,
+                )
                 .await;
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -18285,5 +18308,477 @@ mod tests {
         for sync in &syncs {
             sync.stop().await.expect("stop");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_store_with_pruned_partial_sends_zero_requests() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_info, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+
+        let pubsub_holder = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub_holder"),
+        );
+        let pubsub_reader = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_reader)),
+            )
+            .expect("pubsub_reader"),
+        );
+        let topic = "x0x/group/ab/kv/cd";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_holder),
+            Arc::clone(&pubsub_reader),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_reader),
+                Arc::clone(&pubsub_holder),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder = make_encrypted_sync(
+            topic,
+            pubsub_holder,
+            242,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "k".to_string(),
+                b"v".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        let reader = make_encrypted_sync(
+            topic,
+            pubsub_reader,
+            242,
+            id_holder,
+            id_reader,
+            &kp_reader,
+            ctx_reader,
+            group_id,
+            peer(2),
+        )
+        .await;
+        holder.start().await.expect("start holder");
+        reader.start().await.expect("start reader");
+
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while reader.read().await.get("k").is_none() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("reader converged");
+        tokio::time::sleep(Duration::from_secs(90)).await;
+        assert!(
+            reader.parked_converged.load(Ordering::Acquire),
+            "reader must be parked after convergence"
+        );
+
+        reader.seed_incomplete_retained_page_for_test().await;
+        let before = reader.state_sync_snapshot();
+        reader.expire_and_reap_retained_images_for_test().await;
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        reader.reap_pruned_retained_images_now().await;
+        let after = reader.state_sync_snapshot();
+
+        assert_eq!(
+            after.incomplete_retained_images_pruned - before.incomplete_retained_images_pruned,
+            1,
+            "prune must still be counted on parked store"
+        );
+        assert_eq!(
+            after.requests_sent - before.requests_sent,
+            0,
+            "parked store must send 0 StateRequests after pruning a partial retained image"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder.stop().await.expect("stop holder");
+        reader.stop().await.expect("stop reader");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn two_holders_one_request_produces_one_serve() {
+        let kp_a = AgentKeypair::generate().expect("kp_a");
+        let kp_b = AgentKeypair::generate().expect("kp_b");
+        let kp_req = AgentKeypair::generate().expect("kp_req");
+        let (id_a, id_b, id_req) = (kp_a.agent_id(), kp_b.agent_id(), kp_req.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_a, id_b, id_req]);
+        let ctx_req = ctxs.pop().expect("ctx_req");
+        let ctx_b = ctxs.pop().expect("ctx_b");
+        let ctx_a = ctxs.pop().expect("ctx_a");
+
+        let pubsub_a = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_a)),
+            )
+            .expect("pubsub_a"),
+        );
+        let pubsub_b = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_b)),
+            )
+            .expect("pubsub_b"),
+        );
+
+        let topic = "x0x/group/2522/kv/two-holders";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.to_string(), side.clone()];
+        let open = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_a),
+            Arc::clone(&pubsub_b),
+            &topics,
+            Arc::clone(&open),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_b),
+                Arc::clone(&pubsub_a),
+                &topics,
+                Arc::clone(&open),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let holder_a = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_a),
+            243,
+            id_a,
+            id_a,
+            &kp_a,
+            ctx_a,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        let holder_b = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub_b),
+            243,
+            id_a,
+            id_b,
+            &kp_b,
+            ctx_b,
+            group_id,
+            peer(2),
+        )
+        .await;
+        for holder in [&holder_a, &holder_b] {
+            holder
+                .write()
+                .await
+                .put(
+                    "shared".to_string(),
+                    b"value".to_vec(),
+                    "text/plain".to_string(),
+                    peer(1),
+                )
+                .expect("seed");
+            holder.silence_bootstrap();
+        }
+        holder_a.set_state_serve_holdoff_for_test(Some(Duration::from_millis(50)));
+        holder_b.set_state_serve_holdoff_for_test(Some(Duration::from_millis(500)));
+        holder_a.start().await.expect("start a");
+        holder_b.start().await.expect("start b");
+
+        let req_signing = Arc::new(AuthorSigning::from_keypair(&kp_req).expect("req signing"));
+        let req_ctx = ctx_req as SharedKvSecureContext;
+        let request = KvSyncMessage::StateRequest {
+            requester: peer(99),
+        };
+        let req_wire = bytes::Bytes::from(
+            KvStoreSync::seal_control_message(
+                &req_ctx,
+                None,
+                &req_signing,
+                &store_id(243),
+                peer(99),
+                &request,
+            )
+            .await
+            .expect("seal request"),
+        );
+        let side_id = saorsa_gossip_types::TopicId::from_entity(side.as_bytes());
+        let req_pk = kp_req.public_key().as_bytes().to_vec();
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xAAu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let a1 = holder_a.state_sync_snapshot().requests_answered;
+        let b1 = holder_b.state_sync_snapshot().requests_answered;
+        assert_eq!(a1, 1, "earlier holder must answer");
+        assert_eq!(b1, 0, "later holder must cancel on StateServedV2");
+
+        // Also check with default random 0-2 s hold-off after cooldown elapses.
+        holder_a.set_state_serve_holdoff_for_test(None);
+        holder_b.set_state_serve_holdoff_for_test(None);
+        tokio::time::sleep(Duration::from_secs(STATE_RESPONSE_COOLDOWN_SECS + 1)).await;
+        for (idx, ps) in [&pubsub_a, &pubsub_b].into_iter().enumerate() {
+            let mut msg_id = [0xBBu8; 32];
+            msg_id[0] = idx as u8;
+            let _ = ps
+                .deliver_terminal_local(side_id, id_req, req_pk.clone(), req_wire.clone(), msg_id)
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let second_answers = (holder_a.state_sync_snapshot().requests_answered - a1)
+            + (holder_b.state_sync_snapshot().requests_answered - b1);
+        assert_eq!(
+            second_answers, 1,
+            "two holders with random hold-off must produce 1 serve per request"
+        );
+
+        bridge_cancel.cancel();
+        for h in handles {
+            let _ = h.await;
+        }
+        holder_a.stop().await.expect("stop a");
+        holder_b.stop().await.expect("stop b");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_frame_unpaged_retained_serve_roundtrips_without_paging() {
+        let kp_holder = AgentKeypair::generate().expect("kp_holder");
+        let kp_reader = AgentKeypair::generate().expect("kp_reader");
+        let (id_holder, id_reader) = (kp_holder.agent_id(), kp_reader.agent_id());
+        let (_, mut ctxs, group_id) = encrypted_group(&[id_holder, id_reader]);
+        let ctx_reader = ctxs.pop().expect("ctx_reader");
+        let ctx_holder = ctxs.pop().expect("ctx_holder");
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_holder)),
+            )
+            .expect("pubsub"),
+        );
+        let topic = "x0x/group/2522/kv/unpaged";
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let mut main_probe = pubsub.subscribe(topic.to_string()).await;
+
+        let holder = make_encrypted_sync(
+            topic,
+            Arc::clone(&pubsub),
+            244,
+            id_holder,
+            id_holder,
+            &kp_holder,
+            ctx_holder,
+            group_id.clone(),
+            peer(1),
+        )
+        .await;
+        holder
+            .write()
+            .await
+            .put(
+                "small".to_string(),
+                b"payload".to_vec(),
+                "text/plain".to_string(),
+                peer(1),
+            )
+            .expect("seed");
+        holder.silence_bootstrap();
+        holder.set_state_serve_holdoff_for_test(Some(Duration::ZERO));
+        holder.start().await.expect("start holder");
+
+        let reader_signing =
+            Arc::new(AuthorSigning::from_keypair(&kp_reader).expect("reader signing"));
+        let reader_ctx = ctx_reader.clone() as SharedKvSecureContext;
+        let req = KvSyncMessage::StateRequest { requester: peer(2) };
+        let req_bytes = KvStoreSync::seal_control_message(
+            &reader_ctx,
+            None,
+            &reader_signing,
+            &store_id(244),
+            peer(2),
+            &req,
+        )
+        .await
+        .expect("seal request");
+        pubsub
+            .publish(side, bytes::Bytes::from(req_bytes))
+            .await
+            .expect("publish request");
+
+        let frame = tokio::time::timeout(Duration::from_secs(2), main_probe.recv())
+            .await
+            .expect("serve frame timeout")
+            .expect("serve frame");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), main_probe.recv())
+                .await
+                .is_err(),
+            "small retained serve must emit 1 unpaged frame, not 2 paged frames"
+        );
+        let (_, record) = decode_delta::<EncryptedKvStoreRecordV1>(&frame.payload).expect("decode");
+        let opened = open_mutation(reader_ctx.as_ref(), &store_id(244), &record).expect("open");
+        assert_eq!(opened.kind, KvMutationKind::RetainedState);
+        assert!(
+            decode_page(&opened.payload).expect("decode_page").is_none(),
+            "small retained serve payload must not carry PAGED_RETAINED_MAGIC"
+        );
+        assert_eq!(holder.state_sync_snapshot().retained_pages_served, 1);
+
+        let replica_store = Arc::new(RwLock::new(
+            KvStore::new_encrypted(
+                store_id(244),
+                "Enc".to_string(),
+                id_holder,
+                group_id,
+                ctx_reader.clone() as Arc<dyn KvSecureContext>,
+            )
+            .expect("replica store"),
+        ));
+        let pages = Arc::new(std::sync::Mutex::new(RetainedPagePool::default()));
+        assert!(
+            KvStoreSync::merge_encrypted_record(
+                &reader_ctx,
+                None,
+                &replica_store,
+                &store_id(244),
+                peer(2),
+                &frame.payload,
+                &pages,
+            )
+            .await
+        );
+        assert_eq!(
+            replica_store
+                .read()
+                .await
+                .get("small")
+                .expect("merged key")
+                .value,
+            b"payload"
+        );
+        holder.stop().await.expect("stop holder");
+    }
+
+    #[tokio::test]
+    async fn state_digest_beacon_encoded_frame_length() {
+        let kp = AgentKeypair::generate().expect("kp");
+        let id = kp.agent_id();
+        let (_, mut ctxs, _) = encrypted_group(&[id]);
+        let ctx = ctxs.pop().expect("ctx") as SharedKvSecureContext;
+        let signing = Arc::new(AuthorSigning::from_keypair(&kp).expect("signing"));
+        let store = store_id(245);
+        let topic = format!(
+            "x0x/group/{}/kv/{}/state-sync",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+
+        let beacon = KvSyncMessage::StateDigestBeacon {
+            digest: [0x11; 32],
+            entry_count: 42,
+            orset_digest: Some([0x22; 32]),
+        };
+        let raw_bincode = bincode::serialize(&beacon).expect("raw beacon");
+        assert_eq!(
+            raw_bincode.len(),
+            73,
+            "StateDigestBeacon raw bincode length"
+        );
+
+        let sealed_delta =
+            KvStoreSync::seal_control_message(&ctx, None, &signing, &store, peer(1), &beacon)
+                .await
+                .expect("sealed beacon");
+        let (opened_author, opened_beacon) =
+            KvStoreSync::open_control_message(&ctx, None, &store, &sealed_delta)
+                .await
+                .expect("open sealed beacon");
+        assert_eq!(opened_author, id);
+        assert!(matches!(
+            opened_beacon,
+            KvSyncMessage::StateDigestBeacon {
+                digest,
+                entry_count: 42,
+                orset_digest: Some(orset),
+            } if digest == [0x11; 32] && orset == [0x22; 32]
+        ));
+
+        let max_v3_payload =
+            crate::gossip::pubsub::max_signed_v3_payload_bytes(&topic).expect("max v3 payload");
+        assert!(sealed_delta.len() <= max_v3_payload);
+
+        let pubsub = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp)),
+            )
+            .expect("pubsub"),
+        );
+        let mut sub = pubsub.subscribe(topic.clone()).await;
+        pubsub
+            .publish(topic.clone(), bytes::Bytes::from(sealed_delta.clone()))
+            .await
+            .expect("publish beacon");
+        let delivered = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+            .await
+            .expect("beacon recv timeout")
+            .expect("beacon msg");
+        let signed_v3_envelope_len = delivered
+            .raw_envelope
+            .as_ref()
+            .expect("raw Signed V3 envelope")
+            .len();
+
+        println!(
+            "StateDigestBeacon encoded lengths: raw_bincode={} bytes, sealed_delta={} bytes, signed_v3_envelope={} bytes (topic_len={})",
+            raw_bincode.len(),
+            sealed_delta.len(),
+            signed_v3_envelope_len,
+            topic.len()
+        );
+        assert!(signed_v3_envelope_len > sealed_delta.len());
     }
 }
