@@ -2768,7 +2768,15 @@ async fn run(
         }
         Commands::Instances => return commands::daemon::instances().await,
         Commands::Doctor { bundle } => {
-            // Doctor must still emit its summary when a named instance has no
+            if dump_request {
+                let client = DaemonClient::new_dump(api, format)?;
+                return commands::daemon::doctor(
+                    &client,
+                    bundle.as_ref().map(|inner| inner.as_deref()),
+                )
+                .await;
+            }
+            // Doctor must still emit its summary when an instance has no
             // api.port. Do not fall through to DaemonClient::new(?) — that
             // leaves --json with empty stdout. Keep the named-instance
             // boundary: never silently target the default daemon.
@@ -2778,20 +2786,15 @@ async fn run(
             // created fresh and never overwritten.
             return match DaemonClient::new(name, api, format) {
                 Ok(client) => {
-                    commands::daemon::doctor(
-                        &client.dump_requests(dump_request),
-                        bundle.as_ref().map(|inner| inner.as_deref()),
-                    )
-                    .await
+                    commands::daemon::doctor(&client, bundle.as_ref().map(|inner| inner.as_deref()))
+                        .await
                 }
-                Err(err) if name.is_some() && api.is_none() => {
-                    commands::daemon::doctor_unreachable(
-                        format,
-                        name,
-                        &err,
-                        bundle.as_ref().map(|inner| inner.as_deref()),
-                    )
-                }
+                Err(err) if api.is_none() => commands::daemon::doctor_unreachable(
+                    format,
+                    name,
+                    &err,
+                    bundle.as_ref().map(|inner| inner.as_deref()),
+                ),
                 Err(err) => Err(err),
             };
         }
@@ -3012,7 +3015,58 @@ async fn run(
         _ => {}
     }
 
-    let client = DaemonClient::new(name, api, format)?.dump_requests(dump_request);
+    // Validate CLI arguments that must fail before daemon discovery.
+    match &command {
+        Commands::Group {
+            sub:
+                Some(GroupSub::Update {
+                    new_name,
+                    description,
+                    ..
+                }),
+        } => {
+            commands::group::validate_update_args(new_name.as_deref(), description.as_deref())?;
+        }
+        Commands::Group {
+            sub:
+                Some(GroupSub::Policy {
+                    preset,
+                    discoverability,
+                    admission,
+                    confidentiality,
+                    read_access,
+                    write_access,
+                    ..
+                }),
+        } => {
+            commands::group::validate_policy_args(
+                preset.as_deref(),
+                discoverability.as_deref(),
+                admission.as_deref(),
+                confidentiality.as_deref(),
+                read_access.as_deref(),
+                write_access.as_deref(),
+            )?;
+        }
+        Commands::Report {
+            sub,
+            deliver_to,
+            deliver_to_maintainer,
+        } => {
+            validate_report_subcommand_flags(
+                sub.as_ref(),
+                deliver_to.as_deref(),
+                *deliver_to_maintainer,
+            )?;
+        }
+        _ => {}
+    }
+
+    let client = if dump_request {
+        DaemonClient::new_dump(api, format)?
+    } else {
+        DaemonClient::new(name, api, format)?
+    };
 
     // Commands that need a running daemon.
     match command {

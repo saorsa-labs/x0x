@@ -160,6 +160,19 @@ pub struct RiderClient {
     pub state: HarnessLocalState,
 }
 
+impl std::fmt::Debug for RiderClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RiderClient")
+            .field("http", &self.http)
+            .field("base_url", &self.base_url)
+            .field("data_dir", &self.data_dir)
+            .field("label", &self.label)
+            .field("token", &"<hidden>")
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
 impl RiderClient {
     pub fn open(instance: Option<&str>, api_override: Option<&str>, label: &str) -> Result<Self> {
         validate_label(label)?;
@@ -511,5 +524,26 @@ mod tests {
         let kp1 = load_or_generate_keypair(dir.path(), "antigravity").expect("generate keypair");
         let kp2 = load_or_generate_keypair(dir.path(), "antigravity").expect("reload keypair");
         assert_eq!(kp1.agent_id(), kp2.agent_id());
+    }
+
+    #[test]
+    fn rider_client_debug_redacts_token() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let secret = "rider-super-secret-token-xyz";
+        save_local_state(dir.path(), &sample_state("claude", 7, 2)).expect("save state");
+        save_rider_token(dir.path(), "claude", secret).expect("save token");
+
+        let rc = RiderClient::open_in(
+            dir.path().to_path_buf(),
+            "http://127.0.0.1:19999".to_string(),
+            "claude",
+        )
+        .expect("open rider client");
+        let dbg = format!("{rc:?}");
+        assert!(!dbg.contains(secret), "Debug output leaked token: {dbg}");
+        assert!(
+            dbg.contains("token: \"<hidden>\""),
+            "Debug output must redact token as <hidden>: {dbg}"
+        );
     }
 }

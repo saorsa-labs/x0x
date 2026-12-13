@@ -1352,8 +1352,7 @@ mod tests {
                 .unwrap();
         assert_eq!(by_api, "http://127.0.0.1:14000");
         let empty = tempfile::tempdir().unwrap();
-        let fallback = DaemonClient::resolve_base_url(None, None, empty.path()).unwrap();
-        assert_eq!(fallback, "http://127.0.0.1:12700");
+        assert!(DaemonClient::resolve_base_url(None, None, empty.path()).is_err());
         assert!(DaemonClient::resolve_base_url(Some("bob"), None, empty.path()).is_err());
 
         let exe_for_pid = |pid: u32, _instance: Option<&str>| match pid {
