@@ -25,6 +25,19 @@ pub struct DaemonClient {
     instance_dir: Option<std::path::PathBuf>,
 }
 
+impl std::fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("client", &self.client)
+            .field("base_url", &self.base_url)
+            .field("format", &self.format)
+            .field("api_token", &self.api_token.as_ref().map(|_| "<hidden>"))
+            .field("dump", &self.dump)
+            .field("instance_dir", &self.instance_dir)
+            .finish()
+    }
+}
+
 /// Read the daemon's bearer token from its effective data directory.
 pub fn read_api_token_in(data_dir: &std::path::Path) -> Option<String> {
     std::fs::read_to_string(data_dir.join("api-token"))
@@ -67,7 +80,9 @@ pub fn build_http_client(
 impl DaemonClient {
     /// Create a new client, discovering the daemon address and API token.
     ///
-    /// Priority: `api_override` > port file for `name` > default port file > `127.0.0.1:12700`.
+    /// Priority: `api_override` > port file for `name` > default `x0x` port file.
+    /// A missing or empty port file returns an error rather than falling back to
+    /// a hardcoded port.
     pub fn new(
         name: Option<&str>,
         api_override: Option<&str>,
@@ -103,6 +118,32 @@ impl DaemonClient {
             api_token,
             dump: false,
             instance_dir: api_override.is_none().then(|| data_dir.join(&dir_name)),
+        })
+    }
+
+    /// Create a `--dump-request` client without discovering a running daemon or
+    /// reading `api-token` from disk.
+    pub fn new_dump(api_override: Option<&str>, format: OutputFormat) -> Result<Self> {
+        let base_url = match api_override {
+            Some(api) if api.starts_with("http://") || api.starts_with("https://") => {
+                api.to_string()
+            }
+            Some(api) => format!("http://{api}"),
+            None => "http://127.0.0.1:1".to_string(),
+        };
+        let client = build_http_client(
+            &base_url,
+            reqwest::Client::builder().timeout(Duration::from_secs(30)),
+        )
+        .context("failed to create HTTP client")?;
+
+        Ok(Self {
+            client,
+            base_url,
+            format,
+            api_token: None,
+            dump: true,
+            instance_dir: None,
         })
     }
 
@@ -148,9 +189,9 @@ impl DaemonClient {
     /// Base URL for `name` and `api_override`.
     ///
     /// Priority matches [`DaemonClient::new`]: `api_override`, then the port
-    /// file for `name`, then `http://127.0.0.1:12700` when `name` is absent.
-    /// A named instance with no port file is an error. It does not fall
-    /// through to the default instance.
+    /// file for `name` (or the default `x0x` instance when `name` is `None`).
+    /// A missing or empty port file is an error — it never falls back to a
+    /// hardcoded port or another instance.
     pub fn resolve_base_url(
         name: Option<&str>,
         api_override: Option<&str>,
@@ -175,7 +216,7 @@ impl DaemonClient {
         dir_name: &str,
     ) -> Result<String> {
         let port_file = data_dir.join(dir_name).join("api.port");
-        if port_file.exists() {
+        let reason = if port_file.exists() {
             let addr = std::fs::read_to_string(&port_file)
                 .context("failed to read port file")?
                 .trim()
@@ -183,15 +224,22 @@ impl DaemonClient {
             if !addr.is_empty() {
                 return Ok(format!("http://{addr}"));
             }
-        }
+            "empty"
+        } else {
+            "missing"
+        };
 
         if let Some(instance_name) = name {
             anyhow::bail!(
-                "Named instance '{instance_name}' is not running. Start it with: x0x --name {instance_name} start"
+                "Named instance '{instance_name}' is not running ({reason} {}). Start it with: x0x --name {instance_name} start",
+                port_file.display()
             );
         }
 
-        Ok("http://127.0.0.1:12700".to_string())
+        anyhow::bail!(
+            "Default instance 'x0x' is not running ({reason} {}). Start it with: x0x start",
+            port_file.display()
+        )
     }
 
     /// Build a request with the API token attached.
@@ -840,9 +888,81 @@ mod tests {
         assert!(DaemonClient::resolve_base_url(Some("bob"), None, dir.path()).is_err());
 
         let empty = tempfile::tempdir().expect("empty temp dir");
-        assert_eq!(
-            DaemonClient::resolve_base_url(None, None, empty.path()).unwrap(),
-            "http://127.0.0.1:12700"
+        let default_err = DaemonClient::resolve_base_url(None, None, empty.path())
+            .expect_err("missing default api.port must fail");
+        let default_msg = format!("{default_err:#}");
+        assert!(
+            default_msg.contains("x0x")
+                && default_msg.contains("not running")
+                && default_msg.contains("missing"),
+            "unexpected error for missing default api.port: {default_msg}"
+        );
+    }
+
+    #[test]
+    fn resolve_base_url_rejects_empty_port_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let default_dir = dir.path().join("x0x");
+        let named_dir = dir.path().join("x0x-bob");
+        std::fs::create_dir_all(&default_dir).expect("create default dir");
+        std::fs::create_dir_all(&named_dir).expect("create named dir");
+        std::fs::write(default_dir.join("api.port"), "   \n").expect("write empty default port");
+        std::fs::write(named_dir.join("api.port"), "").expect("write empty named port");
+
+        let default_err = DaemonClient::resolve_base_url(None, None, dir.path())
+            .expect_err("empty default api.port must fail");
+        let default_msg = format!("{default_err:#}");
+        assert!(
+            default_msg.contains("x0x")
+                && default_msg.contains("not running")
+                && default_msg.contains("empty"),
+            "unexpected error for empty default api.port: {default_msg}"
+        );
+
+        let named_err = DaemonClient::resolve_base_url(Some("bob"), None, dir.path())
+            .expect_err("empty named api.port must fail");
+        let named_msg = format!("{named_err:#}");
+        assert!(
+            named_msg.contains("bob")
+                && named_msg.contains("not running")
+                && named_msg.contains("empty"),
+            "unexpected error for empty named api.port: {named_msg}"
+        );
+    }
+
+    #[test]
+    fn daemon_client_debug_redacts_api_token() {
+        let secret = "super-secret-daemon-token-98765";
+        let client_with_token = DaemonClient {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:18100".to_string(),
+            format: OutputFormat::Json,
+            api_token: Some(secret.to_string()),
+            dump: false,
+            instance_dir: None,
+        };
+        let dbg = format!("{client_with_token:?}");
+        assert!(
+            !dbg.contains(secret),
+            "Debug output must redact api_token: {dbg}"
+        );
+        assert!(
+            dbg.contains("Some(\"<hidden>\")"),
+            "Debug output must show redacted token placeholder: {dbg}"
+        );
+
+        let client_without_token = DaemonClient {
+            client: reqwest::Client::new(),
+            base_url: "http://127.0.0.1:18100".to_string(),
+            format: OutputFormat::Text,
+            api_token: None,
+            dump: false,
+            instance_dir: None,
+        };
+        let dbg_none = format!("{client_without_token:?}");
+        assert!(
+            dbg_none.contains("api_token: None"),
+            "Debug output should keep None visible: {dbg_none}"
         );
     }
 
@@ -1171,22 +1291,35 @@ mod tests {
     }
 
     #[test]
-    fn daemon_client_new_defaults_to_localhost() {
-        // Without a running daemon, this should fail gracefully
+    fn daemon_client_new_discovers_port_file_or_errors_for_default_instance() {
+        // Without a running daemon, this must fail with a message naming 'x0x'.
         let result = DaemonClient::new(None, None, OutputFormat::Text);
-        // Should either succeed (if port file exists) or fail with a clear error
         match result {
             Ok(client) => {
-                assert!(
-                    client.base_url().contains("127.0.0.1")
-                        || client.base_url().contains("localhost")
-                );
+                assert!(!client.base_url().is_empty());
             }
             Err(e) => {
                 let msg = format!("{e}");
-                assert!(!msg.is_empty());
+                assert!(
+                    msg.contains("x0x") && msg.contains("not running"),
+                    "unexpected error: {msg}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn daemon_client_new_dump_succeeds_without_port_file() {
+        let client = DaemonClient::new_dump(None, OutputFormat::Json).unwrap();
+        assert!(client.dumping_requests());
+        assert_eq!(client.base_url(), "http://127.0.0.1:1");
+        assert!(client.api_token().is_none());
+        assert!(client.instance_dir().is_none());
+
+        let overridden =
+            DaemonClient::new_dump(Some("127.0.0.1:19001"), OutputFormat::Text).unwrap();
+        assert!(overridden.dumping_requests());
+        assert_eq!(overridden.base_url(), "http://127.0.0.1:19001");
     }
 
     #[test]
