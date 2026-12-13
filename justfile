@@ -249,7 +249,7 @@ harness-soak:
 # available as a one-run smoke.
 convergence-release:
     @test -n "${X0XD_LEGACY_BINARY:-}" || { echo "X0XD_LEGACY_BINARY must point at an authenticated v0.30.1 x0xd"; exit 2; }
-    cargo build --release --bin x0xd --bin x0xd-forge-injector
+    cargo build --release --features forge-injector --bin x0xd --bin x0xd-forge-injector
     python3 tests/convergence/convergence_soak.py --runs 10 --expect-fixed
 
 # ADR-014 modern-only RELEASE convergence recipe (additive; stock
@@ -262,7 +262,7 @@ convergence-release:
 # Do not fake 10/10 here.
 convergence-release-modern:
     @if [ -n "${X0XD_LEGACY_BINARY:-}" ]; then echo "REFUSING convergence-release-modern: X0XD_LEGACY_BINARY must be unset (ADR-014 fail-closed)"; exit 2; fi
-    cargo build --release --bin x0xd --bin x0xd-forge-injector
+    cargo build --release --features forge-injector --bin x0xd --bin x0xd-forge-injector
     python3 tests/convergence/convergence_soak.py --runs 10 --expect-fixed --modern-only
 
 # Check dependencies against the RustSec advisory database (supply-chain guard)
