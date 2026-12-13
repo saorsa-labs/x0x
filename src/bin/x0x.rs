@@ -2531,20 +2531,20 @@ enum GroupSub {
         /// Path to signed-card JSON, or `-` for stdin.
         path: String,
     },
-    /// Publish a SignedPublic message to a group.
+    /// Publish a message to a group (SignedPublic) or encrypted Space (MlsEncrypted).
     Send {
         /// Group ID.
         group_id: String,
         /// Message body (UTF-8).
         body: String,
-        /// Message kind: chat (default) | announcement.
+        /// Message kind: chat (default) | announcement (SignedPublic only).
         #[arg(long)]
         kind: Option<String>,
-        /// msg_id of the thread root (64 lowercase hex). ADR-0029.
+        /// msg_id of the thread root (64 lowercase hex). ADR-0029 (SignedPublic only).
         #[arg(long)]
         thread_root: Option<String>,
         /// msg_id of the direct parent reply target (64 lowercase hex). ADR-0029.
-        /// Requires --thread-root to also be set.
+        /// Requires --thread-root to also be set (SignedPublic only).
         #[arg(long)]
         reply_to: Option<String>,
         /// Structured mentions (ADR-0040): hex AgentIds of mentioned
@@ -2553,7 +2553,7 @@ enum GroupSub {
         mentions: Vec<String>,
         /// Hex delegation digest authorizing send-as attribution
         /// (ADR-0040): the local agent signs with its own key; receivers
-        /// verify actor=local, delegator=from_agent.
+        /// verify actor=local, delegator=from_agent (SignedPublic only).
         #[arg(long, value_name = "HEX")]
         delegation_digest: Option<String>,
     },
@@ -2588,12 +2588,12 @@ enum GroupSub {
         /// Group ID.
         group_id: String,
     },
-    /// Retrieve cached SignedPublic messages for a group.
+    /// Retrieve messages for a group (SignedPublic) or encrypted Space (MlsEncrypted).
     Messages {
         /// Group ID.
         group_id: String,
         /// Only messages in the thread rooted at this msg_id
-        /// (64 lowercase hex, ADR-0029).
+        /// (64 lowercase hex, ADR-0029, SignedPublic only).
         #[arg(long)]
         thread_root: Option<String>,
         /// Maximum number of messages to return (1..=500).
