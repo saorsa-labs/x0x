@@ -70,44 +70,7 @@ fn post_timeout(path: &str) -> Duration {
     }
 }
 
-/// Read the daemon's bearer token from its effective data directory.
-pub fn read_api_token_in(data_dir: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(data_dir.join("api-token"))
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Returns `true` when `url` targets a loopback host (`127.0.0.0/8`, `::1`, `localhost`).
-pub fn is_loopback_url(url: &str) -> bool {
-    reqwest::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
-        .is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .strip_prefix('[')
-                    .and_then(|h| h.strip_suffix(']'))
-                    .unwrap_or(&host)
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-}
-
-/// Build an HTTP client that bypasses ambient HTTP proxies for loopback targets
-/// so local bearer tokens never leave the machine and sandboxed agent shells
-/// can reach `127.0.0.1` even when `HTTP_PROXY` is set.
-pub fn build_http_client(
-    base_url: &str,
-    builder: reqwest::ClientBuilder,
-) -> Result<reqwest::Client> {
-    let builder = if is_loopback_url(base_url) {
-        builder.no_proxy()
-    } else {
-        builder
-    };
-    builder.build().map_err(Into::into)
-}
+pub use crate::http::{build_http_client, is_loopback_url, read_api_token_in};
 
 impl DaemonClient {
     /// Create a new client, discovering the daemon address and API token.
@@ -258,49 +221,7 @@ impl DaemonClient {
         api_override: Option<&str>,
         data_dir: &std::path::Path,
     ) -> Result<String> {
-        if let Some(api) = api_override {
-            if api.starts_with("http://") || api.starts_with("https://") {
-                return Ok(api.to_string());
-            }
-            return Ok(format!("http://{api}"));
-        }
-        let dir_name = match name {
-            Some(n) => format!("x0x-{n}"),
-            None => "x0x".to_string(),
-        };
-        Self::discover_api(name, data_dir, &dir_name)
-    }
-
-    fn discover_api(
-        name: Option<&str>,
-        data_dir: &std::path::Path,
-        dir_name: &str,
-    ) -> Result<String> {
-        let port_file = data_dir.join(dir_name).join("api.port");
-        let reason = if port_file.exists() {
-            let addr = std::fs::read_to_string(&port_file)
-                .context("failed to read port file")?
-                .trim()
-                .to_string();
-            if !addr.is_empty() {
-                return Ok(format!("http://{addr}"));
-            }
-            "empty"
-        } else {
-            "missing"
-        };
-
-        if let Some(instance_name) = name {
-            anyhow::bail!(
-                "Named instance '{instance_name}' is not running ({reason} {}). Start it with: x0x --name {instance_name} start",
-                port_file.display()
-            );
-        }
-
-        anyhow::bail!(
-            "Default instance 'x0x' is not running ({reason} {}). Start it with: x0x start",
-            port_file.display()
-        )
+        crate::http::resolve_base_url(name, api_override, data_dir)
     }
 
     /// Build a request with the API token attached.
