@@ -2141,6 +2141,11 @@ enum DirectSub {
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
         verbose: bool,
+        /// Target rider sub-agent ID (64-hex) on the recipient daemon (#2469).
+        /// Wraps the message in an owner-certified envelope so it lands in the
+        /// target rider's inbox instead of the owner's general DM inbox.
+        #[arg(long = "to-rider", value_name = "SUB_AGENT_ID")]
+        to_rider: Option<String>,
     },
     /// List established direct connections.
     Connections,
@@ -3914,6 +3919,7 @@ async fn run(
                 ack_timeout_ms,
                 queue_on_timeout,
                 verbose,
+                to_rider,
             } => {
                 commands::direct::send(
                     &client,
@@ -3930,6 +3936,7 @@ async fn run(
                     ack_timeout_ms,
                     queue_on_timeout,
                     verbose,
+                    to_rider.as_deref(),
                 )
                 .await
             }
@@ -6241,6 +6248,22 @@ mod tests {
             "expected --to-rider <sub_agent_id> <daemon_agent_id> <msg> to parse: {:?}",
             ok.err()
         );
+        match ok.unwrap().command {
+            Commands::Direct {
+                sub:
+                    DirectSub::Send {
+                        agent_id,
+                        message,
+                        to_rider,
+                        ..
+                    },
+            } => {
+                assert_eq!(to_rider.as_deref(), Some(sub.as_str()));
+                assert_eq!(agent_id, daemon);
+                assert_eq!(message, "hello rider");
+            }
+            _ => panic!("expected DirectSub::Send"),
+        }
 
         let missing_daemon =
             Cli::try_parse_from(["x0x", "direct", "send", "--to-rider", &sub, "hello rider"]);

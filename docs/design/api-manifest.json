@@ -2258,6 +2258,12 @@
             "in": "body",
             "name": "queue_on_ack_timeout_ms",
             "required": false
+          },
+          {
+            "cli": "--to-rider",
+            "in": "body",
+            "name": "target_sub_agent_id",
+            "required": false
           }
         ],
         "kind": "fields"
