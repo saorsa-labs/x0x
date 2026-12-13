@@ -860,12 +860,18 @@ enum HarnessSub {
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
+        /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
+        #[arg(long, conflicts_with = "peek")]
+        defer_ack: bool,
         /// Maximum unread items to fetch (1..=200).
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Hook output mode: plain, claude, gemini, agy, grok.
         #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
         hook_format: String,
+        /// Hook event name reported in hookSpecificOutput.hookEventName (e.g. SessionStart, UserPromptSubmit, BeforeAgent).
+        #[arg(long = "event", value_name = "EVENT")]
+        hook_event: Option<String>,
     },
     /// Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.
     Refresh {
@@ -907,11 +913,14 @@ enum HarnessSub {
         /// Closed-enum reason: anomalous_behavior, unexpected_scope, loop_detected, other.
         reason: String,
     },
-    /// Non-destructively merge `x0x harness inbox` hooks into local AI harness configs.
+    /// Non-destructively merge (or remove with --remove) `x0x harness inbox` hooks in local AI harness configs.
     Setup {
         /// Target harness: claude, antigravity, gemini, grok, or all.
         #[arg(default_value = "all")]
         target: String,
+        /// Remove x0x-managed hooks from local AI harness configs.
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -3187,7 +3196,9 @@ async fn run(
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
-            HarnessSub::Setup { target } => return commands::harness::setup(target),
+            HarnessSub::Setup { target, remove } => {
+                return commands::harness::setup(target, *remove)
+            }
             HarnessSub::Send {
                 from,
                 group,
@@ -3229,16 +3240,20 @@ async fn run(
             HarnessSub::Inbox {
                 label,
                 peek,
+                defer_ack,
                 limit,
                 hook_format,
+                hook_event,
             } => {
                 return commands::harness::inbox(
                     name,
                     api,
                     label,
                     *peek,
+                    *defer_ack,
                     *limit,
                     hook_format,
+                    hook_event.as_deref(),
                     format,
                 )
                 .await;
@@ -4983,6 +4998,13 @@ async fn uninstall() -> anyhow::Result<()> {
         .output()
         .await;
 
+    // Remove x0x harness hooks
+    eprintln!("Removing harness hooks...");
+    let _ = tokio::process::Command::new(&x0x_path)
+        .args(["harness", "setup", "--remove"])
+        .output()
+        .await;
+
     // Remove binaries
     let mut removal_failures = Vec::new();
     if let Some(ref d) = x0xd_path {
@@ -5111,6 +5133,12 @@ async fn purge() -> anyhow::Result<()> {
     eprintln!("Removing autostart...");
     let _ = tokio::process::Command::new(&x0x_path)
         .args(["autostart", "--remove"])
+        .output()
+        .await;
+
+    eprintln!("Removing harness hooks...");
+    let _ = tokio::process::Command::new(&x0x_path)
+        .args(["harness", "setup", "--remove"])
         .output()
         .await;
 
