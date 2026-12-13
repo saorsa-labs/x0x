@@ -1178,6 +1178,16 @@ const PINNED_MANUAL_BODY_ENDPOINTS: &[(&str, &str, &[&str])] = &[
     ("POST", "/groups/:id/open-join", &["display_name"]),
     // raw Bytes -> serde GroupCard passthrough (import_group_card)
     ("POST", "/groups/cards/import", &[]),
+    // #2470: raw Bytes, an empty body takes the defaults, any other body
+    // must parse strictly as AcceptDirectRequestBody (direct_requests_accept)
+    (
+        "POST",
+        "/direct/requests/:id/accept",
+        &["accept_all_from_sender", "trust_sender"],
+    ),
+    // #2470: raw Bytes, an empty body takes the defaults, any other body
+    // must parse strictly as DropDirectRequestBody (direct_requests_drop)
+    ("DELETE", "/direct/requests/:id", &["block_sender"]),
     // #1350: raw Bytes, an empty body takes the defaults, any other body
     // must parse strictly (grants_renew)
     (
