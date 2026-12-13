@@ -1277,7 +1277,8 @@ fn pending_hook_ack_path(data_dir: &Path, label: &str) -> PathBuf {
     harness_dir(data_dir, label).join("pending-ack.json")
 }
 
-fn load_pending_hook_ack(data_dir: &Path, label: &str) -> Option<u64> {
+pub(crate) fn load_pending_hook_ack(data_dir: &Path, label: &str) -> Option<u64> {
+    validate_label(label).ok()?;
     let raw = std::fs::read_to_string(pending_hook_ack_path(data_dir, label)).ok()?;
     serde_json::from_str::<PendingHookAck>(&raw)
         .ok()
@@ -1552,33 +1553,55 @@ pub fn merge_hook_json(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut();
         if let Some(entries) = arr {
-            if let Some(existing_entry) = entries.iter_mut().find(|e| is_x0x_hook_entry(e)) {
-                if let Some(inner) = existing_entry
-                    .get_mut("hooks")
-                    .and_then(|h| h.as_array_mut())
-                {
-                    if let Some(item) = inner.iter_mut().find(|i| is_x0x_hook_item(i)) {
-                        if let Some(obj) = item.as_object_mut() {
-                            obj.insert(
-                                "type".to_string(),
-                                serde_json::Value::String("command".to_string()),
-                            );
-                            obj.insert(
-                                "command".to_string(),
-                                serde_json::Value::String(command.to_string()),
-                            );
-                            obj.insert(
-                                "timeout".to_string(),
-                                serde_json::Value::Number(timeout_value.into()),
-                            );
+            let mut updated_first = false;
+            let mut cleaned: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
+            for mut entry in entries.drain(..) {
+                if let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    let mut kept_items = Vec::with_capacity(inner.len());
+                    let mut removed_item = false;
+                    for mut item in inner.drain(..) {
+                        if is_x0x_hook_item(&item) {
+                            if !updated_first {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert(
+                                        "type".to_string(),
+                                        serde_json::Value::String("command".to_string()),
+                                    );
+                                    obj.insert(
+                                        "command".to_string(),
+                                        serde_json::Value::String(command.to_string()),
+                                    );
+                                    obj.insert(
+                                        "timeout".to_string(),
+                                        serde_json::Value::Number(timeout_value.into()),
+                                    );
+                                }
+                                updated_first = true;
+                                kept_items.push(item);
+                            } else {
+                                removed_item = true;
+                            }
+                        } else {
+                            kept_items.push(item);
                         }
                     }
+                    *inner = kept_items;
+                    if !(removed_item && inner.is_empty()) {
+                        cleaned.push(entry);
+                    }
+                } else if is_x0x_hook_entry(&entry) {
+                    if !updated_first {
+                        cleaned.push(new_hook_entry(command, timeout_value));
+                        updated_first = true;
+                    }
                 } else {
-                    *existing_entry = new_hook_entry(command, timeout_value);
+                    cleaned.push(entry);
                 }
-            } else {
-                entries.push(new_hook_entry(command, timeout_value));
             }
+            if !updated_first {
+                cleaned.push(new_hook_entry(command, timeout_value));
+            }
+            *entries = cleaned;
         }
     }
     root
@@ -1683,7 +1706,7 @@ fn build_hook_command(exe_path: &Path, label: &str, mode: &str, event: &str) -> 
 
 fn backup_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
-    os.push(".bak");
+    os.push(".x0x.bak");
     PathBuf::from(os)
 }
 
@@ -1929,6 +1952,38 @@ fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &
     false
 }
 
+fn file_has_non_x0x_config(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    let (stripped, _) = remove_hook_json(&parsed);
+    stripped != serde_json::json!({})
+}
+
+fn dir_has_entries_outside(dir: &Path, ignored_names: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy == ".DS_Store"
+            || lossy.ends_with(".x0x-tmp")
+            || ignored_names.contains(&lossy.as_ref())
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 fn is_tool_installed_with(
     target_name: &str,
     home: &Path,
@@ -1943,30 +1998,97 @@ fn is_tool_installed_with(
         return true;
     }
     match target_name {
-        "claude" => home.join(".claude").is_dir() || home.join(".claude/settings.json").is_file(),
+        "claude" => {
+            dir_has_entries_outside(
+                &home.join(".claude"),
+                &[
+                    "settings.json",
+                    "settings.json.x0x.bak",
+                    "settings.json.bak",
+                ],
+            ) || file_has_non_x0x_config(&home.join(".claude/settings.json"))
+        }
         "antigravity" => {
             home.join(".gemini/antigravity").is_dir()
-                || home.join(".gemini/config/hooks.json").is_file()
                 || (check_system_apps
                     && cfg!(target_os = "macos")
                     && Path::new("/Applications/Antigravity.app").exists())
         }
-        "gemini" => home.join(".gemini/settings.json").is_file(),
+        "gemini" => file_has_non_x0x_config(&home.join(".gemini/settings.json")),
         "grok" => {
-            home.join(".grok").is_dir() || home.join(".grok/hooks/x0x-harness.json").is_file()
+            let grok_dir = home.join(".grok");
+            dir_has_entries_outside(&grok_dir, &["hooks"])
+                || dir_has_entries_outside(
+                    &grok_dir.join("hooks"),
+                    &[
+                        "x0x-harness.json",
+                        "x0x-harness.json.x0x.bak",
+                        "x0x-harness.json.bak",
+                    ],
+                )
+                || file_has_non_x0x_config(&grok_dir.join("hooks/x0x-harness.json"))
         }
         _ => false,
     }
 }
 
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(prefix) => PathBuf::from(prefix),
+        None => path,
+    }
+}
+
+fn resolve_x0x_exe_path(
+    argv0: Option<&OsStr>,
+    current_exe: PathBuf,
+    path_env: Option<&OsStr>,
+) -> PathBuf {
+    let current_exe = strip_deleted_suffix(current_exe);
+    let Ok(canon_current) = std::fs::canonicalize(&current_exe) else {
+        return current_exe;
+    };
+    let Some(raw_argv0) = argv0.filter(|s| !s.is_empty()) else {
+        return current_exe;
+    };
+    let argv_path = Path::new(raw_argv0);
+    let candidate = if argv_path.is_absolute() {
+        Some(argv_path.to_path_buf())
+    } else if argv_path.components().count() == 1 {
+        path_env.and_then(|raw| {
+            std::env::split_paths(raw)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join(argv_path))
+                .find(|p| is_executable_file(p))
+        })
+    } else {
+        None
+    };
+    if let Some(cand) = candidate {
+        if !cand
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+                if canon_cand == canon_current {
+                    return cand;
+                }
+            }
+        }
+    }
+    current_exe
+}
+
 pub(crate) fn current_x0x_exe() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("cannot determine current x0x executable path")?;
-    let text = exe.to_string_lossy();
-    let cleaned = match text.strip_suffix(" (deleted)") {
-        Some(prefix) => PathBuf::from(prefix),
-        None => exe,
-    };
-    Ok(cleaned)
+    let argv0 = std::env::args_os().next();
+    let path_env = std::env::var_os("PATH");
+    Ok(resolve_x0x_exe_path(
+        argv0.as_deref(),
+        exe,
+        path_env.as_deref(),
+    ))
 }
 
 /// `x0x harness setup [claude|antigravity|gemini|grok|all] [--remove]` — merge or remove native hooks.
@@ -2011,21 +2133,36 @@ fn setup_in_env(
     };
 
     if remove {
+        let mut errors = Vec::new();
         for spec in targets {
             let p = spec.path(home);
-            match remove_hook_file(&p)? {
-                RemoveOutcome::RemovedHooks => {
+            match remove_hook_file(&p) {
+                Ok(RemoveOutcome::RemovedHooks) => {
                     println!("Removed {} hooks from {}", spec.tool, p.display());
                 }
-                RemoveOutcome::RemovedFile => {
+                Ok(RemoveOutcome::RemovedFile) => {
                     println!("Removed {} hook file {}", spec.tool, p.display());
                 }
-                RemoveOutcome::NotFound | RemoveOutcome::Unchanged => {
+                Ok(RemoveOutcome::NotFound | RemoveOutcome::Unchanged) => {
                     if explicit_single {
                         println!("No x0x hooks found for {} in {}", spec.tool, p.display());
                     }
                 }
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to remove {} hooks from {}: {e}",
+                        spec.tool,
+                        p.display()
+                    );
+                    errors.push(format!("{}: {e}", p.display()));
+                }
             }
+        }
+        if !errors.is_empty() {
+            bail!(
+                "failed to remove hooks from some configs: {}",
+                errors.join("; ")
+            );
         }
         return Ok(());
     }
@@ -2322,7 +2459,6 @@ mod tests {
             Some("echo sibling")
         );
 
-        // Removing when only x0x hooks exist drops empty event keys and empty hooks object.
         let only_x0x = merge_hook_json(
             &serde_json::json!({"theme": "dark"}),
             "SessionStart",
@@ -2332,6 +2468,35 @@ mod tests {
         let (stripped, stripped_count) = remove_hook_json(&only_x0x);
         assert_eq!(stripped_count, 1);
         assert_eq!(stripped, serde_json::json!({"theme": "dark"}));
+    }
+
+    #[test]
+    fn merge_hook_json_deduplicates_legacy_x0x_entries_and_keeps_user_hooks() {
+        let existing = serde_json::json!({
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "echo keep", "timeout": 5},
+                            {"type": "command", "command": "x0x harness inbox --as claude", "timeout": 10}
+                        ]
+                    },
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "x0x harness inbox --as claude --mode claude", "timeout": 10}
+                        ]
+                    }
+                ]
+            }
+        });
+        let new_cmd = "/opt/homebrew/bin/x0x harness inbox --as claude --mode claude --event SessionStart --defer-ack";
+        let merged = merge_hook_json(&existing, "SessionStart", new_cmd, 10);
+        let entries = merged["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let items = entries[0]["hooks"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["command"].as_str(), Some("echo keep"));
+        assert_eq!(items[1]["command"].as_str(), Some(new_cmd));
     }
 
     #[test]
@@ -2371,17 +2536,14 @@ mod tests {
         )
         .unwrap();
 
-        // Only claude was installed; gemini/antigravity/grok must not be created.
         assert!(claude_cfg.exists());
         assert!(!home.join(".gemini/config/hooks.json").exists());
         assert!(!home.join(".gemini/settings.json").exists());
         assert!(!home.join(".grok/hooks/x0x-harness.json").exists());
 
-        // Backup was created once with exact original contents.
         let bak_path = backup_path_for(&claude_cfg);
         assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
 
-        // Generated hooks include quoted absolute exe path, --event, and --defer-ack.
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         let session_cmd = parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"]
@@ -2403,7 +2565,6 @@ mod tests {
         );
         assert!(prompt_cmd.contains("--defer-ack"), "{prompt_cmd}");
 
-        // Second setup with a newer exe path preserves the original backup untouched.
         let newer_exe = temp.path().join("My App/v2/x0x");
         setup_in_env(
             "all",
@@ -2417,13 +2578,11 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
 
-        // User edit after setup must survive --remove.
         let mut edited: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         edited["model"] = serde_json::json!("opus");
         std::fs::write(&claude_cfg, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
 
-        // Explicit single target configures grok even if not installed.
         setup_in_env(
             "grok",
             false,
@@ -2438,7 +2597,6 @@ mod tests {
         assert!(grok_cfg.exists());
         assert!(!backup_path_for(&grok_cfg).exists());
 
-        // --remove cleans up x0x hooks, preserves user config, removes backup and empty grok file.
         setup_in_env("all", true, &home, None, None, &[], false).unwrap();
         let after_remove: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
@@ -2560,7 +2718,6 @@ mod tests {
         save_rider_token(data_dir.path(), "claude", "tok").unwrap();
         let base_url = format!("http://{addr}");
 
-        // 1. Timeout during GET /rider/inbox leaves cursor=0 and pending-ack absent.
         state.lock().unwrap().delay_ms = 250;
         let mut rc =
             RiderClient::open_in(data_dir.path().to_path_buf(), base_url.clone(), "claude")
@@ -2585,7 +2742,6 @@ mod tests {
         assert_eq!(state.lock().unwrap().cursor, 0);
         assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
 
-        // 2. Broken-pipe writer failure also leaves cursor=0 and pending-ack absent.
         state.lock().unwrap().delay_ms = 0;
         struct FailingWriter;
         impl std::io::Write for FailingWriter {
@@ -2616,7 +2772,6 @@ mod tests {
         assert_eq!(state.lock().unwrap().cursor, 0);
         assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
 
-        // 3. Healthy SessionStart run displays msg 1 & 2, keeps server cursor at 0, saves pending=2.
         let mut out1 = Vec::new();
         inbox_with_client(
             &mut rc,
@@ -2646,7 +2801,6 @@ mod tests {
         assert_eq!(state.lock().unwrap().cursor, 0);
         assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(2));
 
-        // 4. Next hook run acks id=2 first, then displays only newly arrived msg 3.
         state.lock().unwrap().items.push(serde_json::json!({
             "id": 3,
             "is_self": false,
@@ -2685,5 +2839,140 @@ mod tests {
         assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(3));
 
         let _ = tx.send(());
+    }
+
+    #[test]
+    fn setup_preserves_user_bak_and_remove_continues_past_bad_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let claude_bin = bin_dir.join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let claude_cfg = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&claude_cfg, "{\"theme\":\"dark\"}\n").unwrap();
+        let user_bak = home.join(".claude/settings.json.bak");
+        std::fs::write(&user_bak, "user-backup-keep\n").unwrap();
+
+        let exe = temp.path().join("bin/x0x");
+        setup_in_env(
+            "claude",
+            false,
+            &home,
+            Some(&exe),
+            Some(bin_dir.as_os_str()),
+            &[],
+            false,
+        )
+        .unwrap();
+        let x0x_bak = backup_path_for(&claude_cfg);
+        assert!(x0x_bak.exists());
+        assert_eq!(
+            std::fs::read_to_string(&user_bak).unwrap(),
+            "user-backup-keep\n"
+        );
+
+        setup_in_env("claude", true, &home, None, None, &[], false).unwrap();
+        assert!(!x0x_bak.exists());
+        assert_eq!(
+            std::fs::read_to_string(&user_bak).unwrap(),
+            "user-backup-keep\n"
+        );
+
+        setup_in_env("grok", false, &home, Some(&exe), None, &[], false).unwrap();
+        let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
+        assert!(grok_cfg.exists());
+
+        std::fs::write(&claude_cfg, "{not valid json").unwrap();
+        let err = setup_in_env("all", true, &home, None, None, &[], false).unwrap_err();
+        assert!(err.to_string().contains("failed to remove hooks"));
+        assert!(!grok_cfg.exists());
+        assert_eq!(
+            std::fs::read_to_string(&claude_cfg).unwrap(),
+            "{not valid json"
+        );
+    }
+
+    #[test]
+    fn install_detection_ignores_x0x_only_files_from_prior_setup_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let empty_bin = temp.path().join("empty-bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        let exe = temp.path().join("x0x");
+        for target in ["claude", "antigravity", "gemini", "grok"] {
+            setup_in_env(target, false, &home, Some(&exe), None, &[], false).unwrap();
+        }
+
+        for target in ["claude", "antigravity", "gemini", "grok"] {
+            assert!(
+                !is_tool_installed_with(target, &home, Some(empty_bin.as_os_str()), &[], false),
+                "expected {target} not to be detected from x0x-written files alone"
+            );
+        }
+
+        std::fs::write(home.join(".gemini/settings.json"), "{\"theme\":\"dark\"}\n").unwrap();
+        assert!(is_tool_installed_with(
+            "gemini",
+            &home,
+            Some(empty_bin.as_os_str()),
+            &[],
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_x0x_exe_path_preserves_stable_symlink_from_argv0() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cellar = temp.path().join("Cellar/x0x/0.63.0/bin");
+        let brew_bin = temp.path().join("opt/homebrew/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+
+        let real_bin = cellar.join("x0x");
+        std::fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let symlink = brew_bin.join("x0x");
+        std::os::unix::fs::symlink(&real_bin, &symlink).unwrap();
+
+        assert_eq!(
+            resolve_x0x_exe_path(Some(symlink.as_os_str()), real_bin.clone(), None),
+            symlink
+        );
+        assert_eq!(
+            resolve_x0x_exe_path(
+                Some(OsStr::new("x0x")),
+                real_bin.clone(),
+                Some(brew_bin.as_os_str())
+            ),
+            symlink
+        );
+
+        let unrelated = brew_bin.join("other");
+        std::fs::write(&unrelated, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
+            real_bin
+        );
     }
 }

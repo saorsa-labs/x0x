@@ -4998,7 +4998,6 @@ async fn uninstall() -> anyhow::Result<()> {
         .output()
         .await;
 
-    // Remove x0x harness hooks
     eprintln!("Removing harness hooks...");
     let _ = tokio::process::Command::new(&x0x_path)
         .args(["harness", "setup", "--remove"])

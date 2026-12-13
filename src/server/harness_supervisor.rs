@@ -1121,6 +1121,13 @@ impl HarnessRegistry {
         self.persist_wake_state(now_unix).await
     }
 
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
+
     fn persisted_cursor(&self) -> Option<i64> {
         self.persisted_cursor
     }
@@ -2110,6 +2117,28 @@ impl HarnessQueueManager {
     }
 }
 
+async fn effective_read_cursor(
+    rider_inbox: &Arc<crate::server::rider_inbox::RiderInboxStore>,
+    data_dir: Option<&Path>,
+    label: &str,
+    sub_agent_id: &str,
+) -> u64 {
+    let inbox = Arc::clone(rider_inbox);
+    let sub = sub_agent_id.to_string();
+    let dir = data_dir.map(Path::to_path_buf);
+    let label = label.to_string();
+    tokio::task::spawn_blocking(move || {
+        let db_cur = inbox.get_cursor(&sub).unwrap_or(0);
+        let pending_cur = dir
+            .as_deref()
+            .and_then(|d| crate::cli::commands::harness::load_pending_hook_ack(d, &label))
+            .unwrap_or(0);
+        db_cur.max(pending_cur)
+    })
+    .await
+    .unwrap_or(0)
+}
+
 async fn run_harness_worker(
     queue: HarnessQueue,
     rider_inbox: Arc<crate::server::rider_inbox::RiderInboxStore>,
@@ -2138,18 +2167,19 @@ async fn run_harness_worker(
         }
 
         let busy_deadline = tokio::time::Instant::now() + busy_retry_deadline;
+        let data_dir = registry.lock().await.data_dir();
         let mut active_entry = job.entry.clone();
         let acquired = loop {
             if *shutdown_rx.borrow() {
                 return;
             }
-            let inbox = Arc::clone(&rider_inbox);
-            let sub = active_entry.sub_agent_id.clone();
-            let cur = tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or(0);
+            let cur = effective_read_cursor(
+                &rider_inbox,
+                data_dir.as_deref(),
+                &active_entry.label,
+                &active_entry.sub_agent_id,
+            )
+            .await;
             if cur >= job.row_id {
                 break false;
             }
@@ -2250,7 +2280,10 @@ async fn recover_in_flight_wakes(
         return;
     }
     pending.sort_by_key(|r| (r.row_id, r.harness_label.clone()));
-    let entries = ctx.registry.lock().await.list();
+    let (entries, data_dir) = {
+        let reg = ctx.registry.lock().await;
+        (reg.list(), reg.data_dir())
+    };
     let mut to_requeue = Vec::new();
 
     for rec in pending {
@@ -2281,13 +2314,13 @@ async fn recover_in_flight_wakes(
             continue;
         }
 
-        let inbox = Arc::clone(&ctx.rider_inbox);
-        let sub = entry.sub_agent_id.clone();
-        let cur = tokio::task::spawn_blocking(move || inbox.get_cursor(&sub))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(0);
+        let cur = effective_read_cursor(
+            &ctx.rider_inbox,
+            data_dir.as_deref(),
+            &entry.label,
+            &entry.sub_agent_id,
+        )
+        .await;
         if cur >= rec.row_id {
             let _ = clear_in_flight_unlocked(
                 &ctx.registry,
@@ -9377,5 +9410,132 @@ mod tests {
         .await;
         assert_eq!(bad_status, StatusCode::OK);
         assert_eq!(state.direct_send_outbox.snapshot().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_harness_worker_respects_pending_hook_ack_watermark() {
+        struct CountingExecutor {
+            wakes: Arc<std::sync::Mutex<Vec<u64>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl WakeActionExecutor for CountingExecutor {
+            async fn execute_wake(
+                &self,
+                _registry: &Arc<Mutex<HarnessRegistry>>,
+                job: &WakeJob,
+                _shutdown_rx: tokio::sync::watch::Receiver<bool>,
+            ) {
+                self.wakes.lock().unwrap().push(job.row_id);
+            }
+
+            async fn send_failure_notice(&self, _notice: WakeFailureNotice) {}
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let harnesses_path = dir.path().join(HARNESSES_FILE);
+        let inbox = Arc::new(
+            crate::server::rider_inbox::RiderInboxStore::open(&dir.path().join("rider_inbox.db"))
+                .unwrap(),
+        );
+        let target_sub = "aa".repeat(32);
+        let mut entry = test_entry("claude", &target_sub, "g-pending", false);
+        entry.wake_delay_secs = 0;
+
+        let registry = Arc::new(Mutex::new(HarnessRegistry::load(harnesses_path).await));
+        {
+            let mut reg = registry.lock().await;
+            reg.upsert(entry.clone()).await.unwrap();
+            reg.record_in_flight(
+                InFlightWakeRecord {
+                    row_id: 42,
+                    harness_label: "claude".to_string(),
+                    sender_id: "55".repeat(32),
+                    same_owner: true,
+                    sender_daemon_id: None,
+                    attempts: 1,
+                    started_unix: unix_now_secs(),
+                },
+                unix_now_secs(),
+            )
+            .await
+            .unwrap();
+        }
+
+        let pending_dir = dir.path().join("harnesses").join("claude");
+        std::fs::create_dir_all(&pending_dir).unwrap();
+        std::fs::write(
+            pending_dir.join("pending-ack.json"),
+            r#"{"pending_up_to_id":42}"#,
+        )
+        .unwrap();
+
+        let wakes = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let executor: Arc<dyn WakeActionExecutor> = Arc::new(CountingExecutor {
+            wakes: Arc::clone(&wakes),
+        });
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let queue = HarnessQueue::new(8);
+        let worker = tokio::spawn(run_harness_worker(
+            queue.clone(),
+            Arc::clone(&inbox),
+            Arc::clone(&registry),
+            executor,
+            shutdown_rx,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+        ));
+
+        let sender = WakeSender {
+            label: "other".to_string(),
+            reply_target: "55".repeat(32),
+            same_owner: true,
+            daemon_agent_id: "11".repeat(32),
+            sub_agent_id: Some("55".repeat(32)),
+        };
+
+        assert!(queue
+            .push(WakeJob {
+                entry: entry.clone(),
+                row_id: 42,
+                sender: sender.clone(),
+                body: "already displayed".to_string(),
+                attempt: 1,
+                wake_not_before: tokio::time::Instant::now(),
+            })
+            .is_ok());
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !registry.lock().await.in_flight_snapshot().is_empty() {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(wakes.lock().unwrap().is_empty());
+
+        std::fs::write(
+            pending_dir.join("pending-ack.json"),
+            r#"{"pending_up_to_id":41}"#,
+        )
+        .unwrap();
+        assert!(queue
+            .push(WakeJob {
+                entry,
+                row_id: 42,
+                sender,
+                body: "new message".to_string(),
+                attempt: 1,
+                wake_not_before: tokio::time::Instant::now(),
+            })
+            .is_ok());
+
+        let wake_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while wakes.lock().unwrap().is_empty() {
+            assert!(tokio::time::Instant::now() < wake_deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(*wakes.lock().unwrap(), vec![42]);
+
+        let _ = shutdown_tx.send(true);
+        let _ = worker.await;
     }
 }
