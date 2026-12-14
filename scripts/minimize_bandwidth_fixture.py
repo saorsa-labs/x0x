@@ -22,6 +22,8 @@ PARTICIPATION_KEYS = (
     "relay_msgs",
     "epidemic_forward_bytes",
     "epidemic_forward_msgs",
+    "own_publish_bytes",
+    "own_publish_msgs",
     "unsubscribed_refused_frames",
     "unsubscribed_refused_bytes",
 )
