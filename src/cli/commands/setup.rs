@@ -542,7 +542,7 @@ fn select_agents(host: &Host, requested: &[String]) -> Result<Selection> {
         not_found: Vec::new(),
     };
     for target in &harness::HOOK_TARGETS {
-        let named = requested.iter().any(|name| *name == target.label);
+        let named = requested.contains(&target.label);
         if !requested.is_empty() && !named {
             continue;
         }
