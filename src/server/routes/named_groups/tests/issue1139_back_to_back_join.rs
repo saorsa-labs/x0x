@@ -2568,6 +2568,7 @@ async fn issue1191_existing_outcome_retires_matching_attempt() -> Result<()> {
             super::super::LastJoinOutcome {
                 outcome: "refused",
                 reason: Some("invite_secret_consumed"),
+                rejected_reason: None,
                 finished_at_ms: 7,
             },
         );

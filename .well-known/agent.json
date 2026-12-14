@@ -32,7 +32,7 @@
       "features": [
         "ML-DSA-65 machine authentication",
         "Stream type 0x10 framing",
-        "16 MB max payload",
+        "49,152 byte max payload (/direct/send)",
         "Trust-filtered reception",
         "Connection multiplexing"
       ]
