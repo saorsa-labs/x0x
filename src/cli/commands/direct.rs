@@ -39,6 +39,7 @@ pub async fn send(
     require_durable_app_ack: bool,
     logical_id: Option<&str>,
     deliver_until_ms: Option<u64>,
+    ack_timeout_ms: Option<u64>,
 ) -> Result<()> {
     client.ensure_running().await?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(message.as_bytes());
@@ -70,7 +71,20 @@ pub async fn send(
     if let Some(deliver_until_ms) = deliver_until_ms {
         body["deliver_until_ms"] = serde_json::json!(deliver_until_ms);
     }
-    let resp = client.post("/direct/send", &body).await?;
+    if let Some(ms) = ack_timeout_ms {
+        body["ack_timeout_ms"] = serde_json::json!(ms);
+    }
+    let resp = if ack_timeout_ms.is_some() {
+        client
+            .post_with_timeout(
+                "/direct/send",
+                &body,
+                x0x_client::direct_send_timeout_for(ack_timeout_ms),
+            )
+            .await?
+    } else {
+        client.post("/direct/send", &body).await?
+    };
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -258,6 +272,7 @@ mod tests {
             true,
             None,
             None,
+            None,
         )
         .await;
         assert!(result.is_ok(), "send should succeed: {:?}", result);
@@ -278,6 +293,7 @@ mod tests {
             false,
             false,
             true,
+            None,
             None,
             None,
         )
@@ -311,6 +327,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -326,6 +343,7 @@ mod tests {
             false,
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -339,6 +357,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
         )
@@ -398,6 +417,7 @@ mod tests {
             true,
             Some("order-7"),
             Some(1_800_000_000_000),
+            None,
         )
         .await
         .unwrap();
@@ -411,6 +431,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             None,
         )
@@ -444,6 +465,53 @@ mod tests {
             "an omitted logical_id must not be sent as null"
         );
         assert!(requests[1].get("deliver_until_ms").is_none());
+    }
+
+    #[tokio::test]
+    async fn send_carries_ack_timeout_ms_only_when_set() {
+        let client = DaemonClient::new(
+            None,
+            Some("http://127.0.0.1:9"),
+            crate::cli::OutputFormat::Json,
+        )
+        .unwrap()
+        .dump_requests(true);
+        let (url, _shutdown, captured) =
+            crate::cli::commands::test_support::start_capturing_mock_server(
+                serde_json::json!({"ok": true}),
+            )
+            .await;
+        let live = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        for c in [&client, &live] {
+            for ack_timeout_ms in [Some(12_000), None] {
+                send(
+                    c,
+                    &"aa".repeat(32),
+                    "hello",
+                    None,
+                    None,
+                    None,
+                    false,
+                    false,
+                    true,
+                    None,
+                    None,
+                    ack_timeout_ms,
+                )
+                .await
+                .unwrap();
+            }
+        }
+        let requests: Vec<serde_json::Value> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path == "/direct/send")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0]["ack_timeout_ms"], serde_json::json!(12_000));
+        assert!(requests[1].get("ack_timeout_ms").is_none());
     }
 
     async fn start_sse_server(body: &'static str) -> (String, tokio::sync::oneshot::Sender<()>) {
