@@ -1169,6 +1169,16 @@ mod tests {
                 Arc::default(),
             );
             assert!(runtime.wait(0).await);
+            // The load worker can still be registered here. Let it end in
+            // real time: a paused clock can jump a shutdown grace past it,
+            // and it would then count as an unfinished worker.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !runtime.workers_idle_for_testing() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the store-load worker must end once the store is ready");
             let relations = Relations {
                 runtime,
                 local: Peer {
