@@ -3029,7 +3029,7 @@ async fn run(
         Commands::Routes { json } => return commands::routes(*json),
         Commands::Tree => return print_command_tree(),
         Commands::Uninstall => return uninstall().await,
-        Commands::Purge => return purge().await,
+        Commands::Purge => return purge(name).await,
         Commands::Constitution { raw, json } => {
             // Daemon-served text when reachable (source of truth); the
             // embedded copy remains the offline fallback.
@@ -5041,12 +5041,20 @@ async fn uninstall() -> anyhow::Result<()> {
 
 // ── Purge ──────────────────────────────────────────────────────────────────
 
-async fn purge() -> anyhow::Result<()> {
+async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
+    if let Some(name) = instance {
+        x0x::server::validate_instance_name(name)?;
+    }
+
     eprintln!("\x1b[31;1m");
     eprintln!("  WARNING: DESTRUCTIVE OPERATION");
     eprintln!("  ==============================");
     eprintln!("\x1b[0m");
-    eprintln!("This will permanently delete:");
+    if let Some(name) = instance {
+        eprintln!("This will permanently delete named instance '{name}':");
+    } else {
+        eprintln!("This will permanently delete:");
+    }
     eprintln!();
 
     let data_dir = dirs::data_dir();
@@ -5056,8 +5064,11 @@ async fn purge() -> anyhow::Result<()> {
     // made purge miss the override and read the wrong confirmation key.
     let x0x_home = x0x_identity::storage::default_home_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join(".x0x")));
-    let paths_to_remove =
-        commands::purge::collect_purge_paths(data_dir.as_deref(), x0x_home.as_deref());
+    let paths_to_remove = commands::purge::collect_purge_paths_for(
+        data_dir.as_deref(),
+        x0x_home.as_deref(),
+        instance,
+    )?;
     for purge_path in &paths_to_remove {
         match purge_path.kind {
             commands::purge::PurgePathKind::Data => eprintln!(
@@ -5071,30 +5082,39 @@ async fn purge() -> anyhow::Result<()> {
                 "  Keys:    {} (machine.key, agent.key, agent.cert)",
                 purge_path.path.display()
             ),
-            commands::purge::PurgePathKind::LegacyInstanceKeys => {
-                eprintln!("  Instance: {} (legacy keys)", purge_path.path.display());
+            commands::purge::PurgePathKind::InstanceKeys => {
+                eprintln!("  Instance: {} (keys)", purge_path.path.display());
             }
         }
     }
-    // Binaries
     let x0x_path = std::env::current_exe()?;
     let x0xd_path = x0x_path.parent().map(|p| p.join("x0xd"));
-    eprintln!("  Binary:  {}", x0x_path.display());
-    if let Some(ref d) = x0xd_path {
-        if d.exists() {
-            eprintln!("  Binary:  {}", d.display());
+    if instance.is_none() {
+        eprintln!("  Binary:  {}", x0x_path.display());
+        if let Some(ref d) = x0xd_path {
+            if d.exists() {
+                eprintln!("  Binary:  {}", d.display());
+            }
         }
     }
 
     if paths_to_remove.is_empty() {
         eprintln!();
-        eprintln!("No data directories found. Nothing to purge.");
+        if let Some(name) = instance {
+            eprintln!("No data directories found for instance '{name}'. Nothing to purge.");
+        } else {
+            eprintln!("No data directories found. Nothing to purge.");
+        }
         return Ok(());
     }
 
     // ── Confirmation 1: Acknowledge understanding ──
     eprintln!();
-    eprintln!("\x1b[33mStep 1/3: This will destroy your agent identity and all data.\x1b[0m");
+    if let Some(name) = instance {
+        eprintln!("\x1b[33mStep 1/3: This will destroy instance '{name}' identity and all its data.\x1b[0m");
+    } else {
+        eprintln!("\x1b[33mStep 1/3: This will destroy your agent identity and all data.\x1b[0m");
+    }
     eprintln!("Your agent ID and keys cannot be recovered after deletion.");
     eprint!("Type 'I understand' to continue: ");
     let mut input = String::new();
@@ -5119,7 +5139,8 @@ async fn purge() -> anyhow::Result<()> {
     input.clear();
     eprintln!();
     eprintln!("\x1b[33mStep 3/3: Verify your agent ID.\x1b[0m");
-    let agent_id_hint = match commands::purge::agent_id_confirmation_hint(x0x_home.as_deref()) {
+    let target_keys = commands::purge::target_keys_dir(x0x_home.as_deref(), instance)?;
+    let agent_id_hint = match commands::purge::agent_id_confirmation_hint(target_keys.as_deref()) {
         Ok(hint) => hint,
         Err(error) => {
             eprintln!("Cannot verify your agent ID: {error:#}");
@@ -5137,23 +5158,32 @@ async fn purge() -> anyhow::Result<()> {
 
     // ── Execute purge ──
     eprintln!();
-    eprintln!("Stopping daemon...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .arg("stop")
-        .output()
-        .await;
+    let stop_targets = commands::purge::collect_stop_targets(&paths_to_remove, instance)?;
+    for target in &stop_targets {
+        match target.as_deref() {
+            Some(name) => eprintln!("Stopping daemon '{name}'..."),
+            None => eprintln!("Stopping daemon..."),
+        }
+        let args = commands::purge::stop_command_args(target.as_deref());
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(&args)
+            .output()
+            .await;
+    }
 
-    eprintln!("Removing autostart...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["autostart", "--remove"])
-        .output()
-        .await;
+    if instance.is_none() {
+        eprintln!("Removing autostart...");
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(["autostart", "--remove"])
+            .output()
+            .await;
 
-    eprintln!("Removing harness hooks...");
-    let _ = tokio::process::Command::new(&x0x_path)
-        .args(["harness", "setup", "--remove"])
-        .output()
-        .await;
+        eprintln!("Removing harness hooks...");
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(["harness", "setup", "--remove"])
+            .output()
+            .await;
+    }
 
     for purge_path in &paths_to_remove {
         if purge_path.path.is_dir() {
@@ -5162,6 +5192,12 @@ async fn purge() -> anyhow::Result<()> {
                 Err(e) => eprintln!("  Failed to remove {}: {}", purge_path.path.display(), e),
             }
         }
+    }
+
+    if let Some(name) = instance {
+        eprintln!();
+        eprintln!("Instance '{name}' has been purged.");
+        return Ok(());
     }
 
     // Remove binaries
