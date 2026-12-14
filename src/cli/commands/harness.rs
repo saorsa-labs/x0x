@@ -1100,12 +1100,16 @@ pub async fn send(
     };
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&resp)?),
-        OutputFormat::Text => {
-            let mid = resp["msg_id"].as_str().unwrap_or("");
-            println!("Sent to {display_target} in {gid} (msg_id={mid})");
-        }
+        OutputFormat::Text => println!("{}", sent_line(&display_target, &gid, &resp)),
     }
     Ok(())
+}
+
+fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> String {
+    match resp["msg_id"].as_str().filter(|id| !id.is_empty()) {
+        Some(msg_id) => format!("Sent to {display_target} in {gid} (msg_id={msg_id})"),
+        None => format!("Sent to {display_target} in {gid}"),
+    }
 }
 
 /// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
@@ -1455,6 +1459,25 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn sent_line_prints_msg_id_only_when_the_daemon_reports_one() {
+        let with_id = serde_json::json!({ "ok": true, "msg_id": "ab".repeat(32) });
+        assert_eq!(
+            sent_line("@codex", "g1", &with_id),
+            format!("Sent to @codex in g1 (msg_id={})", "ab".repeat(32))
+        );
+        for without_id in [
+            serde_json::json!({ "ok": true }),
+            serde_json::json!({ "ok": true, "msg_id": "" }),
+            serde_json::json!({ "ok": true, "msg_id": null }),
+        ] {
+            assert_eq!(
+                sent_line("@codex", "g1", &without_id),
+                "Sent to @codex in g1"
+            );
+        }
+    }
 
     #[test]
     fn merge_hook_json_is_non_destructive_and_idempotent() {

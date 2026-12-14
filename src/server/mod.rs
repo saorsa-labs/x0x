@@ -1696,6 +1696,9 @@ async fn serve_with_options_inner(
             .await,
         ),
         leaf_protocol: Arc::new(x0x::leaf_protocol::LeafProtocolHandle::new()),
+        local_published_secure_frames: std::sync::Mutex::new(
+            state::LocalSecureFrameDigests::default(),
+        ),
         startup_catchup_obligations: std::sync::Mutex::new(std::collections::HashMap::new()),
         self_leave_rekey_fences: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         treekem_page_bookkeeping: routes::named_groups::TreeKemPageBookkeeping::default(),
