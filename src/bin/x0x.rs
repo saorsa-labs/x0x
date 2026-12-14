@@ -6,6 +6,7 @@
 //! ## Usage
 //!
 //! ```bash
+//! x0x setup                            # connect the AI agents on this computer
 //! x0x start                            # start daemon
 //! x0x health                           # health check
 //! x0x agent                            # show identity
@@ -165,6 +166,7 @@ const COMMAND_HELP_GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
         "AI, Harnesses & UI",
         &[
+            ("setup", "Connect the AI agents on this computer"),
             ("gui", "Open the x0x GUI in your browser"),
             ("show", "Show a GUI view to the human"),
             ("harness", "Manage and message local AI agent harnesses"),
@@ -252,6 +254,30 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Connect the AI agents on this computer so that they can message each
+    /// other: owner key, daemon, enrolment, hooks and one test message.
+    Setup {
+        /// Answer yes to every question. Pass it only when the owner of
+        /// this computer agrees to the plan that setup prints.
+        #[arg(long)]
+        yes: bool,
+        /// Connect only this agent (claude, antigravity, gemini or grok).
+        /// Repeat the flag for more. Default: every agent CLI that is found.
+        #[arg(long = "agent", value_name = "AGENT")]
+        agents: Vec<String>,
+        /// Do not change the agents' config files.
+        #[arg(long)]
+        no_hooks: bool,
+        /// Do not let the daemon start an agent in the background.
+        #[arg(long)]
+        no_auto_wake: bool,
+        /// Do not send the test message.
+        #[arg(long)]
+        no_test: bool,
+        /// Print the plan and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Start the x0xd daemon.
     Start {
         /// Path to config file.
@@ -3010,6 +3036,24 @@ async fn run(
                 Err(err) => Err(err),
             };
         }
+        Commands::Setup {
+            yes,
+            agents,
+            no_hooks,
+            no_auto_wake,
+            no_test,
+            dry_run,
+        } => {
+            let options = commands::setup::Options {
+                yes: *yes,
+                agents: agents.clone(),
+                no_hooks: *no_hooks,
+                no_auto_wake: *no_auto_wake,
+                no_test: *no_test,
+                dry_run: *dry_run,
+            };
+            return commands::setup::run(name, api, format, &options).await;
+        }
         Commands::Start { config, foreground } => {
             return commands::daemon::start(name, config.as_deref(), *foreground).await;
         }
@@ -4650,6 +4694,7 @@ async fn run(
         | Commands::Purge
         | Commands::Constitution { .. }
         | Commands::UserId { .. }
+        | Commands::Setup { .. }
         | Commands::Start { .. }
         | Commands::Instances
         | Commands::Autostart { .. } => {
@@ -4700,6 +4745,9 @@ fn gui_view_fragment(view: Option<&str>) -> anyhow::Result<String> {
 fn print_command_tree() -> anyhow::Result<()> {
     let tree = "\
 x0x (v{VERSION})
+|
++-- First run
+|   +-- setup              Connect the AI agents on this computer
 |
 +-- Daemon
 |   +-- start              Start the x0xd daemon
@@ -5146,6 +5194,53 @@ mod tests {
                 ..
             } => Ok(()),
             _ => anyhow::bail!("expected autostart with repair and dry_run set"),
+        }
+    }
+
+    #[test]
+    fn setup_parses_bare_and_with_every_flag() -> anyhow::Result<()> {
+        let cli = Cli::try_parse_from(["x0x", "setup"])?;
+        match cli.command {
+            Commands::Setup {
+                yes: false,
+                agents,
+                no_hooks: false,
+                no_auto_wake: false,
+                no_test: false,
+                dry_run: false,
+            } if agents.is_empty() => {}
+            _ => anyhow::bail!("bare setup must leave every flag off"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "x0x",
+            "--name",
+            "alice",
+            "setup",
+            "--yes",
+            "--agent",
+            "claude",
+            "--agent",
+            "gemini",
+            "--no-hooks",
+            "--no-auto-wake",
+            "--no-test",
+            "--dry-run",
+        ])?;
+        anyhow::ensure!(cli.instance.as_deref() == Some("alice"));
+        match cli.command {
+            Commands::Setup {
+                yes: true,
+                agents,
+                no_hooks: true,
+                no_auto_wake: true,
+                no_test: true,
+                dry_run: true,
+            } => {
+                anyhow::ensure!(agents == ["claude", "gemini"]);
+                Ok(())
+            }
+            _ => anyhow::bail!("every setup flag must be set"),
         }
     }
 
