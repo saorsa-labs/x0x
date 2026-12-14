@@ -202,6 +202,9 @@ impl FaePluginConfig {
         {
             return Err("`model` cannot be empty or contain control characters".into());
         }
+        if let Some(ref rev) = self.model_revision {
+            validate_git_commit_sha(rev).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 }

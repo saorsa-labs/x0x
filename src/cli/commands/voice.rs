@@ -117,6 +117,25 @@ pub async fn start(
     config: Option<&Path>,
     format: OutputFormat,
 ) -> Result<()> {
+    let mut normalized_trigger = None;
+    if let Some(t) = trigger {
+        let normalized = t.replace('-', "_");
+        if !matches!(
+            normalized.as_str(),
+            "push_to_talk" | "wake_word" | "always_listening"
+        ) {
+            anyhow::bail!(
+                "unsupported --trigger `{t}`; expected push-to-talk, wake-word, or always-listening"
+            );
+        }
+        normalized_trigger = Some(normalized);
+    }
+    if let Some(b) = backend {
+        if !matches!(b, "transformers" | "vllm" | "mlx" | "mock") {
+            anyhow::bail!("unsupported --backend `{b}`; expected transformers, vllm, mlx, or mock");
+        }
+    }
+
     let sock_path = fae_socket_path(x0x_home);
     if sock_path.exists() {
         if let Ok(resp) = send_unix_ipc(&sock_path, &serde_json::json!({ "cmd": "ping" })).await {
@@ -132,23 +151,11 @@ pub async fn start(
         .unwrap_or_else(|| fae_config_path(x0x_home));
 
     let mut args = vec!["--config".to_string(), cfg_path.display().to_string()];
-    if let Some(t) = trigger {
-        let normalized = t.replace('-', "_");
-        if !matches!(
-            normalized.as_str(),
-            "push_to_talk" | "wake_word" | "always_listening"
-        ) {
-            anyhow::bail!(
-                "unsupported --trigger `{t}`; expected push-to-talk, wake-word, or always-listening"
-            );
-        }
+    if let Some(normalized) = normalized_trigger {
         args.push("--trigger".to_string());
         args.push(normalized);
     }
     if let Some(b) = backend {
-        if !matches!(b, "transformers" | "vllm" | "mlx" | "mock") {
-            anyhow::bail!("unsupported --backend `{b}`; expected transformers, vllm, mlx, or mock");
-        }
         args.push("--backend".to_string());
         args.push(b.to_string());
     }

@@ -36,7 +36,7 @@ Unsigned or tampered artifacts, unsigned or tampered weight manifests, downgrade
 ### Verification Scope Boundary
 
 - **Verified by ML-DSA-65 + SHA-256 at install time:** the `x0x-Fae` plugin archive, `weights.manifest.json`, and every weight/adapter file declared in `weights.manifest.json` (either bundled in the archive or staged from `--weights-dir` into `~/.x0x/plugins/fae`).
-- **Base model handling:** when `manifest.model_id` references a remote Hugging Face repository (e.g. `Qwen/Qwen3-Omni-30B-A3B-Instruct`), `weights.manifest.json` may include a signed 40-character `model_revision` commit SHA (written into `fae.toml`) to pin the remote snapshot, while tensor-level SHA-256 verification of the base model itself applies only when the base model shards are declared in `weights.manifest.json` and staged locally. Full Python dependency hash-pinning (`uv.lock` / `--require-hashes`) is managed by the `x0x-Fae` release bundle.
+- **Base model & Python dependencies:** when `manifest.model_id` references a remote Hugging Face repository (e.g. `Qwen/Qwen3-Omni-30B-A3B-Instruct`), `weights.manifest.json` may include a signed 40-character `model_revision` commit SHA (written into `fae.toml`) to pin the remote snapshot, while tensor-level SHA-256 verification of the base model itself applies only when the base model shards are declared in `weights.manifest.json` and staged locally. Python runtime dependencies inside the virtual environment are resolved from PyPI at install time (`uv pip install -e .`, or `pip install -e .` when `uv` is unavailable) and are not hash-verified by `x0x`.
 
 ## Voice Control Commands
 
