@@ -5168,10 +5168,24 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
     // KeepAlive/Restart=always cannot respawn it while directories are removed.
     if remove_autostart {
         eprintln!("Removing autostart...");
-        let _ = tokio::process::Command::new(&x0x_path)
+        match tokio::process::Command::new(&x0x_path)
             .args(["autostart", "--remove"])
             .output()
-            .await;
+            .await
+        {
+            Ok(out) if !out.status.success() => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                eprintln!(
+                    "  Warning: `x0x autostart --remove` exited with {}: {}",
+                    out.status,
+                    stderr.trim()
+                );
+            }
+            Err(error) => {
+                eprintln!("  Warning: failed to run `x0x autostart --remove`: {error}");
+            }
+            Ok(_) => {}
+        }
     }
 
     let stop_targets = commands::purge::collect_stop_targets(&paths_to_remove, instance)?;

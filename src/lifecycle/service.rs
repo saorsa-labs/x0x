@@ -2276,10 +2276,9 @@ pub(crate) enum RepairVerdict {
     NotAnX0xdJob,
 }
 
-/// Basename of a launchd `ProgramArguments[0]`, ignoring any path.
-// Only the macOS `--repair` driver calls these; on other platforms they exist
-// for the unit tests, which is where the decision table is pinned.
-#[cfg(any(test, target_os = "macos"))]
+/// Basename of an executable path (`ProgramArguments[0]` / `ExecStart`),
+/// ignoring any directory prefix.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn program_basename(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
@@ -2385,7 +2384,7 @@ pub(crate) fn classify_launchd_job(plist: &serde_json::Value) -> RepairVerdict {
 
 /// The first `--name value` or `--name=value` in a daemon's arguments, as
 /// x0xd reads it (`cli_name_argument`).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn daemon_name_argument(args: &[String]) -> Option<String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -3643,10 +3642,10 @@ fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> 
         if !plist_path.is_file() {
             return false;
         }
-        return read_plist_as_json(&plist_path)
+        read_plist_as_json(&plist_path)
             .ok()
             .flatten()
-            .is_some_and(|job| launchd_job_targets_instance(&job, instance));
+            .is_some_and(|job| launchd_job_targets_instance(&job, instance))
     }
 
     #[cfg(target_os = "linux")]
@@ -3655,9 +3654,9 @@ fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> 
             return false;
         };
         let unit_path = config.join("systemd/user/x0xd.service");
-        return std::fs::read_to_string(unit_path)
+        std::fs::read_to_string(unit_path)
             .ok()
-            .is_some_and(|unit| systemd_unit_targets_instance(&unit, instance));
+            .is_some_and(|unit| systemd_unit_targets_instance(&unit, instance))
     }
 
     #[cfg(target_os = "windows")]
@@ -3666,9 +3665,9 @@ fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> 
             return false;
         };
         let wrapper_path = config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
-        return std::fs::read_to_string(wrapper_path)
+        std::fs::read_to_string(wrapper_path)
             .ok()
-            .is_some_and(|script| windows_wrapper_targets_instance(&script, instance));
+            .is_some_and(|script| windows_wrapper_targets_instance(&script, instance))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
