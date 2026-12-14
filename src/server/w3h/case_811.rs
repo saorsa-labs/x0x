@@ -30,7 +30,7 @@ use super::control::{create_group, invite, join, members, mesh, put_value};
 use super::home::{membership_state, roster};
 use super::receipt::{Receipt, Verdict};
 use super::*;
-use crate::network::sim::{Fault, Write};
+use crate::network::sim::{Fault, LaneClass, Write};
 use anyhow::ensure;
 use base64::Engine as _;
 use serde_json::json;
@@ -492,25 +492,83 @@ fn describe_sync(rows: &[StoreSync]) -> String {
         .join(" | ")
 }
 
+fn pubsub_header(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+    let header = crate::network::upload_cap::decode_pubsub_message_header(bytes.get(1..)?)?;
+    Some((header.topic.to_bytes(), header.msg_id))
+}
+
+struct PreOpenRecorder {
+    recording: Arc<std::sync::atomic::AtomicBool>,
+    seen: Arc<std::sync::Mutex<std::collections::HashSet<([u8; 32], [u8; 32])>>>,
+}
+
+impl PreOpenRecorder {
+    fn install(sim: &Sim) -> Self {
+        let recording = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let rule_recording = Arc::clone(&recording);
+        let rule_seen = Arc::clone(&seen);
+        sim.fabric().add_rule(move |write: &Write| {
+            if write.lane.class == LaneClass::PubSub
+                && rule_recording.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                if let Some(key) = pubsub_header(&write.bytes) {
+                    if let Ok(mut guard) = rule_seen.lock() {
+                        guard.insert(key);
+                    }
+                }
+            }
+            Fault::Pass
+        });
+        Self { recording, seen }
+    }
+
+    fn finish(&self) {
+        self.recording
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Bind a fault to one store by the topic string a signed pubsub frame
 /// carries. The sealed state-sync body is not decoded, and a frame that
 /// does not carry the topic is not treated as that store's request.
-fn install_web_fault(sim: &Sim, fault: WebFault, web_topic: &str) -> Result<()> {
+fn install_web_fault(
+    sim: &Sim,
+    fault: WebFault,
+    web_topic: &str,
+    pre_open: &PreOpenRecorder,
+) -> Result<()> {
     let joiner = sim.peer("J")?.0;
     let holder = sim.peer("P")?.0;
     match fault {
         WebFault::None => Ok(()),
         WebFault::DropRequests => {
             let side = format!("{web_topic}/state-sync");
+            let web_topic_id =
+                saorsa_gossip_types::TopicId::from_entity(web_topic.as_bytes()).to_bytes();
+            let pre_open_seen = Arc::clone(&pre_open.seen);
             sim.fabric().add_rule(move |write: &Write| {
                 if write.lane.src == joiner
                     && write.lane.dst == holder
                     && contains(&write.bytes, side.as_bytes())
                 {
-                    Fault::Drop
-                } else {
-                    Fault::Pass
+                    return Fault::Drop;
                 }
+                if write.lane.src == holder
+                    && write.lane.dst == joiner
+                    && write.lane.class == LaneClass::PubSub
+                {
+                    if let Some((topic, msg_id)) = pubsub_header(&write.bytes) {
+                        if topic == web_topic_id
+                            && pre_open_seen
+                                .lock()
+                                .is_ok_and(|seen| seen.contains(&(topic, msg_id)))
+                        {
+                            return Fault::Drop;
+                        }
+                    }
+                }
+                Fault::Pass
             });
             Ok(())
         }
@@ -543,6 +601,7 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt, fault: WebFault) -> Resu
     let at = |sim: &Sim| sim.fabric().now().as_micros();
     mesh(sim, &["O", "P", "A", "J"]).await?;
     let group = create_group(sim, "O").await?;
+    let pre_open = PreOpenRecorder::install(sim);
     let link = invite(sim, "O", &group).await?;
     join(sim, "P", &link).await?;
     wait_active(sim, "O", "P", &group).await?;
@@ -561,6 +620,18 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt, fault: WebFault) -> Resu
     wait_active(sim, "A", "J", &group).await?;
     wait_active(sim, "P", "J", &group).await?;
     sim.stop("A", RestartMode::Crash).await?;
+    // Drain any 0-2 s KV state-sync `pending_serve` hold-off armed on P by
+    // A's pre-crash activity before taking the baseline and stopping
+    // pre-open recording.
+    sim.within(
+        "drain pre-crash state-sync holdoffs",
+        Duration::from_secs(4),
+        async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        },
+    )
+    .await?;
+    pre_open.finish();
 
     let p_before = history_checks(sim, &stores).await?;
     let p_holds = p_before.iter().all(|check| check.p_ok);
@@ -598,7 +669,7 @@ async fn scenario(sim: &mut Sim, receipt: &mut Receipt, fault: WebFault) -> Resu
         .context("web store")?
         .id
         .clone();
-    install_web_fault(sim, fault, &web_topic)?;
+    install_web_fault(sim, fault, &web_topic, &pre_open)?;
 
     // One 120 s bound covers both cold opens and the history reads. Opening
     // a store starts its sync, so the wiki open must count against the same
