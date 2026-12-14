@@ -492,14 +492,17 @@ fn describe_sync(rows: &[StoreSync]) -> String {
         .join(" | ")
 }
 
-fn pubsub_header(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
+type PubSubFrameKey = ([u8; 32], [u8; 32]);
+type PreOpenSeen = Arc<std::sync::Mutex<std::collections::HashSet<PubSubFrameKey>>>;
+
+fn pubsub_header(bytes: &[u8]) -> Option<PubSubFrameKey> {
     let header = crate::network::upload_cap::decode_pubsub_message_header(bytes.get(1..)?)?;
     Some((header.topic.to_bytes(), header.msg_id))
 }
 
 struct PreOpenRecorder {
     recording: Arc<std::sync::atomic::AtomicBool>,
-    seen: Arc<std::sync::Mutex<std::collections::HashSet<([u8; 32], [u8; 32])>>>,
+    seen: PreOpenSeen,
 }
 
 impl PreOpenRecorder {
