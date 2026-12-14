@@ -866,6 +866,8 @@ pub struct Agent {
     /// Pre-decrypt / pre-dispatch stranger DM rate limiter shared across
     /// gossip DM inbox and raw-QUIC direct listener.
     stranger_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
+    /// Pre-dispatch stranger rate limiter for raw-QUIC internal plumbing frames.
+    stranger_plumbing_rate_limiter: std::sync::Arc<dm_requests::DualTokenBucketLimiter>,
     /// Optional daemon-level strict decoder for server-owned internal plumbing frames.
     plumbing_validator:
         std::sync::Arc<std::sync::RwLock<Option<dm_inbox::InternalPlumbingValidator>>>,
@@ -9281,6 +9283,7 @@ fn raw_delivery_from_ingress(
 /// Policy context for the raw-QUIC direct listener (parity with
 /// `dm_inbox::InboxPipeline`).
 struct RawDirectPolicyGate<'a> {
+    local_agent_id: identity::AgentId,
     owner_trust: &'a owner_trust::OwnerTrust,
     discovery_cache:
         &'a tokio::sync::RwLock<std::collections::HashMap<identity::AgentId, DiscoveredAgent>>,
@@ -9467,12 +9470,44 @@ impl Agent {
 }
 
 /// Whether raw QUIC bytes decode as a wire-encoded relayed `DmEnvelope`
-/// payload (which still carries its own end-to-end signature and AEAD
-/// encryption). Exempts the relay forwarder from the raw-QUIC allowlist gate
-/// while keeping `history.db` / SSE / WS / webhooks / A2A gated on `Accept`.
-fn is_raw_relayed_dm_envelope(data: &[u8]) -> bool {
-    dm::DmEnvelope::from_wire_bytes(data)
-        .is_ok_and(|envelope| matches!(envelope.body, dm::DmBody::Payload(_)))
+/// payload addressed to `local_agent_id` with a valid timestamp window and
+/// supported protocol version (`<= DM_PROTOCOL_VERSION`).
+///
+/// Does **not** verify the envelope's ML-DSA-65 signature or decrypt its
+/// payload; end-to-end authentication and decryption happen in downstream
+/// `DmEnvelope` consumers. Exempts the relay forwarder from the raw-QUIC
+/// allowlist gate while keeping `history.db` / SSE / WS / webhooks / A2A
+/// gated on `Accept`.
+fn is_raw_relayed_dm_envelope(data: &[u8], local_agent_id: identity::AgentId, now_ms: u64) -> bool {
+    dm::DmEnvelope::from_wire_bytes(data).is_ok_and(|envelope| {
+        matches!(envelope.body, dm::DmBody::Payload(_))
+            && envelope.recipient_agent_id == local_agent_id.0
+            && (dm::DM_PROTOCOL_V1..=dm::DM_PROTOCOL_VERSION).contains(&envelope.protocol_version)
+            && dm::validate_timestamp_window(
+                envelope.created_at_unix_ms,
+                envelope.expires_at_unix_ms,
+                now_ms,
+            )
+            .is_ok()
+    })
+}
+
+/// Apply the raw-QUIC stranger rate limit, routing decoded internal plumbing
+/// frames through `stranger_plumbing_rate_limiter` instead of exempting them.
+fn check_raw_direct_stranger_rate_limit(
+    data: &[u8],
+    sender: identity::AgentId,
+    plumbing_validator: Option<&dm_inbox::InternalPlumbingValidator>,
+    stranger_rate_limiter: &dm_requests::DualTokenBucketLimiter,
+    stranger_plumbing_rate_limiter: &dm_requests::DualTokenBucketLimiter,
+) -> bool {
+    let is_raw_plumbing = dm_inbox::is_internal_plumbing_payload(data)
+        || plumbing_validator.is_some_and(|validator| validator(data));
+    if is_raw_plumbing {
+        stranger_plumbing_rate_limiter.check_and_consume(sender)
+    } else {
+        stranger_rate_limiter.check_and_consume(sender)
+    }
 }
 
 async fn dispatch_raw_direct_after_gates_with_policy(
@@ -9620,7 +9655,9 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
-    let is_relayed_envelope = is_raw_relayed_dm_envelope(&data);
+    let is_relayed_envelope = policy.is_some_and(|gate| {
+        is_raw_relayed_dm_envelope(&data, gate.local_agent_id, dm::now_unix_ms())
+    });
     if let Some(gate) = policy {
         let is_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
             || gate
@@ -12803,6 +12840,14 @@ impl Agent {
     #[must_use]
     pub fn stranger_rate_limiter(&self) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
         std::sync::Arc::clone(&self.stranger_rate_limiter)
+    }
+
+    /// Shared pre-dispatch stranger plumbing rate limiter.
+    #[must_use]
+    pub fn stranger_plumbing_rate_limiter(
+        &self,
+    ) -> std::sync::Arc<dm_requests::DualTokenBucketLimiter> {
+        std::sync::Arc::clone(&self.stranger_plumbing_rate_limiter)
     }
 
     /// Install a daemon-level strict decoder for server-owned internal protocol
@@ -24336,6 +24381,8 @@ impl Agent {
         );
         let dm_requests_slot = std::sync::Arc::clone(&self.dm_requests);
         let stranger_rate_limiter = std::sync::Arc::clone(&self.stranger_rate_limiter);
+        let stranger_plumbing_rate_limiter =
+            std::sync::Arc::clone(&self.stranger_plumbing_rate_limiter);
         let plumbing_validator_slot = std::sync::Arc::clone(&self.plumbing_validator);
         let token = self.shutdown_token.clone();
         let observed_prefix_enabled = self.observed_prefix_enabled;
@@ -24749,10 +24796,6 @@ impl Agent {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
-                let is_raw_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
-                    || plumbing_validator_snapshot
-                        .as_ref()
-                        .is_some_and(|validator| validator(&data));
                 let rate_exempt = matches!(
                     base_decision,
                     trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
@@ -24770,7 +24813,15 @@ impl Agent {
                             verified,
                         )
                         .await;
-                if !rate_exempt && !is_raw_plumbing && !stranger_rate_limiter.check_and_consume(sender) {
+                if !rate_exempt
+                    && !check_raw_direct_stranger_rate_limit(
+                        &data,
+                        sender,
+                        plumbing_validator_snapshot.as_ref(),
+                        &stranger_rate_limiter,
+                        &stranger_plumbing_rate_limiter,
+                    )
+                {
                     dm.record_incoming_stranger_rate_limited();
                     tracing::debug!(
                         target: "x0x::direct",
@@ -24875,6 +24926,7 @@ impl Agent {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
                 let policy_gate = RawDirectPolicyGate {
+                    local_agent_id,
                     owner_trust: &owner_trust,
                     discovery_cache: &discovery_cache,
                     revocation_set: &revocation_set,
@@ -29813,6 +29865,9 @@ impl AgentBuilder {
             dm_requests: std::sync::Arc::new(std::sync::RwLock::new(None)),
             stranger_rate_limiter: std::sync::Arc::new(
                 dm_requests::DualTokenBucketLimiter::stranger_dm_default(),
+            ),
+            stranger_plumbing_rate_limiter: std::sync::Arc::new(
+                dm_requests::DualTokenBucketLimiter::stranger_plumbing_default(),
             ),
             plumbing_validator: std::sync::Arc::new(std::sync::RwLock::new(None)),
             network_event_listener_started: std::sync::atomic::AtomicBool::new(false),
@@ -35274,6 +35329,7 @@ mod tests {
         );
 
         let policy = RawDirectPolicyGate {
+            local_agent_id: identity::AgentId([0xaa; 32]),
             owner_trust: &owner_trust,
             discovery_cache: &discovery_cache,
             revocation_set: &revocations,
@@ -35455,6 +35511,7 @@ mod tests {
         ];
 
         let busy_policy = RawDirectPolicyGate {
+            local_agent_id: identity::AgentId([0xaa; 32]),
             owner_trust: &owner_trust,
             discovery_cache: &discovery_cache,
             revocation_set: &revocations,
@@ -35675,6 +35732,7 @@ mod tests {
             validator: None,
         }];
         let busy_policy = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
             owner_trust: &owner_trust,
             discovery_cache: &discovery_cache,
             revocation_set: &revocations,
@@ -35788,6 +35846,7 @@ mod tests {
         let revocations =
             std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
         let policy_gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
             owner_trust: &owner_trust,
             discovery_cache: &discovery_cache,
             revocation_set: &revocations,
@@ -35920,6 +35979,452 @@ mod tests {
                 .is_empty(),
             "refused ownerless stranger DM must not enter history"
         );
+    }
+
+    #[tokio::test]
+    async fn issue2547_raw_relayed_dm_envelope_requires_local_recipient_time_window_and_protocol_version(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let other_agent = identity::AgentKeypair::generate().expect("other agent");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let sender_machine = identity::MachineId([0x7c; 32]);
+
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: sender.agent_id(),
+                machine_id: sender_machine,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: sender.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let policy_gate = RawDirectPolicyGate {
+            local_agent_id: local_agent.agent_id(),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: false,
+        };
+
+        let now_ms = dm::now_unix_ms();
+        let make_envelope =
+            |recipient: [u8; 32], created_at: u64, expires_at: u64, protocol_version: u16| {
+                dm::DmEnvelope {
+                    protocol_version,
+                    request_id: [0x22; 16],
+                    sender_agent_id: sender.agent_id().0,
+                    sender_machine_id: sender_machine.0,
+                    recipient_agent_id: recipient,
+                    created_at_unix_ms: created_at,
+                    expires_at_unix_ms: expires_at,
+                    body: dm::DmBody::Payload(dm::DmPayload {
+                        kem_ciphertext: vec![1, 2, 3],
+                        body_nonce: [0u8; 12],
+                        body_ciphertext: vec![4, 5, 6],
+                    }),
+                    signature: vec![],
+                    origin_attestation: None,
+                }
+                .to_wire_bytes()
+                .expect("wire")
+            };
+
+        let rejected_cases = [
+            (
+                "wrong recipient",
+                make_envelope(
+                    other_agent.agent_id().0,
+                    now_ms,
+                    now_ms + 60_000,
+                    dm::DM_PROTOCOL_VERSION,
+                ),
+            ),
+            (
+                "expired window",
+                make_envelope(
+                    local_agent.agent_id().0,
+                    now_ms.saturating_sub(10_000),
+                    now_ms.saturating_sub(1),
+                    dm::DM_PROTOCOL_VERSION,
+                ),
+            ),
+            (
+                "far-future created_at",
+                make_envelope(
+                    local_agent.agent_id().0,
+                    now_ms + dm::CLOCK_SKEW_TOLERANCE_MS + 10_000,
+                    now_ms + dm::CLOCK_SKEW_TOLERANCE_MS + 70_000,
+                    dm::DM_PROTOCOL_VERSION,
+                ),
+            ),
+            (
+                "lifetime exceeds max",
+                make_envelope(
+                    local_agent.agent_id().0,
+                    now_ms,
+                    now_ms + dm::MAX_ENVELOPE_LIFETIME_MS + 10_000,
+                    dm::DM_PROTOCOL_VERSION,
+                ),
+            ),
+            (
+                "unsupported future protocol version",
+                make_envelope(
+                    local_agent.agent_id().0,
+                    now_ms,
+                    now_ms + 60_000,
+                    dm::DM_PROTOCOL_VERSION + 1,
+                ),
+            ),
+            (
+                "protocol version zero",
+                make_envelope(local_agent.agent_id().0, now_ms, now_ms + 60_000, 0),
+            ),
+        ];
+
+        for (idx, (label, wire)) in rejected_cases.into_iter().enumerate() {
+            dispatch_raw_direct_after_gates_with_policy(
+                &dm,
+                Some(&history_handle),
+                &[],
+                RawDirectDelivery {
+                    sender: sender.agent_id(),
+                    machine_id: sender_machine,
+                    digest: direct::dm_payload_digest_hex(&wire),
+                    data: wire,
+                    verified: true,
+                    trust_decision: Some(trust::TrustDecision::Unknown),
+                    observed_origin: None,
+                },
+                Some(&policy_gate),
+            )
+            .await;
+            assert!(
+                generic.try_recv().is_none(),
+                "{label}: invalid relayed DmEnvelope must not bypass the stranger gate"
+            );
+            assert_eq!(
+                dm_requests.count(dm::now_unix_ms()).expect("count"),
+                idx + 1,
+                "{label}: invalid relayed DmEnvelope from verified stranger must be queued"
+            );
+        }
+
+        // Valid envelope for local recipient with supported version and valid window passes.
+        let valid_wire = make_envelope(
+            local_agent.agent_id().0,
+            now_ms,
+            now_ms + 60_000,
+            dm::DM_PROTOCOL_VERSION,
+        );
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&valid_wire),
+                data: valid_wire.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy_gate),
+        )
+        .await;
+        assert_eq!(
+            generic
+                .try_recv()
+                .expect("valid relayed DmEnvelope for local agent must pass")
+                .payload,
+            valid_wire
+        );
+        assert!(is_raw_relayed_dm_envelope(
+            &valid_wire,
+            local_agent.agent_id(),
+            now_ms
+        ));
+        assert!(!is_raw_relayed_dm_envelope(
+            b"not-a-dm-envelope",
+            local_agent.agent_id(),
+            now_ms
+        ));
+        let ack_wire = dm::DmEnvelope {
+            protocol_version: dm::DM_PROTOCOL_VERSION,
+            request_id: [0x23; 16],
+            sender_agent_id: sender.agent_id().0,
+            sender_machine_id: sender_machine.0,
+            recipient_agent_id: local_agent.agent_id().0,
+            created_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 60_000,
+            body: dm::DmBody::Ack(dm::DmAckBody {
+                acks_request_id: [0x23; 16],
+                outcome: dm::DmAckOutcome::Accepted,
+            }),
+            signature: vec![],
+            origin_attestation: None,
+        }
+        .to_wire_bytes()
+        .expect("ack wire");
+        assert!(!is_raw_relayed_dm_envelope(
+            &ack_wire,
+            local_agent.agent_id(),
+            now_ms
+        ));
+    }
+
+    #[tokio::test]
+    async fn issue2547_stranger_plumbing_json_frames_use_looser_bucket_and_bound_floods() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_identity_dir(dir.path())
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_user_key(identity::UserKeypair::generate().expect("owner"))
+            .with_peer_cache_disabled()
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("agent");
+
+        // Install a strict JSON plumbing validator matching server-owned plumbing
+        // frames (TreeKEM catch-up requests and member_added metadata events).
+        agent.set_plumbing_validator(std::sync::Arc::new(|payload: &[u8]| {
+            if payload.first() != Some(&b'{') {
+                return false;
+            }
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) else {
+                return false;
+            };
+            val.get("message_type").and_then(|v| v.as_str()) == Some("treekem_catchup_request")
+                || val.get("event").and_then(|v| v.as_str()) == Some("member_added")
+        }));
+        agent.start_direct_listener();
+
+        let network = agent.network().expect("network");
+        let mut generic = agent.direct_messaging().subscribe();
+        let stranger = identity::AgentKeypair::generate().expect("stranger");
+        let stranger_machine = ant_quic::PeerId([0x61; 32]);
+
+        let inject = |sender_id: identity::AgentId, machine: ant_quic::PeerId, body: Vec<u8>| {
+            let mut framed = Vec::with_capacity(32 + body.len());
+            framed.extend_from_slice(&sender_id.0);
+            framed.extend_from_slice(&body);
+            let network = std::sync::Arc::clone(network);
+            async move {
+                network
+                    .inject_inbound_direct(machine, bytes::Bytes::from(framed))
+                    .await
+                    .expect("inject");
+            }
+        };
+
+        // 1. Normal stranger plumbing burst (> ordinary DM burst 5) succeeds.
+        for i in 0..12u64 {
+            let body = if i % 2 == 0 {
+                serde_json::to_vec(&serde_json::json!({
+                    "message_type": "treekem_catchup_request",
+                    "group_id": "g-2547",
+                    "seq": i,
+                }))
+                .expect("json")
+            } else {
+                serde_json::to_vec(&serde_json::json!({
+                    "event": "member_added",
+                    "group_id": "g-2547",
+                    "seq": i,
+                }))
+                .expect("json")
+            };
+            inject(stranger.agent_id(), stranger_machine, body).await;
+        }
+        for _ in 0..12 {
+            tokio::time::timeout(std::time::Duration::from_secs(2), generic.recv())
+                .await
+                .expect("normal plumbing burst must not be throttled")
+                .expect("channel open");
+        }
+
+        // 2. Flooding stranger plumbing JSON frames beyond the looser per-sender
+        //    bucket must be rate-limited rather than exempted forever.
+        for i in 0..100u64 {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "message_type": "treekem_catchup_request",
+                "group_id": "g-2547",
+                "seq": 100 + i,
+            }))
+            .expect("json");
+            inject(stranger.agent_id(), stranger_machine, body).await;
+        }
+        let stats_after_flood = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stats = agent.direct_messaging().diagnostics_snapshot().stats;
+                if stats.incoming_envelopes_total + stats.incoming_stranger_rate_limited >= 112 {
+                    return stats;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("direct listener should drain plumbing flood within timeout");
+        while generic.try_recv().is_some() {}
+        assert!(
+            stats_after_flood.incoming_stranger_rate_limited > 0,
+            "stranger plumbing JSON flood must be bounded by the plumbing rate limiter, got stats={stats_after_flood:?}"
+        );
+        assert!(
+            stats_after_flood.incoming_delivered_to_subscribe
+                <= dm_requests::STRANGER_PLUMBING_PER_SENDER_BURST as u64 + 2,
+            "stranger plumbing deliveries must stay near per-sender burst cap, got stats={stats_after_flood:?}"
+        );
+
+        // 3. Ordinary stranger DM bucket must remain independent of the plumbing flood.
+        let dm_stranger = identity::AgentKeypair::generate().expect("dm stranger");
+        let dm_machine = ant_quic::PeerId([0x62; 32]);
+        for i in 0..8u64 {
+            inject(
+                dm_stranger.agent_id(),
+                dm_machine,
+                format!("plain dm {i}").into_bytes(),
+            )
+            .await;
+        }
+        let expected_total = stats_after_flood.incoming_trust_rejected
+            + stats_after_flood.incoming_stranger_rate_limited
+            + 8;
+        let stats_after_dm = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let stats = agent.direct_messaging().diagnostics_snapshot().stats;
+                if stats.incoming_trust_rejected + stats.incoming_stranger_rate_limited
+                    >= expected_total
+                {
+                    return stats;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("direct listener should drain ordinary stranger DMs within timeout");
+        assert_eq!(
+            stats_after_dm.incoming_trust_rejected - stats_after_flood.incoming_trust_rejected,
+            dm_requests::STRANGER_DM_PER_SENDER_BURST as u64,
+            "ordinary stranger DM bucket must still admit its own burst independently of plumbing flood"
+        );
+    }
+
+    #[test]
+    fn issue2547_check_raw_direct_stranger_rate_limit_isolates_and_bounds_plumbing_globally() {
+        let validator: dm_inbox::InternalPlumbingValidator =
+            std::sync::Arc::new(|payload: &[u8]| {
+                serde_json::from_slice::<serde_json::Value>(payload).is_ok_and(|val| {
+                    val.get("message_type").and_then(|v| v.as_str())
+                        == Some("treekem_catchup_request")
+                })
+            });
+        let dm_limiter = dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+            per_sender_per_sec: 0.0,
+            per_sender_burst: 2.0,
+            global_per_sec: 0.0,
+            global_burst: 3.0,
+            max_senders: 32,
+        });
+        let plumbing_limiter =
+            dm_requests::DualTokenBucketLimiter::new(dm_requests::RateLimitConfig {
+                per_sender_per_sec: 0.0,
+                per_sender_burst: 6.0,
+                global_per_sec: 0.0,
+                global_burst: 10.0,
+                max_senders: 32,
+            });
+        let plumbing_json =
+            br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#.to_vec();
+        let sender_a = identity::AgentId([0xa1; 32]);
+        let sender_b = identity::AgentId([0xa2; 32]);
+
+        for _ in 0..6 {
+            assert!(check_raw_direct_stranger_rate_limit(
+                &plumbing_json,
+                sender_a,
+                Some(&validator),
+                &dm_limiter,
+                &plumbing_limiter,
+            ));
+        }
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &plumbing_json,
+            sender_a,
+            Some(&validator),
+            &dm_limiter,
+            &plumbing_limiter,
+        ));
+        for _ in 0..4 {
+            assert!(check_raw_direct_stranger_rate_limit(
+                &plumbing_json,
+                sender_b,
+                Some(&validator),
+                &dm_limiter,
+                &plumbing_limiter,
+            ));
+        }
+        // Global plumbing burst (10) exhausted even for a third stranger.
+        assert!(!check_raw_direct_stranger_rate_limit(
+            &plumbing_json,
+            identity::AgentId([0xa3; 32]),
+            Some(&validator),
+            &dm_limiter,
+            &plumbing_limiter,
+        ));
+        // Ordinary DM bucket remains untouched by plumbing exhaustion.
+        assert!(check_raw_direct_stranger_rate_limit(
+            b"ordinary stranger dm",
+            sender_a,
+            Some(&validator),
+            &dm_limiter,
+            &plumbing_limiter,
+        ));
     }
 
     #[tokio::test]

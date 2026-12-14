@@ -304,6 +304,7 @@ impl Local {
         let revoked = agent.revocation_set();
         let requests = agent.dm_requests_store();
         let gate = crate::RawDirectPolicyGate {
+            local_agent_id: agent.agent_id(),
             owner_trust: agent.owner_trust(),
             discovery_cache: cache.as_ref(),
             revocation_set: revoked.as_ref(),
