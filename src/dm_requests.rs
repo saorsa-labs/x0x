@@ -37,6 +37,15 @@ pub const STRANGER_GRANT_GLOBAL_PER_MIN: f64 = 64.0;
 /// Stranger typed ShareGrant rate limit: global burst capacity.
 pub const STRANGER_GRANT_GLOBAL_BURST: f64 = 16.0;
 
+/// Pre-dispatch stranger plumbing rate limit: per-sender refill (tokens/min).
+pub const STRANGER_PLUMBING_PER_SENDER_PER_MIN: f64 = 120.0;
+/// Pre-dispatch stranger plumbing rate limit: per-sender burst capacity.
+pub const STRANGER_PLUMBING_PER_SENDER_BURST: f64 = 64.0;
+/// Pre-dispatch stranger plumbing rate limit: global refill (tokens/min).
+pub const STRANGER_PLUMBING_GLOBAL_PER_MIN: f64 = 600.0;
+/// Pre-dispatch stranger plumbing rate limit: global burst capacity.
+pub const STRANGER_PLUMBING_GLOBAL_BURST: f64 = 256.0;
+
 /// Configuration for [`DualTokenBucketLimiter`].
 #[derive(Debug, Clone, Copy)]
 pub struct RateLimitConfig {
@@ -68,6 +77,18 @@ impl RateLimitConfig {
             per_sender_burst: STRANGER_GRANT_PER_SENDER_BURST,
             global_per_sec: STRANGER_GRANT_GLOBAL_PER_MIN / 60.0,
             global_burst: STRANGER_GRANT_GLOBAL_BURST,
+            max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
+        }
+    }
+
+    /// Production defaults for the pre-dispatch stranger plumbing gate.
+    #[must_use]
+    pub const fn stranger_plumbing_default() -> Self {
+        Self {
+            per_sender_per_sec: STRANGER_PLUMBING_PER_SENDER_PER_MIN / 60.0,
+            per_sender_burst: STRANGER_PLUMBING_PER_SENDER_BURST,
+            global_per_sec: STRANGER_PLUMBING_GLOBAL_PER_MIN / 60.0,
+            global_burst: STRANGER_PLUMBING_GLOBAL_BURST,
             max_senders: STRANGER_RATE_LIMIT_MAX_SENDERS,
         }
     }
@@ -166,6 +187,12 @@ impl DualTokenBucketLimiter {
     #[must_use]
     pub fn stranger_share_grant_default() -> Self {
         Self::new(RateLimitConfig::stranger_share_grant_default())
+    }
+
+    /// Create a limiter with production stranger-plumbing defaults.
+    #[must_use]
+    pub fn stranger_plumbing_default() -> Self {
+        Self::new(RateLimitConfig::stranger_plumbing_default())
     }
 
     /// Attempt to admit one frame from `sender` at the current monotonic instant.
@@ -1253,5 +1280,45 @@ mod tests {
         assert!(limiter.check_and_consume(sender));
         assert!(limiter.check_and_consume(sender));
         assert!(!limiter.check_and_consume(sender));
+    }
+
+    #[test]
+    fn stranger_plumbing_default_is_looser_than_dm_and_bounds_per_sender_and_global_floods() {
+        let dm = RateLimitConfig::stranger_dm_default();
+        let plumbing = RateLimitConfig::stranger_plumbing_default();
+        assert!(plumbing.per_sender_per_sec > dm.per_sender_per_sec);
+        assert!(plumbing.per_sender_burst > dm.per_sender_burst);
+        assert!(plumbing.global_per_sec > dm.global_per_sec);
+        assert!(plumbing.global_burst > dm.global_burst);
+
+        let limiter = DualTokenBucketLimiter::stranger_plumbing_default();
+        let now = Instant::now();
+        let flooder = AgentId([0x91; 32]);
+        for i in 0..(STRANGER_PLUMBING_PER_SENDER_BURST as usize) {
+            assert!(
+                limiter.check_and_consume_at(flooder, now),
+                "plumbing burst frame {i} should pass"
+            );
+        }
+        assert!(
+            !limiter.check_and_consume_at(flooder, now),
+            "plumbing frame past per-sender burst must be dropped"
+        );
+
+        // Drain the remaining global plumbing burst across distinct strangers.
+        let remaining_global =
+            (STRANGER_PLUMBING_GLOBAL_BURST - STRANGER_PLUMBING_PER_SENDER_BURST) as usize;
+        for idx in 0..remaining_global {
+            let mut id = [0u8; 32];
+            id[..8].copy_from_slice(&(idx as u64 + 1).to_le_bytes());
+            assert!(
+                limiter.check_and_consume_at(AgentId(id), now),
+                "global plumbing frame {idx} within global burst should pass"
+            );
+        }
+        assert!(
+            !limiter.check_and_consume_at(AgentId([0xFE; 32]), now),
+            "distinct stranger past global plumbing burst must be dropped"
+        );
     }
 }
