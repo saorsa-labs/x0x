@@ -187,8 +187,8 @@ still emits withdrawn cards so stale public listings are superseded.
 
 | Method | Path | CLI | Description |
 |---|---|---|---|
-| POST | `/groups/:id/send` | `x0x group send` | Publish a signed message to a `SignedPublic` group |
-| GET | `/groups/:id/messages` | `x0x group messages` | Retrieve cached public-group messages |
+| POST | `/groups/:id/send` | `x0x group send` | Publish a signed message to a `SignedPublic` group (CLI also routes `MlsEncrypted` spaces via `POST /groups/:id/secure/send`) |
+| GET | `/groups/:id/messages` | `x0x group messages` | Retrieve cached public-group messages (CLI also reads `MlsEncrypted` space history via `GET /history`) |
 
 ## Named groups — policy, roles, ban, requests
 
