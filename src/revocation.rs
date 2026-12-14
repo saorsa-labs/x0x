@@ -53,6 +53,12 @@ pub(crate) const REVOCATIONS_FILE_MAGIC_V2: &[u8; 4] = b"X0R2";
 /// stores loadable by older daemons after a downgrade.
 pub(crate) const REVOCATIONS_FILE_MAGIC_V3: &[u8; 4] = b"X0R3";
 
+/// Magic marker prefixing the local #2535 `(agent, revoked_machine)`
+/// attribution links file (`revoked-machine-links.bin`). Kept separate from
+/// `revocations.bin` (`X0XR`) so older daemons can still decode v1/v2/v3
+/// stores after a downgrade.
+pub(crate) const REVOKED_MACHINE_LINKS_MAGIC: &[u8; 4] = b"X0RL";
+
 /// How long past the revoked grant's own expiry a share-grant revocation is
 /// kept before it may be garbage-collected. A grant is dead at `expiry`
 /// (evaluation never honours it after that); the slack covers clock skew
@@ -681,6 +687,11 @@ pub struct RevocationSet {
     /// Bundle-retired tombstones indexed by agent (#1659). Kept in step
     /// with `bundle_retired_epochs` keys.
     bundle_machines_by_agent: HashMap<AgentId, HashSet<MachineId>>,
+    /// Local `(agent, machine)` attribution links captured from the in-memory
+    /// binding cache when a machine revocation arrived (#2535). Only pairs
+    /// whose `machine` is in `revoked_machines` are kept/persisted, bounding
+    /// the table by the number of revoked machines.
+    revoked_machine_links_by_agent: HashMap<AgentId, HashSet<MachineId>>,
     /// Subjects of held self-revocations that this node has a
     /// relationship with (#1863): this node itself, a Known or Trusted
     /// contact, an agent or enrolled machine of this owner, or an active
@@ -1905,6 +1916,159 @@ impl RevocationSet {
                 })
     }
 
+    /// Record local `(agent, machine)` attribution links captured from the
+    /// in-memory binding cache when `machine` was revoked (#2535).
+    ///
+    /// Ignores any machine not currently in `self.revoked_machines`, keeping
+    /// the table bounded to revoked machines only. Returns `true` when at
+    /// least one new link was added.
+    pub(crate) fn note_revoked_machine_links(
+        &mut self,
+        machine: MachineId,
+        agents: impl IntoIterator<Item = AgentId>,
+    ) -> bool {
+        if !self.revoked_machines.contains(&machine) {
+            return false;
+        }
+        let mut changed = false;
+        for agent in agents {
+            changed |= self
+                .revoked_machine_links_by_agent
+                .entry(agent)
+                .or_default()
+                .insert(machine);
+        }
+        changed
+    }
+
+    /// Merge persisted `(agent, machine)` attribution links loaded from
+    /// `revoked-machine-links.bin` (#2535). When `revocations.bin` loaded
+    /// cleanly, only pairs whose machine is in `self.revoked_machines` are
+    /// admitted; when `revocations.bin` awaits resync, pairs are kept so they
+    /// activate as soon as the machine revocation resyncs.
+    pub(crate) fn merge_revoked_machine_links(
+        &mut self,
+        pairs: impl IntoIterator<Item = (AgentId, MachineId)>,
+    ) -> bool {
+        let allow_pending = self.revocation_resync_required();
+        let mut changed = false;
+        for (agent, machine) in pairs {
+            if allow_pending || self.revoked_machines.contains(&machine) {
+                changed |= self
+                    .revoked_machine_links_by_agent
+                    .entry(agent)
+                    .or_default()
+                    .insert(machine);
+            }
+        }
+        changed
+    }
+
+    /// Whether `agent` has any persisted local link to a currently revoked
+    /// machine (#2535).
+    #[must_use]
+    pub(crate) fn any_revoked_machine_link(&self, agent: &AgentId) -> bool {
+        self.revoked_machine_links_by_agent
+            .get(agent)
+            .is_some_and(|machines| {
+                machines
+                    .iter()
+                    .any(|machine| self.revoked_machines.contains(machine))
+            })
+    }
+
+    /// Whether any active `(agent, revoked_machine)` attribution link exists.
+    #[must_use]
+    pub(crate) fn revoked_machine_links_is_empty(&self) -> bool {
+        !self
+            .revoked_machine_links_by_agent
+            .values()
+            .any(|machines| {
+                machines
+                    .iter()
+                    .any(|machine| self.revoked_machines.contains(machine))
+            })
+    }
+
+    /// Number of active `(agent, revoked_machine)` attribution links.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn revoked_machine_links_len(&self) -> usize {
+        self.revoked_machine_links_by_agent
+            .values()
+            .map(|machines| {
+                machines
+                    .iter()
+                    .filter(|machine| self.revoked_machines.contains(machine))
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Encode active `(agent, revoked_machine)` links for
+    /// `revoked-machine-links.bin`: `X0RL` magic + fixint bincode of sorted
+    /// `([u8; 32], [u8; 32])` pairs (#2535).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Serialization`] on encode failure.
+    pub(crate) fn revoked_machine_links_to_bytes(&self) -> Result<Vec<u8>, IdentityError> {
+        use bincode::Options;
+
+        let mut pairs: Vec<([u8; 32], [u8; 32])> = self
+            .revoked_machine_links_by_agent
+            .iter()
+            .flat_map(|(agent, machines)| {
+                machines
+                    .iter()
+                    .filter(|machine| self.revoked_machines.contains(machine))
+                    .map(move |machine| (agent.0, machine.0))
+            })
+            .collect();
+        pairs.sort_unstable();
+        let body = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&pairs)
+            .map_err(|e| IdentityError::Serialization(e.to_string()))?;
+        let mut out = Vec::with_capacity(REVOKED_MACHINE_LINKS_MAGIC.len() + body.len());
+        out.extend_from_slice(REVOKED_MACHINE_LINKS_MAGIC);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Decode persisted `(agent, revoked_machine)` links from
+    /// `revoked-machine-links.bin` (#2535).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError::Serialization`] if the magic is missing or
+    /// the body is malformed. Empty input yields an empty list.
+    pub(crate) fn revoked_machine_links_from_bytes(
+        bytes: &[u8],
+    ) -> Result<Vec<(AgentId, MachineId)>, IdentityError> {
+        use bincode::Options;
+
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let body = bytes
+            .strip_prefix(REVOKED_MACHINE_LINKS_MAGIC)
+            .ok_or_else(|| {
+                IdentityError::Serialization(
+                    "revoked machine links file missing X0RL magic".to_string(),
+                )
+            })?;
+        let pairs: Vec<([u8; 32], [u8; 32])> = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+            .deserialize(body)
+            .map_err(|e| IdentityError::Serialization(e.to_string()))?;
+        Ok(pairs
+            .into_iter()
+            .map(|(agent, machine)| (AgentId(agent), MachineId(machine)))
+            .collect())
+    }
+
     /// Whether an `(agent, machine)` binding is retired (ADR-0043 check
     /// **B**): the grow-only union of bundle `retired_bindings` and ad-hoc
     /// v2 tombstones.
@@ -2225,6 +2389,10 @@ impl RevocationSet {
         for persisted in remaining {
             self.insert_verified(persisted);
         }
+        self.revoked_machine_links_by_agent.retain(|_, machines| {
+            machines.retain(|machine| self.revoked_machines.contains(machine));
+            !machines.is_empty()
+        });
         self.change_generation = self.change_generation.saturating_add(1);
         self.notify_change();
         taken

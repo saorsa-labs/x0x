@@ -295,6 +295,9 @@ use x0x_identity::storage::{AGENT_CERT_FILE, AGENT_KEY_FILE, MACHINE_KEY_FILE, U
 /// Revocation set file name.
 const REVOCATION_FILE: &str = "revocations.bin";
 
+/// Local `(agent, revoked_machine)` attribution links file (#2535).
+const REVOKED_MACHINE_LINKS_FILE: &str = "revoked-machine-links.bin";
+
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 async fn write_private_file(path: &Path, bytes: Vec<u8>) -> Result<()> {
@@ -1959,6 +1962,16 @@ pub(crate) fn revocation_path(identity_dir: Option<&Path>) -> Option<std::path::
     }
 }
 
+/// Path for the local `(agent, revoked_machine)` attribution links file (#2535).
+pub(crate) fn revoked_machine_links_path(
+    identity_dir: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    match identity_dir {
+        Some(dir) => Some(dir.join(REVOKED_MACHINE_LINKS_FILE)),
+        None => x0x_home_dir().map(|dir| dir.join(REVOKED_MACHINE_LINKS_FILE)),
+    }
+}
+
 /// Each store keeps its existing decoder and load acceptance rules.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum RevocationStore {
@@ -2534,10 +2547,73 @@ pub async fn load_revocation_set(identity_dir: Option<&Path>) -> RevocationSet {
     let Some(path) = revocation_path(identity_dir) else {
         return RevocationSet::new();
     };
-    match read_revocation_store(&path, RevocationStore::V1, false).await {
+    let mut set = match read_revocation_store(&path, RevocationStore::V1, false).await {
         Ok(Some(set)) => set,
         Ok(None) | Err(_) => RevocationSet::new(),
+    };
+    load_revoked_machine_links_into(&mut set, identity_dir).await;
+    set
+}
+
+async fn load_revoked_machine_links_into(set: &mut RevocationSet, identity_dir: Option<&Path>) {
+    let Some(path) = revoked_machine_links_path(identity_dir) else {
+        return;
+    };
+    match fs::read(&path).await {
+        Ok(bytes) => match RevocationSet::revoked_machine_links_from_bytes(&bytes) {
+            Ok(pairs) => {
+                set.merge_revoked_machine_links(pairs);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "revoked-machine-links store unreadable; ignoring local attribution links"
+                );
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "failed to read revoked-machine-links store; ignoring local attribution links"
+            );
+        }
     }
+}
+
+/// Persist the local `(agent, revoked_machine)` attribution links (#2535).
+///
+/// Leaves disk untouched when there are no active links (and no existing file
+/// to update), so non-contacts without a revoked machine cause zero storage
+/// growth.
+pub(crate) async fn save_revoked_machine_links(
+    revocation_set: &tokio::sync::RwLock<RevocationSet>,
+    identity_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(path) = revoked_machine_links_path(identity_dir) else {
+        return Ok(());
+    };
+    let guard = lock_revocation_path(&path).await;
+    let (empty, bytes) = {
+        let set = revocation_set.read().await;
+        (
+            set.revoked_machine_links_is_empty(),
+            set.revoked_machine_links_to_bytes()?,
+        )
+    };
+    if empty {
+        if fs::try_exists(&path).await.unwrap_or(false) {
+            write_private_bytes_durable_guarded(&path, bytes, Some(guard))
+                .await
+                .map_err(durable_write_identity_error)?;
+        }
+        return Ok(());
+    }
+    write_private_bytes_durable_guarded(&path, bytes, Some(guard))
+        .await
+        .map_err(durable_write_identity_error)
 }
 
 /// Persist the revocation set to disk.
@@ -2551,7 +2627,17 @@ pub async fn save_revocation_set(set: &RevocationSet, identity_dir: Option<&Path
         )));
     };
     let bytes = set.to_bytes()?;
-    write_private_bytes_durable(&path, bytes).await
+    write_private_bytes_durable(&path, bytes).await?;
+    if !set.revoked_machine_links_is_empty() {
+        if let Some(links_path) = revoked_machine_links_path(identity_dir) {
+            let guard = lock_revocation_path(&links_path).await;
+            let links_bytes = set.revoked_machine_links_to_bytes()?;
+            write_private_bytes_durable_guarded(&links_path, links_bytes, Some(guard))
+                .await
+                .map_err(durable_write_identity_error)?;
+        }
+    }
+    Ok(())
 }
 
 /// Persist pre-encoded revocation-set bytes to disk (issue #191).
@@ -4105,6 +4191,48 @@ mod tests {
                 .await
                 .expect("consent void, including the file fsync");
             assert_eq!(std::fs::read(&path).expect("read voided record").len(), 0);
+        }
+
+        #[tokio::test]
+        async fn issue2535_revoked_machine_links_roundtrip_and_corrupt_resilience() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let machine = MachineKeypair::generate().expect("machine");
+            let agent = crate::identity::AgentId([0x42; 32]);
+            let clean_machine = crate::identity::MachineId([0x43; 32]);
+            let record = crate::revocation::RevocationRecord::sign(
+                crate::revocation::RevokedSubject::Machine(machine.machine_id()),
+                machine.public_key(),
+                machine.secret_key(),
+                1_700_000_000,
+                None,
+            )
+            .expect("sign");
+
+            let mut set = RevocationSet::new();
+            set.verify_and_insert(record, None).expect("insert");
+            // Unrevoked machine is never accepted by note_revoked_machine_links.
+            assert!(!set.note_revoked_machine_links(clean_machine, [agent]));
+            assert!(set.note_revoked_machine_links(machine.machine_id(), [agent]));
+            save_revocation_set(&set, Some(dir.path()))
+                .await
+                .expect("save");
+
+            let reloaded = load_revocation_set(Some(dir.path())).await;
+            assert!(!reloaded.revocation_resync_required());
+            assert!(reloaded.any_revoked_machine_link(&agent));
+            assert_eq!(reloaded.revoked_machine_links_len(), 1);
+
+            // Corrupt links file does not close membership.
+            fs::write(
+                dir.path().join(REVOKED_MACHINE_LINKS_FILE),
+                b"corrupt-links",
+            )
+            .await
+            .expect("write corrupt");
+            let recovered = load_revocation_set(Some(dir.path())).await;
+            assert!(!recovered.revocation_resync_required());
+            assert!(!recovered.any_revoked_machine_link(&agent));
+            assert!(recovered.is_machine_revoked(&machine.machine_id()));
         }
     }
 }

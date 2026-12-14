@@ -1218,6 +1218,16 @@ impl AuthenticatedMachineBindingCache {
         agents.into_iter().collect()
     }
 
+    /// #2535: agents whose accepted-machine attribution set holds `machine_id`.
+    /// Called when a machine revocation arrives so those `(agent, machine)`
+    /// links can be persisted before a restart drops this in-memory cache.
+    pub(crate) fn agents_with_accepted_machine(&self, machine_id: &MachineId) -> Vec<AgentId> {
+        self.accepted_machines
+            .iter()
+            .filter_map(|(agent, machines)| machines.contains(machine_id).then_some(*agent))
+            .collect()
+    }
+
     /// Apply the installed probe to agents already in this cache.
     ///
     /// Records made before the probe was installed resolved as strangers.
@@ -5976,7 +5986,7 @@ impl PayloadOrigin {
 
 /// Why an unattested DM or ACK is dropped, or that it may continue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum UnattestedAttribution {
+pub(crate) enum UnattestedAttribution {
     /// No machine revocation is held for this sender. Overflow does not refuse.
     Allow,
     /// An attributed machine is revoked, and this sender's history still fits.
@@ -6006,7 +6016,7 @@ enum UnattestedAttribution {
 /// [`UnattestedAttribution::DroppedRevokedPair`]. A sender this receiver
 /// cannot link to a revoked machine, and who has no such dropped pair,
 /// stays [`UnattestedAttribution::Allow`].
-fn sender_unattested_attribution(
+pub(crate) fn sender_unattested_attribution(
     revoked: &RevocationSet,
     agent: &AgentId,
     retained: Option<MachineId>,
@@ -6023,7 +6033,8 @@ fn sender_unattested_attribution(
         || contact_machines
             .iter()
             .any(|machine| revoked.is_machine_revoked(machine))
-        || revoked.any_tombstone_machine_revoked(agent);
+        || revoked.any_tombstone_machine_revoked(agent)
+        || revoked.any_revoked_machine_link(agent);
     if !holds {
         return UnattestedAttribution::Allow;
     }
@@ -11041,6 +11052,101 @@ pub(crate) mod tests {
             sender_unattested_attribution(&revoked, &agent, None, machine_b, &[], &[], false),
             UnattestedAttribution::Allow,
             "after restart a machine known only from the previous cache is not attributed"
+        );
+    }
+
+    /// #2535: end-to-end DM inbox check for a non-contact `Dm` grant holder
+    /// observed on machines A and B, where A is revoked before restart and
+    /// `(agent, A)` is persisted in the revocation store. After restart (empty
+    /// binding cache, no contact entry), an unattested DM claiming clean machine
+    /// B is refused at the attribution gate (`incoming_dropped_revoked`) instead
+    /// of being delivered by the grant gate.
+    #[tokio::test]
+    async fn issue2535_non_contact_grant_holder_restart_refuses_unattested_clean_machine_dm() {
+        let sender = test_keypair();
+        let machine_a = MachineKeypair::generate().expect("machine A");
+        let machine_b = MachineKeypair::generate().expect("machine B");
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // Phase 1: pre-restart daemon observes sender on A and B, then A is revoked.
+        {
+            let mut live_bindings = AuthenticatedMachineBindingCache::default();
+            live_bindings.record(sender.agent_id(), machine_a.machine_id(), 1);
+            live_bindings.record(sender.agent_id(), machine_b.machine_id(), 2);
+
+            let revoke_a = crate::revocation::RevocationRecord::sign(
+                crate::revocation::RevokedSubject::Machine(machine_a.machine_id()),
+                machine_a.public_key(),
+                machine_a.secret_key(),
+                now_unix_ms() / 1000,
+                Some("compromised hardware".to_string()),
+            )
+            .expect("sign machine revocation");
+            let mut revoked = RevocationSet::new();
+            revoked
+                .verify_and_insert(revoke_a, None)
+                .expect("insert machine revocation");
+            let linked = live_bindings.agents_with_accepted_machine(&machine_a.machine_id());
+            assert!(revoked.note_revoked_machine_links(machine_a.machine_id(), linked));
+            crate::storage::save_revocation_set(&revoked, Some(dir.path()))
+                .await
+                .expect("persist revocation set and links");
+        }
+
+        // Phase 2: restarted inbox with empty binding cache and no contact for sender,
+        // but with a valid Dm share grant that would deliver if attribution allowed it.
+        let mut harness = make_inbox_harness(&sender, None, None).await;
+        harness
+            .pipeline
+            .contacts
+            .write()
+            .await
+            .remove(&sender.agent_id());
+        let reloaded = crate::storage::load_revocation_set(Some(dir.path())).await;
+        *harness.pipeline.revocation_set.write().await = reloaded;
+
+        let owner = crate::identity::UserKeypair::generate().expect("owner");
+        let now = (now_unix_ms() / 1000).max(2);
+        let store = Arc::new(crate::share_grant::ShareGrantStore::in_memory(
+            harness.recipient_agent_id,
+            Some(owner.user_id()),
+        ));
+        let grant = crate::share_grant::ShareGrant::sign(
+            &owner,
+            [0x73; 32],
+            crate::share_grant::Grantee::Agent(sender.agent_id()),
+            vec![harness.recipient_agent_id],
+            vec![crate::share_grant::ShareCap::Dm],
+            now.saturating_sub(1),
+            now.saturating_add(3_600),
+        )
+        .expect("sign Dm grant");
+        store.accept(grant, now).await.expect("store grant");
+        let owner_trust = crate::owner_trust::OwnerTrust::new(
+            Some(owner.user_id()),
+            Arc::clone(&harness.pipeline.authenticated_machine_bindings),
+        );
+        owner_trust.install_share_grant_store(store);
+        harness.pipeline.share_grant_gate = Some(crate::share_grant::ShareGrantDmGate::new(
+            owner_trust,
+            Arc::new(RwLock::new(std::collections::HashMap::new())),
+        ));
+
+        let unattested = payload_message(&harness, &sender, machine_b.machine_id(), 0x55);
+        harness
+            .pipeline
+            .handle_incoming(unattested, false, crate::dm::DmAckIngress::Subscription)
+            .await;
+        assert_no_delivery(&mut harness.receiver).await;
+        assert_eq!(
+            harness
+                .pipeline
+                .dm
+                .diagnostics_snapshot()
+                .stats
+                .incoming_dropped_revoked,
+            1,
+            "unattested DM claiming clean machine B must be refused on revoked-machine ground"
         );
     }
 
