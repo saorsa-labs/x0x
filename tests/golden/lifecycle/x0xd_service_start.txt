@@ -1,0 +1,9 @@
+Start the x0xd daemon
+
+Usage: x0xd service start [OPTIONS]
+
+Options:
+      --name <NAME>      Named instance
+      --config <CONFIG>  Path to config file
+      --foreground       Run in foreground (default: background)
+  -h, --help             Print help

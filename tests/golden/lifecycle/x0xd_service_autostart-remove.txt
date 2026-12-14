@@ -1,0 +1,6 @@
+Remove autostart configuration
+
+Usage: x0xd service autostart-remove
+
+Options:
+  -h, --help  Print help

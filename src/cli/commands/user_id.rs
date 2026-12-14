@@ -57,7 +57,32 @@ pub fn post_create_notice(
 /// Whether a daemon for this instance is listening now, so
 /// `user-id create` can say a restart is needed.
 pub fn daemon_running(instance: Option<&str>) -> bool {
-    super::daemon::daemon_listening(instance)
+    daemon_listening(instance)
+}
+
+/// Best-effort check that a daemon for this instance is
+/// listening on the address in its `api.port` file. A stale file from a
+/// crashed daemon fails the connect, so it does not count as running.
+fn daemon_listening(name: Option<&str>) -> bool {
+    let Ok(port_file) = port_file_path(name) else {
+        return false;
+    };
+    let Ok(addr) = std::fs::read_to_string(&port_file) else {
+        return false;
+    };
+    let Ok(addr) = addr.trim().parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
+}
+
+pub(crate) fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
+    let data_dir = dirs::data_dir().context("cannot determine data directory")?;
+    let dir_name = match name {
+        Some(instance) => format!("x0x-{instance}"),
+        None => "x0x".to_string(),
+    };
+    Ok(data_dir.join(dir_name).join("api.port"))
 }
 
 /// Inter-process lock around the `user.key` + `owner.json` two-file update

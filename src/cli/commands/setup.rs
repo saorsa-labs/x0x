@@ -16,8 +16,9 @@ use base64::Engine as _;
 use serde::Serialize;
 
 use crate::cli::commands::harness::{self, HookTarget};
-use crate::cli::commands::{daemon, user_id};
+use crate::cli::commands::{lifecycle, user_id};
 use crate::cli::{DaemonClient, OutputFormat};
+use crate::lifecycle::service as daemon;
 use x0x_api::harness::{harness_bin_name_matches, is_executable_file, ForeignWakeProfile};
 use x0x_client::rider::{load_local_state, load_rider_token, resolve_data_dir, RiderClient};
 use x0x_identity::profile::OwnerProfile;
@@ -278,7 +279,7 @@ impl DaemonControl for LocalDaemon {
         let respawns = old.instance_dir().and_then(daemon::respawns_after_exit);
         let uptime_before = uptime_secs(&old).await;
         let asked = Instant::now();
-        daemon::request_shutdown(&old)
+        lifecycle::request_shutdown(&old)
             .await
             .context("the daemon refused the shutdown request")?;
         wait_until_gone(&old, uptime_before, asked, &self.x0x).await?;

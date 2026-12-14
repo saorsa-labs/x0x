@@ -14,6 +14,7 @@
 //! x0xd --skip-update-check              # run daemon with self-update disabled
 //! x0xd --name alice                     # run a named instance (separate identity)
 //! x0xd --list                           # list running instances
+//! x0xd service --help                   # lifecycle commands (docs/x0xd-service-contract.md)
 //! ```
 
 use anyhow::{Context, Result};
@@ -140,6 +141,9 @@ fn resolve_instance_startup(
 fn main() -> anyhow::Result<()> {
     if let Some(result) = x0x::upgrade::verification_probe::run_if_requested(x0x::VERSION) {
         return result;
+    }
+    if let Some(code) = x0x::lifecycle::run_if_requested() {
+        std::process::exit(code);
     }
     #[cfg(unix)]
     launcher::candidate_boot(env!("CARGO_PKG_VERSION"))?;

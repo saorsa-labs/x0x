@@ -1,0 +1,14 @@
+Start, install, list and diagnose x0xd instances. `x0xd service --version` prints the contract probe line
+
+Usage: x0xd service <COMMAND>
+
+Commands:
+  start             Start the x0xd daemon
+  autostart         Configure daemon to start on boot (systemd/launchd)
+  autostart-repair  Migrate existing hand-written launchd jobs to the supervised upgrade contract (ADR-0061)
+  autostart-remove  Remove autostart configuration
+  instances         List running daemon instances
+  doctor            Pre-flight diagnostics
+
+Options:
+  -h, --help  Print help
