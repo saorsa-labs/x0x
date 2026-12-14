@@ -956,7 +956,6 @@ async fn spawn_and_wait_healthy(
         cmd.process_group(0);
     }
 
-    let spawned_at = Instant::now();
     let mut child = cmd.spawn().map_err(|source| SidecarError::SpawnFailed {
         path: config.executable.clone(),
         source,
@@ -1046,7 +1045,7 @@ async fn spawn_and_wait_healthy(
                     pid,
                     pgid,
                     base_url,
-                    spawned_at,
+                    spawned_at: Instant::now(),
                 });
             }
         }
@@ -2398,7 +2397,7 @@ server.serve_forever()
 
         let mut cfg = fast_test_config(fake_exe, models_dir, pidfile);
         cfg.max_restarts = 1;
-        cfg.stable_uptime_reset_period = Duration::from_millis(450);
+        cfg.stable_uptime_reset_period = Duration::from_secs(2);
         cfg.initial_restart_backoff = Duration::from_millis(30);
         cfg.max_restart_backoff = Duration::from_millis(500);
 
@@ -2411,11 +2410,11 @@ server.serve_forever()
         };
 
         for cycle in 0..3 {
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            tokio::time::sleep(Duration::from_millis(2400)).await;
             unsafe {
                 libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
             }
-            let next_pid = tokio::time::timeout(Duration::from_secs(5), async {
+            let next_pid = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
                     mode_rx.changed().await.unwrap();
                     if let SidecarMode::Managed {
@@ -2442,7 +2441,7 @@ server.serve_forever()
         unsafe {
             libc::kill(current_pid as libc::pid_t, libc::SIGKILL);
         }
-        let reason = tokio::time::timeout(Duration::from_secs(5), async {
+        let reason = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 mode_rx.changed().await.unwrap();
                 if let SidecarMode::Stopped {
