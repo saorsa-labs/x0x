@@ -5417,6 +5417,7 @@ mod tests {
         for version in [version_newer_than_current(), x0x::VERSION.to_string()] {
             lock_announce_tracker(&state).last_announce = None;
             let release = announce_fixture(&version, None);
+            let stamped = release.manifest.timestamp;
             let payload = release.gossip_payload.clone();
             let digest = release_manifest_payload_digest(&payload);
             let _feed = broadcast_feed_seam::install(Ok(Some(release)));
@@ -5448,9 +5449,13 @@ mod tests {
             );
             assert_eq!(body["version"], serde_json::json!(version));
 
-            // Bytes this node published by another path are refused too.
+            // Bytes this node published by another path are refused too. The
+            // manifest carries the wall-clock second, so the copy takes the
+            // first fixture's timestamp to be the same bytes.
             lock_announce_tracker(&state).last_announce = None;
-            let _feed = broadcast_feed_seam::install(Ok(Some(announce_fixture(&version, None))));
+            let again = announce_fixture(&version, Some(stamped));
+            assert_eq!(again.gossip_payload, payload);
+            let _feed = broadcast_feed_seam::install(Ok(Some(again)));
             let (_, body) = route_response_json(announce().await).await;
             assert_eq!(
                 body["result"],
