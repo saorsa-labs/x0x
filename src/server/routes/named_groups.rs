@@ -80980,6 +80980,7 @@ pub(in crate::server) mod tests {
             logical_id: None,
             deliver_until_ms: None,
             ack_timeout_ms: None,
+            queue_on_ack_timeout_ms: None,
         }
     }
 
