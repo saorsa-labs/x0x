@@ -31,7 +31,12 @@ x0x plugin install fae \
   --weights-dir /path/to/weights
 ```
 
-Unsigned or tampered artifacts, unsigned or tampered weight manifests, downgrades below the installed `plugin_version`, unverified `--model`/`--adapter` overrides, plaintext `http://` URLs, and non-HTTPS redirects are unconditionally rejected. No `--skip-verify` or runtime public-key override flag exists.
+Unsigned or tampered artifacts, unsigned or tampered weight manifests, downgrades below the installed `plugin_version` (including across `x0x plugin remove`), unverified `--model`/`--adapter` overrides, plaintext `http://` URLs, and non-HTTPS redirects are unconditionally rejected. No `--skip-verify` or runtime public-key override flag exists.
+
+### Verification Scope Boundary
+
+- **Verified by ML-DSA-65 + SHA-256 at install time:** the `x0x-Fae` plugin archive, `weights.manifest.json`, and every weight/adapter file declared in `weights.manifest.json` (either bundled in the archive or staged from `--weights-dir` into `~/.x0x/plugins/fae`).
+- **Base model handling:** when `manifest.model_id` references a remote Hugging Face repository (e.g. `Qwen/Qwen3-Omni-30B-A3B-Instruct`), `weights.manifest.json` may include a signed 40-character `model_revision` commit SHA (written into `fae.toml`) to pin the remote snapshot, while tensor-level SHA-256 verification of the base model itself applies only when the base model shards are declared in `weights.manifest.json` and staged locally. Full Python dependency hash-pinning (`uv.lock` / `--require-hashes`) is managed by the `x0x-Fae` release bundle.
 
 ## Voice Control Commands
 
@@ -42,6 +47,8 @@ x0x voice stop       # or: x0x fae stop
 ```
 
 ## Daemon Configuration (`config.toml`)
+
+`x0xd` validates `[plugins.fae]` (alias `[plugins.personal_helper]`) in `config.toml` as a reserved schema section for daemon-side plugin settings; runtime voice sidecar options are read from `~/.x0x/plugins/fae.toml`.
 
 ```toml
 [plugins.fae] # alias: [plugins.personal_helper]

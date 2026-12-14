@@ -787,9 +787,15 @@ pub async fn install_with_key(
     let lock_path = plugins_lock_path(x0x_home);
     let existing_lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
     let existing_version = existing_lock
-        .plugins
+        .min_versions
         .get(id)
-        .and_then(|r| r.plugin_version.as_deref());
+        .map(String::as_str)
+        .or_else(|| {
+            existing_lock
+                .plugins
+                .get(id)
+                .and_then(|r| r.plugin_version.as_deref())
+        });
 
     let staging = create_staging_dir(&plugins_root)?;
     let downloads_dir = staging.path().join("downloads");
@@ -946,6 +952,7 @@ pub async fn install_with_key(
     let cfg = FaePluginConfig {
         enabled: true,
         model: manifest.model_id.clone(),
+        model_revision: manifest.model_revision.clone(),
         adapter_path: verified_adapter_path,
         ..FaePluginConfig::default()
     };
@@ -1053,6 +1060,18 @@ pub async fn install_with_key(
         artifact_sha256: Some(artifact_sha256.clone()),
     };
     lock.plugins.insert(id.to_string(), record);
+    let update_floor = match lock.min_versions.get(id) {
+        Some(prev) => {
+            compare_semver(&manifest.plugin_version, prev)
+                .map_err(|e| anyhow::anyhow!("version comparison failed: {e}"))?
+                != std::cmp::Ordering::Less
+        }
+        None => true,
+    };
+    if update_floor {
+        lock.min_versions
+            .insert(id.to_string(), manifest.plugin_version.clone());
+    }
     if let Err(e) = write_plugins_lock(&lock_path, &lock) {
         let _ = fs::remove_dir_all(&install_dir);
         if had_existing {
@@ -1258,6 +1277,7 @@ mod tests {
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: None,
             artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
             files: vec![WeightFileEntry {
                 path: "weights/adapter.safetensors".to_string(),

@@ -133,10 +133,22 @@ pub async fn start(
 
     let mut args = vec!["--config".to_string(), cfg_path.display().to_string()];
     if let Some(t) = trigger {
+        let normalized = t.replace('-', "_");
+        if !matches!(
+            normalized.as_str(),
+            "push_to_talk" | "wake_word" | "always_listening"
+        ) {
+            anyhow::bail!(
+                "unsupported --trigger `{t}`; expected push-to-talk, wake-word, or always-listening"
+            );
+        }
         args.push("--trigger".to_string());
-        args.push(t.replace('-', "_"));
+        args.push(normalized);
     }
     if let Some(b) = backend {
+        if !matches!(b, "transformers" | "vllm" | "mlx" | "mock") {
+            anyhow::bail!("unsupported --backend `{b}`; expected transformers, vllm, mlx, or mock");
+        }
         args.push("--backend".to_string());
         args.push(b.to_string());
     }

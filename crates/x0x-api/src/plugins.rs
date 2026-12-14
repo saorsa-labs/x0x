@@ -82,6 +82,10 @@ pub struct FaePluginConfig {
     #[serde(default = "default_model")]
     pub model: String,
 
+    /// Optional pinned 40-character hex commit SHA for remote Hugging Face `model` snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
+
     /// Optional Thinker+AuT LoRA adapter path.
     #[serde(default)]
     pub adapter_path: Option<PathBuf>,
@@ -151,6 +155,7 @@ impl Default for FaePluginConfig {
             wake_word: default_wake_word(),
             backend: default_backend(),
             model: default_model(),
+            model_revision: None,
             adapter_path: None,
             quantized_model_path: None,
             socket_path: None,
@@ -393,6 +398,9 @@ pub struct PluginWeightManifest {
     pub plugin_version: String,
     /// Model identifier covered by these weights.
     pub model_id: String,
+    /// Optional pinned 40-character lowercase hex commit SHA for remote model repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_revision: Option<String>,
     /// Lowercase hex SHA-256 digest of the paired signed plugin archive.
     /// Required when the manifest is distributed alongside the archive; optional only when
     /// the manifest is embedded inside the signed archive itself.
@@ -417,6 +425,9 @@ impl PluginWeightManifest {
         validate_plugin_id(&self.plugin_id)?;
         parse_semver(&self.plugin_version)?;
         validate_nonempty_label("model_id", &self.model_id, 256)?;
+        if let Some(ref rev) = self.model_revision {
+            validate_git_commit_sha(rev)?;
+        }
         if let Some(ref artifact_sha256) = self.artifact_sha256 {
             validate_sha256_lower_hex(artifact_sha256)?;
         }
@@ -437,6 +448,28 @@ impl PluginWeightManifest {
     }
 }
 
+fn validate_git_commit_sha(sha: &str) -> Result<(), WeightManifestError> {
+    if sha.len() == 40 && sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        Ok(())
+    } else {
+        Err(WeightManifestError::InvalidField {
+            field: "model_revision",
+            reason: format!(
+                "invalid git commit SHA {sha:?}; expected 40 lowercase hexadecimal characters"
+            ),
+        })
+    }
+}
+
+/// One dot-separated pre-release identifier per SemVer 2.0.0 §9 and §11.4.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemverPreIdent {
+    /// Numeric identifier (no leading zeros unless `"0"`).
+    Numeric(u64),
+    /// Alphanumeric identifier containing at least one non-digit ASCII character.
+    Alpha(String),
+}
+
 /// Parsed semantic version (`MAJOR.MINOR.PATCH[-prerelease]`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedSemver {
@@ -446,11 +479,11 @@ pub struct ParsedSemver {
     pub minor: u64,
     /// Patch version number.
     pub patch: u64,
-    /// Optional pre-release tag (e.g. `rc.1`).
-    pub prerelease: Option<String>,
+    /// Optional dot-separated pre-release identifiers.
+    pub prerelease: Option<Vec<SemverPreIdent>>,
 }
 
-/// Parse a strict semantic version `MAJOR.MINOR.PATCH` with optional `-prerelease`.
+/// Parse a strict semantic version `MAJOR.MINOR.PATCH` with optional `-prerelease` per SemVer 2.0.0.
 ///
 /// # Errors
 /// Returns [`WeightManifestError::InvalidField`] if `version` is not valid semver.
@@ -468,14 +501,32 @@ pub fn parse_semver(version: &str) -> Result<ParsedSemver, WeightManifestError> 
     }
     let (core, prerelease) = match version.split_once('-') {
         Some((c, pre)) => {
-            if pre.is_empty()
-                || !pre
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-            {
-                return Err(invalid(format!("invalid prerelease in {version:?}")));
+            if pre.is_empty() {
+                return Err(invalid(format!("empty prerelease in {version:?}")));
             }
-            (c, Some(pre.to_string()))
+            let mut idents = Vec::new();
+            for part in pre.split('.') {
+                if part.is_empty() || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(invalid(format!(
+                        "invalid prerelease identifier {part:?} in {version:?}"
+                    )));
+                }
+                if part.bytes().all(|b| b.is_ascii_digit()) {
+                    if part.len() > 1 && part.starts_with('0') {
+                        return Err(invalid(format!(
+                            "leading zero in numeric prerelease identifier {part:?}"
+                        )));
+                    }
+                    let num = part.parse::<u64>().map_err(|e| {
+                        invalid(format!("invalid numeric prerelease {part:?}: {e}"))
+                    })?;
+                    idents.push(SemverPreIdent::Numeric(num));
+                } else {
+                    idents.push(SemverPreIdent::Alpha(part.to_string()));
+                }
+            }
+            (c, Some(idents))
         }
         None => (version, None),
     };
@@ -507,9 +558,12 @@ pub fn parse_semver(version: &str) -> Result<ParsedSemver, WeightManifestError> 
     })
 }
 
-/// Compare two semantic versions (`Ordering::Less` means `candidate < floor`).
+/// Compare two semantic versions per SemVer 2.0.0 §11 (`Ordering::Less` means `candidate < floor`).
 ///
-/// Pre-release versions sort before the corresponding final release (`1.0.0-rc.1 < 1.0.0`).
+/// Pre-release versions sort before the corresponding final release (`1.0.0-rc.1 < 1.0.0`),
+/// numeric pre-release identifiers compare numerically (`rc.2 < rc.10`), numeric identifiers
+/// sort before alphanumeric identifiers (`1 < alpha`), and shorter prefix lists sort first
+/// (`alpha < alpha.1`).
 ///
 /// # Errors
 /// Returns [`WeightManifestError`] if either version string is invalid.
@@ -527,7 +581,24 @@ pub fn compare_semver(
         (None, None) => std::cmp::Ordering::Equal,
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (Some(pa), Some(pb)) => pa.cmp(pb),
+        (Some(pa), Some(pb)) => {
+            for (ia, ib) in pa.iter().zip(pb.iter()) {
+                let ord = match (ia, ib) {
+                    (SemverPreIdent::Numeric(x), SemverPreIdent::Numeric(y)) => x.cmp(y),
+                    (SemverPreIdent::Numeric(_), SemverPreIdent::Alpha(_)) => {
+                        std::cmp::Ordering::Less
+                    }
+                    (SemverPreIdent::Alpha(_), SemverPreIdent::Numeric(_)) => {
+                        std::cmp::Ordering::Greater
+                    }
+                    (SemverPreIdent::Alpha(x), SemverPreIdent::Alpha(y)) => x.cmp(y),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return Ok(ord);
+                }
+            }
+            pa.len().cmp(&pb.len())
+        }
     })
 }
 
@@ -859,6 +930,10 @@ pub struct PluginsLock {
     /// Installed plugins keyed by canonical ID.
     #[serde(default)]
     pub plugins: BTreeMap<String, PluginInstallRecord>,
+    /// Persistent anti-rollback minimum version floor per canonical plugin ID
+    /// (retained even after `x0x plugin remove`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub min_versions: BTreeMap<String, String>,
 }
 
 /// Normalize a user-supplied plugin name or alias to its canonical ID.
@@ -967,6 +1042,9 @@ pub fn render_fae_toml(cfg: &FaePluginConfig, x0x_home: &Path) -> String {
             toml_basic_string(&pid.display().to_string())
         ),
     ];
+    if let Some(rev) = &cfg.model_revision {
+        lines.push(format!("model_revision = {}", toml_basic_string(rev)));
+    }
     if let Some(adapter) = &cfg.adapter_path {
         lines.push(format!(
             "adapter_path = {}",
@@ -1001,6 +1079,7 @@ pub fn read_plugins_lock(path: &Path) -> Result<PluginsLock, String> {
         return Ok(PluginsLock {
             version: 1,
             plugins: BTreeMap::new(),
+            min_versions: BTreeMap::new(),
         });
     }
     let raw =
@@ -1070,6 +1149,7 @@ mod tests {
         let mut lock = PluginsLock {
             version: 1,
             plugins: BTreeMap::new(),
+            min_versions: BTreeMap::new(),
         };
         lock.plugins.insert(
             "fae".to_string(),
@@ -1126,6 +1206,7 @@ mod tests {
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: None,
             artifact_sha256: Some(archive_hash.clone()),
             files,
         };
@@ -1244,8 +1325,30 @@ mod tests {
             compare_semver("1.0.0-rc.1", "1.0.0").unwrap(),
             std::cmp::Ordering::Less
         );
+        // SemVer 2.0.0 §11 pre-release ordering rules:
+        assert_eq!(
+            compare_semver("0.3.0-rc.2", "0.3.0-rc.10").unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver("0.3.0-rc.10", "0.3.0-rc.2").unwrap(),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_semver("1.0.0-alpha", "1.0.0-alpha.1").unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver("1.0.0-1", "1.0.0-alpha").unwrap(),
+            std::cmp::Ordering::Less
+        );
         assert!(parse_semver("not-semver").is_err());
         assert!(parse_semver("01.0.0").is_err());
+        assert!(parse_semver("1.0.0-").is_err());
+        assert!(parse_semver("1.0.0-rc..1").is_err());
+        assert!(parse_semver("1.0.0-rc.01").is_err());
+        // Alphanumeric pre-release identifier with leading digit is valid per SemVer §9.
+        assert!(parse_semver("1.0.0-01a").is_ok());
     }
 
     #[test]
@@ -1273,6 +1376,7 @@ mod tests {
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: None,
             artifact_sha256: Some(sha256_hex_bytes(b"archive")),
             files: vec![WeightFileEntry {
                 path: "weights/adapter.safetensors".to_string(),

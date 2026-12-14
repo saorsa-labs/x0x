@@ -15,7 +15,7 @@ use flate2::Compression;
 use saorsa_pqc::api::sig::ml_dsa_65;
 use tar::{Builder, EntryType, Header};
 use tempfile::TempDir;
-use x0x::cli::commands::plugin::{install_with_key, PluginInstallOpts};
+use x0x::cli::commands::plugin::{install_with_key, remove, PluginInstallOpts};
 use x0x::cli::OutputFormat;
 use x0x_api::plugins::{
     fae_dir, plugins_lock_path, read_plugins_lock, sha256_hex_bytes, verify_weight_manifest_files,
@@ -85,6 +85,7 @@ impl SignedBundleFixture {
             plugin_id: "fae".to_string(),
             plugin_version: version.to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            model_revision: Some("a".repeat(40)),
             artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
             files: vec![WeightFileEntry {
                 path: "weights/adapter_model.safetensors".to_string(),
@@ -347,6 +348,7 @@ async fn path_traversal_in_manifest_and_archive_rejected() {
         plugin_id: "fae".to_string(),
         plugin_version: "0.2.0".to_string(),
         model_id: DEFAULT_FAE_MODEL.to_string(),
+        model_revision: None,
         artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
         files: vec![WeightFileEntry {
             path: "../evil.bin".to_string(),
@@ -413,6 +415,7 @@ async fn path_traversal_in_manifest_and_archive_rejected() {
         plugin_id: "fae".to_string(),
         plugin_version: "0.2.0".to_string(),
         model_id: DEFAULT_FAE_MODEL.to_string(),
+        model_revision: None,
         artifact_sha256: Some(sha256_hex_bytes(&symlink_tar)),
         files: vec![WeightFileEntry {
             path: "weights/dummy.bin".to_string(),
@@ -529,6 +532,7 @@ async fn archive_embedded_signed_weight_manifest_verified_when_no_sibling_manife
         plugin_id: "fae".to_string(),
         plugin_version: "0.3.0".to_string(),
         model_id: DEFAULT_FAE_MODEL.to_string(),
+        model_revision: None,
         artifact_sha256: None,
         files: vec![WeightFileEntry {
             path: "weights/model.bin".to_string(),
@@ -608,6 +612,7 @@ async fn manifest_artifact_sha256_mismatch_and_missing_external_binding_rejected
         plugin_id: "fae".to_string(),
         plugin_version: "0.2.0".to_string(),
         model_id: DEFAULT_FAE_MODEL.to_string(),
+        model_revision: None,
         artifact_sha256: None,
         files: vec![WeightFileEntry {
             path: "weights/adapter_model.safetensors".to_string(),
@@ -640,26 +645,26 @@ async fn manifest_artifact_sha256_mismatch_and_missing_external_binding_rejected
 }
 
 #[tokio::test]
-async fn anti_rollback_rejects_downgrade_and_allows_upgrade() {
+async fn anti_rollback_rejects_downgrade_and_persists_across_remove() {
     let (pk, sk) = generate_keypair();
-    let v020 = SignedBundleFixture::create_with_version(&sk, "0.2.0");
-    let v019 = SignedBundleFixture::create_with_version(&sk, "0.1.9");
+    let v030_rc10 = SignedBundleFixture::create_with_version(&sk, "0.3.0-rc.10");
+    let v030_rc2 = SignedBundleFixture::create_with_version(&sk, "0.3.0-rc.2");
     let v030 = SignedBundleFixture::create_with_version(&sk, "0.3.0");
     let home = tempfile::tempdir().expect("home");
 
     install_with_key(
         home.path(),
-        &make_opts(&v020.archive_path, None, None, None, None),
+        &make_opts(&v030_rc10.archive_path, None, None, None, None),
         OutputFormat::Text,
         &pk,
     )
     .await
-    .expect("0.2.0 install succeeds");
+    .expect("0.3.0-rc.10 install succeeds");
 
-    // Downgrade to 0.1.9 must be rejected.
+    // Pre-release downgrade (0.3.0-rc.2 < 0.3.0-rc.10 per SemVer §11) must be rejected.
     let err = install_with_key(
         home.path(),
-        &make_opts(&v019.archive_path, None, None, None, None),
+        &make_opts(&v030_rc2.archive_path, None, None, None, None),
         OutputFormat::Text,
         &pk,
     )
@@ -670,9 +675,12 @@ async fn anti_rollback_rejects_downgrade_and_allows_upgrade() {
         "unexpected error: {err}"
     );
     let lock = read_plugins_lock(&plugins_lock_path(home.path())).unwrap();
-    assert_eq!(lock.plugins["fae"].plugin_version.as_deref(), Some("0.2.0"));
+    assert_eq!(
+        lock.plugins["fae"].plugin_version.as_deref(),
+        Some("0.3.0-rc.10")
+    );
 
-    // Upgrade to 0.3.0 succeeds.
+    // Upgrade to final 0.3.0 succeeds.
     install_with_key(
         home.path(),
         &make_opts(&v030.archive_path, None, None, None, None),
@@ -683,6 +691,23 @@ async fn anti_rollback_rejects_downgrade_and_allows_upgrade() {
     .expect("0.3.0 upgrade succeeds");
     let lock = read_plugins_lock(&plugins_lock_path(home.path())).unwrap();
     assert_eq!(lock.plugins["fae"].plugin_version.as_deref(), Some("0.3.0"));
+
+    // Removing the plugin must retain the `min_versions` floor so reinstalling rc.10 fails.
+    remove(home.path(), "fae", OutputFormat::Text)
+        .await
+        .expect("remove succeeds");
+    let err = install_with_key(
+        home.path(),
+        &make_opts(&v030_rc10.archive_path, None, None, None, None),
+        OutputFormat::Text,
+        &pk,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("downgrade"),
+        "downgrade after remove must still be rejected: {err}"
+    );
 }
 
 #[tokio::test]
@@ -739,6 +764,7 @@ async fn model_pinning_and_adapter_verification_enforced() {
     );
     let fae_toml = fs::read_to_string(x0x_api::plugins::fae_config_path(home.path())).unwrap();
     assert!(fae_toml.contains(&expected_adapter.display().to_string()));
+    assert!(fae_toml.contains(&format!("model_revision = \"{}\"", "a".repeat(40))));
 }
 
 #[tokio::test]
@@ -754,6 +780,7 @@ async fn external_weights_dir_staged_into_install_dir_and_isolated_from_later_mu
         plugin_id: "fae".to_string(),
         plugin_version: "0.2.0".to_string(),
         model_id: DEFAULT_FAE_MODEL.to_string(),
+        model_revision: None,
         artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
         files: vec![WeightFileEntry {
             path: "weights/shard-0001.safetensors".to_string(),

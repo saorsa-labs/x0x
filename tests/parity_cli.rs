@@ -537,6 +537,7 @@ fn plugin_and_voice_subcommands_operate_hermetically_offline() {
     let mut lock = x0x_api::plugins::PluginsLock {
         version: 1,
         plugins: std::collections::BTreeMap::new(),
+        min_versions: std::collections::BTreeMap::new(),
     };
     lock.plugins.insert(
         "fae".to_string(),
