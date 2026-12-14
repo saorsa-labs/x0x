@@ -114,7 +114,7 @@
       "language": "Rust",
       "package": "x0x",
       "registry": "github",
-      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.62.1 x0x",
+      "install": "cargo add --git https://github.com/saorsa-labs/x0x --tag v0.64.0 x0x",
       "documentation": "https://github.com/saorsa-labs/x0x/blob/main/docs/sdk-quickstart.md"
     }
   ],
