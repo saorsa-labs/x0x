@@ -1929,6 +1929,47 @@ mod tests {
     }
 
     #[test]
+    fn health_verdict_stays_ok_after_same_version_handoff_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME);
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "from_version": "0.48.0",
+            "to_version": env!("CARGO_PKG_VERSION"),
+            "target_path": dir.path().join("x0xd"),
+            "backup_path": dir.path().join("x0xd.backup"),
+            "argv": ["x0xd"],
+            "cwd": dir.path(),
+            "env": {},
+            "old_pid": 123,
+            "api_addr": "127.0.0.1:12700",
+            "started_at": 1,
+            "mode": "SupervisedExit"
+        }))
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(path.exists());
+
+        crate::upgrade::restart::cleanup_stale_same_version_handoff(
+            dir.path(),
+            env!("CARGO_PKG_VERSION"),
+        );
+        assert!(!path.exists());
+
+        let snapshot = initial_health_snapshot(dir.path()).verdict_sample();
+        assert!(!snapshot.upgrade_handoff_pending);
+        assert!(snapshot.upgrade_record_diagnostic.is_none());
+        assert!(snapshot.upgrade_journal.is_none());
+
+        let mut inputs = sample();
+        inputs.upgrade_handoff_pending = snapshot.upgrade_handoff_pending;
+        inputs.upgrade_record_diagnostic = snapshot.upgrade_record_diagnostic;
+        inputs.upgrade_journal = snapshot.upgrade_journal;
+        let verdict = classify(&inputs);
+        assert_eq!(verdict.inputs.upgrade.state, "ok");
+        assert_ok(&verdict);
+    }
+
+    #[test]
     fn corrupt_handoff_file_stays_restart_pending() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join(crate::upgrade::restart::HANDOFF_FILE_NAME);

@@ -479,6 +479,11 @@ async fn run_daemon() -> anyhow::Result<()> {
         return x0x::server::run_update_check_and_report(&config, skip_update_check).await;
     }
 
+    x0x::upgrade::restart::cleanup_stale_same_version_handoff(
+        &config.data_dir,
+        env!("CARGO_PKG_VERSION"),
+    );
+
     // Phase 2 (Issue #110): start the server via the library handle. The daemon
     // opts in to configured self-update unless this invocation supplied the
     // process-scoped skip flag, and owns Ctrl-C itself — the library must not

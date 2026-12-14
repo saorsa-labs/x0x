@@ -3614,6 +3614,40 @@ impl UpgradeHandoff {
     }
 }
 
+/// Remove a stale same-version legacy `upgrade-handoff.json` on startup.
+///
+/// Only legacy handoffs accepted by [`UpgradeHandoff::read`] whose
+/// `to_version` equals `running_version` are removed. Version-mismatched
+/// legacy handoffs, M2 handoffs, and corrupt or unknown files are left
+/// untouched. Removal is best-effort and never blocks startup.
+pub fn cleanup_stale_same_version_handoff(data_dir: &Path, running_version: &str) {
+    let path = data_dir.join(HANDOFF_FILE_NAME);
+    let Ok(handoff) = UpgradeHandoff::read(&path) else {
+        return;
+    };
+    if handoff.to_version != running_version {
+        return;
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            info!(
+                path = %path.display(),
+                version = running_version,
+                "Removed stale same-version legacy upgrade handoff file"
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            warn!(
+                path = %path.display(),
+                version = running_version,
+                error = %error,
+                "Failed to remove stale same-version legacy upgrade handoff file"
+            );
+        }
+    }
+}
+
 /// Build the respawn argv: skip the recorded `argv[0]` and append
 /// `--skip-update-check` only when it is not already present, so a daemon
 /// started with the flag does not grow a second copy on every restart.
@@ -8872,5 +8906,229 @@ mod refusal_diagnostics_tests {
         assert_eq!(record.env["TOKEN"], "environment-secret");
         assert_eq!(serde_json::to_value(record).unwrap(), value);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod stale_handoff_cleanup_tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tracing::Level;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    #[derive(Clone, Default)]
+    struct EventRecorder {
+        events: Arc<Mutex<Vec<(Level, String)>>>,
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventRecorder {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct MessageVisitor(String);
+            impl tracing::field::Visit for MessageVisitor {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    if field.name() == "message" {
+                        self.0 = format!("{value:?}");
+                    }
+                }
+            }
+            let mut visitor = MessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+    }
+
+    fn legacy_handoff_fixture(to_version: &str) -> UpgradeHandoff {
+        UpgradeHandoff {
+            from_version: "0.48.0".to_string(),
+            to_version: to_version.to_string(),
+            target_path: PathBuf::from("/owned/bin/x0xd"),
+            backup_path: PathBuf::from("/owned/bin/x0xd.backup"),
+            argv: vec!["x0xd".to_string()],
+            cwd: "/owned".to_string(),
+            env: BTreeMap::new(),
+            old_pid: 23,
+            api_addr: SocketAddr::from(([127, 0, 0, 1], 12700)),
+            started_at: 1,
+            mode: RestartMode::SupervisedExit,
+            launchd_verified: None,
+            systemd_verified: None,
+        }
+    }
+
+    #[test]
+    fn cleanup_removes_same_version_written_legacy_handoff_and_logs_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HANDOFF_FILE_NAME);
+        let handoff = legacy_handoff_fixture(env!("CARGO_PKG_VERSION"));
+        handoff.write(&path).unwrap();
+        assert!(path.exists());
+
+        let recorder = EventRecorder::default();
+        let subscriber = tracing_subscriber::registry().with(recorder.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+        });
+
+        assert!(!path.exists());
+        let events = recorder.events.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, msg)| {
+                *level == Level::INFO
+                    && msg.contains("Removed stale same-version legacy upgrade handoff")
+            }),
+            "expected info log on removal, got: {events:?}"
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_same_version_unversioned_legacy_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HANDOFF_FILE_NAME);
+        let handoff = legacy_handoff_fixture(env!("CARGO_PKG_VERSION"));
+        std::fs::write(&path, serde_json::to_vec(&handoff).unwrap()).unwrap();
+
+        cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cleanup_preserves_older_and_newer_legacy_handoffs() {
+        for other_version in ["0.0.1", "99.99.99"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(HANDOFF_FILE_NAME);
+            let handoff = legacy_handoff_fixture(other_version);
+            handoff.write(&path).unwrap();
+            let before = std::fs::read(&path).unwrap();
+
+            cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+
+            assert!(path.exists(), "handoff for {other_version} must remain");
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn cleanup_preserves_m2_handoff_record_even_with_matching_to_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HANDOFF_FILE_NAME);
+        let bytes = serde_json::to_vec(&json!({
+            "schema_version": super::super::journal::SCHEMA_VERSION,
+            "record_kind": "handoff",
+            "transaction_id": "tx-1",
+            "generation": 1,
+            "instance_id": "default",
+            "from_version": "0.48.0",
+            "to_version": env!("CARGO_PKG_VERSION"),
+            "target_path": "/owned/bin/x0xd",
+            "backup_path": "/owned/bin/x0xd.backup",
+            "argv": ["x0xd"],
+            "cwd": "/owned",
+            "env": {},
+            "old_pid": 23,
+            "api_addr": "127.0.0.1:12700",
+            "started_at": 1,
+            "mode": "TransactionalHandoff"
+        }))
+        .unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+
+        cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn cleanup_preserves_corrupt_and_unknown_handoff_files() {
+        let cases: Vec<Vec<u8>> = vec![
+            b"{ not valid json".to_vec(),
+            b"[]".to_vec(),
+            serde_json::to_vec(&json!({
+                "schema_version": 99,
+                "record_kind": "legacy_handoff",
+                "from_version": "0.48.0",
+                "to_version": env!("CARGO_PKG_VERSION"),
+                "target_path": "/owned/bin/x0xd",
+                "backup_path": "/owned/bin/x0xd.backup",
+                "argv": ["x0xd"],
+                "cwd": "/owned",
+                "env": {},
+                "old_pid": 23,
+                "api_addr": "127.0.0.1:12700",
+                "started_at": 1,
+                "mode": "SupervisedExit"
+            }))
+            .unwrap(),
+            serde_json::to_vec(&json!({
+                "schema_version": super::super::journal::SCHEMA_VERSION,
+                "record_kind": "unknown_kind",
+                "to_version": env!("CARGO_PKG_VERSION")
+            }))
+            .unwrap(),
+        ];
+
+        for raw in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(HANDOFF_FILE_NAME);
+            std::fs::write(&path, &raw).unwrap();
+
+            cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+
+            assert!(path.exists());
+            assert_eq!(std::fs::read(&path).unwrap(), raw);
+        }
+
+        let missing_dir = tempfile::tempdir().unwrap();
+        cleanup_stale_same_version_handoff(
+            &missing_dir.path().join("nonexistent"),
+            env!("CARGO_PKG_VERSION"),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_warns_and_does_not_fail_when_removal_errors() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(HANDOFF_FILE_NAME);
+        let handoff = legacy_handoff_fixture(env!("CARGO_PKG_VERSION"));
+        handoff.write(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let recorder = EventRecorder::default();
+        let subscriber = tracing_subscriber::registry().with(recorder.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            cleanup_stale_same_version_handoff(dir.path(), env!("CARGO_PKG_VERSION"));
+        });
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(path.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let events = recorder.events.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, msg)| {
+                *level == Level::WARN
+                    && msg.contains("Failed to remove stale same-version legacy upgrade handoff")
+            }),
+            "expected warn log on failed removal, got: {events:?}"
+        );
     }
 }
