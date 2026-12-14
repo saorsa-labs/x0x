@@ -13752,6 +13752,7 @@ impl Agent {
         let started = std::time::Instant::now();
         let retries = config.max_retries;
         let strict = config.require_durable_app_ack;
+        let logical_request_id = config.logical_request_id;
         let deadline = tokio::time::Instant::now()
             + dm_evidence::ordinary_send_budget(&config, cold_wait.map(|ColdWait(wait)| wait));
         // The body records both failure counters before it awaits relay
@@ -13786,6 +13787,7 @@ impl Agent {
                             *to,
                             direct::DurableSendOutcome::from_dm_error(err),
                             stages,
+                            logical_request_id,
                         );
                     }
                 }
@@ -13814,6 +13816,7 @@ impl Agent {
                             *to,
                             direct::DurableSendOutcome::Timeout(dm::TimeoutReason::Deadline),
                             s,
+                            logical_request_id,
                         );
                     }
                     Some(s)
@@ -14419,12 +14422,21 @@ impl Agent {
         }
 
         if config.require_durable_app_ack {
-            let outcome = match &result {
-                Ok(_) => direct::DurableSendOutcome::Ok,
-                Err(err) => direct::DurableSendOutcome::from_dm_error(err),
+            let (outcome, request_id) = match &result {
+                Ok((receipt, _)) => {
+                    if matches!(receipt.path, dm::DmPath::GossipInbox) {
+                        self.direct_messaging
+                            .record_gossip_ack_wait(*to, stages.ack_wait_ms);
+                    }
+                    (direct::DurableSendOutcome::Ok, Some(receipt.request_id))
+                }
+                Err(err) => (
+                    direct::DurableSendOutcome::from_dm_error(err),
+                    config.logical_request_id,
+                ),
             };
             self.direct_messaging
-                .record_durable_send(*to, outcome, stages);
+                .record_durable_send(*to, outcome, stages, request_id);
             durable_recorded.store(true, std::sync::atomic::Ordering::Release);
         }
 
