@@ -940,6 +940,9 @@ mod tests {
             "upload_cap_fault is always present, null when clear"
         );
         assert_eq!(json["upload_cap"]["enabled"], false);
+        assert!(json["upload_cap"]["site_peer_count"].is_u64());
+        assert!(json["upload_cap"]["site_min_peers"].is_u64());
+        assert!(json["upload_cap"]["site_effective_peers"].is_u64());
         assert!(json["upload_cap"]["sent_bytes"]["never_wait"].is_u64());
         let bandwidth = &json["bandwidth"];
         for group in ["sent_bytes", "received_bytes"] {

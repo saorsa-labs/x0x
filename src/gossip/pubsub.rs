@@ -82,6 +82,41 @@ fn effective_byte_policy(accepted: Option<LeafEgressConfig>) -> LeafBytePolicy {
     }
 }
 
+const UNBOUNDED_EAGER_DEGREE_ESTIMATE: usize = 12;
+
+fn clamp_shed_normal_egress_to_cap(
+    mut config: LeafEgressConfig,
+    effective_cap_bps: Option<u64>,
+) -> LeafEgressConfig {
+    let Some(cap_bps) = effective_cap_bps.filter(|&bps| bps > 0) else {
+        return config;
+    };
+    if config.policy != BytePolicy::ShedNormal || config.hard_bytes_per_second == 0 {
+        return config;
+    }
+    if config.hard_bytes_per_second > cap_bps {
+        config.hard_bytes_per_second = cap_bps;
+        config.soft_bytes_per_second = config.soft_bytes_per_second.min(cap_bps);
+    }
+    config
+}
+
+pub(crate) fn estimate_local_publish_wire_bytes(
+    encoded_len: usize,
+    connected_peers: usize,
+    eager_ceiling: usize,
+) -> u64 {
+    let ceiling = if eager_ceiling == 0 {
+        UNBOUNDED_EAGER_DEGREE_ESTIMATE
+    } else {
+        eager_ceiling
+    };
+    let fanout = connected_peers.min(ceiling).max(1);
+    u64::try_from(encoded_len)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(fanout).unwrap_or(u64::MAX))
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PromotedEgressPlan {
     config: LeafEgressConfig,
@@ -2247,7 +2282,9 @@ impl PubSubManager {
 
         let mut cfg = self.egress_config.clone();
         cfg.participation = mode;
-        let requested = leaf_egress_config(&cfg);
+        let requested = leaf_egress_config(&cfg).map(|base| {
+            clamp_shed_normal_egress_to_cap(base, self.network.upload_cap().site_egress_clamp_bps())
+        });
         if let Err(err) = self.install_runtime_leaf_egress(requested, false, "participation") {
             tracing::warn!(?mode, reason = %err, "participation transition kept prior leaf egress budget");
         }
@@ -2344,8 +2381,12 @@ impl PubSubManager {
                     return false;
                 }
                 let plan = auto_promoted_egress_plan(&self.egress_config);
+                let clamped_config = clamp_shed_normal_egress_to_cap(
+                    plan.config,
+                    self.network.upload_cap().site_egress_clamp_bps(),
+                );
                 if let Err(reason) = self.install_runtime_leaf_egress(
-                    Some(plan.config),
+                    Some(clamped_config),
                     plan.auto_promoted_budget,
                     "auto-promotion",
                 ) {
@@ -2374,7 +2415,12 @@ impl PubSubManager {
                 {
                     let mut cfg = self.egress_config.clone();
                     cfg.participation = self.participation();
-                    let baseline = leaf_egress_config(&cfg);
+                    let baseline = leaf_egress_config(&cfg).map(|base| {
+                        clamp_shed_normal_egress_to_cap(
+                            base,
+                            self.network.upload_cap().site_egress_clamp_bps(),
+                        )
+                    });
                     let _ = self.install_runtime_leaf_egress(
                         baseline,
                         false,
@@ -2400,7 +2446,12 @@ impl PubSubManager {
                 }
                 let mut cfg = self.egress_config.clone();
                 cfg.participation = self.participation();
-                let baseline = leaf_egress_config(&cfg);
+                let baseline = leaf_egress_config(&cfg).map(|base| {
+                    clamp_shed_normal_egress_to_cap(
+                        base,
+                        self.network.upload_cap().site_egress_clamp_bps(),
+                    )
+                });
                 let _ = self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
                 self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason("default_leaf");
@@ -2413,6 +2464,47 @@ impl PubSubManager {
                 }
                 true
             }
+        }
+    }
+
+    /// Clamp an already-active `ShedNormal` Leaf egress hard limit to
+    /// `effective_cap_bps` without ever switching an `ObserveOnly` node to
+    /// `ShedNormal`.
+    pub fn sync_leaf_egress_to_upload_cap(&self, effective_cap_bps: Option<u64>) {
+        if self.participation() != ParticipationMode::Leaf {
+            return;
+        }
+        let promoted = self.auto_promoted.load(Ordering::Relaxed);
+        let (desired, auto_promoted_budget) = if promoted {
+            let plan = auto_promoted_egress_plan(&self.egress_config);
+            (
+                Some(clamp_shed_normal_egress_to_cap(
+                    plan.config,
+                    effective_cap_bps,
+                )),
+                plan.auto_promoted_budget,
+            )
+        } else {
+            if self.egress_config.byte_policy != LeafBytePolicy::ShedNormal {
+                return;
+            }
+            let mut cfg = self.egress_config.clone();
+            cfg.participation = ParticipationMode::Leaf;
+            let Some(base) = leaf_egress_config(&cfg) else {
+                return;
+            };
+            (
+                Some(clamp_shed_normal_egress_to_cap(base, effective_cap_bps)),
+                false,
+            )
+        };
+        if let Err(err) =
+            self.install_runtime_leaf_egress(desired, auto_promoted_budget, "site-budget-clamp")
+        {
+            tracing::warn!(
+                reason = %err,
+                "site-budget leaf egress clamp kept prior leaf egress budget"
+            );
         }
     }
 
@@ -3841,14 +3933,38 @@ impl PubSubManager {
             .ok_or_else(|| NetworkError::SerializationError("Missing V3 envelope".to_string()))
     }
 
+    async fn estimated_local_publish_wire_bytes(&self, encoded_len: usize) -> u64 {
+        let eager_ceiling = if self.participation().forwards_passthrough() {
+            FULL_EAGER_DEGREE_CEILING
+        } else {
+            self.egress_config.leaf_max_eager_degree
+        };
+        let connected_peers = self.transport.connected_peer_ids().await.len();
+        estimate_local_publish_wire_bytes(encoded_len, connected_peers, eager_ceiling)
+    }
+
     pub(crate) async fn pace_upload(
         &self,
         upload_class: crate::network::upload_cap::UploadClass,
         estimated_bytes: u64,
     ) {
+        if !self.network.upload_cap().is_enabled()
+            || matches!(
+                upload_class,
+                crate::network::upload_cap::UploadClass::NeverWait
+                    | crate::network::upload_cap::UploadClass::ForwardedGossip
+            )
+        {
+            return;
+        }
+        let scaled_bytes = self
+            .estimated_local_publish_wire_bytes(
+                usize::try_from(estimated_bytes).unwrap_or(usize::MAX),
+            )
+            .await;
         self.network
             .upload_cap()
-            .pace_local_publish(upload_class, estimated_bytes)
+            .pace_local_publish(upload_class, scaled_bytes)
             .await;
     }
 
@@ -3971,13 +4087,18 @@ impl PubSubManager {
         self.network
             .upload_cap()
             .record_local_publish_class(payload_hash, publish_class);
-        if !already_paced {
+        if !already_paced
+            && self.network.upload_cap().is_enabled()
+            && !matches!(
+                publish_class,
+                crate::network::upload_cap::UploadClass::NeverWait
+                    | crate::network::upload_cap::UploadClass::ForwardedGossip
+            )
+        {
+            let estimated_bytes = self.estimated_local_publish_wire_bytes(encoded.len()).await;
             self.network
                 .upload_cap()
-                .pace_local_publish(
-                    publish_class,
-                    u64::try_from(encoded.len()).unwrap_or(u64::MAX),
-                )
+                .pace_local_publish(publish_class, estimated_bytes)
                 .await;
         }
         if !self.participation().forwards_passthrough() {
@@ -14619,6 +14740,139 @@ mod auto_promote_tests {
     }
 
     #[tokio::test]
+    async fn sync_leaf_egress_never_switches_observe_only_to_shed_normal() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(2.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        let default_cfg = GossipConfig::default();
+        manager
+            .configure_egress(&default_cfg)
+            .await
+            .expect("configure default leaf");
+
+        manager.sync_leaf_egress_to_upload_cap(Some(125_000));
+        assert_eq!(manager.effective_byte_policy(), LeafBytePolicy::ObserveOnly);
+        let active = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("active egress");
+        assert_eq!(active.policy, BytePolicy::ObserveOnly);
+        assert_eq!(
+            active.hard_bytes_per_second,
+            default_cfg.leaf_egress_hard_bytes_per_sec
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_leaf_egress_clamps_explicit_shed_normal_and_restores() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(2.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig {
+                byte_policy: LeafBytePolicy::ShedNormal,
+                leaf_egress_soft_bytes_per_sec: 150_000,
+                leaf_egress_hard_bytes_per_sec: 262_144,
+                ..GossipConfig::default()
+            })
+            .await
+            .expect("configure shed_normal leaf");
+
+        manager.sync_leaf_egress_to_upload_cap(Some(125_000));
+        let clamped = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("clamped egress");
+        assert_eq!(clamped.policy, BytePolicy::ShedNormal);
+        assert_eq!(clamped.hard_bytes_per_second, 125_000);
+        assert_eq!(clamped.soft_bytes_per_second, 125_000);
+
+        manager.sync_leaf_egress_to_upload_cap(Some(250_000));
+        let raised = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("raised egress");
+        assert_eq!(raised.hard_bytes_per_second, 250_000);
+        assert_eq!(raised.soft_bytes_per_second, 150_000);
+
+        manager.sync_leaf_egress_to_upload_cap(None);
+        let restored = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("restored egress");
+        assert_eq!(restored.hard_bytes_per_second, 262_144);
+        assert_eq!(restored.soft_bytes_per_second, 150_000);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_clamps_promoted_shed_normal_when_site_budget_explicit() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig::default())
+            .await
+            .expect("configure observe_only leaf");
+
+        manager.network.upload_cap().apply_site_budget(
+            crate::network::upload_cap::SiteBudgetUpdate {
+                effective_mbps: Some(1.0),
+                site_max_upload_mbps: Some(2.0),
+                site_max_explicit: true,
+                site_peer_count: 2,
+                site_min_peers: 2,
+                site_effective_peers: 2,
+                site_cap_active: true,
+            },
+        );
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("promoted egress");
+        assert_eq!(promoted.policy, BytePolicy::ShedNormal);
+        assert_eq!(promoted.hard_bytes_per_second, 125_000);
+        assert_eq!(promoted.soft_bytes_per_second, 125_000);
+
+        manager.sync_leaf_egress_to_upload_cap(Some(83_333));
+        let reclamped = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("reclamped egress");
+        assert_eq!(reclamped.hard_bytes_per_second, 83_333);
+        assert_eq!(reclamped.soft_bytes_per_second, 83_333);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Demote, true, None, None)
+                .await
+        );
+        let demoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("demoted egress");
+        assert_eq!(demoted.policy, BytePolicy::ObserveOnly);
+    }
+
+    #[tokio::test]
     async fn topic_subscription_query_by_id() {
         let manager = PubSubManager::new(test_node().await, test_support::signing_context())
             .expect("manager");
@@ -15188,5 +15442,17 @@ mod publish_with_target_tests {
             .expect("sub B open");
         assert_eq!(delivered.payload, statement);
         assert!(delivered.verified);
+    }
+
+    #[test]
+    fn estimate_local_publish_wire_bytes_scales_by_clamped_fanout() {
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 0, 2), 1024);
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 1, 2), 1024);
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 5, 2), 2048);
+        assert_eq!(
+            estimate_local_publish_wire_bytes(1024, 5, FULL_EAGER_DEGREE_CEILING),
+            3072
+        );
+        assert_eq!(estimate_local_publish_wire_bytes(1024, 20, 0), 12 * 1024);
     }
 }

@@ -881,11 +881,15 @@ async fn serve_with_options_inner(
         participation.mode,
     );
     let site_max_upload_mbps = config.network.resolved_site_max_upload_mbps();
+    let site_max_upload_explicit = config.network.site_max_upload_mbps.is_some();
+    let site_min_peers = config.network.resolved_site_min_peers();
     let site_observed_ip = config.network.resolved_site_observed_ip();
     tracing::info!(
         max_upload_mbps = ?max_upload_mbps,
         explicit = config.network.max_upload_mbps.is_some(),
         site_max_upload_mbps = ?site_max_upload_mbps,
+        site_max_explicit = site_max_upload_explicit,
+        site_min_peers,
         site_observed_ip = ?site_observed_ip,
         "resolved upload cap"
     );
@@ -2707,6 +2711,8 @@ async fn serve_with_options_inner(
         let explicit_upload_mbps = config.network.max_upload_mbps;
         let explicit_relay_service = config.relay_service_enabled;
         let resolved_site_max = site_max_upload_mbps;
+        let site_max_explicit = site_max_upload_explicit;
+        let resolved_site_min_peers = site_min_peers;
         let resolved_site_observed_ip = site_observed_ip;
         let leases_dir = site_leases_dir.clone();
         let loopback_env = std::env::var("X0X_TEST_AUTO_PROMOTE_LOOPBACK").ok();
@@ -2809,18 +2815,26 @@ async fn serve_with_options_inner(
                         self_observed_addrs: observed_addrs,
                     },
                 );
+                let effective_site_peers = census.site_peer_count.max(resolved_site_min_peers);
                 let plan = x0x::network::site_budget::resolve_site_effective_mbps(
                     explicit_upload_mbps,
                     participation_mode,
                     resolved_site_max,
-                    census.site_peer_count,
+                    site_max_explicit,
+                    effective_site_peers,
                 );
                 network.upload_cap().apply_site_budget(
-                    plan.effective_mbps,
-                    resolved_site_max,
-                    census.site_peer_count,
-                    plan.site_cap_active,
+                    x0x::network::upload_cap::SiteBudgetUpdate {
+                        effective_mbps: plan.effective_mbps,
+                        site_max_upload_mbps: resolved_site_max,
+                        site_max_explicit,
+                        site_peer_count: census.site_peer_count,
+                        site_min_peers: resolved_site_min_peers,
+                        site_effective_peers: effective_site_peers,
+                        site_cap_active: plan.site_cap_active,
+                    },
                 );
+                pubsub.sync_leaf_egress_to_upload_cap(network.upload_cap().site_egress_clamp_bps());
                 pubsub.set_site_promoter_state(
                     census.site_promoter_elected,
                     self_promotable && !census.site_promoter_elected,

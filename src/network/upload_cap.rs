@@ -325,6 +325,10 @@ pub struct UploadCapStatus {
     #[serde(default)]
     pub site_peer_count: usize,
     #[serde(default)]
+    pub site_min_peers: usize,
+    #[serde(default)]
+    pub site_effective_peers: usize,
+    #[serde(default)]
     pub site_cap_active: bool,
     pub forwarded_gossip_degraded: bool,
     pub sent_bytes: UploadClassBytes,
@@ -346,6 +350,18 @@ fn normalize_cap_params(max_upload_mbps: Option<f64>) -> (Option<f64>, Option<u6
     (effective_mbps, cap_bytes_per_sec, burst_bytes)
 }
 
+/// Parameters applied atomically to [`UploadCap`] on each site-census tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SiteBudgetUpdate {
+    pub effective_mbps: Option<f64>,
+    pub site_max_upload_mbps: Option<f64>,
+    pub site_max_explicit: bool,
+    pub site_peer_count: usize,
+    pub site_min_peers: usize,
+    pub site_effective_peers: usize,
+    pub site_cap_active: bool,
+}
+
 #[derive(Debug)]
 struct BucketState {
     max_upload_mbps: Option<f64>,
@@ -355,7 +371,10 @@ struct BucketState {
     last_refill: Instant,
     degraded: bool,
     site_max_upload_mbps: Option<f64>,
+    site_max_explicit: bool,
     site_peer_count: usize,
+    site_min_peers: usize,
+    site_effective_peers: usize,
     site_cap_active: bool,
 }
 
@@ -371,7 +390,10 @@ impl BucketState {
             last_refill: now,
             degraded: false,
             site_max_upload_mbps: None,
+            site_max_explicit: false,
             site_peer_count: 0,
+            site_min_peers: 0,
+            site_effective_peers: 0,
             site_cap_active: false,
         }
     }
@@ -714,24 +736,35 @@ impl UploadCap {
     }
 
     /// Atomically update the live effective cap together with per-site budget status fields.
-    pub fn apply_site_budget(
-        &self,
-        effective_mbps: Option<f64>,
-        site_max_upload_mbps: Option<f64>,
-        site_peer_count: usize,
-        site_cap_active: bool,
-    ) {
+    pub fn apply_site_budget(&self, update: SiteBudgetUpdate) {
         let mut bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        bucket.update_limits(Instant::now(), effective_mbps);
-        bucket.site_max_upload_mbps = site_max_upload_mbps;
-        bucket.site_peer_count = site_peer_count;
-        bucket.site_cap_active = site_cap_active;
+        bucket.update_limits(Instant::now(), update.effective_mbps);
+        bucket.site_max_upload_mbps = update.site_max_upload_mbps;
+        bucket.site_max_explicit = update.site_max_explicit;
+        bucket.site_peer_count = update.site_peer_count;
+        bucket.site_min_peers = update.site_min_peers;
+        bucket.site_effective_peers = update.site_effective_peers;
+        bucket.site_cap_active = update.site_cap_active;
         self.degraded_flag.store(bucket.degraded, Ordering::Relaxed);
         self.cap_bytes_per_sec_fast
             .store(bucket.cap_bytes_per_sec.unwrap_or(0), Ordering::Release);
+    }
+
+    /// Effective upload cap in bytes per second when a site budget is active or
+    /// explicitly configured, used to clamp an already-active `ShedNormal` Leaf
+    /// egress hard limit without altering solo default Leafs.
+    #[must_use]
+    pub fn site_egress_clamp_bps(&self) -> Option<u64> {
+        let bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let clamp_active = bucket.site_cap_active
+            || (bucket.site_max_explicit && bucket.site_max_upload_mbps.is_some());
+        clamp_active.then_some(bucket.cap_bytes_per_sec).flatten()
     }
 
     /// Whether enforcement is active.
@@ -1046,6 +1079,8 @@ impl UploadCap {
             degraded,
             site_max_upload_mbps,
             site_peer_count,
+            site_min_peers,
+            site_effective_peers,
             site_cap_active,
         ) = {
             let mut bucket = self
@@ -1063,6 +1098,8 @@ impl UploadCap {
                 bucket.degraded,
                 bucket.site_max_upload_mbps,
                 bucket.site_peer_count,
+                bucket.site_min_peers,
+                bucket.site_effective_peers,
                 bucket.site_cap_active,
             )
         };
@@ -1077,6 +1114,8 @@ impl UploadCap {
             cap_bytes_per_sec: cap_bps_val,
             site_max_upload_mbps,
             site_peer_count,
+            site_min_peers,
+            site_effective_peers,
             site_cap_active,
             forwarded_gossip_degraded: degraded,
             sent_bytes: UploadClassBytes::from_counts(totals),
@@ -1524,14 +1563,70 @@ mod tests {
         assert_eq!(cap.cap_bytes_per_sec(), Some(375_000));
         assert!(!cap.status().site_cap_active);
         assert_eq!(cap.status().site_peer_count, 0);
+        assert_eq!(cap.site_egress_clamp_bps(), None);
 
-        cap.apply_site_budget(Some(8.0 / 3.0), Some(8.0), 3, true);
+        cap.apply_site_budget(SiteBudgetUpdate {
+            effective_mbps: Some(8.0 / 3.0),
+            site_max_upload_mbps: Some(8.0),
+            site_max_explicit: false,
+            site_peer_count: 3,
+            site_min_peers: 1,
+            site_effective_peers: 3,
+            site_cap_active: true,
+        });
         let st = cap.status();
         assert!(st.enabled);
         assert_eq!(st.cap_bytes_per_sec, mbps_to_bytes_per_sec(8.0 / 3.0));
         assert_eq!(st.site_max_upload_mbps, Some(8.0));
         assert_eq!(st.site_peer_count, 3);
+        assert_eq!(st.site_min_peers, 1);
+        assert_eq!(st.site_effective_peers, 3);
         assert!(st.site_cap_active);
+        assert_eq!(
+            cap.site_egress_clamp_bps(),
+            Some(mbps_to_bytes_per_sec(8.0 / 3.0))
+        );
+
+        // Explicit site_max keeps site_peer_count as raw census while site_effective_peers
+        // reflects max(census, site_min_peers), and clamps egress even at N=1.
+        cap.apply_site_budget(SiteBudgetUpdate {
+            effective_mbps: Some(2.0),
+            site_max_upload_mbps: Some(2.0),
+            site_max_explicit: true,
+            site_peer_count: 1,
+            site_min_peers: 2,
+            site_effective_peers: 2,
+            site_cap_active: false,
+        });
+        let st_explicit = cap.status();
+        assert_eq!(st_explicit.site_peer_count, 1);
+        assert_eq!(st_explicit.site_min_peers, 2);
+        assert_eq!(st_explicit.site_effective_peers, 2);
+        assert_eq!(cap.site_egress_clamp_bps(), Some(250_000));
+
+        // Legacy UploadCapStatus JSON without the additive fields deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "enabled": true,
+            "max_upload_mbps": 2.0,
+            "cap_bytes_per_sec": 250000,
+            "site_max_upload_mbps": 8.0,
+            "site_peer_count": 2,
+            "site_cap_active": false,
+            "forwarded_gossip_degraded": false,
+            "sent_bytes": {"total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0},
+            "rate_bytes_per_sec_60s": {"total": 0.0, "never_wait": 0.0, "brief_wait": 0.0, "forwarded_gossip": 0.0, "hold_back": 0.0},
+            "brief_wait_events": 0,
+            "brief_wait_ms_total": 0,
+            "forwarded_gossip_degraded_msgs": 0,
+            "hold_back_events": 0,
+            "hold_back_ms_total": 0,
+            "fault": null
+        });
+        let decoded: UploadCapStatus =
+            serde_json::from_value(legacy_json).expect("legacy UploadCapStatus deserializes");
+        assert_eq!(decoded.site_peer_count, 2);
+        assert_eq!(decoded.site_min_peers, 0);
+        assert_eq!(decoded.site_effective_peers, 0);
 
         cap.set_effective_mbps(Some(1.0));
         assert_eq!(cap.cap_bytes_per_sec(), Some(125_000));
@@ -1539,6 +1634,7 @@ mod tests {
         cap.set_effective_mbps(None);
         assert!(!cap.is_enabled());
         assert_eq!(cap.cap_bytes_per_sec(), None);
+        assert_eq!(cap.site_egress_clamp_bps(), None);
         assert!(!cap.should_degrade_forwarded_gossip());
     }
 }
