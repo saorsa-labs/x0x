@@ -569,6 +569,16 @@ impl EvidenceRuntime {
         self.reads.available_permits() == 16
     }
 
+    /// Test seam: reap finished workers as admission does, then report
+    /// whether none is left. The store-load worker signals readiness as its
+    /// last step, so [`Self::wait`] can return while it is still registered.
+    #[cfg(test)]
+    pub(crate) fn workers_idle_for_testing(&self) -> bool {
+        let mut workers = self.workers();
+        while workers.tasks.try_join_next().is_some() {}
+        workers.tasks.is_empty()
+    }
+
     /// x0x #1207: start a Lookup for `agent` in the background (the permit
     /// is reserved first, as in [`Self::spawn_lookup`]). The caller never
     /// runs the Lookup's load barrier or its responder selection, whose

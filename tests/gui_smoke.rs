@@ -850,7 +850,7 @@ function makeEl(id=''){
   const store=new Map();
   const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
   const ctx=vm.createContext({
-    console,URL,URLSearchParams,Intl,
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
     setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
     location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
     history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
@@ -973,7 +973,7 @@ function makeEl(id=''){
   const confirms=[];
   let confirmResult=false;
   const ctx=vm.createContext({
-    console,URL,URLSearchParams,Intl,
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
     setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
     location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
     history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
@@ -1079,7 +1079,7 @@ function makeEl(id=''){
   const store=new Map();
   const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
   const ctx=vm.createContext({
-    console,URL,URLSearchParams,Intl,
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
     setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
     location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
     history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
@@ -1182,7 +1182,7 @@ function makeEl(id=''){
   const store=new Map();
   const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
   const ctx=vm.createContext({
-    console,URL,URLSearchParams,Intl,
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
     setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
     location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
     history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
@@ -1560,5 +1560,235 @@ console.log('ALL MENTION AUTOCOMPLETE ROUND-TRIP CHECKS PASSED');
         "Mention autocomplete round-trip check failed:\n{}\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+fn gui_dm_and_channel_history_hydration_handles_real_daemon_records() {
+    run_gui_node_behavior(
+        "DM and channel history hydration check",
+        r#"const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
+const html=fs.readFileSync(process.env.X0X_GUI_HTML_PATH,'utf8');
+const script=html.match(/<script>([\s\S]*?)<\/script>/)[1].split('// Apply theme on startup')[0];
+function makeClassList(){
+  const s=new Set();
+  return {add(...a){a.forEach(x=>s.add(x))},remove(...a){a.forEach(x=>s.delete(x))},toggle(){},contains(x){return s.has(x)}};
+}
+function makeEl(id=''){
+  return {
+    id,innerHTML:'',textContent:'',value:'',style:{},children:[],classList:makeClassList(),
+    appendChild(c){this.children.push(c);return c},remove(){},focus(){},
+    querySelector(){return null},querySelectorAll(){return []},addEventListener(){},
+    setAttribute(){},getAttribute(){return null},removeAttribute(){},
+    scrollTop:0,scrollHeight:0,clientHeight:0,
+  };
+}
+const b64Json=obj=>Buffer.from(JSON.stringify(obj),'utf8').toString('base64');
+(async()=>{
+  const els=new Map();
+  const getEl=id=>{if(!els.has(id))els.set(id,makeEl(id));return els.get(id)};
+  const store=new Map();
+  const storage={getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)};
+  const ctx=vm.createContext({
+    console,URL,URLSearchParams,Intl,TextDecoder,TextEncoder,
+    setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},
+    location:{origin:'http://127.0.0.1:12700',href:'http://127.0.0.1:12700/gui',hash:'',search:'',pathname:'/gui'},
+    history:{replaceState(){}},localStorage:storage,sessionStorage:storage,
+    navigator:{clipboard:{writeText:async()=>{}}},
+    matchMedia:()=>({matches:false,addEventListener(){}}),
+    document:{
+      getElementById:getEl,querySelector:()=>null,querySelectorAll:()=>[],
+      createElement:()=>makeEl(),documentElement:{setAttribute(){}},addEventListener(){},visibilityState:'visible',
+    },
+    confirm:()=>true,prompt:()=>null,fetch:async()=>{throw new Error('unexpected fetch')},WebSocket:function(){},
+    btoa:s=>Buffer.from(s,'binary').toString('base64'),atob:s=>Buffer.from(s,'base64').toString('binary'),
+  });
+  ctx.window=ctx;ctx.globalThis=ctx;
+  vm.runInContext(script,ctx);
+  const S=vm.runInContext('S',ctx);
+  const LS=vm.runInContext('LS',ctx);
+  const currentSpaceMembers=vm.runInContext('currentSpaceMembers',ctx);
+  const dmHistory=vm.runInContext('dmHistory',ctx);
+  const chatHistory=vm.runInContext('chatHistory',ctx);
+
+  const ME='00'.repeat(32);
+  const ALICE='aa'.repeat(32);
+  const BOB='bb'.repeat(32);
+  const MALLORY='cc'.repeat(32);
+  const MLS_SID='11'.repeat(32);
+  const STABLE_GID='22'.repeat(32);
+  const PLAIN_SID='33'.repeat(32);
+  const PLAIN_GID='44'.repeat(32);
+
+  S.set('agentId',ME);
+  S.set('groups',[
+    {group_id:MLS_SID,name:'Encrypted',policy:{confidentiality:'mls_encrypted'}},
+    {group_id:PLAIN_SID,name:'PlainTest',policy:{confidentiality:'mls_encrypted'}},
+  ]);
+  currentSpaceMembers[MLS_SID]={[ME]:'Me',[ALICE]:'Alice',[BOB]:'Bob',[MALLORY]:'Mallory'};
+  currentSpaceMembers[PLAIN_SID]={[ME]:'Me',[ALICE]:'Alice'};
+  ctx.renderSidebar=()=>{};
+  ctx.toast=()=>{};
+
+  const historyByScope=new Map();
+  const decryptMap=new Map();
+  ctx.api=async(path,opt)=>{
+    if(path==='/groups/'+encodeURIComponent(MLS_SID)+'/state')return {ok:true,group_id:STABLE_GID};
+    if(path==='/groups/'+encodeURIComponent(PLAIN_SID)+'/state')return {ok:true,group_id:PLAIN_GID};
+    if(path.startsWith('/history?')){
+      const u=new URL('http://local'+path);
+      const scope=u.searchParams.get('scope');
+      return {ok:true,records:historyByScope.get(scope)||[]};
+    }
+    if(path.endsWith('/secure/decrypt')){
+      const body=JSON.parse(opt.body);
+      const plain=decryptMap.get(body.ciphertext_b64);
+      if(!plain)return {ok:false,_http_ok:false,_http_status:400,error:'unknown ciphertext'};
+      return {ok:true,payload_b64:b64Json(plain)};
+    }
+    return {ok:true};
+  };
+
+  // --- 1. DM hydration, legacy adoption, repeated redelivery dedupe, scroll preservation ---
+  const dmPayloadIn=b64Json({text:'hello from alice',sender_name:'Alice',ts:1000});
+  const dmPayloadOut=b64Json({text:'reply to alice',sender_name:'Me',ts:1100});
+  const dmPayloadPlain=Buffer.from('plain raw dm','utf8').toString('base64');
+  // Pre-seed legacy localStorage entry (no msg_id, no pk) matching dmPayloadIn, plus scrolled-up DOM.
+  dmHistory[ALICE]=[{text:'hello from alice',sender_name:'Alice',sender_id:ALICE,timestamp:1000,own:false}];
+  S.set('view','dm');
+  S.set('dmTarget',ALICE);
+  const dmBox=getEl('dm-msgs');
+  dmBox.scrollHeight=500;
+  dmBox.clientHeight=200;
+  dmBox.scrollTop=100;
+
+  historyByScope.set('dm:'+ALICE,[
+    {msg_id:'dm-3',direction:'Inbound',author_agent:ALICE,sent_at_ms:1200,payload:dmPayloadPlain},
+    {msg_id:'dm-2',direction:'Outbound',author_agent:ME,sent_at_ms:1105,payload:dmPayloadOut},
+    {msg_id:'dm-1',direction:'Inbound',author_agent:ALICE,sent_at_ms:1000,payload:dmPayloadIn},
+  ]);
+
+  await ctx.hydrateDm(ALICE);
+  assert.equal(dmHistory[ALICE].length,3,'DM hydration merges legacy entry and adds 2 new records');
+  assert.equal(dmHistory[ALICE][0].msg_id,'dm-1','legacy DM adopted history msg_id');
+  assert.equal(dmHistory[ALICE][2].text,'plain raw dm','raw UTF-8 DM hydrated');
+  assert.equal(dmBox.scrollTop,100,'DM scrollTop preserved when user was scrolled up');
+
+  // Repeated live redeliveries for hydrated DM must all be absorbed without duplicates or unread bumps.
+  S.set('view','dash');
+  ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload:dmPayloadIn,received_at:1000});
+  ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload:dmPayloadIn,received_at:1000});
+  ctx.handleWsMsg({type:'direct_message',sender:ALICE,payload:dmPayloadIn,received_at:1000});
+  assert.equal(dmHistory[ALICE].length,3,'repeated DM redeliveries do not duplicate');
+  assert.equal(LS.get('unread_'+ALICE,0),0,'suppressed DM redeliveries do not bump unread');
+
+  // --- 2. Channel hydration with real daemon record shapes ---
+  const chanTopic=ctx.getChannelTopic(MLS_SID,'general');
+  const legacyTopic='x0x.group.legacy0000000000.chat/general';
+  vm.runInContext('spaceChatTopic='+JSON.stringify(legacyTopic),ctx);
+  S.set('view','space');
+  S.set('spaceApp','chat');
+  S.set('spaceId',MLS_SID);
+  S.set('channel','general');
+  const chatBox=getEl('chat-msgs');
+  chatBox.scrollHeight=600;
+  chatBox.clientHeight=200;
+  chatBox.scrollTop=120;
+
+  // Seed one live decrypted message (author_agent will be null in group: /secure/decrypt row)
+  // and one spoofed message from Mallory reusing Alice's id.
+  chatHistory[MLS_SID+'_general']=[
+    {id:'msg-live-dec',text:'live decrypted',sender_id:ALICE,sender_name:'Alice',timestamp:2050,own:false,channel:'general'},
+    {id:'victim-id',text:'mallory spoof',sender_id:MALLORY,sender_name:'Mallory',timestamp:2600,own:false,channel:'general'},
+  ];
+
+  decryptMap.set('ct-topic-1',{id:'msg-topic-enc',text:'from encrypted topic',sender_name:'Bob',timestamp:2400,channel:'general'});
+  decryptMap.set('ct-legacy-1',{id:'msg-legacy-enc',text:'from legacy topic',sender_name:'Bob',timestamp:2450,channel:'general'});
+  decryptMap.set('ct-topic-own',{id:'msg-topic-own',text:'own via topic',timestamp:2500,channel:'general'});
+
+  historyByScope.set('group:'+STABLE_GID,[
+    // Non-chat records that must be ignored:
+    {msg_id:'g-card',direction:'Inbound',author_agent:null,sent_at_ms:100,replace_key:'group-card:'+STABLE_GID,payload:b64Json({name:'Encrypted'})},
+    {msg_id:'g-signed',direction:'Inbound',author_agent:ALICE,sent_at_ms:150,signed:true,payload:Buffer.from('signed').toString('base64')},
+    {msg_id:'g-deleg',direction:'Inbound',author_agent:ALICE,sent_at_ms:160,content_type:'application/x0x-delegation+json',payload:b64Json({text:'ignore'})},
+    // Other channel message (must not bleed into #general):
+    {msg_id:'g-dev',direction:'Outbound',author_agent:null,sent_at_ms:2010,payload:b64Json({id:'msg-dev',text:'dev only',channel:'dev',timestamp:2010})},
+    // Live-decrypted duplicate with author_agent: null (must attach hmid, not add Member (unverified)):
+    {msg_id:'g-live-dup',direction:'Inbound',author_agent:null,sent_at_ms:2050,payload:b64Json({id:'msg-live-dec',text:'live decrypted',sender_id:ALICE,timestamp:2050,channel:'general'})},
+    // Cold /secure/decrypt inbound row with author_agent: null (must render unverified):
+    {msg_id:'g-cold-unverified',direction:'Inbound',author_agent:null,sent_at_ms:2075,payload:b64Json({id:'msg-cold-uv',text:'cold unverified',sender_id:ALICE,sender_name:'Spoofed',timestamp:2075,channel:'general'})},
+    // /groups/:id/secure/send inbound wrapper (body + sender_daemon_id + sent_at_ms, no text):
+    {msg_id:'g-sec-in',direction:'Inbound',author_agent:ALICE,sent_at_ms:2100,content_type:'application/x0x-secure-group-msg+json',payload:b64Json({version:1,content_type:'application/x0x-secure-group-msg+json',body:'agent secure inbound',mentions:[ME],sender_daemon_id:ALICE,sent_at_ms:2100})},
+    // /groups/:id/secure/send outbound wrapper:
+    {msg_id:'g-sec-out',direction:'Outbound',author_agent:null,sent_at_ms:2200,content_type:'text/plain',payload:b64Json({version:1,content_type:'application/x0x-secure-group-msg+json',body:'agent secure outbound',mentions:[],sender_daemon_id:ME,sent_at_ms:2200})},
+    // GUI /secure/encrypt outbound record:
+    {msg_id:'g-gui-out',direction:'Outbound',author_agent:null,sent_at_ms:2300,content_type:'text/plain',payload:b64Json({id:'msg-gui-out',text:'gui outbound',sender_id:ME,timestamp:2300,channel:'general'})},
+    // Alice's real message sharing id='victim-id' with Mallory's spoofed copy:
+    {msg_id:'g-victim',direction:'Inbound',author_agent:ALICE,sent_at_ms:2650,payload:b64Json({id:'victim-id',text:'alice real',sender_id:ALICE,timestamp:2650,channel:'general'})},
+  ]);
+
+  historyByScope.set('topic:'+chanTopic,[
+    // Encrypted topic record:
+    {msg_id:'t-enc-1',direction:'Inbound',author_agent:BOB,sent_at_ms:2400,payload:b64Json({v:1,enc:true,ciphertext_b64:'ct-topic-1',secret_epoch:1,nonce_b64:'n1'})},
+    // Unencrypted plaintext topic record inside an encrypted space (must be rejected fail-closed):
+    {msg_id:'t-unenc-spoof',direction:'Inbound',author_agent:MALLORY,sent_at_ms:2410,payload:b64Json({id:'msg-unenc-spoof',text:'unencrypted spoof',timestamp:2410,channel:'general'})},
+    // Own message echoed back through record_topic_message (direction: Inbound, author_agent: ME):
+    {msg_id:'t-own',direction:'Inbound',author_agent:ME,sent_at_ms:2500,payload:b64Json({v:1,enc:true,ciphertext_b64:'ct-topic-own',secret_epoch:1,nonce_b64:'n3'})},
+  ]);
+
+  historyByScope.set('topic:'+legacyTopic,[
+    {msg_id:'t-legacy-1',direction:'Inbound',author_agent:BOB,sent_at_ms:2450,payload:b64Json({v:1,enc:true,ciphertext_b64:'ct-legacy-1',secret_epoch:1,nonce_b64:'n2'})},
+  ]);
+
+  await ctx.hydrateChannel(MLS_SID,'general');
+  const msgs=chatHistory[MLS_SID+'_general'];
+  const texts=msgs.map(m=>m.text);
+  assert(!texts.includes('dev only'),'other channel excluded');
+  assert(!texts.includes('unencrypted spoof'),'unencrypted topic frame rejected in encrypted space');
+  assert(texts.includes('agent secure inbound'),'secure/send inbound wrapper hydrated');
+  assert(texts.includes('agent secure outbound'),'secure/send outbound wrapper hydrated');
+  assert(texts.includes('gui outbound'),'GUI /secure/encrypt outbound hydrated');
+  assert(texts.includes('from encrypted topic'),'encrypted topic record decrypted and hydrated');
+  assert(texts.includes('from legacy topic'),'legacy spaceChatTopic encrypted record hydrated');
+  assert(texts.includes('own via topic'),'own topic record hydrated');
+  assert(texts.includes('alice real'),'Alice real message not suppressed by Mallory spoofed id');
+  assert.equal(msgs.filter(m=>m.id==='msg-live-dec').length,1,'live-decrypted message not duplicated as Member (unverified)');
+  assert.equal(msgs.find(m=>m.id==='msg-live-dec').hmid,'g-live-dup','live-decrypted message adopted hmid');
+  const coldUv=msgs.find(m=>m.id==='msg-cold-uv');
+  assert.equal(coldUv.sender_name,'Member (unverified)','inbound without author_agent never resolves name');
+  assert.equal(coldUv.unverified,true,'inbound without author_agent marked unverified');
+  const secIn=msgs.find(m=>m.text==='agent secure inbound');
+  assert.equal(secIn.sender_id,ALICE);
+  assert.equal(secIn.sender_name,'Alice');
+  assert.equal(secIn.unverified,false);
+  const secOut=msgs.find(m=>m.text==='agent secure outbound');
+  assert.equal(secOut.own,true);
+  assert.equal(secOut.sender_id,ME);
+  const topicOwn=msgs.find(m=>m.text==='own via topic');
+  assert.equal(topicOwn.own,true,'topic Inbound with author_agent===me treated as own');
+  assert.equal(chatBox.scrollTop,120,'channel scrollTop preserved when user was scrolled up');
+
+  // --- 3. addChatMsg sender-scoped id dedupe ---
+  ctx.addChatMsg(MLS_SID+'_general',{id:'race-id',text:'mallory first',sender_id:MALLORY,sender_name:'Mallory',timestamp:3000,own:false});
+  ctx.addChatMsg(MLS_SID+'_general',{id:'race-id',text:'alice real live',sender_id:ALICE,sender_name:'Alice',timestamp:3001,own:false});
+  assert.equal(msgs.filter(m=>m.id==='race-id').length,2,'addChatMsg dedupes on (sender_id, id), not id alone');
+
+  // --- 4. Plain topic: record when space is non-encrypted ---
+  const origIsEnc=ctx.isEncryptedSpace;
+  ctx.isEncryptedSpace=sid=>sid!==PLAIN_SID;
+  const plainTopic=ctx.getChannelTopic(PLAIN_SID,'general');
+  historyByScope.set('topic:'+plainTopic,[
+    {msg_id:'p-1',direction:'Inbound',author_agent:ALICE,sent_at_ms:4000,payload:b64Json({id:'plain-1',text:'plain topic hello',timestamp:4000,channel:'general'})},
+  ]);
+  await ctx.hydrateChannel(PLAIN_SID,'general');
+  ctx.isEncryptedSpace=origIsEnc;
+  const plainMsgs=chatHistory[PLAIN_SID+'_general'];
+  assert.equal(plainMsgs.length,1,'plain topic record hydrated for non-encrypted space');
+  assert.equal(plainMsgs[0].text,'plain topic hello');
+  assert.equal(plainMsgs[0].sender_name,'Alice');
+
+  console.log('PASS gui_dm_and_channel_history_hydration_handles_real_daemon_records');
+})();
+"#,
     );
 }

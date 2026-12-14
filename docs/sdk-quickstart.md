@@ -64,10 +64,11 @@ For the current daemon/API surface, see:
 
 ## Rust library usage
 
-If you need an in-process library surface, the current documented library entry point is the Rust crate:
+If you need an in-process library surface, the current documented library entry point is the Rust crate. crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so depend on a release tag from the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
-```bash
-cargo add x0x
+```toml
+[dependencies]
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.62.1" }
 ```
 
 ```rust
