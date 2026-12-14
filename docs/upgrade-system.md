@@ -169,14 +169,21 @@ the new process is readable. On Linux, a replaced CLI path can end in
 The CLI prints that notice on stderr, after the unchanged apply response.
 Control characters in a printed path are replaced, so the path stays on one
 line. When the CLI cannot read the path, it prints "Cannot tell" only if
-this CLI is older than the applied version. The hint is:
+this CLI is older than the applied version. The hint (`CLI_REINSTALL_HINT` in
+`crates/x0x-release/src/lib.rs`) instructs the operator to reinstall only the
+`x0x` CLI binary. Because crates.io publishing is paused
+([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), build the release tag
+from source (swap `<tag>` for the target tag from
+[Releases](https://github.com/saorsa-labs/x0x/releases)) rather than relying on
+the legacy crates.io string still emitted in code:
 
-```text
-cargo install x0x --bin x0x --force
+```bash
+cargo install --git https://github.com/saorsa-labs/x0x --tag <tag> --locked --bin x0x --force x0x
 ```
 
 That command installs only the `x0x` CLI. It does not replace `x0xd`.
-`scripts/install.sh` has no CLI-only mode, so the hint does not call it.
+`scripts/install.sh` has no CLI-only mode (it stops the daemon and installs
+both `x0xd` and `x0x`), so the apart-CLI hint does not call it.
 For an apart CLI, the check prints the hint when this CLI is older than the
 daemon. It also prints the hint when a newer release exists and this CLI is
 not older than the daemon, including when the daemon version is unavailable.
