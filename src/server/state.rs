@@ -1080,6 +1080,64 @@ impl Default for DaemonConfig {
     }
 }
 
+pub(in crate::server) const LOCAL_PUBLISHED_SECURE_FRAME_CAP: usize = 1024;
+
+#[derive(Debug)]
+pub(in crate::server) struct LocalSecureFrameDigests {
+    cap: usize,
+    order: VecDeque<[u8; 32]>,
+    entries: HashMap<[u8; 32], bool>,
+}
+
+impl Default for LocalSecureFrameDigests {
+    fn default() -> Self {
+        Self::with_cap(LOCAL_PUBLISHED_SECURE_FRAME_CAP)
+    }
+}
+
+impl LocalSecureFrameDigests {
+    pub(in crate::server) fn with_cap(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            order: VecDeque::new(),
+            entries: HashMap::new(),
+        }
+    }
+
+    pub(in crate::server) fn record(&mut self, digest: [u8; 32]) {
+        if self.entries.contains_key(&digest) {
+            return;
+        }
+        while self.order.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.order.push_back(digest);
+        self.entries.insert(digest, false);
+    }
+
+    pub(in crate::server) fn observe(&mut self, digest: &[u8; 32]) -> Option<bool> {
+        let woken = self.entries.get_mut(digest)?;
+        if *woken {
+            Some(false)
+        } else {
+            *woken = true;
+            Some(true)
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::server) fn contains(&self, digest: &[u8; 32]) -> bool {
+        self.entries.contains_key(digest)
+    }
+}
+
 /// Persistence coalescing and debounce state for [`AppState::delegation_floors`].
 #[derive(Debug, Default)]
 pub(super) struct DelegationFloorsPersistenceState {
@@ -1799,6 +1857,7 @@ pub(super) struct AppState {
     /// persistent adds (fail closed); `--ephemeral` forwards still work.
     pub(super) forwards: Arc<x0x::forward::store::ForwardStore>,
     pub(super) leaf_protocol: Arc<x0x::leaf_protocol::LeafProtocolHandle>,
+    pub(super) local_published_secure_frames: StdMutex<LocalSecureFrameDigests>,
     /// Per-instance fault-injection cell for `save_named_groups_checked_unlocked`.
     /// Each test that calls `set_save_fault` arms and RAII-clears this; because it
     /// lives on the `AppState` rather than in a process-global static, parallel

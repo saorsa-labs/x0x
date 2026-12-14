@@ -27118,12 +27118,10 @@ fn record_mls_history(
     direction: x0x::history::Direction,
     epoch: u64,
     attribution: Option<&MlsRiderAttribution>,
-) {
-    let Some(history) = state.agent.history() else {
-        return;
-    };
+) -> Option<[u8; 32]> {
+    let history = state.agent.history()?;
     if plaintext.is_empty() {
-        return;
+        return None;
     }
     let content_type = if std::str::from_utf8(plaintext).is_ok() {
         "text/plain"
@@ -27177,7 +27175,19 @@ fn record_mls_history(
         ingress_sender_agent: None,
         logical_request_id: None,
     });
+    Some(msg_id)
 }
+
+fn secure_encrypt_effect(
+    mut effect: serde_json::Value,
+    recorded_msg_id: Option<[u8; 32]>,
+) -> serde_json::Value {
+    if let Some(msg_id) = recorded_msg_id {
+        effect["msg_id"] = serde_json::Value::String(hex::encode(msg_id));
+    }
+    effect
+}
+
 async fn cache_public_message(state: &AppState, msg: x0x::groups::GroupPublicMessage) {
     record_group_public_history(state, &msg);
     let mut all = state.public_messages.write().await;
@@ -43489,7 +43499,7 @@ async fn treekem_group_encrypt_for_actor(
         Ok(attribution) => attribution,
         Err(resp) => return resp,
     };
-    record_mls_history(
+    let recorded_msg_id = record_mls_history(
         state,
         stable_group_id.unwrap_or(group_id_hex),
         &plaintext,
@@ -43501,12 +43511,15 @@ async fn treekem_group_encrypt_for_actor(
         state,
         group_id_hex,
         stable_group_id,
-        serde_json::json!({
-            "ok": true,
-            "ciphertext_b64": BASE64.encode(&ciphertext),
-            "secret_epoch": epoch,
-            "secure_plane": "treekem",
-        }),
+        secure_encrypt_effect(
+            serde_json::json!({
+                "ok": true,
+                "ciphertext_b64": BASE64.encode(&ciphertext),
+                "secret_epoch": epoch,
+                "secure_plane": "treekem",
+            }),
+            recorded_msg_id,
+        ),
     )
     .await
 }
@@ -43929,7 +43942,7 @@ pub(in crate::server) async fn secure_group_encrypt(
     {
         return resp;
     }
-    record_mls_history(
+    let recorded_msg_id = record_mls_history(
         state.as_ref(),
         &group_id_clone,
         &plaintext,
@@ -43941,12 +43954,15 @@ pub(in crate::server) async fn secure_group_encrypt(
         state.as_ref(),
         &id,
         Some(&group_id_clone),
-        serde_json::json!({
-            "ok": true,
-            "ciphertext_b64": BASE64.encode(&ciphertext),
-            "nonce_b64": BASE64.encode(nonce_bytes),
-            "secret_epoch": epoch,
-        }),
+        secure_encrypt_effect(
+            serde_json::json!({
+                "ok": true,
+                "ciphertext_b64": BASE64.encode(&ciphertext),
+                "nonce_b64": BASE64.encode(nonce_bytes),
+                "secret_epoch": epoch,
+            }),
+            recorded_msg_id,
+        ),
     )
     .await
 }
@@ -44013,6 +44029,13 @@ fn canonical_secure_wire_bytes(
     out.extend_from_slice(&(sender_daemon_id.len() as u32).to_le_bytes());
     out.extend_from_slice(sender_daemon_id.as_bytes());
     out
+}
+
+fn secure_wire_frame_digest(wire_sign_bytes: &[u8], sig_bytes: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(wire_sign_bytes);
+    hasher.update(sig_bytes);
+    *hasher.finalize().as_bytes()
 }
 
 /// Request body for `POST /groups/:id/secure/send`.
@@ -44185,6 +44208,7 @@ pub(in crate::server) async fn secure_group_send(
     let nonce_b64 = enc_body["nonce_b64"].as_str().map(str::to_string);
     let secret_epoch = enc_body["secret_epoch"].as_u64().unwrap_or(0);
     let secure_plane = enc_body["secure_plane"].as_str().map(str::to_string);
+    let msg_id = enc_body["msg_id"].as_str().map(str::to_string);
 
     let signing_kp = state.agent.identity().agent_keypair();
     let wire_sign_bytes = canonical_secure_wire_bytes(
@@ -44220,23 +44244,30 @@ pub(in crate::server) async fn secure_group_send(
     };
     let topic = group_secure_chat_topic(&stable_group_id);
     if let Ok(wire_bytes) = serde_json::to_vec(&wire) {
+        let frame_digest = secure_wire_frame_digest(&wire_sign_bytes, sig.as_bytes());
+        state
+            .local_published_secure_frames
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .record(frame_digest);
         if let Err(e) = state.agent.publish(&topic, wire_bytes).await {
             tracing::warn!(group_id = %stable_group_id, "secure group publish failed: {e}");
         }
     }
     let _ = state.rider_wake_tx.send(());
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "group_id": stable_group_id,
-            "topic": topic,
-            "secret_epoch": secret_epoch,
-            "secure_plane": secure_plane,
-            "ciphertext_b64": ciphertext_b64,
-        })),
-    )
+    let mut body = serde_json::json!({
+        "ok": true,
+        "group_id": stable_group_id,
+        "topic": topic,
+        "secret_epoch": secret_epoch,
+        "secure_plane": secure_plane,
+        "ciphertext_b64": ciphertext_b64,
+    });
+    if let Some(msg_id) = msg_id {
+        body["msg_id"] = serde_json::Value::String(msg_id);
+    }
+    (StatusCode::OK, Json(body))
 }
 
 /// Receive-side sender authentication, decryption, and cryptographic provenance
@@ -44277,6 +44308,20 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
     );
     ant_quic::crypto::raw_public_keys::pqc::verify_with_ml_dsa(&sender_pk, &wire_sign_bytes, &sig)
         .map_err(|_| "secure wire frame daemon signature verification failed".to_string())?;
+
+    let frame_digest = secure_wire_frame_digest(&wire_sign_bytes, sig.as_bytes());
+    let local_loopback = state
+        .local_published_secure_frames
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .observe(&frame_digest);
+    if let Some(should_wake) = local_loopback {
+        // Send-path history recording is async, so its wake can beat the commit; re-wake once on first loopback.
+        if should_wake {
+            let _ = state.rider_wake_tx.send(());
+        }
+        return Ok(false);
+    }
 
     // 2. Verify local daemon and authenticated sender are active, non-banned members.
     let (stable_group_id, plane, local_secret, local_epoch, group_key) = {
@@ -60554,6 +60599,7 @@ pub(in crate::server) mod tests {
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
+    mod issue2507_secure_send_single_row;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
@@ -61548,6 +61594,9 @@ pub(in crate::server) mod tests {
                 .await,
             ),
             leaf_protocol: Arc::new(x0x::leaf_protocol::LeafProtocolHandle::new()),
+            local_published_secure_frames: StdMutex::new(
+                crate::server::state::LocalSecureFrameDigests::default(),
+            ),
             startup_catchup_obligations: std::sync::Mutex::new(HashMap::new()),
             self_leave_rekey_fences: Arc::new(std::sync::Mutex::new(HashMap::new())),
             treekem_page_bookkeeping: TreeKemPageBookkeeping::default(),
@@ -74179,6 +74228,11 @@ pub(in crate::server) mod tests {
         .await;
         assert_eq!(status, StatusCode::OK, "treekem send: {tk_resp:?}");
 
+        let mut gss_topic = state
+            .agent
+            .subscribe(&group_secure_chat_topic(gss_stable))
+            .await?;
+
         let (status, gss_resp) = secure_group_send(
             State(Arc::clone(&state)),
             Path(gss_group_id.clone()),
@@ -74257,50 +74311,17 @@ pub(in crate::server) mod tests {
         use chacha20poly1305::aead::{Aead, KeyInit};
         let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(&key).expect("cipher");
 
-        let loopback_nonce = [7u8; 12];
-        let loopback_ct = cipher
-            .encrypt(
-                chacha20poly1305::Nonce::from_slice(&loopback_nonce),
-                chacha20poly1305::aead::Payload {
-                    msg: &gss_out_row.record.payload,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .expect("loopback encrypt");
-        let loopback_ct_b64 = BASE64.encode(&loopback_ct);
-        let loopback_nonce_b64 = BASE64.encode(loopback_nonce);
-        let local_kp = state.agent.identity().agent_keypair();
-        let loopback_sign = canonical_secure_wire_bytes(
-            gss_stable,
-            gss_secret.1,
-            &loopback_ct_b64,
-            Some(&loopback_nonce_b64),
-            &local_hex,
+        let looped_back = tokio::time::timeout(Duration::from_secs(10), gss_topic.recv())
+            .await
+            .map_err(|_| anyhow::anyhow!("the daemon's own gss frame did not loop back"))?
+            .ok_or_else(|| anyhow::anyhow!("gss topic subscription closed"))?;
+        let ingested = ingest_secure_group_wire_frame(&state, gss_stable, &looped_back.payload)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        assert!(
+            !ingested,
+            "the send path already recorded this daemon's own frame"
         );
-        let loopback_sig = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
-            local_kp.secret_key(),
-            &loopback_sign,
-        )
-        .expect("sign loopback");
-        let loopback_wire = SecureGroupWireFrame {
-            version: 1,
-            group_id: gss_stable.to_string(),
-            secret_epoch: gss_secret.1,
-            ciphertext_b64: loopback_ct_b64,
-            nonce_b64: Some(loopback_nonce_b64),
-            secure_plane: Some("gss".to_string()),
-            sender_daemon_id: local_hex.clone(),
-            sender_pubkey_b64: BASE64.encode(local_kp.public_key().as_bytes()),
-            daemon_signature_hex: hex::encode(loopback_sig.as_bytes()),
-        };
-        let ingested = ingest_secure_group_wire_frame(
-            &state,
-            gss_stable,
-            &serde_json::to_vec(&loopback_wire)?,
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("{e}"))?;
-        assert!(ingested);
 
         let foreign_env = SecureGroupMessageEnvelope {
             version: 1,
@@ -74364,24 +74385,17 @@ pub(in crate::server) mod tests {
             })
             .map_err(|e| anyhow::anyhow!("{e}"))?;
         gss_rows.sort_by_key(|r| r.id);
-        assert_eq!(gss_rows.len(), 3);
-
-        let loopback_row = gss_rows
-            .iter()
-            .find(|r| {
+        assert_eq!(gss_rows.len(), 2);
+        assert!(
+            !gss_rows.iter().any(|r| {
                 r.record.direction == x0x::history::Direction::Inbound
                     && r.record.author_agent.as_deref() == Some(local_hex.as_str())
-            })
-            .expect("inbound loopback row");
-        assert_ne!(loopback_row.id, gss_out_row.id);
-        let loopback_cand =
-            crate::server::harness_supervisor::wake_candidate(&loopback_row.record, &local_hex)
-                .expect("loopback candidate");
-        assert_eq!(gss_out_cand.dedupe_key, loopback_cand.dedupe_key);
+            }),
+            "no inbound row for a frame this daemon sent"
+        );
 
         let mut dedupe = crate::server::harness_supervisor::WakeDedupeTracker::default();
         assert!(dedupe.claim(gss_out_row.id, gss_out_cand.dedupe_key, "claude"));
-        assert!(!dedupe.claim(loopback_row.id, loopback_cand.dedupe_key, "claude"));
 
         let foreign_row = gss_rows
             .iter()

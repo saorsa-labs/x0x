@@ -370,6 +370,10 @@ jobs:
     # this job until:
     # - tests/api_coverage.rs is updated (REST handler exists + tested)
     # - the CLI handler exists in src/bin/x0x.rs (parity_cli)
+    # - the CLI command takes every request field of the handler, and a
+    #   handler that parses a raw body is pinned with its fields in
+    #   tests/cli_request_parity.rs::PINNED_MANUAL_BODY_ENDPOINTS
+    #   (cli_request_parity)
     # - the embedded GUI either calls it or lists it in
     #   tests/gui_named_group_parity.rs::DEFERRED with a reason
     # - docs/design/api-manifest.json is regenerated
@@ -413,8 +417,8 @@ jobs:
         with:
           tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
 
-      # parity_cli spawns `x0x <cli_name> --help` so the binary must
-      # exist. Build only what's needed.
+      # parity_cli and cli_request_parity spawn `x0x <cli_name> --help`,
+      # so the binary must exist. Build only what's needed.
       - name: Build x0x CLI binary
         run: cargo build --bin x0x --all-features
 
@@ -423,6 +427,7 @@ jobs:
           bash scripts/ci/nextest-isolated.sh --all-features \
             --test api_manifest \
             --test parity_cli \
+            --test cli_request_parity \
             --test api_coverage \
             --test gui_smoke \
             --test gui_named_group_parity --

@@ -217,10 +217,16 @@ fn is_owner_missing(err: &anyhow::Error) -> bool {
     })
 }
 
+/// x0xd reads the owner key only at start-up, so creating the key is not
+/// enough. The hint names the restart, or the re-run hits the same 409 and
+/// the newcomer loops.
 fn enrol_step_error(err: anyhow::Error, step: &'static str, label: &str) -> anyhow::Error {
     if is_owner_missing(&err) {
         anyhow::anyhow!(
-            "this daemon has no owner identity. Run `x0x user-id create`, then re-run `x0x harness enrol {label}`"
+            "this daemon has no owner identity. Run `x0x user-id create` and back up the key it writes, \
+             restart the daemon so it loads the key (`x0x stop`, then `x0x start`, \
+             with `--name <instance>` on both for a named instance), \
+             then re-run `x0x harness enrol {label}`"
         )
     } else {
         err.context(format!("{step} failed"))
@@ -509,7 +515,7 @@ mod enrol_owner_tests {
 
     use super::*;
 
-    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`)"}"#;
+    const NO_OWNER_BODY: &str = r#"{"ok":false,"error":"no owner: this daemon has no user identity (run `x0x user-id create`, then restart the daemon so it loads the key)"}"#;
     const NOT_OWNER_BODY: &str = r#"{"ok":false,"error":"harness label already enrolled"}"#;
     const DAEMON_AGENT_ID: &str =
         "1111111111111111111111111111111111111111111111111111111111111111";
@@ -642,8 +648,11 @@ mod enrol_owner_tests {
         let rendered = format!("{:#}", run_enrol(&mock, dir.path()).await);
         assert!(
             rendered.contains("this daemon has no owner identity")
-                && rendered
-                    .contains("Run `x0x user-id create`, then re-run `x0x harness enrol claude`"),
+                && rendered.contains("Run `x0x user-id create`")
+                && rendered.contains("back up the key")
+                && rendered.contains("restart the daemon")
+                && rendered.contains("`x0x stop`, then `x0x start`")
+                && rendered.contains("then re-run `x0x harness enrol claude`"),
             "{rendered}"
         );
         assert_eq!(
@@ -1103,13 +1112,10 @@ pub async fn send(
     let sent = send_as(&mut rc, group_override, auto_reply, target, message).await?;
     match format {
         OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&sent.response)?),
-        OutputFormat::Text => {
-            let mid = sent.response["msg_id"].as_str().unwrap_or("");
-            println!(
-                "Sent to {} in {} (msg_id={mid})",
-                sent.display_target, sent.group_id
-            );
-        }
+        OutputFormat::Text => println!(
+            "{}",
+            sent_line(&sent.display_target, &sent.group_id, &sent.response)
+        ),
     }
     Ok(())
 }
@@ -1163,6 +1169,13 @@ pub(crate) async fn send_as(
         group_id: gid,
         response,
     })
+}
+
+fn sent_line(display_target: &str, gid: &str, resp: &serde_json::Value) -> String {
+    match resp["msg_id"].as_str().filter(|id| !id.is_empty()) {
+        Some(msg_id) => format!("Sent to {display_target} in {gid} (msg_id={msg_id})"),
+        None => format!("Sent to {display_target} in {gid}"),
+    }
 }
 
 /// `x0x harness dm --as <label> <daemon_agent_id> <target_sub_agent_id> <text...>`
@@ -1556,6 +1569,25 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn sent_line_prints_msg_id_only_when_the_daemon_reports_one() {
+        let with_id = serde_json::json!({ "ok": true, "msg_id": "ab".repeat(32) });
+        assert_eq!(
+            sent_line("@codex", "g1", &with_id),
+            format!("Sent to @codex in g1 (msg_id={})", "ab".repeat(32))
+        );
+        for without_id in [
+            serde_json::json!({ "ok": true }),
+            serde_json::json!({ "ok": true, "msg_id": "" }),
+            serde_json::json!({ "ok": true, "msg_id": null }),
+        ] {
+            assert_eq!(
+                sent_line("@codex", "g1", &without_id),
+                "Sent to @codex in g1"
+            );
+        }
+    }
 
     #[test]
     fn merge_hook_json_is_non_destructive_and_idempotent() {

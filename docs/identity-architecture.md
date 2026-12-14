@@ -144,7 +144,7 @@ x0x maintains two separate data structures for managing peer identity. The disco
 - `machine_discovery_cache`: `HashMap<MachineId, DiscoveredMachine>`
 - Populated from verified identity announcements
 - Entries include: addresses, NAT type, relay capability, timestamps
-- No TTL or eviction — entries are updated on new announcements
+- Bounded: at most 1,024 agents. At the cap the stalest entry is evicted, and reads apply the identity TTL
 - Used for connection establishment and reachability queries
 
 ### Contact Store (Persistent)
@@ -157,7 +157,7 @@ x0x maintains two separate data structures for managing peer identity. The disco
 
 ### Interaction
 
-- **Discovery → Contacts**: New discovered agents can be added to contacts via `POST /contacts`
+- **Discovery → Contacts**: New discovered agents can be added to contacts via `POST /contacts`. An announcement does not add one; it refreshes the machine records of an agent that is already a contact
 - **Contacts → Discovery**: Trust evaluation filters which announcements enter the discovery cache
 - **Discovery cache is permissive**: Even `Unknown` trust level announcements are cached
 - **Contact store is restrictive**: Only explicitly added/trusted agents have persistent records

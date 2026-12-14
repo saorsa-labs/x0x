@@ -612,6 +612,9 @@ pub(in crate::server) async fn direct_send(
             })),
         );
     }
+    // #2384: a message makes its recipient a contact. An exec frame is not
+    // a message.
+    let makes_contact = !payload.starts_with(x0x::exec::EXEC_DM_PREFIX);
 
     // #1109: a send with a deadline is stored and sent by the worker.
     if let Some(deadline) = deadline {
@@ -624,7 +627,7 @@ pub(in crate::server) async fn direct_send(
             now_ms,
         );
         let ledger = LedgerReceipt::of(&state.agent.dm_inflight_acks(), &deadline.1);
-        return queue_direct_send_with_history(
+        let queued = queue_direct_send_with_history(
             &state.agent,
             &state.direct_send_outbox,
             agent_id,
@@ -633,6 +636,10 @@ pub(in crate::server) async fn direct_send(
             ledger,
         )
         .await;
+        if makes_contact && queued.0.is_success() {
+            super::contacts::note_dm_interaction(&state, agent_id).await;
+        }
+        return queued;
     }
 
     match state
@@ -656,6 +663,9 @@ pub(in crate::server) async fn direct_send(
                 path = path_str,
                 retries_used = receipt.retries_used,
             );
+            if makes_contact {
+                super::contacts::note_dm_interaction(&state, agent_id).await;
+            }
             // Optional post-send liveness confirmation via ant-quic's
             // `probe_peer` primitive. Proves the peer's receive pipeline is
             // alive; it does NOT prove this specific message was delivered
@@ -1440,6 +1450,7 @@ pub(in crate::server) async fn direct_requests_accept(
             super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
             promoted_sender = true;
         }
+        super::contacts::note_dm_interaction(&state, entry_sender).await;
         state
             .agent
             .direct_messaging()
