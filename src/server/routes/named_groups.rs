@@ -28569,6 +28569,33 @@ pub(in crate::server) async fn ingest_public_message(
         .collect();
     match x0x::groups::validate_public_message_with_revocations(&ctx, &msg, &revoked_agents) {
         Ok(()) => {
+            if let Some(ref prov) = msg.rider_provenance {
+                let now_unix = x0x::dm::now_unix_ms() / 1_000;
+                let sub_revoked = revoked_agents.contains(&prov.sub_agent_id);
+                let member_cert = members
+                    .get(&msg.author_agent_id)
+                    .and_then(|m| m.certificate.as_ref());
+                if let Err(reason) = verify_group_rider_provenance_owner(
+                    state,
+                    &msg.author_agent_id,
+                    &stable_id,
+                    prov,
+                    member_cert,
+                    sub_revoked,
+                    now_unix,
+                )
+                .await
+                {
+                    state.groups_diagnostics.record_signature_failed(&stable_id);
+                    tracing::warn!(
+                        group_id = %group_id_for_log,
+                        author = %msg.author_agent_id,
+                        sub_agent = %prov.sub_agent_id,
+                        "E: dropped public message: {reason}"
+                    );
+                    return;
+                }
+            }
             state
                 .groups_diagnostics
                 .record_message_received(&stable_id, now_millis_u64());
@@ -44878,7 +44905,7 @@ pub(in crate::server) struct SecureGroupWireFrame {
 
 const SECURE_WIRE_SIGN_DOMAIN: &[u8] = b"x0x.group.secure-send.v1";
 
-fn canonical_secure_wire_bytes(
+pub(in crate::server) fn canonical_secure_wire_bytes(
     group_id: &str,
     secret_epoch: u64,
     ciphertext_b64: &str,
@@ -45282,18 +45309,25 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
         return Err("invalid or mismatched secure message envelope".to_string());
     }
 
-    // 3. Verify rider provenance against authenticated sender daemon & LOCAL wall-clock time.
+    // 3. Verify rider provenance against authenticated sender daemon, its
+    //    verified owner, & LOCAL wall-clock time.
     let now_unix = x0x::dm::now_unix_ms() / 1_000;
     if let Some(ref prov) = env.rider_provenance {
-        let sub_allowed = {
+        let (sub_allowed, author_cert) = {
             let groups = state.named_groups.read().await;
-            crate::server::resolve_group_entry_locked(&groups, &stable_group_id).is_some_and(
-                |(_, info)| {
-                    !info.is_banned(&prov.sub_agent_id)
+            match crate::server::resolve_group_entry_locked(&groups, &stable_group_id) {
+                Some((_, info)) => {
+                    let allowed = !info.is_banned(&prov.sub_agent_id)
                         && (info.policy.write_access != x0x::groups::GroupWriteAccess::MembersOnly
-                            || info.caller_role(&prov.sub_agent_id).is_some())
-                },
-            )
+                            || info.caller_role(&prov.sub_agent_id).is_some());
+                    let cert = info
+                        .members_v2
+                        .get(&frame.sender_daemon_id)
+                        .and_then(|m| m.certificate.clone());
+                    (allowed, cert)
+                }
+                None => (false, None),
+            }
         };
         if !sub_allowed {
             return Err("rider sub-agent is banned or lacks group write membership".to_string());
@@ -45304,13 +45338,16 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
             .await
             .iter()
             .any(|rec| rec.subject_kind() == "agent" && rec.subject_hex() == prov.sub_agent_id);
-        x0x::groups::verify_rider_provenance(
-            prov,
+        verify_group_rider_provenance_owner(
+            state.as_ref(),
             &frame.sender_daemon_id,
             &stable_group_id,
+            prov,
+            author_cert.as_ref(),
             sub_revoked,
             now_unix,
-        )?;
+        )
+        .await?;
     }
 
     if let Some(history) = state.agent.history() {
@@ -45344,6 +45381,38 @@ pub(in crate::server) async fn ingest_secure_group_wire_frame(
     }
     let _ = state.rider_wake_tx.send(());
     Ok(true)
+}
+
+/// Verify rider provenance and bind the rider certificate's certifying `UserId`
+/// to the sending daemon's verified owner (#2534).
+async fn verify_group_rider_provenance_owner(
+    state: &AppState,
+    author_hex: &str,
+    stable_group_id: &str,
+    prov: &x0x::groups::RiderProvenance,
+    member_cert: Option<&x0x::identity::AgentCertificate>,
+    sub_revoked: bool,
+    now_unix: u64,
+) -> Result<(), String> {
+    let (_sub_agent_id, rider_owner) = x0x::groups::public_message::verify_rider_provenance_owner(
+        prov,
+        author_hex,
+        stable_group_id,
+        sub_revoked,
+        now_unix,
+    )?;
+    let Some(daemon_owner) =
+        crate::server::routes::rider::verified_group_daemon_owner(state, author_hex, member_cert)
+            .await
+    else {
+        return Err("sending daemon has no verified owner for rider provenance".to_string());
+    };
+    if daemon_owner != rider_owner {
+        return Err(
+            "rider certificate owner does not match sending daemon's verified owner".to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// POST /groups/:id/secure/decrypt — AEAD-decrypt content using the group's

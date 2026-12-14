@@ -857,7 +857,8 @@ impl OwnerTrust {
         };
         let revoked = {
             let revoked = revocation_set.read().await;
-            revoked.is_agent_revoked(agent_id)
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
@@ -908,6 +909,9 @@ impl OwnerTrust {
         agent_id: &AgentId,
         machine_id: &MachineId,
     ) -> NonblockingEval<Option<UserId>> {
+        if revocation_set.read().await.revocation_resync_required() {
+            return NonblockingEval::Done(None);
+        }
         let now_secs = self.now_unix_secs();
         let now_ms = now_secs.saturating_mul(1000);
         let cert = {
@@ -936,7 +940,8 @@ impl OwnerTrust {
         };
         let revoked = {
             let revoked = revocation_set.read().await;
-            revoked.is_agent_revoked(agent_id)
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
@@ -1046,6 +1051,9 @@ impl OwnerTrust {
         let Some(devices) = self.device_store() else {
             return NonblockingEval::Done(false);
         };
+        if revocation_set.read().await.revocation_resync_required() {
+            return NonblockingEval::Done(false);
+        }
         let now_ms = self.now_unix_secs().saturating_mul(1000);
         // Contended try_usable → Busy (gates); bool API maps Busy → false.
         // Reauth cannot block here: ADR-0074 §4's bound uses timeout_at,
@@ -1095,7 +1103,8 @@ impl OwnerTrust {
         };
         let revoked = {
             let revoked = revocation_set.read().await;
-            revoked.is_agent_revoked(agent_id)
+            revoked.revocation_resync_required()
+                || revoked.is_agent_revoked(agent_id)
                 || revoked.is_machine_revoked(machine_id)
                 || revoked.is_binding_revoked(agent_id, machine_id)
         };
