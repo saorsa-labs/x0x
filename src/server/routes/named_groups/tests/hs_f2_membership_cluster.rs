@@ -6960,7 +6960,7 @@ async fn issue820_non_treekem_sibling_requires_exact_terminal_attestation() -> R
             Some(attestation.clone()),
         )
         .await;
-        assert_eq!(adopted.is_some(), should_adopt, "{label}: adoption helper");
+        assert_eq!(adopted.is_ok(), should_adopt, "{label}: adoption helper");
         let groups = joiner_state.named_groups.read().await;
         let info = groups.get(&stage.group_id).expect("invite stub retained");
         assert!(!info.has_active_member(&stage.joiner_hex), "{label}");

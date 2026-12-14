@@ -47,11 +47,12 @@ const DETAIL_KEYS_0621: [&str; 32] = [
     "warnings",
 ];
 
-/// The 200 `GET /groups/:id/join-status` body keys of 0.64 (#2411 `membership_state`).
-const JOIN_STATUS_KEYS_0621: [&str; 4] = [
+/// The 200 `GET /groups/:id/join-status` body keys of 0.64 (#2411 `membership_state` + #2462 `local_wait`).
+const JOIN_STATUS_KEYS_0621: [&str; 5] = [
     "join_state",
     "membership_state",
     "pending_cause",
+    "local_wait",
     "last_join_outcome",
 ];
 
@@ -182,6 +183,7 @@ async fn keyless_treekem_seat_is_awaiting_keys_on_every_status_surface() -> Resu
     assert_eq!(body["join_state"], "awaiting_keys");
     assert_eq!(body["membership_state"], "awaiting_keys");
     assert_eq!(body["keys_state"], "awaiting_keys");
+    assert!(body["local_wait"].is_null());
     assert_eq!(keys_of(&body), expected_keys(&JOIN_STATUS_KEYS_0621));
 
     install_ratchet(&state, group_id).await?;
@@ -324,6 +326,7 @@ fn register_attempt(state: &AppState, group_id: &str, attempt_id: &str) {
                 listener_token: None,
                 held_pending_notice: None,
                 artifact_failure: None,
+                local_wait: LocalWaitState::new(),
             },
         );
 }
@@ -451,6 +454,7 @@ async fn the_outcome_history_survives_a_new_attempt() -> Result<()> {
             LastJoinOutcome {
                 outcome: "refused",
                 reason: None,
+                rejected_reason: None,
                 finished_at_ms: index as u64,
             },
         );

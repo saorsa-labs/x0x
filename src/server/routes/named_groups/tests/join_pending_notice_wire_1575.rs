@@ -312,6 +312,7 @@ async fn seed_joiner_attempt(
                 listener_token: None,
                 held_pending_notice: None,
                 artifact_failure: None,
+                local_wait: LocalWaitState::new(),
             },
         );
     (group_key.to_string(), attempt_id.to_string())
