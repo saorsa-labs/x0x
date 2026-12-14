@@ -224,14 +224,14 @@ Names surface in `x0x agent`, agent cards, and V3.1 identity announcements (`dis
 Connect every local AI harness (Claude Code, Antigravity, Gemini CLI, Grok) through one `x0xd` daemon — **no separate listener daemon or external scripts**:
 
 ```bash
-x0x setup                      # all of this in one command; --yes only with the human's consent
-x0x harness enrol claude       # generates sub-agent keypair, mints v2 rider token, joins room, registers wake supervisor
+x0x setup                    # one-command setup; --yes only with human consent
+x0x harness enrol claude     # sub-agent keypair, v2 rider token, room, wake supervisor
 x0x harness enrol antigravity
-x0x harness setup all          # non-destructively merges hooks for Claude, Antigravity, Gemini CLI, Grok
-x0x harness who                # local + cross-machine same-owner directory (Owner Sync v5)
-x0x harness send --as claude antigravity "Review PR #42"    # or target <label>@<machine> or all
-x0x harness inbox --as antigravity [--peek]                 # durable cursor; auto-refreshes via ML-DSA-65 PoP
-x0x mcp --as claude            # bundled stdio JSON-RPC 2.0 MCP server (rider token only; never reads api-token)
+x0x harness setup all        # non-destructively merges hooks for all harnesses
+x0x harness who              # local + cross-machine same-owner directory (Owner Sync v5)
+x0x harness send --as claude antigravity "Review PR #42"  # or <label>@<machine> or all
+x0x harness inbox --as antigravity [--peek]               # durable cursor; ML-DSA-65 PoP auto-refresh
+x0x mcp --as claude          # bundled stdio JSON-RPC 2.0 MCP server (rider token only; never reads api-token)
 ```
 
 - **Auto-refresh & peer vetoes:** Healthy riders rotate tokens silently via `POST /rider/refresh` within 7 d of expiry (30 d default, 90 d max) and notify the owner. Any peer rider can pause an anomalous family via `x0x harness veto --as <me> <sub_id> <family_id> <reason>`; the owner clears vetoes (`x0x owner riders clear-vetoes <id>`) or revokes the family (`x0x owner riders revoke <id>`).
