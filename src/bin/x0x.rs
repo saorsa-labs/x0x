@@ -5089,6 +5089,10 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
     }
     let x0x_path = std::env::current_exe()?;
     let x0xd_path = x0x_path.parent().map(|p| p.join("x0xd"));
+    let remove_autostart = commands::purge::should_remove_autostart(
+        instance,
+        instance.is_some_and(x0x::lifecycle::service::autostart_targets_instance),
+    );
     if instance.is_none() {
         eprintln!("  Binary:  {}", x0x_path.display());
         if let Some(ref d) = x0xd_path {
@@ -5096,6 +5100,8 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
                 eprintln!("  Binary:  {}", d.display());
             }
         }
+    } else if remove_autostart {
+        eprintln!("  Autostart: single autostart job targets this instance and will be removed");
     }
 
     if paths_to_remove.is_empty() {
@@ -5158,6 +5164,16 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
 
     // ── Execute purge ──
     eprintln!();
+    // Unload/disable autostart BEFORE stopping the daemon so launchd/systemd
+    // KeepAlive/Restart=always cannot respawn it while directories are removed.
+    if remove_autostart {
+        eprintln!("Removing autostart...");
+        let _ = tokio::process::Command::new(&x0x_path)
+            .args(["autostart", "--remove"])
+            .output()
+            .await;
+    }
+
     let stop_targets = commands::purge::collect_stop_targets(&paths_to_remove, instance)?;
     for target in &stop_targets {
         match target.as_deref() {
@@ -5172,12 +5188,6 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
     }
 
     if instance.is_none() {
-        eprintln!("Removing autostart...");
-        let _ = tokio::process::Command::new(&x0x_path)
-            .args(["autostart", "--remove"])
-            .output()
-            .await;
-
         eprintln!("Removing harness hooks...");
         let _ = tokio::process::Command::new(&x0x_path)
             .args(["harness", "setup", "--remove"])

@@ -162,6 +162,15 @@ pub fn collect_stop_targets(
     Ok(targets)
 }
 
+/// Whether `purge` must run `autostart --remove` before stopping daemons.
+///
+/// Unscoped purge always removes autostart. A named purge removes autostart
+/// when the single host autostart job launches that same named instance (so
+/// launchd/systemd/Task Scheduler will not restart the daemon during deletion).
+pub fn should_remove_autostart(instance: Option<&str>, autostart_matches_instance: bool) -> bool {
+    instance.is_none() || autostart_matches_instance
+}
+
 /// CLI arguments to invoke `x0x stop` for one purge target.
 pub fn stop_command_args(instance: Option<&str>) -> Vec<String> {
     match instance {
@@ -385,6 +394,14 @@ mod tests {
         assert_eq!(stop_command_args(None), vec!["stop"]);
 
         Ok(())
+    }
+
+    #[test]
+    fn named_purge_removes_autostart_only_when_autostart_targets_same_instance() {
+        assert!(super::should_remove_autostart(None, false));
+        assert!(super::should_remove_autostart(None, true));
+        assert!(super::should_remove_autostart(Some("alice"), true));
+        assert!(!super::should_remove_autostart(Some("alice"), false));
     }
 
     #[test]

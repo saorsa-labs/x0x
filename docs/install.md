@@ -235,7 +235,9 @@ If you delete only the data directory, the keys stay. The next
 To get a new agent ID, also delete the keys directory.
 
 To purge **one** named instance (stops `alice` and removes only `alice`'s two
-directories, keeping the default instance, other named instances, and binaries):
+directories, keeping the default instance, other named instances, and binaries;
+if the single autostart job is configured for `alice`, it is also removed
+before stopping `alice` so the service manager does not restart it):
 
 ```bash
 x0x --name alice purge
