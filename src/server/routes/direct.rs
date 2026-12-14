@@ -1262,7 +1262,7 @@ pub(in crate::server) async fn direct_requests_list(
         .clamp(1, x0x::dm_requests::MAX_TOTAL_REQUESTS);
     let store = Arc::clone(&state.dm_requests);
     let now_ms = now_unix_ms();
-    let result = tokio::task::spawn_blocking(move || {
+    let result = crate::history::run_blocking(move || {
         store.list(
             sender_agent_id.as_deref(),
             sender_user_id.as_deref(),
@@ -1307,7 +1307,7 @@ async fn restore_claimed_request(
     reason: &'static str,
 ) -> bool {
     let id = entry.id.clone();
-    match tokio::task::spawn_blocking(move || store.restore(&entry)).await {
+    match crate::history::run_blocking(move || store.restore(&entry)).await {
         Ok(Ok(())) => true,
         Ok(Err(err)) => {
             tracing::warn!(
@@ -1363,7 +1363,7 @@ pub(in crate::server) async fn direct_requests_accept(
 
     let store = Arc::clone(&state.dm_requests);
     let lookup_id = id.clone();
-    let peeked = match tokio::task::spawn_blocking(move || store.get(&lookup_id, now_ms)).await {
+    let peeked = match crate::history::run_blocking(move || store.get(&lookup_id, now_ms)).await {
         Ok(Ok(Some(entry))) => entry,
         Ok(Ok(None)) => {
             return api_error(StatusCode::NOT_FOUND, "direct request not found").into_response();
@@ -1418,7 +1418,7 @@ pub(in crate::server) async fn direct_requests_accept(
     let (target, entries) = if req.accept_all_from_sender {
         let store = Arc::clone(&state.dm_requests);
         let claim_id = id.clone();
-        match tokio::task::spawn_blocking(move || store.take_for_sender_by_id(&claim_id, now_ms))
+        match crate::history::run_blocking(move || store.take_for_sender_by_id(&claim_id, now_ms))
             .await
         {
             Ok(Ok(Some(claimed))) => claimed,
@@ -1437,7 +1437,7 @@ pub(in crate::server) async fn direct_requests_accept(
     } else {
         let store = Arc::clone(&state.dm_requests);
         let claim_id = id.clone();
-        match tokio::task::spawn_blocking(move || store.take_by_id(&claim_id, now_ms)).await {
+        match crate::history::run_blocking(move || store.take_by_id(&claim_id, now_ms)).await {
             Ok(Ok(Some(entry))) => (entry.clone(), vec![entry]),
             Ok(Ok(None)) => {
                 return api_error(StatusCode::NOT_FOUND, "direct request not found")
@@ -1641,7 +1641,7 @@ pub(in crate::server) async fn direct_requests_drop(
 
     let store = Arc::clone(&state.dm_requests);
     let delete_id = id.clone();
-    let deleted = match tokio::task::spawn_blocking(move || store.delete_by_id(&delete_id)).await {
+    let deleted = match crate::history::run_blocking(move || store.delete_by_id(&delete_id)).await {
         Ok(Ok(Some(entry))) => entry,
         Ok(Ok(None)) => {
             return api_error(StatusCode::NOT_FOUND, "direct request not found").into_response();
@@ -1663,7 +1663,7 @@ pub(in crate::server) async fn direct_requests_drop(
         }
         let store = Arc::clone(&state.dm_requests);
         let sender_hex = deleted.sender_agent_id.clone();
-        match tokio::task::spawn_blocking(move || store.delete_for_sender(&sender_hex)).await {
+        match crate::history::run_blocking(move || store.delete_for_sender(&sender_hex)).await {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => {
                 return api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();

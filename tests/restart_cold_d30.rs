@@ -457,6 +457,20 @@ async fn restart_cold_dm_sent_first_completes_within_5s() {
     let (a, mut b) = warm_pair(root.path()).await;
     let _group = share_group(&a, &b, "d30-warm").await;
     let a_hex = a.agent_id_hex().await;
+    // #2496: only A trusts B before B restarts so A delivers B's first cold DM immediately
+    // while B remains cold across restart.
+    let b_hex = b.agent_id_hex().await;
+    let trust_resp = a
+        .post(
+            "/contacts",
+            serde_json::json!({ "agent_id": b_hex, "trust_level": "trusted" }),
+        )
+        .await;
+    assert!(
+        trust_resp.status().is_success(),
+        "POST /contacts on a failed: {}",
+        trust_resp.status()
+    );
 
     b.restart().await;
 
@@ -542,6 +556,32 @@ async fn restart_cold_file_offer_reaches_peer_within_5s() {
     let (a, mut b) = warm_pair(root.path()).await;
     let _group = share_group(&a, &b, "d30-warm").await;
     let a_hex = a.agent_id_hex().await;
+    // #2496: bidirectional file transfer sends Offer (B->A) and Accept + FileControlAck
+    // (A<->B), so both peers trust each other as contacts before B's cold restart;
+    // b.restart() still clears all in-memory caches.
+    let b_hex = b.agent_id_hex().await;
+    let trust_resp = a
+        .post(
+            "/contacts",
+            serde_json::json!({ "agent_id": b_hex, "trust_level": "trusted" }),
+        )
+        .await;
+    assert!(
+        trust_resp.status().is_success(),
+        "POST /contacts on a failed: {}",
+        trust_resp.status()
+    );
+    let trust_b_resp = b
+        .post(
+            "/contacts",
+            serde_json::json!({ "agent_id": a_hex, "trust_level": "trusted" }),
+        )
+        .await;
+    assert!(
+        trust_b_resp.status().is_success(),
+        "POST /contacts on b failed: {}",
+        trust_b_resp.status()
+    );
 
     // The file B will offer after the restart.
     let contents = b"d30 restart-cold file offer payload";
