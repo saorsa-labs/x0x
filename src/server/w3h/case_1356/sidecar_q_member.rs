@@ -48,16 +48,18 @@
 //! write to J (except membership and plane hello frames) is dropped: the
 //! first VM run showed a confirmed member gets A's commits by a route
 //! other than the metadata topic. Gossip replays the messages of those
-//! windows (A's direct deliveries on J's DM inbox and the DM bus) later,
-//! from A, M1 and M2. A replay to J is dropped until J shows
-//! `catching_up`; then the replays of the r+3 window pass, delivered a
-//! quarter tick after one of J's S3 worker ticks, and those of the r+4
-//! window stay held until the restart. Thus J applies r+3 only after it
-//! arms A's ATA (a replay that came first let J apply r+3 unarmed, with no
-//! `.grecov`, in about 1 run in 8), and the case stops J before its next
-//! tick: J is a confirmed member, so it keeps no queued terminal, and that
-//! tick retires the converged one-link ATA and removes the `.grecov`
-//! (about 1 run in 25 when r+3 landed just before a tick).
+//! windows later from A, M1 and M2. A replay to J is dropped until J shows
+//! `catching_up`; then the replays of the r+3 window pass (on the metadata
+//! topic as well as DM topics, avoiding the 120 s DM envelope lifetime on
+//! delayed DM replays), delivered a quarter tick after one of J's S3
+//! worker ticks, while those of the r+4 window stay held until the restart
+//! (when `released == u64::MAX`, metadata-topic writes to J are held again).
+//! Thus J applies r+3 only after it arms A's ATA (a replay that came first
+//! let J apply r+3 unarmed, with no `.grecov`, in about 1 run in 8), and
+//! the case stops J before its next tick: J is a confirmed member, so it
+//! keeps no queued terminal, and that tick retires the converged one-link
+//! ATA and removes the `.grecov` (about 1 run in 25 when r+3 landed just
+//! before a tick).
 //! B's messages then reach J (not A), so B's r+2′ reaches J. J's
 //! writes are dropped from its first write at r+3 until its graceful stop
 //! ([`MuteAtEnd`]), so J cannot ask for r+4 before the restart, and every
@@ -247,14 +249,22 @@ impl Policy {
             .is_some_and(|revision| *revision > self.released.load(Ordering::SeqCst))
     }
 
+    fn released_segment_replay(&self, msg_id: [u8; 32]) -> bool {
+        let released = self.released.load(Ordering::SeqCst);
+        if released == 0 || released == u64::MAX {
+            return false;
+        }
+        let Ok(held) = self.held.lock() else {
+            return false;
+        };
+        held.get(&msg_id)
+            .is_some_and(|revision| *revision <= released)
+    }
+
     fn drops(&self, f: &Frame) -> bool {
         let from_b = f.origin == self.b && self.a_and_j.contains(&f.dst);
         let to_b = self.a_and_j.contains(&f.origin) && f.dst == self.b;
         let b_cut = to_b || (from_b && !(self.b_to_j && f.dst == self.j));
-        let meta = self.meta_to_j
-            && f.dst == self.j
-            && f.topic == Some(self.topic)
-            && !(self.b_to_j && f.origin == self.b);
         let all = self.all_to_j
             && f.dst == self.j
             && !matches!(
@@ -265,6 +275,11 @@ impl Policy {
         let replay = f
             .msg_id
             .is_some_and(|id| self.replay_held(id, f.dst == self.j));
+        let meta = self.meta_to_j
+            && f.dst == self.j
+            && f.topic == Some(self.topic)
+            && !(self.b_to_j && f.origin == self.b)
+            && !f.msg_id.is_some_and(|id| self.released_segment_replay(id));
         b_cut || meta || all || replay
     }
 
@@ -839,11 +854,27 @@ fn w3h_1356_q_member_shapes() {
         ..frame(a, j, None)
     };
     assert!(!policy.drops(&membership), "membership passes");
+    let meta_r3 = Frame {
+        msg_id: Some([0x33; 32]),
+        ..frame(a, key(4), Some([9; 32]))
+    };
+    assert!(
+        !policy.drops(&meta_r3),
+        "r+3 metadata message between other nodes passes and records msg_id"
+    );
     assert!(
         !policy.drops(&frame(a, key(4), Some([6; 32]))),
         "a message between other nodes passes"
     );
     policy.sealing = 4;
+    let meta_r4 = Frame {
+        msg_id: Some([0x44; 32]),
+        ..frame(a, key(4), Some([9; 32]))
+    };
+    assert!(
+        !policy.drops(&meta_r4),
+        "r+4 metadata message between other nodes passes and records msg_id"
+    );
     assert!(
         !policy.drops(&frame(a, key(4), Some([5; 32]))),
         "a message of the r+4 window between other nodes passes"
@@ -853,6 +884,14 @@ fn w3h_1356_q_member_shapes() {
         "a replay keeps the window it was first carried in"
     );
     policy.all_to_j = false;
+    assert!(
+        policy.drops(&Frame { dst: j, ..meta_r3 }),
+        "held r+3 metadata replay to J is dropped before release"
+    );
+    assert!(
+        policy.drops(&Frame { dst: j, ..meta_r4 }),
+        "held r+4 metadata replay to J is dropped before release"
+    );
     assert!(
         policy.drops(&frame(key(4), j, Some([6; 32]))),
         "its later relay to J is held"
@@ -875,6 +914,18 @@ fn w3h_1356_q_member_shapes() {
         "once J is armed a replay of the r+3 window passes"
     );
     assert!(
+        !policy.drops(&Frame { dst: j, ..meta_r3 }),
+        "once J is armed a released r+3 replay passes on the metadata topic"
+    );
+    assert!(
+        policy.drops(&Frame { dst: j, ..meta_r4 }),
+        "an r+4 replay on the metadata topic stays held"
+    );
+    assert!(
+        policy.drops(&frame(a, j, Some([9; 32]))),
+        "an unheld metadata-topic frame stays held"
+    );
+    assert!(
         policy.drops(&frame(a, j, Some([5; 32]))),
         "a replay of the r+4 window stays held"
     );
@@ -882,6 +933,14 @@ fn w3h_1356_q_member_shapes() {
     assert!(
         !policy.drops(&frame(a, j, Some([5; 32]))),
         "after the restart every replay passes"
+    );
+    assert!(
+        policy.drops(&Frame { dst: j, ..meta_r3 }),
+        "after the restart metadata-topic writes to J are held again"
+    );
+    assert!(
+        policy.drops(&Frame { dst: j, ..meta_r4 }),
+        "after the restart r+4 metadata-topic writes to J remain held"
     );
     policy.b_to_j = true;
     assert!(
