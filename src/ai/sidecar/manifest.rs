@@ -9,7 +9,7 @@ use crate::ai::sidecar::SidecarError;
 use crate::upgrade::signature::{verify_bytes_signature_with_key, RELEASE_SIGNING_KEY};
 
 /// Supported schema version for [`SidecarManifest`].
-pub const SIDECAR_MANIFEST_SCHEMA: u32 = 1;
+pub const SIDECAR_MANIFEST_SCHEMA: u32 = 2;
 
 /// Domain-separation prefix prepended to raw sidecar manifest JSON bytes before signing.
 pub const SIDECAR_MANIFEST_SIGNING_DOMAIN: &[u8] = b"x0x-llama-sidecar-manifest-v1\0";
@@ -17,7 +17,7 @@ pub const SIDECAR_MANIFEST_SIGNING_DOMAIN: &[u8] = b"x0x-llama-sidecar-manifest-
 const MAX_TAG_LEN: usize = 64;
 const MAX_TARGET_LEN: usize = 64;
 const MAX_URL_LEN: usize = 1024;
-const MAX_BINARY_PATH_LEN: usize = 255;
+const MAX_FILE_PATH_LEN: usize = 255;
 const SHA256_HEX_LEN: usize = 64;
 
 /// Supported archive container formats for sidecar artifacts.
@@ -43,6 +43,64 @@ impl ArchiveFormat {
     }
 }
 
+/// Role of a pinned file inside a [`SidecarArtifact`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidecarFileKind {
+    /// The single `llama-server` executable to launch.
+    Executable,
+    /// A sibling shared library loaded alongside the executable.
+    SharedLibrary,
+}
+
+/// One pinned file inside a [`SidecarArtifact`] to extract and verify before every run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarFile {
+    /// Safe relative path inside the release archive.
+    pub path_in_archive: String,
+    /// Exact 64-character lowercase hex SHA-256 digest of the extracted file bytes.
+    pub sha256: String,
+    /// Role of this file (`executable` or `shared_library`).
+    pub kind: SidecarFileKind,
+}
+
+impl SidecarFile {
+    /// Basename installed inside `<dest_dir>/llama-<tag>/`.
+    #[must_use]
+    pub fn installed_name(&self) -> Option<&str> {
+        let name = self
+            .path_in_archive
+            .rsplit_once('/')
+            .map_or(self.path_in_archive.as_str(), |(_, file)| file);
+        (!name.is_empty()).then_some(name)
+    }
+
+    /// Parent directory inside the archive (`""` when the file is at the archive root).
+    #[must_use]
+    pub(crate) fn archive_parent_dir(&self) -> &str {
+        self.path_in_archive
+            .rsplit_once('/')
+            .map_or("", |(dir, _)| dir)
+    }
+
+    /// Validate path safety, lowercase hex SHA-256, and role-specific filename constraints.
+    pub fn validate(&self) -> Result<(), SidecarError> {
+        validate_file_path_in_archive(&self.path_in_archive)?;
+        validate_sha256(&self.sha256)?;
+        let Some(name) = self.installed_name() else {
+            return Err(SidecarError::InvalidFilePath(self.path_in_archive.clone()));
+        };
+        if name.starts_with('.') {
+            return Err(SidecarError::InvalidFilePath(self.path_in_archive.clone()));
+        }
+        if self.kind == SidecarFileKind::SharedLibrary && !is_shared_library_filename(name) {
+            return Err(SidecarError::InvalidSharedLibraryName(name.to_string()));
+        }
+        Ok(())
+    }
+}
+
 /// One platform-specific pinned `llama-server` release archive inside a [`SidecarManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,12 +113,13 @@ pub struct SidecarArtifact {
     pub sha256: String,
     /// Exact archive byte length.
     pub size_bytes: u64,
-    /// Relative path to the single `llama-server` executable inside the archive.
-    pub binary_path_in_archive: String,
+    /// Signed list of files to extract and verify before every run (exactly one
+    /// [`SidecarFileKind::Executable`] and zero or more [`SidecarFileKind::SharedLibrary`] entries).
+    pub files: Vec<SidecarFile>,
 }
 
 impl SidecarArtifact {
-    /// Validate every pinned field of this artifact record fail-closed.
+    /// Validate every pinned field and file entry of this artifact record fail-closed.
     pub fn validate(&self) -> Result<(), SidecarError> {
         validate_target(&self.target)?;
         validate_https_url(&self.url)?;
@@ -70,7 +129,33 @@ impl SidecarArtifact {
                 target: self.target.clone(),
             });
         }
-        validate_binary_path_in_archive(&self.binary_path_in_archive)?;
+
+        let mut seen_paths = BTreeSet::new();
+        let mut seen_names = BTreeSet::new();
+        let mut executable_count = 0usize;
+
+        for file in &self.files {
+            file.validate()?;
+            if !seen_paths.insert(file.path_in_archive.as_str()) {
+                return Err(SidecarError::DuplicateFilePath(
+                    file.path_in_archive.clone(),
+                ));
+            }
+            if let Some(name) = file.installed_name() {
+                if !seen_names.insert(name) {
+                    return Err(SidecarError::DuplicateInstalledFileName(name.to_string()));
+                }
+            }
+            if file.kind == SidecarFileKind::Executable {
+                executable_count += 1;
+            }
+        }
+
+        if executable_count != 1 {
+            return Err(SidecarError::InvalidExecutableCount {
+                count: executable_count,
+            });
+        }
         Ok(())
     }
 
@@ -80,13 +165,21 @@ impl SidecarArtifact {
             url: self.url.clone(),
         })
     }
+
+    /// Return the single pinned executable entry if present.
+    #[must_use]
+    pub fn executable_file(&self) -> Option<&SidecarFile> {
+        self.files
+            .iter()
+            .find(|file| file.kind == SidecarFileKind::Executable)
+    }
 }
 
 /// ML-DSA-65 signed manifest pinning a single `llama.cpp` release tag across platforms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SidecarManifest {
-    /// Schema version (must be `1`).
+    /// Schema version (must be `2`).
     pub schema: u32,
     /// Pinned upstream `llama.cpp` release tag (never `"latest"`).
     pub llama_cpp_tag: String,
@@ -250,7 +343,7 @@ fn validate_https_url(url: &str) -> Result<(), SidecarError> {
     Ok(())
 }
 
-fn validate_sha256(sha256: &str) -> Result<(), SidecarError> {
+pub(crate) fn validate_sha256(sha256: &str) -> Result<(), SidecarError> {
     if sha256.len() == SHA256_HEX_LEN
         && sha256
             .bytes()
@@ -262,9 +355,9 @@ fn validate_sha256(sha256: &str) -> Result<(), SidecarError> {
     }
 }
 
-pub(crate) fn validate_binary_path_in_archive(path: &str) -> Result<(), SidecarError> {
+pub(crate) fn validate_file_path_in_archive(path: &str) -> Result<(), SidecarError> {
     if path.is_empty()
-        || path.len() > MAX_BINARY_PATH_LEN
+        || path.len() > MAX_FILE_PATH_LEN
         || path.starts_with('/')
         || path.ends_with('/')
         || path.contains('\\')
@@ -274,13 +367,13 @@ pub(crate) fn validate_binary_path_in_archive(path: &str) -> Result<(), SidecarE
         || path.bytes().any(|b| b.is_ascii_control())
         || Path::new(path).is_absolute()
     {
-        return Err(SidecarError::InvalidBinaryPath(path.to_string()));
+        return Err(SidecarError::InvalidFilePath(path.to_string()));
     }
 
     let mut saw_normal = false;
     for segment in path.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(SidecarError::InvalidBinaryPath(path.to_string()));
+            return Err(SidecarError::InvalidFilePath(path.to_string()));
         }
     }
     for comp in Path::new(path).components() {
@@ -290,14 +383,50 @@ pub(crate) fn validate_binary_path_in_archive(path: &str) -> Result<(), SidecarE
             | Component::ParentDir
             | Component::RootDir
             | Component::Prefix(_) => {
-                return Err(SidecarError::InvalidBinaryPath(path.to_string()));
+                return Err(SidecarError::InvalidFilePath(path.to_string()));
             }
         }
     }
     if !saw_normal {
-        return Err(SidecarError::InvalidBinaryPath(path.to_string()));
+        return Err(SidecarError::InvalidFilePath(path.to_string()));
     }
     Ok(())
+}
+
+pub(crate) fn is_shared_library_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > MAX_FILE_PATH_LEN
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains(':')
+        || name.contains("..")
+        || name.starts_with('.')
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return false;
+    }
+    let Some(after_lib) = name.strip_prefix("lib") else {
+        return false;
+    };
+    if let Some(stem) = after_lib.strip_suffix(".dylib") {
+        return !stem.is_empty() && !stem.starts_with('.') && !stem.ends_with('.');
+    }
+    if let Some(stem) = after_lib.strip_suffix(".so") {
+        return !stem.is_empty() && !stem.starts_with('.') && !stem.ends_with('.');
+    }
+    if let Some((stem, suffix)) = after_lib.split_once(".so.") {
+        return !stem.is_empty()
+            && !stem.starts_with('.')
+            && !stem.ends_with('.')
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && !suffix.starts_with('.')
+            && !suffix.ends_with('.');
+    }
+    false
 }
 
 #[cfg(test)]
@@ -318,12 +447,28 @@ mod tests {
     }
 
     fn sample_artifact(target: &str, url: &str) -> SidecarArtifact {
+        let lib_name = if target.contains("darwin") {
+            "build/bin/libllama.0.dylib"
+        } else {
+            "build/bin/libllama.so.0"
+        };
         SidecarArtifact {
             target: target.to_string(),
             url: url.to_string(),
             sha256: "a".repeat(64),
             size_bytes: 12_345_678,
-            binary_path_in_archive: "build/bin/llama-server".to_string(),
+            files: vec![
+                SidecarFile {
+                    path_in_archive: "build/bin/llama-server".to_string(),
+                    sha256: "b".repeat(64),
+                    kind: SidecarFileKind::Executable,
+                },
+                SidecarFile {
+                    path_in_archive: lib_name.to_string(),
+                    sha256: "c".repeat(64),
+                    kind: SidecarFileKind::SharedLibrary,
+                },
+            ],
         }
     }
 
@@ -353,6 +498,10 @@ mod tests {
             .artifact_for_target("aarch64-apple-darwin")
             .unwrap();
         assert_eq!(mac.archive_format().unwrap(), ArchiveFormat::TarGz);
+        assert_eq!(
+            mac.executable_file().unwrap().path_in_archive,
+            "build/bin/llama-server"
+        );
         let linux = manifest
             .artifact_for_target("x86_64-unknown-linux-gnu")
             .unwrap();
@@ -360,17 +509,21 @@ mod tests {
         assert!(manifest
             .artifact_for_target("aarch64-pc-windows-msvc")
             .is_none());
+
+        let mut single_file = sample_manifest();
+        single_file.artifacts[0].files.truncate(1);
+        single_file.validate().unwrap();
     }
 
     #[test]
     fn manifest_rejects_bad_schema_tag_empty_and_duplicate_target() {
         let mut bad_schema = sample_manifest();
-        bad_schema.schema = 2;
+        bad_schema.schema = 1;
         assert!(matches!(
             bad_schema.validate(),
             Err(SidecarError::UnsupportedSchema {
-                expected: 1,
-                actual: 2
+                expected: SIDECAR_MANIFEST_SCHEMA,
+                actual: 1
             })
         ));
 
@@ -409,7 +562,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_rejects_bad_urls_hex_size_targets_and_paths() {
+    fn manifest_rejects_bad_urls_hex_size_targets_paths_and_file_rules() {
         for bad_url in [
             "",
             "http://github.com/ggml-org/llama.cpp/releases/download/b5000/a.tar.gz",
@@ -445,6 +598,20 @@ mod tests {
             assert!(
                 matches!(m.validate(), Err(SidecarError::InvalidSha256(_))),
                 "expected sha256 {bad_sha:?} to fail"
+            );
+
+            let mut m_file = sample_manifest();
+            m_file.artifacts[0].files[0].sha256 = bad_sha.to_string();
+            assert!(
+                matches!(m_file.validate(), Err(SidecarError::InvalidSha256(_))),
+                "expected file sha256 {bad_sha:?} to fail"
+            );
+
+            let mut m_lib = sample_manifest();
+            m_lib.artifacts[0].files[1].sha256 = bad_sha.to_string();
+            assert!(
+                matches!(m_lib.validate(), Err(SidecarError::InvalidSha256(_))),
+                "expected shared library sha256 {bad_sha:?} to fail"
             );
         }
 
@@ -485,20 +652,105 @@ mod tests {
             "llama\0server",
             "llama\nserver",
             "foo..bar/llama-server",
+            "bin/.hidden",
         ] {
             let mut m = sample_manifest();
-            m.artifacts[0].binary_path_in_archive = bad_path.to_string();
+            m.artifacts[0].files[0].path_in_archive = bad_path.to_string();
             assert!(
-                matches!(m.validate(), Err(SidecarError::InvalidBinaryPath(_))),
-                "expected binary_path_in_archive {bad_path:?} to fail"
+                matches!(m.validate(), Err(SidecarError::InvalidFilePath(_))),
+                "expected path_in_archive {bad_path:?} to fail"
             );
         }
+
+        for good_lib in [
+            "libllama.dylib",
+            "libllama.0.dylib",
+            "libllama.0.0.13132.dylib",
+            "libggml-metal.dylib",
+            "libggml-cpu.so",
+            "libllama.so.0",
+            "libllama.so.0.0.13132",
+            "libstdc++.so.6",
+        ] {
+            assert!(
+                is_shared_library_filename(good_lib),
+                "expected {good_lib:?} to be accepted"
+            );
+        }
+
+        for bad_lib in [
+            "llama-server",
+            "ggml-rpc-server",
+            "evil.dylib",
+            "evil.so",
+            "evil.so.0",
+            "lib.dylib",
+            "lib.so",
+            "lib.so.0",
+            "lib.0.dylib",
+            "libfoo.so.",
+            "libfoo.so.abc",
+            "libfoo.dylib.bak",
+            "libfoo.dll",
+            "libfoo bar.dylib",
+        ] {
+            let mut m = sample_manifest();
+            m.artifacts[0].files[1].path_in_archive = format!("build/bin/{bad_lib}");
+            assert!(
+                matches!(m.validate(), Err(SidecarError::InvalidSharedLibraryName(_))),
+                "expected shared library {bad_lib:?} to be rejected"
+            );
+        }
+
+        let mut no_files = sample_manifest();
+        no_files.artifacts[0].files.clear();
+        assert!(matches!(
+            no_files.validate(),
+            Err(SidecarError::InvalidExecutableCount { count: 0 })
+        ));
+
+        let mut only_lib = sample_manifest();
+        only_lib.artifacts[0].files.remove(0);
+        assert!(matches!(
+            only_lib.validate(),
+            Err(SidecarError::InvalidExecutableCount { count: 0 })
+        ));
+
+        let mut two_exes = sample_manifest();
+        two_exes.artifacts[0].files.push(SidecarFile {
+            path_in_archive: "build/bin/llama-cli".to_string(),
+            sha256: "d".repeat(64),
+            kind: SidecarFileKind::Executable,
+        });
+        assert!(matches!(
+            two_exes.validate(),
+            Err(SidecarError::InvalidExecutableCount { count: 2 })
+        ));
+
+        let mut dup_path = sample_manifest();
+        let cloned_lib = dup_path.artifacts[0].files[1].clone();
+        dup_path.artifacts[0].files.push(cloned_lib);
+        assert!(matches!(
+            dup_path.validate(),
+            Err(SidecarError::DuplicateFilePath(_))
+        ));
+
+        let mut dup_name = sample_manifest();
+        dup_name.artifacts[0].files.push(SidecarFile {
+            path_in_archive: "other/libllama.0.dylib".to_string(),
+            sha256: "d".repeat(64),
+            kind: SidecarFileKind::SharedLibrary,
+        });
+        assert!(matches!(
+            dup_name.validate(),
+            Err(SidecarError::DuplicateInstalledFileName(name)) if name == "libllama.0.dylib"
+        ));
     }
 
     #[test]
     fn serde_denies_unknown_fields() {
         let json = serde_json::json!({
-            "schema": 1,
+            "schema": SIDECAR_MANIFEST_SCHEMA,
             "llama_cpp_tag": "b5000",
             "issued_at": 1796774400u64,
             "artifacts": [],
@@ -511,10 +763,30 @@ mod tests {
             "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/a.tar.gz",
             "sha256": "a".repeat(64),
             "size_bytes": 100u64,
-            "binary_path_in_archive": "llama-server",
+            "files": [{
+                "path_in_archive": "llama-server",
+                "sha256": "b".repeat(64),
+                "kind": "executable"
+            }],
             "extra": 1
         });
         assert!(serde_json::from_value::<SidecarArtifact>(artifact_json).is_err());
+
+        let file_extra = serde_json::json!({
+            "path_in_archive": "llama-server",
+            "sha256": "b".repeat(64),
+            "kind": "executable",
+            "extra": true
+        });
+        assert!(serde_json::from_value::<SidecarFile>(file_extra).is_err());
+
+        let missing_files = serde_json::json!({
+            "target": "aarch64-apple-darwin",
+            "url": "https://github.com/ggml-org/llama.cpp/releases/download/b5000/a.tar.gz",
+            "sha256": "a".repeat(64),
+            "size_bytes": 100u64
+        });
+        assert!(serde_json::from_value::<SidecarArtifact>(missing_files).is_err());
     }
 
     #[test]
@@ -531,6 +803,22 @@ mod tests {
         tampered_json[0] ^= 0x01;
         assert!(matches!(
             verify_signed_sidecar_manifest(&tampered_json, &sig, &pk),
+            Err(SidecarError::Signature(_))
+        ));
+
+        let mut tampered_exe_hash = manifest.clone();
+        tampered_exe_hash.artifacts[0].files[0].sha256 = "d".repeat(64);
+        let tampered_exe_json = serde_json::to_vec(&tampered_exe_hash).unwrap();
+        assert!(matches!(
+            verify_signed_sidecar_manifest(&tampered_exe_json, &sig, &pk),
+            Err(SidecarError::Signature(_))
+        ));
+
+        let mut tampered_lib_hash = manifest.clone();
+        tampered_lib_hash.artifacts[0].files[1].sha256 = "e".repeat(64);
+        let tampered_lib_json = serde_json::to_vec(&tampered_lib_hash).unwrap();
+        assert!(matches!(
+            verify_signed_sidecar_manifest(&tampered_lib_json, &sig, &pk),
             Err(SidecarError::Signature(_))
         ));
 
@@ -560,7 +848,7 @@ mod tests {
             Err(SidecarError::Signature(_))
         ));
 
-        let invalid_json = br#"{"schema":1,"llama_cpp_tag":"b5000","issued_at":1,"artifacts":[]}"#;
+        let invalid_json = br#"{"schema":2,"llama_cpp_tag":"b5000","issued_at":1,"artifacts":[]}"#;
         let invalid_sig = sign_manifest(&sk, invalid_json);
         assert!(matches!(
             verify_signed_sidecar_manifest(invalid_json, &invalid_sig, &pk),
