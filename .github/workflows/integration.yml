@@ -88,15 +88,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
-      # The x0x library test crate (`--lib`) is a single rustc unit and the
-      # dominant memory peak of this build (about 17 GiB RSS measured locally
-      # on macOS aarch64 via `/usr/bin/time -l`, not on the hosted runner,
-      # where RSS accounting differs from Linux). Every failed hosted run of
-      # this job died inside that rustc invocation, and `ci.yml` `Test Suite`
-      # uses the same `ci-hosted` profile plus 12 GB swap for the same crate
-      # (as does `integration-core` for swap). Pairing them here is expected
-      # to remove the SIGTERM (143) / lost-runner kills, to be confirmed by
-      # the first runs of this PR and the next `main` runs.
+      # The x0x library test crate (`--lib`) already compiles and runs all
+      # `--lib` property tests (`src/presence.rs`, `src/kv/*`) in `ci.yml`
+      # (`Test Suite`). Compiling `--lib` a second time here caused hosted
+      # runners to die from memory pressure (~17 GiB RSS peak on `rustc`).
+      # Keeping 12 GB swap with `--build-jobs 1 --cargo-profile ci-hosted`
+      # gives the eight `tests/proptest_*.rs` binaries ample headroom.
       - name: Add build swap
         shell: bash
         run: |
@@ -107,40 +104,28 @@ jobs:
           free -m
           df -h /
       - name: Run property tests
-        # Scope compilation to ONLY the targets that host property tests
-        # (--lib + the eight tests/proptest_*.rs binaries) instead of the
-        # whole workspace. The full-workspace build links ~72 debug binaries
-        # in parallel, which OOM-kills the runner; this caps it to 9 targets.
+        # Scope compilation to ONLY the eight integration property-test
+        # binaries (`tests/proptest_*.rs`) instead of `--lib` or the whole
+        # workspace. All `--lib` property tests (`src/presence.rs`,
+        # `src/kv/*`; none match `w3h_` or `X0X_HOSTED_SKIP`) already run in
+        # `ci.yml`'s `Test Suite` job, so building `--lib` again here only
+        # duplicated the ~17 GiB peak `rustc` unit that OOM-killed hosted
+        # runners.
         #
         # The filter is binary-scoped on purpose: the tests/proptest_*.rs
         # suites name their test functions descriptively (e.g.
-        # `blocked_overrides_all`), NOT `proptest_*`, so a name filter like
-        # `test(/proptest/)` silently matched only the proptest-named tests
-        # in src/presence.rs and skipped the integration-file property tests.
-        # `test(/^proptest_/) | test(/proptest/)` pulls in those lib tests;
-        # the eight `binary(...)` clauses cover the rest (63 tests total).
+        # `blocked_overrides_all`), NOT `proptest_*`, so the eight
+        # `binary(...)` clauses cover all integration property-test targets.
         #
-        # Build memory & profile (`--build-jobs 1 --cargo-profile ci-hosted`):
-        # Serialising the build prevents concurrent rustc/linker peaks (added
-        # after run 40530790509). In local macOS aarch64 A/B benchmarks
-        # (`/usr/bin/time -l`, rustc 1.95.0, CARGO_INCREMENTAL=0 — measured
-        # locally, not on the hosted runner), `ci-hosted` (debug=0, lto=off,
-        # x0x opt-level=0, codegen-units=256) cut `target/` disk usage by 51.8%
-        # (5,974 -> 2,879 MiB), cold wall time by 10.5% (873 -> 781 s), and
-        # max RSS by ~494 MiB (18,038 -> 17,543 MiB; peak single `rustc` on
-        # `x0x` lib test 17,894 -> 17,383 MiB, about 17 GiB RSS on macOS,
-        # where RSS accounting differs from Linux). Every failed hosted run
-        # died inside that lib-test `rustc`, and `ci.yml` `Test Suite` uses
-        # the same `ci-hosted` profile plus 12 GB swap for the same crate;
-        # combining them here is expected to remove the SIGTERM (143) /
-        # lost-runner kills, to be confirmed by the first runs of this PR and
-        # the next `main` runs.
+        # `--build-jobs 1 --cargo-profile ci-hosted` serializes the build and
+        # uses `debug=0, lto=off, opt-level=0, codegen-units=256` to keep disk
+        # and memory pressure low on the 4-vCPU / 16 GiB hosted runner.
         run: |
-          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --cargo-profile ci-hosted --lib \
+          bash scripts/ci/nextest-isolated.sh --locked --all-features --build-jobs 1 --cargo-profile ci-hosted \
             --test proptest_connectivity --test proptest_crdt --test proptest_files \
             --test proptest_groups --test proptest_kv --test proptest_mls \
             --test proptest_presence --test proptest_trust \
-            -- -E 'binary(proptest_connectivity) | binary(proptest_crdt) | binary(proptest_files) | binary(proptest_groups) | binary(proptest_kv) | binary(proptest_mls) | binary(proptest_presence) | binary(proptest_trust) | test(/^proptest_/) | test(/proptest/)'
+            -- -E 'binary(proptest_connectivity) | binary(proptest_crdt) | binary(proptest_files) | binary(proptest_groups) | binary(proptest_kv) | binary(proptest_mls) | binary(proptest_presence) | binary(proptest_trust)'
 
   # ── Integration tests — split into parallel jobs (issue #197) ──────────
   #    The old monolithic `integration` job ran ~10 suites sequentially
