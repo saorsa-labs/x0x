@@ -6451,7 +6451,7 @@ mod tests {
     /// the doctor is quiet again.
     #[test]
     fn a_refused_merge_reaches_the_doctor_warning() {
-        use crate::cli::commands::daemon::{store_integrity_check, DoctorCheckStatus};
+        use crate::lifecycle::service::{store_integrity_check, DoctorCheckStatus};
         let doctor = |s: &KvStore| {
             let image = serde_json::to_value(s.image_status().expect("group store"))
                 .expect("status serializes");

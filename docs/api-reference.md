@@ -2063,7 +2063,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2167,6 +2167,70 @@ Reusing a `logical_id` for *different* payload bytes is a **409
 > reinterpreted. Choose receipt semantics with `require_durable_app_ack`
 > instead.
 
+### Per-request ACK timeout (#2378)
+
+`ack_timeout_ms` (CLI `--ack-timeout-ms`) sets the per-attempt ACK timeout
+for this one send. The daemon clamps it to 2000–20000 ms; a value out of range
+is clamped, not refused. Without it each attempt waits 8000 ms. The send makes
+two attempts with one backoff equal to the attempt timeout, so the ACK window
+is three times the value: 24 s by default, 60 s at 20000 ms. A durable 504
+reports that window as `ack_window_ms`. Other daemon senders (WebSocket,
+stores, group control) keep their own timeouts.
+
+A non-durable send (`require_durable_app_ack: false`) also waits per attempt
+for its ACK, so it accepts the field. A queued send (`deliver_until_ms`) uses
+the worker's own attempt budget (15 s, shortened by the deadline), so the two
+fields together are 400 `ack_timeout_with_deliver_until`; the CLI refuses
+`--ack-timeout-ms` with `--deliver-until-ms`. When `--ack-timeout-ms` is passed,
+`x0x direct send` raises its client HTTP timeout from 90 s to 125 s
+(`DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT`) so it outlasts the worst-case 118.75 s
+daemon send budget (`ack_timeout_ms = 20000`) and still receives the 504 body.
+
+Do not confuse it with `require_ack_ms`: that field is a post-send liveness
+probe of the recipient's receive pipeline and does not change how long the
+send waits for the message ACK.
+
+### Queue on ACK timeout (#2378, opt-in)
+
+`queue_on_ack_timeout_ms` (CLI `--queue-on-timeout <duration>`) is off by
+default. Absent or 0, a durable ACK timeout is the 504 `ack_unknown` described
+above. Set to a horizon in ms, it changes only this case: the durable
+synchronous send timed out (`error: "timeout"`) after its envelope was
+published and the ACK wait ran (`ack_wait_ms > 0`), for any `reason`. The
+daemon then stores the send on the [queued send](#queued-durable-send-1109)
+outbox under the same `logical_id` (the caller's or the `auto:` id) and so
+the same `request_id`, with `deliver_until_ms` = now + the horizon (clamped
+to 24 h), and answers 202:
+
+```json
+{"ok": true, "outcome": "queued", "queued_after": "ack_timeout",
+ "logical_id": "auto:0b6c...", "agent_id": "8a3f...", "request_id": "5c1e...",
+ "deliver_until_ms": 1795000900000, "reason": "ack_timeout",
+ "strict_gate_ms": 12, "publish_ms": 3000, "ack_wait_ms": 24000,
+ "elapsed_ms": 27012, "budget_stage": "ack_wait_ms"}
+```
+
+`queued` is not delivered: the message may still arrive, late or by a worker
+retry (the recipient deduplicates the same `request_id`). Read the outcome
+with `GET /direct/receipts/:logical_id`; it reads `queued`, then `delivered`
+(or `expired`, `failed`, `cancelled`), as for any queued send.
+
+The plain 504 still answers when the send timed out before any ACK wait
+(`ack_wait_ms` 0, for example the 3 s strict gate), and when the outbox
+refuses the send (full, `idempotency_conflict`, `send_in_flight`, write
+failure). Every other error, including the strict-gate 404/409 refusals,
+answers as before. The field needs durable delivery: with
+`require_durable_app_ack: false` it is 400
+`queue_on_ack_timeout_requires_durable_ack`. With `deliver_until_ms` it is
+400 `queue_on_ack_timeout_with_deliver_until`, because that send is queued
+from the start. The CLI refuses `--queue-on-timeout` with `--no-durable-ack`
+and with `--deliver-until-ms`.
+
+`--queue-on-timeout` takes plain seconds (`900`) or `90s`, `15m`, `2h`. A
+202 still exits 0, so a script must read `outcome`: `queued` is not
+delivered. Text output also prints `QUEUED, not delivered` and the
+`x0x direct receipt <logical_id> <agent_id>` command on stderr.
+
 ### Direct send ACK transport diagnostics
 
 On a successful `POST /direct/send`, `path` names the payload send strategy.
@@ -2191,6 +2255,9 @@ Notable codes:
 | 400 | `deliver_until_requires_logical_id` | `deliver_until_ms` without `logical_id`. The logical id is the key of the queued send and of its receipt. |
 | 400 | `deliver_until_passed` | `deliver_until_ms` is not after the daemon's current time. |
 | 400 | `deliver_until_too_far` | `deliver_until_ms` is more than 24 h after the daemon's current time. |
+| 400 | `ack_timeout_with_deliver_until` | `ack_timeout_ms` with `deliver_until_ms`. A queued send uses the worker's attempt budget (#2378). |
+| 400 | `queue_on_ack_timeout_requires_durable_ack` | `queue_on_ack_timeout_ms` (non-zero) with `require_durable_app_ack: false` (#2378). |
+| 400 | `queue_on_ack_timeout_with_deliver_until` | `queue_on_ack_timeout_ms` (non-zero) with `deliver_until_ms`, which already queues the send (#2378). |
 | 409 | `idempotency_conflict` (queued) | A queued send with this `logical_id` to this recipient is held, or was delivered, with different bytes. |
 | 409 | `send_in_flight` | An attempt for this queued `logical_id` and recipient is in flight. Retry after it ends; then read the receipt. |
 | 503 | `outbox_not_durable` | The queued send was written but the directory fsync failed: it is held and may still be sent, but may not survive a crash. Read its receipt or cancel it. |
@@ -2207,7 +2274,7 @@ Notable codes:
 | 409 | `recipient_capability_unavailable` | As `recipient_capability_pending`, but no verified advert arrived within one advert period (600 s). Nothing was sent. A later advert from the recipient lets a retry go. Rust callers get `DmError::RecipientCapabilityUnavailable { capability }`. |
 | 409 | `idempotency_conflict` | The recipient already holds this `logical_id` bound to different bytes. **Retrying cannot succeed.** Either resend the original bytes under this id, or pick a new `logical_id`. |
 | 413 | `payload_too_large` | Payload exceeds the DM envelope cap. |
-| 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `no_live_path` (no live direct QUIC connection existed to the recipient agent or resolved machine), then `ack_timeout` (a fresh advert and a live direct path existed, but no ACK arrived before the attempt budget expired). When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
+| 504 | `timeout` | The send timed out before receiving the required ACK or before completing within the overall send budget. The DM may or may not have arrived. `DmError::Timeout` carries a typed `reason` (`TimeoutReason`) and this send's own `stages` (`Option<DurableSendStages>`), and the 504 JSON body keeps `error: "timeout"` while adding `reason` with one of four values: `deadline` when the outer overall send budget fired first (covering the raw-QUIC path, known-recipient redial, relay fallback, or stacked waits), or, for an inner attempt timeout, chosen in this precedence order: `advert_expired` (the recipient's capability advert was expired and not replaced by a fresh advert during refresh, or only retained peer evidence was available), then `ack_timeout` (the envelope was published and the ACK wait ran, `ack_wait_ms > 0`, with or without a live direct path; or nothing was published but a live direct path existed), then `no_live_path` (nothing was published to the gossip inbox and no live direct QUIC connection existed to the recipient agent or resolved machine). Before #2378 a gossip-only send that published and waited the full window reported `no_live_path`. When `DmError::Timeout` carries stage timings (every inner timeout and every strict outer-deadline timeout), the body also includes `strict_gate_ms`, `publish_ms`, `ack_wait_ms`, `elapsed_ms`, and `budget_stage` from this send itself rather than a shared slot. Durable 200 and 504 also include recipient ACK-publish diagnostics `last_ack_publish_ms` and `ack_publish_route_failed` (same fields on `GET /diagnostics/dm`). These are diagnostics, not a latency SLA. A durable 504 also has `outcome: "ack_unknown"` and `logical_id` (the caller's token, or the daemon's `auto:` id); query [`GET /direct/receipts/:logical_id`](#durable-send-receipts-1109) to learn whether the ACK arrived late (#1109). It also has `agent_id` (the recipient, 64 hex) and, when the gossip-inbox ACK wait ran (`ack_wait_ms > 0`) and `reason` is not `deadline`, `ack_window_ms` (the configured ACK window: every attempt's timeout plus the backoff between attempts, `24000` by default), `attempts` (`2` by default) and `path: "gossip_inbox"` (#2378). |
 
 The two 409s prescribe opposite repairs and must not be conflated in client
 code: `recipient_ack_semantics_unavailable` means *retry later or tell the user
@@ -2215,13 +2282,13 @@ to upgrade the peer*; `idempotency_conflict` means *these bytes will never be
 accepted under this id*. Before v0.38.0 the conflict case was reported as
 `recipient_ack_semantics_unavailable`, which sent clients down the wrong branch.
 
-**CLI send timeout (#2376, #2378).** `x0x direct send` waits up to 90 s for
-`POST /direct/send`, which is longer than the daemon's send budget, so it
-prints the daemon's 504 instead of a client timeout. Other CLI requests keep
-the 30 s limit. Whenever the daemon's 504 response includes `outcome:
-"ack_unknown"` and a `logical_id` (populated for durable sends in #2401), the
-CLI also prints a hint to re-run with `--logical-id <logical_id>` to prevent a
-duplicate.
+**CLI send timeout (#2376, #2378).** `x0x direct send` waits up to 90 s by
+default (125 s when `--ack-timeout-ms` is specified) for `POST /direct/send`,
+which is longer than the daemon's send budget, so it prints the daemon's 504
+instead of a client timeout. Other CLI requests keep the 30 s limit. Whenever
+the daemon's 504 response includes `outcome: "ack_unknown"` and a `logical_id`
+(populated for durable sends in #2401), the CLI also prints a hint to re-run
+with `--logical-id <logical_id>` to prevent a duplicate.
 
 **Rollout note.** Because the default flipped to durable, clients that
 previously got `200` from a 0.37.x peer will now get
@@ -2439,10 +2506,10 @@ token. A session token is refused before the body is read.
 | POST | `/groups/:id/state/seal` | `x0x group state-seal <group_id>` | **Phase D.3**: advance the chain + republish signed card |
 | POST | `/groups/:id/state/withdraw` | `x0x group delete <group_id>` | **Phase D.3**: any admin permanently deletes the group with a signed terminal withdrawal |
 | POST | `/groups/:id/quarantine/clear` | `x0x groups quarantine clear <group_id> [--force --reason <REASON>]` | **ADR-0064 slice 3**: manually clear the LOCAL fork-quarantine marker (`:id` accepts either the roster map key or the group's stable id). Requires the durable API token. On a node holding the group's owner USER key (no flags needed; the endpoint mints+verifies a fresh quarantine-clear attestation over the current head) or `force=true` with a non-empty `reason`; typed 409 (`owner_key_unavailable`/`force_required`) otherwise; 409 when no marker is set. After the clear, an S4 row that waited as `waiting_for_fork_resolution` drops its saved removal or crypto-only exclusion unpublished when it met a competing exclusion, and completes from the local chain; a row held only by an unrelated conflict resumes its delivery (#2135) |
-| POST | `/groups/:id/send` | `x0x group send <group_id> <body> [--kind chat\|announcement] [--thread-root <id>] [--reply-to <id>] [--mentions <hex>...] [--delegation-digest <hex>]` | **Phase E**: publish a signed message to a SignedPublic group. `--mentions` (repeatable) routes structured ADR-0040 mentions daemon-side; `--delegation-digest` authorizes send-as attribution |
+| POST | `/groups/:id/send` | `x0x group send <group_id> <body> [--kind chat\|announcement] [--thread-root <id>] [--reply-to <id>] [--mentions <hex>...] [--delegation-digest <hex>]` | **Phase E**: publish a signed message to a `SignedPublic` group (`--mentions` routes structured ADR-0040 mentions daemon-side; `--delegation-digest` authorizes send-as attribution). The CLI `x0x group send` also supports `MlsEncrypted` spaces by routing `body` and `--mentions` to `POST /groups/:id/secure/send` (rejecting `--kind`, `--thread-root`, `--reply-to`, and `--delegation-digest`) |
 | POST | `/groups/:id/delegate` | `x0x group delegate <group_id> --to-agent … --scope … --expiry-ms …` | Issue a signed delegation (ADR-0040; effective on durable history commit). **ADR-0066 §3b**: 409 `fork_quarantined` while the group is fork-quarantined — refused before anything is signed, committed or published |
 | GET | `/groups/:id/delegations` | `x0x group delegations <group_id>` | List effective delegations re-derived from durable history. **ADR-0066 §3b**: keeps serving while fork-quarantined, with `fork_quarantined: true` and a `fork_quarantine` object added to the response |
-| GET | `/groups/:id/messages` | `x0x group messages` | **Phase E**: retrieve cached public messages (non-members on Public read). For a group with no local record the read starts a listener on the supplied id. At most 64 such listeners run, with no eviction until a restart; past that the read starts none and still serves stored history with 200, or answers typed `429` `public_listener_cap` when it has nothing to serve (import the card or join the group, or restart) |
+| GET | `/groups/:id/messages` | `x0x group messages` | **Phase E**: retrieve cached public messages (non-members on Public read). For a group with no local record the read starts a listener on the supplied id. At most 64 such listeners run, with no eviction until a restart; past that the read starts none and still serves stored history with 200, or answers typed `429` `public_listener_cap` when it has nothing to serve (import the card or join the group, or restart). The CLI `x0x group messages` also supports `MlsEncrypted` spaces by resolving `stable_group_id` via `GET /groups/:id` and reading `LocalAppDecrypt` records from `GET /history?scope=group:<stable_group_id>` (`--limit`, `--before` on message timestamp; rejects `--thread-root`) |
 | GET | `/groups/discover/nearby` | `x0x group discover-nearby` | **Phase C.2**: presence-social browse of PublicDirectory groups |
 | GET | `/groups/discover/subscriptions` | `x0x group discover-subscriptions` | **Phase C.2**: list active shard subscriptions |
 | POST | `/groups/discover/subscribe` | `x0x group discover-subscribe` | **Phase C.2**: subscribe to a tag/name/id shard |
@@ -5244,7 +5311,7 @@ All diagnostics endpoints require the normal local daemon bearer token and retur
 |---|---|---|---|
 | GET | `/diagnostics/connectivity` | `x0x diagnostics connectivity` | ant-quic NodeStatus snapshot (UPnP/PCP/NAT-PMP port mapping, NAT, relay, mDNS, per-peer transport, and additive `migration` counters for `AQPM` v1 + `0x50C6` relay-to-direct migration) |
 | GET | `/diagnostics/ack` | `x0x diagnostics ack` | ACK-v2 per-stage latency buckets and outcome counters |
-| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
+| GET | `/diagnostics/gossip` | `x0x diagnostics gossip` | PubSub drop-detection counters (publish/deliver deltas) plus Leaf/Full participation (`participation.mode`, `passthrough_refresh_runs`, C0 `relay_bytes` = non-subscribed forward excluding own publishes, `own_publish_bytes` / `own_publish_msgs` = own publishes on unsubscribed topics, `unsubscribed_refused_frames`), plus [experimental named egress meters](504-slice1-experimental.md) (`subscribed_topics`, `outbound_by_topic_named`, `egress_budget` — including live `leaf_egress_soft_bytes_per_sec` / `leaf_egress_hard_bytes_per_sec` / `leaf_egress_burst_bytes`, `auto_promoted_budget` (bool, true when auto-promotion installed the `256/512 KiB/s` `shed_normal` budget), effective `egress_budget.byte_policy`, the #1964 `egress_budget.sustained_hard_exceeded` warning object (null unless the hard budget stayed exceeded for `sustained_threshold_secs`), requested `byte_policy_requested`, and sg's `egress_budget.leaf_egress` snapshot with `shed_suppressed`), plus the first-class Leaf-egress summary (#945, ADR-0078 precondition) `leaf_egress` — `byte_policy` (the effective, sg-accepted policy), `applies_to_leaf`, `soft_exceeded` / `hard_exceeded` (EgressMeter exceed-sample counters), `subscribed_outbound_bytes_per_sec_60s`, `epidemic_forward_bytes` / `epidemic_forward_msgs` (the subscribed-topic epidemic-forward totals from `participation`), and `leaf_egress_snapshot` (the sg snapshot verbatim) — plus inbound attribution (`inbound_by_topic`, keys documented in [diagnostics.md](diagnostics.md#inbound-by-topic-counters-674)), plus `inbound_hop_local_control.{frames,bytes}` (SG hop-local control frames that `inbound_by_topic` skips) and `wave2` (saorsa-gossip Wave 2 counters, including `unsigned_control_batches_sent` / `_received`, `unsigned_control_bytes_sent` / `_received` and `v3_egress_skipped_legacy`; see [diagnostics.md](diagnostics.md#wave-2-counters-2487)), plus [#1170 per-kind efficiency counters](diagnostics.md#per-kind-efficiency-counters-1170--track-e-m1) (`per_kind.current` and `per_kind.last_completed`, each with `since_ts`, `window_secs`, `kinds.<kind>.{bus_dispatched,bus_dropped,delivered,published}`, and `health.bus_pressure_kinds`; `last_completed` is null until the first rotation), plus [#288 soak instrumentation](diagnostics.md#soak-instrumentation-288): `uptime_secs`, `inner_envelope_verify.{count,failed,total_ns}`, `dispatcher.<lane>.over_100ms_count`, plus ADR 0115 `identity_authority` — `identity_announce_unauthenticated`, `activation_bundle_owner_unauthenticated`, `revocation_future_dropped`, `revocation_stranger_self_held` (#1863: held self-revocations of strangers, not published again) and `quarantine.{enabled,started_at,pending_records,pending_bundles,lapsed}`, plus #1964 `storm_control.machine_announce_v3.{forwarded,forwarded_content_change,deliver_only_rate_limited,deliver_only_not_newer,deliver_only_stale,dropped_forged,forwarded_undecodable,table_full}` (process-wide relay verdicts on `x0x.machine.announce.v3`), plus `participation.auto_promote_public` (bool, config), `participation.auto_promoted` (bool, true when currently auto-promoted), `participation.auto_promote_blocked_reason` (nullable string, `null` when not blocked; e.g. `"site_peer_lower_machine_id"` when a co-located site peer has a lower eligible `MachineId`, or a failure reason when the promoted `shed_normal` egress budget or community relay could not be installed), `participation.site_promoter_elected` (bool, true when elected as the sole auto-promoter for the local site), plus `leaf_protocol` — `capability_advertised` (bool), `active_leaf_subscribers` (usize), `attached_filter_relays` (usize), `suppressing_global_relay` (bool), `push_forwarded`, `push_send_failed`, `push_skipped_no_direct` (raw-QUIC-only pushes skipped because the Leaf had no live direct connection, #2487), `push_dropped_full`, `push_received`, `push_deduped`, `lightpush_admitted`, `lightpush_rejected` |
 | GET | `/diagnostics/transport` | `x0x diagnostics transport` | Transport connection accounting (zombie-connection hunt, #368) |
 | GET | `/diagnostics/dm` | `x0x diagnostics dm [--agent <id>]` | Bounded local per-peer digest observations plus direct-message send/receive counters, per-peer health, bounded per-recipient strict durable-send records (`durable_sends`, up to 32 recipients, each with `recipient`, `outcome`, stage timers, `budget_stage`, and, when known, `request_id` and the `/direct/send` `logical_id`), per-peer `gossip_ack_ms_recent` (total ACK wait per send of the last 16 successful durable gossip-inbox sends, telemetry only) and `gossip_ack_ms_p95` (#2378), the latest strict durable-send record of any kind including refusals (`last_durable_send`, with `recipient`, `outcome`, and stage timers), recipient ACK-publish diagnostics (`last_ack_publish_ms`, `stats.ack_publish_route_failed`), capability-advert freshness pre-check counter (`caps_advert_prefiltered_stale`, #674) |
 | GET | `/diagnostics/groups` | `x0x diagnostics groups` | Per-group ingest counters, listener state, and drop buckets |

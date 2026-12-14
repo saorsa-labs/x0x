@@ -333,8 +333,16 @@ async fn issue1109_cold_recipient_is_held_then_delivered_once() {
     for (config, budget) in configs.iter() {
         assert!(config.require_durable_app_ack);
         assert_eq!(config.logical_request_id, Some(rid));
-        assert!(*budget <= Duration::from_secs(10));
+        assert!(*budget <= DIRECT_SEND_ATTEMPT_BUDGET);
     }
+}
+
+/// WHY: #2378 one worker attempt sets both `timeout_per_attempt` and the
+/// outer worker budget to 15 s (up from 10 s), giving a ~3 s publish and
+/// ACK wait 15 s total before the worker deadline fires.
+#[test]
+fn issue2378_worker_attempt_budget_is_15s() {
+    assert_eq!(DIRECT_SEND_ATTEMPT_BUDGET, Duration::from_secs(15));
 }
 
 /// WHY: a deadline that has passed ends the obligation as `expired`

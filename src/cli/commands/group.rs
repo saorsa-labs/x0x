@@ -592,27 +592,7 @@ pub async fn card_import(client: &DaemonClient, path: &str) -> Result<()> {
 
 // ── Public messaging (Phase E) ──────────────────────────────────────────
 
-/// The daemon's 400 sentences for `send` and `messages` on an MlsEncrypted
-/// group. They name HTTP routes; a CLI user needs the supported next step.
-const NOT_SIGNED_PUBLIC: &str = "group is not SignedPublic";
-const NO_PLAINTEXT_HISTORY: &str = "MlsEncrypted groups do not publish a plaintext message history";
-
-/// Replace the daemon's encrypted-group refusal with the step a CLI user
-/// can take. The daemon's sentence is kept at the end for scripts and bug
-/// reports; every other error is returned unchanged.
-fn explain_encrypted_space(err: anyhow::Error, verb: &str) -> anyhow::Error {
-    let text = err.to_string();
-    if !(text.contains(NOT_SIGNED_PUBLIC) || text.contains(NO_PLAINTEXT_HISTORY)) {
-        return err;
-    }
-    anyhow::anyhow!(
-        "this is an encrypted Space, and `x0x group {verb}` only works in signed-public \
-         Spaces (presets public_open and public_announce). To chat in an encrypted Space, \
-         open the web app with `x0x gui`.\n  daemon said: {text}"
-    )
-}
-
-/// `x0x group send` — POST /groups/:id/send.
+/// `x0x group send` — POST /groups/:id/send (or /groups/:id/secure/send for MlsEncrypted).
 #[allow(clippy::too_many_arguments)]
 pub async fn send(
     client: &DaemonClient,
@@ -641,10 +621,29 @@ pub async fn send(
     if let Some(digest) = delegation_digest {
         req["delegation_digest"] = Value::String(digest.to_string());
     }
-    let resp = client
-        .post(&format!("/groups/{group_id}/send"), &req)
-        .await
-        .map_err(|e| explain_encrypted_space(e, "send"))?;
+    let resp = match client.post(&format!("/groups/{group_id}/send"), &req).await {
+        Ok(resp) => resp,
+        Err(err) if err.to_string().contains("not SignedPublic") => {
+            if kind.is_some()
+                || thread_root.is_some()
+                || reply_to.is_some()
+                || delegation_digest.is_some()
+            {
+                anyhow::bail!(
+                    "encrypted Spaces (POST /groups/:id/secure/send) do not support \
+                     --kind, --thread-root, --reply-to, or --delegation-digest"
+                );
+            }
+            let mut secure_req = json!({ "body": body_text });
+            if !mentions.is_empty() {
+                secure_req["mentions"] = json!(mentions);
+            }
+            client
+                .post(&format!("/groups/{group_id}/secure/send"), &secure_req)
+                .await?
+        }
+        Err(err) => return Err(err),
+    };
     print_value(client.format(), &resp);
     Ok(())
 }
@@ -708,7 +707,7 @@ pub async fn open_join(
     Ok(())
 }
 
-/// `x0x group messages` — GET /groups/:id/messages.
+/// `x0x group messages` — GET /groups/:id/messages (or GET /history for MlsEncrypted).
 pub async fn messages(
     client: &DaemonClient,
     group_id: &str,
@@ -726,7 +725,7 @@ pub async fn messages(
     if let Some(before) = before {
         query.push(("before", before.to_string()));
     }
-    let result = if query.is_empty() {
+    let res = if query.is_empty() {
         client
             .run_get(&format!("/groups/{group_id}/messages"))
             .await
@@ -736,7 +735,179 @@ pub async fn messages(
             .run_get_query(&format!("/groups/{group_id}/messages"), &refs)
             .await
     };
-    result.map_err(|e| explain_encrypted_space(e, "messages"))
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if err.to_string().contains("MlsEncrypted") => {
+            if thread_root.is_some() {
+                anyhow::bail!("encrypted Spaces do not support --thread-root");
+            }
+            encrypted_messages(client, group_id, limit, before).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SecureGroupMessageEnvelopeView {
+    #[serde(default)]
+    version: Option<u8>,
+    content_type: String,
+    body: String,
+    #[serde(default)]
+    mentions: Vec<String>,
+    #[serde(default)]
+    sender_daemon_id: Option<String>,
+    #[serde(default)]
+    sent_at_ms: Option<u64>,
+    #[serde(default)]
+    rider_provenance: Option<Value>,
+}
+
+fn is_secure_envelope(env: &SecureGroupMessageEnvelopeView) -> bool {
+    env.version.is_none_or(|v| v == 1)
+        && matches!(
+            env.content_type.as_str(),
+            "application/x0x-secure-group-msg+json" | "x0x.group.secure.msg.v1"
+        )
+}
+
+fn transform_history_record(record: &Value) -> (u64, Value) {
+    use base64::Engine as _;
+
+    let msg_id = record
+        .get("msg_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+    let direction = record.get("direction").cloned().unwrap_or(Value::Null);
+    let record_author = record
+        .get("author_agent")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let record_ts = record
+        .get("sent_at_ms")
+        .and_then(|v| v.as_u64())
+        .or_else(|| record.get("seen_at_ms").and_then(|v| v.as_u64()))
+        .unwrap_or(0);
+    let payload_b64 = record
+        .get("payload")
+        .or_else(|| record.get("payload_b64"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default();
+
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload_b64) {
+        if let Ok(env) = serde_json::from_slice::<SecureGroupMessageEnvelopeView>(&bytes) {
+            if is_secure_envelope(&env) {
+                let author = env
+                    .rider_provenance
+                    .as_ref()
+                    .and_then(|rp| rp.get("sub_agent_id"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| env.sender_daemon_id.filter(|s| !s.is_empty()))
+                    .or_else(|| record_author.map(str::to_string));
+                let timestamp = env.sent_at_ms.unwrap_or(record_ts);
+                return (
+                    timestamp,
+                    json!({
+                        "msg_id": msg_id,
+                        "author": author,
+                        "body": env.body,
+                        "mentions": env.mentions,
+                        "timestamp": timestamp,
+                        "direction": direction,
+                    }),
+                );
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&bytes) {
+            return (
+                record_ts,
+                json!({
+                    "msg_id": msg_id,
+                    "author": record_author,
+                    "body": text,
+                    "timestamp": record_ts,
+                    "direction": direction,
+                }),
+            );
+        }
+    }
+
+    (
+        record_ts,
+        json!({
+            "msg_id": msg_id,
+            "author": record_author,
+            "payload_b64": payload_b64,
+            "timestamp": record_ts,
+            "direction": direction,
+        }),
+    )
+}
+
+fn format_encrypted_history_response(
+    stable_group_id: &str,
+    history_resp: &Value,
+    before: Option<u64>,
+) -> Value {
+    let records = history_resp
+        .get("records")
+        .or_else(|| history_resp.get("items"))
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let msgs: Vec<Value> = records
+        .iter()
+        .filter(|record| {
+            record.get("provenance").and_then(Value::as_str) == Some("LocalAppDecrypt")
+        })
+        .map(transform_history_record)
+        .filter(|(ts, _)| before.is_none_or(|b| *ts < b))
+        .map(|(_, item)| item)
+        .collect();
+
+    json!({
+        "ok": true,
+        "group_id": stable_group_id,
+        "encrypted": true,
+        "count": msgs.len(),
+        "messages": msgs,
+    })
+}
+
+async fn encrypted_messages(
+    client: &DaemonClient,
+    group_id: &str,
+    limit: Option<usize>,
+    before: Option<u64>,
+) -> Result<()> {
+    let stable_group_id = match client.get(&format!("/groups/{group_id}")).await {
+        Ok(info) => info["stable_group_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| info["group_id"].as_str().filter(|s| !s.is_empty()))
+            .unwrap_or(group_id)
+            .to_string(),
+        Err(_) => group_id.to_string(),
+    };
+
+    let scope = format!("group:{stable_group_id}");
+    let limit_str = limit.map(|l| l.to_string());
+    let until_str = before.map(|b| b.saturating_sub(1).to_string());
+    let mut history_query: Vec<(&str, &str)> = vec![("scope", scope.as_str())];
+    if let Some(ref l) = limit_str {
+        history_query.push(("limit", l.as_str()));
+    }
+    if let Some(ref u) = until_str {
+        history_query.push(("until_ms", u.as_str()));
+    }
+
+    let history_resp = client.get_query("/history", &history_query).await?;
+    let out = format_encrypted_history_response(&stable_group_id, &history_resp, before);
+    print_value(client.format(), &out);
+    Ok(())
 }
 
 // ── State-commit chain (Phase D.3) ──────────────────────────────────────
@@ -973,95 +1144,6 @@ pub async fn secure_open_envelope(client: &DaemonClient, path: &str) -> Result<(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-
-    /// S1 (fresh-install test, 10 Dec 2026): the README's private Space
-    /// example ended in an error that named an HTTP route. The CLI must name
-    /// the step a user can take, and keep the daemon's sentence.
-    #[test]
-    fn encrypted_space_send_refusal_names_the_web_app() {
-        let err = anyhow::anyhow!(
-            "group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
-        );
-        let rendered = explain_encrypted_space(err, "send").to_string();
-        assert!(
-            rendered.starts_with("this is an encrypted Space"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("`x0x group send`"), "{rendered}");
-        assert!(rendered.contains("`x0x gui`"), "{rendered}");
-        assert!(
-            rendered.ends_with(
-                "daemon said: group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
-            ),
-            "{rendered}"
-        );
-    }
-
-    #[test]
-    fn encrypted_space_messages_refusal_names_the_web_app() {
-        let err = anyhow::anyhow!(
-            "MlsEncrypted groups do not publish a plaintext message history (HTTP 400)"
-        );
-        let rendered = explain_encrypted_space(err, "messages").to_string();
-        assert!(rendered.contains("`x0x group messages`"), "{rendered}");
-        assert!(rendered.contains("`x0x gui`"), "{rendered}");
-    }
-
-    /// The daemon's real 400 bodies, through the commands a user runs.
-    #[tokio::test]
-    async fn encrypted_space_send_through_the_command_names_the_web_app() {
-        use crate::cli::commands::test_support::start_mock_server_with_status;
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "group is not SignedPublic — use /groups/:id/secure/encrypt",
-        });
-        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
-        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
-        let err = send(&client, "abcd", "hello", None, None, None, &[], None)
-            .await
-            .expect_err("the daemon refused the send");
-        let rendered = err.to_string();
-        assert!(
-            rendered.starts_with("this is an encrypted Space"),
-            "{rendered}"
-        );
-        assert!(rendered.contains("`x0x group send`"), "{rendered}");
-        assert!(rendered.contains("`x0x gui`"), "{rendered}");
-        assert!(
-            rendered.ends_with(
-                "daemon said: group is not SignedPublic — use /groups/:id/secure/encrypt (HTTP 400)"
-            ),
-            "{rendered}"
-        );
-    }
-
-    #[tokio::test]
-    async fn encrypted_space_messages_through_the_command_names_the_web_app() {
-        use crate::cli::commands::test_support::start_mock_server_with_status;
-        let body = serde_json::json!({
-            "ok": false,
-            "error": "MlsEncrypted groups do not publish a plaintext message history",
-        });
-        let (url, _shutdown) = start_mock_server_with_status(400, body).await;
-        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Text).unwrap();
-        for limit in [None, Some(5)] {
-            let rendered = messages(&client, "abcd", None, limit, None)
-                .await
-                .expect_err("the daemon refused the read")
-                .to_string();
-            assert!(rendered.contains("`x0x group messages`"), "{rendered}");
-            assert!(rendered.contains("`x0x gui`"), "{rendered}");
-        }
-    }
-
-    #[test]
-    fn other_group_errors_are_unchanged() {
-        let err = anyhow::anyhow!("members-only read policy (HTTP 403)");
-        assert_eq!(
-            explain_encrypted_space(err, "messages").to_string(),
-            "members-only read policy (HTTP 403)"
-        );
-    }
 
     use crate::cli::DaemonClient;
 
@@ -1464,5 +1546,463 @@ mod tests {
         );
         assert!(legacy_imports_path("g", "..").is_err());
         Ok(())
+    }
+
+    type CapturedRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String, Value)>>>;
+
+    async fn start_routing_mock_server<F>(
+        handler: F,
+    ) -> (String, tokio::sync::oneshot::Sender<()>, CapturedRequests)
+    where
+        F: Fn(&str, &str, &Value) -> (u16, Value) + Send + Sync + 'static,
+    {
+        use std::sync::{Arc, Mutex};
+
+        let captured: CapturedRequests = Arc::new(Mutex::new(Vec::new()));
+        let cap = Arc::clone(&captured);
+        let handler = Arc::new(handler);
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let cap = Arc::clone(&cap);
+            let handler = Arc::clone(&handler);
+            async move {
+                let method = req.method().as_str().to_string();
+                let path_and_query = req
+                    .uri()
+                    .path_and_query()
+                    .map(|pq| pq.as_str().to_string())
+                    .unwrap_or_else(|| req.uri().path().to_string());
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                if path_and_query != "/health" {
+                    cap.lock().unwrap().push((
+                        method.clone(),
+                        path_and_query.clone(),
+                        body.clone(),
+                    ));
+                }
+                let (status, resp) = if path_and_query == "/health" {
+                    (200, json!({"ok": true}))
+                } else {
+                    handler(&method, &path_and_query, &body)
+                };
+                let resp_bytes = serde_json::to_vec(&resp).unwrap();
+                axum::response::Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(resp_bytes))
+                    .unwrap()
+            }
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        (format!("http://{addr}"), tx, captured)
+    }
+
+    #[tokio::test]
+    async fn send_routes_signed_public_without_fallback() {
+        let (url, _shutdown, captured) = start_routing_mock_server(|_method, path, _body| {
+            assert_eq!(path, "/groups/pub-1/send");
+            (200, json!({"ok": true, "msg_id": "m1"}))
+        })
+        .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        send(
+            &client,
+            "pub-1",
+            "hello public",
+            None,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].0, "POST");
+        assert_eq!(reqs[0].1, "/groups/pub-1/send");
+        assert_eq!(reqs[0].2, json!({"body": "hello public"}));
+    }
+
+    #[tokio::test]
+    async fn send_falls_back_to_secure_send_for_mls_encrypted() {
+        let (url, _shutdown, captured) = start_routing_mock_server(|_method, path, _body| {
+            if path == "/groups/enc-1/send" {
+                (
+                    400,
+                    json!({"ok": false, "error": "group is not SignedPublic — use /groups/:id/secure/encrypt"}),
+                )
+            } else if path == "/groups/enc-1/secure/send" {
+                (200, json!({"ok": true, "group_id": "stable-1", "secret_epoch": 2}))
+            } else {
+                (404, json!({"error": "unexpected path"}))
+            }
+        })
+        .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        let mentions = vec!["ab".repeat(32)];
+        send(
+            &client,
+            "enc-1",
+            "hello encrypted",
+            None,
+            None,
+            None,
+            &mentions,
+            None,
+        )
+        .await
+        .unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].1, "/groups/enc-1/send");
+        assert_eq!(reqs[1].0, "POST");
+        assert_eq!(reqs[1].1, "/groups/enc-1/secure/send");
+        assert_eq!(
+            reqs[1].2,
+            json!({"body": "hello encrypted", "mentions": mentions})
+        );
+    }
+
+    #[tokio::test]
+    async fn send_mls_encrypted_rejects_public_only_flags() {
+        let (url, _shutdown, captured) = start_routing_mock_server(|_method, path, _body| {
+            if path == "/groups/enc-1/send" {
+                (
+                    400,
+                    json!({"ok": false, "error": "group is not SignedPublic — use /groups/:id/secure/encrypt"}),
+                )
+            } else {
+                panic!("unexpected fallback request to {path}");
+            }
+        })
+        .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        for (kind, root, reply_to, digest) in [
+            (Some("announcement"), None, None, None),
+            (None, Some("aa".repeat(32)), None, None),
+            (None, None, Some("bb".repeat(32)), None),
+            (None, None, None, Some("cc".repeat(32))),
+        ] {
+            let err = send(
+                &client,
+                "enc-1",
+                "hi",
+                kind,
+                root.as_deref(),
+                reply_to.as_deref(),
+                &[],
+                digest.as_deref(),
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("encrypted Spaces") && msg.contains("--thread-root"),
+                "unexpected error: {msg}"
+            );
+        }
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs.iter().all(|(_, path, _)| path == "/groups/enc-1/send"));
+    }
+
+    #[tokio::test]
+    async fn messages_falls_back_to_history_for_mls_encrypted_and_decodes_envelopes() {
+        use base64::Engine as _;
+
+        let rider_env = json!({
+            "version": 1,
+            "content_type": "application/x0x-secure-group-msg+json",
+            "body": "secret via rider",
+            "mentions": ["11".repeat(32)],
+            "sender_daemon_id": "22".repeat(32),
+            "sent_at_ms": 1500_u64,
+            "rider_provenance": { "sub_agent_id": "33".repeat(32) }
+        });
+        let daemon_env = json!({
+            "version": 1,
+            "content_type": "application/x0x-secure-group-msg+json",
+            "body": "secret via daemon",
+            "mentions": [],
+            "sender_daemon_id": "44".repeat(32),
+            "sent_at_ms": 1200_u64
+        });
+        let too_new_env = json!({
+            "version": 1,
+            "content_type": "application/x0x-secure-group-msg+json",
+            "body": "too new for before filter",
+            "mentions": [],
+            "sender_daemon_id": "44".repeat(32),
+            "sent_at_ms": 2000_u64
+        });
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let history_payload = json!({
+            "ok": true,
+            "count": 6,
+            "records": [
+                {
+                    "msg_id": "m-group-card",
+                    "provenance": "VerifiedEnvelope",
+                    "replace_key": "group-card:stable-group-99",
+                    "author_agent": "44".repeat(32),
+                    "sent_at_ms": 1300,
+                    "direction": "Inbound",
+                    "payload": b64.encode(br#"{"group_id":"stable-group-99","name":"Secret Space"}"#),
+                },
+                {
+                    "msg_id": "m-too-new",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": "44".repeat(32),
+                    "sent_at_ms": 2000,
+                    "direction": "Inbound",
+                    "payload": b64.encode(serde_json::to_vec(&too_new_env).unwrap()),
+                },
+                {
+                    "msg_id": "m-rider",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": "22".repeat(32),
+                    "sent_at_ms": 1500,
+                    "direction": "Inbound",
+                    "payload": b64.encode(serde_json::to_vec(&rider_env).unwrap()),
+                },
+                {
+                    "msg_id": "m-daemon",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": null,
+                    "sent_at_ms": 1200,
+                    "direction": "Outbound",
+                    "payload": b64.encode(serde_json::to_vec(&daemon_env).unwrap()),
+                },
+                {
+                    "msg_id": "m-raw-utf8",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": "55".repeat(32),
+                    "sent_at_ms": 1100,
+                    "direction": "Inbound",
+                    "payload": b64.encode(b"plain encrypted text"),
+                },
+                {
+                    "msg_id": "m-raw-bin",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": "66".repeat(32),
+                    "sent_at_ms": 1000,
+                    "direction": "Inbound",
+                    "payload": b64.encode([0xff_u8, 0x00, 0xfe]),
+                },
+            ]
+        });
+
+        let history_clone = history_payload.clone();
+        let (url, _shutdown, captured) = start_routing_mock_server(move |_method, path, _body| {
+            if path.starts_with("/groups/alias-1/messages") {
+                (
+                    400,
+                    json!({"ok": false, "error": "MlsEncrypted groups do not publish a plaintext message history"}),
+                )
+            } else if path == "/groups/alias-1" {
+                (
+                    200,
+                    json!({
+                        "ok": true,
+                        "group_id": "mls-alias-1",
+                        "stable_group_id": "stable-group-99"
+                    }),
+                )
+            } else if path.starts_with("/history") {
+                (200, history_clone.clone())
+            } else {
+                (404, json!({"error": "not found"}))
+            }
+        })
+        .await;
+
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+        messages(&client, "alias-1", None, Some(10), Some(2000))
+            .await
+            .unwrap();
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].1, "/groups/alias-1/messages?limit=10&before=2000");
+        assert_eq!(reqs[1].1, "/groups/alias-1");
+        assert!(reqs[2].1.starts_with("/history?"));
+        let parsed_url = reqwest::Url::parse(&format!("http://localhost{}", reqs[2].1)).unwrap();
+        let params: std::collections::BTreeMap<String, String> = parsed_url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            params.get("scope").map(String::as_str),
+            Some("group:stable-group-99")
+        );
+        assert_eq!(params.get("limit").map(String::as_str), Some("10"));
+        assert_eq!(params.get("until_ms").map(String::as_str), Some("1999"));
+
+        let out =
+            format_encrypted_history_response("stable-group-99", &history_payload, Some(2000));
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["group_id"], "stable-group-99");
+        assert_eq!(out["encrypted"], true);
+        assert_eq!(out["count"], 4);
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["msg_id"], "m-rider");
+        assert_eq!(msgs[0]["body"], "secret via rider");
+        assert_eq!(msgs[0]["author"], "33".repeat(32));
+        assert_eq!(msgs[0]["mentions"], json!(["11".repeat(32)]));
+        assert_eq!(msgs[0]["timestamp"], 1500);
+        assert_eq!(msgs[0]["direction"], "Inbound");
+
+        assert_eq!(msgs[1]["msg_id"], "m-daemon");
+        assert_eq!(msgs[1]["body"], "secret via daemon");
+        assert_eq!(msgs[1]["author"], "44".repeat(32));
+        assert_eq!(msgs[1]["timestamp"], 1200);
+        assert_eq!(msgs[1]["direction"], "Outbound");
+
+        assert_eq!(msgs[2]["msg_id"], "m-raw-utf8");
+        assert_eq!(msgs[2]["body"], "plain encrypted text");
+        assert_eq!(msgs[2]["author"], "55".repeat(32));
+        assert_eq!(msgs[2]["timestamp"], 1100);
+
+        assert_eq!(msgs[3]["msg_id"], "m-raw-bin");
+        assert_eq!(msgs[3]["payload_b64"], b64.encode([0xff_u8, 0x00, 0xfe]));
+        assert_eq!(msgs[3]["author"], "66".repeat(32));
+        assert_eq!(msgs[3]["timestamp"], 1000);
+    }
+
+    #[tokio::test]
+    async fn messages_mls_encrypted_falls_back_to_input_id_and_rejects_thread_root() {
+        let (url, _shutdown, captured) = start_routing_mock_server(|_method, path, _body| {
+            if path.starts_with("/groups/enc-2/messages") {
+                (
+                    400,
+                    json!({"ok": false, "error": "MlsEncrypted groups do not publish a plaintext message history"}),
+                )
+            } else if path == "/groups/enc-2" {
+                (404, json!({"error": "group not found"}))
+            } else if path.starts_with("/history") {
+                (200, json!({"ok": true, "count": 0, "records": []}))
+            } else {
+                (404, json!({"error": "unexpected"}))
+            }
+        })
+        .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        let err = messages(&client, "enc-2", Some(&"aa".repeat(32)), None, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("--thread-root"));
+
+        messages(&client, "enc-2", None, None, None).await.unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].1.starts_with("/groups/enc-2/messages?thread_root="));
+        assert_eq!(reqs[1].1, "/groups/enc-2/messages");
+        assert_eq!(reqs[2].1, "/groups/enc-2");
+        assert_eq!(reqs[3].1, "/history?scope=group%3Aenc-2");
+    }
+
+    #[tokio::test]
+    async fn messages_mls_encrypted_falls_back_to_group_id_when_stable_group_id_absent() {
+        let (url, _shutdown, captured) = start_routing_mock_server(|_method, path, _body| {
+            if path.starts_with("/groups/alias-2/messages") {
+                (
+                    400,
+                    json!({"ok": false, "error": "MlsEncrypted groups do not publish a plaintext message history"}),
+                )
+            } else if path == "/groups/alias-2" {
+                (200, json!({"ok": true, "group_id": "legacy-group-2"}))
+            } else if path.starts_with("/history") {
+                (200, json!({"ok": true, "count": 0, "records": []}))
+            } else {
+                (404, json!({"error": "unexpected"}))
+            }
+        })
+        .await;
+        let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
+
+        messages(&client, "alias-2", None, None, None)
+            .await
+            .unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].1, "/groups/alias-2/messages");
+        assert_eq!(reqs[1].1, "/groups/alias-2");
+        assert_eq!(reqs[2].1, "/history?scope=group%3Alegacy-group-2");
+    }
+
+    #[test]
+    fn format_encrypted_history_response_decodes_and_filters() {
+        use base64::Engine as _;
+
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let env = json!({
+            "version": 1,
+            "content_type": "application/x0x-secure-group-msg+json",
+            "body": "hello space",
+            "mentions": ["aa".repeat(32)],
+            "sender_daemon_id": "bb".repeat(32),
+            "sent_at_ms": 500_u64,
+        });
+        let resp = json!({
+            "ok": true,
+            "records": [
+                {
+                    "msg_id": "m-card",
+                    "provenance": "VerifiedEnvelope",
+                    "replace_key": "group-card:stable-1",
+                    "author_agent": "cc".repeat(32),
+                    "sent_at_ms": 400,
+                    "direction": "Inbound",
+                    "payload": b64.encode(br#"{"group_id":"stable-1"}"#),
+                },
+                {
+                    "msg_id": "m-skip",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": "cc".repeat(32),
+                    "sent_at_ms": 600,
+                    "direction": "Inbound",
+                    "payload": b64.encode(b"at-cutoff"),
+                },
+                {
+                    "msg_id": "m-keep",
+                    "provenance": "LocalAppDecrypt",
+                    "author_agent": null,
+                    "sent_at_ms": 500,
+                    "direction": "Outbound",
+                    "payload": b64.encode(serde_json::to_vec(&env).unwrap()),
+                }
+            ]
+        });
+
+        let out = format_encrypted_history_response("stable-1", &resp, Some(600));
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["group_id"], "stable-1");
+        assert_eq!(out["encrypted"], true);
+        assert_eq!(out["count"], 1);
+        assert_eq!(out["messages"][0]["msg_id"], "m-keep");
+        assert_eq!(out["messages"][0]["body"], "hello space");
+        assert_eq!(out["messages"][0]["author"], "bb".repeat(32));
+        assert_eq!(out["messages"][0]["mentions"], json!(["aa".repeat(32)]));
+        assert_eq!(out["messages"][0]["timestamp"], 500);
+        assert_eq!(out["messages"][0]["direction"], "Outbound");
     }
 }

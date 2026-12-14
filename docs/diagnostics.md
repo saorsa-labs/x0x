@@ -124,7 +124,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/diagnostics/dm
 #   "durable_sends": [
 #     {
 #       "recipient": "010c4d52...",
-#       "outcome": "timeout:no_live_path",
+#       "outcome": "timeout:ack_timeout",
 #       "strict_gate_ms": 12,
 #       "publish_ms": 45,
 #       "ack_wait_ms": 8000,
@@ -173,7 +173,7 @@ id, #2378). Use them to find a lost id for `GET /direct/receipts/:logical_id`.
 | `outcome` | Meaning |
 |---|---|
 | `ok` | Durable send succeeded with an application ACK. |
-| `timeout:<reason>` | Send timed out, with `<reason>` one of `advert_expired`, `no_live_path`, `ack_timeout`, or `deadline`. |
+| `timeout:<reason>` | Send timed out, with `<reason>` one of `advert_expired`, `no_live_path`, `ack_timeout`, or `deadline`. Since #2378 a send that published and waited for its ACK (`ack_wait_ms > 0`) reads `ack_timeout`; `no_live_path` means nothing was published and no live direct path existed. |
 | `refusal:<status>:<code>` | Send was refused before delivery (for example `refusal:403:recipient_machine_revoked`, `refusal:403:recipient_pairing_denied`, `refusal:404:recipient_key_unavailable`, `refusal:409:recipient_ack_semantics_unavailable`, `refusal:409:recipient_capability_pending`, `refusal:409:recipient_capability_unavailable`, `refusal:409:recipient_upgrade_required`, `refusal:409:recipient_key_invalid`, `refusal:409:idempotency_conflict`, `refusal:413:payload_too_large`). |
 | `error:<code>` | Send failed with another `DmError` (for example `error:publish_failed`, `error:peer_likely_offline`, `error:envelope_construction`, `error:recipient_undiscovered`). |
 
