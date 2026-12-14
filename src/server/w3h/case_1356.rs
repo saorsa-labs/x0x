@@ -131,6 +131,8 @@ const JOIN_LABELS: &[&str] = &["A", "M1", "M2", "J"];
 const SETUP: Duration = Duration::from_secs(180);
 /// Past the last metadata resend (60 s, `GROUP_CONTROL_REDELIVERY_SCHEDULE`).
 const RESENDS_DONE: Duration = Duration::from_secs(90);
+/// Past X's 60 s metadata resend plus the ~34 s DM retry/bus fallback.
+const FORK_RESENDS_DONE: Duration = Duration::from_secs(120);
 /// ADR 0109 H-S3-a and H-S3-a2: "Advance 130 s".
 const CATCHUP: Duration = Duration::from_secs(130);
 
@@ -786,7 +788,12 @@ impl OutboundHold {
             Arc::clone(&dm_passed),
         );
         sim.fabric().add_rule(move |write| {
-            if write.lane.src != machine {
+            if write.lane.src != machine
+                || matches!(
+                    write.lane.class,
+                    LaneClass::Membership | LaneClass::PlaneHello
+                )
+            {
                 return Fault::Pass;
             }
             let pubsub = (write.lane.class == LaneClass::PubSub)
@@ -1007,8 +1014,8 @@ async fn fork_scenario(sim: &mut Sim, arm: Arm, receipt: &mut Receipt) -> Result
         .mark_indexed("case: A commits r+1 on the main chain");
     rename(sim, "A", &group, "w3h main A").await?;
     settled(sim, &["M1"], &group, "M1 holds A's r+1").await?;
-    sim.within("X's resends end", RESENDS_DONE + secs(2), async {
-        tokio::time::sleep(RESENDS_DONE).await;
+    sim.within("X's resends end", FORK_RESENDS_DONE + secs(2), async {
+        tokio::time::sleep(FORK_RESENDS_DONE).await;
     })
     .await?;
     let dropped = hold.dropped();
