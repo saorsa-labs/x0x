@@ -6,7 +6,8 @@
 //! in-process wake supervisor all live inside `x0x`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
@@ -915,6 +916,11 @@ pub async fn ack(
             }),
         )
         .await?;
+    if let Some(id) = up_to_id {
+        if load_pending_hook_ack(rc.data_dir(), label).is_some_and(|pending| id >= pending) {
+            clear_pending_hook_ack(rc.data_dir(), label);
+        }
+    }
     crate::cli::print_value(format, &resp);
     Ok(())
 }
@@ -959,6 +965,7 @@ pub async fn remove(client: &DaemonClient, instance: Option<&str>, label: &str) 
             .delete(&format!("/owner/riders/{}", state.token_id))
             .await;
     }
+    clear_pending_hook_ack(&data_dir, label);
     let resp = client.delete(&format!("/owner/harnesses/{label}")).await?;
     crate::cli::print_value(client.format(), &resp);
     Ok(())
@@ -1261,6 +1268,36 @@ pub async fn veto(
     Ok(())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingHookAck {
+    pending_up_to_id: u64,
+}
+
+fn pending_hook_ack_path(data_dir: &Path, label: &str) -> PathBuf {
+    harness_dir(data_dir, label).join("pending-ack.json")
+}
+
+pub(crate) fn load_pending_hook_ack(data_dir: &Path, label: &str) -> Option<u64> {
+    validate_label(label).ok()?;
+    let raw = std::fs::read_to_string(pending_hook_ack_path(data_dir, label)).ok()?;
+    serde_json::from_str::<PendingHookAck>(&raw)
+        .ok()
+        .map(|p| p.pending_up_to_id)
+}
+
+fn save_pending_hook_ack(data_dir: &Path, label: &str, up_to_id: u64) -> Result<()> {
+    let path = pending_hook_ack_path(data_dir, label);
+    let bytes = serde_json::to_vec(&PendingHookAck {
+        pending_up_to_id: up_to_id,
+    })?;
+    write_secret_file(&path, &bytes)
+}
+
+fn clear_pending_hook_ack(data_dir: &Path, label: &str) {
+    let path = pending_hook_ack_path(data_dir, label);
+    let _ = std::fs::remove_file(path);
+}
+
 /// Render inbox items as plain text or harness-specific hook JSON with
 /// untrusted-data framing for cross-user messages.
 pub fn format_inbox_output(
@@ -1268,6 +1305,17 @@ pub fn format_inbox_output(
     items: &[serde_json::Value],
     peers: &HashMap<String, String>,
     hook_format: &str,
+) -> Option<String> {
+    format_inbox_output_for_event(label, items, peers, hook_format, None)
+}
+
+/// Render inbox items as plain text or harness-specific hook JSON for a specific hook event.
+pub fn format_inbox_output_for_event(
+    label: &str,
+    items: &[serde_json::Value],
+    peers: &HashMap<String, String>,
+    hook_format: &str,
+    hook_event: Option<&str>,
 ) -> Option<String> {
     let visible: Vec<&serde_json::Value> = items
         .iter()
@@ -1315,11 +1363,16 @@ pub fn format_inbox_output(
     ));
     let summary = lines.join("\n");
 
+    let event_name = hook_event
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("UserPromptSubmit");
+
     match hook_format {
         "claude" | "gemini" => Some(
             serde_json::json!({
                 "hookSpecificOutput": {
-                    "hookEventName": "UserPromptSubmit",
+                    "hookEventName": event_name,
                     "additionalContext": summary,
                 }
             })
@@ -1341,14 +1394,17 @@ pub fn format_inbox_output(
     }
 }
 
-/// `x0x harness inbox --as <label> [--peek] [--limit N] [--format plain|claude|gemini|agy|grok]`
+/// `x0x harness inbox --as <label> [--peek] [--defer-ack] [--limit N] [--mode plain|claude|gemini|agy|grok] [--event EVENT]`
+#[allow(clippy::too_many_arguments)]
 pub async fn inbox(
     instance: Option<&str>,
     api_override: Option<&str>,
     label: &str,
     peek: bool,
+    defer_ack: bool,
     limit: usize,
     hook_format: &str,
+    hook_event: Option<&str>,
     output_format: OutputFormat,
 ) -> Result<()> {
     // Guard against Grok inheriting Claude's settings.json hooks and draining Claude's cursor.
@@ -1361,39 +1417,121 @@ pub async fn inbox(
     }
 
     let mut rc = RiderClient::open(instance, api_override, label)?;
+    let mut stdout = std::io::stdout();
+    inbox_with_client(
+        &mut rc,
+        label,
+        peek,
+        defer_ack,
+        limit,
+        hook_format,
+        hook_event,
+        output_format,
+        &mut stdout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn inbox_with_client<W: std::io::Write>(
+    rc: &mut RiderClient,
+    label: &str,
+    peek: bool,
+    defer_ack: bool,
+    limit: usize,
+    hook_format: &str,
+    hook_event: Option<&str>,
+    output_format: OutputFormat,
+    writer: &mut W,
+) -> Result<()> {
+    if defer_ack && !peek {
+        if let Some(prev_up_to) = load_pending_hook_ack(rc.data_dir(), label) {
+            rc.post_json(
+                "/rider/inbox/ack",
+                &serde_json::json!({ "up_to_id": prev_up_to }),
+            )
+            .await?;
+            clear_pending_hook_ack(rc.data_dir(), label);
+        }
+    }
+
     let resp = rc
         .get_json(&format!("/rider/inbox?limit={}", limit.clamp(1, 200)))
         .await?;
     let items = resp["items"].as_array().cloned().unwrap_or_default();
+    let max_id = items.iter().filter_map(|it| it["id"].as_u64()).max();
 
-    if !peek {
-        if let Some(max_id) = items.iter().filter_map(|it| it["id"].as_u64()).max() {
-            let _ = rc
-                .post_json(
-                    "/rider/inbox/ack",
-                    &serde_json::json!({ "up_to_id": max_id }),
-                )
-                .await;
+    if matches!(output_format, OutputFormat::Json) && hook_format == "plain" {
+        writeln!(writer, "{}", serde_json::to_string_pretty(&resp)?)?;
+        writer.flush()?;
+    } else {
+        let peer_map: HashMap<String, String> = load_peers(rc.data_dir())
+            .peers
+            .into_values()
+            .map(|p| (p.sub_agent_id, p.label))
+            .collect();
+        if let Some(out) =
+            format_inbox_output_for_event(label, &items, &peer_map, hook_format, hook_event)
+        {
+            writeln!(writer, "{out}")?;
+            writer.flush()?;
         }
     }
 
-    if matches!(output_format, OutputFormat::Json) && hook_format == "plain" {
-        println!("{}", serde_json::to_string_pretty(&resp)?);
+    if peek {
         return Ok(());
     }
 
-    let peer_map: HashMap<String, String> = load_peers(rc.data_dir())
-        .peers
-        .into_values()
-        .map(|p| (p.sub_agent_id, p.label))
-        .collect();
-    if let Some(out) = format_inbox_output(label, &items, &peer_map, hook_format) {
-        println!("{out}");
+    if let Some(id) = max_id {
+        if defer_ack {
+            save_pending_hook_ack(rc.data_dir(), label, id)?;
+        } else {
+            let _ = rc
+                .post_json("/rider/inbox/ack", &serde_json::json!({ "up_to_id": id }))
+                .await;
+            clear_pending_hook_ack(rc.data_dir(), label);
+        }
     }
+
     Ok(())
 }
 
+fn is_x0x_hook_command(cmd: &str) -> bool {
+    cmd.contains("x0x harness inbox")
+        || cmd.contains("x0x-harness inbox")
+        || (cmd.contains("harness inbox") && cmd.contains("--as "))
+}
+
+fn is_x0x_hook_item(item: &serde_json::Value) -> bool {
+    item.get("command")
+        .and_then(|c| c.as_str())
+        .is_some_and(is_x0x_hook_command)
+}
+
+fn is_x0x_hook_entry(entry: &serde_json::Value) -> bool {
+    if is_x0x_hook_item(entry) {
+        return true;
+    }
+    entry
+        .get("hooks")
+        .and_then(|h| h.as_array())
+        .is_some_and(|arr| arr.iter().any(is_x0x_hook_item))
+}
+
+fn new_hook_entry(command: &str, timeout_value: u64) -> serde_json::Value {
+    serde_json::json!({
+        "hooks": [
+            {
+                "type": "command",
+                "command": command,
+                "timeout": timeout_value,
+            }
+        ]
+    })
+}
+
 /// Non-destructively merge an `x0x harness inbox` hook into a harness config file.
+/// Updates an existing x0x-managed hook entry for `event_key` in place without duplicating it.
 pub fn merge_hook_json(
     existing: &serde_json::Value,
     event_key: &str,
@@ -1415,21 +1553,55 @@ pub fn merge_hook_json(
             .or_insert_with(|| serde_json::json!([]))
             .as_array_mut();
         if let Some(entries) = arr {
-            let already_present = entries.iter().any(|entry| {
-                entry.to_string().contains("x0x harness inbox")
-                    || entry.to_string().contains("x0x-harness inbox")
-            });
-            if !already_present {
-                entries.push(serde_json::json!({
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": command,
-                            "timeout": timeout_value,
+            let mut updated_first = false;
+            let mut cleaned: Vec<serde_json::Value> = Vec::with_capacity(entries.len());
+            for mut entry in entries.drain(..) {
+                if let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    let mut kept_items = Vec::with_capacity(inner.len());
+                    let mut removed_item = false;
+                    for mut item in inner.drain(..) {
+                        if is_x0x_hook_item(&item) {
+                            if !updated_first {
+                                if let Some(obj) = item.as_object_mut() {
+                                    obj.insert(
+                                        "type".to_string(),
+                                        serde_json::Value::String("command".to_string()),
+                                    );
+                                    obj.insert(
+                                        "command".to_string(),
+                                        serde_json::Value::String(command.to_string()),
+                                    );
+                                    obj.insert(
+                                        "timeout".to_string(),
+                                        serde_json::Value::Number(timeout_value.into()),
+                                    );
+                                }
+                                updated_first = true;
+                                kept_items.push(item);
+                            } else {
+                                removed_item = true;
+                            }
+                        } else {
+                            kept_items.push(item);
                         }
-                    ]
-                }));
+                    }
+                    *inner = kept_items;
+                    if !(removed_item && inner.is_empty()) {
+                        cleaned.push(entry);
+                    }
+                } else if is_x0x_hook_entry(&entry) {
+                    if !updated_first {
+                        cleaned.push(new_hook_entry(command, timeout_value));
+                        updated_first = true;
+                    }
+                } else {
+                    cleaned.push(entry);
+                }
             }
+            if !updated_first {
+                cleaned.push(new_hook_entry(command, timeout_value));
+            }
+            *entries = cleaned;
         }
     }
     root
@@ -1449,29 +1621,193 @@ fn read_hook_config(path: &Path) -> Result<serde_json::Value> {
     })
 }
 
-fn merge_hook_events(
-    existing: &serde_json::Value,
-    event_keys: &[&str],
-    command: &str,
-    timeout: u64,
-) -> serde_json::Value {
-    let mut updated = existing.clone();
-    for key in event_keys {
-        updated = merge_hook_json(&updated, key, command, timeout);
+/// Remove x0x-managed hooks from a harness config JSON value while preserving user hooks and settings.
+pub fn remove_hook_json(existing: &serde_json::Value) -> (serde_json::Value, usize) {
+    let mut root = existing.clone();
+    let mut removed = 0usize;
+    let Some(root_obj) = root.as_object_mut() else {
+        return (root, 0);
+    };
+    let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
+        return (root, 0);
+    };
+
+    let mut empty_keys = Vec::new();
+    for (event_key, val) in hooks_obj.iter_mut() {
+        let Some(entries) = val.as_array_mut() else {
+            continue;
+        };
+        let mut removed_here = 0usize;
+        let mut kept = Vec::with_capacity(entries.len());
+        for mut entry in entries.drain(..) {
+            if let Some(inner) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                let before = inner.len();
+                inner.retain(|item| !is_x0x_hook_item(item));
+                let delta = before.saturating_sub(inner.len());
+                removed_here += delta;
+                if delta > 0 && inner.is_empty() {
+                    continue;
+                }
+                kept.push(entry);
+            } else if is_x0x_hook_entry(&entry) {
+                removed_here += 1;
+            } else {
+                kept.push(entry);
+            }
+        }
+        *entries = kept;
+        if removed_here > 0 {
+            removed += removed_here;
+            if entries.is_empty() {
+                empty_keys.push(event_key.clone());
+            }
+        }
     }
-    updated
+    for key in empty_keys {
+        hooks_obj.remove(&key);
+    }
+    if removed > 0 && hooks_obj.is_empty() {
+        root_obj.remove("hooks");
+    }
+    (root, removed)
 }
 
-fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u64) -> Result<()> {
-    let updated = merge_hook_events(&read_hook_config(path)?, event_keys, command, timeout);
+#[cfg(not(windows))]
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/')
+        })
+    {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(windows)]
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'-' | b':' | b'@' | b'/' | b'\\')
+        })
+    {
+        arg.to_string()
+    } else {
+        format!("\"{}\"", arg.replace('"', "\\\""))
+    }
+}
+
+fn build_hook_command(exe_path: &Path, label: &str, mode: &str, event: &str) -> String {
+    let quoted_exe = shell_quote_arg(&exe_path.to_string_lossy());
+    format!("{quoted_exe} harness inbox --as {label} --mode {mode} --event {event} --defer-ack")
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".x0x.bak");
+    PathBuf::from(os)
+}
+
+fn temp_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".x0x-tmp");
+    PathBuf::from(os)
+}
+
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let bytes = serde_json::to_vec_pretty(&updated)?;
-    let tmp = path.with_extension("x0x-tmp");
+    let tmp = temp_path_for(path);
     std::fs::write(&tmp, bytes)?;
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstallOutcome {
+    Configured,
+    Unchanged,
+}
+
+fn install_hook_file(path: &Path, event_specs: &[(&str, &str, u64)]) -> Result<InstallOutcome> {
+    let existed = path.exists();
+    let (raw_existing, existing): (Option<String>, serde_json::Value) = if existed {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let parsed = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "refusing to overwrite unparseable JSON config {}",
+                path.display()
+            )
+        })?;
+        (Some(raw), parsed)
+    } else {
+        (None, serde_json::json!({}))
+    };
+
+    let mut updated = existing.clone();
+    for (event_key, command, timeout) in event_specs {
+        updated = merge_hook_json(&updated, event_key, command, *timeout);
+    }
+    if existed && updated == existing {
+        return Ok(InstallOutcome::Unchanged);
+    }
+
+    if let Some(raw) = raw_existing {
+        let bak = backup_path_for(path);
+        if !bak.exists() {
+            write_file_atomically(&bak, raw.as_bytes()).with_context(|| {
+                format!("failed to back up {} to {}", path.display(), bak.display())
+            })?;
+        }
+    }
+
+    let bytes = serde_json::to_vec_pretty(&updated)?;
+    write_file_atomically(path, &bytes)?;
+    Ok(InstallOutcome::Configured)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoveOutcome {
+    NotFound,
+    Unchanged,
+    RemovedHooks,
+    RemovedFile,
+}
+
+fn remove_hook_file(path: &Path) -> Result<RemoveOutcome> {
+    if !path.exists() {
+        return Ok(RemoveOutcome::NotFound);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let existing: serde_json::Value = serde_json::from_str(&raw).with_context(|| {
+        format!(
+            "refusing to modify unparseable JSON config {}",
+            path.display()
+        )
+    })?;
+    let (updated, removed) = remove_hook_json(&existing);
+    if removed == 0 {
+        return Ok(RemoveOutcome::Unchanged);
+    }
+
+    let bak = backup_path_for(path);
+    if updated == serde_json::json!({}) && !bak.exists() {
+        std::fs::remove_file(path)
+            .with_context(|| format!("failed to remove {}", path.display()))?;
+        return Ok(RemoveOutcome::RemovedFile);
+    }
+
+    let bytes = serde_json::to_vec_pretty(&updated)?;
+    write_file_atomically(path, &bytes)?;
+    if bak.exists() {
+        let _ = std::fs::remove_file(&bak);
+    }
+    Ok(RemoveOutcome::RemovedHooks)
 }
 
 /// One agent tool that x0x can hook: its config file and the command the
@@ -1481,44 +1817,44 @@ fn install_hook_file(path: &Path, event_keys: &[&str], command: &str, timeout: u
 pub(crate) struct HookTarget {
     pub(crate) label: &'static str,
     pub(crate) tool: &'static str,
+    bin: &'static str,
+    mode: &'static str,
     config: &'static str,
-    events: &'static [&'static str],
-    pub(crate) command: &'static str,
-    timeout: u64,
+    events: &'static [(&'static str, u64)],
 }
 
 pub(crate) static HOOK_TARGETS: [HookTarget; 4] = [
     HookTarget {
         label: "claude",
         tool: "Claude Code",
+        bin: "claude",
+        mode: "claude",
         config: ".claude/settings.json",
-        events: &["SessionStart", "UserPromptSubmit"],
-        command: "x0x harness inbox --as claude --mode claude",
-        timeout: 10,
+        events: &[("SessionStart", 10), ("UserPromptSubmit", 10)],
     },
     HookTarget {
         label: "antigravity",
         tool: "Antigravity",
+        bin: "agy",
+        mode: "agy",
         config: ".gemini/config/hooks.json",
-        events: &["PreInvocation"],
-        command: "x0x harness inbox --as antigravity --mode agy",
-        timeout: 10,
+        events: &[("PreInvocation", 10)],
     },
     HookTarget {
         label: "gemini",
         tool: "Gemini CLI",
+        bin: "gemini",
+        mode: "gemini",
         config: ".gemini/settings.json",
-        events: &["SessionStart", "BeforeAgent"],
-        command: "x0x harness inbox --as gemini --mode gemini",
-        timeout: 10_000,
+        events: &[("SessionStart", 10_000), ("BeforeAgent", 10_000)],
     },
     HookTarget {
         label: "grok",
         tool: "Grok CLI",
+        bin: "grok",
+        mode: "grok",
         config: ".grok/hooks/x0x-harness.json",
-        events: &["SessionStart", "UserPromptSubmit"],
-        command: "x0x harness inbox --as grok --mode grok",
-        timeout: 10,
+        events: &[("SessionStart", 10), ("UserPromptSubmit", 10)],
     },
 ];
 
@@ -1528,26 +1864,264 @@ impl HookTarget {
     }
 
     /// The tool's config file under `home`.
-    pub(crate) fn path(&self, home: &Path) -> std::path::PathBuf {
+    pub(crate) fn path(&self, home: &Path) -> PathBuf {
         home.join(self.config)
     }
 
+    pub(crate) fn command_for(&self, exe: Option<&Path>) -> String {
+        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
+        build_hook_command(exe_path, self.label, self.mode, self.events[0].0)
+    }
+
+    fn event_specs(&self, exe: &Path) -> Vec<(&'static str, String, u64)> {
+        self.events
+            .iter()
+            .map(|(event, timeout)| {
+                (
+                    *event,
+                    build_hook_command(exe, self.label, self.mode, event),
+                    *timeout,
+                )
+            })
+            .collect()
+    }
+
     /// Whether [`Self::install`] would change the config file. Reads only.
-    pub(crate) fn pending(&self, home: &Path) -> Result<bool> {
-        let existing = read_hook_config(&self.path(home))?;
-        let merged = merge_hook_events(&existing, self.events, self.command, self.timeout);
-        Ok(merged != existing)
+    pub(crate) fn pending(&self, home: &Path, exe: Option<&Path>) -> Result<bool> {
+        let path = self.path(home);
+        let existing = read_hook_config(&path)?;
+        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
+        let specs = self.event_specs(exe_path);
+        let mut updated = existing.clone();
+        for (event_key, command, timeout) in &specs {
+            updated = merge_hook_json(&updated, event_key, command, *timeout);
+        }
+        Ok(!path.exists() || updated != existing)
     }
 
     /// Merge the hook into the tool's config file under `home`.
-    pub(crate) fn install(&self, home: &Path) -> Result<()> {
-        install_hook_file(&self.path(home), self.events, self.command, self.timeout)
+    pub(crate) fn install(&self, home: &Path, exe: Option<&Path>) -> Result<InstallOutcome> {
+        let exe_path = exe.unwrap_or_else(|| Path::new("x0x"));
+        let specs = self.event_specs(exe_path);
+        let refs: Vec<(&str, &str, u64)> = specs
+            .iter()
+            .map(|(event, cmd, timeout)| (*event, cmd.as_str(), *timeout))
+            .collect();
+        install_hook_file(&self.path(home), &refs)
     }
 }
 
-/// `x0x harness setup <claude|antigravity|gemini|grok|all>` — merge native hooks.
-pub fn setup(target: &str) -> Result<()> {
+fn default_fallback_bin_dirs(home: &Path) -> Vec<PathBuf> {
+    vec![
+        home.join(".local/bin"),
+        home.join(".claude/local"),
+        home.join(".bun/bin"),
+        home.join(".antigravity/antigravity/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/usr/local/bin"),
+    ]
+}
+
+fn find_bin_in_search_dirs(bin: &str, path_env: Option<&OsStr>, fallback_dirs: &[PathBuf]) -> bool {
+    let mut dirs = Vec::new();
+    if let Some(raw) = path_env {
+        for d in std::env::split_paths(raw) {
+            if !d.as_os_str().is_empty() && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
+    for d in fallback_dirs {
+        if !dirs.contains(d) {
+            dirs.push(d.clone());
+        }
+    }
+    let candidates: Vec<String> = if cfg!(windows) {
+        vec![bin.to_string(), format!("{bin}.exe")]
+    } else {
+        vec![bin.to_string()]
+    };
+    for dir in dirs {
+        for name in &candidates {
+            let candidate = dir.join(name);
+            if harness_bin_name_matches(&candidate, bin) && is_executable_file(&candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn file_has_non_x0x_config(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return true;
+    };
+    let (stripped, _) = remove_hook_json(&parsed);
+    stripped != serde_json::json!({})
+}
+
+fn dir_has_entries_outside(dir: &Path, ignored_names: &[&str]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let lossy = name.to_string_lossy();
+        if lossy == ".DS_Store"
+            || lossy.ends_with(".x0x-tmp")
+            || ignored_names.contains(&lossy.as_ref())
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn is_tool_installed_with(
+    target_name: &str,
+    home: &Path,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    check_system_apps: bool,
+) -> bool {
+    let Some(spec) = HookTarget::find(target_name) else {
+        return false;
+    };
+    if find_bin_in_search_dirs(spec.bin, path_env, fallback_dirs) {
+        return true;
+    }
+    match target_name {
+        "claude" => {
+            dir_has_entries_outside(
+                &home.join(".claude"),
+                &[
+                    "settings.json",
+                    "settings.json.x0x.bak",
+                    "settings.json.bak",
+                ],
+            ) || file_has_non_x0x_config(&home.join(".claude/settings.json"))
+        }
+        "antigravity" => {
+            home.join(".gemini/antigravity").is_dir()
+                || (check_system_apps
+                    && cfg!(target_os = "macos")
+                    && Path::new("/Applications/Antigravity.app").exists())
+        }
+        "gemini" => file_has_non_x0x_config(&home.join(".gemini/settings.json")),
+        "grok" => {
+            let grok_dir = home.join(".grok");
+            dir_has_entries_outside(&grok_dir, &["hooks"])
+                || dir_has_entries_outside(
+                    &grok_dir.join("hooks"),
+                    &[
+                        "x0x-harness.json",
+                        "x0x-harness.json.x0x.bak",
+                        "x0x-harness.json.bak",
+                    ],
+                )
+                || file_has_non_x0x_config(&grok_dir.join("hooks/x0x-harness.json"))
+        }
+        _ => false,
+    }
+}
+
+fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    match text.strip_suffix(" (deleted)") {
+        Some(prefix) => PathBuf::from(prefix),
+        None => path,
+    }
+}
+
+fn resolve_x0x_exe_path(
+    argv0: Option<&OsStr>,
+    current_exe: PathBuf,
+    path_env: Option<&OsStr>,
+) -> PathBuf {
+    let current_exe = strip_deleted_suffix(current_exe);
+    let Ok(canon_current) = std::fs::canonicalize(&current_exe) else {
+        return current_exe;
+    };
+    let Some(raw_argv0) = argv0.filter(|s| !s.is_empty()) else {
+        return current_exe;
+    };
+    let argv_path = Path::new(raw_argv0);
+    let candidate = if argv_path.is_absolute() {
+        Some(argv_path.to_path_buf())
+    } else if argv_path.components().count() == 1 {
+        path_env.and_then(|raw| {
+            std::env::split_paths(raw)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| d.join(argv_path))
+                .find(|p| is_executable_file(p))
+        })
+    } else {
+        None
+    };
+    if let Some(cand) = candidate {
+        if !cand
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            if let Ok(canon_cand) = std::fs::canonicalize(&cand) {
+                if canon_cand == canon_current {
+                    return cand;
+                }
+            }
+        }
+    }
+    current_exe
+}
+
+pub(crate) fn current_x0x_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("cannot determine current x0x executable path")?;
+    let argv0 = std::env::args_os().next();
+    let path_env = std::env::var_os("PATH");
+    Ok(resolve_x0x_exe_path(
+        argv0.as_deref(),
+        exe,
+        path_env.as_deref(),
+    ))
+}
+
+/// `x0x harness setup [claude|antigravity|gemini|grok|all] [--remove]` — merge or remove native hooks.
+pub fn setup(target: &str, remove: bool) -> Result<()> {
     let home = dirs::home_dir().context("cannot determine home directory")?;
+    let path_env = std::env::var_os("PATH");
+    let fallback_dirs = default_fallback_bin_dirs(&home);
+    let exe = if remove {
+        None
+    } else {
+        Some(current_x0x_exe()?)
+    };
+    setup_in_env(
+        target,
+        remove,
+        &home,
+        exe.as_deref(),
+        path_env.as_deref(),
+        &fallback_dirs,
+        true,
+    )
+}
+
+fn setup_in_env(
+    target: &str,
+    remove: bool,
+    home: &Path,
+    exe_path: Option<&Path>,
+    path_env: Option<&OsStr>,
+    fallback_dirs: &[PathBuf],
+    check_system_apps: bool,
+) -> Result<()> {
+    let explicit_single = target != "all";
     let targets: Vec<&HookTarget> = match target {
         "all" => HOOK_TARGETS.iter().collect(),
         other => match HookTarget::find(other) {
@@ -1557,9 +2131,59 @@ pub fn setup(target: &str) -> Result<()> {
             ),
         },
     };
-    for t in targets {
-        t.install(&home)?;
-        println!("Configured {} hooks in {}", t.tool, t.path(&home).display());
+
+    if remove {
+        let mut errors = Vec::new();
+        for spec in targets {
+            let p = spec.path(home);
+            match remove_hook_file(&p) {
+                Ok(RemoveOutcome::RemovedHooks) => {
+                    println!("Removed {} hooks from {}", spec.tool, p.display());
+                }
+                Ok(RemoveOutcome::RemovedFile) => {
+                    println!("Removed {} hook file {}", spec.tool, p.display());
+                }
+                Ok(RemoveOutcome::NotFound | RemoveOutcome::Unchanged) => {
+                    if explicit_single {
+                        println!("No x0x hooks found for {} in {}", spec.tool, p.display());
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "warning: failed to remove {} hooks from {}: {e}",
+                        spec.tool,
+                        p.display()
+                    );
+                    errors.push(format!("{}: {e}", p.display()));
+                }
+            }
+        }
+        if !errors.is_empty() {
+            bail!(
+                "failed to remove hooks from some configs: {}",
+                errors.join("; ")
+            );
+        }
+        return Ok(());
+    }
+
+    let exe = exe_path.context("cannot determine current x0x executable path")?;
+    for spec in targets {
+        if !explicit_single
+            && !is_tool_installed_with(spec.label, home, path_env, fallback_dirs, check_system_apps)
+        {
+            println!("Skipped {} (not installed)", spec.tool);
+            continue;
+        }
+        let p = spec.path(home);
+        match spec.install(home, Some(exe))? {
+            InstallOutcome::Configured => {
+                println!("Configured {} hooks in {}", spec.tool, p.display());
+            }
+            InstallOutcome::Unchanged => {
+                println!("{} hooks already up to date in {}", spec.tool, p.display());
+            }
+        }
     }
     Ok(())
 }
@@ -1762,5 +2386,593 @@ mod tests {
         assert!(non_bin_err
             .to_string()
             .contains("POST /owner/harnesses failed"));
+    }
+
+    #[test]
+    fn format_inbox_output_for_event_emits_requested_event_name() {
+        let peers = HashMap::new();
+        let items = vec![serde_json::json!({
+            "id": 1,
+            "is_self": false,
+            "same_owner": true,
+            "body_b64": BASE64.encode("hello from peer"),
+            "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
+        })];
+
+        for (mode, event, expected_event) in [
+            ("claude", Some("SessionStart"), "SessionStart"),
+            ("claude", Some("UserPromptSubmit"), "UserPromptSubmit"),
+            ("gemini", Some("SessionStart"), "SessionStart"),
+            ("gemini", Some("BeforeAgent"), "BeforeAgent"),
+            ("claude", None, "UserPromptSubmit"),
+        ] {
+            let out = format_inbox_output_for_event("claude", &items, &peers, mode, event).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(
+                parsed["hookSpecificOutput"]["hookEventName"].as_str(),
+                Some(expected_event),
+                "mode={mode} event={event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_hook_json_upgrades_legacy_hook_and_remove_hook_json_cleans_up() {
+        let existing = serde_json::json!({
+            "theme": "dark",
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [{"type": "command", "command": "echo keep", "timeout": 5}]},
+                    {"hooks": [{"type": "command", "command": "x0x harness inbox --as claude --mode claude", "timeout": 10}]}
+                ],
+                "UserPromptSubmit": [
+                    {"hooks": [
+                        {"type": "command", "command": "echo sibling", "timeout": 5},
+                        {"type": "command", "command": "/opt/bin/x0x harness inbox --as claude --mode claude", "timeout": 10}
+                    ]}
+                ]
+            }
+        });
+
+        let new_cmd = "'/tmp/My Bin/x0x' harness inbox --as claude --mode claude --event SessionStart --defer-ack";
+        let merged = merge_hook_json(&existing, "SessionStart", new_cmd, 10);
+        let session_hooks = merged["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(session_hooks.len(), 2);
+        assert_eq!(
+            session_hooks[1]["hooks"][0]["command"].as_str(),
+            Some(new_cmd)
+        );
+
+        let (cleaned, removed) = remove_hook_json(&merged);
+        assert_eq!(removed, 2);
+        assert_eq!(cleaned["theme"], "dark");
+        let remaining_session = cleaned["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(remaining_session.len(), 1);
+        assert_eq!(
+            remaining_session[0]["hooks"][0]["command"].as_str(),
+            Some("echo keep")
+        );
+        let remaining_prompt = cleaned["hooks"]["UserPromptSubmit"].as_array().unwrap();
+        assert_eq!(remaining_prompt[0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            remaining_prompt[0]["hooks"][0]["command"].as_str(),
+            Some("echo sibling")
+        );
+
+        let only_x0x = merge_hook_json(
+            &serde_json::json!({"theme": "dark"}),
+            "SessionStart",
+            new_cmd,
+            10,
+        );
+        let (stripped, stripped_count) = remove_hook_json(&only_x0x);
+        assert_eq!(stripped_count, 1);
+        assert_eq!(stripped, serde_json::json!({"theme": "dark"}));
+    }
+
+    #[test]
+    fn merge_hook_json_deduplicates_legacy_x0x_entries_and_keeps_user_hooks() {
+        let existing = serde_json::json!({
+            "hooks": {
+                "SessionStart": [
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "echo keep", "timeout": 5},
+                            {"type": "command", "command": "x0x harness inbox --as claude", "timeout": 10}
+                        ]
+                    },
+                    {
+                        "hooks": [
+                            {"type": "command", "command": "x0x harness inbox --as claude --mode claude", "timeout": 10}
+                        ]
+                    }
+                ]
+            }
+        });
+        let new_cmd = "/opt/homebrew/bin/x0x harness inbox --as claude --mode claude --event SessionStart --defer-ack";
+        let merged = merge_hook_json(&existing, "SessionStart", new_cmd, 10);
+        let entries = merged["hooks"]["SessionStart"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        let items = entries[0]["hooks"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["command"].as_str(), Some("echo keep"));
+        assert_eq!(items[1]["command"].as_str(), Some(new_cmd));
+    }
+
+    #[test]
+    fn setup_in_env_skips_uninstalled_quotes_exe_backs_up_once_and_removes() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let claude_bin = bin_dir.join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let claude_cfg = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+        let original_raw = "{\n  \"theme\": \"dark\"\n}\n";
+        std::fs::write(&claude_cfg, original_raw).unwrap();
+
+        let exe_with_spaces = temp.path().join("My App/bin/x0x");
+        setup_in_env(
+            "all",
+            false,
+            &home,
+            Some(&exe_with_spaces),
+            Some(bin_dir.as_os_str()),
+            &[],
+            false,
+        )
+        .unwrap();
+
+        assert!(claude_cfg.exists());
+        assert!(!home.join(".gemini/config/hooks.json").exists());
+        assert!(!home.join(".gemini/settings.json").exists());
+        assert!(!home.join(".grok/hooks/x0x-harness.json").exists());
+
+        let bak_path = backup_path_for(&claude_cfg);
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
+
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        let session_cmd = parsed["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let prompt_cmd = parsed["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let quoted_exe = shell_quote_arg(&exe_with_spaces.to_string_lossy());
+        assert!(session_cmd.starts_with(&quoted_exe), "{session_cmd}");
+        assert!(
+            session_cmd.contains("--event SessionStart"),
+            "{session_cmd}"
+        );
+        assert!(session_cmd.contains("--defer-ack"), "{session_cmd}");
+        assert!(
+            prompt_cmd.contains("--event UserPromptSubmit"),
+            "{prompt_cmd}"
+        );
+        assert!(prompt_cmd.contains("--defer-ack"), "{prompt_cmd}");
+
+        let newer_exe = temp.path().join("My App/v2/x0x");
+        setup_in_env(
+            "all",
+            false,
+            &home,
+            Some(&newer_exe),
+            Some(bin_dir.as_os_str()),
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&bak_path).unwrap(), original_raw);
+
+        let mut edited: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        edited["model"] = serde_json::json!("opus");
+        std::fs::write(&claude_cfg, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+
+        setup_in_env(
+            "grok",
+            false,
+            &home,
+            Some(&newer_exe),
+            Some(bin_dir.as_os_str()),
+            &[],
+            false,
+        )
+        .unwrap();
+        let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
+        assert!(grok_cfg.exists());
+        assert!(!backup_path_for(&grok_cfg).exists());
+
+        setup_in_env("all", true, &home, None, None, &[], false).unwrap();
+        let after_remove: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert_eq!(
+            after_remove,
+            serde_json::json!({"theme": "dark", "model": "opus"})
+        );
+        assert!(!bak_path.exists());
+        assert!(!grok_cfg.exists());
+    }
+
+    #[tokio::test]
+    async fn inbox_defer_ack_preserves_unread_on_timeout_and_broken_pipe() {
+        use std::sync::{Arc, Mutex};
+
+        struct InboxMockState {
+            cursor: u64,
+            delay_ms: u64,
+            items: Vec<serde_json::Value>,
+            ack_calls: Vec<u64>,
+        }
+
+        let state = Arc::new(Mutex::new(InboxMockState {
+            cursor: 0,
+            delay_ms: 0,
+            items: vec![
+                serde_json::json!({
+                    "id": 1,
+                    "is_self": false,
+                    "same_owner": true,
+                    "body_b64": BASE64.encode("msg-one"),
+                    "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
+                }),
+                serde_json::json!({
+                    "id": 2,
+                    "is_self": false,
+                    "same_owner": true,
+                    "body_b64": BASE64.encode("msg-two"),
+                    "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
+                }),
+            ],
+            ack_calls: Vec::new(),
+        }));
+
+        let st_get = Arc::clone(&state);
+        let st_ack = Arc::clone(&state);
+        let app = axum::Router::new()
+            .route(
+                "/rider/inbox",
+                axum::routing::get(move || {
+                    let st = Arc::clone(&st_get);
+                    async move {
+                        let (delay_ms, cursor, visible) = {
+                            let guard = st.lock().unwrap();
+                            let visible: Vec<_> = guard
+                                .items
+                                .iter()
+                                .filter(|it| it["id"].as_u64().unwrap_or(0) > guard.cursor)
+                                .cloned()
+                                .collect();
+                            (guard.delay_ms, guard.cursor, visible)
+                        };
+                        if delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "cursor": cursor,
+                            "count": visible.len(),
+                            "items": visible,
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/rider/inbox/ack",
+                axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let st = Arc::clone(&st_ack);
+                    async move {
+                        let up_to = body["up_to_id"].as_u64().unwrap_or(0);
+                        let mut guard = st.lock().unwrap();
+                        guard.ack_calls.push(up_to);
+                        guard.cursor = guard.cursor.max(up_to);
+                        axum::Json(serde_json::json!({"ok": true, "cursor": guard.cursor}))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let rider_state = HarnessLocalState {
+            label: "claude".to_string(),
+            sub_agent_id: "bb".repeat(32),
+            daemon_agent_id: "cc".repeat(32),
+            group_id: "g1".to_string(),
+            token_id: 1,
+            family_id: 1,
+            refresh_seq: 0,
+            expires_at_unix: u64::MAX / 2,
+            max_refresh_until: None,
+            groups: vec!["g1".to_string()],
+            scopes: vec!["inbox:read".to_string()],
+            bin: "claude".to_string(),
+            bin_path: None,
+            cwd: None,
+        };
+        save_local_state(data_dir.path(), &rider_state).unwrap();
+        save_rider_token(data_dir.path(), "claude", "tok").unwrap();
+        let base_url = format!("http://{addr}");
+
+        state.lock().unwrap().delay_ms = 250;
+        let mut rc =
+            RiderClient::open_in(data_dir.path().to_path_buf(), base_url.clone(), "claude")
+                .unwrap();
+        let mut buf = Vec::new();
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            inbox_with_client(
+                &mut rc,
+                "claude",
+                false,
+                true,
+                50,
+                "claude",
+                Some("SessionStart"),
+                OutputFormat::Text,
+                &mut buf,
+            ),
+        )
+        .await;
+        assert!(timed_out.is_err());
+        assert_eq!(state.lock().unwrap().cursor, 0);
+        assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
+
+        state.lock().unwrap().delay_ms = 0;
+        struct FailingWriter;
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "hook timed out",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut fail_writer = FailingWriter;
+        let res = inbox_with_client(
+            &mut rc,
+            "claude",
+            false,
+            true,
+            50,
+            "claude",
+            Some("SessionStart"),
+            OutputFormat::Text,
+            &mut fail_writer,
+        )
+        .await;
+        assert!(res.is_err());
+        assert_eq!(state.lock().unwrap().cursor, 0);
+        assert!(load_pending_hook_ack(data_dir.path(), "claude").is_none());
+
+        let mut out1 = Vec::new();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            false,
+            true,
+            50,
+            "claude",
+            Some("SessionStart"),
+            OutputFormat::Text,
+            &mut out1,
+        )
+        .await
+        .unwrap();
+        let out1_json: serde_json::Value = serde_json::from_slice(&out1).unwrap();
+        assert_eq!(
+            out1_json["hookSpecificOutput"]["hookEventName"].as_str(),
+            Some("SessionStart")
+        );
+        let ctx1 = out1_json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ctx1.contains("msg-one") && ctx1.contains("msg-two"),
+            "{ctx1}"
+        );
+        assert_eq!(state.lock().unwrap().cursor, 0);
+        assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(2));
+
+        state.lock().unwrap().items.push(serde_json::json!({
+            "id": 3,
+            "is_self": false,
+            "same_owner": true,
+            "body_b64": BASE64.encode("msg-three"),
+            "rider_provenance": {"sub_agent_id": "aa".repeat(32)}
+        }));
+        let mut out2 = Vec::new();
+        inbox_with_client(
+            &mut rc,
+            "claude",
+            false,
+            true,
+            50,
+            "claude",
+            Some("UserPromptSubmit"),
+            OutputFormat::Text,
+            &mut out2,
+        )
+        .await
+        .unwrap();
+        let out2_json: serde_json::Value = serde_json::from_slice(&out2).unwrap();
+        assert_eq!(
+            out2_json["hookSpecificOutput"]["hookEventName"].as_str(),
+            Some("UserPromptSubmit")
+        );
+        let ctx2 = out2_json["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !ctx2.contains("msg-one") && !ctx2.contains("msg-two"),
+            "{ctx2}"
+        );
+        assert!(ctx2.contains("msg-three"), "{ctx2}");
+        assert_eq!(state.lock().unwrap().cursor, 2);
+        assert_eq!(load_pending_hook_ack(data_dir.path(), "claude"), Some(3));
+
+        let _ = tx.send(());
+    }
+
+    #[test]
+    fn setup_preserves_user_bak_and_remove_continues_past_bad_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bin_dir = temp.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let claude_bin = bin_dir.join(if cfg!(windows) {
+            "claude.exe"
+        } else {
+            "claude"
+        });
+        std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let claude_cfg = home.join(".claude/settings.json");
+        std::fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+        std::fs::write(&claude_cfg, "{\"theme\":\"dark\"}\n").unwrap();
+        let user_bak = home.join(".claude/settings.json.bak");
+        std::fs::write(&user_bak, "user-backup-keep\n").unwrap();
+
+        let exe = temp.path().join("bin/x0x");
+        setup_in_env(
+            "claude",
+            false,
+            &home,
+            Some(&exe),
+            Some(bin_dir.as_os_str()),
+            &[],
+            false,
+        )
+        .unwrap();
+        let x0x_bak = backup_path_for(&claude_cfg);
+        assert!(x0x_bak.exists());
+        assert_eq!(
+            std::fs::read_to_string(&user_bak).unwrap(),
+            "user-backup-keep\n"
+        );
+
+        setup_in_env("claude", true, &home, None, None, &[], false).unwrap();
+        assert!(!x0x_bak.exists());
+        assert_eq!(
+            std::fs::read_to_string(&user_bak).unwrap(),
+            "user-backup-keep\n"
+        );
+
+        setup_in_env("grok", false, &home, Some(&exe), None, &[], false).unwrap();
+        let grok_cfg = home.join(".grok/hooks/x0x-harness.json");
+        assert!(grok_cfg.exists());
+
+        std::fs::write(&claude_cfg, "{not valid json").unwrap();
+        let err = setup_in_env("all", true, &home, None, None, &[], false).unwrap_err();
+        assert!(err.to_string().contains("failed to remove hooks"));
+        assert!(!grok_cfg.exists());
+        assert_eq!(
+            std::fs::read_to_string(&claude_cfg).unwrap(),
+            "{not valid json"
+        );
+    }
+
+    #[test]
+    fn install_detection_ignores_x0x_only_files_from_prior_setup_all() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let empty_bin = temp.path().join("empty-bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&empty_bin).unwrap();
+
+        let exe = temp.path().join("x0x");
+        for target in ["claude", "antigravity", "gemini", "grok"] {
+            setup_in_env(target, false, &home, Some(&exe), None, &[], false).unwrap();
+        }
+
+        for target in ["claude", "antigravity", "gemini", "grok"] {
+            assert!(
+                !is_tool_installed_with(target, &home, Some(empty_bin.as_os_str()), &[], false),
+                "expected {target} not to be detected from x0x-written files alone"
+            );
+        }
+
+        std::fs::write(home.join(".gemini/settings.json"), "{\"theme\":\"dark\"}\n").unwrap();
+        assert!(is_tool_installed_with(
+            "gemini",
+            &home,
+            Some(empty_bin.as_os_str()),
+            &[],
+            false
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_x0x_exe_path_preserves_stable_symlink_from_argv0() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cellar = temp.path().join("Cellar/x0x/0.63.0/bin");
+        let brew_bin = temp.path().join("opt/homebrew/bin");
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::create_dir_all(&brew_bin).unwrap();
+
+        let real_bin = cellar.join("x0x");
+        std::fs::write(&real_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let symlink = brew_bin.join("x0x");
+        std::os::unix::fs::symlink(&real_bin, &symlink).unwrap();
+
+        assert_eq!(
+            resolve_x0x_exe_path(Some(symlink.as_os_str()), real_bin.clone(), None),
+            symlink
+        );
+        assert_eq!(
+            resolve_x0x_exe_path(
+                Some(OsStr::new("x0x")),
+                real_bin.clone(),
+                Some(brew_bin.as_os_str())
+            ),
+            symlink
+        );
+
+        let unrelated = brew_bin.join("other");
+        std::fs::write(&unrelated, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&unrelated, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_x0x_exe_path(Some(unrelated.as_os_str()), real_bin.clone(), None),
+            real_bin
+        );
     }
 }

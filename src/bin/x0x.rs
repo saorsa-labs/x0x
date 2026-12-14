@@ -860,12 +860,18 @@ enum HarnessSub {
         /// Do not advance the durable inbox cursor.
         #[arg(long)]
         peek: bool,
+        /// Acknowledge the previous hook run's displayed messages, peek new ones, and defer acking until the next run.
+        #[arg(long, conflicts_with = "peek")]
+        defer_ack: bool,
         /// Maximum unread items to fetch (1..=200).
         #[arg(long, default_value_t = 50)]
         limit: usize,
         /// Hook output mode: plain, claude, gemini, agy, grok.
         #[arg(long = "mode", alias = "hook-format", default_value = "plain")]
         hook_format: String,
+        /// Hook event name reported in hookSpecificOutput.hookEventName (e.g. SessionStart, UserPromptSubmit, BeforeAgent).
+        #[arg(long = "event", value_name = "EVENT")]
+        hook_event: Option<String>,
     },
     /// Explicitly rotate a harness's rider token via ML-DSA-65 proof of possession.
     Refresh {
@@ -907,11 +913,14 @@ enum HarnessSub {
         /// Closed-enum reason: anomalous_behavior, unexpected_scope, loop_detected, other.
         reason: String,
     },
-    /// Non-destructively merge `x0x harness inbox` hooks into local AI harness configs.
+    /// Non-destructively merge (or remove with --remove) `x0x harness inbox` hooks in local AI harness configs.
     Setup {
         /// Target harness: claude, antigravity, gemini, grok, or all.
         #[arg(default_value = "all")]
         target: String,
+        /// Remove x0x-managed hooks from local AI harness configs.
+        #[arg(long)]
+        remove: bool,
     },
 }
 
@@ -1151,6 +1160,10 @@ enum AgentSub {
         /// RFC1918/loopback addresses).
         #[arg(long)]
         include_local_addresses: bool,
+        /// Print the whole card, not just a summary and the link
+        /// (`--json` always prints the whole response).
+        #[arg(long, short)]
+        verbose: bool,
     },
     /// Show this agent's introduction card.
     Introduction {
@@ -2098,6 +2111,29 @@ enum DirectSub {
         /// Check the outcome with `x0x direct receipt`.
         #[arg(long, requires = "logical_id")]
         deliver_until_ms: Option<u64>,
+        /// Per-attempt ACK timeout for this send (#2378), clamped by the
+        /// daemon to 2000-20000 ms; the default is 8000 ms. Not
+        /// --require-ack-ms, which is a post-send liveness probe.
+        #[arg(long, conflicts_with = "deliver_until_ms")]
+        ack_timeout_ms: Option<u64>,
+        /// Opt-in, off by default (#2378): if the durable ACK times out after
+        /// the message was published, queue it for this long (seconds, or
+        /// 90s / 15m / 2h; at most 24 h) under the same logical id instead
+        /// of failing with 504. The daemon then answers 202
+        /// `outcome: "queued"`: the message is QUEUED, not delivered. Exit
+        /// status is still 0, so scripts must check `outcome`; follow up
+        /// with `x0x direct receipt`. If the outbox refuses, the 504 stands.
+        #[arg(
+            long,
+            value_name = "DURATION",
+            value_parser = commands::direct::parse_queue_on_timeout,
+            conflicts_with_all = ["deliver_until_ms", "no_durable_ack"]
+        )]
+        queue_on_timeout: Option<u64>,
+        /// Print the daemon's whole response, not just the one-line outcome
+        /// (`--json` always prints the whole response).
+        #[arg(long, short)]
+        verbose: bool,
     },
     /// List established direct connections.
     Connections,
@@ -2531,20 +2567,20 @@ enum GroupSub {
         /// Path to signed-card JSON, or `-` for stdin.
         path: String,
     },
-    /// Publish a SignedPublic message to a group.
+    /// Publish a message to a group (SignedPublic) or encrypted Space (MlsEncrypted).
     Send {
         /// Group ID.
         group_id: String,
         /// Message body (UTF-8).
         body: String,
-        /// Message kind: chat (default) | announcement.
+        /// Message kind: chat (default) | announcement (SignedPublic only).
         #[arg(long)]
         kind: Option<String>,
-        /// msg_id of the thread root (64 lowercase hex). ADR-0029.
+        /// msg_id of the thread root (64 lowercase hex). ADR-0029 (SignedPublic only).
         #[arg(long)]
         thread_root: Option<String>,
         /// msg_id of the direct parent reply target (64 lowercase hex). ADR-0029.
-        /// Requires --thread-root to also be set.
+        /// Requires --thread-root to also be set (SignedPublic only).
         #[arg(long)]
         reply_to: Option<String>,
         /// Structured mentions (ADR-0040): hex AgentIds of mentioned
@@ -2553,7 +2589,7 @@ enum GroupSub {
         mentions: Vec<String>,
         /// Hex delegation digest authorizing send-as attribution
         /// (ADR-0040): the local agent signs with its own key; receivers
-        /// verify actor=local, delegator=from_agent.
+        /// verify actor=local, delegator=from_agent (SignedPublic only).
         #[arg(long, value_name = "HEX")]
         delegation_digest: Option<String>,
     },
@@ -2588,12 +2624,12 @@ enum GroupSub {
         /// Group ID.
         group_id: String,
     },
-    /// Retrieve cached SignedPublic messages for a group.
+    /// Retrieve messages for a group (SignedPublic) or encrypted Space (MlsEncrypted).
     Messages {
         /// Group ID.
         group_id: String,
         /// Only messages in the thread rooted at this msg_id
-        /// (64 lowercase hex, ADR-0029).
+        /// (64 lowercase hex, ADR-0029, SignedPublic only).
         #[arg(long)]
         thread_root: Option<String>,
         /// Maximum number of messages to return (1..=500).
@@ -3010,37 +3046,16 @@ async fn run(
         } if *check || !*apply => {
             return commands::upgrade::run(*check, *force, name, api).await;
         }
-        Commands::Instances => return commands::daemon::instances().await,
+        Commands::Instances => return commands::lifecycle::instances().await,
         Commands::Doctor { bundle } => {
-            if dump_request {
-                let client = DaemonClient::new_dump(api, format)?;
-                return commands::daemon::doctor(
-                    &client,
-                    bundle.as_ref().map(|inner| inner.as_deref()),
-                )
-                .await;
-            }
-            // Doctor must still emit its summary when an instance has no
-            // api.port. Do not fall through to DaemonClient::new(?) — that
-            // leaves --json with empty stdout. Keep the named-instance
-            // boundary: never silently target the default daemon.
-            //
-            // The raw `--bundle` flag value (bare vs explicit) travels to
-            // the lib (#1354): it resolves the path there; every target is
-            // created fresh and never overwritten.
-            return match DaemonClient::new(name, api, format) {
-                Ok(client) => {
-                    commands::daemon::doctor(&client, bundle.as_ref().map(|inner| inner.as_deref()))
-                        .await
-                }
-                Err(err) if api.is_none() => commands::daemon::doctor_unreachable(
-                    format,
-                    name,
-                    &err,
-                    bundle.as_ref().map(|inner| inner.as_deref()),
-                ),
-                Err(err) => Err(err),
-            };
+            return commands::lifecycle::doctor(
+                name,
+                api,
+                format,
+                dump_request,
+                bundle.as_ref().map(|inner| inner.as_deref()),
+            )
+            .await;
         }
         Commands::Setup {
             yes,
@@ -3061,7 +3076,7 @@ async fn run(
             return commands::setup::run(name, api, format, &options).await;
         }
         Commands::Start { config, foreground } => {
-            return commands::daemon::start(name, config.as_deref(), *foreground).await;
+            return commands::lifecycle::start(name, config.as_deref(), *foreground).await;
         }
         Commands::Autostart {
             remove,
@@ -3070,11 +3085,11 @@ async fn run(
             dry_run,
         } => {
             return if *remove {
-                commands::daemon::autostart_remove().await
+                commands::lifecycle::autostart_remove().await
             } else if *repair {
-                commands::daemon::autostart_repair(*launcher, *dry_run).await
+                commands::lifecycle::autostart_repair(*launcher, *dry_run).await
             } else {
-                commands::daemon::autostart(name, *launcher).await
+                commands::lifecycle::autostart(name, *launcher).await
             };
         }
         Commands::Identity {
@@ -3086,7 +3101,7 @@ async fn run(
                     confirm_empty,
                 },
         } => {
-            return commands::identity::rebuild_revocation_store(
+            return commands::lifecycle::rebuild_revocation_store(
                 name,
                 carrier,
                 from.as_ref().map(std::path::PathBuf::as_path),
@@ -3187,7 +3202,9 @@ async fn run(
         }
         Commands::Harness { sub } => match sub {
             HarnessSub::Who => return commands::harness::who(name, format).await,
-            HarnessSub::Setup { target } => return commands::harness::setup(target),
+            HarnessSub::Setup { target, remove } => {
+                return commands::harness::setup(target, *remove)
+            }
             HarnessSub::Send {
                 from,
                 group,
@@ -3229,16 +3246,20 @@ async fn run(
             HarnessSub::Inbox {
                 label,
                 peek,
+                defer_ack,
                 limit,
                 hook_format,
+                hook_event,
             } => {
                 return commands::harness::inbox(
                     name,
                     api,
                     label,
                     *peek,
+                    *defer_ack,
                     *limit,
                     hook_format,
+                    hook_event.as_deref(),
                     format,
                 )
                 .await;
@@ -3548,12 +3569,14 @@ async fn run(
                 display_name,
                 include_groups,
                 include_local_addresses,
+                verbose,
             }) => {
                 commands::identity::card(
                     &client,
                     display_name.as_deref(),
                     include_groups,
                     include_local_addresses,
+                    verbose,
                 )
                 .await
             }
@@ -3877,6 +3900,9 @@ async fn run(
                 no_durable_ack,
                 logical_id,
                 deliver_until_ms,
+                ack_timeout_ms,
+                queue_on_timeout,
+                verbose,
             } => {
                 commands::direct::send(
                     &client,
@@ -3890,6 +3916,9 @@ async fn run(
                     !no_durable_ack,
                     logical_id.as_deref(),
                     deliver_until_ms,
+                    ack_timeout_ms,
+                    queue_on_timeout,
+                    verbose,
                 )
                 .await
             }
@@ -4460,7 +4489,7 @@ async fn run(
                 include_protocol,
             }) => commands::ws::direct(&client, backfill, include_protocol).await,
         },
-        Commands::Stop => commands::daemon::stop(&client).await,
+        Commands::Stop => commands::lifecycle::stop(&client).await,
         Commands::Report {
             sub,
             deliver_to,
@@ -4983,6 +5012,12 @@ async fn uninstall() -> anyhow::Result<()> {
         .output()
         .await;
 
+    eprintln!("Removing harness hooks...");
+    let _ = tokio::process::Command::new(&x0x_path)
+        .args(["harness", "setup", "--remove"])
+        .output()
+        .await;
+
     // Remove binaries
     let mut removal_failures = Vec::new();
     if let Some(ref d) = x0xd_path {
@@ -5114,6 +5149,12 @@ async fn purge() -> anyhow::Result<()> {
         .output()
         .await;
 
+    eprintln!("Removing harness hooks...");
+    let _ = tokio::process::Command::new(&x0x_path)
+        .args(["harness", "setup", "--remove"])
+        .output()
+        .await;
+
     for purge_path in &paths_to_remove {
         if purge_path.path.is_dir() {
             match std::fs::remove_dir_all(&purge_path.path) {
@@ -5189,6 +5230,96 @@ mod tests {
             } => Ok(()),
             _ => anyhow::bail!("expected announce with only withdraw_consent set"),
         }
+    }
+
+    // #2378: `--ack-timeout-ms` parses, and a queued send refuses it.
+    #[test]
+    fn direct_send_ack_timeout_ms_parses_and_conflicts_with_deliver_until() -> anyhow::Result<()> {
+        let agent = "aa".repeat(32);
+        let cli = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            &agent,
+            "hi",
+            "--ack-timeout-ms",
+            "15000",
+        ])?;
+        match cli.command {
+            Commands::Direct {
+                sub:
+                    DirectSub::Send {
+                        ack_timeout_ms: Some(15_000),
+                        ..
+                    },
+            } => {}
+            _ => anyhow::bail!("expected direct send with ack_timeout_ms"),
+        }
+        let refused = Cli::try_parse_from([
+            "x0x",
+            "direct",
+            "send",
+            &agent,
+            "hi",
+            "--logical-id",
+            "order-1",
+            "--deliver-until-ms",
+            "1800000000000",
+            "--ack-timeout-ms",
+            "15000",
+        ]);
+        match refused {
+            Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
+            Ok(_) => anyhow::bail!("--ack-timeout-ms must conflict with --deliver-until-ms"),
+        }
+        Ok(())
+    }
+
+    // #2378: `--queue-on-timeout` is off unless given, parses a duration to
+    // ms, and refuses a queued or non-durable send.
+    #[test]
+    fn direct_send_queue_on_timeout_is_opt_in_and_parses_a_duration() -> anyhow::Result<()> {
+        let agent = "aa".repeat(32);
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["x0x", "direct", "send", agent.as_str(), "hi"];
+            args.extend_from_slice(extra);
+            Cli::try_parse_from(args)
+        };
+        let queue_of = |cli: Cli| match cli.command {
+            Commands::Direct {
+                sub: DirectSub::Send {
+                    queue_on_timeout, ..
+                },
+            } => Ok(queue_on_timeout),
+            _ => anyhow::bail!("expected direct send"),
+        };
+        assert_eq!(queue_of(parse(&[])?)?, None);
+        assert_eq!(
+            queue_of(parse(&["--queue-on-timeout", "15m"])?)?,
+            Some(900_000)
+        );
+        assert_eq!(
+            queue_of(parse(&["--queue-on-timeout", "30"])?)?,
+            Some(30_000)
+        );
+        assert!(parse(&["--queue-on-timeout", "0"]).is_err());
+        for conflicting in [
+            &["--no-durable-ack", "--queue-on-timeout", "15m"][..],
+            &[
+                "--logical-id",
+                "order-1",
+                "--deliver-until-ms",
+                "1800000000000",
+                "--queue-on-timeout",
+                "15m",
+            ][..],
+        ] {
+            match parse(conflicting) {
+                Err(e) => assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict),
+                Ok(_) => anyhow::bail!("{conflicting:?} must conflict"),
+            }
+        }
+        Ok(())
     }
 
     // #1379 (#2108 review): `--dry-run` only plans a `--repair`.

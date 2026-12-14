@@ -337,15 +337,17 @@ Spaces are decentralized workspaces with built-in **Chat**, **Kanban Board**, **
 
 Where you chat depends on the preset:
 
-- **Encrypted Spaces** (`private_secure`, `public_request_secure`): chat in the web app (`x0x gui`). The CLI can create the Space, invite people and manage members, but `x0x group send` and `x0x group messages` do not work in an encrypted Space.
-- **Signed-public Spaces** (`public_open`, `public_announce`): chat from the CLI with `x0x group send` and `x0x group messages`, or in the web app.
+- **Encrypted Spaces** (`private_secure`, `public_request_secure`): chat from the CLI with `x0x group send` and `x0x group messages` (supports message body and `--mentions`; routes through `POST /groups/:id/secure/send` and `GET /history`), or in the web app (`x0x gui`).
+- **Signed-public Spaces** (`public_open`, `public_announce`): chat from the CLI with `x0x group send` and `x0x group messages` (also supports `--kind`, `--thread-root`, `--reply-to`, and `--delegation-digest`), or in the web app.
 
 ```bash
-# Create a private encrypted space, invite a collaborator, then chat in the web app
+# Create a private encrypted space, invite a collaborator, and chat from CLI or GUI
 x0x group create "Product Launch" --description "Q4 release" --preset private_secure
 x0x group invite <GROUP_ID>                              # default 7-day expiry; share the link
 x0x group join 'x0x://invite/...' --display-name "Bob"   # run by the collaborator
-x0x gui                                                  # open the Space and use its Chat tab
+x0x group send <GROUP_ID> "Welcome to the launch Space!"
+x0x group messages <GROUP_ID>
+x0x gui                                                  # or open the Space and use its Chat tab
 
 # Or create a signed-public space and chat from the CLI (supports threads and @mentions)
 x0x group create "Launch Updates" --description "Q4 release" --preset public_open

@@ -248,6 +248,9 @@ pub use x0x_api::api;
 /// CLI infrastructure and command implementations.
 pub mod cli;
 
+/// Daemon lifecycle commands behind `x0xd service` and `x0xd admin`.
+pub mod lifecycle;
+
 /// Embedded GUI shell, view grammar, and ADR 0083 show runtime.
 pub mod gui;
 
@@ -14410,21 +14413,22 @@ impl Agent {
             retries, elapsed, ..
         }) = result
         {
-            let has_live_direct = match observed_live_direct {
-                Some(true) => true,
-                Some(false) => self.has_live_direct_machine(cap_machine).await,
-                None => {
-                    self.has_live_direct_connection(to).await
-                        || self.has_live_direct_machine(cap_machine).await
+            let has_live_direct = async {
+                match observed_live_direct {
+                    Some(true) => true,
+                    Some(false) => self.has_live_direct_machine(cap_machine).await,
+                    None => {
+                        self.has_live_direct_connection(to).await
+                            || self.has_live_direct_machine(cap_machine).await
+                    }
                 }
             };
-            let reason = if advert_expired_or_retained {
-                dm::TimeoutReason::AdvertExpired
-            } else if !has_live_direct {
-                dm::TimeoutReason::NoLivePath
-            } else {
-                dm::TimeoutReason::AckTimeout
-            };
+            let reason = dm::TimeoutReason::for_inner_timeout(
+                advert_expired_or_retained,
+                stages.ack_wait_ms,
+                has_live_direct,
+            )
+            .await;
             result = Err(dm::DmError::Timeout {
                 retries,
                 elapsed,
