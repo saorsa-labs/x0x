@@ -9463,6 +9463,15 @@ impl Agent {
     }
 }
 
+/// Whether raw QUIC bytes decode as a wire-encoded relayed `DmEnvelope`
+/// payload (which still carries its own end-to-end signature and AEAD
+/// encryption). Exempts the relay forwarder from the raw-QUIC allowlist gate
+/// while keeping `history.db` / SSE / WS / webhooks / A2A gated on `Accept`.
+fn is_raw_relayed_dm_envelope(data: &[u8]) -> bool {
+    dm::DmEnvelope::from_wire_bytes(data)
+        .is_ok_and(|envelope| matches!(envelope.body, dm::DmBody::Payload(_)))
+}
+
 async fn dispatch_raw_direct_after_gates_with_policy(
     dm: &direct::DirectMessaging,
     history_handle: Option<&history::HistoryHandle>,
@@ -9608,11 +9617,13 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         return dm_inbox::TypedRouteOutcome::RejectedPrefix;
     }
 
+    let is_relayed_envelope = is_raw_relayed_dm_envelope(&data);
     if let Some(gate) = policy {
         let is_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
             || gate
                 .plumbing_validator
-                .is_some_and(|validator| validator(&data));
+                .is_some_and(|validator| validator(&data))
+            || is_relayed_envelope;
         if (gate.evidence_busy || trust_decision != Some(trust::TrustDecision::Accept))
             && !is_plumbing
         {
@@ -9735,9 +9746,10 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         }
     }
 
-    let record_in_history = policy.is_none()
+    let record_in_history = (policy.is_none()
         || (policy.is_some_and(|gate| !gate.evidence_busy)
-            && trust_decision == Some(trust::TrustDecision::Accept));
+            && trust_decision == Some(trust::TrustDecision::Accept)))
+        && !is_relayed_envelope;
     if record_in_history {
         if let (Some(history), Some(record)) = (
             history_handle,
@@ -24729,6 +24741,14 @@ impl Agent {
                     );
                     continue;
                 }
+                let plumbing_validator_snapshot = plumbing_validator_slot
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone();
+                let is_raw_plumbing = dm_inbox::is_internal_plumbing_payload(&data)
+                    || plumbing_validator_snapshot
+                        .as_ref()
+                        .is_some_and(|validator| validator(&data));
                 let rate_exempt = matches!(
                     base_decision,
                     trust::TrustDecision::Accept | trust::TrustDecision::AcceptWithFlag
@@ -24746,7 +24766,7 @@ impl Agent {
                             verified,
                         )
                         .await;
-                if !rate_exempt && !stranger_rate_limiter.check_and_consume(sender) {
+                if !rate_exempt && !is_raw_plumbing && !stranger_rate_limiter.check_and_consume(sender) {
                     dm.record_incoming_stranger_rate_limited();
                     tracing::debug!(
                         target: "x0x::direct",
@@ -24847,10 +24867,6 @@ impl Agent {
                         .to_vec()
                 };
                 let dm_requests_snapshot = dm_requests_slot
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                let plumbing_validator_snapshot = plumbing_validator_slot
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone();
@@ -35709,6 +35725,197 @@ mod tests {
         assert_eq!(grant_out, dm_inbox::TypedRouteOutcome::RejectedPrefix);
         assert!(grant_rx.try_recv().is_err());
         assert!(generic.try_recv().is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_relayed_dm_envelope_passes_gate_without_history_while_ordinary_stranger_is_refused(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let history_cfg = history::HistoryConfig::daemon_default();
+        let history_svc =
+            history::HistoryService::start(&history_cfg, dir.path()).expect("history");
+        let history_handle = history_svc.handle();
+        let dm_requests =
+            std::sync::Arc::new(dm_requests::DmRequestsStore::open_in_memory().expect("store"));
+
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let local_agent = identity::AgentKeypair::generate().expect("local agent");
+        let sender = identity::AgentKeypair::generate().expect("sender");
+        let ownerless = identity::AgentKeypair::generate().expect("ownerless");
+        let sender_machine = identity::MachineId([0x7a; 32]);
+        let ownerless_machine = identity::MachineId([0x7b; 32]);
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(Some(local_owner.user_id()), bindings);
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::<
+                identity::AgentId,
+                DiscoveredAgent,
+            >::new()));
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &sender).expect("cert");
+        discovery_cache.write().await.insert(
+            sender.agent_id(),
+            DiscoveredAgent {
+                agent_id: sender.agent_id(),
+                machine_id: sender_machine,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: sender.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let policy_gate = RawDirectPolicyGate {
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: false,
+        };
+
+        let now_ms = dm::now_unix_ms();
+        let envelope = dm::DmEnvelope {
+            protocol_version: dm::DM_PROTOCOL_V1,
+            request_id: [0x11; 16],
+            sender_agent_id: sender.agent_id().0,
+            sender_machine_id: sender_machine.0,
+            recipient_agent_id: local_agent.agent_id().0,
+            created_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 60_000,
+            body: dm::DmBody::Payload(dm::DmPayload {
+                kem_ciphertext: vec![1, 2, 3],
+                body_nonce: [0u8; 12],
+                body_ciphertext: vec![4, 5, 6],
+            }),
+            signature: vec![],
+            origin_attestation: None,
+        };
+        let wire = envelope.to_wire_bytes().expect("wire");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&wire),
+                data: wire.clone(),
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy_gate),
+        )
+        .await;
+        assert_eq!(
+            generic
+                .try_recv()
+                .expect("raw relayed DM envelope must bypass phase-A stranger gate")
+                .payload,
+            wire
+        );
+        assert_eq!(
+            dm_requests.count(dm::now_unix_ms()).expect("count"),
+            0,
+            "raw relayed DM envelope must not be queued as a raw DM request"
+        );
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "raw relayed DM envelope must not be written to raw history before inbox verification"
+        );
+
+        let ordinary = b"ordinary-stranger-dm".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: sender.agent_id(),
+                machine_id: sender_machine,
+                digest: direct::dm_payload_digest_hex(&ordinary),
+                data: ordinary,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy_gate),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "ordinary unaccepted stranger raw DM must remain withheld"
+        );
+        assert_eq!(
+            dm_requests.count(dm::now_unix_ms()).expect("count"),
+            1,
+            "ordinary unaccepted stranger raw DM must be queued in dm_requests"
+        );
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "ordinary withheld stranger raw DM must not enter history"
+        );
+
+        let ownerless_ordinary = b"ownerless-ordinary-stranger-dm".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            Some(&history_handle),
+            &[],
+            RawDirectDelivery {
+                sender: ownerless.agent_id(),
+                machine_id: ownerless_machine,
+                digest: direct::dm_payload_digest_hex(&ownerless_ordinary),
+                data: ownerless_ordinary,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy_gate),
+        )
+        .await;
+        assert!(
+            generic.try_recv().is_none(),
+            "ownerless stranger ordinary raw DM must be refused"
+        );
+        assert_eq!(
+            dm_requests.count(dm::now_unix_ms()).expect("count"),
+            1,
+            "ownerless stranger must be refused without queueing in dm_requests"
+        );
+        assert!(
+            history_handle
+                .store()
+                .query(&history::HistoryQuery::default())
+                .expect("query")
+                .is_empty(),
+            "refused ownerless stranger DM must not enter history"
+        );
     }
 
     #[tokio::test]

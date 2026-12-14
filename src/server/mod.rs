@@ -3010,6 +3010,7 @@ async fn serve_with_options_inner(
             tokio::spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(600));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
                 loop {
                     tokio::select! {
                         biased;
@@ -3018,7 +3019,7 @@ async fn serve_with_options_inner(
                     }
                     let store = Arc::clone(&sweep_state.dm_requests);
                     let now_ms = x0x::dm::now_unix_ms();
-                    let _ = tokio::task::spawn_blocking(move || store.sweep_expired(now_ms)).await;
+                    let _ = x0x::history::run_blocking(move || store.sweep_expired(now_ms)).await;
                 }
             }),
         ));

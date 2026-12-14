@@ -378,6 +378,11 @@ async fn raw_frame_backed_by_registry_binding_is_delivered_verified() {
     // VERIFIED fresh machine-key attestation. Record exactly that pairing
     // for m2's machine.
     let m2_machine_id = m2.machine_id();
+    // #2496: unpinned Trusted contact admits the frame to direct subscribers while preserving
+    // registry-binding verification (`verified: true/false`) assertions.
+    local
+        .set_contact_trusted_for_testing(x0x::identity::AgentId(a_id))
+        .await;
     local
         .record_authenticated_binding_for_testing(
             x0x::identity::AgentId(a_id),
@@ -445,6 +450,10 @@ async fn raw_frame_from_wrong_machine_stays_unverified_with_registry_binding() {
     let a_id: [u8; 32] = [0x89u8; 32];
     let claimed = a_id;
     let other_machine = x0x::identity::MachineId([0x77u8; 32]);
+    // #2496: unpinned Trusted contact lets the wrong-machine frame surface with `verified: false`.
+    local
+        .set_contact_trusted_for_testing(x0x::identity::AgentId(a_id))
+        .await;
     local
         .record_authenticated_binding_for_testing(
             x0x::identity::AgentId(a_id),
@@ -591,6 +600,8 @@ async fn raw_frame_moved_agent_old_machine_is_unverified_and_never_rebinds_1098(
         .record_authenticated_binding_for_testing(sender, old.machine_id(), da.announced_at - 10)
         .await;
     local.insert_discovered_agent_for_testing(da).await;
+    // #2496: unpinned Trusted contact lets the old-machine frame surface with `verified: false`.
+    local.set_contact_trusted_for_testing(sender).await;
     local
         .direct_messaging()
         .mark_raw_direct_sender_connected(sender, new_machine, true)
@@ -825,6 +836,8 @@ async fn raw_direct_listener_refuses_an_unverified_claim_end_to_end() {
     let a_id = da.agent_id;
     let m1 = da.machine_id;
     local.insert_discovered_agent_for_testing(da).await;
+    // #2496: unpinned Trusted contact lets the spoofed-claim frame surface with `verified: false`.
+    local.set_contact_trusted_for_testing(a_id).await;
 
     // Connect M2 → local, then spoof: M2 sends a raw Direct frame whose
     // sender prefix claims A.
@@ -1082,6 +1095,8 @@ async fn s2_cold_raw_frame_uses_stored_evidence_and_removal_stops_verification()
     assert!(local.peer_evidence().wait(0).await);
     local.join_network().await.unwrap();
     assert!(local.discovered_agent_for_testing(&sender).await.is_none());
+    // #2496: unpinned Trusted contact lets S2 cold-evidence verification (`verified: true/false`) surface.
+    local.set_contact_trusted_for_testing(sender).await;
     let mut received = local.direct_messaging().subscribe();
     send_registry_test_frame(&local, &remote, sender).await;
     let message = tokio::time::timeout(std::time::Duration::from_secs(5), received.recv())
