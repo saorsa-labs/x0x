@@ -1,0 +1,56 @@
+{
+  "installer_url": "https://x0x.md",
+  "installer_raw_url": "https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh",
+  "installer_flags": [
+    {
+      "flag": "--name",
+      "arg": "NAME",
+      "description": "Install and start a named instance (1-64 letters, digits, or hyphens)"
+    },
+    {
+      "flag": "--no-start",
+      "arg": null,
+      "description": "Install, but do not start the daemon"
+    },
+    {
+      "flag": "--verify-only",
+      "arg": null,
+      "description": "Download and verify the release; install nothing"
+    },
+    {
+      "flag": "--autostart",
+      "arg": null,
+      "description": "Also start the daemon on boot"
+    },
+    {
+      "flag": "-h",
+      "arg": null,
+      "description": "Show this help and exit"
+    },
+    {
+      "flag": "--help",
+      "arg": null,
+      "description": "Show this help and exit"
+    }
+  ],
+  "forbidden_flags": [
+    "--start"
+  ],
+  "verification": {
+    "sha256": true,
+    "sidecar_checksum": true,
+    "ml_dsa_65_manifest": true,
+    "manifest_tag_binding": true,
+    "pinned_gpg_when_present": true,
+    "summary": "Verifies SHA-256, sidecar checksum, signed ML-DSA-65 release manifest (version and channel verified against resolved tag), and pinned GPG signature when gpg is present."
+  },
+  "direct_send_max_payload_bytes": 49152,
+  "install_py_path": "scripts/install.py",
+  "platforms": [
+    "macos-arm64",
+    "macos-x64",
+    "linux-x64-gnu",
+    "linux-arm64-gnu",
+    "windows-x64"
+  ]
+}

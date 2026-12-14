@@ -35,13 +35,24 @@
 //! The underlying QUIC connection is always authenticated by the sender's
 //! [`MachineId`](crate::identity::MachineId) via ML-DSA-65 signatures.
 //!
-//! **Trust annotations.** Each message also carries a `trust_decision` field
-//! from [`TrustEvaluator`](crate::trust::TrustEvaluator), reflecting the
-//! full trust evaluation including contact store trust level and machine
-//! pinning. Messages are never dropped on *trust* grounds — applications
-//! inspect these fields to decide how to handle each message.
+//! **Trust annotations and inbound DM gate.** Each [`DirectMessage`] carries a
+//! `trust_decision` field from [`TrustEvaluator`](crate::trust::TrustEvaluator),
+//! reflecting contact store trust level and machine pinning:
+//! - A sender that the trust policy rejects (a `Blocked` contact, or a
+//!   machine that fails the contact's pin) is dropped before any consumer sees
+//!   the message.
+//! - For ordinary inbound DMs, the daemon's DM gate (`dm_inbox` and the
+//!   raw-QUIC listener) delivers only senders admitted as `Trusted`, verified
+//!   same-owner, or holding an active `Dm` share grant; other senders are
+//!   queued in `/direct/requests` when they carry a verified owner
+//!   certificate, or refused/dropped if unverified, oversized, or when the
+//!   queue is full.
+//! - Typed protocol routes and internal plumbing still dispatch after
+//!   verification and decryption unless blocked, pin-rejected, or revoked;
+//!   applications inspect `trust_decision` on delivered messages to decide how
+//!   to handle them.
 //!
-//! **Revocation is the single exception** (issue #179). A valid revocation is
+//! **Revocation drops as well** (issue #179). A valid revocation is
 //! positive knowledge of a compromised key, and the project fails closed on it
 //! everywhere (EP3 in `dm_inbox`, EP4 in `server/mod`, the relay gate in
 //! `peer_relay`). The raw-QUIC direct listener mirrors that: a DM whose sender

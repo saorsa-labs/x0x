@@ -221,6 +221,7 @@ async fn join_status_always_includes_membership_state_and_preserves_404() -> Res
         LastJoinOutcome {
             outcome: "refused",
             reason: Some("invite_expired"),
+            rejected_reason: None,
             finished_at_ms: 123_456,
         },
     );

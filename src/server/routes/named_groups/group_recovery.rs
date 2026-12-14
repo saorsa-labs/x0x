@@ -3949,6 +3949,12 @@ pub(super) async fn apply_join_carry(
         tracing::warn!(group_id = %LogHexId::group(&group_key), "ADR 0109 S3: attested links not durable");
         return false;
     }
+    super::record_pending_join_commit_applied(
+        state,
+        &[&group_key, &stable, &next.mls_group_id],
+        &local,
+        None,
+    );
     set_view(
         state,
         &stable,
@@ -4457,6 +4463,7 @@ async fn end_on_welcome_loss(
         super::LastJoinOutcome {
             outcome: "timed_out",
             reason: Some(super::JOIN_REARM_TIMEOUT_REASON),
+            rejected_reason: None,
             finished_at_ms: now_ms(),
         },
     );
@@ -19770,6 +19777,7 @@ mod tests {
                     listener_token: None,
                     held_pending_notice: None,
                     artifact_failure: None,
+                    local_wait: super::super::LocalWaitState::new(),
                 },
             );
     }

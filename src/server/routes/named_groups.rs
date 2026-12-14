@@ -3305,6 +3305,211 @@ pub(in crate::server) struct HeldJoinPendingNotice {
     pub(in crate::server) canonical_hash: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::server) enum LocalWaitCause {
+    AwaitingResult,
+    AuthorityUnreachable,
+    AuthorityCommitRejected,
+}
+
+impl LocalWaitCause {
+    pub(in crate::server) fn as_str(self) -> &'static str {
+        match self {
+            Self::AwaitingResult => "awaiting_result",
+            Self::AuthorityUnreachable => "authority_unreachable",
+            Self::AuthorityCommitRejected => "authority_commit_rejected",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::server) enum LocalWaitRejectReason {
+    StaleRevision,
+    PrevHashMismatch,
+    UnauthorizedSigner,
+    ActorNotAuthority,
+    InvalidSignature,
+    InvariantViolation,
+    GroupWithdrawn,
+    MissingTarget,
+    StateHashMismatch,
+    RosterRootMismatch,
+    GroupIdMismatch,
+    OwnerCertificateEvidence,
+    UnanchoredChainGap,
+    ForkQuarantined,
+    Other,
+}
+
+impl LocalWaitRejectReason {
+    pub(in crate::server) fn as_str(self) -> &'static str {
+        match self {
+            Self::StaleRevision => "stale_revision",
+            Self::PrevHashMismatch => "prev_hash_mismatch",
+            Self::UnauthorizedSigner => "unauthorized_signer",
+            Self::ActorNotAuthority => "actor_not_authority",
+            Self::InvalidSignature => "invalid_signature",
+            Self::InvariantViolation => "invariant_violation",
+            Self::GroupWithdrawn => "group_withdrawn",
+            Self::MissingTarget => "missing_target",
+            Self::StateHashMismatch => "state_hash_mismatch",
+            Self::RosterRootMismatch => "roster_root_mismatch",
+            Self::GroupIdMismatch => "group_id_mismatch",
+            Self::OwnerCertificateEvidence => "owner_certificate_evidence",
+            Self::UnanchoredChainGap => "unanchored_chain_gap",
+            Self::ForkQuarantined => "fork_quarantined",
+            Self::Other => "other",
+        }
+    }
+
+    pub(in crate::server) fn from_apply_error(err: &x0x::groups::state_commit::ApplyError) -> Self {
+        use x0x::groups::state_commit::ApplyError;
+        match err {
+            ApplyError::StaleRevision { .. } => Self::StaleRevision,
+            ApplyError::PrevHashMismatch { .. } => Self::PrevHashMismatch,
+            ApplyError::Unauthorized { .. } => Self::UnauthorizedSigner,
+            ApplyError::InvalidSignature(_) => Self::InvalidSignature,
+            ApplyError::Invariant(_) => Self::InvariantViolation,
+            ApplyError::Withdrawn => Self::GroupWithdrawn,
+            ApplyError::MissingTarget(_) => Self::MissingTarget,
+            ApplyError::StateHashMismatch { .. } => Self::StateHashMismatch,
+            ApplyError::RosterRootMismatch { .. } => Self::RosterRootMismatch,
+            ApplyError::GroupIdMismatch { .. } => Self::GroupIdMismatch,
+            ApplyError::OwnerCertifiedEvidenceRequired { .. }
+            | ApplyError::OwnerCertifiedEvictionRequired { .. }
+            | ApplyError::OwnerCertMemberPending { .. } => Self::OwnerCertificateEvidence,
+        }
+    }
+
+    fn from_alternate_chain_error(msg: &str) -> Self {
+        if msg.contains("prev_state_hash")
+            || msg.contains("consecutive")
+            || msg.contains("does not chain")
+        {
+            Self::PrevHashMismatch
+        } else if msg.contains("signature") {
+            Self::InvalidSignature
+        } else if msg.contains("roster_root") {
+            Self::RosterRootMismatch
+        } else if msg.contains("active admin") {
+            Self::UnauthorizedSigner
+        } else if msg.contains("invariant") {
+            Self::InvariantViolation
+        } else if msg.contains("withdrawn") {
+            Self::GroupWithdrawn
+        } else if msg.contains("group binding") {
+            Self::GroupIdMismatch
+        } else if msg.contains("meta hash") {
+            Self::StateHashMismatch
+        } else {
+            Self::Other
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::server) struct LocalWaitState {
+    pub cause: LocalWaitCause,
+    pub reason: Option<LocalWaitRejectReason>,
+    pub since_ms: u64,
+    pub last_poll_ms: Option<u64>,
+    pub polls: u64,
+    pub consecutive_poll_failures: u32,
+}
+
+impl LocalWaitState {
+    pub(in crate::server) fn new() -> Self {
+        Self::new_at(now_millis_u64())
+    }
+
+    pub(in crate::server) fn new_at(now_ms: u64) -> Self {
+        Self {
+            cause: LocalWaitCause::AwaitingResult,
+            reason: None,
+            since_ms: now_ms,
+            last_poll_ms: None,
+            polls: 0,
+            consecutive_poll_failures: 0,
+        }
+    }
+
+    fn set_state(
+        &mut self,
+        cause: LocalWaitCause,
+        reason: Option<LocalWaitRejectReason>,
+        now_ms: u64,
+    ) {
+        let normalized_reason = if cause == LocalWaitCause::AuthorityCommitRejected {
+            Some(reason.unwrap_or(LocalWaitRejectReason::Other))
+        } else {
+            None
+        };
+        if (self.cause, self.reason) != (cause, normalized_reason) {
+            self.cause = cause;
+            self.reason = normalized_reason;
+            self.since_ms = now_ms;
+        }
+    }
+
+    pub(in crate::server) fn record_poll_success(&mut self, now_ms: u64) {
+        self.polls = self.polls.saturating_add(1);
+        self.last_poll_ms = Some(now_ms);
+        self.consecutive_poll_failures = 0;
+        if self.cause != LocalWaitCause::AuthorityCommitRejected {
+            self.set_state(LocalWaitCause::AwaitingResult, None, now_ms);
+        }
+    }
+
+    pub(in crate::server) fn record_poll_failure(&mut self, now_ms: u64) {
+        self.polls = self.polls.saturating_add(1);
+        self.last_poll_ms = Some(now_ms);
+        self.consecutive_poll_failures = self.consecutive_poll_failures.saturating_add(1);
+        if self.consecutive_poll_failures >= 3
+            && self.cause != LocalWaitCause::AuthorityCommitRejected
+        {
+            self.set_state(LocalWaitCause::AuthorityUnreachable, None, now_ms);
+        }
+    }
+
+    pub(in crate::server) fn record_commit_rejected(
+        &mut self,
+        reason: LocalWaitRejectReason,
+        now_ms: u64,
+    ) {
+        self.set_state(
+            LocalWaitCause::AuthorityCommitRejected,
+            Some(reason),
+            now_ms,
+        );
+    }
+
+    pub(in crate::server) fn record_commit_applied(&mut self, now_ms: u64) {
+        if self.cause == LocalWaitCause::AuthorityCommitRejected {
+            let next_cause = if self.consecutive_poll_failures >= 3 {
+                LocalWaitCause::AuthorityUnreachable
+            } else {
+                LocalWaitCause::AwaitingResult
+            };
+            self.set_state(next_cause, None, now_ms);
+        }
+    }
+
+    pub(in crate::server) fn to_json(&self) -> serde_json::Value {
+        let reason = if self.cause == LocalWaitCause::AuthorityCommitRejected {
+            self.reason.map(LocalWaitRejectReason::as_str)
+        } else {
+            None
+        };
+        serde_json::json!({
+            "cause": self.cause.as_str(),
+            "reason": reason,
+            "since_ms": self.since_ms,
+            "last_poll_ms": self.last_poll_ms,
+            "polls": self.polls,
+        })
+    }
+}
+
 /// #477 — a joiner-side pending-join attempt. Keyed `join_result_key`.
 pub(in crate::server) struct PendingJoinAttempt {
     pub attempt_id: String,
@@ -3344,6 +3549,156 @@ pub(in crate::server) struct PendingJoinAttempt {
     /// (`welcome_undeliverable`, `welcome_fetch_failed`); a `TimedOut`
     /// names it when no notice is held.
     pub artifact_failure: Option<&'static str>,
+    pub local_wait: LocalWaitState,
+}
+
+fn matching_pending_attempt_key(
+    attempts: &HashMap<String, PendingJoinAttempt>,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+) -> Option<String> {
+    group_keys
+        .iter()
+        .map(|k| join_result_key(k, local_agent_hex))
+        .find(|key| {
+            attempts
+                .get(key)
+                .is_some_and(|attempt| bound_attempt_id.is_none_or(|b| attempt.attempt_id == b))
+        })
+        .or_else(|| {
+            attempts
+                .iter()
+                .find(|(_, attempt)| {
+                    bound_attempt_id.is_none_or(|b| attempt.attempt_id == b)
+                        && group_keys.iter().any(|k| {
+                            attempt.local_group_key.eq_ignore_ascii_case(k)
+                                || attempt.invite_group_id.eq_ignore_ascii_case(k)
+                        })
+                })
+                .map(|(k, _)| k.clone())
+        })
+}
+
+fn matching_pending_attempt_mut<'a>(
+    attempts: &'a mut HashMap<String, PendingJoinAttempt>,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+) -> Option<&'a mut PendingJoinAttempt> {
+    let matched_key =
+        matching_pending_attempt_key(attempts, group_keys, local_agent_hex, bound_attempt_id)?;
+    attempts.get_mut(&matched_key)
+}
+
+fn pending_join_expected_authorities(
+    state: &AppState,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+) -> Option<Vec<String>> {
+    use base64::Engine as _;
+    let (inviter_public_key_b64, local_group_key, invite_group_id) = {
+        let attempts = state
+            .pending_join_attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let matched_key =
+            matching_pending_attempt_key(&attempts, group_keys, local_agent_hex, bound_attempt_id)?;
+        let attempt = attempts.get(&matched_key)?;
+        (
+            attempt.inviter_public_key_b64.clone(),
+            attempt.local_group_key.clone(),
+            attempt.invite_group_id.clone(),
+        )
+    };
+    let mut authorities = Vec::new();
+    if !inviter_public_key_b64.is_empty() {
+        if let Some(pinned_id) = BASE64
+            .decode(&inviter_public_key_b64)
+            .ok()
+            .and_then(|bytes| ant_quic::MlDsaPublicKey::from_bytes(&bytes).ok())
+            .map(|pubkey| hex::encode(ant_quic::derive_peer_id_from_public_key(&pubkey).0))
+        {
+            authorities.push(pinned_id);
+        }
+    }
+    for group_key in group_keys
+        .iter()
+        .copied()
+        .chain([local_group_key.as_str(), invite_group_id.as_str()])
+    {
+        if let Some(inviter) =
+            expected_join_result_inviter(state, &join_result_key(group_key, local_agent_hex))
+        {
+            if !authorities
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&inviter))
+            {
+                authorities.push(inviter);
+            }
+        }
+    }
+    Some(authorities)
+}
+
+fn is_rejection_from_expected_join_authority(
+    state: &AppState,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+    sender_hex: &str,
+    verified: bool,
+    event: &NamedGroupMetadataEvent,
+) -> bool {
+    if !verified || !is_authority_state_commit(event) {
+        return false;
+    }
+    let Some(authorities) =
+        pending_join_expected_authorities(state, group_keys, local_agent_hex, bound_attempt_id)
+    else {
+        return false;
+    };
+    authorities
+        .iter()
+        .any(|auth| sender_hex.eq_ignore_ascii_case(auth))
+}
+
+pub(in crate::server) fn record_pending_join_commit_rejected(
+    state: &AppState,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+    reason: LocalWaitRejectReason,
+) {
+    let mut attempts = state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(attempt) =
+        matching_pending_attempt_mut(&mut attempts, group_keys, local_agent_hex, bound_attempt_id)
+    {
+        attempt
+            .local_wait
+            .record_commit_rejected(reason, now_millis_u64());
+    }
+}
+
+pub(in crate::server) fn record_pending_join_commit_applied(
+    state: &AppState,
+    group_keys: &[&str],
+    local_agent_hex: &str,
+    bound_attempt_id: Option<&str>,
+) {
+    let mut attempts = state
+        .pending_join_attempts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(attempt) =
+        matching_pending_attempt_mut(&mut attempts, group_keys, local_agent_hex, bound_attempt_id)
+    {
+        attempt.local_wait.record_commit_applied(now_millis_u64());
+    }
 }
 
 /// #477 — the joiner-side terminal outcome for a group.
@@ -3351,6 +3706,8 @@ pub(in crate::server) struct PendingJoinAttempt {
 pub(in crate::server) struct LastJoinOutcome {
     pub outcome: &'static str,
     pub reason: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_reason: Option<&'static str>,
     pub finished_at_ms: u64,
 }
 
@@ -8295,7 +8652,7 @@ async fn try_adopt_member_added_across_gap(
     e: x0x::groups::state_commit::ApplyError,
     chain: &[x0x::groups::state_commit::RetainedCommit],
     head_attestation: Option<HeadAttestation>,
-) -> Option<x0x::groups::GroupInfo> {
+) -> Result<x0x::groups::GroupInfo, LocalWaitRejectReason> {
     let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     let adoptable = matches!(
         e,
@@ -8308,26 +8665,42 @@ async fn try_adopt_member_added_across_gap(
         && commit.committed_by.eq_ignore_ascii_case(actor)
         && commit.revision > current.state_revision;
     if !adoptable {
-        return None;
+        let fallback = if !actor_authorized || !commit.committed_by.eq_ignore_ascii_case(actor) {
+            LocalWaitRejectReason::ActorNotAuthority
+        } else if commit.group_id != current.stable_group_id() {
+            LocalWaitRejectReason::GroupIdMismatch
+        } else if commit.verify_structure().is_err() {
+            LocalWaitRejectReason::InvalidSignature
+        } else if commit.revision <= current.state_revision {
+            LocalWaitRejectReason::StaleRevision
+        } else {
+            LocalWaitRejectReason::from_apply_error(&e)
+        };
+        return Err(fallback);
     }
     let stable_id = current.stable_group_id();
     let base_policy_hash = x0x::groups::compute_policy_hash(&current.policy);
-    // NOTE: the caller's `None` arm owns the rejection COUNTER (one count
+    // NOTE: the caller's `Err` arm owns the rejection COUNTER (one count
     // per refused apply, regardless of which check refused).
-    let refuse = |reason: &'static str| -> Option<x0x::groups::GroupInfo> {
+    let refuse = |reason: &'static str,
+                  mapped: LocalWaitRejectReason|
+     -> Result<x0x::groups::GroupInfo, LocalWaitRejectReason> {
         tracing::warn!(
             group_id = %LogHexId::group(stable_id),
             member = agent_id,
             reason,
             "MemberAdded: reconstructing adoption refused — joiner stays pending (#458 r4)"
         );
-        None
+        Err(mapped)
     };
     // NOTE: `admin_in` folded into the extracted walk
     // (`state_commit::validate_alternate_chain`).
 
     if chain.is_empty() {
-        return refuse("no intervening chain provided");
+        return refuse(
+            "no intervening chain provided",
+            LocalWaitRejectReason::PrevHashMismatch,
+        );
     }
 
     // #458 r6 item 4 — GSS/Legacy `security_binding` (confidentiality
@@ -8346,6 +8719,7 @@ async fn try_adopt_member_added_across_gap(
         // fresh invite's base carries the rotated binding).
         return refuse(
             "security_binding changed inside the gap (unverifiable GSS/legacy epoch rotation)",
+            LocalWaitRejectReason::Other,
         );
     }
 
@@ -8384,10 +8758,16 @@ async fn try_adopt_member_added_across_gap(
             ant_quic::MlDsaPublicKey::from_bytes(cert.user_public_key_bytes()).ok()
         });
         let Some(owner_public_key) = owner_public_key else {
-            return refuse("no trusted owner public key available to anchor the head");
+            return refuse(
+                "no trusted owner public key available to anchor the head",
+                LocalWaitRejectReason::OwnerCertificateEvidence,
+            );
         };
         let Some(attestation) = head_attestation.as_ref() else {
-            return refuse("no owner head attestation — unanchorable gap, refusing fast-forward");
+            return refuse(
+                "no owner head attestation — unanchorable gap, refusing fast-forward",
+                LocalWaitRejectReason::UnanchoredChainGap,
+            );
         };
         if !attestation.verify_against_terminal(
             &owner_public_key,
@@ -8399,14 +8779,21 @@ async fn try_adopt_member_added_across_gap(
         ) {
             return refuse(
                 "owner head attestation fails verification, CAS, or mandate-epoch check against the terminal",
+                LocalWaitRejectReason::UnanchoredChainGap,
             );
         }
         if !attestation.verify_terminal_binding(&owner_public_key, commit, treekem_epoch) {
-            return refuse("owner terminal attestation missing or invalid for this terminal");
+            return refuse(
+                "owner terminal attestation missing or invalid for this terminal",
+                LocalWaitRejectReason::UnanchoredChainGap,
+            );
         }
         // The attested head must ALSO be the head the served chain reaches.
         if attestation.head_state_hash != previous_hash_initial(chain, current) {
-            return refuse("attested head does not match the served chain head");
+            return refuse(
+                "attested head does not match the served chain head",
+                LocalWaitRejectReason::UnanchoredChainGap,
+            );
         }
     } else {
         tracing::debug!(
@@ -8434,7 +8821,12 @@ async fn try_adopt_member_added_across_gap(
         commit,
     ) {
         Ok(reconstruction) => reconstruction,
-        Err(reason) => return refuse(reason),
+        Err(reason) => {
+            return refuse(
+                reason,
+                LocalWaitRejectReason::from_alternate_chain_error(reason),
+            );
+        }
     };
     let roster = reconstruction.roster;
     let meta = reconstruction.meta;
@@ -8460,6 +8852,7 @@ async fn try_adopt_member_added_across_gap(
         if adopted.set_member_certificate(agent_id, cert).is_err() {
             return refuse(
                 "joiner certificate digest contradicts the reconstructed roster commitment",
+                LocalWaitRejectReason::OwnerCertificateEvidence,
             );
         }
     }
@@ -8498,7 +8891,7 @@ async fn try_adopt_member_added_across_gap(
                 commit_revision = commit.revision,
                 "MemberAdded: joiner RECONSTRUCTED and adopted the authority chain (#458 r4)"
             );
-            Some(adopted)
+            Ok(adopted)
         }
         Err(adopt_err) => {
             tracing::warn!(
@@ -8506,7 +8899,7 @@ async fn try_adopt_member_added_across_gap(
                 member = agent_id,
                 "MemberAdded: reconstruction failed terminal verification (#458 r4): {adopt_err}"
             );
-            None
+            Err(LocalWaitRejectReason::from_apply_error(&adopt_err))
         }
     }
 }
@@ -19970,6 +20363,75 @@ pub(in crate::server) async fn resume_task_ingest_after_durable_clear(
 /// [`super::tasks::resume_group_task_ingest`] only AFTER every
 /// membership/`named_groups`/persistence guard has dropped — see the
 /// wrapper `apply_named_group_metadata_event`, which is the pattern.
+fn is_authority_state_commit(event: &NamedGroupMetadataEvent) -> bool {
+    matches!(
+        event,
+        NamedGroupMetadataEvent::MemberAdded { .. }
+            | NamedGroupMetadataEvent::MemberRemoved { .. }
+            | NamedGroupMetadataEvent::GroupDeleted { .. }
+            | NamedGroupMetadataEvent::PolicyUpdated { .. }
+            | NamedGroupMetadataEvent::MemberRoleUpdated { .. }
+            | NamedGroupMetadataEvent::MemberBanned { .. }
+            | NamedGroupMetadataEvent::MemberUnbanned { .. }
+            | NamedGroupMetadataEvent::JoinRequestApproved { .. }
+            | NamedGroupMetadataEvent::JoinRequestRejected { .. }
+            | NamedGroupMetadataEvent::JoinRequestCancelled { .. }
+            | NamedGroupMetadataEvent::GroupMetadataUpdated { .. }
+    )
+}
+
+async fn reject_reason_for_apply_error(
+    state: &AppState,
+    resolved_group_key: &str,
+    was_quarantined: bool,
+    error: &x0x::groups::state_commit::ApplyError,
+) -> LocalWaitRejectReason {
+    let newly_quarantined = !was_quarantined
+        && state
+            .named_groups
+            .read()
+            .await
+            .get(resolved_group_key)
+            .is_some_and(|info| info.is_fork_quarantined());
+    if newly_quarantined {
+        LocalWaitRejectReason::ForkQuarantined
+    } else {
+        LocalWaitRejectReason::from_apply_error(error)
+    }
+}
+
+async fn record_apply_error_on_pending_join(
+    state: &AppState,
+    resolved_group_key: &str,
+    current: &x0x::groups::GroupInfo,
+    local_agent_hex: &str,
+    bound_join_attempt: Option<&str>,
+    rejection_from_expected_authority: bool,
+    error: &x0x::groups::state_commit::ApplyError,
+) {
+    if !rejection_from_expected_authority {
+        return;
+    }
+    let reason = reject_reason_for_apply_error(
+        state,
+        resolved_group_key,
+        current.is_fork_quarantined(),
+        error,
+    )
+    .await;
+    record_pending_join_commit_rejected(
+        state,
+        &[
+            resolved_group_key,
+            current.stable_group_id(),
+            &current.mls_group_id,
+        ],
+        local_agent_hex,
+        bound_join_attempt,
+        reason,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized(
     state: &Arc<AppState>,
@@ -20175,6 +20637,37 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
         };
         info
     };
+    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+    let wait_stable_id = info.stable_group_id().to_string();
+    let wait_mls_id = info.mls_group_id.clone();
+    let rejection_from_expected_authority = is_rejection_from_expected_join_authority(
+        state,
+        &[&resolved_group_key, &wait_stable_id, &wait_mls_id],
+        &local_agent_hex,
+        bound_join_attempt,
+        &sender_hex,
+        verified,
+        &event,
+    );
+    let record_wait_rejected = |reason: LocalWaitRejectReason| {
+        if rejection_from_expected_authority {
+            record_pending_join_commit_rejected(
+                state,
+                &[&resolved_group_key, &wait_stable_id, &wait_mls_id],
+                &local_agent_hex,
+                bound_join_attempt,
+                reason,
+            );
+        }
+    };
+    let record_wait_applied = || {
+        record_pending_join_commit_applied(
+            state,
+            &[&resolved_group_key, &wait_stable_id, &wait_mls_id],
+            &local_agent_hex,
+            bound_join_attempt,
+        );
+    };
     if info.withdrawn && !withdrawn_group_allows_metadata_event(&event) {
         tracing::debug!(
             target: "treekem.trace",
@@ -20184,6 +20677,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             group_id = %resolved_group_key,
             sender = %sender_hex,
         );
+        if is_authority_state_commit(&event) {
+            record_wait_rejected(LocalWaitRejectReason::GroupWithdrawn);
+        }
         return declined;
     }
     if !info.withdrawn && !live_group_allows_metadata_withdrawal_commit(&event) {
@@ -20195,9 +20691,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             group_id = %resolved_group_key,
             sender = %sender_hex,
         );
+        if is_authority_state_commit(&event) {
+            record_wait_rejected(LocalWaitRejectReason::InvariantViolation);
+        }
         return declined;
     }
-    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
     // Re-check seeded stub delegate provenance at event time (§4.6): a
     // gossip-learned floor, expiry, or revocation immediately revokes trust.
     if !info.has_active_member(&local_agent_hex) {
@@ -20216,6 +20714,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     event = event_kind,
                     "group metadata event dropped: seeded stub delegate provenance is no longer live"
                 );
+                if is_authority_state_commit(&event) {
+                    record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
+                }
                 return declined;
             }
         }
@@ -20235,6 +20736,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             group_id = %resolved_group_key,
             sender = %sender_hex,
         );
+        if is_authority_state_commit(&event) {
+            record_wait_rejected(LocalWaitRejectReason::Other);
+        }
         return declined;
     }
 
@@ -20274,6 +20778,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 revision = commit.revision,
                 "ADR 0109 S3: commit past the attestation conflict's common prefix refused"
             );
+            if is_authority_state_commit(&event) {
+                record_wait_rejected(LocalWaitRejectReason::ForkQuarantined);
+            }
             return declined;
         }
     }
@@ -20325,6 +20832,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         member = %agent_id,
                         "MemberAdded: rejecting OwnerCertified add without committed certificate"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                     return ApplyMetadataResult::REJECTED;
                 };
                 let bytes = BASE64.decode(cert_b64).unwrap_or_default();
@@ -20336,6 +20844,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             member = %agent_id,
                             "MemberAdded: rejecting OwnerCertified add with undecodable certificate"
                         );
+                        record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                         return ApplyMetadataResult::REJECTED;
                     }
                 };
@@ -20360,6 +20869,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         member = %agent_id,
                         "MemberAdded: rejecting OwnerCertified add whose certificate fails verification (or target is revoked)"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                     return ApplyMetadataResult::REJECTED;
                 }
                 Some(cert)
@@ -20367,12 +20877,23 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 None
             };
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             let actor_role = info.caller_role(&actor);
             let actor_authorized = actor == sender_hex
                 && actor_role.is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
             if !actor_authorized {
+                tracing::warn!(
+                    group_id = %resolved_group_key,
+                    revision,
+                    actor = %actor,
+                    sender = %sender_hex,
+                    actor_role = ?actor_role,
+                    reason = "member_added_actor_unauthorized",
+                    "MemberAdded rejected: actor not authorized"
+                );
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             }
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
@@ -20380,12 +20901,15 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 // re-reads `treekem_commit_b64` to bind the commit's added
                 // leaf to the mandate's bound hash.
                 let Some(commit_b64) = treekem_commit_b64.as_ref() else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 if treekem_welcome_b64.is_none() && welcome_ref.is_none() {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
                 let Some(epoch) = treekem_epoch else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 Some((commit_b64.clone(), treekem_welcome_b64, welcome_ref, epoch))
@@ -20494,7 +21018,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     ))
                     .await;
                     match adopted {
-                        Some(mut next) => {
+                        Ok(mut next) => {
                             if attestation_corroborates {
                                 if let Some(lineage) = next.invite_lineage.as_mut() {
                                     lineage.corroborated = true;
@@ -20527,7 +21051,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             .await;
                             next
                         }
-                        None => {
+                        Err(adopt_reason) => {
                             // ADR-0064 slice 4 (#468, the REAL stale-removal
                             // shape): the joiner's own add was refused by the
                             // tier-1/tier-2 adoption path (no owner head
@@ -20615,8 +21139,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 )
                                 .await;
                             }
-                            tracing::debug!(
-                                target: "treekem.trace",
+                            tracing::warn!(
                                 stage = "apply_metadata_event_reject",
                                 reason = "member_added_state_commit_apply_failed",
                                 group_id = %resolved_group_key,
@@ -20629,10 +21152,24 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 local_state_hash = %current.state_hash,
                                 commit_prev_state_hash = ?commit.prev_state_hash,
                                 error = %e,
+                                "MemberAdded rejected: state commit apply failed"
                             );
                             state
                                 .groups_diagnostics
                                 .record_member_added_rejected_state_chain_gap(&resolved_group_key);
+                            let newly_quarantined = !current.is_fork_quarantined()
+                                && state
+                                    .named_groups
+                                    .read()
+                                    .await
+                                    .get(&resolved_group_key)
+                                    .is_some_and(|info| info.is_fork_quarantined());
+                            let reject_reason = if newly_quarantined {
+                                LocalWaitRejectReason::ForkQuarantined
+                            } else {
+                                adopt_reason
+                            };
+                            record_wait_rejected(reject_reason);
                             return ApplyMetadataResult::REJECTED;
                         }
                     }
@@ -20702,6 +21239,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                         .as_str(),
                                 "MemberAdded: reseat_mandate_invalid; rejecting with state byte-identical (ADR 0109 §3a)"
                             );
+                            record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                             return ApplyMetadataResult::REJECTED;
                         }
                         Err(cause) => {
@@ -20711,6 +21249,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 cause,
                                 "MemberAdded: reseat_mandate_invalid; rejecting with state byte-identical (ADR 0109 §3a)"
                             );
+                            record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                             return ApplyMetadataResult::REJECTED;
                         }
                     }
@@ -20738,6 +21277,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 member = %LogHexId::agent(&agent_id),
                                 "MemberAdded: mandate present but no trusted owner public key — rejecting (state unchanged)"
                             );
+                            record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                             return ApplyMetadataResult::REJECTED;
                         };
                         let committed_digest = owner_certified_certificate
@@ -20827,6 +21367,9 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                     reason = %reason,
                                     "MemberAdded: invalid owner mandate — rejecting with state byte-identical (ADR-0064)"
                                 );
+                                record_wait_rejected(
+                                    LocalWaitRejectReason::OwnerCertificateEvidence,
+                                );
                                 return ApplyMetadataResult::REJECTED;
                             }
                         }
@@ -20908,6 +21451,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 grace_days,
                                 "MemberAdded: capable authority past grace window without a mandate — rejecting, committed state byte-identical (ADR-0064 §1b; retryable)"
                             );
+                            record_wait_rejected(LocalWaitRejectReason::OwnerCertificateEvidence);
                             return ApplyMetadataResult::REJECTED;
                         }
                         state
@@ -20946,9 +21490,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         member = %LogHexId::agent(&agent_id),
                         "MemberAdded carried an invalid inviter recovery attestation"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::InvalidSignature);
                     return ApplyMetadataResult::REJECTED;
                 }
                 let Some((key, cached)) = member_joined_kp_cache_entry(recovery) else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 let NamedGroupMetadataEvent::MemberJoined {
@@ -20956,6 +21502,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     ..
                 } = recovery
                 else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 next.set_member_treekem_key_package(&agent_id, kp_b64.clone());
@@ -20967,9 +21514,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         group_id = %LogHexId::group(&resolved_group_key),
                         "MemberAdded carried invalid historical recovery evidence"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::InvalidSignature);
                     return ApplyMetadataResult::REJECTED;
                 }
                 let Some((key, cached)) = member_joined_kp_cache_entry(recovery) else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 let NamedGroupMetadataEvent::MemberJoined {
@@ -20978,6 +21527,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     ..
                 } = recovery
                 else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 next.set_member_treekem_key_package(recovered_member, kp_b64.clone());
@@ -20987,13 +21537,19 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 use base64::Engine as _;
                 let commit_bytes = match BASE64.decode(commit_b64) {
                     Ok(bytes) => bytes,
-                    Err(_) => return ApplyMetadataResult::REJECTED,
+                    Err(_) => {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
+                        return ApplyMetadataResult::REJECTED;
+                    }
                 };
                 if agent_id == local_agent_hex {
                     let welcome_bytes = if let Some(welcome_b64) = welcome_b64 {
                         match BASE64.decode(welcome_b64) {
                             Ok(bytes) => bytes,
-                            Err(_) => return ApplyMetadataResult::REJECTED,
+                            Err(_) => {
+                                record_wait_rejected(LocalWaitRejectReason::Other);
+                                return ApplyMetadataResult::REJECTED;
+                            }
                         }
                     } else if let Some(welcome_ref) = welcome_ref {
                         match fetch_treekem_welcome_with_retries(state, &group_id, &welcome_ref)
@@ -21018,11 +21574,15 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             }
                         }
                     } else {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     };
                     let group_id_bytes = match hex::decode(&next.mls_group_id) {
                         Ok(bytes) => bytes,
-                        Err(_) => return ApplyMetadataResult::REJECTED,
+                        Err(_) => {
+                            record_wait_rejected(LocalWaitRejectReason::Other);
+                            return ApplyMetadataResult::REJECTED;
+                        }
                     };
                     let seed = agent_treekem_seed(state.agent.as_ref(), &group_id_bytes);
                     let prepared = match x0x::mls::TreeKemMlsGroup::prepare_member(
@@ -21032,6 +21592,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         Ok(prepared) => prepared,
                         Err(e) => {
                             tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to prepare local TreeKEM identity for MemberAdded Welcome: {e}");
+                            record_wait_rejected(LocalWaitRejectReason::Other);
                             return ApplyMetadataResult::REJECTED;
                         }
                     };
@@ -21042,10 +21603,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         Ok(group) => group,
                         Err(e) => {
                             tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to join TreeKEM group from MemberAdded Welcome: {e}");
+                            record_wait_rejected(LocalWaitRejectReason::Other);
                             return ApplyMetadataResult::REJECTED;
                         }
                     };
                     if tk.epoch() != epoch {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                     if let Err(e) = install_joined_treekem_group_after_crypto_recheck(
@@ -21058,6 +21621,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     {
                         tracing::error!(group_id = %LogHexId::group(&resolved_group_key), "failed to install TreeKEM snapshot after MemberAdded Welcome: {e}");
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                 } else {
@@ -21078,6 +21642,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         .await
                         {
                             tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to process/install TreeKEM MemberAdded commit: {e}");
+                            record_wait_rejected(LocalWaitRejectReason::Other);
                             return ApplyMetadataResult::REJECTED;
                         }
                     } else if !info.has_active_member(&local_agent_hex) {
@@ -21108,6 +21673,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             revision,
                             epoch,
                         );
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                 }
@@ -21126,6 +21692,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
             if mandate_cleared_quarantine {
@@ -21162,6 +21729,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             if agent_id.eq_ignore_ascii_case(&local_agent_hex) {
                 finalize_seated_join_attempt_locked(state, &event_group_id_for_chain, &agent_id)
                     .await;
+            } else {
+                record_wait_applied();
             }
             for (key, cached) in recovery_cache_entries {
                 cache_treekem_member_key_package(state, key, cached, true).await;
@@ -21184,6 +21753,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             let actor_role = info.caller_role(&actor);
@@ -21191,6 +21761,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 && actor_role.is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
             let self_leave_auth = sender_hex == agent_id && actor == sender_hex;
             if !admin_remove_auth && !self_leave_auth {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             }
             // F1 §4 Step 0: a self-leave commit carrying a GSS secret_epoch is
@@ -21198,6 +21769,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // sender (§1) and a self-leave never rotates. Reject before the
             // plane split so it cannot reach the GSS rekey branch.
             if self_leave_auth && secret_epoch.is_some() {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
             let action_kind = if self_leave_auth {
@@ -21208,6 +21780,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
                 if self_leave_auth {
                     if treekem_commit_b64.is_some() || treekem_epoch.is_some() {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                     None
@@ -21229,7 +21802,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         {
                             None
                         }
-                        _ => return ApplyMetadataResult::REJECTED,
+                        _ => {
+                            record_wait_rejected(LocalWaitRejectReason::Other);
+                            return ApplyMetadataResult::REJECTED;
+                        }
                     }
                 }
             } else {
@@ -21239,6 +21815,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             let roster_only_removal = treekem_payload.is_none();
             if let Some((commit_b64, epoch)) = treekem_payload.as_ref() {
                 let Ok(commit_bytes) = BASE64.decode(commit_b64) else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 if !treekem_removal_binding_covers_commit(&commit, *epoch, &commit_bytes) {
@@ -21246,12 +21823,13 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         group_id = %LogHexId::group(&resolved_group_key),
                         "rejecting TreeKEM removal: the signed roster commit does not bind these commit bytes"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
             }
             let signed_binding = commit.security_binding.clone();
             let current = info.clone();
-            let Ok(mut next) = apply_stateful_event_with_evidence(
+            let mut next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -21286,8 +21864,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 },
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             // #1573: the commit is verified (signature, parent head,
             // authority) above, before anything is parked, so a forged
@@ -21344,6 +21935,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         leaver = %LogHexId::agent(&agent_id),
                         "self-leave predecessor was not saved; the epoch was not committed: {error}"
                     );
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
             }
@@ -21368,6 +21960,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     .is_err()
                 {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
                 // ADR 0107 (r5, G5): this node no longer serves the group's
@@ -21396,6 +21989,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await,
                     Ok(AtomicWriteOutcome::Durable)
                 ) {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
                 // #1191: the join poll retires a superseded attempt on its
@@ -21431,7 +22025,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 use base64::Engine as _;
                 let commit_bytes = match BASE64.decode(commit_b64) {
                     Ok(bytes) => bytes,
-                    Err(_) => return ApplyMetadataResult::REJECTED,
+                    Err(_) => {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
+                        return ApplyMetadataResult::REJECTED;
+                    }
                 };
                 let group = {
                     let map = state.treekem_groups.read().await;
@@ -21450,6 +22047,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     {
                         tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to process/install TreeKEM remove commit: {e}");
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                 } else if admit_pre_welcome_state_only_link(
@@ -21462,6 +22060,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 .await
                 .is_err()
                 {
+                    record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                     return ApplyMetadataResult::REJECTED;
                 }
             }
@@ -21549,8 +22148,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             };
             purge_join_artifacts_if_ineligible(state, &resolved_group_key, &agent_id).await;
             if !matches!(persisted, Ok(AtomicWriteOutcome::Durable)) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             *replay_group_id = Some(resolved_group_key.clone());
             save_mls_groups(state).await;
@@ -21598,6 +22199,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             // Current delete propagation and legacy delete compatibility both
@@ -21608,9 +22210,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // and that `commit.committed_by` held an Admin-or-higher role. The
             // advisory `actor` field must name that verified signer.
             if actor != commit.committed_by {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             }
             if !commit.withdrawn {
+                record_wait_rejected(LocalWaitRejectReason::InvariantViolation);
                 return ApplyMetadataResult::REJECTED;
             }
             let current = info.clone();
@@ -21641,6 +22245,16 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         group_id = %resolved_group_key,
                         sender = %sender_hex,
                     );
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
                     return ApplyMetadataResult::REJECTED;
                 }
             };
@@ -21652,8 +22266,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             if !retain_withdrawn_group_tombstone(state, &resolved_group_key, next, "group_deleted")
                 .await
             {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             ApplyMetadataResult::ACCEPTED_EXIT
         }
         NamedGroupMetadataEvent::PolicyUpdated {
@@ -21664,6 +22280,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             // ADR-0038 review B2: receivers reject any policy transition
@@ -21680,11 +22297,12 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                                 "PolicyUpdated: rejecting change/removal of the OwnerCertified axis"
                             );
                         }
+                        record_wait_rejected(LocalWaitRejectReason::InvariantViolation);
                         return ApplyMetadataResult::REJECTED;
                     }
                 };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -21696,15 +22314,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             *replay_group_id = Some(resolved_group_key.clone());
             ApplyMetadataResult::ACCEPTED_CONTINUE
@@ -21719,6 +22352,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             if refuse_unarmed_pre_welcome_page_link(
@@ -21730,6 +22364,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             )
             .await
             {
+                record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                 return ApplyMetadataResult::REJECTED;
             }
             // #1578 rc11 (Claude blocking 1): the join's key-only marker
@@ -21767,10 +22402,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     );
                     return ApplyMetadataResult::REJECTED;
                 }
-                Err(_) => return ApplyMetadataResult::REJECTED,
+                Err(_) => {
+                    let admin_signed = actor == sender_hex
+                        && info
+                            .caller_role(&actor)
+                            .is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
+                    record_wait_rejected(if admin_signed {
+                        LocalWaitRejectReason::InvariantViolation
+                    } else {
+                        LocalWaitRejectReason::ActorNotAuthority
+                    });
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             let current = info.clone();
-            let Ok(mut next) = apply_stateful_event_with_evidence(
+            let mut next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -21782,8 +22428,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             let target_was_admin = info
                 .caller_role(&agent_id)
@@ -21834,8 +22493,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             // #2003: keep the applied state-only link, so this node can serve it.
             remember_treekem_membership_event(state, &event_for_log).await;
@@ -21866,12 +22527,14 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return banned_reject("missing_commit", &resolved_group_key);
             };
             let actor_role = info.caller_role(&actor);
             let actor_authorized = actor == sender_hex
                 && actor_role.is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
             if !actor_authorized {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return banned_reject("actor_not_admin_or_not_sender", &resolved_group_key);
             }
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
@@ -21901,9 +22564,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         None
                     }
                     (None, _) => {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return banned_reject("treekem_commit_b64_absent", &resolved_group_key);
                     }
                     (Some(_), None) => {
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return banned_reject("treekem_epoch_absent", &resolved_group_key);
                     }
                 }
@@ -21916,15 +22581,17 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             // commit-bound form of these exact TreeKEM bytes.
             if let Some((commit_b64, epoch)) = treekem_payload.as_ref() {
                 let Ok(commit_bytes) = BASE64.decode(commit_b64) else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return banned_reject("treekem_commit_b64_decode", &resolved_group_key);
                 };
                 if !treekem_removal_binding_covers_commit(&commit, *epoch, &commit_bytes) {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return banned_reject("binding_does_not_cover_commit", &resolved_group_key);
                 }
             }
             let signed_binding = commit.security_binding.clone();
             let current = info.clone();
-            let Ok(mut next) = apply_stateful_event_with_evidence(
+            let mut next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -21963,8 +22630,24 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 },
             )
             .await
-            else {
-                return banned_reject("apply_stateful_event_with_evidence", &resolved_group_key);
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return banned_reject(
+                        "apply_stateful_event_with_evidence",
+                        &resolved_group_key,
+                    );
+                }
             };
             // #1573: the commit is verified (signature, parent head,
             // authority) above, before anything is parked, so a forged
@@ -22010,6 +22693,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     .is_err()
                 {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return banned_reject("failed_reseat_swap", &resolved_group_key);
                 }
                 // #531 I4a: teardown has BEGUN. This is not an accept — the
@@ -22035,7 +22719,8 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 let commit_bytes = match BASE64.decode(commit_b64) {
                     Ok(bytes) => bytes,
                     Err(_) => {
-                        return banned_reject("treekem_commit_b64_decode", &resolved_group_key)
+                        record_wait_rejected(LocalWaitRejectReason::Other);
+                        return banned_reject("treekem_commit_b64_decode", &resolved_group_key);
                     }
                 };
                 let group = {
@@ -22055,6 +22740,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     {
                         tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to process/install TreeKEM ban commit: {e}");
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return banned_reject(
                             "process_treekem_commit_after_crypto_recheck",
                             &resolved_group_key,
@@ -22072,11 +22758,15 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 {
                     // A seated node with no tree is missing its tree; a
                     // pre-Welcome node failed the rule (b) check.
-                    let reason = if info.has_active_member(&local_agent_hex) {
-                        "treekem_group_missing"
+                    let (reason, wait_reason) = if info.has_active_member(&local_agent_hex) {
+                        ("treekem_group_missing", LocalWaitRejectReason::Other)
                     } else {
-                        "pre_welcome_link_not_admitted"
+                        (
+                            "pre_welcome_link_not_admitted",
+                            LocalWaitRejectReason::UnanchoredChainGap,
+                        )
                     };
+                    record_wait_rejected(wait_reason);
                     return banned_reject(reason, &resolved_group_key);
                 }
             }
@@ -22106,8 +22796,10 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 purge_join_artifacts_if_ineligible(state, &resolved_group_key, &agent_id).await;
             }
             if !matches!(persisted, Ok(AtomicWriteOutcome::Durable)) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return banned_reject("persist_not_durable", &resolved_group_key);
             }
+            record_wait_applied();
             // #531 I4b: the ONLY point at which the ban is durably applied.
             tracing::debug!(
                 target: "treekem.trace",
@@ -22153,6 +22845,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             if refuse_unarmed_pre_welcome_page_link(
@@ -22164,6 +22857,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             )
             .await
             {
+                record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                 return ApplyMetadataResult::REJECTED;
             }
             let Ok((action, mutate)) = event_steps::unban(
@@ -22174,10 +22868,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 &agent_id,
                 commit.committed_at,
             ) else {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -22189,15 +22884,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             // #2003: keep the applied state-only link, so this node can serve it.
             remember_treekem_membership_event(state, &event_for_log).await;
@@ -22378,12 +23088,14 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             let actor_role = info.caller_role(&actor);
             let actor_authorized = actor == sender_hex
                 && actor_role.is_some_and(|r| r.at_least(x0x::groups::GroupRole::Admin));
             if !actor_authorized {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             }
             let Some(req_snapshot) = info.join_requests.get(&request_id).cloned() else {
@@ -22408,25 +23120,32 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 return ApplyMetadataResult::REJECTED;
             };
             if !req_snapshot.is_pending() {
+                record_wait_rejected(LocalWaitRejectReason::InvariantViolation);
                 return ApplyMetadataResult::REJECTED;
             }
             if req_snapshot.requester_agent_id != requester_agent_id {
+                record_wait_rejected(LocalWaitRejectReason::MissingTarget);
                 return ApplyMetadataResult::REJECTED;
             }
             if info.is_banned(&requester_agent_id) {
+                record_wait_rejected(LocalWaitRejectReason::InvariantViolation);
                 return ApplyMetadataResult::REJECTED;
             }
             let treekem_payload = if info.secure_plane == x0x::mls::SecureGroupPlane::TreeKem {
                 let Some(commit_b64) = treekem_commit_b64 else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 if treekem_welcome_b64.is_none() && welcome_ref.is_none() {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 }
                 let Some(epoch) = treekem_epoch else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 let Some(package_hash) = treekem_key_package_hash else {
+                    record_wait_rejected(LocalWaitRejectReason::Other);
                     return ApplyMetadataResult::REJECTED;
                 };
                 Some((
@@ -22441,7 +23160,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             };
             let request_key_package_b64 = req_snapshot.treekem_key_package_b64.clone();
             let current = info.clone();
-            let Ok(mut next) = apply_stateful_event_with_evidence(
+            let mut next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -22477,8 +23196,21 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 },
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if next.has_active_member(&local_agent_hex) {
                 next.stub_delegated_authority = None;
@@ -22581,6 +23313,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                         .await
                         {
                             tracing::warn!(group_id = %LogHexId::group(&resolved_group_key), "failed to process/install TreeKEM add commit: {e}");
+                            record_wait_rejected(LocalWaitRejectReason::Other);
                             return ApplyMetadataResult::REJECTED;
                         }
                     } else if admit_pre_welcome_state_only_link(
@@ -22593,6 +23326,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     .await
                     .is_err()
                     {
+                        record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                         return ApplyMetadataResult::REJECTED;
                     }
                 }
@@ -22618,6 +23352,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             group_id = %resolved_group_key,
                             "JoinRequestApproved: replaced but not directory-durable — returning REJECTED"
                         );
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                     Ok(
@@ -22629,13 +23364,16 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             group_id = %resolved_group_key,
                             "JoinRequestApproved: durable save failed, restoring in-memory state"
                         );
+                        record_wait_rejected(LocalWaitRejectReason::Other);
                         return ApplyMetadataResult::REJECTED;
                     }
                 }
                 refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             } else if !store_named_group_info(state, &resolved_group_key, next.clone()).await {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             *replay_group_id = Some(resolved_group_key.clone());
             if allow_queue {
                 remember_treekem_membership_event(state, &event_for_log).await;
@@ -22655,6 +23393,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             let reject = event_steps::RejectedRequest {
@@ -22682,6 +23421,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 )
                 .await
             {
+                record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                 return ApplyMetadataResult::REJECTED;
             }
             // A pre-Welcome record comes from an invite, which carries no
@@ -22707,6 +23447,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                             .caller_role(&actor)
                             .is_some_and(|role| role.at_least(x0x::groups::GroupRole::Admin));
                     if !admin_signed || !event_steps::reject_names_its_request(&commit, reject) {
+                        record_wait_rejected(if !admin_signed {
+                            LocalWaitRejectReason::ActorNotAuthority
+                        } else {
+                            LocalWaitRejectReason::InvalidSignature
+                        });
                         return ApplyMetadataResult::REJECTED;
                     }
                     action = x0x::groups::ActionKind::AdminOrHigher;
@@ -22715,13 +23460,22 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                     let Ok((step_action, step_mutate)) =
                         event_steps::join_request_rejected(&info, &sender_hex, reject, &commit)
                     else {
+                        let admin_signed = actor == sender_hex
+                            && info
+                                .caller_role(&actor)
+                                .is_some_and(|role| role.at_least(x0x::groups::GroupRole::Admin));
+                        record_wait_rejected(if !admin_signed {
+                            LocalWaitRejectReason::ActorNotAuthority
+                        } else {
+                            LocalWaitRejectReason::MissingTarget
+                        });
                         return ApplyMetadataResult::REJECTED;
                     };
                     action = step_action;
                     Box::new(step_mutate)
                 };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -22733,15 +23487,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             *replay_group_id = Some(resolved_group_key.clone());
             ApplyMetadataResult::ACCEPTED_CONTINUE
         }
@@ -22752,6 +23521,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             let Ok((action, mutate)) = event_steps::join_request_cancelled(
@@ -22760,10 +23530,15 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 &request_id,
                 &requester_agent_id,
             ) else {
+                record_wait_rejected(if sender_hex != requester_agent_id {
+                    LocalWaitRejectReason::ActorNotAuthority
+                } else {
+                    LocalWaitRejectReason::MissingTarget
+                });
                 return ApplyMetadataResult::REJECTED;
             };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -22775,15 +23550,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             *replay_group_id = Some(resolved_group_key.clone());
             ApplyMetadataResult::ACCEPTED_CONTINUE
         }
@@ -22848,6 +23638,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             ..
         } => {
             let Some(commit) = commit else {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             };
             if refuse_unarmed_pre_welcome_page_link(
@@ -22859,6 +23650,7 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
             )
             .await
             {
+                record_wait_rejected(LocalWaitRejectReason::UnanchoredChainGap);
                 return ApplyMetadataResult::REJECTED;
             }
             let Ok((action, mutate)) = event_steps::metadata_update(
@@ -22870,10 +23662,11 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 &description,
                 commit.committed_at,
             ) else {
+                record_wait_rejected(LocalWaitRejectReason::ActorNotAuthority);
                 return ApplyMetadataResult::REJECTED;
             };
             let current = info.clone();
-            let Ok(next) = apply_stateful_event_with_evidence(
+            let next = match apply_stateful_event_with_evidence(
                 state,
                 &resolved_group_key,
                 &current,
@@ -22885,15 +23678,30 @@ pub(in crate::server) async fn apply_named_group_metadata_event_inner_serialized
                 mutate,
             )
             .await
-            else {
-                return ApplyMetadataResult::REJECTED;
+            {
+                Ok(next) => next,
+                Err(e) => {
+                    record_apply_error_on_pending_join(
+                        state,
+                        &resolved_group_key,
+                        &current,
+                        &local_agent_hex,
+                        bound_join_attempt,
+                        rejection_from_expected_authority,
+                        &e,
+                    )
+                    .await;
+                    return ApplyMetadataResult::REJECTED;
+                }
             };
             if !matches!(
                 persist_named_group_info(state, &resolved_group_key, next.clone()).await,
                 Ok(AtomicWriteOutcome::Durable)
             ) {
+                record_wait_rejected(LocalWaitRejectReason::Other);
                 return ApplyMetadataResult::REJECTED;
             }
+            record_wait_applied();
             refresh_group_card_cache_from_info(state, &resolved_group_key, &next).await;
             // #2003: keep the applied state-only link, so this node can serve it.
             remember_treekem_membership_event(state, &event_for_log).await;
@@ -24945,7 +25753,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         None => None,
     };
     let _persistence_guard = state.named_groups_persistence_lock.lock().await;
-    let (join_state, membership_state, keys_state, outcome, pending_cause) = {
+    let (join_state, membership_state, keys_state, outcome, pending_cause, local_wait) = {
         let resolved = {
             let groups = state.named_groups.read().await;
             groups
@@ -24984,41 +25792,45 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
         // surfaced as `pending_cause` while the join is pending. The
         // attempt registry is keyed by the invite's group id, so every id
         // this group resolves under is probed.
-        let pending_cause = if pending {
+        let (pending_cause, local_wait) = if pending {
             let agent_hex = hex::encode(state.agent.agent_id().as_bytes());
             let attempts = state
                 .pending_join_attempts
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let mls_id = resolved.as_ref().map(|(_, info)| info.mls_group_id.clone());
-            [
+            let attempt = [
                 Some(id.to_string()),
                 resolved.clone().map(|(stable, _)| stable),
                 mls_id,
             ]
             .into_iter()
             .flatten()
-            .find_map(|group_key| {
-                attempts
-                    .get(&join_result_key(&group_key, &agent_hex))
-                    .and_then(|attempt| attempt.held_pending_notice.clone())
-            })
-            .map(|held| {
-                let (cause, raw_cause) = display_join_pending_cause(&held.cause);
-                let mut value = serde_json::json!({
-                    "cause": cause,
-                    "detail": held.detail,
-                    "issued_at_ms": held.issued_at_ms,
-                    "signer_agent_id": held.signer_agent_id,
+            .find_map(|group_key| attempts.get(&join_result_key(&group_key, &agent_hex)));
+            let pending_cause = attempt
+                .and_then(|entry| entry.held_pending_notice.as_ref())
+                .map(|held| {
+                    let (cause, raw_cause) = display_join_pending_cause(&held.cause);
+                    let mut value = serde_json::json!({
+                        "cause": cause,
+                        "detail": held.detail,
+                        "issued_at_ms": held.issued_at_ms,
+                        "signer_agent_id": held.signer_agent_id,
+                    });
+                    // `raw_cause` rides only on an unrecognized name.
+                    if let Some(raw) = raw_cause {
+                        value["raw_cause"] = serde_json::Value::String(raw.to_string());
+                    }
+                    value
                 });
-                // `raw_cause` rides only on an unrecognized name.
-                if let Some(raw) = raw_cause {
-                    value["raw_cause"] = serde_json::Value::String(raw.to_string());
-                }
-                value
-            })
+            let local_wait = if join_state == "pending_authority_commit" {
+                attempt.map(|entry| entry.local_wait.to_json())
+            } else {
+                None
+            };
+            (pending_cause, local_wait)
         } else {
-            None
+            (None, None)
         };
         (
             join_state,
@@ -25026,6 +25838,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             keys_state,
             outcome,
             pending_cause,
+            local_wait,
         )
     };
     let group_exists = state.named_groups.read().await.contains_key(id);
@@ -25037,11 +25850,7 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             StatusCode::NOT_FOUND,
             serde_json::json!({
                 "error": "group_not_found",
-                "last_join_outcome": outcome.as_ref().map(|o| serde_json::json!({
-                    "outcome": o.outcome,
-                    "reason": o.reason,
-                    "finished_at_ms": o.finished_at_ms,
-                })),
+                "last_join_outcome": last_join_outcome_json(outcome.as_ref()),
             }),
         );
     }
@@ -25055,13 +25864,30 @@ async fn join_status_body(state: &AppState, id: &str) -> (StatusCode, serde_json
             // notice is held for the current attempt; a later Result or
             // Refused replaces it.
             "pending_cause": pending_cause,
-            "last_join_outcome": outcome.as_ref().map(|o| serde_json::json!({
+            "local_wait": local_wait,
+            "last_join_outcome": last_join_outcome_json(outcome.as_ref()),
+        }),
+    )
+}
+
+fn last_join_outcome_json(outcome: Option<&LastJoinOutcome>) -> serde_json::Value {
+    match outcome {
+        Some(o) => {
+            let mut value = serde_json::json!({
                 "outcome": o.outcome,
                 "reason": o.reason,
                 "finished_at_ms": o.finished_at_ms,
-            })),
-        }),
-    )
+            });
+            if o.reason == Some(JOIN_AUTHORITY_COMMIT_REJECTED_REASON) {
+                if let Some(rejected_reason) = o.rejected_reason {
+                    value["rejected_reason"] =
+                        serde_json::Value::String(rejected_reason.to_string());
+                }
+            }
+            value
+        }
+        None => serde_json::Value::Null,
+    }
 }
 
 /// ADR 0108 §8: the §8 registry rows this tree knows. A well-formed name
@@ -28621,6 +29447,11 @@ fn invite_join_group_info(
         group_id_hex.to_string(),
         invite.policy.clone().unwrap_or_default(),
     );
+    if let Some(public_meta) = invite.public_meta.as_ref() {
+        info.tags = public_meta.tags.clone();
+        info.avatar_url = public_meta.avatar_url.clone();
+        info.banner_url = public_meta.banner_url.clone();
+    }
     if let Some(group_created_at) = invite.group_created_at {
         info.created_at = group_created_at;
     }
@@ -29390,6 +30221,7 @@ async fn rearm_sealed_unconfirmed_join(
                     listener_token: None,
                     held_pending_notice: None,
                     artifact_failure: None,
+                    local_wait: LocalWaitState::new(),
                 },
             );
     }
@@ -30620,6 +31452,22 @@ pub(super) async fn join_group_via_invite_inner(
                 treekem_key_package_b64.clone(),
                 fetched_base_roster.as_ref(),
             );
+            if let (Some(expected), Some(_)) = (
+                invite.base_state_hash.as_deref(),
+                invite.public_meta.as_ref(),
+            ) {
+                let mut check = info.clone();
+                check.recompute_state_hash();
+                if check.state_hash != expected {
+                    tracing::warn!(
+                        group_id = %group_id_hex,
+                        expected_state_hash = %expected,
+                        recomputed_state_hash = %check.state_hash,
+                        "join refused: invite stub state hash failed to reproduce signed base_state_hash"
+                    );
+                    return refuse_invite(&state, &invite, "invite_base_inconsistent");
+                }
+            }
             // #468 A5: PENDING lineage marker at stub creation — the base
             // the authenticated invite committed to, before any seat.
             // Intermediate commits that apply before our own seat cannot
@@ -31048,6 +31896,7 @@ pub(super) async fn join_group_via_invite_inner(
                             listener_token: None,
                             held_pending_notice: None,
                             artifact_failure: None,
+                            local_wait: LocalWaitState::new(),
                         },
                     );
             }
@@ -42931,6 +43780,9 @@ fn import_card_into_groups(
                 group_id.clone(),
                 policy.clone(),
             );
+            stub.tags = card.tags.clone();
+            stub.avatar_url = card.avatar_url.clone();
+            stub.banner_url = card.banner_url.clone();
             if let Some(metadata_topic) = card.metadata_topic.clone() {
                 stub.metadata_topic = metadata_topic;
             }
@@ -42976,6 +43828,9 @@ fn import_card_into_groups(
             }
             existing.name = card.name.clone();
             existing.description = card.description.clone();
+            existing.tags = card.tags.clone();
+            existing.avatar_url = card.avatar_url.clone();
+            existing.banner_url = card.banner_url.clone();
             existing.policy = policy.clone();
             existing.created_at = card.created_at;
             existing.updated_at = card.updated_at;
@@ -53896,6 +54751,9 @@ pub(in crate::server) const JOIN_REARM_TIMEOUT_REASON: &str = "rearm_original_re
 /// reason is that notice's cause instead.
 pub(in crate::server) const JOIN_NO_ADMISSION_RESULT_REASON: &str = "no_admission_result";
 
+pub(in crate::server) const JOIN_AUTHORITY_COMMIT_REJECTED_REASON: &str =
+    "authority_commit_rejected";
+
 pub(in crate::server) const JOIN_WELCOME_UNDELIVERABLE_REASON: &str = "welcome_undeliverable";
 
 pub(in crate::server) const JOIN_WELCOME_FETCH_FAILED_REASON: &str = "welcome_fetch_failed";
@@ -54115,8 +54973,10 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
     // (a registered attempt with no stored volley).
     let mut fetch_only = false;
     // ADR 0108 §8: the cause of the verified notice the attempt held, in
-    // its join-status display form. A `TimedOut` names it as its reason.
-    let mut held_cause: Option<&'static str> = None;
+    // its join-status display form.
+    let mut notice_cause: Option<&'static str> = None;
+    let mut commit_rejected_reason: Option<&'static str> = None;
+    let mut artifact_failure: Option<&'static str> = None;
     // The legacy TimedOut owner has no registry entry. It still clears its
     // pin after this lock drops. An owned entry clears its pin inside the
     // lock (#1191).
@@ -54138,11 +54998,20 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             // join can record the same key in any gap after this remove.
             clear_expected_join_result_inviter(state, &expected_key);
             fetch_only = entry.stored_resend.is_none();
-            held_cause = entry
+            notice_cause = entry
                 .held_pending_notice
                 .as_ref()
-                .map(|held| display_join_pending_cause(&held.cause).0)
-                .or(entry.artifact_failure);
+                .map(|held| display_join_pending_cause(&held.cause).0);
+            if entry.local_wait.cause == LocalWaitCause::AuthorityCommitRejected {
+                commit_rejected_reason = Some(
+                    entry
+                        .local_wait
+                        .reason
+                        .unwrap_or(LocalWaitRejectReason::Other)
+                        .as_str(),
+                );
+            }
+            artifact_failure = entry.artifact_failure;
             (
                 std::mem::take(&mut entry.polls),
                 std::mem::take(&mut entry.tasks),
@@ -54246,16 +55115,27 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
         // ADR 0108 §8 / §6 (D64): any other `TimedOut` names its cause —
         // the last verified notice's cause, or `no_admission_result` when
         // the attempt held no verified notice.
-        let reason = match (outcome, reason) {
+        let (reason, rejected_reason) = match (outcome, reason) {
             (JoinAttemptOutcome::TimedOut, None) if fetch_only && !stub_is_pending => {
-                Some(JOIN_REARM_TIMEOUT_REASON)
+                (Some(JOIN_REARM_TIMEOUT_REASON), None)
             }
-            (JoinAttemptOutcome::TimedOut, None) => Some(held_cause.unwrap_or(if keyless_seat {
-                JOIN_WELCOME_UNDELIVERABLE_REASON
-            } else {
-                JOIN_NO_ADMISSION_RESULT_REASON
-            })),
-            (_, reason) => reason,
+            (JoinAttemptOutcome::TimedOut, None) => {
+                if let Some(cause) = notice_cause {
+                    (Some(cause), None)
+                } else if let Some(reject_token) = commit_rejected_reason {
+                    (
+                        Some(JOIN_AUTHORITY_COMMIT_REJECTED_REASON),
+                        Some(reject_token),
+                    )
+                } else if let Some(artifact) = artifact_failure {
+                    (Some(artifact), None)
+                } else if keyless_seat {
+                    (Some(JOIN_WELCOME_UNDELIVERABLE_REASON), None)
+                } else {
+                    (Some(JOIN_NO_ADMISSION_RESULT_REASON), None)
+                }
+            }
+            (_, reason) => (reason, None),
         };
         record_last_join_outcome(
             state,
@@ -54263,6 +55143,7 @@ pub(in crate::server) async fn finalize_join_attempt_with_reason(
             LastJoinOutcome {
                 outcome: outcome_str,
                 reason,
+                rejected_reason,
                 finished_at_ms: now_millis_u64(),
             },
         );
@@ -58673,11 +59554,28 @@ async fn poll_join_result_until_membership_confirmed(
                 None => sent.push((group_id.clone(), 1)),
             }
         }
-        if let Err(e) = state
+        let poll_result = state
             .agent
             .send_direct_with_config(&inviter, payload, direct_message_send_config())
-            .await
-        {
+            .await;
+        if !attempt_id.is_empty() {
+            let now_ms = now_millis_u64();
+            let mut attempts = state
+                .pending_join_attempts
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(entry) = attempts
+                .get_mut(&expected_key)
+                .filter(|entry| entry.attempt_id == attempt_id)
+            {
+                if poll_result.is_ok() {
+                    entry.local_wait.record_poll_success(now_ms);
+                } else {
+                    entry.local_wait.record_poll_failure(now_ms);
+                }
+            }
+        }
+        if let Err(e) = poll_result {
             // #1776: this poll is the joiner's own repair loop, but a DM
             // cannot repair the very window it targets (above) — a fresh
             // joiner behind the advert cadence holds no binding for the
@@ -58771,6 +59669,7 @@ async fn poll_join_result_until_membership_confirmed(
                 LastJoinOutcome {
                     outcome: join_state,
                     reason: Some("adr0109_recovery_held"),
+                    rejected_reason: None,
                     finished_at_ms: now_millis_u64(),
                 },
             );
@@ -60614,7 +61513,9 @@ pub(in crate::server) mod tests {
     mod issue2202_welcome_listener;
     mod issue2207_join_result_lanes;
     mod issue2411_group_state_and_discover;
+    mod issue2462_join_status_local_wait;
     mod issue2507_secure_send_single_row;
+    mod issue2508_invite_public_meta;
     mod issue492_queue_admission;
     mod issue506_public_broadcast_control;
     mod issue646_base_roster_fetch;
@@ -62041,6 +62942,7 @@ pub(in crate::server) mod tests {
                         listener_token: None,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
             // Execute the PRODUCTION refire (stored-bytes branch) — with
@@ -62545,6 +63447,7 @@ pub(in crate::server) mod tests {
                         listener_token: None,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
             let _poll_window = set_join_poll_window_override(&group, "a7", 120);
@@ -62683,6 +63586,7 @@ pub(in crate::server) mod tests {
                     LastJoinOutcome {
                         outcome: "refused",
                         reason: Some("invite_secret_consumed"),
+                        rejected_reason: None,
                         finished_at_ms: 1,
                     },
                 );
@@ -63906,6 +64810,7 @@ pub(in crate::server) mod tests {
                         listener_token: None,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
             // AUTHORITY-side caches that must survive.
@@ -64086,6 +64991,7 @@ pub(in crate::server) mod tests {
                         listener_token: token,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
             let finalize_arc = group_membership_lock_for_known_group(&state, &group)
@@ -64511,6 +65417,7 @@ pub(in crate::server) mod tests {
                         listener_token: None,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
             // A VALID receipt for the live attempt, signed by the
@@ -64617,6 +65524,7 @@ pub(in crate::server) mod tests {
                             listener_token: None,
                             held_pending_notice: None,
                             artifact_failure: None,
+                            local_wait: LocalWaitState::new(),
                         },
                     );
             };
@@ -64855,6 +65763,7 @@ pub(in crate::server) mod tests {
                         listener_token: None,
                         held_pending_notice: None,
                         artifact_failure: None,
+                        local_wait: LocalWaitState::new(),
                     },
                 );
         }
