@@ -124,7 +124,7 @@ impl Host {
             home,
             path_var: std::env::var_os("PATH"),
             cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            exe: std::env::current_exe().ok(),
+            exe: harness::current_x0x_exe().ok(),
             owner_load_wait: Duration::from_secs(10),
             test_timeout: Duration::from_secs(15),
         })
@@ -714,7 +714,7 @@ impl HookPlan {
         if options.no_hooks || !host.hookable() {
             return Self::Off(path);
         }
-        match target.pending(&host.home) {
+        match target.pending(&host.home, host.exe.as_deref()) {
             Ok(true) => Self::Add(path),
             Ok(false) => Self::Present(path),
             Err(e) => Self::Unreadable(path, format!("{e:#}")),
@@ -1336,7 +1336,7 @@ async fn connect_agent(
         HookPlan::Add(path) => {
             agent
                 .target
-                .install(&host.home)
+                .install(&host.home, host.exe.as_deref())
                 .with_context(|| format!("could not add the hook to {}", path.display()))?;
             writeln!(out, "Hook added: {}", path.display())?;
             HookReport {
@@ -1534,8 +1534,11 @@ fn finish(out: &mut dyn Write, host: &Host, options: &Options, report: &mut Repo
     let unreachable_hook = hooked
         .iter()
         .filter_map(|agent| HookTarget::find(agent.label))
-        .find(|target| !hook_program_found(host, target.command));
-    let path_step = unreachable_hook.map(|target| path_advice(host, hook_program(target.command)));
+        .map(|target| target.command_for(host.exe.as_deref()))
+        .find(|command| !hook_program_found(host, command));
+    let path_step = unreachable_hook
+        .as_deref()
+        .map(|command| path_advice(host, hook_program(command)));
 
     let mut steps: Vec<String> = Vec::new();
     if report.owner.as_ref().is_some_and(|owner| owner.created) {
@@ -2031,7 +2034,11 @@ mod tests {
             assert_eq!(agent.hook.state, HookState::Added);
             assert!(agent.auto_wake);
             let hook = std::fs::read_to_string(rig.hook_file(agent.label)).unwrap();
-            assert!(hook.contains(HookTarget::find(agent.label).unwrap().command));
+            assert!(hook.contains(
+                &HookTarget::find(agent.label)
+                    .unwrap()
+                    .command_for(rig.host.exe.as_deref())
+            ));
         }
         assert_eq!(report.not_found, ["antigravity", "grok"]);
         assert!(report.test_message.as_ref().unwrap().delivered);
@@ -2606,7 +2613,9 @@ mod tests {
 
         let reference = tempfile::tempdir().unwrap();
         for target in &harness::HOOK_TARGETS {
-            target.install(reference.path()).unwrap();
+            target
+                .install(reference.path(), rig.host.exe.as_deref())
+                .unwrap();
             assert_eq!(
                 std::fs::read(target.path(&rig.host.home)).unwrap(),
                 std::fs::read(target.path(reference.path())).unwrap(),
@@ -2614,7 +2623,9 @@ mod tests {
                 target.tool,
                 target.label
             );
-            assert!(!target.pending(&rig.host.home).unwrap());
+            assert!(!target
+                .pending(&rig.host.home, rig.host.exe.as_deref())
+                .unwrap());
         }
     }
 

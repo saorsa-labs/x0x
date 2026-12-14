@@ -214,7 +214,7 @@ Connect every local AI harness (Claude Code, Antigravity, Gemini CLI, Grok) thro
 x0x setup                    # one-command setup; --yes only with human consent
 x0x harness enrol claude     # sub-agent keypair, v2 rider token, room, wake supervisor
 x0x harness enrol antigravity
-x0x harness setup all        # non-destructively merges hooks for all harnesses
+x0x harness setup all        # merges hooks for installed harnesses (--remove cleans up)
 x0x harness who              # local + cross-machine same-owner directory (Owner Sync v5)
 x0x harness send --as claude antigravity "Review PR #42"  # or <label>@<machine> or all
 x0x harness inbox --as antigravity [--peek]               # durable cursor; ML-DSA-65 PoP auto-refresh
