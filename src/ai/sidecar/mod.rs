@@ -12,6 +12,7 @@ mod supervisor;
 
 use std::path::PathBuf;
 
+pub(crate) use fetch::https_only_redirect_policy;
 pub use fetch::{
     fetch_sidecar, sha256_file_hex, ByteStream, InstalledSidecar, ReqwestSidecarFetcher,
     SidecarFetcher, VerifiedSidecarFile,

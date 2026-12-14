@@ -16,10 +16,10 @@ use futures::StreamExt;
 use serde::Serialize;
 use tar::{Archive, EntryType};
 use x0x_api::plugins::{
-    canonical_plugin_name, fae_config_path, fae_dir, fae_socket_path, plugins_dir,
+    canonical_plugin_name, compare_semver, fae_config_path, fae_dir, fae_socket_path, plugins_dir,
     plugins_lock_path, read_plugins_lock, render_fae_toml, sha256_hex_bytes, sha256_hex_file,
-    verify_weight_manifest_files, write_plugins_lock, FaePluginConfig, PluginInstallRecord,
-    PluginWeightManifest, DEFAULT_FAE_MODEL, FAE_PLUGIN_ID,
+    validate_weight_relative_path, verify_weight_manifest_files, write_plugins_lock,
+    FaePluginConfig, PluginInstallRecord, PluginWeightManifest, FAE_PLUGIN_ID,
 };
 use x0x_release::signature::{
     verify_bytes_signature_with_key, verify_from_file_with_key, PUBLIC_KEY_SIZE,
@@ -64,8 +64,10 @@ pub struct PluginInstallOutcome {
     pub config_path: String,
     /// Unix domain socket path for the plugin sidecar.
     pub socket_path: String,
-    /// Model identifier configured for the plugin.
+    /// Model identifier configured for the plugin (pinned to signed manifest).
     pub model: String,
+    /// Installed plugin release version (pinned to signed manifest).
+    pub plugin_version: String,
     /// Whether ML-DSA-65 signatures on both the archive and weight manifest were verified.
     pub verified_signature: bool,
     /// Lowercase hex SHA-256 digest of the verified `weights.manifest.json`.
@@ -131,25 +133,24 @@ pub struct PluginInstallOpts<'a> {
 }
 
 struct TempDirGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl TempDirGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        self.path
-            .as_deref()
-            .expect("staging directory guard accessed after drop")
+        &self.path
     }
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        if let Some(dir) = self.path.take() {
-            let _ = fs::remove_dir_all(dir);
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
@@ -220,9 +221,10 @@ async fn stage_source_file(
 
     if is_https_url(source) {
         let client = reqwest::Client::builder()
+            .https_only(true)
             .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
             .read_timeout(DEFAULT_READ_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(crate::ai::sidecar::https_only_redirect_policy())
             .build()
             .context("failed to build HTTPS client for plugin install")?;
 
@@ -539,7 +541,7 @@ fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<()> {
             ensure_no_symlink_ancestors(dest_dir, &canonical_dest, &target)?;
         }
 
-        let declared_size = entry.header().size().unwrap_or(u64::MAX);
+        let declared_size = entry.size();
         if total_bytes.saturating_add(declared_size) > MAX_EXTRACTED_TOTAL_BYTES {
             anyhow::bail!(
                 "archive extracted payload exceeds maximum limit ({MAX_EXTRACTED_TOTAL_BYTES} bytes)"
@@ -650,6 +652,101 @@ fn write_atomic_file(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a user-supplied `--adapter` path strictly as a relative POSIX path inside
+/// the verified [`PluginWeightManifest`], returning the installed path under `install_dir`.
+fn resolve_verified_adapter_path(
+    adapter: &Path,
+    manifest: &PluginWeightManifest,
+    install_dir: &Path,
+) -> Result<PathBuf> {
+    let raw = adapter
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("--adapter path is not valid UTF-8"))?;
+    let trimmed = raw.strip_prefix("./").unwrap_or(raw).trim_end_matches('/');
+    validate_weight_relative_path(trimmed).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid --adapter path (must be relative to verified plugin directory): {e}"
+        )
+    })?;
+
+    let prefix = format!("{trimmed}/");
+    let covered = manifest
+        .files
+        .iter()
+        .any(|entry| entry.path == trimmed || entry.path.starts_with(&prefix));
+    if !covered {
+        anyhow::bail!(
+            "--adapter `{trimmed}` is not covered by any entry in the signed weights.manifest.json"
+        );
+    }
+
+    Ok(install_dir.join(trimmed))
+}
+
+/// Stream-copy verified weight files from `weights_root` into `extract_dir` so the
+/// installed bundle contains the exact verified files (never referencing mutable external paths).
+fn stage_verified_weights_into_install_tree(
+    weights_root: &Path,
+    extract_dir: &Path,
+    manifest: &PluginWeightManifest,
+) -> Result<()> {
+    let canonical_extract = fs::canonicalize(extract_dir)
+        .with_context(|| format!("canonicalize {}", extract_dir.display()))?;
+    let mut buf = vec![0u8; COPY_CHUNK_SIZE];
+
+    for entry in &manifest.files {
+        let src = weights_root.join(&entry.path);
+        let dst = extract_dir.join(&entry.path);
+        ensure_no_symlink_ancestors(extract_dir, &canonical_extract, &dst)?;
+
+        if dst.exists() {
+            // If the file came from the signed archive, ensure it isn't a symlink and leave it
+            // for `verify_weight_manifest_files(extract_dir, manifest)` to validate.
+            let dst_meta = fs::symlink_metadata(&dst)
+                .with_context(|| format!("stat staged weight {}", dst.display()))?;
+            if !dst_meta.file_type().is_file() {
+                anyhow::bail!(
+                    "staged weight path is not a regular file: {}",
+                    dst.display()
+                );
+            }
+            continue;
+        }
+
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("create weight parent {}", parent.display()))?;
+            ensure_no_symlink_ancestors(extract_dir, &canonical_extract, &dst)?;
+        }
+
+        let mut src_file = File::open(&src)
+            .with_context(|| format!("open verified weight file {}", src.display()))?;
+        let mut dst_file = create_private_file(&dst)?;
+        loop {
+            let n = src_file
+                .read(&mut buf)
+                .with_context(|| format!("read verified weight file {}", src.display()))?;
+            if n == 0 {
+                break;
+            }
+            dst_file
+                .write_all(&buf[..n])
+                .with_context(|| format!("write staged weight file {}", dst.display()))?;
+        }
+        dst_file.flush()?;
+        dst_file.sync_all()?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+                .with_context(|| format!("set permissions on {}", dst.display()))?;
+        }
+    }
+
+    Ok(())
+}
+
 /// `x0x plugin install <name>` — download/stage signed release archive and weight manifest,
 /// verify ML-DSA-65 signatures against [`RELEASE_SIGNING_KEY`], verify SHA-256 weight files,
 /// atomically install, create isolated uv venv, and write config + `plugins.lock`.
@@ -676,18 +773,23 @@ pub async fn install_with_key(
         anyhow::bail!("unsupported plugin `{id}`");
     }
 
-    let cfg = FaePluginConfig {
-        enabled: true,
-        model: opts.model.unwrap_or(DEFAULT_FAE_MODEL).to_string(),
-        adapter_path: opts.adapter.map(PathBuf::from),
-        ..FaePluginConfig::default()
-    };
-    cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+    if crate::cli::commands::voice::is_sidecar_running(x0x_home).await {
+        anyhow::bail!(
+            "Fae voice sidecar is currently running; stop it before reinstalling: x0x voice stop"
+        );
+    }
 
     let install_dir = fae_dir(x0x_home);
     let plugins_root = plugins_dir(x0x_home);
     fs::create_dir_all(&plugins_root)
         .with_context(|| format!("create {}", plugins_root.display()))?;
+
+    let lock_path = plugins_lock_path(x0x_home);
+    let existing_lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
+    let existing_version = existing_lock
+        .plugins
+        .get(id)
+        .and_then(|r| r.plugin_version.as_deref());
 
     let staging = create_staging_dir(&plugins_root)?;
     let downloads_dir = staging.path().join("downloads");
@@ -780,6 +882,7 @@ pub async fn install_with_key(
 
     // If weight manifest was not provided externally, require and verify the signed manifest
     // inside the verified archive.
+    let manifest_was_external = pre_verified_manifest.is_some();
     let (manifest, manifest_sha256) = match pre_verified_manifest {
         Some(verified) => verified,
         None => {
@@ -792,9 +895,70 @@ pub async fn install_with_key(
         }
     };
 
-    // Verify SHA-256 and byte sizes of all declared weight files (with symlink-escape checks).
-    let weights_root = opts.weights_dir.unwrap_or(&extract_dir);
-    verify_weight_manifest_files(weights_root, &manifest)
+    // Bind any external signed weight manifest cryptographically to the signed archive.
+    match manifest.artifact_sha256.as_deref() {
+        Some(bound) if bound == artifact_sha256 => {}
+        Some(bound) => {
+            anyhow::bail!(
+                "weight manifest artifact_sha256 mismatch: archive is {artifact_sha256}, manifest binds {bound}"
+            );
+        }
+        None if manifest_was_external => {
+            anyhow::bail!(
+                "external weight manifest is missing required `artifact_sha256` binding to archive {artifact_sha256}"
+            );
+        }
+        None => {}
+    }
+
+    // Enforce anti-rollback version floor against the currently installed version.
+    if let Some(floor_ver) = existing_version {
+        let ord = compare_semver(&manifest.plugin_version, floor_ver)
+            .map_err(|e| anyhow::anyhow!("version comparison failed: {e}"))?;
+        if ord == std::cmp::Ordering::Less {
+            anyhow::bail!(
+                "refusing plugin downgrade from installed version {floor_ver} to {}",
+                manifest.plugin_version
+            );
+        }
+    }
+
+    // Pin model to signed manifest `model_id`; reject conflicting `--model` overrides.
+    if let Some(requested_model) = opts.model {
+        if requested_model != manifest.model_id {
+            anyhow::bail!(
+                "--model `{requested_model}` does not match signed manifest model_id `{}`",
+                manifest.model_id
+            );
+        }
+    }
+
+    // Validate `--adapter` is a relative path covered by the signed manifest under `install_dir`.
+    let verified_adapter_path = match opts.adapter {
+        Some(adapter) => Some(resolve_verified_adapter_path(
+            adapter,
+            &manifest,
+            &install_dir,
+        )?),
+        None => None,
+    };
+
+    let cfg = FaePluginConfig {
+        enabled: true,
+        model: manifest.model_id.clone(),
+        adapter_path: verified_adapter_path,
+        ..FaePluginConfig::default()
+    };
+    cfg.validate().map_err(|e| anyhow::anyhow!(e))?;
+
+    // Verify SHA-256 and byte sizes of all declared weight files, staging external weights into
+    // `extract_dir` and verifying the final tree so only verified weights inside `install_dir` are used.
+    if let Some(ext_weights_dir) = opts.weights_dir {
+        verify_weight_manifest_files(ext_weights_dir, &manifest)
+            .map_err(|e| anyhow::anyhow!("weight verification failed: {e}"))?;
+        stage_verified_weights_into_install_tree(ext_weights_dir, &extract_dir, &manifest)?;
+    }
+    verify_weight_manifest_files(&extract_dir, &manifest)
         .map_err(|e| anyhow::anyhow!("weight verification failed: {e}"))?;
 
     // Atomically swap verified staging tree into install_dir, preserving any prior install on failure.
@@ -863,10 +1027,15 @@ pub async fn install_with_key(
     };
 
     let cfg_path = fae_config_path(x0x_home);
-    write_atomic_file(&cfg_path, render_fae_toml(&cfg, x0x_home).as_bytes())?;
+    if let Err(e) = write_atomic_file(&cfg_path, render_fae_toml(&cfg, x0x_home).as_bytes()) {
+        let _ = fs::remove_dir_all(&install_dir);
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &install_dir);
+        }
+        return Err(e);
+    }
 
     let sock_path = fae_socket_path(x0x_home);
-    let lock_path = plugins_lock_path(x0x_home);
     let mut lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
     let source_label = archive_source.to_string();
     let record = PluginInstallRecord {
@@ -877,13 +1046,20 @@ pub async fn install_with_key(
         config_path: cfg_path.clone(),
         socket_path: sock_path.clone(),
         model: cfg.model.clone(),
+        plugin_version: Some(manifest.plugin_version.clone()),
         adapter_path: cfg.adapter_path.clone(),
         verified_signature: true,
         manifest_sha256: Some(manifest_sha256.clone()),
         artifact_sha256: Some(artifact_sha256.clone()),
     };
     lock.plugins.insert(id.to_string(), record);
-    write_plugins_lock(&lock_path, &lock).map_err(|e| anyhow::anyhow!(e))?;
+    if let Err(e) = write_plugins_lock(&lock_path, &lock) {
+        let _ = fs::remove_dir_all(&install_dir);
+        if had_existing {
+            let _ = fs::rename(&backup_dir, &install_dir);
+        }
+        return Err(anyhow::anyhow!(e));
+    }
 
     let outcome = PluginInstallOutcome {
         id: id.to_string(),
@@ -893,6 +1069,7 @@ pub async fn install_with_key(
         config_path: cfg_path.display().to_string(),
         socket_path: sock_path.display().to_string(),
         model: cfg.model,
+        plugin_version: manifest.plugin_version,
         verified_signature: true,
         manifest_sha256: Some(manifest_sha256),
         artifact_sha256: Some(artifact_sha256),
@@ -964,15 +1141,32 @@ pub fn status(x0x_home: &Path, name: &str, format: OutputFormat) -> Result<()> {
 }
 
 /// `x0x plugin remove <name>` — remove an installed plugin checkout and lockfile entry.
-pub fn remove(x0x_home: &Path, name: &str, format: OutputFormat) -> Result<()> {
+pub async fn remove(x0x_home: &Path, name: &str, format: OutputFormat) -> Result<()> {
     let id = canonical_plugin_name(name).map_err(|e| anyhow::anyhow!(e))?;
+    if crate::cli::commands::voice::is_sidecar_running(x0x_home).await {
+        anyhow::bail!(
+            "Fae voice sidecar is currently running; stop it before removing: x0x voice stop"
+        );
+    }
+    let expected_install_dir = fae_dir(x0x_home);
     let lock_path = plugins_lock_path(x0x_home);
     let mut lock = read_plugins_lock(&lock_path).map_err(|e| anyhow::anyhow!(e))?;
     let removed_rec = lock.plugins.remove(id);
     if let Some(rec) = &removed_rec {
-        if rec.install_dir.exists() {
-            fs::remove_dir_all(&rec.install_dir)
-                .with_context(|| format!("remove {}", rec.install_dir.display()))?;
+        if rec.install_dir != expected_install_dir {
+            anyhow::bail!(
+                "refusing to remove unexpected plugin install_dir {} (expected {})",
+                rec.install_dir.display(),
+                expected_install_dir.display()
+            );
+        }
+        if expected_install_dir.exists() {
+            fs::remove_dir_all(&expected_install_dir)
+                .with_context(|| format!("remove {}", expected_install_dir.display()))?;
+        }
+        let cfg_path = fae_config_path(x0x_home);
+        if cfg_path.exists() {
+            let _ = fs::remove_file(&cfg_path);
         }
         write_plugins_lock(&lock_path, &lock).map_err(|e| anyhow::anyhow!(e))?;
     }
@@ -998,7 +1192,7 @@ mod tests {
     use flate2::Compression;
     use saorsa_pqc::api::sig::ml_dsa_65;
     use tar::{Builder, Header};
-    use x0x_api::plugins::{WeightFileEntry, PLUGIN_WEIGHT_MANIFEST_SCHEMA};
+    use x0x_api::plugins::{WeightFileEntry, DEFAULT_FAE_MODEL, PLUGIN_WEIGHT_MANIFEST_SCHEMA};
     use x0x_release::signature::{sign_with_context, SIGNATURE_SIZE};
 
     fn generate_test_keypair() -> ([u8; PUBLIC_KEY_SIZE], Vec<u8>) {
@@ -1053,11 +1247,18 @@ mod tests {
         fs::create_dir_all(&bundle_dir).expect("bundle dir");
 
         let weight_bytes = b"safetensors-fae-weights-v1";
+        let archive_bytes = build_tar_gz(&[
+            ("README.md", b"# x0x-Fae\n"),
+            ("weights/adapter.safetensors", weight_bytes),
+        ]);
+        let archive_sig = sign_with_context(&sk, &archive_bytes).expect("sign archive");
+
         let manifest = PluginWeightManifest {
             schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            artifact_sha256: Some(sha256_hex_bytes(&archive_bytes)),
             files: vec![WeightFileEntry {
                 path: "weights/adapter.safetensors".to_string(),
                 sha256: sha256_hex_bytes(weight_bytes),
@@ -1066,12 +1267,6 @@ mod tests {
         };
         let manifest_json = serde_json::to_vec_pretty(&manifest).expect("manifest json");
         let manifest_sig = sign_with_context(&sk, &manifest_json).expect("sign manifest");
-
-        let archive_bytes = build_tar_gz(&[
-            ("README.md", b"# x0x-Fae\n"),
-            ("weights/adapter.safetensors", weight_bytes),
-        ]);
-        let archive_sig = sign_with_context(&sk, &archive_bytes).expect("sign archive");
 
         let archive_path = bundle_dir.join("x0x-fae.tar.gz");
         let archive_sig_path = bundle_dir.join("x0x-fae.tar.gz.sig");
@@ -1150,5 +1345,28 @@ mod tests {
             err.to_string().contains("symlinks"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn validate_source_ref_rejects_http_urls() {
+        let err =
+            validate_source_ref("http://example.com/fae.tar.gz", "plugin archive").unwrap_err();
+        assert!(err.to_string().contains("https://"));
+    }
+
+    #[test]
+    fn normalize_tar_entry_path_rejects_traversal_and_absolute_paths() {
+        for bad in [
+            "../escape",
+            "a/../../escape",
+            "/etc/passwd",
+            "a\\b",
+            "C:foo",
+        ] {
+            assert!(
+                normalize_tar_entry_path(bad, false).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

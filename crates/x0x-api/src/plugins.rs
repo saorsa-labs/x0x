@@ -191,6 +191,12 @@ impl FaePluginConfig {
         if self.diary_store_name.trim().is_empty() {
             return Err("`diary_store_name` cannot be empty".into());
         }
+        if self.model.trim().is_empty()
+            || self.model != self.model.trim()
+            || self.model.bytes().any(|b| b.is_ascii_control())
+        {
+            return Err("`model` cannot be empty or contain control characters".into());
+        }
         Ok(())
     }
 }
@@ -234,6 +240,9 @@ pub struct PluginInstallRecord {
     pub socket_path: PathBuf,
     /// Base model configured at install time.
     pub model: String,
+    /// Installed plugin release version (used as an anti-rollback floor).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_version: Option<String>,
     /// Optional LoRA adapter path configured at install time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_path: Option<PathBuf>,
@@ -277,6 +286,10 @@ pub enum WeightManifestError {
         /// Reason validation failed.
         reason: &'static str,
     },
+
+    /// Manifest declared an empty `files` list.
+    #[error("weight manifest must declare at least one weight file")]
+    EmptyFiles,
 
     /// Duplicate weight file path in manifest.
     #[error("duplicate weight file path in manifest: {0:?}")]
@@ -376,16 +389,21 @@ pub struct PluginWeightManifest {
     pub schema_version: u32,
     /// Canonical plugin identifier (e.g. `fae`).
     pub plugin_id: String,
-    /// Plugin release version string.
+    /// Plugin release version string (`MAJOR.MINOR.PATCH[-prerelease]`).
     pub plugin_version: String,
     /// Model identifier covered by these weights.
     pub model_id: String,
+    /// Lowercase hex SHA-256 digest of the paired signed plugin archive.
+    /// Required when the manifest is distributed alongside the archive; optional only when
+    /// the manifest is embedded inside the signed archive itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_sha256: Option<String>,
     /// Weight files and their expected SHA-256 digests and sizes.
     pub files: Vec<WeightFileEntry>,
 }
 
 impl PluginWeightManifest {
-    /// Validate manifest schema, metadata, relative paths, uniqueness, and SHA-256 digests.
+    /// Validate manifest schema, metadata, archive binding digest, relative paths, uniqueness, and SHA-256 digests.
     ///
     /// # Errors
     /// Returns [`WeightManifestError`] if any field, path, or digest violates safety rules.
@@ -397,8 +415,15 @@ impl PluginWeightManifest {
             });
         }
         validate_plugin_id(&self.plugin_id)?;
-        validate_nonempty_label("plugin_version", &self.plugin_version, 128)?;
+        parse_semver(&self.plugin_version)?;
         validate_nonempty_label("model_id", &self.model_id, 256)?;
+        if let Some(ref artifact_sha256) = self.artifact_sha256 {
+            validate_sha256_lower_hex(artifact_sha256)?;
+        }
+
+        if self.files.is_empty() {
+            return Err(WeightManifestError::EmptyFiles);
+        }
 
         let mut seen = BTreeSet::new();
         for entry in &self.files {
@@ -410,6 +435,100 @@ impl PluginWeightManifest {
         }
         Ok(())
     }
+}
+
+/// Parsed semantic version (`MAJOR.MINOR.PATCH[-prerelease]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedSemver {
+    /// Major version number.
+    pub major: u64,
+    /// Minor version number.
+    pub minor: u64,
+    /// Patch version number.
+    pub patch: u64,
+    /// Optional pre-release tag (e.g. `rc.1`).
+    pub prerelease: Option<String>,
+}
+
+/// Parse a strict semantic version `MAJOR.MINOR.PATCH` with optional `-prerelease`.
+///
+/// # Errors
+/// Returns [`WeightManifestError::InvalidField`] if `version` is not valid semver.
+pub fn parse_semver(version: &str) -> Result<ParsedSemver, WeightManifestError> {
+    let invalid = |reason: String| WeightManifestError::InvalidField {
+        field: "plugin_version",
+        reason,
+    };
+    if version.is_empty()
+        || version != version.trim()
+        || version.len() > 128
+        || version.bytes().any(|b| b.is_ascii_control())
+    {
+        return Err(invalid(format!("invalid version {version:?}")));
+    }
+    let (core, prerelease) = match version.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty()
+                || !pre
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            {
+                return Err(invalid(format!("invalid prerelease in {version:?}")));
+            }
+            (c, Some(pre.to_string()))
+        }
+        None => (version, None),
+    };
+    let mut parts = core.split('.');
+    let parse_part = |s: Option<&str>| -> Result<u64, WeightManifestError> {
+        let raw = s.ok_or_else(|| invalid(format!("expected MAJOR.MINOR.PATCH in {version:?}")))?;
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid(format!("non-numeric version part {raw:?}")));
+        }
+        if raw.len() > 1 && raw.starts_with('0') {
+            return Err(invalid(format!("leading zero in version part {raw:?}")));
+        }
+        raw.parse::<u64>()
+            .map_err(|e| invalid(format!("invalid version number {raw:?}: {e}")))
+    };
+    let major = parse_part(parts.next())?;
+    let minor = parse_part(parts.next())?;
+    let patch = parse_part(parts.next())?;
+    if parts.next().is_some() {
+        return Err(invalid(format!(
+            "unexpected extra version components in {version:?}"
+        )));
+    }
+    Ok(ParsedSemver {
+        major,
+        minor,
+        patch,
+        prerelease,
+    })
+}
+
+/// Compare two semantic versions (`Ordering::Less` means `candidate < floor`).
+///
+/// Pre-release versions sort before the corresponding final release (`1.0.0-rc.1 < 1.0.0`).
+///
+/// # Errors
+/// Returns [`WeightManifestError`] if either version string is invalid.
+pub fn compare_semver(
+    candidate: &str,
+    floor: &str,
+) -> Result<std::cmp::Ordering, WeightManifestError> {
+    let a = parse_semver(candidate)?;
+    let b = parse_semver(floor)?;
+    let core_ord = (a.major, a.minor, a.patch).cmp(&(b.major, b.minor, b.patch));
+    if core_ord != std::cmp::Ordering::Equal {
+        return Ok(core_ord);
+    }
+    Ok(match (&a.prerelease, &b.prerelease) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(pa), Some(pb)) => pa.cmp(pb),
+    })
 }
 
 fn validate_plugin_id(id: &str) -> Result<(), WeightManifestError> {
@@ -791,6 +910,30 @@ pub fn plugins_lock_path(x0x_home: &Path) -> PathBuf {
     plugins_dir(x0x_home).join("plugins.lock")
 }
 
+/// Encode a string as a valid TOML 1.0 basic string literal.
+fn toml_basic_string(value: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if (c as u32) < 0x20 || c == '\u{007F}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Render a clean `fae.toml` document for `~/.x0x/plugins/fae.toml`.
 #[must_use]
 pub fn render_fae_toml(cfg: &FaePluginConfig, x0x_home: &Path) -> String {
@@ -803,35 +946,47 @@ pub fn render_fae_toml(cfg: &FaePluginConfig, x0x_home: &Path) -> String {
         "# x0x-Fae plugin configuration".to_string(),
         format!("enabled = {}", cfg.enabled),
         "name = \"Fae\"".to_string(),
-        format!("trigger_mode = \"{}\"", cfg.trigger_mode.as_str()),
-        format!("wake_word = {:?}", cfg.wake_word),
-        format!("backend = {:?}", cfg.backend),
-        format!("model = {:?}", cfg.model),
-        format!("speaker = {:?}", cfg.speaker),
-        format!("diary_store_name = {:?}", cfg.diary_store_name),
-        format!("socket_path = {:?}", socket.display().to_string()),
-        format!("pid_path = {:?}", pid.display().to_string()),
+        format!(
+            "trigger_mode = {}",
+            toml_basic_string(cfg.trigger_mode.as_str())
+        ),
+        format!("wake_word = {}", toml_basic_string(&cfg.wake_word)),
+        format!("backend = {}", toml_basic_string(&cfg.backend)),
+        format!("model = {}", toml_basic_string(&cfg.model)),
+        format!("speaker = {}", toml_basic_string(&cfg.speaker)),
+        format!(
+            "diary_store_name = {}",
+            toml_basic_string(&cfg.diary_store_name)
+        ),
+        format!(
+            "socket_path = {}",
+            toml_basic_string(&socket.display().to_string())
+        ),
+        format!(
+            "pid_path = {}",
+            toml_basic_string(&pid.display().to_string())
+        ),
     ];
     if let Some(adapter) = &cfg.adapter_path {
         lines.push(format!(
-            "adapter_path = {:?}",
-            adapter.display().to_string()
+            "adapter_path = {}",
+            toml_basic_string(&adapter.display().to_string())
         ));
     }
     if let Some(quant) = &cfg.quantized_model_path {
         lines.push(format!(
-            "quantized_model_path = {:?}",
-            quant.display().to_string()
+            "quantized_model_path = {}",
+            toml_basic_string(&quant.display().to_string())
         ));
     }
     if let Some(dev) = &cfg.input_device {
-        lines.push(format!("input_device = {:?}", dev));
+        lines.push(format!("input_device = {}", toml_basic_string(dev)));
     }
     if let Some(dev) = &cfg.output_device {
-        lines.push(format!("output_device = {:?}", dev));
+        lines.push(format!("output_device = {}", toml_basic_string(dev)));
     }
     if let Some(gid) = &cfg.circle_group_id {
-        lines.push(format!("circle_group_id = {:?}", gid));
+        lines.push(format!("circle_group_id = {}", toml_basic_string(gid)));
     }
     lines.push(String::new());
     lines.join("\n")
@@ -910,7 +1065,7 @@ mod tests {
 
     #[test]
     fn plugins_lock_roundtrip() {
-        let dir = PathBuf::from(format!("/tmp/x0x_api_plugins_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("x0x_api_plugins_test_{}", std::process::id()));
         let lock_path = plugins_lock_path(&dir);
         let mut lock = PluginsLock {
             version: 1,
@@ -926,6 +1081,7 @@ mod tests {
                 config_path: fae_config_path(&dir),
                 socket_path: fae_socket_path(&dir),
                 model: DEFAULT_FAE_MODEL.to_string(),
+                plugin_version: Some("0.2.0".to_string()),
                 adapter_path: None,
                 verified_signature: true,
                 manifest_sha256: Some("a".repeat(64)),
@@ -956,20 +1112,29 @@ mod tests {
         let parsed: PluginsLock = serde_json::from_str(legacy_json).expect("parse legacy lock");
         let rec = parsed.plugins.get("fae").expect("fae record");
         assert!(!rec.verified_signature);
+        assert!(rec.plugin_version.is_none());
         assert!(rec.manifest_sha256.is_none());
         assert!(rec.artifact_sha256.is_none());
     }
 
     #[test]
-    fn weight_manifest_rejects_unsafe_paths_duplicates_and_bad_hashes() {
+    fn weight_manifest_rejects_unsafe_paths_duplicates_empty_files_and_bad_hashes() {
         let valid_hash = sha256_hex_bytes(b"weights");
+        let archive_hash = sha256_hex_bytes(b"archive");
         let base_manifest = |files: Vec<WeightFileEntry>| PluginWeightManifest {
             schema_version: PLUGIN_WEIGHT_MANIFEST_SCHEMA,
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            artifact_sha256: Some(archive_hash.clone()),
             files,
         };
+
+        // Empty files list must be rejected.
+        assert!(matches!(
+            base_manifest(vec![]).validate(),
+            Err(WeightManifestError::EmptyFiles)
+        ));
 
         for bad_path in [
             "",
@@ -1031,9 +1196,26 @@ mod tests {
             );
         }
 
+        let bad_artifact_sha = PluginWeightManifest {
+            artifact_sha256: Some("not-a-sha256".to_string()),
+            ..base_manifest(vec![WeightFileEntry {
+                path: "weights/model.safetensors".to_string(),
+                sha256: valid_hash.clone(),
+                size_bytes: 7,
+            }])
+        };
+        assert!(matches!(
+            bad_artifact_sha.validate(),
+            Err(WeightManifestError::InvalidSha256(_))
+        ));
+
         let bad_schema = PluginWeightManifest {
             schema_version: 2,
-            ..base_manifest(vec![])
+            ..base_manifest(vec![WeightFileEntry {
+                path: "weights/model.safetensors".to_string(),
+                sha256: valid_hash,
+                size_bytes: 7,
+            }])
         };
         assert!(matches!(
             bad_schema.validate(),
@@ -1045,15 +1227,35 @@ mod tests {
     }
 
     #[test]
+    fn semver_parsing_and_anti_rollback_ordering() {
+        assert_eq!(
+            compare_semver("0.2.0", "0.1.9").unwrap(),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_semver("0.2.0", "0.2.0").unwrap(),
+            std::cmp::Ordering::Equal
+        );
+        assert_eq!(
+            compare_semver("0.1.9", "0.2.0").unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert_eq!(
+            compare_semver("1.0.0-rc.1", "1.0.0").unwrap(),
+            std::cmp::Ordering::Less
+        );
+        assert!(parse_semver("not-semver").is_err());
+        assert!(parse_semver("01.0.0").is_err());
+    }
+
+    #[test]
     fn verify_weight_manifest_files_checks_hash_size_missing_and_symlink_escape() {
-        let root = PathBuf::from(format!(
-            "/tmp/x0x_api_weights_verify_test_{}",
+        let root = std::env::temp_dir().join(format!(
+            "x0x_api_weights_verify_test_{}",
             std::process::id()
         ));
-        let outside = PathBuf::from(format!(
-            "/tmp/x0x_api_weights_outside_{}",
-            std::process::id()
-        ));
+        let outside =
+            std::env::temp_dir().join(format!("x0x_api_weights_outside_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
 
@@ -1071,6 +1273,7 @@ mod tests {
             plugin_id: "fae".to_string(),
             plugin_version: "0.1.0".to_string(),
             model_id: DEFAULT_FAE_MODEL.to_string(),
+            artifact_sha256: Some(sha256_hex_bytes(b"archive")),
             files: vec![WeightFileEntry {
                 path: "weights/adapter.safetensors".to_string(),
                 sha256: sha256_hex_bytes(data),

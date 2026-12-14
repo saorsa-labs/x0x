@@ -27,25 +27,47 @@ pub struct VoiceOfflineStatus {
 }
 
 fn resolve_daemon_binary(x0x_home: &Path) -> Result<(PathBuf, PathBuf)> {
-    let install_dir = fae_dir(x0x_home);
-    let venv_bin = install_dir.join(".venv").join("bin").join("x0x-fae-daemon");
-    if venv_bin.exists() {
-        return Ok((venv_bin, install_dir));
-    }
-    if let Ok(path_bin) = which::which("x0x-fae-daemon") {
-        return Ok((path_bin, install_dir));
-    }
+    let expected_dir = fae_dir(x0x_home);
     let lock = read_plugins_lock(&plugins_lock_path(x0x_home)).map_err(|e| anyhow::anyhow!(e))?;
-    if let Some(rec) = lock.plugins.get(FAE_PLUGIN_ID) {
-        if let Some(venv) = &rec.venv_dir {
-            let candidate = venv.join("bin").join("x0x-fae-daemon");
-            if candidate.exists() {
-                return Ok((candidate, rec.install_dir.clone()));
-            }
-        }
+    let rec = lock.plugins.get(FAE_PLUGIN_ID).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Fae plugin is not installed. Install a signed release first with: x0x plugin install fae"
+        )
+    })?;
+    if !rec.verified_signature {
+        anyhow::bail!(
+            "refusing to start unverified Fae plugin install; reinstall with: x0x plugin install fae"
+        );
+    }
+    if rec.install_dir != expected_dir {
+        anyhow::bail!(
+            "unexpected Fae install_dir in plugins.lock ({} != {}); reinstall with: x0x plugin install fae",
+            rec.install_dir.display(),
+            expected_dir.display()
+        );
+    }
+    let venv_bin = expected_dir
+        .join(".venv")
+        .join("bin")
+        .join("x0x-fae-daemon");
+    if venv_bin.is_file() {
+        return Ok((venv_bin, expected_dir));
     }
     anyhow::bail!(
-        "x0x-fae-daemon not found. Install the Fae plugin first with: x0x plugin install fae"
+        "x0x-fae-daemon not found in {}. Install the Fae plugin with Python venv enabled: x0x plugin install fae",
+        expected_dir.display()
+    )
+}
+
+/// Return `true` if the Fae voice sidecar is currently responding on its Unix socket.
+pub(crate) async fn is_sidecar_running(x0x_home: &Path) -> bool {
+    let sock_path = fae_socket_path(x0x_home);
+    if !sock_path.exists() {
+        return false;
+    }
+    matches!(
+        send_unix_ipc(&sock_path, &serde_json::json!({ "cmd": "ping" })).await,
+        Ok(resp) if resp.get("pong").and_then(serde_json::Value::as_bool) == Some(true)
     )
 }
 
@@ -142,19 +164,36 @@ pub async fn start(
     if workdir.exists() {
         cmd.current_dir(&workdir);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", bin.display()))?;
 
+    let mut ready = false;
     for _ in 0..40 {
-        if sock_path.exists()
-            && send_unix_ipc(&sock_path, &serde_json::json!({ "cmd": "ping" }))
-                .await
-                .is_ok()
+        if let Some(exit_status) = child
+            .try_wait()
+            .context("failed to poll x0x-fae-daemon child status")?
         {
+            anyhow::bail!("x0x-fae-daemon exited prematurely with {exit_status}");
+        }
+        if sock_path.exists()
+            && matches!(
+                send_unix_ipc(&sock_path, &serde_json::json!({ "cmd": "ping" })).await,
+                Ok(resp) if resp.get("pong").and_then(serde_json::Value::as_bool) == Some(true)
+            )
+        {
+            ready = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!(
+            "x0x-fae-daemon did not become ready at {} within timeout",
+            sock_path.display()
+        );
     }
 
     if matches!(format, OutputFormat::Json) {

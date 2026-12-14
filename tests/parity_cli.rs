@@ -548,6 +548,7 @@ fn plugin_and_voice_subcommands_operate_hermetically_offline() {
             config_path: cfg_path,
             socket_path: x0x_api::plugins::fae_socket_path(scratch.path()),
             model: x0x_api::plugins::DEFAULT_FAE_MODEL.to_string(),
+            plugin_version: Some("0.2.0".to_string()),
             adapter_path: None,
             verified_signature: true,
             manifest_sha256: Some("a".repeat(64)),

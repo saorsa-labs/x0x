@@ -16,8 +16,9 @@ Aliases `x0x-fae` and `personal-helper` are also accepted. Installation is fail-
 1. Downloads or stages the `.tar.gz` release archive and detached `.sig` into a private staging directory under `~/.x0x/plugins/`.
 2. Verifies the archive ML-DSA-65 signature **before** unpacking any file.
 3. Extracts the verified archive safely (rejecting path traversal, symlinks, hardlinks, and special files).
-4. Verifies the detached ML-DSA-65 signature on `weights.manifest.json`, validates its schema/paths/SHA-256 hex format, and streams SHA-256 + exact byte size for every weight file (rejecting missing files, bit-flips, and symlink escapes).
-5. Atomically moves the verified bundle into `~/.x0x/plugins/fae`, creates an isolated `uv` Python environment under `~/.x0x/plugins/fae/.venv` (unless `--skip-venv`), writes `~/.x0x/plugins/fae.toml`, and records `verified_signature`, `manifest_sha256`, and `artifact_sha256` in `~/.x0x/plugins/plugins.lock`.
+4. Verifies the detached ML-DSA-65 signature on `weights.manifest.json`, validates its schema/semver/paths/non-empty `files`/SHA-256 hex format, verifies `artifact_sha256` binds the manifest to the signed archive (for external manifests), enforces an anti-rollback semver floor against `plugins.lock`, pins `model` to `manifest.model_id`, and validates any `--adapter` relative path against the manifest.
+5. Streams SHA-256 + exact byte size verification for every weight file (rejecting missing files, bit-flips, and symlink escapes); when `--weights-dir` is supplied, stages verified weights into `~/.x0x/plugins/fae` and re-verifies in place.
+6. Atomically moves the verified bundle into `~/.x0x/plugins/fae`, creates an isolated `uv` Python environment under `~/.x0x/plugins/fae/.venv` (unless `--skip-venv`), writes `~/.x0x/plugins/fae.toml`, and records `verified_signature`, `plugin_version`, `manifest_sha256`, and `artifact_sha256` in `~/.x0x/plugins/plugins.lock`.
 
 Local or custom signed bundles can be installed with:
 
@@ -30,7 +31,7 @@ x0x plugin install fae \
   --weights-dir /path/to/weights
 ```
 
-Unsigned or tampered artifacts, unsigned or tampered weight manifests, and plaintext `http://` URLs are unconditionally rejected. No `--skip-verify` or runtime public-key override flag exists.
+Unsigned or tampered artifacts, unsigned or tampered weight manifests, downgrades below the installed `plugin_version`, unverified `--model`/`--adapter` overrides, plaintext `http://` URLs, and non-HTTPS redirects are unconditionally rejected. No `--skip-verify` or runtime public-key override flag exists.
 
 ## Voice Control Commands
 

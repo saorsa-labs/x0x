@@ -3319,7 +3319,9 @@ async fn run(
                 }
                 PluginSub::List => commands::plugin::list(&x0x_home, format),
                 PluginSub::Status { name } => commands::plugin::status(&x0x_home, name, format),
-                PluginSub::Remove { name } => commands::plugin::remove(&x0x_home, name, format),
+                PluginSub::Remove { name } => {
+                    commands::plugin::remove(&x0x_home, name, format).await
+                }
             };
         }
         Commands::Voice { sub } => {
