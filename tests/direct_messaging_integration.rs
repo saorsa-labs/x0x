@@ -243,6 +243,8 @@ async fn test_send_direct_loopback_delivery_between_agents(
         .await;
     bob.insert_discovered_agent_for_testing(discovered_agent(&alice, alice_addr, now_secs))
         .await;
+    // #2496: stranger DMs enter the dm_requests queue; this test asserts direct delivery.
+    bob.set_contact_trusted_for_testing(alice.agent_id()).await;
     alice
         .direct_messaging()
         .mark_connected(bob.agent_id(), bob.machine_id())
@@ -359,6 +361,8 @@ async fn raw_dm_receive_loop_records_inbound_history() {
         .await;
     bob.insert_discovered_agent_for_testing(discovered_agent(&alice, alice_addr, now_secs))
         .await;
+    // #2496: stranger DMs are held in dm_requests rather than recorded in history.db.
+    bob.set_contact_trusted_for_testing(alice.agent_id()).await;
     alice
         .direct_messaging()
         .mark_connected(bob.agent_id(), bob.machine_id())

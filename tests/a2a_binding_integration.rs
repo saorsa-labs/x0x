@@ -167,6 +167,9 @@ async fn setup_pair(
         .await;
     bob.insert_discovered_agent_for_testing(discovered_agent(&alice, alice_addr, now_secs))
         .await;
+    // #2496: A2A binding DMs require trusted contacts so frames deliver rather than queue.
+    alice.set_contact_trusted_for_testing(bob.agent_id()).await;
+    bob.set_contact_trusted_for_testing(alice.agent_id()).await;
     alice
         .direct_messaging()
         .mark_connected(bob.agent_id(), bob.machine_id())

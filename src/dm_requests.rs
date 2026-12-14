@@ -129,11 +129,22 @@ impl std::fmt::Debug for DualTokenBucketLimiter {
     }
 }
 
+/// Return the current monotonic instant, using Tokio's virtual clock when
+/// running inside a Tokio runtime (so `tokio::time::pause()` advances refills
+/// deterministically in W3-H and unit tests).
+fn monotonic_now() -> Instant {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::time::Instant::now().into_std()
+    } else {
+        Instant::now()
+    }
+}
+
 impl DualTokenBucketLimiter {
     /// Create a new limiter with the given configuration.
     #[must_use]
     pub fn new(config: RateLimitConfig) -> Self {
-        let now = Instant::now();
+        let now = monotonic_now();
         Self {
             config,
             inner: Mutex::new(LimiterInner {
@@ -157,10 +168,10 @@ impl DualTokenBucketLimiter {
         Self::new(RateLimitConfig::stranger_share_grant_default())
     }
 
-    /// Attempt to admit one frame from `sender` at `Instant::now()`.
+    /// Attempt to admit one frame from `sender` at the current monotonic instant.
     #[must_use]
     pub fn check_and_consume(&self, sender: AgentId) -> bool {
-        self.check_and_consume_at(sender, Instant::now())
+        self.check_and_consume_at(sender, monotonic_now())
     }
 
     /// Attempt to admit one frame from `sender` at explicit `now` (test seam).
@@ -600,7 +611,7 @@ impl DmRequestsStore {
         now_ms: u64,
     ) -> Result<EnqueueOutcome, String> {
         let store = Arc::clone(self);
-        tokio::task::spawn_blocking(move || store.enqueue(req, now_ms))
+        crate::history::run_blocking(move || store.enqueue(req, now_ms))
             .await
             .map_err(|e| format!("dm_requests enqueue join failed: {e}"))?
     }
@@ -1222,5 +1233,25 @@ mod tests {
             .expect("reclaim")
             .expect("restored row present");
         assert_eq!(reclaimed, claimed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dual_token_bucket_refills_under_paused_tokio_clock() {
+        let limiter = DualTokenBucketLimiter::new(RateLimitConfig {
+            per_sender_per_sec: 1.0,
+            per_sender_burst: 2.0,
+            global_per_sec: 1.0,
+            global_burst: 5.0,
+            max_senders: 4,
+        });
+        let sender = AgentId([0x42; 32]);
+        assert!(limiter.check_and_consume(sender));
+        assert!(limiter.check_and_consume(sender));
+        assert!(!limiter.check_and_consume(sender));
+
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(limiter.check_and_consume(sender));
+        assert!(limiter.check_and_consume(sender));
+        assert!(!limiter.check_and_consume(sender));
     }
 }
