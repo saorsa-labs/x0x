@@ -2181,14 +2181,14 @@ A non-durable send (`require_durable_app_ack: false`) also waits per attempt
 for its ACK, so it accepts the field. A queued send (`deliver_until_ms`) uses
 the worker's own attempt budget (15 s, shortened by the deadline), so the two
 fields together are 400 `ack_timeout_with_deliver_until`; the CLI refuses
-`--ack-timeout-ms` with `--deliver-until-ms`.
+`--ack-timeout-ms` with `--deliver-until-ms`. When `--ack-timeout-ms` is passed,
+`x0x direct send` raises its client HTTP timeout from 90 s to 125 s
+(`DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT`) so it outlasts the worst-case 118.75 s
+daemon send budget (`ack_timeout_ms = 20000`) and still receives the 504 body.
 
 Do not confuse it with `require_ack_ms`: that field is a post-send liveness
 probe of the recipient's receive pipeline and does not change how long the
 send waits for the message ACK.
-
-`x0x direct send` waits up to 90 s for the `/direct/send` response, or the
-ACK window plus 30 s if that is longer, so it receives the 504 body.
 
 ### Direct send ACK transport diagnostics
 
@@ -2239,13 +2239,13 @@ to upgrade the peer*; `idempotency_conflict` means *these bytes will never be
 accepted under this id*. Before v0.38.0 the conflict case was reported as
 `recipient_ack_semantics_unavailable`, which sent clients down the wrong branch.
 
-**CLI send timeout (#2376, #2378).** `x0x direct send` waits up to 90 s for
-`POST /direct/send`, which is longer than the daemon's send budget, so it
-prints the daemon's 504 instead of a client timeout. Other CLI requests keep
-the 30 s limit. Whenever the daemon's 504 response includes `outcome:
-"ack_unknown"` and a `logical_id` (populated for durable sends in #2401), the
-CLI also prints a hint to re-run with `--logical-id <logical_id>` to prevent a
-duplicate.
+**CLI send timeout (#2376, #2378).** `x0x direct send` waits up to 90 s by
+default (125 s when `--ack-timeout-ms` is specified) for `POST /direct/send`,
+which is longer than the daemon's send budget, so it prints the daemon's 504
+instead of a client timeout. Other CLI requests keep the 30 s limit. Whenever
+the daemon's 504 response includes `outcome: "ack_unknown"` and a `logical_id`
+(populated for durable sends in #2401), the CLI also prints a hint to re-run
+with `--logical-id <logical_id>` to prevent a duplicate.
 
 **Rollout note.** Because the default flipped to durable, clients that
 previously got `200` from a 0.37.x peer will now get

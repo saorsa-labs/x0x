@@ -117,8 +117,11 @@ pub(in crate::server) const DIRECT_SEND_TICK: Duration = Duration::from_secs(2);
 /// The latest `deliver_until_ms` the route accepts, relative to now.
 pub(in crate::server) const DIRECT_SEND_MAX_HORIZON_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// The longest one worker attempt may take. The deadline can shorten it.
-/// #2378: it covers a ~3 s publish plus the route's 8 s ACK attempt.
+/// The longest one worker attempt may take (sets both `timeout_per_attempt`
+/// and the outer worker deadline; a smaller remaining `deliver_until_ms`
+/// shortens both).
+/// #2378: raised from 10 s to 15 s so one worker attempt gives a ~3 s publish
+/// plus ACK wait 15 s total before the outer worker deadline fires (`deadline`).
 const DIRECT_SEND_ATTEMPT_BUDGET: Duration = Duration::from_secs(15);
 
 /// The most sends one worker pass starts. The others stay due.

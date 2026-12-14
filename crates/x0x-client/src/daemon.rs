@@ -40,10 +40,26 @@ impl std::fmt::Debug for DaemonClient {
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Longer than the daemon's whole default send budget (about 55 s: the 24 s
-/// gossip ACK window plus publish and raw-QUIC stages), so the CLI receives
-/// the daemon's 504 body instead of timing out first.
-const DIRECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
+/// Longer than the daemon's whole default send budget (about 70.75 s on
+/// `direct_message_send_config()`), so the CLI receives the daemon's 504 body
+/// instead of timing out first.
+pub const DIRECT_SEND_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Longer than the daemon's worst-case `ordinary_send_budget` (118.75 s at
+/// `ack_timeout_ms = 20_000`), so `x0x direct send --ack-timeout-ms` still
+/// receives the daemon's 504 body instead of timing out first.
+pub const DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT: Duration = Duration::from_secs(125);
+
+/// Request timeout for `POST /direct/send`: 90 s by default, or 125 s when
+/// `ack_timeout_ms` is set.
+#[must_use]
+pub fn direct_send_timeout_for(ack_timeout_ms: Option<u64>) -> Duration {
+    if ack_timeout_ms.is_some() {
+        DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT
+    } else {
+        DIRECT_SEND_TIMEOUT
+    }
+}
 
 fn post_timeout(path: &str) -> Duration {
     let endpoint = path.split_once('?').map_or(path, |(endpoint, _)| endpoint);
@@ -453,7 +469,6 @@ impl DaemonClient {
             .timeout(timeout)
             .json(body)
     }
-
     /// Send a POST request with no body.
     pub async fn post_empty(&self, path: &str) -> Result<serde_json::Value> {
         if self.dump {
@@ -1258,6 +1273,23 @@ mod tests {
             assert_eq!(request.method(), reqwest::Method::POST);
             assert_eq!(request.timeout().copied(), Some(expected), "{path}");
         }
+        assert_eq!(direct_send_timeout_for(None), DIRECT_SEND_TIMEOUT);
+        assert_eq!(
+            direct_send_timeout_for(Some(20_000)),
+            DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT
+        );
+        let override_req = client
+            .post_request_with_timeout(
+                "/direct/send",
+                &serde_json::json!({}),
+                direct_send_timeout_for(Some(20_000)),
+            )
+            .build()
+            .expect("override request");
+        assert_eq!(
+            override_req.timeout().copied(),
+            Some(Duration::from_secs(125))
+        );
     }
 
     /// An operation older daemons lack, for the ADR 0116 §5 tests below.

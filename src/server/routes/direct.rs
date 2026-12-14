@@ -3882,23 +3882,36 @@ mod tests {
         assert!(budget > config.ack_window(), "budget {budget:?}");
     }
 
-    /// WHY: #2378 the CLI restates the daemon's clamp and window; its HTTP
-    /// timeout must still outlast every window this route can run.
+    /// WHY: #2378 the CLI waits `DIRECT_SEND_TIMEOUT` (90 s) for default
+    /// `/direct/send` calls and `DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT` (125 s)
+    /// when `--ack-timeout-ms` is set (`x0x-client`). Both must cover the
+    /// daemon's worst-case `ordinary_send_budget` (not only `ack_window()`)
+    /// so the CLI receives the 504 body instead of timing out first.
     #[test]
-    fn issue2378_cli_http_timeout_covers_every_route_ack_window() {
-        for asked in [0, 1_999, 2_000, 8_000, 12_345, 20_000, 25_000, u64::MAX] {
-            let config = config_ok(serde_json::json!({
-                "agent_id": "00".repeat(32),
-                "payload": "",
-                "ack_timeout_ms": asked,
-            }));
-            let http = crate::cli::commands::direct::direct_send_http_timeout(Some(asked));
-            assert_eq!(
-                http,
-                Duration::from_secs(90)
-                    .max(config.ack_window().saturating_add(Duration::from_secs(30))),
-                "ack_timeout_ms {asked}"
-            );
+    fn issue2378_cli_send_timeout_covers_every_route_ack_window() {
+        let default_budget =
+            crate::dm_evidence::ordinary_send_budget(&direct_message_send_config(), None);
+        assert!(
+            default_budget <= x0x_client::DIRECT_SEND_TIMEOUT,
+            "default direct_message_send_config budget {default_budget:?} exceeds {:?}",
+            x0x_client::DIRECT_SEND_TIMEOUT
+        );
+
+        for durable in [true, false] {
+            for asked in [0, 1_999, 2_000, 8_000, 12_345, 20_000, 25_000, u64::MAX] {
+                let config = config_ok(serde_json::json!({
+                    "agent_id": "00".repeat(32),
+                    "payload": "",
+                    "require_durable_app_ack": durable,
+                    "ack_timeout_ms": asked,
+                }));
+                let budget = crate::dm_evidence::ordinary_send_budget(&config, None);
+                assert!(
+                    budget <= x0x_client::DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT,
+                    "durable={durable} ack_timeout_ms={asked}: budget {budget:?} exceeds {:?}",
+                    x0x_client::DIRECT_SEND_ACK_TIMEOUT_CLI_TIMEOUT
+                );
+            }
         }
     }
 
