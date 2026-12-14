@@ -284,7 +284,11 @@ pub(crate) async fn doctor(
     } else {
         OutputFormat::Text
     };
-    // Doctor must still emit its summary when a named instance has no
+    if dump_request {
+        let client = DaemonClient::new_dump(api, format)?;
+        return service::doctor(&client, bundle).await;
+    }
+    // Doctor must still emit its summary when an instance has no
     // api.port. Do not fall through to DaemonClient::new(?) — that
     // leaves --json with empty stdout. Keep the named-instance
     // boundary: never silently target the default daemon.
@@ -293,10 +297,8 @@ pub(crate) async fn doctor(
     // the lib (#1354): it resolves the path there; every target is
     // created fresh and never overwritten.
     match DaemonClient::new(name, api, format) {
-        Ok(client) => service::doctor(&client.dump_requests(dump_request), bundle).await,
-        Err(err) if name.is_some() && api.is_none() => {
-            service::doctor_unreachable(format, name, &err, bundle)
-        }
+        Ok(client) => service::doctor(&client, bundle).await,
+        Err(err) if api.is_none() => service::doctor_unreachable(format, name, &err, bundle),
         Err(err) => Err(err),
     }
 }

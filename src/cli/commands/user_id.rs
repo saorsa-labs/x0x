@@ -76,7 +76,7 @@ fn daemon_listening(name: Option<&str>) -> bool {
     std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).is_ok()
 }
 
-fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
+pub(crate) fn port_file_path(name: Option<&str>) -> Result<std::path::PathBuf> {
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
     let dir_name = match name {
         Some(instance) => format!("x0x-{instance}"),

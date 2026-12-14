@@ -3641,7 +3641,7 @@ fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
 }
 
 fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
-    let port_file = port_file_path(name)?;
+    let port_file = crate::cli::commands::user_id::port_file_path(name)?;
     if !port_file.exists() {
         return Ok(None);
     }
@@ -3697,7 +3697,7 @@ mod tests {
 
     #[test]
     fn port_file_path_default() {
-        let path = port_file_path(None).unwrap();
+        let path = crate::cli::commands::user_id::port_file_path(None).unwrap();
         let path_str = path.to_string_lossy();
         assert!(path_str.contains("x0x"), "should contain x0x: {path_str}");
         assert!(
@@ -3708,7 +3708,7 @@ mod tests {
 
     #[test]
     fn port_file_path_named() {
-        let path = port_file_path(Some("test-instance")).unwrap();
+        let path = crate::cli::commands::user_id::port_file_path(Some("test-instance")).unwrap();
         let path_str = path.to_string_lossy();
         assert!(
             path_str.contains("x0x-test-instance"),

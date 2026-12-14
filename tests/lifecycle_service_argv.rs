@@ -217,3 +217,35 @@ fn x0x_and_x0xd_print_the_same_bytes_for_a_shimmed_command() {
     assert_eq!(via_cli.stdout, direct.stdout);
     assert_eq!(via_cli.stderr, direct.stderr);
 }
+
+#[test]
+fn x0xd_service_doctor_handles_stopped_default_instance_and_dump_request() {
+    let (_dir, home) = scratch_home();
+    let via_cli = run_in(&home, X0X, &["--json", "doctor"]);
+    let direct = run_in(&home, X0XD, &["service", "doctor", "--json"]);
+    assert_eq!(via_cli.status.code(), Some(1));
+    assert_eq!(via_cli.status.code(), direct.status.code());
+    assert_eq!(via_cli.stdout, direct.stdout);
+    assert_eq!(via_cli.stderr, direct.stderr);
+    let report: serde_json::Value =
+        serde_json::from_slice(&direct.stdout).expect("doctor --json must emit JSON");
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["connectivity"]["status"], "fail");
+    assert!(
+        report["connectivity"]["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("Default instance 'x0x' is not running")),
+        "unexpected connectivity detail: {report}"
+    );
+
+    let via_cli = run_in(&home, X0X, &["--dump-request", "doctor"]);
+    let direct = run_in(&home, X0XD, &["service", "doctor", "--dump-request"]);
+    assert_eq!(via_cli.status.code(), direct.status.code());
+    assert_eq!(via_cli.stdout, direct.stdout);
+    assert_eq!(via_cli.stderr, direct.stderr);
+    let dump_out = stdout(&direct);
+    assert!(
+        dump_out.contains("\"method\":\"GET\"") && dump_out.contains("/health?detail=redacted"),
+        "expected dumped /health request on stdout, got: {dump_out}"
+    );
+}

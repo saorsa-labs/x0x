@@ -149,7 +149,8 @@ The removal lands with crate split PR 8 (CLI move). It does this work:
   `x0xd` is not usable.
 
 PR 8 also moves `cli::commands::test_support::start_mock_server` to its new
-home and corrects the stale `src/cli/commands/daemon.rs` path in
+home, resolves the post-branch `src/cli/commands/setup.rs` allowlist entry
+(`crate::lifecycle::service`), and corrects the stale `src/cli/commands/daemon.rs` path in
 `docs/adr/consolidated/A14-r01-health-updates-and-recovery.md`.
 
 ## Tests

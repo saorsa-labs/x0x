@@ -478,7 +478,16 @@ fn rebuild_revocation_store_fallback_without_x0xd() {
 fn doctor_fallback_without_x0xd() {
     let fixture = Fixture::new(false);
     let note = fallback_note("doctor", NOT_FOUND);
-    let unreachable = "daemon not reachable: Named instance 'nobody' is not running. Start it with: x0x --name nobody start";
+    let data_dir = if cfg!(target_os = "macos") {
+        fixture.root.join("home/Library/Application Support")
+    } else {
+        fixture.root.join("home/.local/share")
+    };
+    let port_file = data_dir.join("x0x-nobody/api.port");
+    let unreachable = format!(
+        "daemon not reachable: Named instance 'nobody' is not running (missing {}). Start it with: x0x --name nobody start",
+        port_file.display()
+    );
 
     let output = fixture.run(&["--name", "nobody", "--json", "doctor"], "", &[]);
     assert_eq!(output.status.code(), Some(1));
@@ -510,6 +519,41 @@ fn doctor_fallback_without_x0xd() {
     assert_eq!(
         text(&output.stderr),
         format!("{note}error: doctor detected failures\n")
+    );
+
+    let default_port_file = data_dir.join("x0x/api.port");
+    let default_unreachable = format!(
+        "daemon not reachable: Default instance 'x0x' is not running (missing {}). Start it with: x0x start",
+        default_port_file.display()
+    );
+    let output = fixture.run(&["--json", "doctor"], "", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON value");
+    assert_eq!(
+        report,
+        serde_json::json!({
+            "connectivity": {"detail": default_unreachable, "status": "fail"},
+            "key_health": skipped,
+            "ok": false,
+            "store_integrity": skipped,
+            "upgrade": skipped,
+        })
+    );
+    assert_eq!(
+        text(&output.stderr),
+        format!("{note}error: doctor detected failures\n")
+    );
+
+    let output = fixture.run(&["--dump-request", "doctor"], "", &[]);
+    let dump_out = text(&output.stdout);
+    assert!(
+        dump_out.contains("\"method\":\"GET\"") && dump_out.contains("/health?detail=redacted"),
+        "expected dumped /health request on stdout, got: {dump_out}"
+    );
+    assert!(
+        text(&output.stderr).starts_with(&note),
+        "expected fallback warning, got: {}",
+        text(&output.stderr)
     );
 }
 
