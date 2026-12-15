@@ -11,22 +11,25 @@
 # What it does:
 #   1. Detects platform (Linux/macOS, x64/arm64)
 #   2. Downloads latest release from GitHub
-#   3. Verifies its SHA-256, the sidecar checksum and the signed ML-DSA-65
+#   3. Verifies its SHA-256, the sidecar checksum, the signed ML-DSA-65
 #      release manifest, whose version and channel must match the resolved
 #      release tag (through an installed x0x when available, else the
 #      release's own binary — the updater's verify path — before the
-#      archive is unpacked), and, when gpg is present, its GPG signature
-#      against the pinned Saorsa Labs release key (fails closed on any
-#      mismatch)
+#      archive is unpacked), on macOS the Apple Developer ID code signature
+#      of the unpacked binaries against the pinned Saorsa Labs team ID
+#      (2CXD4KLQZG, before executing or installing them), and, when gpg is
+#      present, its GPG signature against the pinned Saorsa Labs release
+#      key (fails closed on any mismatch)
 #   4. Stops any running x0xd instance
 #   5. Installs x0xd (daemon) + x0x (CLI) to ~/.local/bin
 #   6. Starts the daemon (skipped with --no-start)
 #   7. Optionally configures autostart on boot (--autostart)
 #
 # Requirements: curl or wget, tar, gzip (GNU tar execs it for .tar.gz), sh,
-# sha256sum or shasum. gpg is strongly
+# sha256sum or shasum, and codesign on macOS. On Linux, gpg is strongly
 # recommended; without it the checksum and the signed ML-DSA manifest are
-# verified but not the independent GPG signature (with a warning).
+# verified but not an independent signature (with a warning). On macOS,
+# Apple Developer ID codesign provides an independent anchor without gpg.
 # No root/sudo required (except --autostart on Linux uses systemd).
 
 set -e
@@ -41,6 +44,9 @@ NO_START=false
 # Saorsa Labs release signing key (primary fingerprint of SAORSA_PUBLIC_KEY.asc).
 # Rotate only with a reviewed installer change.
 TRUSTED_FPR="CEB3506E7DCB8A2DD2D679E8EDDA4827D89C0F29"
+# Apple Developer ID Team ID for macOS codesign verification (Saorsa Labs Ltd).
+# Rotate only with a reviewed installer change.
+TRUSTED_APPLE_TEAM_ID="2CXD4KLQZG"
 
 # ── Parse args ────────────────────────────────────────────────────────────────
 
@@ -230,6 +236,23 @@ verify_failed() {
     exit 1
 }
 
+# On macOS, require a valid Apple Developer ID Application signature anchored
+# to Apple's root CA and issued to the pinned Saorsa Labs team before any
+# downloaded binary runs or installs. This gives fresh macOS installs an
+# independent trust anchor that does not need gpg.
+verify_macos_codesign() {
+    [ "$OS" = "Darwin" ] || return 0
+    if ! command -v codesign >/dev/null 2>&1; then
+        verify_failed "codesign is required on macOS to verify Developer ID signatures (team $TRUSTED_APPLE_TEAM_ID)"
+    fi
+    CODESIGN_REQ="anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] /* exists */ and certificate leaf[field.1.2.840.113635.100.6.1.13] /* exists */ and certificate leaf[subject.OU] = \"$TRUSTED_APPLE_TEAM_ID\""
+    if ! CODESIGN_ERR=$(codesign --verify --deep --strict -R="$CODESIGN_REQ" "$1" 2>&1); then
+        CODESIGN_INFO=$(codesign -dvv "$1" 2>&1 | awk -F= '/^(Authority|TeamIdentifier|Signature)=/ {printf "%s=%s; ", $1, $2}' || true)
+        CODESIGN_ERR=$(printf '%s' "$CODESIGN_ERR" | tr '\n\r' '  ')
+        verify_failed "${1##*/} failed macOS Developer ID verification for team $TRUSTED_APPLE_TEAM_ID (${CODESIGN_INFO}${CODESIGN_ERR})"
+    fi
+}
+
 # Resolve the latest release tag first, through the same API the updater
 # uses, and download every file from that tag. This keeps the tag and the
 # assets from disagreeing when a release is published mid-install, and the
@@ -312,16 +335,20 @@ if command -v gpg >/dev/null 2>&1; then
     fi
     echo "  GPG signature verified ($TRUSTED_FPR)"
 else
-    echo "" >&2
-    echo "################################################################" >&2
-    echo "# WARNING: gpg NOT FOUND - the GPG signature was NOT verified. #" >&2
-    echo "# The checksum and the ML-DSA manifest were checked. With      #" >&2
-    echo "# no installed post-v0.46.5 x0x, the manifest is checked by    #" >&2
-    echo "# the downloaded binary itself, not by an independent key.     #" >&2
-    echo "# Install gpg and re-run for a check that does not depend      #" >&2
-    echo "# on this download.                                            #" >&2
-    echo "################################################################" >&2
-    echo "" >&2
+    if [ "$OS" = "Darwin" ]; then
+        echo "  Note: gpg not found; skipping GPG check (macOS Developer ID codesign will verify binaries)" >&2
+    else
+        echo "" >&2
+        echo "################################################################" >&2
+        echo "# WARNING: gpg NOT FOUND - the GPG signature was NOT verified. #" >&2
+        echo "# The checksum and the ML-DSA manifest were checked. With      #" >&2
+        echo "# no installed post-v0.46.5 x0x, the manifest is checked by    #" >&2
+        echo "# the downloaded binary itself, not by an independent key.     #" >&2
+        echo "# Install gpg and re-run for a check that does not depend      #" >&2
+        echo "# on this download.                                            #" >&2
+        echo "################################################################" >&2
+        echo "" >&2
+    fi
 fi
 
 # ── Signed release manifest (ML-DSA-65, as the updater checks it) ───────────
@@ -445,6 +472,28 @@ unpack_release() {
     fi
 }
 
+verify_archive_binaries() {
+    if [ ! -d "$EXTRACT" ]; then
+        unpack_release
+    fi
+    for bin in x0xd x0x; do
+        SRC="$EXTRACT/x0x-${PLATFORM}/$bin"
+        if [ ! -f "$SRC" ] || [ -L "$SRC" ] || [ ! -x "$SRC" ]; then
+            echo "Error: release archive missing executable $bin" >&2
+            exit 1
+        fi
+        if [ "$OS" = "Darwin" ]; then
+            if [ "$bin" = "x0x" ] && [ "$CODESIGN_X0X_VERIFIED" = true ]; then
+                continue
+            fi
+            verify_macos_codesign "$SRC"
+        fi
+    done
+    if [ "$OS" = "Darwin" ]; then
+        echo "  macOS Developer ID signature verified ($TRUSTED_APPLE_TEAM_ID)"
+    fi
+}
+
 # Prefer an already-installed x0x as the verifier: its key was trusted by an
 # earlier install, so the check does not depend on this download. The probe
 # runs before the archive is unpacked, and the manifest and signature it
@@ -453,14 +502,17 @@ unpack_release() {
 # (valid) or 1 (invalid); a pre-probe installed binary rejects the unknown
 # argument with exit code 2, and first installs have no binary yet, so both
 # fall back to the release's own x0x, unpacked into the fresh subfolder.
-# Limit, stated plainly: on those fallback paths the manifest is checked by
-# the downloaded binary itself, so an attacker controlling the whole origin
-# could self-attest; the pinned GPG signature stays the independent check
-# there. This is the updater's verify path, so --verify-only also executes
+# Limit, stated plainly: on Linux without gpg, those fallback paths check
+# the manifest with the downloaded binary itself, so an attacker controlling
+# the whole origin could self-attest; the pinned GPG signature stays the
+# independent check there, and on macOS codesign checks the Developer ID
+# signature against TRUSTED_APPLE_TEAM_ID before the downloaded binary runs.
+# This is the updater's verify path, so --verify-only also executes
 # the release binary on a fallback.
 MANIFEST="$TMP/release-manifest.json"
 MANIFEST_SIG="$TMP/release-manifest.json.sig"
 VERIFY_BIN=""
+CODESIGN_X0X_VERIFIED=false
 PROBE_RC=0
 if [ -x "$BIN/x0x" ]; then
     "$BIN/x0x" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" >/dev/null 2>&1 || PROBE_RC=$?
@@ -481,6 +533,8 @@ if [ -z "$VERIFY_BIN" ]; then
         echo "Error: release archive missing executable x0x" >&2
         exit 1
     fi
+    verify_macos_codesign "$PROBE"
+    CODESIGN_X0X_VERIFIED=true
     VERIFY_BIN="$PROBE"
     PROBE_RC=0
     "$VERIFY_BIN" --verify-release-manifest "$MANIFEST" "$MANIFEST_SIG" || PROBE_RC=$?
@@ -506,6 +560,10 @@ if [ "$VERIFY_BIN" = "$BIN/x0x" ]; then
     echo "  ML-DSA-65 manifest signature verified (by the installed x0x)"
 else
     echo "  ML-DSA-65 manifest signature verified"
+fi
+
+if [ "$OS" = "Darwin" ]; then
+    verify_archive_binaries
 fi
 
 if [ "$VERIFY_ONLY" = true ]; then
@@ -547,18 +605,10 @@ http_get_auth() {
 
 mkdir -p "$BIN"
 
-# The installed-verifier path skips the earlier unpack; extract now.
-if [ ! -d "$EXTRACT" ]; then
-    unpack_release
+# The installed-verifier path on non-Darwin skips the earlier unpack; extract now.
+if [ "$OS" != "Darwin" ]; then
+    verify_archive_binaries
 fi
-
-for bin in x0xd x0x; do
-    SRC="$EXTRACT/x0x-${PLATFORM}/$bin"
-    if [ ! -f "$SRC" ] || [ -L "$SRC" ] || [ ! -x "$SRC" ]; then
-        echo "Error: release archive missing executable $bin" >&2
-        exit 1
-    fi
-done
 
 NEW_XOXD="$BIN/x0xd.new.$$"
 NEW_XOX="$BIN/x0x.new.$$"

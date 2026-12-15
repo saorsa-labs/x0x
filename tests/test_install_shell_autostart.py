@@ -39,13 +39,13 @@ def write_executable(path: Path, contents: str) -> None:
     path.chmod(0o755)
 
 
-def fake_uname(path: Path) -> None:
+def fake_uname(path: Path, os_name: str = "Linux", arch: str = "x86_64") -> None:
     write_executable(
         path / "uname",
-        """#!/usr/bin/env sh
+        f"""#!/usr/bin/env sh
 case "$1" in
-    -s) echo Linux ;;
-    -m) echo x86_64 ;;
+    -s) echo {os_name} ;;
+    -m) echo {arch} ;;
     *) exit 1 ;;
 esac
 """,
@@ -68,9 +68,11 @@ printf '%s\\n' "$*" >> "$XOX_CALLS"
     )
 
 
-def signed_release_files(archive: Path) -> dict[str, bytes]:
+def signed_release_files(
+    archive: Path, target_triple: str = TARGET_TRIPLE
+) -> dict[str, bytes]:
     """Downloads a fake release serves per URL: the archive, its sidecar
-    checksum, a manifest whose linux-x64-gnu entry carries the archive's
+    checksum, a manifest whose target entry carries the archive's
     real SHA-256 (the signature is inert here; see fake_x0x), and the
     GitHub API reply naming the tag the manifest's version and channel
     match (the installer refuses a manifest that names another release)."""
@@ -83,7 +85,7 @@ def signed_release_files(archive: Path) -> dict[str, bytes]:
             "timestamp": 0,
             "assets": [
                 {
-                    "target": TARGET_TRIPLE,
+                    "target": target_triple,
                     "archive_url": f"http://fixtures/{archive.name}",
                     "archive_sha256": digest,
                     "signature_url": f"http://fixtures/{archive.name}.sig",
@@ -810,6 +812,335 @@ class InstallShellRcFileTests(unittest.TestCase):
             home = Path(tmpdir)
             (home / ".profile").write_text("", encoding="utf-8")
             self.assertEqual(shell_rc_file("Linux", "/bin/bash", home), f"{home}/.bashrc")
+
+
+MACOS_PLATFORM = "macos-arm64"
+MACOS_TARGET_TRIPLE = "aarch64-apple-darwin"
+TRUSTED_APPLE_TEAM_ID = "2CXD4KLQZG"
+
+
+class InstallShellMacosCodesignTests(unittest.TestCase):
+    """#2426: on macOS (Darwin), verify Developer ID code signatures for
+    Saorsa Labs' pinned Team ID before executing or installing binaries,
+    giving fresh macOS installs an anchor that does not require gpg."""
+
+    def _run_macos_install(
+        self,
+        tmp: Path,
+        args: list[str],
+        *,
+        codesign_script: str | None,
+        installed_x0x_script: str | None = None,
+        installed_x0xd_script: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], Path, Path, Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{MACOS_PLATFORM}"
+        home = tmp / "home"
+        install_bin = home / ".local" / "bin"
+        archive = tmp / f"x0x-{MACOS_PLATFORM}.tar.gz"
+        order_log = tmp / "order.log"
+        probe_calls = tmp / "probe-calls.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        install_bin.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin, os_name="Darwin", arch="arm64")
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+
+        if codesign_script is not None:
+            write_executable(fake_bin / "codesign", codesign_script)
+
+        if installed_x0x_script is not None:
+            write_executable(install_bin / "x0x", installed_x0x_script)
+        if installed_x0xd_script is not None:
+            write_executable(install_bin / "x0xd", installed_x0xd_script)
+
+        write_executable(
+            archive_dir / "x0x",
+            f"""#!/usr/bin/env sh
+if [ "$1" = "--verify-release-manifest" ]; then
+    printf '%s\\n' "probe" >> "{probe_calls}"
+    printf '%s\\n' "probe:x0x" >> "{order_log}"
+    exit 0
+fi
+printf '%s\\n' "$*" >> "{tmp / 'x0x-calls.log'}"
+""",
+        )
+        write_executable(
+            archive_dir / "x0xd",
+            "#!/usr/bin/env sh\nexit 0\n",
+        )
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{MACOS_PLATFORM}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{MACOS_PLATFORM}/x0x")
+
+        files_dir = tmp / "files"
+        files_dir.mkdir(parents=True, exist_ok=True)
+        for name, data in signed_release_files(
+            archive, target_triple=MACOS_TARGET_TRIPLE
+        ).items():
+            (files_dir / name).write_bytes(data)
+
+        write_executable(
+            fake_bin / "curl",
+            fake_curl_script(files_dir, archive, "exit 1"),
+        )
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "HOME": str(home),
+                "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                "TMPDIR": str(tmp),
+                "ORDER_LOG": str(order_log),
+            }
+        )
+
+        result = subprocess.run(
+            ["sh", str(INSTALL_SH), *args],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        return result, install_bin, order_log, probe_calls
+
+    def _stub_codesign(
+        self,
+        reject_targets: dict[str, tuple[int, str, str]] | None = None,
+    ) -> str:
+        """Stub macOS `codesign` enforcing --verify --deep --strict with a
+        Developer ID requirement pinning TRUSTED_APPLE_TEAM_ID."""
+        reject_cases = []
+        for target_name, (code, dvv_out, err_msg) in (reject_targets or {}).items():
+            dvv_lines = "\n".join(
+                f'            printf "%s\\n" "{line}" >&2'
+                for line in dvv_out.splitlines()
+            )
+            reject_cases.append(
+                f'    "{target_name}")\n'
+                f'        if [ "$MODE" = "dvv" ]; then\n'
+                f"{dvv_lines}\n"
+                f"        else\n"
+                f'            printf "%s\\n" "{err_msg}" >&2\n'
+                f"        fi\n"
+                f"        exit {code}\n"
+                f"        ;;\n"
+            )
+        reject_block = "".join(reject_cases)
+        return f"""#!/usr/bin/env sh
+MODE=""
+VERIFY_DEEP=false
+VERIFY_STRICT=false
+REQ=""
+TARGET=""
+for arg in "$@"; do
+    case "$arg" in
+        --verify) MODE="verify" ;;
+        --deep) VERIFY_DEEP=true ;;
+        --strict) VERIFY_STRICT=true ;;
+        -R=*) REQ="${{arg#-R=}}" ;;
+        -dvv|-dv|-d) MODE="dvv" ;;
+        -*) ;;
+        *) TARGET="$arg" ;;
+    esac
+done
+BASE="${{TARGET##*/}}"
+if [ "$MODE" = "verify" ]; then
+    [ "$VERIFY_DEEP" = true ] || {{ echo "missing --deep" >&2; exit 2; }}
+    [ "$VERIFY_STRICT" = true ] || {{ echo "missing --strict" >&2; exit 2; }}
+    case "$REQ" in
+        *"anchor apple generic"*"certificate leaf[subject.OU] = \\"{TRUSTED_APPLE_TEAM_ID}\\""*) ;;
+        *) echo "missing Developer ID team requirement: $REQ" >&2; exit 2 ;;
+    esac
+    printf '%s\\n' "codesign:$BASE" >> "$ORDER_LOG"
+fi
+case "$BASE" in
+{reject_block}esac
+if [ "$MODE" = "dvv" ]; then
+    printf '%s\\n' "Authority=Developer ID Application: Saorsa Labs Ltd ({TRUSTED_APPLE_TEAM_ID})" >&2
+    printf '%s\\n' "TeamIdentifier={TRUSTED_APPLE_TEAM_ID}" >&2
+fi
+exit 0
+"""
+
+    def test_macos_valid_developer_id_signature_installs_after_verifying_probe_first(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, install_bin, order_log, probe_calls = self._run_macos_install(
+                Path(tmpdir),
+                ["--no-start"],
+                codesign_script=self._stub_codesign(),
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(
+                f"macOS Developer ID signature verified ({TRUSTED_APPLE_TEAM_ID})",
+                output,
+            )
+            self.assertIn("Installed: x0xd x0x", output)
+            self.assertTrue((install_bin / "x0x").is_file())
+            self.assertTrue((install_bin / "x0xd").is_file())
+            self.assertEqual(probe_calls.read_text(encoding="utf-8").splitlines(), ["probe"])
+            order = order_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("codesign:x0x", order)
+            self.assertIn("codesign:x0xd", order)
+            self.assertLess(
+                order.index("codesign:x0x"),
+                order.index("probe:x0x"),
+                f"codesign must check downloaded x0x before executing it: {order}",
+            )
+
+    def test_macos_rejects_unsigned_or_wrong_team_probe_before_executing_it(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "unsigned",
+                1,
+                "Signature=none",
+                "x0x: code object is not signed at all",
+                "code object is not signed at all",
+            ),
+            (
+                "wrong_team",
+                3,
+                "Authority=Developer ID Application: Other Org (OTHERTEAM1)\nTeamIdentifier=OTHERTEAM1",
+                "test-requirement: code failed to satisfy specified code requirement(s)",
+                "TeamIdentifier=OTHERTEAM1",
+            ),
+            (
+                "adhoc",
+                3,
+                "Signature=adhoc\nTeamIdentifier=not set",
+                "test-requirement: code failed to satisfy specified code requirement(s)",
+                "Signature=adhoc",
+            ),
+        )
+        for name, code, dvv_out, err_msg, detail in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                result, install_bin, _order_log, probe_calls = self._run_macos_install(
+                    Path(tmpdir),
+                    ["--no-start"],
+                    codesign_script=self._stub_codesign(
+                        {"x0x": (code, dvv_out, err_msg)}
+                    ),
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("VERIFICATION FAILED", output)
+                self.assertIn(
+                    f"x0x failed macOS Developer ID verification for team {TRUSTED_APPLE_TEAM_ID}",
+                    output,
+                )
+                self.assertIn(detail, output)
+                self.assertFalse(
+                    probe_calls.exists(),
+                    "downloaded x0x must never execute when codesign fails",
+                )
+                self.assertFalse((install_bin / "x0x").exists())
+                self.assertFalse((install_bin / "x0xd").exists())
+
+    def test_macos_rejects_bad_daemon_signature_without_overwriting_existing_install(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sentinel_x0x = "#!/usr/bin/env sh\nexit 2\n"
+            sentinel_x0xd = "#!/usr/bin/env sh\necho sentinel\n"
+            result, install_bin, _order_log, _probe_calls = self._run_macos_install(
+                Path(tmpdir),
+                ["--no-start"],
+                codesign_script=self._stub_codesign(
+                    {
+                        "x0xd": (
+                            3,
+                            "Signature=adhoc\nTeamIdentifier=not set",
+                            "test-requirement: code failed to satisfy specified code requirement(s)",
+                        )
+                    }
+                ),
+                installed_x0x_script=sentinel_x0x,
+                installed_x0xd_script=sentinel_x0xd,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("VERIFICATION FAILED", output)
+            self.assertIn(
+                f"x0xd failed macOS Developer ID verification for team {TRUSTED_APPLE_TEAM_ID}",
+                output,
+            )
+            self.assertNotIn("Installed:", output)
+            self.assertEqual((install_bin / "x0x").read_text(encoding="utf-8"), sentinel_x0x)
+            self.assertEqual((install_bin / "x0xd").read_text(encoding="utf-8"), sentinel_x0xd)
+
+    def test_macos_verify_only_checks_downloaded_binaries_even_with_installed_x0x(
+        self,
+    ) -> None:
+        installed_verifier = (
+            "#!/usr/bin/env sh\n"
+            'if [ "$1" = "--verify-release-manifest" ]; then exit 0; fi\n'
+            "exit 2\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, install_bin, order_log, probe_calls = self._run_macos_install(
+                Path(tmpdir),
+                ["--verify-only"],
+                codesign_script=self._stub_codesign(),
+                installed_x0x_script=installed_verifier,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn(
+                f"macOS Developer ID signature verified ({TRUSTED_APPLE_TEAM_ID})",
+                output,
+            )
+            self.assertIn("Verify-only:", output)
+            self.assertFalse(probe_calls.exists())
+            self.assertFalse((install_bin / "x0xd").exists())
+            order = order_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("codesign:x0xd", order)
+            self.assertIn("codesign:x0x", order)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, _install_bin, _order_log, _probe_calls = self._run_macos_install(
+                Path(tmpdir),
+                ["--verify-only"],
+                codesign_script=self._stub_codesign(
+                    {
+                        "x0xd": (
+                            1,
+                            "Signature=none",
+                            "x0xd: code object is not signed at all",
+                        )
+                    }
+                ),
+                installed_x0x_script=installed_verifier,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("VERIFICATION FAILED", output)
+            self.assertIn("x0xd failed macOS Developer ID verification", output)
+            self.assertNotIn("Verify-only:", output)
+
+    def test_macos_missing_codesign_fails_closed_before_executing_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            result, install_bin, _order_log, probe_calls = self._run_macos_install(
+                Path(tmpdir),
+                ["--no-start"],
+                codesign_script=None,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("VERIFICATION FAILED", output)
+            self.assertIn("codesign is required on macOS", output)
+            self.assertFalse(probe_calls.exists())
+            self.assertFalse((install_bin / "x0x").exists())
+            self.assertFalse((install_bin / "x0xd").exists())
 
 
 if __name__ == "__main__":
