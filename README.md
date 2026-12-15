@@ -76,10 +76,10 @@ irm https://raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.ps1 |
 
 ### From source (Cargo)
 
-crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.62.1` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
+crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issues/2365)), so `cargo install x0x` gets an old release. Build a release tag instead. Swap `v0.64.0` for the newest tag on the [Releases page](https://github.com/saorsa-labs/x0x/releases):
 
 ```bash
-cargo install --git https://github.com/saorsa-labs/x0x --tag v0.62.1 --locked --bin x0x --bin x0xd x0x
+cargo install --git https://github.com/saorsa-labs/x0x --tag v0.64.0 --locked --bin x0x --bin x0xd x0x
 ```
 
 ### Verify & manage the daemon
@@ -765,7 +765,7 @@ crates.io publishing is paused ([#2365](https://github.com/saorsa-labs/x0x/issue
 
 ```toml
 [dependencies]
-x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.62.1" }
+x0x = { git = "https://github.com/saorsa-labs/x0x", tag = "v0.64.0" }
 ```
 
 ```rust
