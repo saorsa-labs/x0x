@@ -1,0 +1,1011 @@
+// Copyright 2024 Saorsa Labs Ltd.
+//
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//
+// Licensed under either of the MIT license (LICENSE-MIT) or the Apache
+// License, Version 2.0 (LICENSE-APACHE), at your option.
+
+use std::{fmt, sync::Arc};
+
+use super::keep_alive::KeepAlivePolicy;
+use crate::{Duration, INITIAL_MTU, MAX_UDP_PAYLOAD, VarInt, VarIntBoundsExceeded, congestion};
+
+/// Minimum allowed post-handshake UDP payload size for a relayed virtual path
+/// (ADR-020), exempting virtual MASQUE tunnels from the physical `INITIAL_MTU`
+/// (`1200 B`) egress floor after Initial keys are discarded.
+pub const MIN_VIRTUAL_PATH_MTU: u16 = 900;
+
+/// Parameters governing the core QUIC state machine
+///
+/// Default values should be suitable for most internet applications. Applications protocols which
+/// forbid remotely-initiated streams should set `max_concurrent_bidi_streams` and
+/// `max_concurrent_uni_streams` to zero.
+///
+/// In some cases, performance or resource requirements can be improved by tuning these values to
+/// suit a particular application and/or network connection. In particular, data window sizes can be
+/// tuned for a particular expected round trip time, link capacity, and memory availability. Tuning
+/// for higher bandwidths and latencies increases worst-case memory consumption, but does not impair
+/// performance at lower bandwidths and latencies. The default configuration is tuned for a 100Mbps
+/// link with a 100ms round trip time.
+#[derive(Clone)]
+pub struct TransportConfig {
+    pub(crate) max_concurrent_bidi_streams: VarInt,
+    pub(crate) max_concurrent_uni_streams: VarInt,
+    pub(crate) max_idle_timeout: Option<VarInt>,
+    pub(crate) stream_receive_window: VarInt,
+    pub(crate) receive_window: VarInt,
+    pub(crate) send_window: u64,
+    pub(crate) send_fairness: bool,
+
+    pub(crate) packet_threshold: u32,
+    pub(crate) time_threshold: f32,
+    pub(crate) initial_rtt: Duration,
+    pub(crate) initial_mtu: u16,
+    pub(crate) min_mtu: u16,
+    pub(crate) virtual_path_max_udp_payload_size: Option<u16>,
+    pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
+    pub(crate) pad_to_mtu: bool,
+    pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
+
+    pub(crate) persistent_congestion_threshold: u32,
+    pub(crate) keep_alive_interval: Option<Duration>,
+    pub(crate) keep_alive_policy: KeepAlivePolicy,
+    pub(crate) crypto_buffer_size: usize,
+    pub(crate) allow_spin: bool,
+    pub(crate) datagram_receive_buffer_size: Option<usize>,
+    pub(crate) datagram_send_buffer_size: usize,
+    /// Advertise the `DatagramMuxV1` (`0x50C4`) QUIC transport parameter
+    /// (ADR-020), enabling RFC 9297 Context-ID datagram multiplexing from
+    /// datagram #1 when both peers advertise it. Defaults to `true`.
+    pub(crate) datagram_mux_v1: bool,
+    /// Advertise the `InConnectionMigrationV1` (`0x50C6`) QUIC transport
+    /// parameter (ADR-021), authorizing non-disruptive client-initiated
+    /// relay-to-direct in-connection migration when both peers advertise it.
+    /// Defaults to `true`.
+    pub(crate) in_connection_migration_v1: bool,
+    /// Advertise the `PathStandbyRelayV1` (`0x50C7`) QUIC transport parameter
+    /// (ADR-021 Phase 4B), enabling standby relay path retention and
+    /// zero-handshake failover when negotiated alongside `InConnectionMigrationV1`.
+    /// Defaults to `false` (opt-in).
+    pub(crate) path_standby_relay_v1: bool,
+    /// Idle eviction TTL for a validated virtual MASQUE relay path retained in
+    /// standby after migrating to a direct path (ADR-021 Phase 4B / ADR-014).
+    /// `None` disables standby retention.
+    pub(crate) standby_relay_ttl: Option<Duration>,
+    /// Consecutive PTO expirations on an active direct path before failing over
+    /// to an available standby relay path without a new handshake. Clamped to `>= 1`.
+    pub(crate) standby_failover_pto_threshold: u32,
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay path.
+    pub(crate) standby_keepalive_interval: Duration,
+    #[cfg(test)]
+    pub(crate) active_connection_id_limit_override: Option<u32>,
+    #[cfg(test)]
+    pub(crate) deterministic_packet_numbers: bool,
+
+    pub(crate) congestion_controller_factory: Arc<dyn congestion::ControllerFactory + Send + Sync>,
+
+    pub(crate) enable_segmentation_offload: bool,
+
+    /// NAT traversal configuration
+    pub(crate) nat_traversal_config: Option<crate::transport_parameters::NatTraversalConfig>,
+
+    /// Address discovery configuration
+    pub(crate) address_discovery_config:
+        Option<crate::transport_parameters::AddressDiscoveryConfig>,
+
+    /// Post-Quantum Cryptography algorithms configuration
+    pub(crate) pqc_algorithms: Option<crate::transport_parameters::PqcAlgorithms>,
+}
+
+impl TransportConfig {
+    /// Maximum number of incoming bidirectional streams that may be open concurrently
+    ///
+    /// Must be nonzero for the peer to open any bidirectional streams.
+    ///
+    /// Worst-case memory use is directly proportional to `max_concurrent_bidi_streams *
+    /// stream_receive_window`, with an upper bound proportional to `receive_window`.
+    pub fn max_concurrent_bidi_streams(&mut self, value: VarInt) -> &mut Self {
+        self.max_concurrent_bidi_streams = value;
+        self
+    }
+
+    /// Variant of `max_concurrent_bidi_streams` affecting unidirectional streams
+    pub fn max_concurrent_uni_streams(&mut self, value: VarInt) -> &mut Self {
+        self.max_concurrent_uni_streams = value;
+        self
+    }
+
+    /// Maximum duration of inactivity to accept before timing out the connection.
+    ///
+    /// The true idle timeout is the minimum of this and the peer's own max idle timeout. `None`
+    /// represents an infinite timeout. Defaults to 30 seconds.
+    ///
+    /// **WARNING**: If a peer or its network path malfunctions or acts maliciously, an infinite
+    /// idle timeout can result in permanently hung futures!
+    ///
+    /// ```
+    /// # use std::{convert::TryInto, time::Duration};
+    /// # use ant_quic::{TransportConfig, VarInt, VarIntBoundsExceeded};
+    /// # fn main() -> Result<(), VarIntBoundsExceeded> {
+    /// let mut config = TransportConfig::default();
+    ///
+    /// // Set the idle timeout as `VarInt`-encoded milliseconds
+    /// config.max_idle_timeout(Some(VarInt::from_u32(10_000).into()));
+    ///
+    /// // Set the idle timeout as a `Duration`
+    /// config.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn max_idle_timeout(&mut self, value: Option<IdleTimeout>) -> &mut Self {
+        self.max_idle_timeout = value.map(|t| t.0);
+        self
+    }
+
+    /// Maximum number of bytes the peer may transmit without acknowledgement on any one stream
+    /// before becoming blocked.
+    ///
+    /// This should be set to at least the expected connection latency multiplied by the maximum
+    /// desired throughput. Setting this smaller than `receive_window` helps ensure that a single
+    /// stream doesn't monopolize receive buffers, which may otherwise occur if the application
+    /// chooses not to read from a large stream for a time while still requiring data on other
+    /// streams.
+    pub fn stream_receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.stream_receive_window = value;
+        self
+    }
+
+    /// Maximum number of bytes the peer may transmit across all streams of a connection before
+    /// becoming blocked.
+    ///
+    /// This should be set to at least the expected connection latency multiplied by the maximum
+    /// desired throughput. Larger values can be useful to allow maximum throughput within a
+    /// stream while another is blocked.
+    pub fn receive_window(&mut self, value: VarInt) -> &mut Self {
+        self.receive_window = value;
+        self
+    }
+
+    /// Maximum number of bytes to transmit to a peer without acknowledgment
+    ///
+    /// Provides an upper bound on memory when communicating with peers that issue large amounts of
+    /// flow control credit. Endpoints that wish to handle large numbers of connections robustly
+    /// should take care to set this low enough to guarantee memory exhaustion does not occur if
+    /// every connection uses the entire window.
+    pub fn send_window(&mut self, value: u64) -> &mut Self {
+        self.send_window = value;
+        self
+    }
+
+    /// Whether to implement fair queuing for send streams having the same priority.
+    ///
+    /// When enabled, connections schedule data from outgoing streams having the same priority in a
+    /// round-robin fashion. When disabled, streams are scheduled in the order they are written to.
+    ///
+    /// Note that this only affects streams with the same priority. Higher priority streams always
+    /// take precedence over lower priority streams.
+    ///
+    /// Disabling fairness can reduce fragmentation and protocol overhead for workloads that use
+    /// many small streams.
+    pub fn send_fairness(&mut self, value: bool) -> &mut Self {
+        self.send_fairness = value;
+        self
+    }
+
+    /// Maximum reordering in packet number space before FACK style loss detection considers a
+    /// packet lost. Should not be less than 3, per RFC5681.
+    pub fn packet_threshold(&mut self, value: u32) -> &mut Self {
+        self.packet_threshold = value;
+        self
+    }
+
+    /// Maximum reordering in time space before time based loss detection considers a packet lost,
+    /// as a factor of RTT
+    pub fn time_threshold(&mut self, value: f32) -> &mut Self {
+        self.time_threshold = value;
+        self
+    }
+
+    /// The RTT used before an RTT sample is taken
+    pub fn initial_rtt(&mut self, value: Duration) -> &mut Self {
+        self.initial_rtt = value;
+        self
+    }
+
+    /// The initial value to be used as the maximum UDP payload size before running MTU discovery
+    /// (see [`TransportConfig::mtu_discovery_config`]).
+    ///
+    /// Must be at least 1200, which is the default, and known to be safe for typical internet
+    /// applications. Larger values are more efficient, but increase the risk of packet loss due to
+    /// exceeding the network path's IP MTU. If the provided value is higher than what the network
+    /// path actually supports, packet loss will eventually trigger black hole detection and bring
+    /// it down to [`TransportConfig::min_mtu`].
+    pub fn initial_mtu(&mut self, value: u16) -> &mut Self {
+        self.initial_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    pub(crate) fn get_initial_mtu(&self) -> u16 {
+        self.initial_mtu.max(self.min_mtu)
+    }
+
+    /// The maximum UDP payload size guaranteed to be supported by the network.
+    ///
+    /// Must be at least 1200, which is the default, and lower than or equal to
+    /// [`TransportConfig::initial_mtu`].
+    ///
+    /// Real-world MTUs can vary according to ISP, VPN, and properties of intermediate network links
+    /// outside of either endpoint's control. Extreme care should be used when raising this value
+    /// outside of private networks where these factors are fully controlled. If the provided value
+    /// is higher than what the network path actually supports, the result will be unpredictable and
+    /// catastrophic packet loss, without a possibility of repair. Prefer
+    /// [`TransportConfig::initial_mtu`] together with
+    /// [`TransportConfig::mtu_discovery_config`] to set a maximum UDP payload size that robustly
+    /// adapts to the network.
+    pub fn min_mtu(&mut self, value: u16) -> &mut Self {
+        self.min_mtu = value.max(INITIAL_MTU);
+        self
+    }
+
+    /// Clamp post-handshake (1-RTT) UDP payload size for a virtual path such as
+    /// a hybrid MASQUE relay tunnel (ADR-020).
+    ///
+    /// Physical paths always keep the RFC 9000 §14 `INITIAL_MTU` (`1200 B`) floor
+    /// enforced by [`TransportConfig::initial_mtu`] and [`TransportConfig::min_mtu`].
+    /// Virtual paths running over an outer QUIC `DATAGRAM` tunnel (e.g., 1,280 B
+    /// IPv6, WireGuard, or Cloudflare WARP) may have a post-handshake outer
+    /// datagram budget below `1200 B` (down to [`MIN_VIRTUAL_PATH_MTU`] = `900 B`).
+    ///
+    /// When set to `Some(limit)`:
+    /// - Initial datagrams (`SpaceId::Initial`) still expand to `1200 B`
+    ///   (RFC 9000 §14.1) and travel on the MASQUE stream lane.
+    /// - Post-handshake 1-RTT datagrams (`SpaceId::Data`) are clamped to
+    ///   `limit.clamp(MIN_VIRTUAL_PATH_MTU, MAX_UDP_PAYLOAD)`.
+    /// - DPLPMTUD upper bound is locked to that clamp (never probing above the
+    ///   outer datagram budget).
+    pub fn virtual_path_max_udp_payload_size(&mut self, value: Option<u16>) -> &mut Self {
+        self.virtual_path_max_udp_payload_size =
+            value.map(|v| v.clamp(MIN_VIRTUAL_PATH_MTU, MAX_UDP_PAYLOAD));
+        self
+    }
+
+    /// Effective minimum UDP payload size for this transport, honoring any
+    /// virtual-path sub-1200 floor exemption (ADR-020).
+    pub(crate) fn effective_min_mtu(&self) -> u16 {
+        match self.virtual_path_max_udp_payload_size {
+            Some(vp) => self.min_mtu.min(vp),
+            None => self.min_mtu,
+        }
+    }
+
+    /// Effective initial post-handshake UDP payload size for this transport,
+    /// honoring any virtual-path clamp (ADR-020).
+    pub(crate) fn effective_initial_mtu(&self) -> u16 {
+        let base = self.get_initial_mtu();
+        match self.virtual_path_max_udp_payload_size {
+            Some(vp) => base.min(vp),
+            None => base,
+        }
+    }
+
+    /// Configured virtual-path post-handshake MTU clamp, if any.
+    #[must_use]
+    pub fn get_virtual_path_max_udp_payload_size(&self) -> Option<u16> {
+        self.virtual_path_max_udp_payload_size
+    }
+
+    /// Specifies the MTU discovery config (see [`MtuDiscoveryConfig`] for details).
+    ///
+    /// Enabled by default.
+    pub fn mtu_discovery_config(&mut self, value: Option<MtuDiscoveryConfig>) -> &mut Self {
+        self.mtu_discovery_config = value;
+        self
+    }
+
+    /// Pad UDP datagrams carrying application data to current maximum UDP payload size
+    ///
+    /// Disabled by default. UDP datagrams containing loss probes are exempt from padding.
+    ///
+    /// Enabling this helps mitigate traffic analysis by network observers, but it increases
+    /// bandwidth usage. Without this mitigation precise plain text size of application datagrams as
+    /// well as the total size of stream write bursts can be inferred by observers under certain
+    /// conditions. This analysis requires either an uncongested connection or application datagrams
+    /// too large to be coalesced.
+    pub fn pad_to_mtu(&mut self, value: bool) -> &mut Self {
+        self.pad_to_mtu = value;
+        self
+    }
+
+    /// Specifies the ACK frequency config (see [`AckFrequencyConfig`] for details)
+    ///
+    /// The provided configuration will be ignored if the peer does not support the acknowledgement
+    /// frequency QUIC extension.
+    ///
+    /// Defaults to `None`, which disables controlling the peer's acknowledgement frequency. Even
+    /// if set to `None`, the local side still supports the acknowledgement frequency QUIC
+    /// extension and may use it in other ways.
+    pub fn ack_frequency_config(&mut self, value: Option<AckFrequencyConfig>) -> &mut Self {
+        self.ack_frequency_config = value;
+        self
+    }
+
+    /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
+    pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
+        self.persistent_congestion_threshold = value;
+        self
+    }
+
+    /// Period of inactivity before sending a keep-alive packet
+    ///
+    /// Keep-alive packets prevent an inactive but otherwise healthy connection from timing out.
+    ///
+    /// `None` to disable, which is the default. Only one side of any given connection needs keep-alive
+    /// enabled for the connection to be preserved. Must be set lower than the idle_timeout of both
+    /// peers to be effective.
+    pub fn keep_alive_interval(&mut self, value: Option<Duration>) -> &mut Self {
+        self.keep_alive_interval = value;
+        self
+    }
+
+    /// How each connection picks its keep-alive interval
+    ///
+    /// [`KeepAlivePolicy::Fixed`] (the default) uses
+    /// [`keep_alive_interval()`](Self::keep_alive_interval) on every path.
+    /// [`KeepAlivePolicy::PathAdaptive`] picks a per-path interval from what the
+    /// connection observes (see [`crate::config::classify_keep_alive_path`]),
+    /// capped at 3/4 of the negotiated idle timeout. Keep-alives stay disabled
+    /// while `keep_alive_interval` is `None`.
+    pub fn keep_alive_policy(&mut self, value: KeepAlivePolicy) -> &mut Self {
+        self.keep_alive_policy = value;
+        self
+    }
+
+    /// Maximum quantity of out-of-order crypto layer data to buffer
+    pub fn crypto_buffer_size(&mut self, value: usize) -> &mut Self {
+        self.crypto_buffer_size = value;
+        self
+    }
+
+    /// Whether the implementation is permitted to set the spin bit on this connection
+    ///
+    /// This allows passive observers to easily judge the round trip time of a connection, which can
+    /// be useful for network administration but sacrifices a small amount of privacy.
+    pub fn allow_spin(&mut self, value: bool) -> &mut Self {
+        self.allow_spin = value;
+        self
+    }
+
+    /// Maximum number of incoming application datagram bytes to buffer, or None to disable
+    /// incoming datagrams
+    ///
+    /// The peer is forbidden to send single datagrams larger than this size. If the aggregate size
+    /// of all datagrams that have been received from the peer but not consumed by the application
+    /// exceeds this value, old datagrams are dropped until it is no longer exceeded.
+    pub fn datagram_receive_buffer_size(&mut self, value: Option<usize>) -> &mut Self {
+        self.datagram_receive_buffer_size = value;
+        self
+    }
+
+    /// Maximum number of outgoing application datagram bytes to buffer
+    ///
+    /// While datagrams are sent ASAP, it is possible for an application to generate data faster
+    /// than the link, or even the underlying hardware, can transmit them. This limits the amount of
+    /// memory that may be consumed in that case. When the send buffer is full and a new datagram is
+    /// sent, older datagrams are dropped until sufficient space is available.
+    pub fn datagram_send_buffer_size(&mut self, value: usize) -> &mut Self {
+        self.datagram_send_buffer_size = value;
+        self
+    }
+
+    /// Whether to advertise the `DatagramMuxV1` (`0x50C4`) QUIC transport
+    /// parameter (ADR-020), enabling RFC 9297 Context-ID datagram multiplexing
+    /// from datagram #1 when both peers advertise it.
+    ///
+    /// Defaults to `true`. Disabling this simulates or forces legacy `0.29.0`
+    /// unprefixed datagram framing on the connection.
+    pub fn datagram_mux_v1(&mut self, value: bool) -> &mut Self {
+        self.datagram_mux_v1 = value;
+        self
+    }
+
+    /// Whether to advertise the `InConnectionMigrationV1` (`0x50C6`) QUIC
+    /// transport parameter (ADR-021), authorizing non-disruptive client-initiated
+    /// relay-to-direct in-connection migration when both peers advertise it.
+    ///
+    /// Defaults to `true`. Disabling this simulates or forces `<= 0.30.x`
+    /// new-handshake migration fallback on the connection.
+    pub fn in_connection_migration_v1(&mut self, value: bool) -> &mut Self {
+        self.in_connection_migration_v1 = value;
+        self
+    }
+
+    /// Whether to advertise `PathStandbyRelayV1` (`0x50C7`, ADR-021 Phase 4B).
+    ///
+    /// Defaults to `false`. Enabling a non-zero [`Self::standby_relay_ttl`]
+    /// also advertises this parameter automatically.
+    pub fn path_standby_relay_v1(&mut self, value: bool) -> &mut Self {
+        self.path_standby_relay_v1 = value;
+        self
+    }
+
+    /// Configure the idle eviction TTL for a validated virtual relay path kept
+    /// in standby after relay-to-direct migration (ADR-021 Phase 4B / ADR-014).
+    ///
+    /// Passing `Some(ttl)` with `ttl > Duration::ZERO` enables standby retention
+    /// and advertises `PathStandbyRelayV1 (0x50C7)`. Passing `None` or
+    /// `Some(Duration::ZERO)` disables standby retention.
+    pub fn standby_relay_ttl(&mut self, ttl: Option<Duration>) -> &mut Self {
+        match ttl {
+            Some(d) if !d.is_zero() => {
+                self.standby_relay_ttl = Some(d);
+                self.path_standby_relay_v1 = true;
+            }
+            _ => {
+                self.standby_relay_ttl = None;
+            }
+        }
+        self
+    }
+
+    /// Consecutive PTO expirations on an active direct path before failing over
+    /// to an active standby relay path (default `3`, minimum `1`).
+    pub fn standby_failover_pto_threshold(&mut self, threshold: u32) -> &mut Self {
+        self.standby_failover_pto_threshold = threshold.max(1);
+        self
+    }
+
+    /// Interval between `PATH_CHALLENGE` keepalives on an idle standby relay
+    /// path (default `25 s`, minimum `1 s`).
+    pub fn standby_keepalive_interval(&mut self, interval: Duration) -> &mut Self {
+        self.standby_keepalive_interval = interval.max(Duration::from_secs(1));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_connection_id_limit_override(&mut self, value: u32) -> &mut Self {
+        self.active_connection_id_limit_override = Some(value);
+        self
+    }
+
+    /// Whether to force every packet number to be used
+    ///
+    /// By default, packet numbers are occasionally skipped to ensure peers aren't ACKing packets
+    /// before they see them.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn deterministic_packet_numbers(&mut self, enabled: bool) -> &mut Self {
+        self.deterministic_packet_numbers = enabled;
+        self
+    }
+
+    /// How to construct new `congestion::Controller`s
+    ///
+    /// Typically the refcounted configuration of a `congestion::Controller`,
+    /// e.g. a `congestion::NewRenoConfig`.
+    ///
+    /// # Example
+    /// ```
+    /// # use std::sync::Arc;
+    /// use ant_quic::config::TransportConfig;
+    ///
+    /// let mut config = TransportConfig::default();
+    /// // The default uses CubicConfig, but custom implementations can be provided
+    /// // by implementing the congestion::ControllerFactory trait
+    /// ```
+    pub fn congestion_controller_factory(
+        &mut self,
+        factory: Arc<dyn congestion::ControllerFactory + Send + Sync + 'static>,
+    ) -> &mut Self {
+        self.congestion_controller_factory = factory;
+        self
+    }
+
+    /// Whether to use "Generic Segmentation Offload" to accelerate transmits, when supported by the
+    /// environment
+    ///
+    /// Defaults to `true`.
+    ///
+    /// GSO dramatically reduces CPU consumption when sending large numbers of packets with the same
+    /// headers, such as when transmitting bulk data on a connection. However, it is not supported
+    /// by all network interface drivers or packet inspection tools. `quinn-udp` will attempt to
+    /// disable GSO automatically when unavailable, but this can lead to spurious packet loss at
+    /// startup, temporarily degrading performance.
+    pub fn enable_segmentation_offload(&mut self, enabled: bool) -> &mut Self {
+        self.enable_segmentation_offload = enabled;
+        self
+    }
+
+    /// Configure NAT traversal capabilities for this connection
+    ///
+    /// When enabled, this connection will support QUIC NAT traversal extensions including:
+    /// - Address candidate advertisement and validation
+    /// - Coordinated hole punching through bootstrap nodes
+    /// - Multi-path connectivity testing
+    /// - Automatic path migration for NAT rebinding
+    ///
+    /// This is required for P2P connections through NATs in Autonomi networks.
+    /// Pass `None` to disable NAT traversal or use the high-level NAT traversal API
+    /// to create appropriate configurations.
+    pub fn nat_traversal_config(
+        &mut self,
+        config: Option<crate::transport_parameters::NatTraversalConfig>,
+    ) -> &mut Self {
+        self.nat_traversal_config = config;
+        self
+    }
+
+    /// Enable NAT traversal with default client configuration
+    ///
+    /// This is a convenience method that enables NAT traversal with sensible defaults
+    /// for a client endpoint. Use `nat_traversal_config()` for more control.
+    pub fn enable_nat_traversal(&mut self, enabled: bool) -> &mut Self {
+        // v0.13.0+: NAT traversal is mandatory in symmetric P2P.
+        // The `enabled` flag is ignored and kept only for legacy configs.
+        let _ = enabled;
+        use crate::transport_parameters::NatTraversalConfig;
+        self.nat_traversal_config = Some(NatTraversalConfig::ClientSupport);
+        self
+    }
+
+    /// Set the address discovery configuration
+    ///
+    /// This enables the QUIC Address Discovery extension (draft-ietf-quic-address-discovery-00)
+    /// which allows endpoints to share observed addresses with each other.
+    pub fn address_discovery_config(
+        &mut self,
+        config: Option<crate::transport_parameters::AddressDiscoveryConfig>,
+    ) -> &mut Self {
+        self.address_discovery_config = config;
+        self
+    }
+
+    /// Enable address discovery with default configuration
+    ///
+    /// This is a convenience method that enables address discovery with sensible defaults.
+    /// Use `address_discovery_config()` for more control.
+    pub fn enable_address_discovery(&mut self, enabled: bool) -> &mut Self {
+        // v0.13.0+: Address discovery is mandatory in symmetric P2P.
+        // The `enabled` flag is ignored and kept only for legacy configs.
+        let _ = enabled;
+        use crate::transport_parameters::AddressDiscoveryConfig;
+        self.address_discovery_config = Some(AddressDiscoveryConfig::SendAndReceive);
+        self
+    }
+
+    /// Set the Post-Quantum Cryptography algorithms configuration
+    ///
+    /// This advertises which PQC algorithms are supported by this endpoint.
+    /// When both endpoints support PQC, they can negotiate the use of quantum-resistant algorithms.
+    pub fn pqc_algorithms(
+        &mut self,
+        algorithms: Option<crate::transport_parameters::PqcAlgorithms>,
+    ) -> &mut Self {
+        self.pqc_algorithms = algorithms;
+        self
+    }
+
+    /// Enable Post-Quantum Cryptography with default algorithms
+    ///
+    /// This is a convenience method that enables all standard PQC algorithms.
+    /// Use `pqc_algorithms()` for more control over which algorithms to support.
+    pub fn enable_pqc(&mut self, enabled: bool) -> &mut Self {
+        // v0.13.0+: PQC is mandatory. The `enabled` flag is ignored and kept
+        // only for legacy configs.
+        let _ = enabled;
+        use crate::transport_parameters::PqcAlgorithms;
+        self.pqc_algorithms = Some(PqcAlgorithms {
+            ml_kem_768: true,
+            ml_dsa_65: true,
+        });
+        self
+    }
+
+    /// Get the address discovery configuration (read-only)
+    pub fn get_address_discovery_config(
+        &self,
+    ) -> Option<&crate::transport_parameters::AddressDiscoveryConfig> {
+        self.address_discovery_config.as_ref()
+    }
+
+    /// Get the PQC algorithms configuration (read-only)
+    pub fn get_pqc_algorithms(&self) -> Option<&crate::transport_parameters::PqcAlgorithms> {
+        self.pqc_algorithms.as_ref()
+    }
+
+    /// Get the NAT traversal configuration (read-only)
+    pub fn get_nat_traversal_config(
+        &self,
+    ) -> Option<&crate::transport_parameters::NatTraversalConfig> {
+        self.nat_traversal_config.as_ref()
+    }
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        const EXPECTED_RTT: u32 = 100; // ms
+        const MAX_STREAM_BANDWIDTH: u32 = 12500 * 1000; // bytes/s
+        // Window size needed to avoid pipeline
+        // stalls
+        const STREAM_RWND: u32 = MAX_STREAM_BANDWIDTH / 1000 * EXPECTED_RTT;
+
+        Self {
+            max_concurrent_bidi_streams: 100u32.into(),
+            max_concurrent_uni_streams: 100u32.into(),
+            // 30 second default recommended by RFC 9308 § 3.2
+            max_idle_timeout: Some(VarInt(30_000)),
+            stream_receive_window: STREAM_RWND.into(),
+            receive_window: VarInt::MAX,
+            send_window: (8 * STREAM_RWND).into(),
+            send_fairness: true,
+
+            packet_threshold: 3,
+            time_threshold: 9.0 / 8.0,
+            initial_rtt: Duration::from_millis(333), // per spec, intentionally distinct from EXPECTED_RTT
+            initial_mtu: INITIAL_MTU,
+            min_mtu: INITIAL_MTU,
+            virtual_path_max_udp_payload_size: None,
+            mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
+            pad_to_mtu: false,
+            ack_frequency_config: None,
+
+            persistent_congestion_threshold: 3,
+            // Send QUIC PING frames to prevent idle timeout from closing
+            // connections during gaps in application traffic (e.g., EVM payment
+            // processing between quote and chunk storage phases). Must be less
+            // than max_idle_timeout (30s).
+            keep_alive_interval: Some(Duration::from_secs(15)),
+            keep_alive_policy: KeepAlivePolicy::Fixed,
+            crypto_buffer_size: 16 * 1024,
+            allow_spin: true,
+            datagram_receive_buffer_size: Some(STREAM_RWND as usize),
+            datagram_send_buffer_size: 1024 * 1024,
+            datagram_mux_v1: true,
+            in_connection_migration_v1: true,
+            path_standby_relay_v1: false,
+            standby_relay_ttl: None,
+            standby_failover_pto_threshold: 3,
+            standby_keepalive_interval: Duration::from_secs(25),
+            #[cfg(test)]
+            active_connection_id_limit_override: None,
+            #[cfg(test)]
+            deterministic_packet_numbers: false,
+
+            congestion_controller_factory: Arc::new(congestion::CubicConfig::default()),
+
+            enable_segmentation_offload: true,
+            nat_traversal_config: None,
+            address_discovery_config: None,
+            // v0.2: Pure PQC - ML-KEM-768 for key exchange, ML-DSA-65 at binding layer
+            pqc_algorithms: Some(crate::transport_parameters::PqcAlgorithms {
+                ml_kem_768: true,
+                ml_dsa_65: false,
+            }),
+        }
+    }
+}
+
+impl fmt::Debug for TransportConfig {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            max_concurrent_bidi_streams,
+            max_concurrent_uni_streams,
+            max_idle_timeout,
+            stream_receive_window,
+            receive_window,
+            send_window,
+            send_fairness,
+            packet_threshold,
+            time_threshold,
+            initial_rtt,
+            initial_mtu,
+            min_mtu,
+            virtual_path_max_udp_payload_size,
+            mtu_discovery_config,
+            pad_to_mtu,
+            ack_frequency_config,
+            persistent_congestion_threshold,
+            keep_alive_interval,
+            keep_alive_policy,
+            crypto_buffer_size,
+            allow_spin,
+            datagram_receive_buffer_size,
+            datagram_send_buffer_size,
+            datagram_mux_v1,
+            in_connection_migration_v1,
+            path_standby_relay_v1,
+            standby_relay_ttl,
+            standby_failover_pto_threshold,
+            standby_keepalive_interval,
+            #[cfg(test)]
+                active_connection_id_limit_override: _,
+            #[cfg(test)]
+                deterministic_packet_numbers: _,
+            congestion_controller_factory: _,
+            enable_segmentation_offload,
+            nat_traversal_config,
+            address_discovery_config,
+            pqc_algorithms,
+        } = self;
+        fmt.debug_struct("TransportConfig")
+            .field("max_concurrent_bidi_streams", max_concurrent_bidi_streams)
+            .field("max_concurrent_uni_streams", max_concurrent_uni_streams)
+            .field("max_idle_timeout", max_idle_timeout)
+            .field("stream_receive_window", stream_receive_window)
+            .field("receive_window", receive_window)
+            .field("send_window", send_window)
+            .field("send_fairness", send_fairness)
+            .field("packet_threshold", packet_threshold)
+            .field("time_threshold", time_threshold)
+            .field("initial_rtt", initial_rtt)
+            .field("initial_mtu", initial_mtu)
+            .field("min_mtu", min_mtu)
+            .field(
+                "virtual_path_max_udp_payload_size",
+                virtual_path_max_udp_payload_size,
+            )
+            .field("mtu_discovery_config", mtu_discovery_config)
+            .field("pad_to_mtu", pad_to_mtu)
+            .field("ack_frequency_config", ack_frequency_config)
+            .field(
+                "persistent_congestion_threshold",
+                persistent_congestion_threshold,
+            )
+            .field("keep_alive_interval", keep_alive_interval)
+            .field("keep_alive_policy", keep_alive_policy)
+            .field("crypto_buffer_size", crypto_buffer_size)
+            .field("allow_spin", allow_spin)
+            .field("datagram_receive_buffer_size", datagram_receive_buffer_size)
+            .field("datagram_send_buffer_size", datagram_send_buffer_size)
+            .field("datagram_mux_v1", datagram_mux_v1)
+            .field("in_connection_migration_v1", in_connection_migration_v1)
+            .field("path_standby_relay_v1", path_standby_relay_v1)
+            .field("standby_relay_ttl", standby_relay_ttl)
+            .field(
+                "standby_failover_pto_threshold",
+                standby_failover_pto_threshold,
+            )
+            .field("standby_keepalive_interval", standby_keepalive_interval)
+            // congestion_controller_factory not debug
+            .field("enable_segmentation_offload", enable_segmentation_offload)
+            .field("nat_traversal_config", nat_traversal_config)
+            .field("address_discovery_config", address_discovery_config)
+            .field("pqc_algorithms", pqc_algorithms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Parameters for controlling the peer's acknowledgement frequency
+///
+/// The parameters provided in this config will be sent to the peer at the beginning of the
+/// connection, so it can take them into account when sending acknowledgements (see each parameter's
+/// description for details on how it influences acknowledgement frequency).
+///
+/// Quinn's implementation follows the fourth draft of the
+/// [QUIC Acknowledgement Frequency extension](https://datatracker.ietf.org/doc/html/draft-ietf-quic-ack-frequency-04).
+/// The defaults produce behavior slightly different than the behavior without this extension,
+/// because they change the way reordered packets are handled (see
+/// [`AckFrequencyConfig::reordering_threshold`] for details).
+#[derive(Clone, Debug)]
+pub struct AckFrequencyConfig {
+    pub(crate) ack_eliciting_threshold: VarInt,
+    pub(crate) max_ack_delay: Option<Duration>,
+    pub(crate) reordering_threshold: VarInt,
+}
+
+impl AckFrequencyConfig {
+    /// The ack-eliciting threshold we will request the peer to use
+    ///
+    /// This threshold represents the number of ack-eliciting packets an endpoint may receive
+    /// without immediately sending an ACK.
+    ///
+    /// The remote peer should send at least one ACK frame when more than this number of
+    /// ack-eliciting packets have been received. A value of 0 results in a receiver immediately
+    /// acknowledging every ack-eliciting packet.
+    ///
+    /// Defaults to 1, which sends ACK frames for every other ack-eliciting packet.
+    pub fn ack_eliciting_threshold(&mut self, value: VarInt) -> &mut Self {
+        self.ack_eliciting_threshold = value;
+        self
+    }
+
+    /// The `max_ack_delay` we will request the peer to use
+    ///
+    /// This parameter represents the maximum amount of time that an endpoint waits before sending
+    /// an ACK when the ack-eliciting threshold hasn't been reached.
+    ///
+    /// The effective `max_ack_delay` will be clamped to be at least the peer's `min_ack_delay`
+    /// transport parameter, and at most the greater of the current path RTT or 25ms.
+    ///
+    /// Defaults to `None`, in which case the peer's original `max_ack_delay` will be used, as
+    /// obtained from its transport parameters.
+    pub fn max_ack_delay(&mut self, value: Option<Duration>) -> &mut Self {
+        self.max_ack_delay = value;
+        self
+    }
+
+    /// The reordering threshold we will request the peer to use
+    ///
+    /// This threshold represents the amount of out-of-order packets that will trigger an endpoint
+    /// to send an ACK, without waiting for `ack_eliciting_threshold` to be exceeded or for
+    /// `max_ack_delay` to be elapsed.
+    ///
+    /// A value of 0 indicates out-of-order packets do not elicit an immediate ACK. A value of 1
+    /// immediately acknowledges any packets that are received out of order (this is also the
+    /// behavior when the extension is disabled).
+    ///
+    /// It is recommended to set this value to [`TransportConfig::packet_threshold`] minus one.
+    /// Since the default value for [`TransportConfig::packet_threshold`] is 3, this value defaults
+    /// to 2.
+    pub fn reordering_threshold(&mut self, value: VarInt) -> &mut Self {
+        self.reordering_threshold = value;
+        self
+    }
+}
+
+impl Default for AckFrequencyConfig {
+    fn default() -> Self {
+        Self {
+            ack_eliciting_threshold: VarInt(1),
+            max_ack_delay: None,
+            reordering_threshold: VarInt(2),
+        }
+    }
+}
+
+/// Parameters governing MTU discovery.
+///
+/// # The why of MTU discovery
+///
+/// By design, QUIC ensures during the handshake that the network path between the client and the
+/// server is able to transmit unfragmented UDP packets with a body of 1200 bytes. In other words,
+/// once the connection is established, we know that the network path's maximum transmission unit
+/// (MTU) is of at least 1200 bytes (plus IP and UDP headers). Because of this, a QUIC endpoint can
+/// split outgoing data in packets of 1200 bytes, with confidence that the network will be able to
+/// deliver them (if the endpoint were to send bigger packets, they could prove too big and end up
+/// being dropped).
+///
+/// There is, however, a significant overhead associated to sending a packet. If the same
+/// information can be sent in fewer packets, that results in higher throughput. The amount of
+/// packets that need to be sent is inversely proportional to the MTU: the higher the MTU, the
+/// bigger the packets that can be sent, and the fewer packets that are needed to transmit a given
+/// amount of bytes.
+///
+/// Most networks have an MTU higher than 1200. Through MTU discovery, endpoints can detect the
+/// path's MTU and, if it turns out to be higher, start sending bigger packets.
+///
+/// # MTU discovery internals
+///
+/// Quinn implements MTU discovery through DPLPMTUD (Datagram Packetization Layer Path MTU
+/// Discovery), described in [section 14.3 of RFC
+/// 9000](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.3). This method consists of sending
+/// QUIC packets padded to a particular size (called PMTU probes), and waiting to see if the remote
+/// peer responds with an ACK. If an ACK is received, that means the probe arrived at the remote
+/// peer, which in turn means that the network path's MTU is of at least the packet's size. If the
+/// probe is lost, it is sent another 2 times before concluding that the MTU is lower than the
+/// packet's size.
+///
+/// MTU discovery runs on a schedule (e.g. every 600 seconds) specified through
+/// [`MtuDiscoveryConfig::interval`]. The first run happens right after the handshake, and
+/// subsequent discoveries are scheduled to run when the interval has elapsed, starting from the
+/// last time when MTU discovery completed.
+///
+/// Since the search space for MTUs is quite big (the smallest possible MTU is 1200, and the highest
+/// is 65527), Quinn performs a binary search to keep the number of probes as low as possible. The
+/// lower bound of the search is equal to [`TransportConfig::initial_mtu`] in the
+/// initial MTU discovery run, and is equal to the currently discovered MTU in subsequent runs. The
+/// upper bound is determined by the minimum of [`MtuDiscoveryConfig::upper_bound`] and the
+/// `max_udp_payload_size` transport parameter received from the peer during the handshake.
+///
+/// # Black hole detection
+///
+/// If, at some point, the network path no longer accepts packets of the detected size, packet loss
+/// will eventually trigger black hole detection and reset the detected MTU to 1200. In that case,
+/// MTU discovery will be triggered after [`MtuDiscoveryConfig::black_hole_cooldown`] (ignoring the
+/// timer that was set based on [`MtuDiscoveryConfig::interval`]).
+///
+/// # Interaction between peers
+///
+/// There is no guarantee that the MTU on the path between A and B is the same as the MTU of the
+/// path between B and A. Therefore, each peer in the connection needs to run MTU discovery
+/// independently in order to discover the path's MTU.
+#[derive(Clone, Debug)]
+pub struct MtuDiscoveryConfig {
+    pub(crate) interval: Duration,
+    pub(crate) upper_bound: u16,
+    pub(crate) minimum_change: u16,
+    pub(crate) black_hole_cooldown: Duration,
+}
+
+impl MtuDiscoveryConfig {
+    /// Specifies the time to wait after completing MTU discovery before starting a new MTU
+    /// discovery run.
+    ///
+    /// Defaults to 600 seconds, as recommended by [RFC
+    /// 8899](https://www.rfc-editor.org/rfc/rfc8899).
+    pub fn interval(&mut self, value: Duration) -> &mut Self {
+        self.interval = value;
+        self
+    }
+
+    /// Specifies the upper bound to the max UDP payload size that MTU discovery will search for.
+    ///
+    /// Defaults to 1452, to stay within Ethernet's MTU when using IPv4 and IPv6. The highest
+    /// allowed value is 65527, which corresponds to the maximum permitted UDP payload on IPv6.
+    ///
+    /// It is safe to use an arbitrarily high upper bound, regardless of the network path's MTU. The
+    /// only drawback is that MTU discovery might take more time to finish.
+    pub fn upper_bound(&mut self, value: u16) -> &mut Self {
+        self.upper_bound = value.min(MAX_UDP_PAYLOAD);
+        self
+    }
+
+    /// Specifies the amount of time that MTU discovery should wait after a black hole was detected
+    /// before running again. Defaults to one minute.
+    ///
+    /// Black hole detection can be spuriously triggered in case of congestion, so it makes sense to
+    /// try MTU discovery again after a short period of time.
+    pub fn black_hole_cooldown(&mut self, value: Duration) -> &mut Self {
+        self.black_hole_cooldown = value;
+        self
+    }
+
+    /// Specifies the minimum MTU change to stop the MTU discovery phase.
+    /// Defaults to 20.
+    pub fn minimum_change(&mut self, value: u16) -> &mut Self {
+        self.minimum_change = value;
+        self
+    }
+}
+
+impl Default for MtuDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(600),
+            upper_bound: 1452,
+            black_hole_cooldown: Duration::from_secs(60),
+            minimum_change: 20,
+        }
+    }
+}
+
+/// Maximum duration of inactivity to accept before timing out the connection
+///
+/// This wraps an underlying [`VarInt`], representing the duration in milliseconds. Values can be
+/// constructed by converting directly from `VarInt`, or using `TryFrom<Duration>`.
+///
+/// ```
+/// # use std::{convert::TryFrom, time::Duration};
+/// use ant_quic::config::IdleTimeout;
+/// use ant_quic::{VarIntBoundsExceeded, VarInt};
+/// # fn main() -> Result<(), VarIntBoundsExceeded> {
+/// // A `VarInt`-encoded value in milliseconds
+/// let timeout = IdleTimeout::from(VarInt::from_u32(10_000));
+///
+/// // Try to convert a `Duration` into a `VarInt`-encoded timeout
+/// let timeout = IdleTimeout::try_from(Duration::from_secs(10))?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Default, Copy, Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct IdleTimeout(VarInt);
+
+impl From<VarInt> for IdleTimeout {
+    fn from(inner: VarInt) -> Self {
+        Self(inner)
+    }
+}
+
+impl std::convert::TryFrom<Duration> for IdleTimeout {
+    type Error = VarIntBoundsExceeded;
+
+    fn try_from(timeout: Duration) -> Result<Self, Self::Error> {
+        let inner = VarInt::try_from(timeout.as_millis())?;
+        Ok(Self(inner))
+    }
+}
+
+impl fmt::Debug for IdleTimeout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}

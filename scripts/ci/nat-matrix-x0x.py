@@ -487,7 +487,7 @@ class X0xdHandle:
         env["XDG_CONFIG_HOME"] = str(self.work_dir / "xdg-config")
         env["RUST_LOG"] = env.get(
             "X0X_NAT_MATRIX_LOG",
-            "info,ant_quic::masque=debug,ant_quic::p2p_endpoint::relay_punch=debug,ant_quic::relay_punch=debug,x0x::relay=debug",
+            "info,ant_quic::masque=debug,ant_quic::x2diag=debug,ant_quic::p2p_endpoint::relay_punch=debug,ant_quic::relay_punch=debug,x0x::relay=debug",
         )
         prefix = ["sudo", "-n", "-E"] if os.geteuid() != 0 else []
         cmd = prefix + [

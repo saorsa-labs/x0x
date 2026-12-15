@@ -190,8 +190,6 @@ dependencies = [
 [[package]]
 name = "ant-quic"
 version = "0.37.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a2bf8b85545a46156013cd8db238b2ad135685d506d6a2079a4df71c5ea75ea"
 dependencies = [
  "anyhow",
  "async-trait",
