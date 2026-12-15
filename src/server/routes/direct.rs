@@ -1549,6 +1549,196 @@ async fn restore_claimed_request(
     }
 }
 
+struct AcceptClaimedOutcome {
+    accepted_ids: Vec<String>,
+    failed_entries: Vec<serde_json::Value>,
+    had_storage_failure: bool,
+    had_revoked_failure: bool,
+    promoted_sender: bool,
+}
+
+async fn accept_claimed_requests(
+    state: &Arc<AppState>,
+    entries: Vec<x0x::dm_requests::DmRequestEntry>,
+    promote_sender: Option<x0x::identity::AgentId>,
+) -> AcceptClaimedOutcome {
+    let mut accepted_ids = Vec::with_capacity(entries.len());
+    let mut failed_entries: Vec<serde_json::Value> = Vec::new();
+    let mut had_storage_failure = false;
+    let mut had_revoked_failure = false;
+    let mut promoted_sender = false;
+    for entry in entries {
+        let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
+            had_storage_failure = true;
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "invalid sender_agent_id",
+            }));
+            continue;
+        };
+        let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
+            had_storage_failure = true;
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "invalid sender_machine_id",
+            }));
+            continue;
+        };
+        let entry_revoked = {
+            let rev_arc = state.agent.revocation_set();
+            let revoked = rev_arc.read().await;
+            revoked.is_agent_revoked(&entry_sender)
+                || revoked.is_machine_revoked(&entry_machine)
+                || revoked.is_binding_revoked(&entry_sender, &entry_machine)
+        };
+        if entry_revoked {
+            let restored = restore_claimed_request(
+                Arc::clone(&state.dm_requests),
+                entry.clone(),
+                "revoked_sender_or_machine",
+            )
+            .await;
+            had_revoked_failure = true;
+            failed_entries.push(serde_json::json!({
+                "id": entry.id,
+                "error": "cannot accept request from a revoked sender or machine",
+                "restored": restored,
+            }));
+            continue;
+        }
+        if let Some(history) = state.agent.history() {
+            if !history.policy().suppresses_ordinary_dms() {
+                let record = x0x::history::HistoryRecord {
+                    msg_id: x0x::history::HistoryRecord::compute_inbound_request_msg_id(
+                        &entry.sender_agent_id,
+                        &entry.request_id,
+                        &entry.payload,
+                    ),
+                    scope: x0x::history::Scope::Dm(entry.sender_agent_id.clone()),
+                    author_agent: Some(entry.sender_agent_id.clone()),
+                    author_machine: Some(entry.sender_machine_id.clone()),
+                    author_pubkey: (!entry.sender_pubkey.is_empty())
+                        .then_some(entry.sender_pubkey.clone()),
+                    sent_at_ms: i64::try_from(entry.received_at_ms).unwrap_or(i64::MAX),
+                    seen_at_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
+                    direction: x0x::history::Direction::Inbound,
+                    content_type: entry.content_type.clone(),
+                    payload: entry.payload.clone(),
+                    signed_artifact: None,
+                    signature: None,
+                    sig_context: None,
+                    provenance: x0x::history::Provenance::VerifiedEnvelope,
+                    replace_key: None,
+                    thread_root: None,
+                    thread_parent: None,
+                    ingress_sender_agent: Some(entry.sender_agent_id.clone()),
+                    logical_request_id: Some(entry.request_id),
+                };
+                if let Err(err) = history.record_committed(record).await {
+                    let restored = restore_claimed_request(
+                        Arc::clone(&state.dm_requests),
+                        entry.clone(),
+                        "history_commit_failed",
+                    )
+                    .await;
+                    had_storage_failure = true;
+                    failed_entries.push(serde_json::json!({
+                        "id": entry.id,
+                        "error": format!("failed to commit accepted request to history: {err}"),
+                        "restored": restored,
+                    }));
+                    continue;
+                }
+            }
+        }
+        if let Some(sender_agent_id) = promote_sender {
+            if !promoted_sender {
+                state
+                    .contacts
+                    .write()
+                    .await
+                    .set_trust(&sender_agent_id, TrustLevel::Trusted);
+                super::contacts::sync_contact_relationship(state, sender_agent_id).await;
+                promoted_sender = true;
+            }
+        }
+        super::contacts::note_dm_interaction(state, entry_sender).await;
+        state
+            .agent
+            .direct_messaging()
+            .handle_incoming(
+                entry_machine,
+                entry_sender,
+                entry.payload,
+                entry.origin_authenticated,
+                Some(x0x::trust::TrustDecision::Accept),
+                None,
+            )
+            .await;
+        accepted_ids.push(entry.id);
+    }
+    AcceptClaimedOutcome {
+        accepted_ids,
+        failed_entries,
+        had_storage_failure,
+        had_revoked_failure,
+        promoted_sender,
+    }
+}
+
+/// Drain and accept every queued DM request from `sender_agent_id` when the
+/// durable owner promotes that sender to `Trusted`.
+pub(super) async fn release_queued_dms_for_trusted_sender(
+    state: &Arc<AppState>,
+    sender_agent_id: x0x::identity::AgentId,
+) -> usize {
+    {
+        let rev_arc = state.agent.revocation_set();
+        if rev_arc.read().await.is_agent_revoked(&sender_agent_id) {
+            return 0;
+        }
+    }
+    let store = Arc::clone(&state.dm_requests);
+    let sender_hex = hex::encode(sender_agent_id.0);
+    let now_ms = now_unix_ms();
+    let entries = match crate::history::run_blocking(move || {
+        store.take_for_sender(&sender_hex, now_ms)
+    })
+    .await
+    {
+        Ok(Ok(entries)) => entries,
+        Ok(Err(err)) => {
+            tracing::warn!(
+                sender = %hex::encode(sender_agent_id.0),
+                error = %err,
+                "failed to claim queued dm_requests on trust promotion"
+            );
+            return 0;
+        }
+        Err(err) => {
+            tracing::warn!(
+                sender = %hex::encode(sender_agent_id.0),
+                error = %err,
+                "failed to join claim task for queued dm_requests on trust promotion"
+            );
+            return 0;
+        }
+    };
+    if entries.is_empty() {
+        return 0;
+    }
+    let outcome = accept_claimed_requests(state, entries, None).await;
+    if !outcome.failed_entries.is_empty() {
+        tracing::warn!(
+            sender = %hex::encode(sender_agent_id.0),
+            accepted = outcome.accepted_ids.len(),
+            failed = outcome.failed_entries.len(),
+            "some queued dm_requests could not be released on trust promotion and remain queued"
+        );
+    }
+    outcome.accepted_ids.len()
+}
+
 /// `POST /direct/requests/:id/accept` — approve a pending DM request,
 /// optionally promoting the sender to `Contact::Trusted`, committing the
 /// payload to `history.db`, and fanning it out to live DM subscribers
@@ -1672,127 +1862,16 @@ pub(in crate::server) async fn direct_requests_accept(
         }
     };
 
-    let mut accepted_ids = Vec::with_capacity(entries.len());
-    let mut failed_entries: Vec<serde_json::Value> = Vec::new();
-    let mut had_storage_failure = false;
-    let mut had_revoked_failure = false;
-    let mut promoted_sender = false;
-    for entry in entries {
-        let Ok(entry_sender) = parse_agent_id_hex(&entry.sender_agent_id) else {
-            had_storage_failure = true;
-            failed_entries.push(serde_json::json!({
-                "id": entry.id,
-                "error": "invalid sender_agent_id",
-            }));
-            continue;
-        };
-        let Ok(entry_machine) = parse_machine_id_hex(&entry.sender_machine_id) else {
-            had_storage_failure = true;
-            failed_entries.push(serde_json::json!({
-                "id": entry.id,
-                "error": "invalid sender_machine_id",
-            }));
-            continue;
-        };
-        let entry_revoked = {
-            let rev_arc = state.agent.revocation_set();
-            let revoked = rev_arc.read().await;
-            revoked.is_agent_revoked(&entry_sender)
-                || revoked.is_machine_revoked(&entry_machine)
-                || revoked.is_binding_revoked(&entry_sender, &entry_machine)
-        };
-        if entry_revoked {
-            let restored = restore_claimed_request(
-                Arc::clone(&state.dm_requests),
-                entry.clone(),
-                "revoked_sender_or_machine",
-            )
-            .await;
-            had_revoked_failure = true;
-            failed_entries.push(serde_json::json!({
-                "id": entry.id,
-                "error": "cannot accept request from a revoked sender or machine",
-                "restored": restored,
-            }));
-            continue;
-        }
-        if let Some(history) = state.agent.history() {
-            if !history.policy().suppresses_ordinary_dms() {
-                let record = x0x::history::HistoryRecord {
-                    msg_id: x0x::history::HistoryRecord::compute_inbound_request_msg_id(
-                        &entry.sender_agent_id,
-                        &entry.request_id,
-                        &entry.payload,
-                    ),
-                    scope: x0x::history::Scope::Dm(entry.sender_agent_id.clone()),
-                    author_agent: Some(entry.sender_agent_id.clone()),
-                    author_machine: Some(entry.sender_machine_id.clone()),
-                    author_pubkey: (!entry.sender_pubkey.is_empty())
-                        .then_some(entry.sender_pubkey.clone()),
-                    sent_at_ms: i64::try_from(entry.received_at_ms).unwrap_or(i64::MAX),
-                    seen_at_ms: i64::try_from(now_unix_ms()).unwrap_or(i64::MAX),
-                    direction: x0x::history::Direction::Inbound,
-                    content_type: entry.content_type.clone(),
-                    payload: entry.payload.clone(),
-                    signed_artifact: None,
-                    signature: None,
-                    sig_context: None,
-                    provenance: x0x::history::Provenance::VerifiedEnvelope,
-                    replace_key: None,
-                    thread_root: None,
-                    thread_parent: None,
-                    ingress_sender_agent: Some(entry.sender_agent_id.clone()),
-                    logical_request_id: Some(entry.request_id),
-                };
-                if let Err(err) = history.record_committed(record).await {
-                    let restored = restore_claimed_request(
-                        Arc::clone(&state.dm_requests),
-                        entry.clone(),
-                        "history_commit_failed",
-                    )
-                    .await;
-                    had_storage_failure = true;
-                    failed_entries.push(serde_json::json!({
-                        "id": entry.id,
-                        "error": format!("failed to commit accepted request to history: {err}"),
-                        "restored": restored,
-                    }));
-                    continue;
-                }
-            }
-        }
-        if trust_sender && !promoted_sender {
-            state
-                .contacts
-                .write()
-                .await
-                .set_trust(&sender_agent_id, TrustLevel::Trusted);
-            super::contacts::sync_contact_relationship(&state, sender_agent_id).await;
-            promoted_sender = true;
-        }
-        super::contacts::note_dm_interaction(&state, entry_sender).await;
-        state
-            .agent
-            .direct_messaging()
-            .handle_incoming(
-                entry_machine,
-                entry_sender,
-                entry.payload,
-                entry.origin_authenticated,
-                Some(x0x::trust::TrustDecision::Accept),
-                None,
-            )
-            .await;
-        accepted_ids.push(entry.id);
-    }
+    let outcome =
+        accept_claimed_requests(&state, entries, trust_sender.then_some(sender_agent_id)).await;
 
-    if !failed_entries.is_empty() {
-        let (status, error_msg) = if had_storage_failure {
+    if !outcome.failed_entries.is_empty() {
+        let (status, error_msg) = if outcome.had_storage_failure {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "one or more accepted requests failed to commit to history",
             )
-        } else if had_revoked_failure {
+        } else if outcome.had_revoked_failure {
             (
                 StatusCode::FORBIDDEN,
                 "one or more requests came from a revoked sender or machine",
@@ -1808,11 +1887,11 @@ pub(in crate::server) async fn direct_requests_accept(
             Json(serde_json::json!({
                 "ok": false,
                 "error": error_msg,
-                "accepted_ids": accepted_ids,
-                "accepted_count": accepted_ids.len(),
-                "failed": failed_entries,
+                "accepted_ids": outcome.accepted_ids,
+                "accepted_count": outcome.accepted_ids.len(),
+                "failed": outcome.failed_entries,
                 "sender_agent_id": target.sender_agent_id,
-                "trusted_sender": promoted_sender,
+                "trusted_sender": outcome.promoted_sender,
             })),
         )
             .into_response();
@@ -1822,10 +1901,10 @@ pub(in crate::server) async fn direct_requests_accept(
         StatusCode::OK,
         Json(serde_json::json!({
             "ok": true,
-            "accepted_ids": accepted_ids,
-            "accepted_count": accepted_ids.len(),
+            "accepted_ids": outcome.accepted_ids,
+            "accepted_count": outcome.accepted_ids.len(),
             "sender_agent_id": target.sender_agent_id,
-            "trusted_sender": promoted_sender,
+            "trusted_sender": outcome.promoted_sender,
         })),
     )
         .into_response()
