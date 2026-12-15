@@ -3578,6 +3578,30 @@ pub(crate) struct InboxPipeline {
     decrypt_attempts: Arc<std::sync::atomic::AtomicU64>,
 }
 
+/// Whether `payload` is a valid `GROUP_PREDECESSOR_RELAY_DM_PREFIX` frame:
+/// prefix, bounded V2 pubsub envelope with verified signature and sender,
+/// and inner JSON `"event": "join_request_created"`. Never calls
+/// `wire_compat::note_unknown`.
+pub(crate) fn is_valid_predecessor_relay_dm(payload: &[u8]) -> bool {
+    let Some(suffix) = payload.strip_prefix(GROUP_PREDECESSOR_RELAY_DM_PREFIX) else {
+        return false;
+    };
+    if suffix.len() > PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES || suffix.first() != Some(&2) {
+        return false;
+    }
+    let Ok(message) = crate::gossip::pubsub::decode_auto(Bytes::copy_from_slice(suffix)) else {
+        return false;
+    };
+    if !message.verified || message.sender.is_none() {
+        return false;
+    }
+    serde_json::from_slice::<serde_json::Value>(&message.payload)
+        .ok()
+        .is_some_and(|event| {
+            event.get("event").and_then(serde_json::Value::as_str) == Some("join_request_created")
+        })
+}
+
 impl InboxPipeline {
     /// Ingest a Direct/typed payload only when it is an ACK envelope.
     ///
@@ -5736,32 +5760,14 @@ impl InboxPipeline {
     }
 
     fn typed_route_matches(route: &DmTypedPayloadRoute, payload: &[u8]) -> bool {
-        let Some(suffix) = payload.strip_prefix(route.prefix.as_slice()) else {
+        if !payload.starts_with(route.prefix.as_slice()) {
             return false;
-        };
-        if route.prefix == GROUP_PREDECESSOR_RELAY_DM_PREFIX && route.validator.is_none() {
-            if suffix.len() > PREDECESSOR_RELAY_MAX_ENVELOPE_BYTES || suffix.first() != Some(&2) {
-                return false;
-            }
-            let Ok(message) = crate::gossip::pubsub::decode_auto(Bytes::copy_from_slice(suffix))
-            else {
-                return false;
-            };
-            if !message.verified || message.sender.is_none() {
-                return false;
-            }
-            // A direct caller can build this route without the daemon's full
-            // parser. Keep that legacy registration safe as well; production
-            // uses its own validator below and avoids duplicate verification.
-            if !serde_json::from_slice::<serde_json::Value>(&message.payload)
-                .ok()
-                .is_some_and(|event| {
-                    event.get("event").and_then(serde_json::Value::as_str)
-                        == Some("join_request_created")
-                })
-            {
-                return false;
-            }
+        }
+        if route.prefix == GROUP_PREDECESSOR_RELAY_DM_PREFIX
+            && route.validator.is_none()
+            && !is_valid_predecessor_relay_dm(payload)
+        {
+            return false;
         }
         route.validator.is_none_or(|validator| validator(payload))
     }

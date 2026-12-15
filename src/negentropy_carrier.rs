@@ -188,6 +188,19 @@ impl NegentropySyncPacket {
 
     /// Strictly decode a versioned `X0XNS1` wire frame (ADR 0085 exact body consumption).
     pub fn decode(bytes: &[u8]) -> Result<Self, NegentropyCarrierError> {
+        Self::decode_inner(bytes, true)
+    }
+
+    /// Decode a versioned `X0XNS1` wire frame without logging or incrementing
+    /// `wire_compat` unknown-variant counters.
+    ///
+    /// Use in local/speculative classifiers where user text starting with
+    /// `X0XNS1` may be probed alongside real Negentropy sync frames.
+    pub fn decode_quiet(bytes: &[u8]) -> Result<Self, NegentropyCarrierError> {
+        Self::decode_inner(bytes, false)
+    }
+
+    fn decode_inner(bytes: &[u8], report_unknown: bool) -> Result<Self, NegentropyCarrierError> {
         if bytes.len() > MAX_NEGENTROPY_SYNC_WIRE_BYTES {
             return Err(NegentropyCarrierError::FrameTooLarge(bytes.len()));
         }
@@ -198,16 +211,20 @@ impl NegentropySyncPacket {
         }
         let version = bytes[NEGENTROPY_SYNC_PREFIX.len()];
         if version != NEGENTROPY_SYNC_VERSION {
-            let _ = crate::wire_compat::note_unknown(
-                "NegentropySyncPacket",
-                format!("negentropy sync version {version}"),
-            );
+            if report_unknown {
+                let _ = crate::wire_compat::note_unknown(
+                    "NegentropySyncPacket",
+                    format!("negentropy sync version {version}"),
+                );
+            }
             return Err(NegentropyCarrierError::UnsupportedVersion(version));
         }
         let body = &bytes[NEGENTROPY_SYNC_PREFIX.len() + 1..];
         let (packet, remainder) = postcard::take_from_bytes::<Self>(body).map_err(|e| {
             if let Some(detail) = detect_negentropy_unknown_variant(body) {
-                let _ = crate::wire_compat::note_unknown("NegentropySyncPacket", detail);
+                if report_unknown {
+                    let _ = crate::wire_compat::note_unknown("NegentropySyncPacket", detail);
+                }
                 NegentropyCarrierError::UnknownVariant
             } else {
                 NegentropyCarrierError::Decode(e.to_string())
