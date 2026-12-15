@@ -1172,31 +1172,63 @@ fn write_doctor_bundle(
     write_doctor_bundle_value(doctor_bundle_value(health, report)?, target)
 }
 
-/// `x0x instances` — list running daemon instances.
-pub async fn instances() -> Result<()> {
-    let data_dir = dirs::data_dir().context("cannot determine data directory")?;
+/// Discovered daemon instance entry from `<data_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredInstance {
+    /// `None` for the default instance (`<data_dir>/x0x`), `Some(name)` for `<data_dir>/x0x-<name>`.
+    pub name: Option<String>,
+    /// Path to the instance's `api.port` file.
+    pub port_file: std::path::PathBuf,
+}
 
+/// Enumerate default and named instances that have an `api.port` file in `data_dir`.
+///
+/// Default comes first (if present), followed by named instances sorted by name.
+pub fn collect_instances(data_dir: &Path) -> Vec<DiscoveredInstance> {
     let mut found = Vec::new();
 
-    // Check default instance.
     let default_port = data_dir.join("x0x").join("api.port");
     if default_port.exists() {
-        found.push(("(default)".to_string(), default_port));
+        found.push(DiscoveredInstance {
+            name: None,
+            port_file: default_port,
+        });
     }
 
-    // Check named instances.
-    if let Ok(entries) = std::fs::read_dir(&data_dir) {
+    let mut named = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(data_dir) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
             if let Some(instance) = name_str.strip_prefix("x0x-") {
-                let port_file = entry.path().join("api.port");
-                if port_file.exists() {
-                    found.push((instance.to_string(), port_file));
+                if !instance.is_empty() {
+                    let port_file = entry.path().join("api.port");
+                    if port_file.exists() {
+                        named.push(DiscoveredInstance {
+                            name: Some(instance.to_string()),
+                            port_file,
+                        });
+                    }
                 }
             }
         }
     }
+    named.sort_by(|a, b| a.name.cmp(&b.name));
+    found.extend(named);
+    found
+}
+
+/// `x0x instances` — list running daemon instances.
+pub async fn instances() -> Result<()> {
+    let data_dir = dirs::data_dir().context("cannot determine data directory")?;
+
+    let found: Vec<(String, std::path::PathBuf)> = collect_instances(&data_dir)
+        .into_iter()
+        .map(|inst| {
+            let label = inst.name.unwrap_or_else(|| "(default)".to_string());
+            (label, inst.port_file)
+        })
+        .collect();
 
     if found.is_empty() {
         println!("No running instances found.");
@@ -3764,6 +3796,199 @@ fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Parse the state field in `/proc/<pid>/stat` and return `true` when it is `Z` (zombie).
+#[cfg(any(test, target_os = "linux"))]
+fn proc_stat_is_zombie(stat: &str) -> bool {
+    let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
+        return false;
+    };
+    after_comm.trim_start().starts_with('Z')
+}
+
+/// Return `true` when `/proc/<pid>` is a non-zombie `x0xd` process.
+#[cfg(any(test, target_os = "linux"))]
+fn proc_pid_is_x0xd(pid_dir: &Path) -> bool {
+    if let Ok(stat) = std::fs::read_to_string(pid_dir.join("stat")) {
+        if proc_stat_is_zombie(&stat) {
+            return false;
+        }
+    }
+    if let Ok(exe) = std::fs::read_link(pid_dir.join("exe")) {
+        let text = exe.to_string_lossy();
+        let clean = text.strip_suffix(" (deleted)").unwrap_or(&text);
+        return Path::new(clean).file_name() == Some(std::ffi::OsStr::new("x0xd"));
+    }
+    if let Ok(comm) = std::fs::read_to_string(pid_dir.join("comm")) {
+        return comm.trim() == "x0xd";
+    }
+    false
+}
+
+/// Enumerate non-zombie `x0xd` PIDs in a procfs root, excluding `self_pid`.
+#[cfg(any(test, target_os = "linux"))]
+fn find_x0xd_pids_in_proc(proc_root: &Path, self_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir(proc_root) else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Ok(pid) = name.parse::<u32>() else {
+            continue;
+        };
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        if proc_pid_is_x0xd(&entry.path()) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_is_zombie(raw_pid: libc::pid_t) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
+    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return false;
+    };
+    // SAFETY: `info` is valid for `expected` bytes; `proc_pidinfo` writes only within `info`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if rc == expected {
+        // SAFETY: `proc_pidinfo` returned `size_of::<proc_bsdinfo>()`, initializing `info`.
+        let info = unsafe { info.assume_init() };
+        return info.pbi_status == libc::SZOMB;
+    }
+    false
+}
+
+/// Parse PIDs from `tasklist /FI "IMAGENAME eq x0xd.exe" /FO CSV /NH` output.
+#[cfg(any(test, target_os = "windows"))]
+fn parse_windows_tasklist_csv(stdout: &str, self_pid: u32) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with('"') {
+            continue;
+        }
+        let mut fields = trimmed.split("\",\"");
+        let Some(image) = fields.next().map(|s| s.trim_start_matches('"')) else {
+            continue;
+        };
+        if !image.eq_ignore_ascii_case("x0xd.exe") && !image.eq_ignore_ascii_case("x0xd") {
+            continue;
+        }
+        let Some(pid_field) = fields.next().map(|s| s.trim_matches('"')) else {
+            continue;
+        };
+        if let Ok(pid) = pid_field.parse::<u32>() {
+            if pid > 0 && pid != self_pid {
+                pids.push(pid);
+            }
+        }
+    }
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(target_os = "macos")]
+fn macos_pid_path(pid: u32) -> Option<std::path::PathBuf> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let cap = u32::try_from(buf.len()).ok()?;
+    // SAFETY: `proc_pidpath` writes at most `cap` bytes into `buf` and reads only `pid`.
+    let wrote = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), cap) };
+    if wrote <= 0 {
+        return None;
+    }
+    let bytes = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_bytes();
+    Some(std::path::PathBuf::from(std::str::from_utf8(bytes).ok()?))
+}
+
+/// Return PIDs of any currently running `x0xd` daemon processes.
+pub fn find_running_x0xd_pids() -> Result<Vec<u32>> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(find_x0xd_pids_in_proc(
+            Path::new("/proc"),
+            std::process::id(),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        const PROC_ALL_PIDS: u32 = 1;
+        let self_pid = std::process::id();
+        // SAFETY: passing null buffer with size 0 queries the byte capacity needed.
+        let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
+        if needed <= 0 {
+            return Ok(Vec::new());
+        }
+        let elem_size = std::mem::size_of::<libc::pid_t>();
+        let count = (needed as usize) / elem_size + 64;
+        let mut buf = vec![0 as libc::pid_t; count];
+        let buf_bytes =
+            libc::c_int::try_from(buf.len().saturating_mul(elem_size)).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `buf` has `buf_bytes` bytes available for `proc_listpids`.
+        let actual =
+            unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, buf.as_mut_ptr().cast(), buf_bytes) };
+        if actual <= 0 {
+            return Ok(Vec::new());
+        }
+        let written = (actual as usize) / elem_size;
+        let mut result = Vec::new();
+        for &raw_pid in &buf[..written.min(buf.len())] {
+            let Ok(pid) = u32::try_from(raw_pid) else {
+                continue;
+            };
+            if pid == 0 || pid == self_pid {
+                continue;
+            }
+            if macos_pid_is_zombie(raw_pid) {
+                continue;
+            }
+            if let Some(exe) = macos_pid_path(pid) {
+                if exe.file_name() == Some(std::ffi::OsStr::new("x0xd")) {
+                    result.push(pid);
+                }
+            }
+        }
+        result.sort_unstable();
+        result.dedup();
+        Ok(result)
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let out = system_command("tasklist")
+            .args(["/FI", "IMAGENAME eq x0xd.exe", "/FO", "CSV", "/NH"])
+            .output()
+            .context("failed to run tasklist")?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_windows_tasklist_csv(&stdout, std::process::id()))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Ok(Vec::new())
+    }
 }
 
 fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
@@ -6913,6 +7138,95 @@ mod tests {
                 .expect("run sh");
             assert_eq!(foreground_exit_code(status), code);
         }
+    }
+
+    #[test]
+    fn collect_instances_finds_default_and_named_sorted_deterministically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+
+        std::fs::create_dir_all(data_dir.join("x0x"))?;
+        std::fs::write(data_dir.join("x0x").join("api.port"), "127.0.0.1:12700\n")?;
+
+        std::fs::create_dir_all(data_dir.join("x0x-bob"))?;
+        std::fs::write(
+            data_dir.join("x0x-bob").join("api.port"),
+            "127.0.0.1:12702\n",
+        )?;
+
+        std::fs::create_dir_all(data_dir.join("x0x-alice"))?;
+        std::fs::write(
+            data_dir.join("x0x-alice").join("api.port"),
+            "127.0.0.1:12701\n",
+        )?;
+
+        // Named dir without api.port, empty suffix, and unrelated dir are ignored.
+        std::fs::create_dir_all(data_dir.join("x0x-no-port"))?;
+        std::fs::create_dir_all(data_dir.join("x0x-"))?;
+        std::fs::write(data_dir.join("x0x-").join("api.port"), "127.0.0.1:12703\n")?;
+        std::fs::create_dir_all(data_dir.join("other"))?;
+        std::fs::write(data_dir.join("other").join("api.port"), "127.0.0.1:12704\n")?;
+
+        let found = collect_instances(data_dir);
+        let names: Vec<Option<&str>> = found.iter().map(|inst| inst.name.as_deref()).collect();
+        assert_eq!(names, vec![None, Some("alice"), Some("bob")]);
+        Ok(())
+    }
+
+    #[test]
+    fn find_x0xd_pids_in_proc_filters_zombies_non_x0xd_and_self() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let proc_root = dir.path();
+
+        // Live x0xd via comm
+        let p101 = proc_root.join("101");
+        std::fs::create_dir_all(&p101)?;
+        std::fs::write(p101.join("stat"), "101 (x0xd) S 1 101 101 0 -1 0\n")?;
+        std::fs::write(p101.join("comm"), "x0xd\n")?;
+
+        // Live x0xd via deleted binary symlink (on Unix) or comm fallback
+        let p102 = proc_root.join("102");
+        std::fs::create_dir_all(&p102)?;
+        std::fs::write(p102.join("stat"), "102 (x0xd) S 1 102 102 0 -1 0\n")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/usr/local/bin/x0xd (deleted)", p102.join("exe"))?;
+        #[cfg(not(unix))]
+        std::fs::write(p102.join("comm"), "x0xd\n")?;
+
+        // Zombie x0xd (must be excluded)
+        let p103 = proc_root.join("103");
+        std::fs::create_dir_all(&p103)?;
+        std::fs::write(p103.join("stat"), "103 (x0xd) Z 1 103 103 0 -1 0\n")?;
+        std::fs::write(p103.join("comm"), "x0xd\n")?;
+
+        // Different binary
+        let p104 = proc_root.join("104");
+        std::fs::create_dir_all(&p104)?;
+        std::fs::write(p104.join("stat"), "104 (bash) S 1 104 104 0 -1 0\n")?;
+        std::fs::write(p104.join("comm"), "bash\n")?;
+
+        // Self PID (must be excluded)
+        let p200 = proc_root.join("200");
+        std::fs::create_dir_all(&p200)?;
+        std::fs::write(p200.join("stat"), "200 (x0xd) S 1 200 200 0 -1 0\n")?;
+        std::fs::write(p200.join("comm"), "x0xd\n")?;
+
+        // Non-numeric proc entry
+        std::fs::create_dir_all(proc_root.join("self"))?;
+
+        assert_eq!(find_x0xd_pids_in_proc(proc_root, 200), vec![101, 102]);
+        Ok(())
+    }
+
+    #[test]
+    fn parse_windows_tasklist_csv_parses_matching_pids_only() {
+        let csv = "\
+\"x0xd.exe\",\"4120\",\"Console\",\"1\",\"12,340 K\"\r\n\
+\"x0x.exe\",\"4121\",\"Console\",\"1\",\"8,000 K\"\r\n\
+\"x0xd.exe\",\"4122\",\"Console\",\"1\",\"14,000 K\"\r\n\
+INFO: No tasks are running which match the specified criteria.\r\n";
+        assert_eq!(parse_windows_tasklist_csv(csv, 4121), vec![4120, 4122]);
+        assert_eq!(parse_windows_tasklist_csv(csv, 4120), vec![4122]);
     }
 }
 
