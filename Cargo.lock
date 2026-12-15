@@ -1365,18 +1365,6 @@ dependencies = [
 
 [[package]]
 name = "fips204"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9fb5a367b9846933e271a3c2a992930743f82ae5e8cb7faa780715a80fa0b15"
-dependencies = [
- "rand_core 0.6.4",
- "sha2",
- "sha3",
- "zeroize",
-]
-
-[[package]]
-name = "fips204"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b675bfcea7ac5503b568793bca3738d270e360390be5627b3798e1b31ce17a9"
@@ -3621,9 +3609,9 @@ dependencies = [
 
 [[package]]
 name = "saorsa-pqc"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "211578bef9588f0f57162139f1c214bcc6207fb632e9368040d52e4e36471938"
+checksum = "07df2d3dd99448309ca3b22d7b59eb3ce2ea544ef896a6adf5d19f6b547e098d"
 dependencies = [
  "aead",
  "aes-gcm",
@@ -3632,14 +3620,13 @@ dependencies = [
  "bytes",
  "chacha20poly1305",
  "fips203",
- "fips204 0.4.6",
+ "fips204",
  "fips205",
  "getrandom 0.2.17",
  "hkdf",
  "hmac",
  "log",
  "pbkdf2",
- "postcard",
  "rand 0.8.8",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
@@ -4123,7 +4110,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
@@ -5387,7 +5374,7 @@ dependencies = [
  "dashmap",
  "dhat",
  "dirs",
- "fips204 0.5.1",
+ "fips204",
  "flate2",
  "four-word-networking",
  "futures",
@@ -5498,7 +5485,7 @@ dependencies = [
  "bincode",
  "blake3",
  "dirs",
- "fips204 0.5.1",
+ "fips204",
  "four-word-networking",
  "hex",
  "postcard",
@@ -5516,7 +5503,7 @@ name = "x0x-release"
 version = "0.64.0"
 dependencies = [
  "anyhow",
- "fips204 0.5.1",
+ "fips204",
  "hex",
  "reqwest",
  "saorsa-pqc",

@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Security
+
+- **fips204 0.5.1 and saorsa-pqc 0.5.3 (RUSTSEC-2026-0682):** the direct `fips204` pins in `x0x`, `x0x-identity` and `x0x-release` move from 0.4.6 to 0.5.1, and `saorsa-pqc` moves from 0.5.2 to 0.5.3, so the dependency tree holds only fips204 0.5.1. This clears RUSTSEC-2026-0682 (possible 32-bit overflow in ML-DSA verification). ML-DSA key and signature encodings and verification results are unchanged between fips204 0.4.6 and 0.5.1. No wire or API change.
+
 ### Changed
 
 - **`x0x direct send` says what to do when the recipient's DM gate does not deliver (#2496):** for `403 recipient_rejected` with `reason: "reject_unverified_sender"`, the CLI prints the cause and the two fixes: the recipient runs `x0x trust set <sender> trusted`, or the sender announces an owner identity. For `reason: "queued_pending_approval"`, it says that the recipient holds the message, where the recipient approves it, and not to send it again. The first line of the error and the exit code are the same. The gate runs on the recipient: before relying on DMs, on each daemon mark the agents it must accept DMs from as Trusted (`x0x trust set <agent> trusted`); a trust level the sender sets does not change the result.
