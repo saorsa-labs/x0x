@@ -45,13 +45,13 @@ nothing about YOUR join — mint a **fresh** invite on the owner
 | `404 no Home provisioned (un-owned install)` | no user key is loaded on this device at all |
 | `404 no Home provisioned` | owned, but no Home this device can see |
 
-`"elsewhere"` is a `200`, not a `404` — `next_step` is carried on **both** `adoption_pending` and `elsewhere`, never on `local`.
+`"elsewhere"` is a `200`, not a `404`. `next_step` is carried on **both** `adoption_pending` and `elsewhere`, never on `local`.
 
 Seating is **owner-driven and never inferred**. Run it on the device that holds the canonical Home:
 
 Before seating works, the joining device must already be **owned by the same owner**. Home admission is `GroupAdmission::OwnerCertified(UserId)`, so the joiner needs a current certificate chaining to this Home's owner; an install with a different owner id can never be admitted.
 
-That setup is human-managed and documented in the README's [*Add a second device*](https://github.com/saorsa-labs/x0x/blob/main/README.md#quickstart) step: put the **same** user key on the new machine, either by re-deriving it from the 32-byte seed (`x0x user-id create <path> --from-seed <HEX>` — same seed, same `UserId` on any machine) or by copying the `user.key` file yourself. A plain `x0x user-id create` with no seed generates a **random** key and therefore a different owner. The seed and the key file are yours to hold and move. If your existing key was generated randomly, there is no seed to recover — copy the file.
+That setup is human-managed and documented in the README's [*Add a second device*](https://github.com/saorsa-labs/x0x/blob/main/README.md#quickstart) step: put the **same** user key on the new machine, either by re-deriving it from the 32-byte seed (`x0x user-id create <path> --from-seed <HEX>` — same seed, same `UserId` on any machine) or by copying the `user.key` file yourself. A plain `x0x user-id create` with no seed generates a **random** key and therefore a different owner. The seed and the key file are yours to hold and move; no agent can retrieve them for you. If your existing key was generated randomly, there is no seed to recover — copy the file.
 
 **A device without the owner key (#1860).** You can keep `user.key` on one device and run the others on an owner-issued certificate. This limits the harm of a lost ordinary device: it does not hold your owner identity. On the new device, read its agent public key (`GET /agent`, field `agent_public_key`). On the device with `user.key`, issue a certificate for it (`POST /owner/agents/issue` with `{"agent_public_key":"<HEX>","mode":"acp"}`, or `x0x owner agents issue <HEX>`). Base64-decode `certificate.storage_b64` from the answer into the new device's `agent.cert` (beside its `agent.key`; the default is `~/.x0x/agent.cert`) and restart its daemon. The daemon loads the certificate only when it binds that device's agent and its owner signature verifies; otherwise it runs with no owner identity. Then, on the certificate-only device, run `x0x announce --include-user --consent` once (`POST /announce` with `{"include_user_identity":true,"human_consent":true}`): loading the certificate does not by itself put the owner in the device's announcements, and without that consent it announces anonymously. As for a second owner device, the consent is durable and survives restarts. Limits:
 
@@ -81,7 +81,7 @@ Adoption is only complete once that join is accepted and the joiner observes its
 
 Duplicate Homes are listed read-only under `duplicates` in `GET /home`, with `retirement: "manual_only"` and `evidence_against_deletion`. **Automatic retirement is not implemented, and an empty blocker list is not permission to delete** — nothing infers that a duplicate is safe to remove.
 
-Not yet runtime-accepted: #449 stays open until the seating command is shipped, reviewed and proven at runtime.
+Not yet runtime-accepted: #449 stays open until the seating command is shipped, reviewed and proven at runtime. No multi-device convergence claim is made here.
 
 ### 3.2 Sub-agents via the harness (ADR-0039)
 
