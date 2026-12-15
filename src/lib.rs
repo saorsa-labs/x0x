@@ -13394,7 +13394,7 @@ impl Agent {
                 egress.push((machine_id, payload.to_vec()));
             }
             self.direct_messaging
-                .record_outgoing_started(*requester, None);
+                .record_outgoing_started(*requester, None, false);
             let delivered = self
                 .direct_messaging
                 .handle_loopback(
@@ -13464,7 +13464,7 @@ impl Agent {
         // is the requester's own re-ask (the backstop), never a gossip
         // fallback: a fallback can reach the wrong device.
         self.direct_messaging
-            .record_outgoing_started(*requester, None);
+            .record_outgoing_started(*requester, None, false);
         let admission: dm::ArtifactAdmission = std::sync::Arc::new(|| {
             Box::pin(async { Some(Box::new(|| true) as dm::SeamAdmission) })
         });
@@ -13540,7 +13540,8 @@ impl Agent {
         // G14: a logical DM send like any other. No phi "likely offline"
         // short-circuit: these sends answer the recipient's own fetch, and a
         // stale suspicion must not suppress the recovery.
-        self.direct_messaging.record_outgoing_started(*to, None);
+        self.direct_messaging
+            .record_outgoing_started(*to, None, false);
         let result = self
             .send_direct_pinned_admitted_machine_inner(to, machine_id, payload, admission)
             .await;
@@ -14149,8 +14150,10 @@ impl Agent {
             self.direct_messaging.record_outgoing_failed(*to);
             return Err(dm::DmError::RecipientMachineRevoked { machine });
         }
+        let is_user_dm = direct::is_user_dm_payload(&payload);
         if *to == self.identity.agent_id() {
-            self.direct_messaging.record_outgoing_started(*to, None);
+            self.direct_messaging
+                .record_outgoing_started(*to, None, is_user_dm);
             if payload.len() > direct::MAX_DIRECT_PAYLOAD_SIZE {
                 self.direct_messaging.record_outgoing_failed(*to);
                 return Err(dm::DmError::PayloadTooLarge {
@@ -14398,7 +14401,7 @@ impl Agent {
             config.timeout_per_attempt = dm::dm_attempt_timeout(rtt_hint_ms);
         }
         self.direct_messaging
-            .record_outgoing_started(*to, rtt_hint_ms);
+            .record_outgoing_started(*to, rtt_hint_ms, is_user_dm);
         if let Some((phi, last_seen_ms_ago)) = self.dm_peer_likely_offline(to).await {
             self.direct_messaging.record_outgoing_failed(*to);
             return Err(dm::DmError::PeerLikelyOffline {
@@ -15159,7 +15162,8 @@ impl Agent {
         // G14: a logical DM send like any other. No phi "likely offline"
         // short-circuit: these sends answer the recipient's own fetch, and a
         // stale suspicion must not suppress the recovery.
-        self.direct_messaging.record_outgoing_started(*to, None);
+        self.direct_messaging
+            .record_outgoing_started(*to, None, false);
         let result = self
             .send_direct_pinned_admitted_inner(to, payload, admission, resolve_within)
             .await;
@@ -15337,7 +15341,8 @@ impl Agent {
             seam,
         );
         let signing = gossip::SigningContext::from_keypair(self.identity.agent_keypair());
-        self.direct_messaging.record_outgoing_started(*to, None);
+        self.direct_messaging
+            .record_outgoing_started(*to, None, false);
         let published = dm_send::publish_inbox_envelope_once(
             runtime.pubsub(),
             &signing,
@@ -52590,7 +52595,7 @@ mod tests {
 
         alice
             .direct_messaging
-            .record_outgoing_started(outbound_dm_agent, None);
+            .record_outgoing_started(outbound_dm_agent, None, true);
         alice
             .direct_messaging
             .handle_incoming(
@@ -52787,6 +52792,200 @@ mod tests {
         ));
 
         let _ = alice.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn agent_reconnector_peer_source_excludes_protocol_only_outbound_sends_and_admits_user_dm(
+    ) {
+        use connect::reconnector::{candidate_is_eligible, ReconnectPeerSource};
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let leaf = build_isolated_loopback_agent(dir.path(), "leaf").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let leaf_addr = normalize_loopback_addr(
+            leaf.network()
+                .expect("leaf net")
+                .bound_addr()
+                .await
+                .expect("leaf bound"),
+        );
+        let leaf_peer = ant_quic::PeerId(leaf.machine_id().0);
+        let now_secs = Agent::unix_timestamp_secs();
+
+        alice_net
+            .connect_addr(leaf_addr)
+            .await
+            .expect("alice connects to leaf");
+        let reg_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while tokio::time::Instant::now() < reg_deadline {
+            if alice_net.is_connected(&leaf_peer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(alice_net.is_connected(&leaf_peer).await);
+
+        alice.identity_discovery_cache.write().await.insert(
+            leaf.agent_id(),
+            test_discovered_agent(
+                leaf.agent_id(),
+                leaf.machine_id(),
+                vec![leaf_addr],
+                now_secs,
+            ),
+        );
+        alice
+            .record_authenticated_binding_for_testing(leaf.agent_id(), leaf.machine_id(), now_secs)
+            .await;
+        alice
+            .direct_messaging()
+            .mark_connected(leaf.agent_id(), leaf.machine_id())
+            .await;
+
+        let push_frame = leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [0xCD; 32],
+            payload: b"gossip-frame".to_vec(),
+        }
+        .encode()
+        .expect("encode leaf push");
+        assert_eq!(
+            alice
+                .send_leaf_filter_push(&leaf.agent_id(), push_frame)
+                .await,
+            leaf_protocol::LeafPushSendOutcome::Sent
+        );
+        alice
+            .send_direct_with_config(
+                &leaf.agent_id(),
+                b"X0X-KV-DELTA-V1\nbody".to_vec(),
+                dm::DmSendConfig {
+                    prefer_raw_quic_if_connected: true,
+                    raw_quic_receive_ack_timeout: None,
+                    ..dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect("kv delta raw send");
+
+        let leaf_hex = hex::encode(leaf.agent_id().as_bytes());
+        assert!(
+            alice
+                .direct_messaging()
+                .diagnostics_snapshot()
+                .per_peer
+                .get(&leaf_hex)
+                .and_then(|p| p.last_send_ms_ago)
+                .is_some(),
+            "protocol sends must still update per-peer send diagnostics"
+        );
+        assert!(
+            !alice
+                .direct_messaging()
+                .recent_outbound_dm_agents(0)
+                .contains_key(&leaf.agent_id()),
+            "protocol-only sends must not mark non-contact as recent user DM peer"
+        );
+
+        await_quiesced_connection(
+            &alice_net,
+            &leaf_peer,
+            std::time::Duration::from_millis(250) * test_time_multiplier(),
+        )
+        .await;
+        alice_net
+            .disconnect_with_reason(&leaf_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("transport disconnect");
+        let drop_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while alice_net.is_connected(&leaf_peer).await {
+            assert!(tokio::time::Instant::now() < drop_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let dm_window = connect::reconnector::DEFAULT_RECENT_DM_WINDOW;
+        let dm_window_ms = u64::try_from(dm_window.as_millis()).unwrap_or(u64::MAX);
+        let source =
+            alice.build_reconnect_peer_source(std::sync::Arc::clone(&alice_net), dm_window);
+        let snap_protocol_only = source.snapshot().await;
+        assert!(
+            !snap_protocol_only
+                .candidates
+                .iter()
+                .any(|c| c.machine_id == leaf.machine_id()),
+            "non-contact with only protocol outbound sends must not enter reconnect candidates"
+        );
+
+        alice_net
+            .connect_addr(leaf_addr)
+            .await
+            .expect("reconnect to leaf");
+        let reg_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while tokio::time::Instant::now() < reg_deadline {
+            if alice_net.is_connected(&leaf_peer).await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(alice_net.is_connected(&leaf_peer).await);
+        alice
+            .direct_messaging()
+            .mark_connected(leaf.agent_id(), leaf.machine_id())
+            .await;
+
+        alice
+            .send_direct_with_config(
+                &leaf.agent_id(),
+                b"hello leaf".to_vec(),
+                dm::DmSendConfig {
+                    prefer_raw_quic_if_connected: true,
+                    raw_quic_receive_ack_timeout: None,
+                    ..dm::DmSendConfig::default()
+                },
+            )
+            .await
+            .expect("user dm raw send");
+
+        await_quiesced_connection(
+            &alice_net,
+            &leaf_peer,
+            std::time::Duration::from_millis(250) * test_time_multiplier(),
+        )
+        .await;
+        alice_net
+            .disconnect_with_reason(&leaf_peer, network::DisconnectReason::Transport)
+            .await
+            .expect("second transport disconnect");
+        let drop_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(5) * test_time_multiplier();
+        while alice_net.is_connected(&leaf_peer).await {
+            assert!(tokio::time::Instant::now() < drop_deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let snap_after_user_dm = source.snapshot().await;
+        let now_ms = dm::now_unix_ms();
+        let now_secs = now_ms / 1000;
+        let leaf_cand = snap_after_user_dm
+            .candidates
+            .iter()
+            .find(|c| c.machine_id == leaf.machine_id())
+            .expect("non-contact with recent user DM must enter reconnect candidates");
+        assert!(leaf_cand.last_outbound_dm_ms.is_some());
+        assert!(candidate_is_eligible(
+            leaf_cand,
+            now_secs,
+            now_ms,
+            snap_after_user_dm.announce_freshness_secs,
+            dm_window_ms,
+        ));
+
+        let _ = alice.shutdown().await;
+        let _ = leaf.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
