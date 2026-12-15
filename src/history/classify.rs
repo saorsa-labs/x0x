@@ -239,8 +239,8 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     }
     // A Full relay sends one Leaf Filter push for each topic message it
     // forwards to each subscribed Leaf, and the push carries that message.
-    if crate::leaf_protocol::LeafFilterMessage::decode(payload).is_ok()
-        || crate::leaf_protocol::LeafLightPushMessage::decode(payload).is_ok()
+    if crate::leaf_protocol::LeafFilterMessage::decode_quiet(payload).is_ok()
+        || crate::leaf_protocol::LeafLightPushMessage::decode_quiet(payload).is_ok()
     {
         return (
             DmContentClassification::protocol("protocol/leaf"),
@@ -591,6 +591,10 @@ mod tests {
             LeafLightPushStatus,
         };
 
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
         let filter = [
             LeafFilterMessage::Request {
                 request_id: 1,
@@ -651,6 +655,58 @@ mod tests {
                 DmContentClassification::user("chat")
             );
         }
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
+    }
+
+    #[test]
+    fn leaf_prefix_text_classification_is_quiet() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        for text in [
+            &b"X0XFLT is how my message starts"[..],
+            b"X0XLTP hello",
+            b"X0XFLT\x01\x63",
+            b"X0XLTP\x01\x63",
+        ] {
+            let _ = classify_dm_payload(text);
+            let _ = classify_dm_content(text);
+        }
+
+        assert_eq!(
+            classify_dm_payload(b"X0XFLT is how my message starts"),
+            DmPayloadClass::Durable("text/plain")
+        );
+        assert_eq!(
+            classify_dm_content(b"X0XFLT is how my message starts"),
+            DmContentClassification::user("chat")
+        );
+        assert_eq!(
+            classify_dm_payload(b"X0XLTP hello"),
+            DmPayloadClass::Durable("text/plain")
+        );
+        assert_eq!(
+            classify_dm_content(b"X0XLTP hello"),
+            DmContentClassification::user("chat")
+        );
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
     }
 
     #[test]

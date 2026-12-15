@@ -9587,7 +9587,7 @@ impl Agent {
 /// allowlist gate while keeping `history.db` / SSE / WS / webhooks / A2A
 /// gated on `Accept`.
 fn is_raw_relayed_dm_envelope(data: &[u8], local_agent_id: identity::AgentId, now_ms: u64) -> bool {
-    dm::DmEnvelope::from_wire_bytes(data).is_ok_and(|envelope| {
+    dm::DmEnvelope::from_wire_bytes_quiet(data).is_ok_and(|envelope| {
         matches!(envelope.body, dm::DmBody::Payload(_))
             && envelope.recipient_agent_id == local_agent_id.0
             && (dm::DM_PROTOCOL_V1..=dm::DM_PROTOCOL_VERSION).contains(&envelope.protocol_version)
@@ -9598,6 +9598,16 @@ fn is_raw_relayed_dm_envelope(data: &[u8], local_agent_id: identity::AgentId, no
             )
             .is_ok()
     })
+}
+
+/// Whether raw QUIC bytes decode as a wire-encoded `DmEnvelope` carrying
+/// `DmBody::Ack` (C5 live Direct/typed ACK hedge).
+///
+/// Uses [`dm::DmEnvelope::from_wire_bytes_quiet`] because this runs
+/// speculatively on every inbound raw-QUIC payload.
+fn is_raw_direct_ack_envelope(data: &[u8]) -> bool {
+    dm::DmEnvelope::from_wire_bytes_quiet(data)
+        .is_ok_and(|envelope| matches!(envelope.body, dm::DmBody::Ack(_)))
 }
 
 /// Apply the raw-QUIC stranger rate limit, routing decoded internal plumbing
@@ -25000,32 +25010,37 @@ impl Agent {
                 // C5: the same v2 ACK envelope may arrive on live Direct/typed.
                 // Complete the waiter on request_id only; never fan an ACK out
                 // as a user DM. Direct send-ok is not a sender receipt.
-                if let Ok(envelope) = dm::DmEnvelope::from_wire_bytes(&data) {
-                    if matches!(envelope.body, dm::DmBody::Ack(_)) {
-                        let sender_public_key = {
-                            let cache = discovery_cache.read().await;
-                            cache
-                                .get(&sender)
-                                .map(|entry| entry.agent_public_key.clone())
-                                .filter(|key| !key.is_empty())
-                        };
-                        let sender_public_key = if sender_public_key.is_none() && evidence_ready && verified {
-                            evidence.usable(sender, machine_id, dm_capability::now_unix_ms()).map(|v| v.announcement.agent_public_key.clone())
-                        } else { sender_public_key };
-                        if let Some(sender_public_key) = sender_public_key {
-                            let inbox = dm_inbox_service.lock().await;
-                            if let Some(service) = inbox.as_ref() {
-                                let _ = service
-                                    .try_ingest_direct_ack(
-                                        sender,
-                                        sender_public_key,
-                                        bytes::Bytes::from(data.clone()),
-                                    )
-                                    .await;
-                            }
+                if is_raw_direct_ack_envelope(&data) {
+                    let sender_public_key = {
+                        let cache = discovery_cache.read().await;
+                        cache
+                            .get(&sender)
+                            .map(|entry| entry.agent_public_key.clone())
+                            .filter(|key| !key.is_empty())
+                    };
+                    let sender_public_key = if sender_public_key.is_none()
+                        && evidence_ready
+                        && verified
+                    {
+                        evidence
+                            .usable(sender, machine_id, dm_capability::now_unix_ms())
+                            .map(|v| v.announcement.agent_public_key.clone())
+                    } else {
+                        sender_public_key
+                    };
+                    if let Some(sender_public_key) = sender_public_key {
+                        let inbox = dm_inbox_service.lock().await;
+                        if let Some(service) = inbox.as_ref() {
+                            let _ = service
+                                .try_ingest_direct_ack(
+                                    sender,
+                                    sender_public_key,
+                                    bytes::Bytes::from(data.clone()),
+                                )
+                                .await;
                         }
-                        continue;
                     }
+                    continue;
                 }
 
                 // Explicit denials and pre-dispatch stranger rate limit run
@@ -36846,6 +36861,63 @@ mod tests {
             local_agent.agent_id(),
             now_ms
         ));
+    }
+
+    #[test]
+    fn speculative_dm_envelope_probes_stay_quiet_on_non_envelope_payloads() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_body = crate::wire_compat::unknown_variant_count("DmBody");
+        let before_outcome = crate::wire_compat::unknown_variant_count("DmAckOutcome");
+
+        let local_agent_id = identity::AgentId([0x11; 32]);
+        let now_ms = dm::now_unix_ms();
+
+        // Byte 115 is 0x61 (97 >= DM_BODY_VARIANTS), which previously triggered
+        // DmBody unknown-variant logging on speculative >150 B non-envelopes.
+        let ascii_non_envelope = vec![b'a'; 200];
+        // Byte 115 = 1 (DmBody::Ack), byte 132 = 9 (>= DM_ACK_OUTCOME_VARIANTS).
+        let mut ack_offset_non_envelope = vec![b'a'; 200];
+        ack_offset_non_envelope[115] = 1;
+        ack_offset_non_envelope[132] = 9;
+
+        for payload in [&ascii_non_envelope, &ack_offset_non_envelope] {
+            assert!(dm::DmEnvelope::from_wire_bytes_quiet(payload).is_err());
+            assert!(!is_raw_relayed_dm_envelope(payload, local_agent_id, now_ms));
+            assert!(!is_raw_direct_ack_envelope(payload));
+        }
+
+        let ack_wire = dm::DmEnvelope {
+            protocol_version: dm::DM_PROTOCOL_VERSION,
+            request_id: [0x24; 16],
+            sender_agent_id: [0x22; 32],
+            sender_machine_id: [0x33; 32],
+            recipient_agent_id: local_agent_id.0,
+            created_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 60_000,
+            body: dm::DmBody::Ack(dm::DmAckBody {
+                acks_request_id: [0x24; 16],
+                outcome: dm::DmAckOutcome::Accepted,
+            }),
+            signature: vec![],
+            origin_attestation: None,
+        }
+        .to_wire_bytes()
+        .expect("ack wire");
+        assert!(is_raw_direct_ack_envelope(&ack_wire));
+        assert!(!is_raw_relayed_dm_envelope(
+            &ack_wire,
+            local_agent_id,
+            now_ms
+        ));
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("DmBody"),
+            before_body
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("DmAckOutcome"),
+            before_outcome
+        );
     }
 
     #[tokio::test]
