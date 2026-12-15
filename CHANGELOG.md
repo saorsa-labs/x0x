@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Leaf relay frames are not DM history:** the sending daemon stored each Leaf Filter (`X0XFLT`) and LightPush (`X0XLTP`) frame in `history.db` as an outbound row in the peer's `dm:` scope. A Full relay stored one row, with the forwarded topic message inside it, for each message it pushed to each subscribed Leaf, and `GET /history/scopes` listed a `dm:` scope for peers that no one had messaged. These frames now classify as `protocol/leaf` and write no row. Rows already stored stay until retention removes them.
+
 ## [0.64.0] - 2026-12-14
 
 ### Breaking and behaviour changes

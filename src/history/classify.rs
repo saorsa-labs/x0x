@@ -237,6 +237,16 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
+    // A Full relay sends one Leaf Filter push for each topic message it
+    // forwards to each subscribed Leaf, and the push carries that message.
+    if crate::leaf_protocol::LeafFilterMessage::decode(payload).is_ok()
+        || crate::leaf_protocol::LeafLightPushMessage::decode(payload).is_ok()
+    {
+        return (
+            DmContentClassification::protocol("protocol/leaf"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
 
     if crate::dm::decode_owner_rider_dm_envelope(payload).is_ok() {
         return (
@@ -572,6 +582,75 @@ mod tests {
             classify_dm_payload(b"X0XGRC1 hello"),
             DmPayloadClass::Durable("text/plain")
         );
+    }
+
+    #[test]
+    fn leaf_frames_are_ephemeral_and_prefix_text_is_durable() {
+        use crate::leaf_protocol::{
+            LeafFilterMessage, LeafFilterOp, LeafFilterStatus, LeafLightPushMessage,
+            LeafLightPushStatus,
+        };
+
+        let filter = [
+            LeafFilterMessage::Request {
+                request_id: 1,
+                op: LeafFilterOp::Subscribe {
+                    topics: vec![[7; 32]],
+                    lease_secs: 300,
+                },
+            },
+            LeafFilterMessage::Request {
+                request_id: 2,
+                op: LeafFilterOp::Ping,
+            },
+            LeafFilterMessage::Response {
+                request_id: 1,
+                status: LeafFilterStatus::Accepted,
+                active_topic_count: 1,
+                lease_secs: 300,
+            },
+            LeafFilterMessage::Push {
+                topic_id: [7; 32],
+                payload: b"a topic message a relay forwards".to_vec(),
+            },
+        ];
+        let lightpush = [
+            LeafLightPushMessage::Request {
+                request_id: 3,
+                topic: "t".to_string(),
+                payload: b"a topic message a leaf publishes".to_vec(),
+            },
+            LeafLightPushMessage::Response {
+                request_id: 3,
+                status: LeafLightPushStatus::Accepted,
+            },
+        ];
+        let frames = filter
+            .iter()
+            .map(|message| message.encode().expect("encode filter frame"))
+            .chain(
+                lightpush
+                    .iter()
+                    .map(|message| message.encode().expect("encode lightpush frame")),
+            );
+        for frame in frames {
+            assert_eq!(classify_dm_payload(&frame), DmPayloadClass::Ephemeral);
+            assert_eq!(
+                classify_dm_content(&frame),
+                DmContentClassification::protocol("protocol/leaf")
+            );
+        }
+
+        for text in [&b"X0XFLT is how my message starts"[..], b"X0XLTP hello"] {
+            assert_eq!(
+                classify_dm_payload(text),
+                DmPayloadClass::Durable("text/plain")
+            );
+            assert_eq!(
+                classify_dm_content(text),
+                DmContentClassification::user("chat")
+            );
+        }
     }
 
     #[test]

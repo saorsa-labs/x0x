@@ -38843,6 +38843,70 @@ mod tests {
         assert!(rows.is_empty(), "no row for a non-durable payload");
     }
 
+    /// A leaf-filter push that the relay sends writes no outbound DM row.
+    /// A text that takes the same send path writes one.
+    #[tokio::test]
+    async fn leaf_filter_push_writes_no_outbound_dm_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        assert!(agent.network.is_none());
+        agent.set_pinned_standin_strict_resolution_for_testing(true);
+        agent.set_inbox_standin_for_testing(true);
+        let leaf = identity::AgentId([0x6e; 32]);
+        let machine = identity::MachineId([0x6f; 32]);
+        let mut capabilities = dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        capabilities.application_registry = dm::CapabilityRegistry::advertised([
+            leaf_protocol::LEAF_FILTER_PREFIX,
+            leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+        ]);
+        agent
+            .capability_store
+            .insert(leaf, machine, capabilities, dm::now_unix_ms());
+        agent
+            .record_authenticated_binding_for_testing(leaf, machine, 1)
+            .await;
+        agent.direct_messaging().mark_connected(leaf, machine).await;
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[machine],
+            false,
+        ));
+
+        let push = leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [7; 32],
+            payload: b"a topic message the relay forwards".to_vec(),
+        }
+        .encode()
+        .expect("encode push");
+        let text = b"a text on the push path".to_vec();
+        for frame in [&push, &text] {
+            assert_eq!(
+                agent.send_leaf_filter_push(&leaf, frame.clone()).await,
+                leaf_protocol::LeafPushSendOutcome::Sent
+            );
+        }
+        let sent: Vec<Vec<u8>> = agent
+            .general_raw_standin_deliveries_for_testing()
+            .into_iter()
+            .map(|(_, _, payload)| payload)
+            .collect();
+        assert_eq!(sent, [push, text.clone()]);
+
+        agent
+            .history_handle
+            .as_ref()
+            .expect("history")
+            .record_committed(issue2454_marker_row())
+            .await
+            .expect("marker committed after every earlier write");
+        let rows = issue2454_rows_until(&agent, &leaf, |rows| !rows.is_empty()).await;
+        let payloads: Vec<&[u8]> = rows
+            .iter()
+            .map(|(row, _)| row.record.payload.as_slice())
+            .collect();
+        assert_eq!(payloads, [text.as_slice()]);
+        agent.set_inbox_standin_for_testing(false);
+    }
+
     /// #2454 round-2 review: an outbox attempt that runs after the outbox
     /// settled the send (cancelled → `failed`, or `expired`) does not move
     /// the row back to `pending`.
