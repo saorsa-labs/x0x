@@ -852,7 +852,7 @@ pub(crate) struct DmBusPayloadKindsSnapshot {
 #[must_use]
 pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     if payload.starts_with(crate::leaf_protocol::LEAF_FILTER_PREFIX) {
-        return match crate::leaf_protocol::LeafFilterMessage::decode(payload) {
+        return match crate::leaf_protocol::LeafFilterMessage::decode_quiet(payload) {
             Ok(crate::leaf_protocol::LeafFilterMessage::Push { .. }) => {
                 DmBusPayloadKind::LeafFilterPush
             }
@@ -3490,6 +3490,35 @@ mod tests {
         assert_eq!(
             classify_dm_bus_payload_kind(&[0xff, 0xfe, 0x00]),
             DmBusPayloadKind::Other
+        );
+    }
+
+    #[test]
+    fn classify_dm_bus_payload_kind_leaf_prefix_text_is_quiet() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XFLT is how my message starts"),
+            DmBusPayloadKind::LeafFilterControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XFLT\x01\x63"),
+            DmBusPayloadKind::LeafFilterControl
+        );
+        assert_eq!(
+            classify_dm_bus_payload_kind(b"X0XLTP hello"),
+            DmBusPayloadKind::LeafLightPush
+        );
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
         );
     }
 

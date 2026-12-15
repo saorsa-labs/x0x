@@ -9587,7 +9587,7 @@ impl Agent {
 /// allowlist gate while keeping `history.db` / SSE / WS / webhooks / A2A
 /// gated on `Accept`.
 fn is_raw_relayed_dm_envelope(data: &[u8], local_agent_id: identity::AgentId, now_ms: u64) -> bool {
-    dm::DmEnvelope::from_wire_bytes(data).is_ok_and(|envelope| {
+    dm::DmEnvelope::from_wire_bytes_quiet(data).is_ok_and(|envelope| {
         matches!(envelope.body, dm::DmBody::Payload(_))
             && envelope.recipient_agent_id == local_agent_id.0
             && (dm::DM_PROTOCOL_V1..=dm::DM_PROTOCOL_VERSION).contains(&envelope.protocol_version)
@@ -9598,6 +9598,16 @@ fn is_raw_relayed_dm_envelope(data: &[u8], local_agent_id: identity::AgentId, no
             )
             .is_ok()
     })
+}
+
+/// Whether raw QUIC bytes decode as a wire-encoded `DmEnvelope` carrying
+/// `DmBody::Ack` (C5 live Direct/typed ACK hedge).
+///
+/// Uses [`dm::DmEnvelope::from_wire_bytes_quiet`] because this runs
+/// speculatively on every inbound raw-QUIC payload.
+fn is_raw_direct_ack_envelope(data: &[u8]) -> bool {
+    dm::DmEnvelope::from_wire_bytes_quiet(data)
+        .is_ok_and(|envelope| matches!(envelope.body, dm::DmBody::Ack(_)))
 }
 
 /// Apply the raw-QUIC stranger rate limit, routing decoded internal plumbing
@@ -25000,32 +25010,37 @@ impl Agent {
                 // C5: the same v2 ACK envelope may arrive on live Direct/typed.
                 // Complete the waiter on request_id only; never fan an ACK out
                 // as a user DM. Direct send-ok is not a sender receipt.
-                if let Ok(envelope) = dm::DmEnvelope::from_wire_bytes(&data) {
-                    if matches!(envelope.body, dm::DmBody::Ack(_)) {
-                        let sender_public_key = {
-                            let cache = discovery_cache.read().await;
-                            cache
-                                .get(&sender)
-                                .map(|entry| entry.agent_public_key.clone())
-                                .filter(|key| !key.is_empty())
-                        };
-                        let sender_public_key = if sender_public_key.is_none() && evidence_ready && verified {
-                            evidence.usable(sender, machine_id, dm_capability::now_unix_ms()).map(|v| v.announcement.agent_public_key.clone())
-                        } else { sender_public_key };
-                        if let Some(sender_public_key) = sender_public_key {
-                            let inbox = dm_inbox_service.lock().await;
-                            if let Some(service) = inbox.as_ref() {
-                                let _ = service
-                                    .try_ingest_direct_ack(
-                                        sender,
-                                        sender_public_key,
-                                        bytes::Bytes::from(data.clone()),
-                                    )
-                                    .await;
-                            }
+                if is_raw_direct_ack_envelope(&data) {
+                    let sender_public_key = {
+                        let cache = discovery_cache.read().await;
+                        cache
+                            .get(&sender)
+                            .map(|entry| entry.agent_public_key.clone())
+                            .filter(|key| !key.is_empty())
+                    };
+                    let sender_public_key = if sender_public_key.is_none()
+                        && evidence_ready
+                        && verified
+                    {
+                        evidence
+                            .usable(sender, machine_id, dm_capability::now_unix_ms())
+                            .map(|v| v.announcement.agent_public_key.clone())
+                    } else {
+                        sender_public_key
+                    };
+                    if let Some(sender_public_key) = sender_public_key {
+                        let inbox = dm_inbox_service.lock().await;
+                        if let Some(service) = inbox.as_ref() {
+                            let _ = service
+                                .try_ingest_direct_ack(
+                                    sender,
+                                    sender_public_key,
+                                    bytes::Bytes::from(data.clone()),
+                                )
+                                .await;
                         }
-                        continue;
                     }
+                    continue;
                 }
 
                 // Explicit denials and pre-dispatch stranger rate limit run
@@ -36848,6 +36863,63 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn speculative_dm_envelope_probes_stay_quiet_on_non_envelope_payloads() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_body = crate::wire_compat::unknown_variant_count("DmBody");
+        let before_outcome = crate::wire_compat::unknown_variant_count("DmAckOutcome");
+
+        let local_agent_id = identity::AgentId([0x11; 32]);
+        let now_ms = dm::now_unix_ms();
+
+        // Byte 115 is 0x61 (97 >= DM_BODY_VARIANTS), which previously triggered
+        // DmBody unknown-variant logging on speculative >150 B non-envelopes.
+        let ascii_non_envelope = vec![b'a'; 200];
+        // Byte 115 = 1 (DmBody::Ack), byte 132 = 9 (>= DM_ACK_OUTCOME_VARIANTS).
+        let mut ack_offset_non_envelope = vec![b'a'; 200];
+        ack_offset_non_envelope[115] = 1;
+        ack_offset_non_envelope[132] = 9;
+
+        for payload in [&ascii_non_envelope, &ack_offset_non_envelope] {
+            assert!(dm::DmEnvelope::from_wire_bytes_quiet(payload).is_err());
+            assert!(!is_raw_relayed_dm_envelope(payload, local_agent_id, now_ms));
+            assert!(!is_raw_direct_ack_envelope(payload));
+        }
+
+        let ack_wire = dm::DmEnvelope {
+            protocol_version: dm::DM_PROTOCOL_VERSION,
+            request_id: [0x24; 16],
+            sender_agent_id: [0x22; 32],
+            sender_machine_id: [0x33; 32],
+            recipient_agent_id: local_agent_id.0,
+            created_at_unix_ms: now_ms,
+            expires_at_unix_ms: now_ms + 60_000,
+            body: dm::DmBody::Ack(dm::DmAckBody {
+                acks_request_id: [0x24; 16],
+                outcome: dm::DmAckOutcome::Accepted,
+            }),
+            signature: vec![],
+            origin_attestation: None,
+        }
+        .to_wire_bytes()
+        .expect("ack wire");
+        assert!(is_raw_direct_ack_envelope(&ack_wire));
+        assert!(!is_raw_relayed_dm_envelope(
+            &ack_wire,
+            local_agent_id,
+            now_ms
+        ));
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("DmBody"),
+            before_body
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("DmAckOutcome"),
+            before_outcome
+        );
+    }
+
     #[tokio::test]
     async fn issue2547_stranger_plumbing_json_frames_use_looser_bucket_and_bound_floods() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -38841,6 +38913,70 @@ mod tests {
             .expect("marker committed after every earlier write");
         let rows = issue2454_rows_until(&agent, &stranger, |_| true).await;
         assert!(rows.is_empty(), "no row for a non-durable payload");
+    }
+
+    /// A leaf-filter push that the relay sends writes no outbound DM row.
+    /// A text that takes the same send path writes one.
+    #[tokio::test]
+    async fn leaf_filter_push_writes_no_outbound_dm_row() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = issue2454_agent_with_history(dir.path()).await;
+        assert!(agent.network.is_none());
+        agent.set_pinned_standin_strict_resolution_for_testing(true);
+        agent.set_inbox_standin_for_testing(true);
+        let leaf = identity::AgentId([0x6e; 32]);
+        let machine = identity::MachineId([0x6f; 32]);
+        let mut capabilities = dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        capabilities.application_registry = dm::CapabilityRegistry::advertised([
+            leaf_protocol::LEAF_FILTER_PREFIX,
+            leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+        ]);
+        agent
+            .capability_store
+            .insert(leaf, machine, capabilities, dm::now_unix_ms());
+        agent
+            .record_authenticated_binding_for_testing(leaf, machine, 1)
+            .await;
+        agent.direct_messaging().mark_connected(leaf, machine).await;
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[machine],
+            false,
+        ));
+
+        let push = leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [7; 32],
+            payload: b"a topic message the relay forwards".to_vec(),
+        }
+        .encode()
+        .expect("encode push");
+        let text = b"a text on the push path".to_vec();
+        for frame in [&push, &text] {
+            assert_eq!(
+                agent.send_leaf_filter_push(&leaf, frame.clone()).await,
+                leaf_protocol::LeafPushSendOutcome::Sent
+            );
+        }
+        let sent: Vec<Vec<u8>> = agent
+            .general_raw_standin_deliveries_for_testing()
+            .into_iter()
+            .map(|(_, _, payload)| payload)
+            .collect();
+        assert_eq!(sent, [push, text.clone()]);
+
+        agent
+            .history_handle
+            .as_ref()
+            .expect("history")
+            .record_committed(issue2454_marker_row())
+            .await
+            .expect("marker committed after every earlier write");
+        let rows = issue2454_rows_until(&agent, &leaf, |rows| !rows.is_empty()).await;
+        let payloads: Vec<&[u8]> = rows
+            .iter()
+            .map(|(row, _)| row.record.payload.as_slice())
+            .collect();
+        assert_eq!(payloads, [text.as_slice()]);
+        agent.set_inbox_standin_for_testing(false);
     }
 
     /// #2454 round-2 review: an outbox attempt that runs after the outbox
