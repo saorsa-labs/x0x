@@ -23,9 +23,10 @@ of one per PR.
 - Local testing happens on David's Mac (macOS) and on the studio1 Lima VM
   `x0x-ci3` (Linux). NEVER on the shared Grok box: no Rust builds there,
   ever. `cargo build`, `test`, `check`, `clippy` and `doc` all count.
-- Not allowed as coders or reviewers: GLM, ZCode, Cursor models, cloud
-  agents, Codex. (Older train bodies name ZCode as a reviewer; that is
-  history, not permission.)
+- Not allowed as coders or reviewers: GLM, ZCode, Cursor (Cursor models,
+  Cursor cloud agents and Cursor Projects), Codex. Fable/Claude cloud
+  sessions may code and review x0x PRs. (Older train bodies name ZCode as a
+  reviewer; that is history, not permission.)
 - Nothing merges to `main`, and nothing is tagged or released, without
   David's explicit go. Agents never approve the `release` environment.
 
@@ -241,7 +242,7 @@ and no release without a separate go from David.
    crate-direction, zigbuild, targeted isolated tests).
 3. Full Linux suite on `x0x-ci3`, under the VM rule in section 6.
 4. Two exact-head reviews per the cross-review rule (test-only too); verdict files in
-   `~/x0x-review/verdicts/`; never Grok box, never GLM/ZCode/Cursor/cloud/Codex.
+   `~/x0x-review/verdicts/`; never Grok box, never GLM/ZCode/Cursor/Codex (see §2: Fable/Claude cloud sessions are allowed).
 5. Record `<pr> <sha>` in approved.txt.
 6. Stack on studio1: `train<N>-<date>` off origin/main, `merge --no-ff`
    each approved SHA in order; HEADMOVED skips, real conflicts drop; repin.
