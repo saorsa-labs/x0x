@@ -1660,6 +1660,24 @@ jobs:
           path: ${{ runner.temp }}/coverage-preflight/disk.txt
           if-no-files-found: error
 
+      # The instrumented x0x test build stopped the runner with exit 143
+      # ("The runner has received a shutdown signal") on every CI (full)
+      # run from 10 Dec 2026 (job 148802477236) through 15 Dec (job
+      # 152212400787). Each died 15-19 min after `Compiling x0x` began,
+      # before `Finished test profile`; 9 Dec (job 147994269489) finished
+      # that build in 28m 11s. Disk had 118G free and the job limit is
+      # 150 min, so neither explains it. The sibling jobs add this swap
+      # for the same exit 143 class on cold lib test builds (d421f21d1,
+      # #1789). `free -m` records memory and swap for the next run.
+      - name: Add build swap
+        shell: bash
+        run: |
+          sudo fallocate -l 12G /x0x-build.swap
+          sudo chmod 600 /x0x-build.swap
+          sudo mkswap /x0x-build.swap
+          sudo swapon /x0x-build.swap
+          free -m
+
       - name: Run line coverage gate
         # Filter timing-flaky binaries from the coverage run only — they
         # keep running in the Test Suite + integration tiers. See the
