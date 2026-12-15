@@ -748,3 +748,61 @@ async fn issue1229_direct_sse_rechecks_when_each_event_is_emitted() -> Result<()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn issue2534_resync_hold_refuses_stored_delivery() -> Result<()> {
+    let (state, _dir) = secure_endpoint_test_state().await?;
+    let clean_kp = AgentKeypair::generate()?;
+    let clean_hex = hex_id(clean_kp.agent_id().as_bytes());
+    let machine = MachineKeypair::generate()?;
+    let machine_hex = hex_id(machine.machine_id().as_bytes());
+
+    let dm_rec = text_row(
+        Scope::Dm(clean_hex.clone()),
+        Some(clean_hex.clone()),
+        Some(machine_hex.clone()),
+        "dm",
+        1,
+    );
+    let (group_rec, _) = signed_group_row("issue2534-group", &clean_kp, "group", 2)?;
+    let anon_rec = text_row(
+        Scope::Topic("issue2534-topic".into()),
+        None,
+        None,
+        "anon",
+        3,
+    );
+
+    assert!(!super::delivery_gate::stored_sender_delivery_refused(&state, &clean_hex).await);
+    assert!(
+        !super::delivery_gate::stored_dm_delivery_refused(
+            &state,
+            Some(&clean_hex),
+            Some(&machine_hex)
+        )
+        .await
+    );
+    assert!(!super::delivery_gate::history_record_delivery_refused(&state, &dm_rec).await);
+    assert!(!super::delivery_gate::history_record_delivery_refused(&state, &group_rec).await);
+    assert!(!super::delivery_gate::history_record_delivery_refused(&state, &anon_rec).await);
+
+    *state.agent.revocation_set().write().await =
+        crate::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+
+    assert!(super::delivery_gate::stored_sender_delivery_refused(&state, &clean_hex).await);
+    assert!(
+        super::delivery_gate::stored_dm_delivery_refused(
+            &state,
+            Some(&clean_hex),
+            Some(&machine_hex)
+        )
+        .await
+    );
+    assert!(super::delivery_gate::stored_dm_delivery_refused(&state, None, None).await);
+    assert!(super::delivery_gate::history_record_delivery_refused(&state, &dm_rec).await);
+    assert!(super::delivery_gate::history_record_delivery_refused(&state, &group_rec).await);
+    assert!(super::delivery_gate::history_record_delivery_refused(&state, &anon_rec).await);
+    Ok(())
+}

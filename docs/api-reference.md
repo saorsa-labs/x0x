@@ -1344,6 +1344,30 @@ A token minted with no `scopes` lists `"scopes": []`.
   `min(cert expiry, token expiry)` — a longer `not_after` answers
   `400` with the bound named.
 
+#### Scoped rider inbox, SSE, and direct messages (`/rider/*`)
+
+| Method | Endpoint | Scope | Purpose |
+|---|---|---|---|
+| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs |
+| POST | `/rider/inbox/ack` | `inbox:read` (plus `dm:read` for rider DM rows) | Monotonically advance `cursor` (`up_to_id`) or ack specific `msg_ids` |
+| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows; holds back on `Busy` or a `revocation_resync_required()` hold) |
+| GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
+| POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
+| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
+| POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
+| POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
+
+All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
+
+- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet), while holding back on `Busy` evidence or an active `revocation_resync_required()` hold. If a daemon's missing certificate arrives later, the row appears on `GET /rider/inbox` (cursor-based, unless acked past) and on newly opened `/rider/events` streams, not on an already-open live stream; rows withheld during `Busy` evidence or a resync hold are delivered on the open live stream once the hold clears.
+- **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
+  - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
+  - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
+  - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
+  - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
+  - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
+
 #### Local harness wake supervisor (`/owner/harnesses`)
 
 | Method | Endpoint | CLI | Purpose |
