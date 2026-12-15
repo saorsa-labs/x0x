@@ -18806,6 +18806,7 @@ impl Agent {
         // blob cache (hit) or fires a background fetch (miss) — never
         // blocking the discovery pipeline.
         let announce_blob_cache = std::sync::Arc::clone(&self.announce_blob_cache);
+        let own_cert_pair = std::sync::Arc::clone(&self.own_cert_pair);
         let blob_pubsub = std::sync::Arc::clone(runtime.pubsub());
         // ADR-0043 subscriptions: V3 machine announces (KEM enrollment +
         // placement digests), the binding-revocation v2 carrier, and
@@ -19511,48 +19512,70 @@ impl Agent {
                                 );
                             }
                             None => {
-                                announce_blob_cache
-                                    .ensure_blob(
-                                        &blob_pubsub,
-                                        &cert_digest,
-                                        payload_version,
-                                        &converted.agent_id,
-                                        &converted.machine_id,
-                                    )
-                                    .await;
-                                // #447: the fetch is async — nothing used to
-                                // re-attach the pair to the discovery entry
-                                // when it completed, so `user_id`/cert stayed
-                                // invisible until the agent's NEXT announce
-                                // (600 s heartbeat). Watch briefly for the
-                                // fetch result and merge it the moment it
-                                // lands (bounded: the fetch itself gives up
-                                // after BLOB_FETCH_TIMEOUT_SECS).
-                                let watch_cache = std::sync::Arc::clone(&cache);
-                                let watch_announced =
-                                    std::sync::Arc::clone(&announced_machine_bindings);
-                                let watch_blob_cache =
-                                    std::sync::Arc::clone(&announce_blob_cache);
-                                let watch_cert_events = std::sync::Arc::clone(&cert_events);
-                                let watch_digest = cert_digest;
-                                let watch_agent = converted.agent_id;
-                                let watch_reauth = std::sync::Arc::clone(&stream_reauth);
-                                tokio::spawn(async move {
-                                    if patch_discovery_entry_when_blob_lands(
-                                        &watch_cache,
-                                        &watch_announced,
-                                        &watch_blob_cache,
-                                        &watch_cert_events,
-                                        &watch_digest,
-                                        &watch_agent,
-                                    )
-                                    .await
+                                let local_pair = if converted.agent_id == own_agent_id {
+                                    let guard = own_cert_pair
+                                        .read()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    let (own_user, own_cert) = &*guard;
+                                    if own_cert.as_ref().is_some_and(|cert| {
+                                        cert.agent_id().is_ok_and(|id| id == converted.agent_id)
+                                    }) && announce_v3::cert_digest(own_user, own_cert)
+                                        == cert_digest
                                     {
-                                        // ADR-0074 §4: certificate evidence
-                                        // changed; re-check live streams.
-                                        watch_reauth.notify_one();
+                                        Some((*own_user, own_cert.clone()))
+                                    } else {
+                                        None
                                     }
-                                });
+                                } else {
+                                    None
+                                };
+                                if let Some((own_user, own_cert)) = local_pair {
+                                    converted.user_id = own_user;
+                                    converted.agent_certificate = own_cert;
+                                } else {
+                                    announce_blob_cache
+                                        .ensure_blob(
+                                            &blob_pubsub,
+                                            &cert_digest,
+                                            payload_version,
+                                            &converted.agent_id,
+                                            &converted.machine_id,
+                                        )
+                                        .await;
+                                    // #447: the fetch is async — nothing used to
+                                    // re-attach the pair to the discovery entry
+                                    // when it completed, so `user_id`/cert stayed
+                                    // invisible until the agent's NEXT announce
+                                    // (600 s heartbeat). Watch briefly for the
+                                    // fetch result and merge it the moment it
+                                    // lands (bounded: the fetch itself gives up
+                                    // after BLOB_FETCH_TIMEOUT_SECS).
+                                    let watch_cache = std::sync::Arc::clone(&cache);
+                                    let watch_announced =
+                                        std::sync::Arc::clone(&announced_machine_bindings);
+                                    let watch_blob_cache =
+                                        std::sync::Arc::clone(&announce_blob_cache);
+                                    let watch_cert_events = std::sync::Arc::clone(&cert_events);
+                                    let watch_digest = cert_digest;
+                                    let watch_agent = converted.agent_id;
+                                    let watch_reauth = std::sync::Arc::clone(&stream_reauth);
+                                    tokio::spawn(async move {
+                                        if patch_discovery_entry_when_blob_lands(
+                                            &watch_cache,
+                                            &watch_announced,
+                                            &watch_blob_cache,
+                                            &watch_cert_events,
+                                            &watch_digest,
+                                            &watch_agent,
+                                        )
+                                        .await
+                                        {
+                                            // ADR-0074 §4: certificate evidence
+                                            // changed; re-check live streams.
+                                            watch_reauth.notify_one();
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -59563,5 +59586,493 @@ mod announce_blob_consent_tests {
 
         h.observer.abort();
         h.agent.shutdown().await;
+    }
+}
+
+#[cfg(test)]
+mod announce_v3_self_fetch_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    async fn build_self_fetch_test_agent(
+        tag: &str,
+        with_cert: bool,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Agent>,
+        identity::AgentKeypair,
+        Option<(identity::UserKeypair, identity::AgentCertificate)>,
+    ) {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("self-fetch-{tag}-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+
+        let mut builder = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(config);
+
+        let user_and_cert = if with_cert {
+            let user_kp = identity::UserKeypair::generate().expect("user keypair");
+            let now = Agent::unix_timestamp_secs();
+            let cert = identity::AgentCertificate::issue_with_expiry(
+                &user_kp,
+                &agent_kp,
+                Some(now + 3_600),
+            )
+            .expect("cert");
+            storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+                .await
+                .expect("save user key");
+            storage::save_agent_certificate_to(&cert, dir.path().join("agent.cert"))
+                .await
+                .expect("save cert");
+            builder = builder
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key_path(dir.path().join("user.key"));
+            Some((user_kp, cert))
+        } else {
+            None
+        };
+
+        let agent = Arc::new(builder.build().await.expect("loopback agent builds"));
+        (dir, agent, agent_kp, user_and_cert)
+    }
+
+    fn build_signed_v3_announce(
+        agent_kp: &identity::AgentKeypair,
+        machine_kp: &identity::MachineKeypair,
+        user_id: identity::UserId,
+        cert: &identity::AgentCertificate,
+        announced_at: u64,
+    ) -> (Vec<u8>, [u8; 32]) {
+        let mut announcement =
+            signed_identity_announcement_fixture(agent_kp.agent_id(), machine_kp, announced_at);
+        announcement.user_id = Some(user_id);
+        announcement.agent_certificate = Some(cert.clone());
+        announcement.agent_public_key = agent_kp.public_key().as_bytes().to_vec();
+        announcement.machine_signature = ant_quic::crypto::raw_public_keys::pqc::sign_with_ml_dsa(
+            machine_kp.secret_key(),
+            &bincode::serialize(&announcement.to_unsigned()).expect("unsigned announcement"),
+        )
+        .expect("machine attestation")
+        .as_bytes()
+        .to_vec();
+        announcement
+            .verify()
+            .expect("authentic certified announcement");
+
+        let digest =
+            announce_v3::cert_digest(&announcement.user_id, &announcement.agent_certificate);
+        let v3 = announce_v3::IdentityAnnouncementV3::build_from_v2(
+            &announcement,
+            machine_kp.secret_key(),
+            announced_at,
+        )
+        .expect("build v3 announcement");
+        let bytes = announce_v3::serialize_v3(&v3).expect("serialize v3 announcement");
+        (bytes, digest)
+    }
+
+    async fn deliver_v3_announce(
+        agent: &Agent,
+        author: &identity::AgentKeypair,
+        v3_bytes: Vec<u8>,
+    ) {
+        use crate::gossip::pubsub::test_support::{outer_v2_frame, signed_inner_v2};
+        let inner = signed_inner_v2(
+            &gossip::SigningContext::from_keypair(author),
+            IDENTITY_ANNOUNCE_TOPIC,
+            &bytes::Bytes::from(v3_bytes),
+        );
+        let msg_id = *blake3::hash(&inner).as_bytes();
+        agent
+            .handle_gossip_incoming_for_test(
+                saorsa_gossip_types::PeerId::new([0x51; 32]),
+                outer_v2_frame(
+                    saorsa_gossip_types::TopicId::from_entity(IDENTITY_ANNOUNCE_TOPIC),
+                    inner,
+                    msg_id,
+                ),
+            )
+            .await;
+    }
+
+    struct RequestObserver {
+        blob_requests: Arc<Mutex<Vec<[u8; 32]>>>,
+        identity_requests: Arc<Mutex<Vec<[u8; 32]>>>,
+        blob_responses: Arc<Mutex<Vec<[u8; 32]>>>,
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl RequestObserver {
+        fn abort(self) {
+            for task in self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    async fn spawn_request_observer(pubsub: &Arc<gossip::PubSubManager>) -> RequestObserver {
+        let mut sub_blob = pubsub
+            .subscribe(announce_blob::ANNOUNCE_BLOB_TOPIC.to_string())
+            .await;
+        let mut sub_identity = pubsub.subscribe(IDENTITY_ANNOUNCE_TOPIC.to_string()).await;
+
+        let blob_requests = Arc::new(Mutex::new(Vec::new()));
+        let identity_requests = Arc::new(Mutex::new(Vec::new()));
+        let blob_responses = Arc::new(Mutex::new(Vec::new()));
+
+        let req_blob = Arc::clone(&blob_requests);
+        let resp_blob = Arc::clone(&blob_responses);
+        let t1 = tokio::spawn(async move {
+            while let Some(msg) = sub_blob.recv().await {
+                if let Some(req) = announce_blob::decode_blob_request(&msg.payload) {
+                    req_blob
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(req.digest);
+                } else if let Some(payload) = msg
+                    .payload
+                    .strip_prefix(announce_blob::ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                {
+                    if let Some(resp) = announce_blob::decode_blob_response(payload) {
+                        let digest: [u8; 32] = blake3::hash(&resp.announcement_bytes).into();
+                        resp_blob
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(digest);
+                    }
+                }
+            }
+        });
+
+        let req_id = Arc::clone(&identity_requests);
+        let t2 = tokio::spawn(async move {
+            while let Some(msg) = sub_identity.recv().await {
+                if let Some(req) = announce_blob::decode_blob_request(&msg.payload) {
+                    req_id
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(req.digest);
+                }
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        RequestObserver {
+            blob_requests,
+            identity_requests,
+            blob_responses,
+            tasks: vec![t1, t2],
+        }
+    }
+
+    async fn wait_for_fetch_and_request(
+        agent: &Agent,
+        observer: &RequestObserver,
+        expected_digest: &[u8; 32],
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let spawned = agent
+                .announce_blob_cache
+                .snapshot()
+                .diagnostics
+                .fetches_spawned;
+            let seen_blob = observer
+                .blob_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(expected_digest);
+            if spawned >= 1 && seen_blob {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for blob fetch (fetches_spawned={spawned}, seen_blob={seen_blob})"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_ingest_skips_self_fetch_when_own_cert_digest_matches() {
+        let (_dir, agent, agent_kp, user_and_cert) =
+            build_self_fetch_test_agent("skip-match", true).await;
+        let (user_kp, cert) = user_and_cert.expect("user and cert");
+
+        agent
+            .start_identity_listener()
+            .await
+            .expect("start identity listener");
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let observer = spawn_request_observer(&pubsub).await;
+
+        let now = Agent::unix_timestamp_secs();
+        let (v3_bytes, expected_digest) = build_signed_v3_announce(
+            &agent_kp,
+            agent.identity.machine_keypair(),
+            user_kp.user_id(),
+            &cert,
+            now,
+        );
+        deliver_v3_announce(&agent, &agent_kp, v3_bytes).await;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let entry = loop {
+            if let Some(entry) = agent
+                .identity_discovery_cache
+                .read()
+                .await
+                .get(&agent.agent_id())
+                .cloned()
+            {
+                break entry;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for own discovery entry from V3 ingest"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        assert_eq!(entry.user_id, Some(user_kp.user_id()));
+        assert!(entry.agent_certificate.is_some());
+        assert_eq!(
+            announce_v3::cert_digest(&entry.user_id, &entry.agent_certificate),
+            expected_digest
+        );
+        assert_eq!(entry.cert_digest, Some(expected_digest));
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            agent
+                .announce_blob_cache
+                .snapshot()
+                .diagnostics
+                .fetches_spawned,
+            0,
+            "matching own digest must not spawn a blob fetch"
+        );
+        assert!(
+            agent
+                .announce_blob_cache
+                .get(&expected_digest)
+                .await
+                .is_none(),
+            "matching own digest must not populate announce_blob_cache via self-fetch"
+        );
+        assert!(
+            observer
+                .blob_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "matching own digest must not publish blob-topic request"
+        );
+        assert!(
+            observer
+                .identity_requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty(),
+            "matching own digest must not publish identity-topic blob request"
+        );
+
+        // Consented announce immediately followed by a peer blob request must
+        // serve without waiting out a 1 s self-fetch coalescing window.
+        agent
+            .announce_identity(true, true)
+            .await
+            .expect("consented announce");
+        let requester = identity::AgentKeypair::generate()
+            .expect("requester keypair")
+            .agent_id();
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(
+                    &expected_digest,
+                    &requester,
+                )),
+            )
+            .await
+            .expect("publish peer blob request");
+
+        let resp_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let served = observer
+                .blob_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|d| *d == &expected_digest)
+                .count();
+            if served >= 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < resp_deadline,
+                "responder should serve peer request immediately without 1 s self-fetch lock"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            agent
+                .announce_blob_cache
+                .snapshot()
+                .diagnostics
+                .fetches_spawned,
+            0
+        );
+
+        observer.abort();
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v3_ingest_runs_self_fetch_when_own_agent_id_has_different_digest() {
+        let (_dir, agent, agent_kp, user_and_cert) =
+            build_self_fetch_test_agent("diff-digest", true).await;
+        let (user_kp, cert_v1) = user_and_cert.expect("user and cert");
+
+        let now = Agent::unix_timestamp_secs();
+        let cert_v2 =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 7_200))
+                .expect("second cert");
+        let digest_v1 = announce_v3::cert_digest(&Some(user_kp.user_id()), &Some(cert_v1));
+        let (v3_bytes, digest_v2) = build_signed_v3_announce(
+            &agent_kp,
+            agent.identity.machine_keypair(),
+            user_kp.user_id(),
+            &cert_v2,
+            now,
+        );
+        assert_ne!(digest_v1, digest_v2);
+
+        agent
+            .start_identity_listener()
+            .await
+            .expect("start identity listener");
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let observer = spawn_request_observer(&pubsub).await;
+
+        deliver_v3_announce(&agent, &agent_kp, v3_bytes).await;
+        wait_for_fetch_and_request(&agent, &observer, &digest_v2).await;
+
+        observer.abort();
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v3_ingest_runs_self_fetch_when_own_cert_pair_is_absent() {
+        let (_dir, agent, agent_kp, _) =
+            build_self_fetch_test_agent("absent-own-pair", false).await;
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("cert");
+        let (v3_bytes, digest) = build_signed_v3_announce(
+            &agent_kp,
+            agent.identity.machine_keypair(),
+            user_kp.user_id(),
+            &cert,
+            now,
+        );
+
+        agent
+            .start_identity_listener()
+            .await
+            .expect("start identity listener");
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let observer = spawn_request_observer(&pubsub).await;
+
+        deliver_v3_announce(&agent, &agent_kp, v3_bytes).await;
+        wait_for_fetch_and_request(&agent, &observer, &digest).await;
+
+        observer.abort();
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn v3_ingest_runs_fetch_for_another_agents_announce() {
+        let (_dir, agent, _agent_kp, _user_and_cert) =
+            build_self_fetch_test_agent("other-agent", true).await;
+        let peer_user_kp = identity::UserKeypair::generate().expect("peer user keypair");
+        let peer_agent_kp = identity::AgentKeypair::generate().expect("peer agent keypair");
+        let peer_machine_kp = identity::MachineKeypair::generate().expect("peer machine keypair");
+        let now = Agent::unix_timestamp_secs();
+        let peer_cert = identity::AgentCertificate::issue_with_expiry(
+            &peer_user_kp,
+            &peer_agent_kp,
+            Some(now + 3_600),
+        )
+        .expect("peer cert");
+        let (v3_bytes, peer_digest) = build_signed_v3_announce(
+            &peer_agent_kp,
+            &peer_machine_kp,
+            peer_user_kp.user_id(),
+            &peer_cert,
+            now,
+        );
+
+        agent
+            .start_identity_listener()
+            .await
+            .expect("start identity listener");
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let observer = spawn_request_observer(&pubsub).await;
+
+        deliver_v3_announce(&agent, &peer_agent_kp, v3_bytes).await;
+        wait_for_fetch_and_request(&agent, &observer, &peer_digest).await;
+
+        observer.abort();
+        agent.shutdown().await;
     }
 }
