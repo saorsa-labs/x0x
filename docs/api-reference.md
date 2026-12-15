@@ -654,6 +654,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:12700/status
 #     "cap_bytes_per_sec": 375000,
 #     "site_max_upload_mbps": 8.0,
 #     "site_peer_count": 1,
+#     "site_min_peers": 1,
+#     "site_effective_peers": 1,
 #     "site_cap_active": false,
 #     "forwarded_gossip_degraded": false,
 #     "sent_bytes": { "total": 0, "never_wait": 0, "brief_wait": 0, "forwarded_gossip": 0, "hold_back": 0 },
@@ -726,15 +728,28 @@ configured by `[network] max_upload_mbps` (default `3.0` Mbps on Leaf
 daemons, `null` / measure-only on Full daemons; `0.0` disables the cap on
 any mode, and positive values must be within `0.01..=100000.0` Mbps) and
 per-site sharing configured by `[network] site_max_upload_mbps` (default
-`8.0` Mbps on Leaf, `0.0` disables; live-updated every 30 s to
-`min(node_cap, max(site_max / N_site, 1.0))`, never lowering an explicit
-`max_upload_mbps` and leaving Full untouched; reported via additive
-`site_max_upload_mbps`, `site_peer_count`, and `site_cap_active`) and
-`[network] site_observed_ip` (`"auto"` | `"always"` | `"off"`, default
-`"auto"`, controlling post-grace secondary observed-IP corroboration:
-`"auto"` activates only when `!browsing || !advertising` after a 2-tick / 60 s
-startup grace, `"always"` ignores mDNS flags post-grace for silent multicast
-blackholes such as AP isolation or split VLANs, and `"off"` disables it).
+`8.0` Mbps on Leaf, `0.0` disables) and `[network] site_min_peers`
+(optional `1..=64`, default `1`, setting the minimum peer divisor
+`N_eff = max(site_peer_count, site_min_peers)`). On the default path
+(`site_max_upload_mbps` unset), the cap is live-updated every 30 s to
+`min(node_cap, max(site_max / N_eff, 1.0))`, never lowering an explicit
+`max_upload_mbps` and leaving default-path `shed_normal` egress budgets
+and `Full` untouched. When `[network] site_max_upload_mbps` is set
+explicitly to a positive value on a `Leaf`, it acts as an opt-in
+site-wide ceiling: the `1.0` Mbps floor is dropped (`min(node_cap,
+site_max / N_eff)`), overriding an explicit positive `max_upload_mbps`
+(`max_upload_mbps = 0.0`, `site_max_upload_mbps = 0.0`, and `Full` stay
+untouched), and any already-active `shed_normal` Leaf egress hard limit
+(and soft limit if above hard) is clamped to `<= cap_bytes_per_sec`
+without switching `observe_only` nodes to `shed_normal`. Status reports
+these via additive `site_max_upload_mbps`, `site_peer_count` (raw
+discovered census), `site_min_peers`, `site_effective_peers`, and
+`site_cap_active`, alongside `[network] site_observed_ip` (`"auto"` |
+`"always"` | `"off"`, default `"auto"`, controlling post-grace secondary
+observed-IP corroboration: `"auto"` activates only when
+`!browsing || !advertising` after a 2-tick / 60 s startup grace, `"always"`
+ignores mDNS flags post-grace for silent multicast blackholes such as AP
+isolation or split VLANs, and `"off"` disables it).
 Outbound frames are divided into four classes: `never_wait` (membership,
 revocation carriers, and group-control commits — never waits, still
 counted), `brief_wait` (own direct messages and own publishes — bounded
@@ -1893,7 +1908,7 @@ or an illegal placement; `501` ceremony disabled.
   decimal places).
 
 Optional transport tuning under `[network]` in the daemon TOML (`max_upload_mbps`,
-`site_max_upload_mbps`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
+`site_max_upload_mbps`, `site_min_peers`, `site_observed_ip`, `relay_forward_mode`, `auto_migrate`,
 `standby_relay_failover`, `nat64_synthesis`, `keep_alive_policy`,
 `auto_promote_public`, and `force_advertise_public`) is documented in
 [docs/nat-traversal-strategy.md](nat-traversal-strategy.md) and

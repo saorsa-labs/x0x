@@ -474,23 +474,59 @@ pub struct SiteUploadBudgetPlan {
     pub site_cap_active: bool,
 }
 
+/// Minimum valid value for `[network] site_min_peers`.
+pub const MIN_SITE_MIN_PEERS: usize = 1;
+
+/// Maximum valid value for `[network] site_min_peers`.
+pub const MAX_SITE_MIN_PEERS: usize = 64;
+
+/// Validate an explicit `[network] site_min_peers` value (`1..=64`).
+///
+/// # Errors
+/// Returns a human-readable error if the value is `0` or exceeds `64`.
+pub fn validate_site_min_peers(explicit: Option<usize>) -> Result<(), String> {
+    let Some(peers) = explicit else {
+        return Ok(());
+    };
+    if !(MIN_SITE_MIN_PEERS..=MAX_SITE_MIN_PEERS).contains(&peers) {
+        return Err(format!(
+            "config key `site_min_peers` under `[network]` must be in {MIN_SITE_MIN_PEERS}..={MAX_SITE_MIN_PEERS} (got {peers})"
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve `[network] site_min_peers`, defaulting to `1` and clamping to `1..=64`.
+#[must_use]
+pub fn resolve_site_min_peers(explicit: Option<usize>) -> usize {
+    explicit.map_or(MIN_SITE_MIN_PEERS, |v| {
+        v.clamp(MIN_SITE_MIN_PEERS, MAX_SITE_MIN_PEERS)
+    })
+}
+
 /// Resolve the effective upload cap for a daemon given its participation mode,
 /// optional explicit `[network] max_upload_mbps`, resolved `[network]
-/// site_max_upload_mbps`, and live site peer count `n_site`.
+/// site_max_upload_mbps`, whether `site_max_upload_mbps` was explicitly
+/// configured, and live site peer count `n_site`.
 ///
-/// Formula for default `Leaf` daemons when `site_max_mbps` is active:
-/// `effective = min(node_cap, max(site_max / N_site, 1.0))`.
-/// Explicit `max_upload_mbps` is never lowered and `ParticipationMode::Full`
-/// is never modified.
+/// - Default path (`site_max_explicit == false`): for default `Leaf` daemons,
+///   `effective = min(node_cap, max(site_max / N_site, 1.0))`; an explicit
+///   `max_upload_mbps` is never lowered.
+/// - Opt-in path (`site_max_explicit == true`): for `Leaf` daemons with a
+///   positive `site_max_mbps`, `effective = min(node_cap, site_max / N_site)`
+///   with no `1.0` Mbps floor, even when `max_upload_mbps` is set explicitly.
+/// - `max_upload_mbps = 0.0`, `site_max_upload_mbps = 0.0`, and
+///   `ParticipationMode::Full` remain untouched.
 #[must_use]
 pub fn resolve_site_effective_mbps(
     explicit_node_mbps: Option<f64>,
     mode: ParticipationMode,
     site_max_mbps: Option<f64>,
+    site_max_explicit: bool,
     n_site: usize,
 ) -> SiteUploadBudgetPlan {
     let base_cap = resolve_max_upload_mbps(explicit_node_mbps, mode);
-    if mode != ParticipationMode::Leaf || explicit_node_mbps.is_some() {
+    if mode != ParticipationMode::Leaf || (!site_max_explicit && explicit_node_mbps.is_some()) {
         return SiteUploadBudgetPlan {
             effective_mbps: base_cap,
             site_cap_active: false,
@@ -509,7 +545,11 @@ pub fn resolve_site_effective_mbps(
         };
     };
     let divisor = n_site.max(1) as f64;
-    let site_share = (site_max / divisor).max(SITE_UPLOAD_FLOOR_MBPS);
+    let site_share = if site_max_explicit {
+        site_max / divisor
+    } else {
+        (site_max / divisor).max(SITE_UPLOAD_FLOOR_MBPS)
+    };
     let effective = node_cap.min(site_share);
     SiteUploadBudgetPlan {
         effective_mbps: Some(effective),
@@ -534,12 +574,13 @@ mod tests {
         assert_eq!(default_site, Some(DEFAULT_SITE_MAX_UPLOAD_MBPS));
 
         for n in [0usize, 1, 2] {
-            let plan = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, n);
+            let plan =
+                resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, false, n);
             assert_eq!(plan.effective_mbps, Some(DEFAULT_LEAF_MAX_UPLOAD_MBPS));
             assert!(!plan.site_cap_active, "N={n} should not activate site cap");
         }
 
-        let n3 = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, 3);
+        let n3 = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, false, 3);
         let expected_n3 = 8.0 / 3.0;
         assert!(
             (n3.effective_mbps.expect("n=3 cap") - expected_n3).abs() < 1e-9,
@@ -548,12 +589,13 @@ mod tests {
         );
         assert!(n3.site_cap_active);
 
-        let n4 = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, 4);
+        let n4 = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, false, 4);
         assert_eq!(n4.effective_mbps, Some(2.0));
         assert!(n4.site_cap_active);
 
         for n in [8usize, 9, 12, 50] {
-            let plan = resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, n);
+            let plan =
+                resolve_site_effective_mbps(None, ParticipationMode::Leaf, default_site, false, n);
             assert_eq!(plan.effective_mbps, Some(1.0), "N={n} must hit 1.0 floor");
             assert!(plan.site_cap_active);
         }
@@ -562,35 +604,149 @@ mod tests {
             None,
             ParticipationMode::Leaf,
             resolve_site_max_upload_mbps(Some(0.0)),
+            true,
             10,
         );
         assert_eq!(off.effective_mbps, Some(3.0));
         assert!(!off.site_cap_active);
 
-        let explicit_high =
-            resolve_site_effective_mbps(Some(5.0), ParticipationMode::Leaf, default_site, 10);
+        let explicit_high = resolve_site_effective_mbps(
+            Some(5.0),
+            ParticipationMode::Leaf,
+            default_site,
+            false,
+            10,
+        );
         assert_eq!(explicit_high.effective_mbps, Some(5.0));
         assert!(!explicit_high.site_cap_active);
 
-        let explicit_low =
-            resolve_site_effective_mbps(Some(2.0), ParticipationMode::Leaf, default_site, 10);
+        let explicit_low = resolve_site_effective_mbps(
+            Some(2.0),
+            ParticipationMode::Leaf,
+            default_site,
+            false,
+            10,
+        );
         assert_eq!(explicit_low.effective_mbps, Some(2.0));
         assert!(!explicit_low.site_cap_active);
 
-        let explicit_off =
-            resolve_site_effective_mbps(Some(0.0), ParticipationMode::Leaf, default_site, 10);
+        let explicit_off = resolve_site_effective_mbps(
+            Some(0.0),
+            ParticipationMode::Leaf,
+            default_site,
+            false,
+            10,
+        );
         assert_eq!(explicit_off.effective_mbps, None);
         assert!(!explicit_off.site_cap_active);
 
         let full_default =
-            resolve_site_effective_mbps(None, ParticipationMode::Full, default_site, 10);
+            resolve_site_effective_mbps(None, ParticipationMode::Full, default_site, false, 10);
         assert_eq!(full_default.effective_mbps, None);
         assert!(!full_default.site_cap_active);
 
-        let full_explicit =
-            resolve_site_effective_mbps(Some(4.0), ParticipationMode::Full, default_site, 10);
+        let full_explicit = resolve_site_effective_mbps(
+            Some(4.0),
+            ParticipationMode::Full,
+            default_site,
+            false,
+            10,
+        );
         assert_eq!(full_explicit.effective_mbps, Some(4.0));
         assert!(!full_explicit.site_cap_active);
+    }
+
+    #[test]
+    fn explicit_site_max_bounds_explicit_node_caps_without_floor_inflation() {
+        let site_2 = resolve_site_max_upload_mbps(Some(2.0));
+        assert_eq!(site_2, Some(2.0));
+
+        // N=1: Mac explicit 2.0 -> 2.0, studio1 explicit 3.0 -> min(3.0, 2.0) = 2.0.
+        let mac_n1 =
+            resolve_site_effective_mbps(Some(2.0), ParticipationMode::Leaf, site_2, true, 1);
+        assert_eq!(mac_n1.effective_mbps, Some(2.0));
+        assert!(!mac_n1.site_cap_active);
+        let studio1_n1 =
+            resolve_site_effective_mbps(Some(3.0), ParticipationMode::Leaf, site_2, true, 1);
+        assert_eq!(studio1_n1.effective_mbps, Some(2.0));
+        assert!(studio1_n1.site_cap_active);
+
+        // N=2: both explicit nodes share 2.0 / 2 = 1.0 Mbps each.
+        for explicit_node in [None, Some(2.0), Some(3.0)] {
+            let plan = resolve_site_effective_mbps(
+                explicit_node,
+                ParticipationMode::Leaf,
+                site_2,
+                true,
+                2,
+            );
+            assert_eq!(plan.effective_mbps, Some(1.0));
+            assert!(plan.site_cap_active);
+        }
+
+        // N=3, 4, 8: no 1.0 Mbps floor inflation on explicit site_max_upload_mbps.
+        for (n, expected) in [(3usize, 2.0 / 3.0), (4, 0.5), (8, 0.25)] {
+            let plan =
+                resolve_site_effective_mbps(Some(2.0), ParticipationMode::Leaf, site_2, true, n);
+            assert!(
+                (plan.effective_mbps.expect("effective") - expected).abs() < 1e-9,
+                "N={n}: expected {expected}, got {:?}",
+                plan.effective_mbps
+            );
+            assert!(plan.site_cap_active);
+        }
+
+        // Small explicit budget: 1.5 / 2 = 0.75 Mbps (not inflated to 1.0).
+        let small = resolve_site_effective_mbps(
+            Some(2.0),
+            ParticipationMode::Leaf,
+            resolve_site_max_upload_mbps(Some(1.5)),
+            true,
+            2,
+        );
+        assert_eq!(small.effective_mbps, Some(0.75));
+        assert!(small.site_cap_active);
+
+        // Node cap lower than site share keeps node cap and site_cap_active = false.
+        let lower_node =
+            resolve_site_effective_mbps(Some(0.5), ParticipationMode::Leaf, site_2, true, 2);
+        assert_eq!(lower_node.effective_mbps, Some(0.5));
+        assert!(!lower_node.site_cap_active);
+
+        // 0.0 per-node opt-out still disables the cap even with explicit site_max.
+        let node_off =
+            resolve_site_effective_mbps(Some(0.0), ParticipationMode::Leaf, site_2, true, 2);
+        assert_eq!(node_off.effective_mbps, None);
+        assert!(!node_off.site_cap_active);
+
+        // Full mode remains untouched even with explicit site_max.
+        let full_default =
+            resolve_site_effective_mbps(None, ParticipationMode::Full, site_2, true, 4);
+        assert_eq!(full_default.effective_mbps, None);
+        assert!(!full_default.site_cap_active);
+        let full_explicit =
+            resolve_site_effective_mbps(Some(4.0), ParticipationMode::Full, site_2, true, 4);
+        assert_eq!(full_explicit.effective_mbps, Some(4.0));
+        assert!(!full_explicit.site_cap_active);
+    }
+
+    #[test]
+    fn site_min_peers_validation_and_resolution() {
+        assert!(validate_site_min_peers(None).is_ok());
+        assert!(validate_site_min_peers(Some(1)).is_ok());
+        assert!(validate_site_min_peers(Some(2)).is_ok());
+        assert!(validate_site_min_peers(Some(64)).is_ok());
+
+        let zero_err = validate_site_min_peers(Some(0)).unwrap_err();
+        assert!(zero_err.contains("site_min_peers"));
+        let high_err = validate_site_min_peers(Some(65)).unwrap_err();
+        assert!(high_err.contains("site_min_peers"));
+
+        assert_eq!(resolve_site_min_peers(None), 1);
+        assert_eq!(resolve_site_min_peers(Some(0)), 1);
+        assert_eq!(resolve_site_min_peers(Some(2)), 2);
+        assert_eq!(resolve_site_min_peers(Some(64)), 64);
+        assert_eq!(resolve_site_min_peers(Some(99)), 64);
     }
 
     #[test]
