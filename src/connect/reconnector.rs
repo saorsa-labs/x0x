@@ -534,7 +534,10 @@ impl OnlineReconnector {
                         self.cooldowns.insert(
                             completed.machine_id,
                             CooldownEntry {
-                                failures: entry.failures.saturating_add(1),
+                                // Reset failure backoff on success so a re-drop within
+                                // `success_cooldown` starts at base backoff while retaining
+                                // `direct_failed` path knowledge.
+                                failures: 0,
                                 direct_failed: entry.direct_failed,
                                 expires_at: now.saturating_add(self.config.success_cooldown),
                             },
@@ -1271,7 +1274,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn flapping_link_preserves_backoff_during_cooldown_and_resets_after_expiry() {
+    async fn flapping_link_preserves_direct_failed_during_cooldown_and_uses_base_backoff() {
         let now = 1_700_000_000u64;
         let clock = FakeClock::new(now);
         let peer = candidate(45, now);
@@ -1281,7 +1284,15 @@ mod tests {
             announce_freshness_secs: 7200,
             leaf_mode: false,
         });
-        let dialer = RecordingDialer::always(DialOutcome::Connected(EstablishedPath::Direct));
+        let dialer = RecordingDialer::scripted(
+            vec![
+                DialOutcome::Failed,
+                DialOutcome::Connected(EstablishedPath::Coordinated),
+                DialOutcome::Connected(EstablishedPath::Coordinated),
+                DialOutcome::Connected(EstablishedPath::Direct),
+            ],
+            DialOutcome::Connected(EstablishedPath::Direct),
+        );
         let diag = Arc::new(ReconnectDiagnostics::new());
         let mut engine = OnlineReconnector::new(
             ReconnectorConfig::default(),
@@ -1293,30 +1304,34 @@ mod tests {
         .with_jitter(Arc::new(|| 1.0));
         let shutdown = CancellationToken::new();
 
+        // Direct fails at 5 s, Coordinated succeeds at +10 s -> sets direct_failed=true, failures=0.
         assert_eq!(engine.step(&shutdown).await, 0);
         clock.advance(Duration::from_secs(5));
         assert_eq!(engine.step(&shutdown).await, 1);
         engine.wait_for_completions().await;
-        assert_eq!(dialer.calls().len(), 1);
-
-        clock.advance(Duration::from_secs(1));
-        assert_eq!(engine.step(&shutdown).await, 0);
-        clock.advance(Duration::from_secs(9));
-        assert_eq!(engine.step(&shutdown).await, 0);
-        clock.advance(Duration::from_secs(1));
+        clock.advance(Duration::from_secs(10));
         assert_eq!(engine.step(&shutdown).await, 1);
         engine.wait_for_completions().await;
-        assert_eq!(dialer.calls().len(), 2);
+        assert_eq!(
+            dialer.calls(),
+            vec![
+                (machine_id, DialPath::Direct),
+                (machine_id, DialPath::Coordinated),
+            ]
+        );
 
+        // Re-drop within success_cooldown: first dial uses base backoff (5 s), keeping Coordinated.
         clock.advance(Duration::from_secs(1));
         assert_eq!(engine.step(&shutdown).await, 0);
-        clock.advance(Duration::from_secs(19));
+        clock.advance(Duration::from_secs(4));
         assert_eq!(engine.step(&shutdown).await, 0);
         clock.advance(Duration::from_secs(1));
         assert_eq!(engine.step(&shutdown).await, 1);
         engine.wait_for_completions().await;
         assert_eq!(dialer.calls().len(), 3);
+        assert_eq!(dialer.calls()[2], (machine_id, DialPath::Coordinated));
 
+        // Stay connected past success_cooldown expiry, then drop again: direct_failed resets.
         let mut connected_peer = peer.clone();
         connected_peer.is_connected = true;
         connected_peer.last_disconnect_reason = None;
@@ -1339,6 +1354,84 @@ mod tests {
         engine.wait_for_completions().await;
         assert_eq!(dialer.calls().len(), 4);
         assert_eq!(dialer.calls()[3], (machine_id, DialPath::Direct));
+    }
+
+    #[tokio::test]
+    async fn redrop_within_success_cooldown_uses_base_backoff_after_prior_failures() {
+        let now = 1_700_000_000u64;
+        let clock = FakeClock::new(now);
+        let peer = candidate(46, now);
+        let machine_id = peer.machine_id;
+        let source = FakePeerSource::with_snapshot(ReconnectScanSnapshot {
+            candidates: vec![peer.clone()],
+            announce_freshness_secs: 7200,
+            leaf_mode: false,
+        });
+        let dialer = RecordingDialer::scripted(
+            vec![
+                DialOutcome::Failed,
+                DialOutcome::Failed,
+                DialOutcome::Failed,
+                DialOutcome::Failed,
+                DialOutcome::Failed,
+                DialOutcome::Failed,
+                DialOutcome::Connected(EstablishedPath::HolePunch),
+                DialOutcome::Connected(EstablishedPath::HolePunch),
+            ],
+            DialOutcome::Failed,
+        );
+        let diag = Arc::new(ReconnectDiagnostics::new());
+        let mut engine = OnlineReconnector::new(
+            ReconnectorConfig::default(),
+            Arc::clone(&clock) as Arc<dyn ReconnectClock>,
+            Arc::clone(&source) as Arc<dyn ReconnectPeerSource>,
+            Arc::clone(&dialer) as Arc<dyn ReconnectDialer>,
+            Arc::clone(&diag),
+        )
+        .with_jitter(Arc::new(|| 1.0));
+        let shutdown = CancellationToken::new();
+
+        // Initial tracking, then 6 failures escalating backoff 5 -> 10 -> 20 -> 40 -> 80 -> 160 -> 300 s.
+        assert_eq!(engine.step(&shutdown).await, 0);
+        for wait_secs in [5u64, 10, 20, 40, 80, 160, 300] {
+            clock.advance(Duration::from_secs(wait_secs));
+            assert_eq!(engine.step(&shutdown).await, 1);
+            engine.wait_for_completions().await;
+        }
+        assert_eq!(dialer.calls().len(), 7);
+        assert_eq!(diag.snapshot().failures, 6);
+        assert_eq!(diag.snapshot().successes, 1);
+
+        // Connected for 60 s (well inside the 600 s success_cooldown), then drops again.
+        let mut connected_peer = peer.clone();
+        connected_peer.is_connected = true;
+        connected_peer.last_disconnect_reason = None;
+        source.set_snapshot(ReconnectScanSnapshot {
+            candidates: vec![connected_peer],
+            announce_freshness_secs: 7200,
+            leaf_mode: false,
+        });
+        clock.advance(Duration::from_secs(60));
+        assert_eq!(engine.step(&shutdown).await, 0);
+
+        source.set_snapshot(ReconnectScanSnapshot {
+            candidates: vec![peer],
+            announce_freshness_secs: 7200,
+            leaf_mode: false,
+        });
+        assert_eq!(engine.step(&shutdown).await, 0);
+        assert_eq!(engine.tracked_len(), 1);
+
+        // First dial after re-drop must fire at base backoff (5 s), not 300 s.
+        clock.advance(Duration::from_secs(4));
+        assert_eq!(engine.step(&shutdown).await, 0);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(engine.step(&shutdown).await, 1);
+        engine.wait_for_completions().await;
+
+        assert_eq!(dialer.calls().len(), 8);
+        assert_eq!(dialer.calls()[7], (machine_id, DialPath::Coordinated));
+        assert_eq!(diag.snapshot().successes, 2);
     }
 
     #[tokio::test]
