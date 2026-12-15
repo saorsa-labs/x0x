@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking and behaviour changes
+
+- **Release queued DMs when trusting a sender with the durable owner token (Fable v0.64.0 shakedown item 7) — BEHAVIOUR CHANGE & ADDITIVE API:** Trusting a sender via `POST /contacts/trust`, `POST /contacts`, `PATCH /contacts/:agent_id`, or `POST /agent/card/import` with `Trusted` now drains that sender's pending rows from `dm_requests.db` through the existing accept path (revocation check, durable `history.db` commit, interaction record, and live delivery to `/direct/events`, `/ws/direct`, and webhooks) when the caller holds the durable owner token. Non-owner callers (such as a browser session token) still apply the trust change as before without draining the queue. When one or more queued DMs are released, the response includes the optional additive field `released_queued_dms` (omitted when `0` or when the caller does not hold the durable owner token). Existing response fields and the wire format are unchanged.
+
 ## [0.64.0] - 2026-12-14
 
 ### Breaking and behaviour changes
