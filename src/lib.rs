@@ -1913,6 +1913,10 @@ fn filter_bind_dialable_hints(
 /// the call in a 60 s timeout; this leaves headroom inside it.
 const CONNECT_TO_AGENT_OVERALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(50);
 
+/// Dial cap of [`Agent::connect_from_capability_advert`], for a machine that
+/// is not connected yet.
+const CAPABILITY_ADVERT_DIAL_CAP: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Time kept back for the coordinated dial (Step 5): earlier stages must not
 /// starve the only stage that can hole-punch or relay.
 const CONNECT_TO_AGENT_STEP5_RESERVE: std::time::Duration = std::time::Duration::from_secs(15);
@@ -11229,8 +11233,117 @@ impl Agent {
         &self,
         agent_id: &identity::AgentId,
     ) -> error::Result<connectivity::ConnectOutcome> {
-        self.connect_to_agent_with(agent_id, ColdResolution::Off)
+        let outcome = self
+            .connect_to_agent_with(agent_id, ColdResolution::Off)
+            .await?;
+        if outcome != connectivity::ConnectOutcome::NotFound {
+            return Ok(outcome);
+        }
+        Ok(self
+            .connect_from_capability_advert(agent_id)
             .await
+            .unwrap_or(connectivity::ConnectOutcome::NotFound))
+    }
+
+    /// Connect to an agent that the discovery cache does not hold, through
+    /// the machine that its signed capability advert names.
+    ///
+    /// A daemon that starts after a peer receives that peer's identity
+    /// announcement at the peer's next heartbeat, up to ten minutes later.
+    /// The advert is signed by the agent and the agent sends it on request,
+    /// so this asks for it once (the #1776 addressability refresh, with its
+    /// cooldown) and uses the machine in it. No discovery entry is written,
+    /// and the machine is bound only when an authority store confirms it
+    /// ([`Self::record_dialed_machine`], ADR 0115 §2).
+    ///
+    /// `None` means the agent stays not found.
+    async fn connect_from_capability_advert(
+        &self,
+        agent_id: &identity::AgentId,
+    ) -> Option<connectivity::ConnectOutcome> {
+        if *agent_id == self.agent_id() {
+            return None;
+        }
+        let mut binding = self.capability_store.lookup_binding(agent_id);
+        if binding.is_none() {
+            self.refresh_strict_dm_capability(*agent_id, None, false)
+                .await;
+            binding = self.capability_store.lookup_binding(agent_id);
+        }
+        let machine_id = binding?.machine_id;
+        if machine_id.0 == [0u8; 32] || machine_id == self.machine_id() {
+            return None;
+        }
+        if self.revocation_set.read().await.is_agent_revoked(agent_id)
+            || self.recipient_machine_revoked(&machine_id).await
+            || self
+                .recipient_pairing_denied(agent_id, &machine_id)
+                .await
+                .is_some()
+        {
+            return None;
+        }
+        let blocked = {
+            let contacts = self.contact_store.read().await;
+            contacts.is_revoked(agent_id)
+                || matches!(
+                    trust::TrustEvaluator::new(&contacts).evaluate(&trust::TrustContext {
+                        agent_id,
+                        machine_id: &machine_id,
+                    }),
+                    trust::TrustDecision::RejectBlocked
+                        | trust::TrustDecision::RejectMachineMismatch
+                )
+        };
+        if blocked {
+            return None;
+        }
+
+        let network = self.network.as_ref()?;
+        let peer = ant_quic::PeerId(machine_id.0);
+        let agent_prefix = network::hex_prefix(&agent_id.0, 4);
+        let machine_prefix = network::hex_prefix(&machine_id.0, 4);
+        let outcome = if network.is_connected(&peer).await {
+            connectivity::ConnectOutcome::AlreadyConnected
+        } else {
+            let addrs = {
+                let cache = self.machine_discovery_cache.read().await;
+                cache
+                    .get(&machine_id)
+                    .map(|machine| machine.addresses.clone())
+                    .unwrap_or_default()
+            };
+            if addrs.is_empty() {
+                connectivity::ConnectOutcome::Unreachable
+            } else {
+                match tokio::time::timeout(
+                    CAPABILITY_ADVERT_DIAL_CAP,
+                    network.connect_peer_with_addrs(peer, addrs),
+                )
+                .await
+                {
+                    Ok(Ok((addr, connected))) if connected == peer => {
+                        connectivity::ConnectOutcome::Direct(addr)
+                    }
+                    _ => connectivity::ConnectOutcome::Unreachable,
+                }
+            }
+        };
+        tracing::info!(
+            target: "x0x::connect",
+            stage = "connect_to_agent",
+            %agent_prefix,
+            %machine_prefix,
+            strategy = "capability_advert",
+            %outcome,
+            "agent not in discovery cache; used the machine in its capability advert"
+        );
+        if outcome.is_live_path() {
+            self.record_dialed_machine(agent_id, machine_id, false)
+                .await;
+            self.maybe_warm_reverse_ack_topics(agent_id).await;
+        }
+        Some(outcome)
     }
 
     /// [`Self::connect_to_agent`] for a send whose cold-recipient handling
@@ -16218,7 +16331,9 @@ impl Agent {
                     // Not opted in: today's behaviour, an instant failure
                     // (a gossip fallback, if any, follows).
                     ColdResolution::Off => {
-                        let _ = self.connect_to_agent(agent_id).await;
+                        let _ = self
+                            .connect_to_agent_with(agent_id, ColdResolution::Off)
+                            .await;
                         match self.authorized_registry_machine(agent_id, false).await {
                             Some(id) => (id, "post_connect"),
                             None => {
@@ -52523,6 +52638,166 @@ mod tests {
             .build()
             .await
             .expect("build isolated loopback agent")
+    }
+
+    /// A daemon that starts after a peer holds no discovery entry for that
+    /// peer until the peer's next identity heartbeat (v0.64.0 shakedown,
+    /// findings O4 and R5). The peer's signed capability advert names its
+    /// machine, so a connect by agent id uses the advert.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_to_agent_uses_the_capability_advert_when_discovery_holds_no_entry() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let connect = || async {
+            alice
+                .connect_to_agent(&bob.agent_id())
+                .await
+                .expect("connect_to_agent")
+        };
+
+        // No discovery entry and no advert.
+        assert_eq!(connect().await, connectivity::ConnectOutcome::NotFound);
+
+        // The advert names bob's machine. Alice holds no address for it.
+        assert!(alice.capability_store.insert(
+            bob.agent_id(),
+            bob.machine_id(),
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        ));
+        assert_eq!(connect().await, connectivity::ConnectOutcome::Unreachable);
+
+        // With the address from bob's machine announcement the connect dials.
+        upsert_discovered_machine(
+            &alice.machine_discovery_cache,
+            DiscoveredMachine {
+                machine_id: bob.machine_id(),
+                addresses: vec![bob_addr],
+                announced_at: 0,
+                last_seen: 1,
+                machine_public_key: Vec::new(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        )
+        .await;
+        assert_eq!(
+            connect().await,
+            connectivity::ConnectOutcome::Direct(bob_addr)
+        );
+        assert!(alice_net.is_connected(&bob_peer).await);
+
+        // A machine that is connected already, such as a bootstrap peer.
+        assert_eq!(
+            connect().await,
+            connectivity::ConnectOutcome::AlreadyConnected
+        );
+
+        // The advert is a route for this call. It writes no discovery entry
+        // and no machine binding (ADR 0115 §2).
+        assert!(alice
+            .identity_discovery_cache
+            .read()
+            .await
+            .get(&bob.agent_id())
+            .is_none());
+        assert!(alice
+            .direct_messaging
+            .get_machine_id(&bob.agent_id())
+            .await
+            .is_none());
+
+        let _ = alice.shutdown().await;
+        let _ = bob.shutdown().await;
+    }
+
+    /// The advert route refuses a revoked or blocked agent, and an advert
+    /// without a machine is not a route.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_to_agent_refuses_the_capability_advert_of_a_revoked_or_blocked_agent() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let now = dm::now_unix_ms();
+        let caps = || dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        let connect = |agent: identity::AgentId| {
+            let alice = &alice;
+            async move {
+                alice
+                    .connect_to_agent(&agent)
+                    .await
+                    .expect("connect_to_agent")
+            }
+        };
+
+        // Baseline: an advert for an unblocked agent is a route (here to a
+        // machine with no known address).
+        let plain = identity::AgentId([0x61; 32]);
+        alice
+            .capability_store
+            .insert(plain, identity::MachineId([0x71; 32]), caps(), now);
+        assert_eq!(
+            connect(plain).await,
+            connectivity::ConnectOutcome::Unreachable
+        );
+
+        let no_machine = identity::AgentId([0x62; 32]);
+        alice
+            .capability_store
+            .insert(no_machine, identity::MachineId([0; 32]), caps(), now);
+        assert_eq!(
+            connect(no_machine).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        let blocked = identity::AgentId([0x63; 32]);
+        alice
+            .capability_store
+            .insert(blocked, identity::MachineId([0x73; 32]), caps(), now);
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(blocked, contacts::TrustLevel::Blocked));
+        assert_eq!(
+            connect(blocked).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        let revoked = identity::AgentId([0x64; 32]);
+        alice
+            .capability_store
+            .insert(revoked, identity::MachineId([0x74; 32]), caps(), now);
+        alice.contact_store.write().await.revoke(&revoked, "test");
+        assert_eq!(
+            connect(revoked).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        // Its own id is never looked up through an advert.
+        assert_eq!(
+            connect(alice.agent_id()).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        let _ = alice.shutdown().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
