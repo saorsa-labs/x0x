@@ -307,7 +307,7 @@ assert hmac.compare_digest(sig, mac)  # also check abs(now - int(ts)) < 300
 
 A store value is one key in a KV store. The path is the topic (`demo-store`), not the display name. The value is base64. `tr -d '\n'` is required: GNU and BSD `base64` both wrap long lines.
 
-The create omits `policy`, so the store is `signed`: only the owner writes, and the value is plaintext. A put can publish that value on the store topic. For this ordinary store the daemon can also send the delta, including the value, to non-blocked contacts that advertise a gossip inbox and a KEM key. A reachable contact can receive the plaintext. Those contacts do not have to be members of the store. The copy goes out at once and again after a delay. A `local:` prefix limits a pub/sub topic. It does not stop this copy. Use the example for non-sensitive data. It is not a private store. Group-encrypted stores are in [Stores, files, and history](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/stores.md).
+The create omits `policy`, so the store is `signed`: only the owner writes, and the value is plaintext. A put publishes that value on the store topic, and for ordinary non-`local:` stores the daemon also sends direct delta copies only to non-blocked contacts that joined the store and advertise a gossip inbox and a KEM key (with one retry if delivery fails). Use the example for non-sensitive data. It is not a private store. Group-encrypted stores are in [Stores, files, and history](https://github.com/saorsa-labs/x0x/blob/main/docs/skill/stores.md).
 
 ```bash
 x0x store create demo demo-store           # POST /stores {"name":"demo","topic":"demo-store"}

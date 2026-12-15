@@ -1,6 +1,6 @@
 //! `x0x store` subcommands.
 
-use crate::cli::{encode_segment, print_value, DaemonClient};
+use crate::cli::{encode_segment, print_value, DaemonClient, OutputFormat};
 use anyhow::Result;
 
 /// `x0x store list` — GET /stores.
@@ -20,6 +20,24 @@ pub async fn create(
     topic: &str,
     policy: Option<&str>,
 ) -> Result<()> {
+    create_with_notice_sink(client, name, topic, policy, |note| eprintln!("{note}")).await
+}
+
+fn plain_store_visibility_note(topic: &str) -> &'static str {
+    if topic.starts_with("local:") {
+        "note: this is a plain (unencrypted) local-only store (`local:` topics stay on this daemon and are not sent over the network)."
+    } else {
+        "note: this is a plain (unencrypted) store; values are readable by peers on the topic and direct delta copies go only to peers that joined this store. Use `x0x group store create` for an encrypted store."
+    }
+}
+
+async fn create_with_notice_sink(
+    client: &DaemonClient,
+    name: &str,
+    topic: &str,
+    policy: Option<&str>,
+    mut on_notice: impl FnMut(&str),
+) -> Result<()> {
     client.ensure_running().await?;
     let mut body = serde_json::json!({ "name": name, "topic": topic });
     if let Some(p) = policy {
@@ -27,6 +45,9 @@ pub async fn create(
     }
     let resp = client.post("/stores", &body).await?;
     print_value(client.format(), &resp);
+    if !client.dumping_requests() && matches!(client.format(), OutputFormat::Text) {
+        on_notice(plain_store_visibility_note(topic));
+    }
     Ok(())
 }
 
@@ -261,5 +282,59 @@ mod tests {
         let client = DaemonClient::new(None, Some(&url), crate::cli::OutputFormat::Json).unwrap();
         let result = get(&client, "store-1", "my-key").await;
         assert!(result.is_ok(), "get should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn create_prints_visibility_note_in_text_mode_only_2436() {
+        let mock_resp = serde_json::json!({"ok": true, "id": "demo-store"});
+        let (url, _shutdown) = start_mock_server(mock_resp).await;
+
+        let text_client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
+        let mut text_notes = Vec::new();
+        create_with_notice_sink(&text_client, "demo", "demo-store", None, |n| {
+            text_notes.push(n.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(text_notes.len(), 1);
+        assert!(text_notes[0].contains("plain (unencrypted)"));
+        assert!(text_notes[0].contains("joined this store"));
+        assert!(text_notes[0].contains("x0x group store create"));
+
+        let mut local_notes = Vec::new();
+        create_with_notice_sink(&text_client, "local", "local:demo-store", None, |n| {
+            local_notes.push(n.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(local_notes.len(), 1);
+        assert!(local_notes[0].contains("plain (unencrypted)"));
+        assert!(local_notes[0].contains("local:"));
+
+        let json_client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        let mut json_notes = Vec::new();
+        create_with_notice_sink(&json_client, "demo", "demo-store", None, |n| {
+            json_notes.push(n.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(
+            json_notes.is_empty(),
+            "JSON mode must not emit plain-language visibility notes"
+        );
+
+        let dump_client = DaemonClient::new(None, Some(&url), OutputFormat::Text)
+            .unwrap()
+            .dump_requests(true);
+        let mut dump_notes = Vec::new();
+        create_with_notice_sink(&dump_client, "demo", "demo-store", None, |n| {
+            dump_notes.push(n.to_string())
+        })
+        .await
+        .unwrap();
+        assert!(
+            dump_notes.is_empty(),
+            "--dump-request must not emit visibility notes"
+        );
     }
 }

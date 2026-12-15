@@ -32195,6 +32195,18 @@ impl KvStoreHandle {
         self.peer_id
     }
 
+    /// Remote agents known to have joined this plain KV store (#2436).
+    #[must_use]
+    pub fn joined_peers(&self) -> std::collections::HashSet<identity::AgentId> {
+        self.sync.joined_peers()
+    }
+
+    /// Record a remote agent as having joined this plain KV store (#2436).
+    #[cfg(test)]
+    pub(crate) fn note_joined_peer_for_test(&self, peer: identity::AgentId) {
+        self.sync.note_joined_peer(peer);
+    }
+
     /// True when this handle's store is a group-encrypted store (#341
     /// Phase B). Callers MUST NOT ship the plaintext local delta of such a
     /// store through any side channel (DM direct delivery included) — its
@@ -32974,7 +32986,7 @@ impl KvStoreHandle {
         delta: &kv::KvStoreDelta,
         writer: Option<identity::AgentId>,
     ) -> error::Result<()> {
-        {
+        let outcome = {
             let mut store = self.sync.write().await;
             if store.is_encrypted() || store.is_group_signed() {
                 return Err(error::IdentityError::Storage(std::io::Error::other(
@@ -32983,12 +32995,20 @@ impl KvStoreHandle {
                 )));
             }
             store
-                .merge_delta(delta, peer_id, writer.as_ref())
+                .merge_delta_with_outcome(delta, peer_id, writer.as_ref())
                 .map_err(|e| {
                     error::IdentityError::Storage(std::io::Error::other(format!(
                         "kv direct delta merge failed: {e}",
                     )))
-                })?;
+                })?
+        };
+        if matches!(
+            outcome,
+            kv::store::MergeOutcome::Applied | kv::store::MergeOutcome::SubsumedCheckpoint
+        ) {
+            if let Some(sender) = writer {
+                self.sync.note_joined_peer(sender);
+            }
         }
         self.sync.note_change(kv::KvChangeOrigin::Remote);
         // Direct-delivery deltas mutate state just like the gossip receive
