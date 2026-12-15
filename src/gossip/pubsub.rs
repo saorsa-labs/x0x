@@ -1547,6 +1547,24 @@ struct GroupIdentityContext {
     moves: Arc<RwLock<crate::key_move::MoveState>>,
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct GossipNeighbourTracker {
+    known: HashSet<PeerId>,
+}
+
+impl GossipNeighbourTracker {
+    pub(crate) fn update(&mut self, current: &[PeerId]) -> bool {
+        let gained = !current.is_empty()
+            && (self.known.is_empty() || current.iter().any(|peer| !self.known.contains(peer)));
+        self.known = current.iter().copied().collect();
+        gained
+    }
+
+    pub(crate) fn forget(&mut self, peer: &PeerId) {
+        self.known.remove(peer);
+    }
+}
+
 pub struct PubSubManager {
     network: Arc<NetworkNode>,
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
@@ -1623,6 +1641,8 @@ pub struct PubSubManager {
     publisher_topics: Arc<super::participation::PublisherTopics>,
     local_publish_topics: super::participation::BoundedTopicSet,
     zero_fanout_warns: Mutex<HashMap<String, Instant>>,
+    gossip_neighbour_tracker: std::sync::Mutex<GossipNeighbourTracker>,
+    gossip_neighbour_notify: Arc<tokio::sync::Notify>,
     #[cfg(test)]
     refreshed_topic_ids: std::sync::Mutex<Vec<TopicId>>,
     #[cfg(test)]
@@ -2817,6 +2837,8 @@ impl PubSubManager {
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
             publisher_topics: Arc::default(),
             local_publish_topics: super::participation::BoundedTopicSet::default(),
+            gossip_neighbour_tracker: std::sync::Mutex::new(GossipNeighbourTracker::default()),
+            gossip_neighbour_notify: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             refreshed_topic_ids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -4548,6 +4570,21 @@ impl PubSubManager {
         }
     }
 
+    pub(crate) fn gossip_neighbour_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.gossip_neighbour_notify)
+    }
+
+    pub(crate) async fn note_direct_peer_connected(&self, peer_id: PeerId) {
+        {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.forget(&peer_id);
+        }
+        self.refresh_topic_peers().await;
+    }
+
     /// Re-initialize PlumTree peers for all locally subscribed topics.
     ///
     /// This ensures that newly connected peers are added to the eager set
@@ -4575,6 +4612,20 @@ impl PubSubManager {
         for topic_id in &subscribed_ids {
             self.apply_topic_peers_from_snapshot(*topic_id, &peers, &mut ordered_peers)
                 .await;
+        }
+
+        // Notify after subscribed topics (including IDENTITY_ANNOUNCE_TOPIC) have
+        // updated PlumTree membership, and before the passthrough early return
+        // so Leaf nodes also trigger re-announce on new neighbours.
+        let gained = {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.update(&peers)
+        };
+        if gained {
+            self.gossip_neighbour_notify.notify_one();
         }
 
         if !self.participation().forwards_passthrough() {
@@ -15533,5 +15584,21 @@ mod publish_with_target_tests {
             3072
         );
         assert_eq!(estimate_local_publish_wire_bytes(1024, 20, 0), 12 * 1024);
+    }
+
+    #[test]
+    fn gossip_neighbour_tracker_fires_on_first_and_new_neighbour_only() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let mut tracker = GossipNeighbourTracker::default();
+
+        assert!(!tracker.update(&[]));
+        assert!(tracker.update(&[p1]));
+        assert!(!tracker.update(&[p1]));
+        assert!(tracker.update(&[p1, p2]));
+        assert!(!tracker.update(&[p1]));
+        assert!(tracker.update(&[p1, p2]));
+        tracker.forget(&p1);
+        assert!(tracker.update(&[p1, p2]));
     }
 }

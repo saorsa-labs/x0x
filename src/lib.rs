@@ -903,6 +903,16 @@ pub struct Agent {
     /// disclosure. Loaded at build from the durable record
     /// (`user_consent_path`) when that record names this identity (#1107).
     user_identity_consented: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// In-memory serve gate passed to the announce-blob responder. Enabled
+    /// immediately before publishing a consented V3 announce (with RAII
+    /// rollback if publish fails or is cancelled), while `user_identity_consented`
+    /// and the disk record remain post-publish (#1643).
+    blob_serve_consented: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Number of consented V3 publishes currently in flight.
+    blob_serve_inflight: std::sync::Arc<std::sync::Mutex<usize>>,
+    /// Wakes the identity heartbeat loop to schedule 5/30/120 s repeat
+    /// publishes after a consented disclosure.
+    consented_republish_notify: std::sync::Arc<tokio::sync::Notify>,
     /// Where the durable consent record lives (#1107):
     /// `<identity dir>/user-consent.bin`. `None` when there is no identity
     /// directory and no home directory; consent is then in-memory only.
@@ -2109,6 +2119,180 @@ pub(crate) enum EnrolledOwnerSyncRoute<T> {
 /// between beats. PlumTree forwards each locally authored announcement across
 /// the topic mesh; receivers must not re-publish the same payload as a new
 /// application message.
+struct BlobServeGuard<'a> {
+    blob_serve_consented: &'a std::sync::atomic::AtomicBool,
+    blob_serve_inflight: &'a std::sync::Mutex<usize>,
+    user_identity_consented: &'a std::sync::atomic::AtomicBool,
+    armed: bool,
+}
+
+impl<'a> BlobServeGuard<'a> {
+    fn new(
+        blob_serve_consented: &'a std::sync::atomic::AtomicBool,
+        blob_serve_inflight: &'a std::sync::Mutex<usize>,
+        user_identity_consented: &'a std::sync::atomic::AtomicBool,
+    ) -> Self {
+        Self {
+            blob_serve_consented,
+            blob_serve_inflight,
+            user_identity_consented,
+            armed: false,
+        }
+    }
+
+    fn arm(&mut self) {
+        if self.armed {
+            return;
+        }
+        let mut inflight = self
+            .blob_serve_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *inflight += 1;
+        self.blob_serve_consented
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.armed = true;
+    }
+}
+
+impl Drop for BlobServeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut inflight = self
+            .blob_serve_inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *inflight = inflight.saturating_sub(1);
+        if *inflight == 0
+            && !self
+                .user_identity_consented
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.blob_serve_consented
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Minimum interval (seconds) between peer-triggered identity re-announcements.
+pub(crate) const PEER_REANNOUNCE_MIN_INTERVAL_SECS: u64 = 30;
+
+/// Offsets (seconds) after a consented announce at which the identity
+/// heartbeat republishes so peers recover from initial gossip/blob-fetch loss.
+pub(crate) const CONSENTED_REPUBLISH_OFFSETS_SECS: &[u64] = &[5, 30, 120];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerReannounceDecision {
+    AnnounceNow,
+    DeferredUntil(std::time::Instant),
+    None,
+}
+
+#[derive(Debug)]
+pub(crate) struct PeerReannounceGate {
+    min_interval: std::time::Duration,
+    last_announce: Option<std::time::Instant>,
+    pending: bool,
+}
+
+impl PeerReannounceGate {
+    pub(crate) fn new(min_interval: std::time::Duration) -> Self {
+        Self {
+            min_interval,
+            last_announce: None,
+            pending: false,
+        }
+    }
+
+    pub(crate) fn default_interval() -> Self {
+        Self::new(std::time::Duration::from_secs(
+            PEER_REANNOUNCE_MIN_INTERVAL_SECS,
+        ))
+    }
+
+    pub(crate) fn on_peer_appeared(&mut self, now: std::time::Instant) -> PeerReannounceDecision {
+        match self.last_announce {
+            Some(last) if now.saturating_duration_since(last) < self.min_interval => {
+                self.pending = true;
+                PeerReannounceDecision::DeferredUntil(last + self.min_interval)
+            }
+            _ => {
+                self.last_announce = Some(now);
+                self.pending = false;
+                PeerReannounceDecision::AnnounceNow
+            }
+        }
+    }
+
+    pub(crate) fn on_deferred_deadline(
+        &mut self,
+        now: std::time::Instant,
+    ) -> PeerReannounceDecision {
+        if !self.pending {
+            return PeerReannounceDecision::None;
+        }
+        match self.last_announce {
+            Some(last) if now.saturating_duration_since(last) < self.min_interval => {
+                PeerReannounceDecision::DeferredUntil(last + self.min_interval)
+            }
+            _ => {
+                self.last_announce = Some(now);
+                self.pending = false;
+                PeerReannounceDecision::AnnounceNow
+            }
+        }
+    }
+
+    pub(crate) fn note_announced(&mut self, now: std::time::Instant) {
+        self.last_announce = Some(now);
+        self.pending = false;
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.pending
+            .then(|| self.last_announce.map(|last| last + self.min_interval))
+            .flatten()
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ConsentedRepublishSchedule {
+    remaining_deadlines: std::collections::VecDeque<std::time::Instant>,
+}
+
+impl ConsentedRepublishSchedule {
+    pub(crate) fn arm(&mut self, now: std::time::Instant) {
+        self.remaining_deadlines.clear();
+        for &offset_secs in CONSENTED_REPUBLISH_OFFSETS_SECS {
+            self.remaining_deadlines
+                .push_back(now + std::time::Duration::from_secs(offset_secs));
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.remaining_deadlines.clear();
+    }
+
+    pub(crate) fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.remaining_deadlines.front().copied()
+    }
+
+    pub(crate) fn pop_if_due(&mut self, now: std::time::Instant) -> bool {
+        let mut fired = false;
+        while let Some(&deadline) = self.remaining_deadlines.front() {
+            if deadline <= now {
+                self.remaining_deadlines.pop_front();
+                fired = true;
+            } else {
+                break;
+            }
+        }
+        fired
+    }
+}
+
 pub const IDENTITY_HEARTBEAT_INTERVAL_SECS: u64 = 600;
 
 /// Default TTL for discovered agent cache entries (seconds).
@@ -5877,7 +6061,7 @@ async fn patch_discovery_entry_when_blob_lands(
     digest: &[u8; 32],
     agent_id: &identity::AgentId,
 ) -> bool {
-    let attempts = (announce_blob::BLOB_FETCH_TIMEOUT_SECS * 2).max(1);
+    let attempts = (announce_blob::BLOB_FETCH_TOTAL_WINDOW_SECS + 2).max(1);
     for _ in 0..attempts {
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         let Some(blob) = blob_cache.get(digest).await else {
@@ -7801,9 +7985,9 @@ struct HeartbeatContext {
     machine_cache: std::sync::Arc<
         tokio::sync::RwLock<std::collections::HashMap<identity::MachineId, DiscoveredMachine>>,
     >,
-    /// Whether the user has consented to identity disclosure.  When true,
-    /// heartbeats include `user_id` and `agent_certificate` so they don't
-    /// erase a consented disclosure.
+    /// Whether the user has consented to disclosing their identity in
+    /// announcements.  When true, heartbeats include `user_id` and
+    /// `agent_certificate` so they don't erase a consented disclosure.
     user_identity_consented: std::sync::Arc<std::sync::atomic::AtomicBool>,
     allow_local_discovery_addrs: bool,
     /// Local revocation set — piggybacked on heartbeats for partition-
@@ -17562,21 +17746,27 @@ impl Agent {
         let consent_generation = self
             .user_consent_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        let mut serve_guard = BlobServeGuard::new(
+            &self.blob_serve_consented,
+            &self.blob_serve_inflight,
+            &self.user_identity_consented,
+        );
         let result = self
-            .publish_identity_announcement(include_user_identity, human_consent)
+            .publish_identity_announcement(
+                include_user_identity,
+                human_consent,
+                consent_generation,
+                &mut serve_guard,
+            )
             .await;
         // #1643: record consent only after the disclosure actually
         // published (as on main). A publish that fails, or whose future is
         // dropped mid-await (a client disconnect aborts the
         // `POST /announce` handler), never reaches this line, so consent
         // cannot turn on without a published disclosure and heartbeats
-        // never escalate to identity beats on their own. There is nothing
-        // to restore on failure, so concurrent disclosures need no lock:
-        // the only write is this monotone `true`, and a failed call never
-        // touches the flag. #1107 adds one other writer, the explicit
-        // withdrawal; `user_consent_record_lock` orders the two, and the
-        // generation read above lets a completed withdrawal win over an
-        // announce that was already in flight.
+        // never escalate to identity beats on their own. The in-memory
+        // blob-serve flag armed just before the V3 publish is rolled back
+        // by `serve_guard`'s Drop if publish fails or is cancelled.
         if result.is_ok() && include_user_identity && human_consent {
             #[cfg(test)]
             {
@@ -17637,7 +17827,15 @@ impl Agent {
                 }
             }
         }
-        self.user_identity_consented.store(true, Ordering::Release);
+        {
+            let _inflight_guard = self
+                .blob_serve_inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.user_identity_consented.store(true, Ordering::Release);
+            self.blob_serve_consented.store(true, Ordering::Release);
+        }
+        self.consented_republish_notify.notify_one();
     }
 
     /// Whether the user has consented to user-identity disclosure, so the
@@ -17676,7 +17874,15 @@ impl Agent {
         self.user_consent_generation.fetch_add(1, Ordering::AcqRel);
         self.user_consent_record_saved
             .store(false, Ordering::Release);
-        self.user_identity_consented.store(false, Ordering::Release);
+        {
+            let _inflight_guard = self
+                .blob_serve_inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.user_identity_consented.store(false, Ordering::Release);
+            self.blob_serve_consented.store(false, Ordering::Release);
+        }
+        self.consented_republish_notify.notify_one();
         let Some(path) = &self.user_consent_path else {
             return Ok(());
         };
@@ -17711,6 +17917,8 @@ impl Agent {
         &self,
         include_user_identity: bool,
         human_consent: bool,
+        consent_generation: u64,
+        serve_guard: &mut BlobServeGuard<'_>,
     ) -> error::Result<()> {
         let runtime = self.gossip_runtime.as_ref().ok_or_else(|| {
             error::IdentityError::Storage(std::io::Error::other(
@@ -17942,6 +18150,16 @@ impl Agent {
                         "failed to serialize v3 announcement: {e}"
                     ))
                 })?;
+                if include_user_identity && human_consent && announcement.user_id.is_some() {
+                    let _guard = self.user_consent_record_lock.lock().await;
+                    if self
+                        .user_consent_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == consent_generation
+                    {
+                        serve_guard.arm();
+                    }
+                }
                 runtime
                     .pubsub()
                     .publish(
@@ -20474,7 +20692,7 @@ impl Agent {
             std::sync::Arc::clone(runtime.pubsub()),
             std::sync::Arc::clone(&self.announce_blob_cache),
             std::sync::Arc::clone(&self.own_cert_pair),
-            std::sync::Arc::clone(&self.user_identity_consented),
+            std::sync::Arc::clone(&self.blob_serve_consented),
         )
         .await
         {
@@ -24409,6 +24627,14 @@ impl Agent {
                             )
                             .await;
                         }
+                        if let Some(runtime) = gossip_runtime.as_ref() {
+                            runtime
+                                .pubsub()
+                                .note_direct_peer_connected(saorsa_gossip_types::PeerId::new(
+                                    peer_id,
+                                ))
+                                .await;
+                        }
                     }
                     network::NetworkEvent::PeerDisconnected { peer_id, reason } => {
                         let machine_id = identity::MachineId(peer_id);
@@ -26900,28 +27126,114 @@ impl Agent {
             revocation_seen: self.revocation_seen_sources(),
         };
         let relay_notify = ctx.network.relay_public_addr_notifier();
+        let neighbour_notify = ctx.runtime.pubsub().gossip_neighbour_notifier();
+        let consented_republish_notify = std::sync::Arc::clone(&self.consented_republish_notify);
+        let shutdown_token = self.shutdown_token.clone();
         let handle = tokio::task::spawn(async move {
             const MIN_RELAY_ANNOUNCE_INTERVAL: std::time::Duration =
                 std::time::Duration::from_secs(5);
             let mut ticker =
                 tokio::time::interval(std::time::Duration::from_secs(ctx.interval_secs));
             ticker.tick().await; // skip first immediate tick
+                                 // Drain any pre-start neighbour permit already covered by join_network's initial announce.
+            tokio::select! {
+                biased;
+                () = neighbour_notify.notified() => {}
+                () = std::future::ready(()) => {}
+            }
             let mut last_relay_announce: Option<std::time::Instant> = None;
+            let mut peer_gate = PeerReannounceGate::default_interval();
+            let mut consented_republish = ConsentedRepublishSchedule::default();
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {}
-                    _ = relay_notify.notified() => {
+                if !ctx
+                    .user_identity_consented
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    consented_republish.clear();
+                }
+                let combined_deadline = match (
+                    peer_gate.next_deadline(),
+                    consented_republish.next_deadline(),
+                ) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                let (should_announce, include_control_carriers) = tokio::select! {
+                    () = shutdown_token.cancelled() => break,
+                    _ = ticker.tick() => {
+                        peer_gate.note_announced(tokio::time::Instant::now().into_std());
+                        (true, true)
+                    }
+                    () = relay_notify.notified() => {
                         if let Some(prev) = last_relay_announce {
                             let elapsed = prev.elapsed();
                             if elapsed < MIN_RELAY_ANNOUNCE_INTERVAL {
                                 tokio::time::sleep(MIN_RELAY_ANNOUNCE_INTERVAL - elapsed).await;
                             }
                         }
-                        last_relay_announce = Some(std::time::Instant::now());
+                        let now = tokio::time::Instant::now().into_std();
+                        last_relay_announce = Some(now);
+                        peer_gate.note_announced(now);
+                        (true, true)
                     }
-                }
-                if let Err(e) = ctx.announce().await {
-                    tracing::warn!("identity heartbeat announce failed: {e}");
+                    () = neighbour_notify.notified() => {
+                        let now = tokio::time::Instant::now().into_std();
+                        (
+                            matches!(
+                                peer_gate.on_peer_appeared(now),
+                                PeerReannounceDecision::AnnounceNow
+                            ),
+                            false,
+                        )
+                    }
+                    () = consented_republish_notify.notified() => {
+                        if ctx
+                            .user_identity_consented
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            consented_republish.arm(tokio::time::Instant::now().into_std());
+                        } else {
+                            consented_republish.clear();
+                        }
+                        (false, false)
+                    }
+                    () = async {
+                        match combined_deadline {
+                            Some(deadline) => {
+                                let now = tokio::time::Instant::now().into_std();
+                                tokio::time::sleep(deadline.saturating_duration_since(now)).await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        let now = tokio::time::Instant::now().into_std();
+                        let mut fire = false;
+                        if ctx
+                            .user_identity_consented
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            if consented_republish.pop_if_due(now) {
+                                fire = true;
+                                peer_gate.note_announced(now);
+                            }
+                        } else {
+                            consented_republish.clear();
+                        }
+                        if !fire
+                            && matches!(
+                                peer_gate.on_deferred_deadline(now),
+                                PeerReannounceDecision::AnnounceNow
+                            )
+                        {
+                            fire = true;
+                        }
+                        (fire, false)
+                    }
+                };
+                if should_announce {
+                    if let Err(e) = ctx.announce_with_options(include_control_carriers).await {
+                        tracing::warn!("identity heartbeat announce failed: {e}");
+                    }
                 }
             }
         });
@@ -29239,7 +29551,7 @@ impl AgentBuilder {
 
     /// Set the identity heartbeat re-announcement interval.
     ///
-    /// Defaults to [`IDENTITY_HEARTBEAT_INTERVAL_SECS`] (300 seconds).
+    /// Defaults to [`IDENTITY_HEARTBEAT_INTERVAL_SECS`] (600 seconds).
     ///
     /// # Arguments
     ///
@@ -30164,6 +30476,11 @@ impl AgentBuilder {
             user_identity_consented: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 user_consent_loaded,
             )),
+            blob_serve_consented: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                user_consent_loaded,
+            )),
+            blob_serve_inflight: std::sync::Arc::new(std::sync::Mutex::new(0)),
+            consented_republish_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             user_consent_path,
             user_consent_record_lock: tokio::sync::Mutex::new(()),
             user_consent_generation: std::sync::atomic::AtomicU64::new(0),
@@ -45496,6 +45813,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn peer_reannounce_gate_rate_limits_to_30s_and_coalesces_burst() {
+        let t0 = std::time::Instant::now();
+        let mut gate = PeerReannounceGate::default_interval();
+        assert_eq!(
+            gate.on_peer_appeared(t0),
+            PeerReannounceDecision::AnnounceNow
+        );
+        assert!(gate.next_deadline().is_none());
+
+        let t1 = t0 + std::time::Duration::from_secs(5);
+        assert_eq!(
+            gate.on_peer_appeared(t1),
+            PeerReannounceDecision::DeferredUntil(t0 + std::time::Duration::from_secs(30))
+        );
+        let t2 = t0 + std::time::Duration::from_secs(10);
+        assert_eq!(
+            gate.on_peer_appeared(t2),
+            PeerReannounceDecision::DeferredUntil(t0 + std::time::Duration::from_secs(30))
+        );
+        assert_eq!(
+            gate.next_deadline(),
+            Some(t0 + std::time::Duration::from_secs(30))
+        );
+
+        let t3 = t0 + std::time::Duration::from_secs(29);
+        assert_eq!(
+            gate.on_deferred_deadline(t3),
+            PeerReannounceDecision::DeferredUntil(t0 + std::time::Duration::from_secs(30))
+        );
+        let t4 = t0 + std::time::Duration::from_secs(30);
+        assert_eq!(
+            gate.on_deferred_deadline(t4),
+            PeerReannounceDecision::AnnounceNow
+        );
+        assert!(gate.next_deadline().is_none());
+        assert_eq!(gate.on_deferred_deadline(t4), PeerReannounceDecision::None);
+    }
+
+    #[test]
+    fn consented_republish_schedule_fires_at_5_30_120s_and_clears_on_withdrawal() {
+        let t0 = std::time::Instant::now();
+        let mut schedule = ConsentedRepublishSchedule::default();
+        assert!(schedule.next_deadline().is_none());
+
+        schedule.arm(t0);
+        assert_eq!(
+            schedule.next_deadline(),
+            Some(t0 + std::time::Duration::from_secs(5))
+        );
+        assert!(!schedule.pop_if_due(t0 + std::time::Duration::from_secs(4)));
+        assert!(schedule.pop_if_due(t0 + std::time::Duration::from_secs(5)));
+        assert_eq!(
+            schedule.next_deadline(),
+            Some(t0 + std::time::Duration::from_secs(30))
+        );
+        assert!(schedule.pop_if_due(t0 + std::time::Duration::from_secs(30)));
+        assert_eq!(
+            schedule.next_deadline(),
+            Some(t0 + std::time::Duration::from_secs(120))
+        );
+
+        schedule.clear();
+        assert!(schedule.next_deadline().is_none());
+        assert!(!schedule.pop_if_due(t0 + std::time::Duration::from_secs(120)));
+    }
+
+    #[tokio::test]
+    async fn neighbour_trigger_reannounces_and_respects_consent_and_30s_rate_limit() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = Agent::builder()
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("loopback agent builds");
+
+        let runtime = agent
+            .gossip_runtime
+            .as_ref()
+            .expect("gossip runtime")
+            .clone();
+        let mut wire = runtime
+            .pubsub()
+            .subscribe(IDENTITY_ANNOUNCE_TOPIC.to_string())
+            .await;
+
+        agent
+            .start_identity_heartbeat()
+            .await
+            .expect("heartbeat starts");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        runtime.pubsub().gossip_neighbour_notifier().notify_one();
+        let first = next_v3_announcement(&mut wire).await;
+        assert_eq!(
+            first.payload_version, 0,
+            "unconsented neighbour-triggered re-announce must stay anonymous"
+        );
+
+        runtime.pubsub().gossip_neighbour_notifier().notify_one();
+        let second = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            next_v3_announcement(&mut wire),
+        )
+        .await;
+        assert!(
+            second.is_err(),
+            "second neighbour notification inside 30 s window must be rate-limited"
+        );
+
+        agent.shutdown().await;
+    }
+
     /// #650 regression: a loopback-bound daemon's gossip advert must agree
     /// with its agent card (#638/#649). ant-quic 0.27.50 honours the
     /// explicit P2P bind, so every other interface address (LAN,
@@ -58081,6 +58515,147 @@ mod announce_blob_consent_tests {
             1,
             "renewed digest must be served while consented"
         );
+
+        observer.abort();
+        agent.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn blob_responder_serves_cert_immediately_after_consented_publish_before_disk_persist() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let user_kp = identity::UserKeypair::generate().expect("user keypair");
+        let agent_kp = identity::AgentKeypair::generate().expect("agent keypair");
+        let now = Agent::unix_timestamp_secs();
+        let cert =
+            identity::AgentCertificate::issue_with_expiry(&user_kp, &agent_kp, Some(now + 3_600))
+                .expect("cert");
+        storage::save_user_keypair_to(&user_kp, dir.path().join("user.key"))
+            .await
+            .expect("save user key");
+        storage::save_agent_keypair_to(&agent_kp, dir.path().join("agent.key"))
+            .await
+            .expect("save agent key");
+        storage::save_agent_certificate_to(&cert, dir.path().join("agent.cert"))
+            .await
+            .expect("save cert");
+
+        // Verify a failed consented disclosure rolls back blob_serve_consented (#1643).
+        let unnetworked = Agent::builder()
+            .with_machine_key(dir.path().join("unnet-machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_agent_cert_path(dir.path().join("agent.cert"))
+            .with_user_key_path(dir.path().join("user.key"))
+            .build()
+            .await
+            .expect("unnetworked agent builds");
+        assert!(unnetworked.announce_identity(true, true).await.is_err());
+        assert!(!unnetworked
+            .blob_serve_consented
+            .load(std::sync::atomic::Ordering::Acquire));
+
+        let config = network::NetworkConfig {
+            bind_addr: Some("127.0.0.1:0".parse().expect("loopback addr literal")),
+            bootstrap_nodes: Vec::new(),
+            network_id: Some(format!("blob-early-serve-{}", rand::random::<u32>())),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+        let agent = Arc::new(
+            Agent::builder()
+                .with_identity_dir(dir.path())
+                .with_machine_key(dir.path().join("machine.key"))
+                .with_agent_key_path(dir.path().join("agent.key"))
+                .with_agent_cert_path(dir.path().join("agent.cert"))
+                .with_user_key_path(dir.path().join("user.key"))
+                .with_contact_store_path(dir.path().join("contacts.json"))
+                .with_peer_cache_disabled()
+                .with_network_config(config)
+                .build()
+                .await
+                .expect("loopback agent builds"),
+        );
+
+        let user_id = Some(user_kp.user_id());
+        let digest = announce_v3::cert_digest(&user_id, &Some(cert));
+        agent
+            .start_capability_advert_service()
+            .await
+            .expect("start capability advert service");
+
+        let pubsub = Arc::clone(
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub(),
+        );
+        let mut sub = pubsub
+            .subscribe(announce_blob::ANNOUNCE_BLOB_TOPIC.to_string())
+            .await;
+        let counts = Arc::new(Mutex::new(HashMap::<[u8; 32], usize>::new()));
+        let task_counts = Arc::clone(&counts);
+        let observer = tokio::spawn(async move {
+            while let Some(message) = sub.recv().await {
+                let Some(payload) = message
+                    .payload
+                    .strip_prefix(announce_blob::ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                else {
+                    continue;
+                };
+                let Some(response) = announce_blob::decode_blob_response(payload) else {
+                    continue;
+                };
+                let digest: [u8; 32] = blake3::hash(&response.announcement_bytes).into();
+                *task_counts
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(digest)
+                    .or_insert(0) += 1;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+        *agent.consented_publish_test_gate.lock().expect("gate lock") =
+            Some((reached_tx, resume_rx));
+        let announce_task = tokio::spawn({
+            let agent = Arc::clone(&agent);
+            async move { agent.announce_identity(true, true).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("consented announce reaches gate after publish")
+            .expect("publish completed");
+
+        assert!(!agent.user_identity_consented());
+        assert!(!dir.path().join("user-consent.bin").exists());
+
+        let requester = identity::AgentKeypair::generate()
+            .expect("requester keypair")
+            .agent_id();
+        pubsub
+            .publish(
+                announce_blob::ANNOUNCE_BLOB_TOPIC.to_string(),
+                bytes::Bytes::from(announce_blob::encode_blob_request(&digest, &requester)),
+            )
+            .await
+            .expect("publish blob request before disk record");
+        wait_for_response_count(&counts, &digest, 1).await;
+        assert_eq!(
+            response_count(&counts, &digest),
+            1,
+            "responder must serve cert right after consented publish before disk persist"
+        );
+
+        let _ = resume_tx.send(());
+        announce_task
+            .await
+            .expect("announce task")
+            .expect("consented announce succeeds");
+        assert!(agent.user_identity_consented());
+        assert!(dir.path().join("user-consent.bin").exists());
 
         observer.abort();
         agent.shutdown().await;
