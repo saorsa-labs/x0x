@@ -5412,6 +5412,19 @@ impl NetworkNode {
             })
     }
 
+    /// Return `true` when the live QUIC connection to `peer_id` currently uses
+    /// a transport-level relay (`TraversalMethod::Relay`, e.g., MASQUE).
+    pub(crate) async fn is_peer_relayed(&self, peer_id: &AntPeerId) -> bool {
+        let Some(node) = self.node.read().await.as_ref().cloned() else {
+            return false;
+        };
+        node.connected_peers()
+            .await
+            .into_iter()
+            .find(|conn| conn.peer_id == *peer_id)
+            .is_some_and(|conn| matches!(conn.traversal_method, ant_quic::TraversalMethod::Relay))
+    }
+
     fn peer_needs_pre_send_probe(
         health: &ant_quic::ConnectionHealth,
         idle_for: Duration,

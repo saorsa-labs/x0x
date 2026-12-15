@@ -619,6 +619,7 @@ fn decode_versioned<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     max_wire_bytes: usize,
     detect_unknown: fn(&[u8]) -> Option<String>,
+    report_unknown: bool,
 ) -> Result<T, LeafProtocolError> {
     if bytes.len() > max_wire_bytes {
         return Err(LeafProtocolError::FrameTooLarge(bytes.len()));
@@ -628,13 +629,18 @@ fn decode_versioned<T: for<'de> Deserialize<'de>>(
     }
     let version = bytes[prefix.len()];
     if version != LEAF_PROTOCOL_VERSION {
-        let _ = crate::wire_compat::note_unknown(wire_type, format!("leaf wire version {version}"));
+        if report_unknown {
+            let _ =
+                crate::wire_compat::note_unknown(wire_type, format!("leaf wire version {version}"));
+        }
         return Err(LeafProtocolError::UnsupportedVersion(version));
     }
     let body = &bytes[prefix.len() + 1..];
     let (decoded, remainder) = postcard::take_from_bytes::<T>(body).map_err(|e| {
         if let Some(detail) = detect_unknown(body) {
-            let _ = crate::wire_compat::note_unknown(wire_type, detail);
+            if report_unknown {
+                let _ = crate::wire_compat::note_unknown(wire_type, detail);
+            }
             LeafProtocolError::UnknownVariant
         } else {
             LeafProtocolError::Decode(e.to_string())
@@ -662,6 +668,25 @@ impl LeafFilterMessage {
             bytes,
             MAX_LEAF_FILTER_WIRE_BYTES,
             detect_leaf_filter_unknown_variant,
+            true,
+        )?;
+        msg.validate()?;
+        Ok(msg)
+    }
+
+    /// Decode a versioned `X0XFLT` frame without logging or incrementing
+    /// `wire_compat` unknown-variant counters.
+    ///
+    /// Use in local/speculative classifiers where user text starting with
+    /// `X0XFLT` may be probed alongside real Leaf frames.
+    pub fn decode_quiet(bytes: &[u8]) -> Result<Self, LeafProtocolError> {
+        let msg: Self = decode_versioned(
+            "LeafFilterMessage",
+            LEAF_FILTER_PREFIX,
+            bytes,
+            MAX_LEAF_FILTER_WIRE_BYTES,
+            detect_leaf_filter_unknown_variant,
+            false,
         )?;
         msg.validate()?;
         Ok(msg)
@@ -715,6 +740,25 @@ impl LeafLightPushMessage {
             bytes,
             MAX_LEAF_LIGHTPUSH_WIRE_BYTES,
             detect_leaf_lightpush_unknown_variant,
+            true,
+        )?;
+        msg.validate()?;
+        Ok(msg)
+    }
+
+    /// Decode a versioned `X0XLTP` frame without logging or incrementing
+    /// `wire_compat` unknown-variant counters.
+    ///
+    /// Use in local/speculative classifiers where user text starting with
+    /// `X0XLTP` may be probed alongside real Leaf frames.
+    pub fn decode_quiet(bytes: &[u8]) -> Result<Self, LeafProtocolError> {
+        let msg: Self = decode_versioned(
+            "LeafLightPushMessage",
+            LEAF_LIGHTPUSH_PREFIX,
+            bytes,
+            MAX_LEAF_LIGHTPUSH_WIRE_BYTES,
+            detect_leaf_lightpush_unknown_variant,
+            false,
         )?;
         msg.validate()?;
         Ok(msg)
@@ -1315,6 +1359,7 @@ mod tests {
 
     #[test]
     fn leaf_filter_and_lightpush_round_trip_and_enforce_adr0085_dm_cap_and_unknown_variants() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
         let topic_id = leaf_topic_id("x0x.groups.public.v1");
         let req = LeafFilterMessage::Request {
             request_id: 42,
@@ -1376,6 +1421,60 @@ mod tests {
         assert_eq!(
             LeafLightPushMessage::decode(&lp_trailing),
             Err(LeafProtocolError::TrailingBytes(1))
+        );
+    }
+
+    #[test]
+    fn leaf_decode_quiet_never_counts_unknown_variants() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        let flt = LeafFilterMessage::Request {
+            request_id: 1,
+            op: LeafFilterOp::Ping,
+        };
+        let flt_wire = flt.encode().expect("encode filter");
+        assert_eq!(
+            LeafFilterMessage::decode_quiet(&flt_wire).expect("decode_quiet filter"),
+            flt
+        );
+
+        let ltp = LeafLightPushMessage::Request {
+            request_id: 2,
+            topic: "t".to_string(),
+            payload: vec![1, 2, 3],
+        };
+        let ltp_wire = ltp.encode().expect("encode lightpush");
+        assert_eq!(
+            LeafLightPushMessage::decode_quiet(&ltp_wire).expect("decode_quiet lightpush"),
+            ltp
+        );
+
+        assert!(matches!(
+            LeafFilterMessage::decode_quiet(b"X0XFLT is how my message starts"),
+            Err(LeafProtocolError::UnsupportedVersion(_))
+        ));
+        assert!(matches!(
+            LeafLightPushMessage::decode_quiet(b"X0XLTP hello"),
+            Err(LeafProtocolError::UnsupportedVersion(_))
+        ));
+        assert_eq!(
+            LeafFilterMessage::decode_quiet(b"X0XFLT\x01\x63"),
+            Err(LeafProtocolError::UnknownVariant)
+        );
+        assert_eq!(
+            LeafLightPushMessage::decode_quiet(b"X0XLTP\x01\x63"),
+            Err(LeafProtocolError::UnknownVariant)
+        );
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
         );
     }
 

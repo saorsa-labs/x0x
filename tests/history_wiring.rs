@@ -76,6 +76,42 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         x0x::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
     public_group_bootstrap_v2
         .extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
+    let leaf_filter_request = x0x::leaf_protocol::LeafFilterMessage::Request {
+        request_id: 1,
+        op: x0x::leaf_protocol::LeafFilterOp::Subscribe {
+            topics: vec![[7; 32]],
+            lease_secs: 300,
+        },
+    }
+    .encode()
+    .expect("encode leaf filter request");
+    let leaf_filter_response = x0x::leaf_protocol::LeafFilterMessage::Response {
+        request_id: 1,
+        status: x0x::leaf_protocol::LeafFilterStatus::Accepted,
+        active_topic_count: 1,
+        lease_secs: 300,
+    }
+    .encode()
+    .expect("encode leaf filter response");
+    let leaf_filter_push = x0x::leaf_protocol::LeafFilterMessage::Push {
+        topic_id: [7; 32],
+        payload: b"a topic message a relay forwards".to_vec(),
+    }
+    .encode()
+    .expect("encode leaf filter push");
+    let leaf_lightpush_request = x0x::leaf_protocol::LeafLightPushMessage::Request {
+        request_id: 2,
+        topic: "t".into(),
+        payload: b"a topic message a leaf publishes".to_vec(),
+    }
+    .encode()
+    .expect("encode leaf lightpush request");
+    let leaf_lightpush_response = x0x::leaf_protocol::LeafLightPushMessage::Response {
+        request_id: 2,
+        status: x0x::leaf_protocol::LeafLightPushStatus::Accepted,
+    }
+    .encode()
+    .expect("encode leaf lightpush response");
 
     vec![
         ("file-chunk", chunk),
@@ -179,6 +215,11 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         ("ltc-card-frame", ltc_card),
         ("exec-frame", exec),
         ("voice-signaling-frame", voice_sig),
+        ("leaf-filter-request", leaf_filter_request),
+        ("leaf-filter-response", leaf_filter_response),
+        ("leaf-filter-push", leaf_filter_push),
+        ("leaf-lightpush-request", leaf_lightpush_request),
+        ("leaf-lightpush-response", leaf_lightpush_response),
     ]
 }
 

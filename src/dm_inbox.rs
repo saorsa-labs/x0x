@@ -3590,7 +3590,7 @@ impl InboxPipeline {
         sender_public_key: Vec<u8>,
         payload: Bytes,
     ) -> bool {
-        let Ok(envelope) = DmEnvelope::from_wire_bytes(&payload) else {
+        let Ok(envelope) = DmEnvelope::from_wire_bytes_quiet(&payload) else {
             return false;
         };
         if !matches!(envelope.body, DmBody::Ack(_)) {
