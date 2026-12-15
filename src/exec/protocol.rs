@@ -231,6 +231,18 @@ pub fn decode_frame_payload(payload: &[u8]) -> Result<ExecFrame, ProtocolError> 
         .map_err(|e| ProtocolError::Decode(e.to_string()))
 }
 
+/// Decode an exec payload without logging or incrementing `wire_compat`
+/// unknown-variant counters.
+///
+/// Use in local/speculative classifiers where user text starting with
+/// `x0x-exec-v1\0` may be probed alongside real exec frames.
+pub fn decode_frame_payload_quiet(payload: &[u8]) -> Result<ExecFrame, ProtocolError> {
+    let Some(frame_bytes) = payload.strip_prefix(EXEC_DM_PREFIX) else {
+        return Err(ProtocolError::MissingPrefix);
+    };
+    bincode::deserialize(frame_bytes).map_err(|e| ProtocolError::Decode(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
