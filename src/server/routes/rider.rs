@@ -599,11 +599,15 @@ fn verified_rider_dm(
 async fn latest_visible_id_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
+    after_id: u64,
 ) -> Result<u64, String> {
     let (raw_rows, _, batch_max_id, _) =
-        collect_candidate_rows_for_rider(state, record, 0, None, None).await?;
+        collect_candidate_rows_for_rider(state, record, after_id, None, None).await?;
     let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
-    Ok(filtered.last().map(|r| row_id_u64(r.id)).unwrap_or(0))
+    Ok(filtered
+        .last()
+        .map(|r| row_id_u64(r.id))
+        .unwrap_or(after_id))
 }
 
 async fn match_visible_msg_ids_for_rider(
@@ -1030,7 +1034,7 @@ pub(in crate::server) async fn rider_inbox_ack(
             }
         };
     if let Some(requested_up_to) = req.up_to_id {
-        let all_visible_max_id = match latest_visible_id_for_rider(&state, &record).await {
+        let all_visible_max_id = match latest_visible_id_for_rider(&state, &record, cursor).await {
             Ok(id) => id,
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };

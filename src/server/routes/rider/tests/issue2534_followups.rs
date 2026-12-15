@@ -279,6 +279,7 @@ impl Local {
         let revoked = agent.revocation_set();
         let requests = agent.dm_requests_store();
         let gate = crate::RawDirectPolicyGate {
+            local_agent_id: agent.agent_id(),
             owner_trust: agent.owner_trust(),
             discovery_cache: cache.as_ref(),
             revocation_set: revoked.as_ref(),
@@ -947,7 +948,7 @@ async fn ack_clamp_uses_visibility_filter_and_stops_before_busy_row() {
 
     {
         let _held = store.hold_state_for_testing();
-        let latest = latest_visible_id_for_rider(&local.state, &rider.record)
+        let latest = latest_visible_id_for_rider(&local.state, &rider.record, 0)
             .await
             .unwrap();
         assert_eq!(
@@ -958,7 +959,7 @@ async fn ack_clamp_uses_visibility_filter_and_stops_before_busy_row() {
 
     // Once evidence is free and unannounced becomes announced, latest advances to row 5.
     local.announce(&unannounced, Some(&user_b)).await;
-    let latest_after = latest_visible_id_for_rider(&local.state, &rider.record)
+    let latest_after = latest_visible_id_for_rider(&local.state, &rider.record, visible_id)
         .await
         .unwrap();
     assert!(latest_after > visible_id);
