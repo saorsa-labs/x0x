@@ -13794,7 +13794,18 @@ impl Agent {
                     OutboundHistoryOutcome::Mirror => history::OutboundDmWrite::Attempt,
                     OutboundHistoryOutcome::Outbox => history::OutboundDmWrite::Queue,
                 };
-                history_handle.record_outbound_dm(record, request_id, write);
+                if *to == self.identity.agent_id()
+                    && matches!(outcome, OutboundHistoryOutcome::Mirror)
+                    && payload.starts_with(dm::OWNER_RIDER_DM_PREFIX)
+                {
+                    // Loopback owner->rider DMs wake `/rider/events` right after send returns;
+                    // await SQLite commit so the woken reader immediately sees the row.
+                    let _ = history_handle
+                        .record_outbound_dm_committed(record, request_id, write)
+                        .await;
+                } else {
+                    history_handle.record_outbound_dm(record, request_id, write);
+                }
                 if matches!(outcome, OutboundHistoryOutcome::Mirror) {
                     guard = Some(OutboundDmMirror {
                         history: history_handle,

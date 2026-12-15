@@ -2108,7 +2108,7 @@ Identity types: `anonymous`, `known`, `trusted`, `pinned`
 |---|---|---|---|
 | POST | `/agents/connect` | `x0x direct connect <agent_id>` | Establish a direct connection |
 | POST | `/machines/connect` | `x0x machines connect <machine_id>` | Establish a machine-id transport connection |
-| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>]` | Send a direct base64 payload. Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
+| POST | `/direct/send` | `x0x direct send <agent_id> <message> [--require-ack-ms <ms>] [--prefer-raw-quic-if-connected <BOOL>] [--raw-quic-receive-ack-ms <ms>] [--stop-fallback-on-raw-error] [--require-gossip] [--no-durable-ack] [--logical-id <token>] [--deliver-until-ms <unix_ms>] [--ack-timeout-ms <ms>] [--queue-on-timeout <duration>] [--to-rider <sub_agent_id>]` | Send a direct base64 payload (or an owner-to-rider DM envelope when `target_sub_agent_id` is set). Durable-by-default since v0.38.0. With `deliver_until_ms` the daemon stores the send and answers 202 `outcome: "queued"`; see [Queued durable send](#queued-durable-send-1109). With the opt-in `queue_on_ack_timeout_ms` a published send whose ACK timed out is queued (202) instead of 504; see [Queue on ACK timeout](#queue-on-ack-timeout-2378-opt-in) |
 | GET | `/direct/connections` | `x0x direct connections` | List active direct connections |
 | DELETE | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct cancel <logical_id> <agent_id>` | Cancel a [queued send](#queued-durable-send-1109) that is still held. 200 with `status: "cancelled"`; 404 `not_queued` when none is held; 503 `outbox_not_durable` when the cancel cannot be recorded (the send stays held); 409 `send_in_flight` while an attempt is in flight (it cannot be recalled; retry after it ends) |
 | GET | `/direct/receipts/:logical_id?agent_id=<hex>` | `x0x direct receipt <logical_id> <agent_id>` | Outcome of a durable send made under `logical_id` to `agent_id`: `delivered`, `delivered_late`, `pending` or `unknown`, and for a queued send also `queued`, `expired` or `failed` (#1109). See [Durable send receipts](#durable-send-receipts-1109) |
@@ -2202,6 +2202,8 @@ yields two different requests. The token itself never goes on the wire.
 
 Reusing a `logical_id` for *different* payload bytes is a **409
 `idempotency_conflict`** — see below.
+
+Optional field `target_sub_agent_id` (64-hex string): address an owner direct message to a specific rider sub-agent hosted on the recipient daemon (or on this daemon via loopback). Owner tokens only (`403` for rider tokens). When set, the daemon wraps the payload in the `application/x0x-owner-rider-dm+json` v1 envelope (prefix `x0x-owner-rider-dm-v1\0` + JSON `{v: 1, target_sub_agent_id, body_b64, owner_provenance: {cert_b64, owner_user_id, daemon_agent_id}}`) before outbox queuing or send so durable ACKs, `logical_id`, and `deliver_until_ms` apply unchanged. Plain sends without `target_sub_agent_id` whose payload starts with `x0x-owner-rider-dm-v1\0` or declares `"content_type": "application/x0x-owner-rider-dm+json"` are rejected with `403`. Remote sends require positive capability evidence of `owner_rider_dm_v1` (bit 28 on `CapabilityRegistry`), answering `409 recipient_upgrade_required` or `409 recipient_capability_unavailable` without silent storage or fallback; loopback sends bypass the capability gate and wake `/rider/events`. On the receiving daemon, `GET /rider/inbox` and `GET /rider/events` expose verified same-owner messages (with `dm:read` scope, non-expired certificate, and unrevoked sender/rider) with `content_type: "application/x0x-owner-rider-dm+json"`, inner `body_b64`, `rider_provenance: null`, `owner_provenance: {owner_user_id, daemon_agent_id, verified_at_ingest: true}`, `addressed_to_me: true`, `is_self: false`, and `same_owner: true`.
 
 > **Removed (ADR 0030 §4): `require_gossip_ack`.** Setting this field in any
 > form — `true`, `false`, or a non-boolean — is now **400
@@ -4229,7 +4231,9 @@ signed group message. `mentions` is an array of AgentId hex (empty when there
 are none). `rider_provenance` is `null`, or
 `{"sub_agent_id", "rider_token_id", "scope", "verified_at_ingest": true}` when
 a rider sent the message. Rows that ingested under fork quarantine also carry
-`fork_quarantined_at_ingest: true`.
+`fork_quarantined_at_ingest: true`. Owner-to-rider DM rows carry
+`content_type: "application/x0x-owner-rider-dm+json"` and an additive
+`target_sub_agent_id` field.
 
 Outbound DM rows this daemon sent (`direction: "Outbound"`,
 `provenance: "LocalSend"`) also carry `delivery_state` (#2454), in the rows
@@ -5333,6 +5337,7 @@ x0x direct send <agent_id> hello --logical-id order-42   # retry-safe identity
 x0x direct send <agent_id> hello --no-durable-ack        # reach a 0.37.x peer
 x0x direct send <agent_id> hello --prefer-raw-quic-if-connected false  # gossip-first (pre-v0.37 behavior)
 x0x direct send <agent_id> hello --prefer-raw-quic-if-connected true --raw-quic-receive-ack-ms 4000 --stop-fallback-on-raw-error
+x0x direct send --to-rider <sub_agent_id> <daemon_agent_id> hello   # owner-to-rider DM (daemon_agent_id required)
 x0x direct events --backfill 20        # request up to 20 stored DM rows, then live (ADR-0023 §7)
 x0x ws direct --backfill 20            # same best-effort request via the WebSocket stream URL
 x0x groups create

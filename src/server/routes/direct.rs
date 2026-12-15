@@ -144,6 +144,11 @@ pub(in crate::server) struct DirectSendRequest {
     /// with `require_durable_app_ack: false` and with `deliver_until_ms`.
     #[serde(default)]
     pub(in crate::server) queue_on_ack_timeout_ms: Option<u64>,
+    /// #2469: optional target rider sub-agent ID (64-hex). When set, wraps
+    /// the payload in `application/x0x-owner-rider-dm+json` v1 carrying the
+    /// daemon's user-signed `AgentCertificate`.
+    #[serde(default)]
+    pub(in crate::server) target_sub_agent_id: Option<String>,
 }
 
 /// A request the route refuses before any send is attempted, carrying the
@@ -706,6 +711,10 @@ pub(in crate::server) async fn direct_send(
     >,
     Json(req): Json<DirectSendRequest>,
 ) -> impl IntoResponse {
+    if !matches!(actor, crate::server::rider_auth::ActorContext::Owner { .. }) {
+        return forbidden("direct send requires an owner token");
+    }
+
     let agent_id = match parse_agent_id_hex(&req.agent_id) {
         Ok(id) => id,
         Err(e) => {
@@ -782,6 +791,80 @@ pub(in crate::server) async fn direct_send(
     // #2384: a message makes its recipient a contact. An exec frame is not
     // a message.
     let makes_contact = !payload.starts_with(x0x::exec::EXEC_DM_PREFIX);
+
+    if req.target_sub_agent_id.is_none() && x0x::dm::is_reserved_owner_rider_dm_payload(&payload) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": x0x::dm::OWNER_RIDER_DM_GENERIC_SEND_REFUSAL
+            })),
+        );
+    }
+
+    let is_owner_rider_dm = req.target_sub_agent_id.is_some();
+    let payload = if let Some(raw_target_sub) = req.target_sub_agent_id.as_deref() {
+        use base64::Engine as _;
+
+        let target_sub = match parse_agent_id_hex(raw_target_sub) {
+            Ok(id) => hex::encode(id.as_bytes()),
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "ok": false, "error": e })),
+                );
+            }
+        };
+        let Some(cert) = state.agent.identity().agent_certificate() else {
+            return forbidden(
+                "owner-to-rider direct messages require a user-signed agent certificate on this daemon",
+            );
+        };
+        if cert.is_expired(now_ms / 1_000) {
+            return forbidden("daemon agent certificate is expired");
+        }
+        let cert_bytes = match cert.to_storage_bytes() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("encode agent certificate: {e}"),
+                );
+            }
+        };
+        let owner_user_id = match cert.user_id() {
+            Ok(uid) => hex::encode(uid.as_bytes()),
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("read agent certificate user_id: {e}"),
+                );
+            }
+        };
+        let daemon_agent_id = hex::encode(state.agent.agent_id().as_bytes());
+        let envelope = x0x::dm::OwnerRiderDmEnvelope {
+            v: x0x::dm::OWNER_RIDER_DM_VERSION,
+            target_sub_agent_id: target_sub,
+            body_b64: Some(base64::engine::general_purpose::STANDARD.encode(&payload)),
+            body: None,
+            owner_provenance: x0x::dm::OwnerRiderDmProvenance {
+                cert_b64: base64::engine::general_purpose::STANDARD.encode(cert_bytes),
+                owner_user_id,
+                daemon_agent_id,
+            },
+        };
+        match x0x::dm::encode_owner_rider_dm_envelope(&envelope) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("encode owner-rider DM envelope: {e}"),
+                );
+            }
+        }
+    } else {
+        payload
+    };
 
     // #1109: a send with a deadline is stored and sent by the worker.
     if let Some(deadline) = deadline {
@@ -914,6 +997,9 @@ pub(in crate::server) async fn direct_send(
                 snap.last_ack_publish_ms,
                 snap.stats.ack_publish_route_failed,
             );
+            if is_owner_rider_dm && receipt.path == x0x::dm::DmPath::Loopback {
+                let _ = state.rider_wake_tx.send(());
+            }
             (StatusCode::OK, Json(body))
         }
         Err(e) => {
@@ -2241,6 +2327,7 @@ mod tests {
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
                 queue_on_ack_timeout_ms: None,
+                target_sub_agent_id: None,
             }),
         )
         .await
@@ -2332,6 +2419,7 @@ mod tests {
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
                 queue_on_ack_timeout_ms: None,
+                target_sub_agent_id: None,
             }),
         )
         .await
@@ -2846,6 +2934,7 @@ mod tests {
                 deliver_until_ms: None,
                 ack_timeout_ms: None,
                 queue_on_ack_timeout_ms: None,
+                target_sub_agent_id: None,
             }),
         )
         .await

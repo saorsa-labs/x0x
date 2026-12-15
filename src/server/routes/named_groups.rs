@@ -81053,6 +81053,7 @@ pub(in crate::server) mod tests {
             deliver_until_ms: None,
             ack_timeout_ms: None,
             queue_on_ack_timeout_ms: None,
+            target_sub_agent_id: None,
         }
     }
 
