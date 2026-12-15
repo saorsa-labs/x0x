@@ -3582,7 +3582,9 @@ mod tests {
         assert!(!is_user_dm_payload(b"X0XLTP\x01payload"));
         assert!(!is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"));
         assert!(!is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nbody"));
-        assert!(!is_user_dm_payload(b"X0X-SHARE-GRANT-V1\nbody"));
+        let mut share_grant_v1 = crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        share_grant_v1.extend_from_slice(b"body");
+        assert!(!is_user_dm_payload(&share_grant_v1));
         assert!(!is_user_dm_payload(
             br#"{"type":"offer","group_id":"g","welcome_id":"w"}"#
         ));

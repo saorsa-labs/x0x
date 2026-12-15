@@ -52802,6 +52802,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
         let leaf = build_isolated_loopback_agent(dir.path(), "leaf").await;
+        leaf.start_direct_listener();
 
         let alice_net = alice.network().expect("alice net").clone();
         let leaf_addr = normalize_loopback_addr(
@@ -52840,6 +52841,12 @@ mod tests {
         alice
             .record_authenticated_binding_for_testing(leaf.agent_id(), leaf.machine_id(), now_secs)
             .await;
+        alice.capability_store.insert(
+            leaf.agent_id(),
+            leaf.machine_id(),
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        );
         alice
             .direct_messaging()
             .mark_connected(leaf.agent_id(), leaf.machine_id())
