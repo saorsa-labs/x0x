@@ -204,8 +204,9 @@ fn push_existing_dir(paths: &mut Vec<PurgePath>, kind: PurgePathKind, path: Path
 pub(crate) const AUTOSTART_LAUNCHD_LABEL: &str = "com.saorsalabs.x0xd";
 
 /// File name of the generated Windows supervision wrapper inside the config directory.
+/// Kept local so CLI code stays free of core paths (matching `src/lifecycle/service.rs`).
 #[cfg(target_os = "windows")]
-pub(crate) const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";
+const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";
 
 /// Basename of an executable path (`ProgramArguments[0]` / `ExecStart`),
 /// ignoring any directory prefix.

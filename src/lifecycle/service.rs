@@ -12,8 +12,6 @@ use crate::cli::commands::purge::daemon_name_argument;
 use crate::cli::commands::purge::program_basename;
 #[cfg(target_os = "macos")]
 use crate::cli::commands::purge::read_plist_as_json;
-#[cfg(target_os = "windows")]
-use crate::cli::commands::purge::WINDOWS_WRAPPER_FILE_NAME;
 #[cfg(any(test, target_os = "macos"))]
 use crate::cli::commands::purge::{
     launchd_job_arguments, launchd_job_argv, wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL,
@@ -1580,6 +1578,12 @@ fn render_launchd_plist_with(
 /// template's marker lines must stay exactly what that readback parses.
 #[cfg(any(test, target_os = "windows"))]
 const WINDOWS_WRAPPER_TEMPLATE: &str = include_str!("windows-wrapper.ps1");
+
+/// File name of the generated wrapper inside the config directory.
+/// Duplicated in `src/cli/commands/purge.rs` so CLI code stays free of core
+/// paths; `scripts/ci/test_windows_flush_acceptance.py` checks this literal.
+#[cfg(target_os = "windows")]
+const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";
 
 /// Scheduled-task name the Windows autostart registers.
 #[cfg(target_os = "windows")]
