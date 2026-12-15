@@ -1850,6 +1850,82 @@ class TestNatMatrixX0x(unittest.TestCase):
         )
         self.assertIs(tomllib.loads(cfg_enabled)["history"]["enabled"], True)
 
+    def test_build_netem_cmd_omits_jitter_by_default_to_avoid_burst_reordering(self) -> None:
+        self.assertEqual(
+            MOD.build_netem_cmd("wan0"),
+            ["tc", "qdisc", "replace", "dev", "wan0", "root", "netem", "delay", "15ms", "loss", "0.5%"],
+        )
+        self.assertEqual(
+            MOD.build_netem_cmd("wan0", delay_ms=20, jitter_ms=3, loss_pct=1.0),
+            [
+                "tc",
+                "qdisc",
+                "replace",
+                "dev",
+                "wan0",
+                "root",
+                "netem",
+                "delay",
+                "20ms",
+                "3ms",
+                "loss",
+                "1.0%",
+            ],
+        )
+        self.assertEqual(
+            MOD.build_netem_cmd("wan0", delay_ms=15, jitter_ms=0, loss_pct=0),
+            ["tc", "qdisc", "replace", "dev", "wan0", "root", "netem", "delay", "15ms"],
+        )
+        with self.assertRaises(ValueError):
+            MOD.build_netem_cmd("wan0", delay_ms=-1)
+        with self.assertRaises(ValueError):
+            MOD.build_netem_cmd("wan0", jitter_ms=-1)
+        with self.assertRaises(ValueError):
+            MOD.build_netem_cmd("wan0", loss_pct=-0.1)
+
+    def test_add_nat_peer_configures_fifo_netem_without_jitter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lab = MOD.X0xNetnsLab("x2", Path("/nonexistent/x0xd"), Path(tmp) / "artifacts")
+            netns_calls: list[tuple[str, list[str]]] = []
+
+            def fake_netns_exec(ns: str, cmd: list[str], **_kwargs: object) -> mock.Mock:
+                netns_calls.append((ns, list(cmd)))
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with (
+                mock.patch.object(MOD, "sudo_cmd", return_value=mock.Mock(returncode=0, stdout="", stderr="")),
+                mock.patch.object(MOD, "netns_exec", side_effect=fake_netns_exec),
+            ):
+                try:
+                    router_a, _, _, _ = lab.add_nat_peer("wan", "a", "random_edm", mtu=1280, netem=True)
+                    tc_cmds_a = [cmd for ns, cmd in netns_calls if ns == router_a and cmd[:1] == ["tc"]]
+                    self.assertEqual(
+                        tc_cmds_a,
+                        [
+                            [
+                                "tc",
+                                "qdisc",
+                                "replace",
+                                "dev",
+                                "wan0",
+                                "root",
+                                "netem",
+                                "delay",
+                                "15ms",
+                                "loss",
+                                "0.5%",
+                            ]
+                        ],
+                    )
+                    self.assertNotIn("3ms", tc_cmds_a[0])
+
+                    netns_calls.clear()
+                    router_b, _, _, _ = lab.add_nat_peer("wan", "b", "random_edm", mtu=1280, netem=False)
+                    tc_cmds_b = [cmd for ns, cmd in netns_calls if ns == router_b and cmd[:1] == ["tc"]]
+                    self.assertEqual(tc_cmds_b, [])
+                finally:
+                    lab.cleanup()
+
 
 if __name__ == "__main__":
     unittest.main()

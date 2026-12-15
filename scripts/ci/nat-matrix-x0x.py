@@ -726,6 +726,34 @@ class X0xdHandle:
             self._log_fp.close()
 
 
+def build_netem_cmd(
+    dev: str, *, delay_ms: int = 15, jitter_ms: int = 0, loss_pct: float = 0.5
+) -> list[str]:
+    """Build a `tc qdisc replace ... netem` command.
+
+    In Linux `sch_netem`, any non-zero `jitter_ms` assigns each egress packet
+    an independent uniform random delay in `[delay - jitter, delay + jitter]`
+    and dequeues by timestamp, shuffling back-to-back QUIC bursts whenever
+    `2 * jitter_ms` exceeds the inter-packet gap. Under RFC 9002's
+    `packet_threshold = 3`, that injects 8-25% spurious full-MTU packet loss
+    and trips `BlackHoleDetector` on healthy 1,280 B paths. Omitting jitter
+    (`jitter_ms=0`) keeps FIFO ordering while preserving WAN delay and random
+    packet loss.
+    """
+    if delay_ms < 0:
+        raise ValueError(f"delay_ms must be >= 0, got {delay_ms}")
+    if jitter_ms < 0:
+        raise ValueError(f"jitter_ms must be >= 0, got {jitter_ms}")
+    if loss_pct < 0:
+        raise ValueError(f"loss_pct must be >= 0, got {loss_pct}")
+    cmd = ["tc", "qdisc", "replace", "dev", dev, "root", "netem", "delay", f"{delay_ms}ms"]
+    if jitter_ms > 0:
+        cmd.append(f"{jitter_ms}ms")
+    if loss_pct > 0:
+        cmd.extend(["loss", f"{loss_pct}%"])
+    return cmd
+
+
 class X0xNetnsLab:
     """Isolated multi-netns WAN + NAT/FW lab for real x0xd daemons."""
 
@@ -799,24 +827,11 @@ class X0xNetnsLab:
             netns_exec(ns_b, ["ip", "-6", "addr", "add", v6_b, "dev", if_b, "nodad"])
 
     def add_netem(
-        self, ns_name: str, dev: str, *, delay_ms: int = 15, jitter_ms: int = 3, loss_pct: float = 0.5
+        self, ns_name: str, dev: str, *, delay_ms: int = 15, jitter_ms: int = 0, loss_pct: float = 0.5
     ) -> None:
         netns_exec(
             ns_name,
-            [
-                "tc",
-                "qdisc",
-                "replace",
-                "dev",
-                dev,
-                "root",
-                "netem",
-                "delay",
-                f"{delay_ms}ms",
-                f"{jitter_ms}ms",
-                "loss",
-                f"{loss_pct}%",
-            ],
+            build_netem_cmd(dev, delay_ms=delay_ms, jitter_ms=jitter_ms, loss_pct=loss_pct),
         )
 
     def apply_nft(self, ns_name: str, ruleset: str) -> None:
@@ -938,7 +953,7 @@ class X0xNetnsLab:
         )
         self.apply_nft(router_ns, ruleset)
         if netem:
-            self.add_netem(router_ns, "wan0", delay_ms=15, jitter_ms=3, loss_pct=0.5)
+            self.add_netem(router_ns, "wan0", delay_ms=15, jitter_ms=0, loss_pct=0.5)
         return router_ns, peer_ns, wan_ip, peer_ip
 
     def start_daemon(
