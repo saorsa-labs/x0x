@@ -196,6 +196,10 @@ pub(in crate::server) async fn run_direct_metadata_listener(
             super::key_republish::spawn_receipt(&state, msg.sender, msg.verified, msg.payload);
             continue;
         }
+        if msg.verified && msg.payload.starts_with(x0x::dm::OWNER_RIDER_DM_PREFIX) {
+            let _ = state.rider_wake_tx.send(());
+            continue;
+        }
         let Ok(event) = serde_json::from_slice::<NamedGroupMetadataEvent>(&msg.payload) else {
             continue; // not a named-group metadata event
         };

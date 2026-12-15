@@ -369,6 +369,18 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
                 "verified_at_ingest": true,
             })
         });
+    let owner_rider_target = if matches!(r.scope, Scope::Dm(_)) {
+        x0x::dm::decode_owner_rider_dm_envelope(&r.payload)
+            .ok()
+            .map(|(env, _)| env.target_sub_agent_id)
+    } else {
+        None
+    };
+    let content_type = if owner_rider_target.is_some() {
+        x0x::dm::OWNER_RIDER_DM_CONTENT_TYPE
+    } else {
+        r.content_type.as_str()
+    };
     let mut json = serde_json::json!({
         "id": row.id,
         "msg_id": msg_id,
@@ -378,7 +390,7 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
         "sent_at_ms": r.sent_at_ms,
         "seen_at_ms": r.seen_at_ms,
         "direction": r.direction,
-        "content_type": r.content_type,
+        "content_type": content_type,
         "payload": BASE64.encode(&r.payload),
         "signed": r.signature.is_some(),
         "provenance": r.provenance,
@@ -388,6 +400,14 @@ fn row_json(row: &StoredRecord, marker: Option<&x0x::groups::ForkQuarantine>) ->
         "mentions": mentions,
         "rider_provenance": rider_provenance,
     });
+    if let Some(target_sub_agent_id) = owner_rider_target {
+        if let Some(obj) = json.as_object_mut() {
+            obj.insert(
+                "target_sub_agent_id".to_string(),
+                serde_json::json!(target_sub_agent_id),
+            );
+        }
+    }
     if marker.is_some_and(|marker| fork_quarantined_at_ingest(marker, r.seen_at_ms)) {
         if let Some(obj) = json.as_object_mut() {
             obj.insert("fork_quarantined_at_ingest".to_string(), true.into());

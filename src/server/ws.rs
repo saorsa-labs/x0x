@@ -2344,6 +2344,17 @@ async fn handle_ws_command(
                 return;
             }
 
+            if crate::dm::is_reserved_owner_rider_dm_payload(&bytes) {
+                feed_droppable(
+                    tx,
+                    WsOutbound::Error {
+                        message: crate::dm::OWNER_RIDER_DM_GENERIC_SEND_REFUSAL.to_string(),
+                    },
+                    stats,
+                );
+                return;
+            }
+
             // Issue #446 (review round 2): reserved exec frames must not
             // be craftable over a session-authenticated WS connection —
             // same egress fence as REST /direct/send. The connection's
