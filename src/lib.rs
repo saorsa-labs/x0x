@@ -32526,6 +32526,16 @@ impl KvStoreHandle {
         self.sync.topic().starts_with("x0x/group/")
     }
 
+    /// Whether this store is group-scoped (either its topic is under
+    /// `x0x/group/` or its access policy is group-bound).
+    pub async fn is_group_store(&self) -> bool {
+        if self.is_group_store_topic() {
+            return true;
+        }
+        let s = self.sync.read().await;
+        s.is_encrypted() || s.is_group_signed()
+    }
+
     /// #1094 P1: sign `key`'s just-written entry as this agent's write, with
     /// `rider` when a rider wrote through it. Only group stores
     /// (`x0x/group/...`) are marked: their retained images and full serves

@@ -787,9 +787,9 @@ contains the same sentence as the startup error log. See
 | GET | `/agent` | `x0x agent` | Local agent identity, with the agent public key (`agent_public_key`) |
 | POST | `/announce` | `x0x announce` | Re-announce identity to the network |
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
-| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; off by default so shared cards don't leak unroutable addresses) |
-| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file`; `?card_file=` names the handed-over file in the recipe) |
+| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; group-store topics are never included) |
+| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -1087,7 +1087,13 @@ it receives a later announce without the identity.
 
 ### Agent card query params
 
-`GET /agent/card?display_name=Alice&include_groups=true`
+`GET /agent/card?display_name=Alice&include_groups=true&include_local_addresses=false&include_stores=false&no_addresses=false`
+
+- `display_name` — fallback display name when no profile is stored (deprecated; `PUT /profile` takes precedence).
+- `include_groups` — include invite links for active groups where this agent is admin (`false` by default).
+- `include_local_addresses` — include loopback/RFC1918 addresses for local testnets (`false` by default).
+- `include_stores` — include plain (non-group) KV store topics (`false` by default; group-store topics are **never** included).
+- `no_addresses` — omit all dial addresses (`false` by default).
 
 ### Agent card signing (ADR-0017)
 
@@ -1135,11 +1141,11 @@ unambiguous user intent and always apply the requested level.
 [Agent2Agent (A2A)](https://a2a-protocol.org)-compatible Agent Card
 (`application/json`) derived from the local agent's signed card. x0x-native data
 is carried under `x0x`-prefixed extension members (`x0xAgentId`,
-`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); KV stores and public
-groups become A2A `skills`; the `exec` skill is advertised only when remote-exec
-is enabled. This is the discovery half of A2A interop — see
-`docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message binding
-(`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
+`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); store topics are
+omitted by default (group-store topics are never included); the `exec` skill is
+advertised only when remote-exec is enabled. This is the discovery half of A2A
+interop — see `docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message
+binding (`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
 
 ### Sign request body
 

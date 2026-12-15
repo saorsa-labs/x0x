@@ -67475,6 +67475,7 @@ pub(in crate::server) mod tests {
                 display_name: Some("authority".to_string()),
                 include_groups: Some(true),
                 include_local_addresses: false,
+                ..Default::default()
             }),
         )
         .await
@@ -67564,6 +67565,7 @@ pub(in crate::server) mod tests {
                 display_name: Some("authority".to_string()),
                 include_groups: Some(true),
                 include_local_addresses: false,
+                ..Default::default()
             }),
         )
         .await
@@ -67720,6 +67722,7 @@ pub(in crate::server) mod tests {
                 display_name: Some("authority".to_string()),
                 include_groups: Some(true),
                 include_local_addresses: false,
+                ..Default::default()
             }),
         )
         .await
