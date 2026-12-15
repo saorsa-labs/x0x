@@ -242,7 +242,7 @@ and no release without a separate go from David.
    crate-direction, zigbuild, targeted isolated tests).
 3. Full Linux suite on `x0x-ci3`, under the VM rule in section 6.
 4. Two exact-head reviews per the cross-review rule (test-only too); verdict files in
-   `~/x0x-review/verdicts/`; never Grok box, never GLM/ZCode/Cursor/cloud/Codex.
+   `~/x0x-review/verdicts/`; never Grok box, never GLM/ZCode/Cursor/Codex (see §2: Fable/Claude cloud sessions are allowed).
 5. Record `<pr> <sha>` in approved.txt.
 6. Stack on studio1: `train<N>-<date>` off origin/main, `merge --no-ff`
    each approved SHA in order; HEADMOVED skips, real conflicts drop; repin.
