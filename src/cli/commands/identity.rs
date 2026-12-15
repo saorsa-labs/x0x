@@ -178,8 +178,25 @@ pub async fn card(
     Ok(())
 }
 
-/// One-line summary of what a shared `AgentCard` JSON payload reveals.
-pub(super) fn card_reveal_note(card: &serde_json::Value) -> String {
+const ONBOARD_ADDRESS_HINT: &str =
+    "use `x0x agent card --no-addresses` or `x0x onboard --no-card` to omit dial addresses";
+
+/// Decode an `x0x://agent/...` card link (or raw base64url payload) into JSON.
+fn decode_card_link_json(link: &str) -> Option<serde_json::Value> {
+    let b64 = link.strip_prefix("x0x://agent/").unwrap_or(link).trim();
+    let json_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&json_bytes).ok()?;
+    let obj = val.as_object()?;
+    let has_required = obj.get("display_name").and_then(|v| v.as_str()).is_some()
+        && obj.get("agent_id").and_then(|v| v.as_str()).is_some()
+        && obj.get("machine_id").and_then(|v| v.as_str()).is_some()
+        && obj.get("created_at").and_then(|v| v.as_u64()).is_some();
+    has_required.then_some(val)
+}
+
+fn card_reveal_note_with_hint(card: &serde_json::Value, address_hint: &str) -> String {
     let mut parts = vec!["agent_id", "machine_id", "public keys"];
     if card
         .get("user_id")
@@ -210,23 +227,25 @@ pub(super) fn card_reveal_note(card: &serde_json::Value) -> String {
         parts.push("store topics");
     }
     if has_addresses {
-        format!(
-            "Reveals: {} (pass --no-addresses to omit dial addresses).",
-            parts.join(", ")
-        )
+        format!("Reveals: {} ({address_hint}).", parts.join(", "))
     } else {
         format!("Reveals: {} (dial addresses omitted).", parts.join(", "))
     }
 }
 
+/// One-line summary of what a shared `AgentCard` JSON payload reveals.
+pub(super) fn card_reveal_note(card: &serde_json::Value) -> String {
+    card_reveal_note_with_hint(card, "pass --no-addresses to omit dial addresses")
+}
+
 /// One-line reveal note decoded from an `x0x://agent/...` card link.
 pub(super) fn card_link_reveal_note(link: &str) -> String {
-    if let Ok(card) = crate::groups::card::AgentCard::from_link(link) {
-        if let Ok(val) = serde_json::to_value(&card) {
-            return card_reveal_note(&val);
-        }
+    if let Some(val) = decode_card_link_json(link) {
+        return card_reveal_note_with_hint(&val, ONBOARD_ADDRESS_HINT);
     }
-    "Reveals: agent_id, machine_id, public keys, and any dial addresses on the card (pass --no-addresses with `x0x agent card` to omit dial addresses).".to_string()
+    format!(
+        "Reveals: agent_id, machine_id, public keys, and any dial addresses on the card ({ONBOARD_ADDRESS_HINT})."
+    )
 }
 
 /// The human summary of a `GET /agent/card` response and its share link.
@@ -1441,6 +1460,49 @@ mod tests {
         assert!(
             reveal_line.contains("dial addresses omitted"),
             "{reveal_line}"
+        );
+    }
+
+    #[test]
+    fn card_link_reveal_note_decodes_and_falls_back() {
+        let with_addrs = serde_json::json!({
+            "display_name": "Alice",
+            "agent_id": "a0",
+            "machine_id": "m0",
+            "user_id": "u0",
+            "created_at": 1_700_000_000u64,
+            "addresses": ["198.51.100.1:5483"],
+        });
+        let encoded_with_addrs = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(with_addrs.to_string().as_bytes());
+        let note = card_link_reveal_note(&format!("x0x://agent/{encoded_with_addrs}"));
+        assert!(note.starts_with("Reveals:"), "{note}");
+        assert!(note.contains("user_id"), "{note}");
+        assert!(note.contains("dial addresses"), "{note}");
+        assert!(note.contains("x0x agent card --no-addresses"), "{note}");
+        assert!(note.contains("x0x onboard --no-card"), "{note}");
+        assert!(!note.contains("(pass --no-addresses to omit"), "{note}");
+
+        let no_addrs = serde_json::json!({
+            "display_name": "Alice",
+            "agent_id": "a0",
+            "machine_id": "m0",
+            "created_at": 1_700_000_000u64,
+            "addresses": [],
+        });
+        let encoded_no_addrs = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(no_addrs.to_string().as_bytes());
+        let note_no_addr = card_link_reveal_note(&format!("x0x://agent/{encoded_no_addrs}"));
+        assert!(
+            note_no_addr.contains("dial addresses omitted"),
+            "{note_no_addr}"
+        );
+
+        let fallback = card_link_reveal_note("not-valid-base64!!!");
+        assert!(fallback.starts_with("Reveals:"), "{fallback}");
+        assert!(
+            fallback.contains("x0x agent card --no-addresses"),
+            "{fallback}"
         );
     }
 }
