@@ -1363,9 +1363,9 @@ impl CommunityRelayQuotaPolicy {
 pub const DEFAULT_COMMUNITY_RELAY_MAX_SESSIONS: usize = 8;
 /// Per-session cap (62,500 B/s, a quarter of the aggregate) so at least four
 /// sessions share an auto-promoted community relay.
-pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 62_500;
+pub const DEFAULT_COMMUNITY_RELAY_SESSION_BPS: u64 = 6_250_000;
 /// Aggregate relay ceiling (2 Mbit/s) for auto-promoted community relays.
-pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 250_000;
+pub const DEFAULT_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 25_000_000;
 /// Floor for positive explicit upload-cap derivations (64 KiB/s) unless the upload cap itself is smaller.
 pub const MIN_COMMUNITY_RELAY_GLOBAL_BPS: u64 = 64 * 1024;
 /// Default idle session timeout (120 s) for auto-promoted community relays.
