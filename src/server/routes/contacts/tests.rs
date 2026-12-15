@@ -855,7 +855,7 @@ async fn quick_trust_owner_releases_queued_dms_to_direct_events_and_session_does
     }
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["sender"], sender_a_hex);
-    assert_eq!(events[0]["trust_decision"], "Accept");
+    assert_eq!(events[0]["trust_decision"], "accept");
     assert_eq!(
         BASE64
             .decode(events[0]["payload"].as_str().unwrap())
@@ -863,7 +863,7 @@ async fn quick_trust_owner_releases_queued_dms_to_direct_events_and_session_does
         b"first queued dm"
     );
     assert_eq!(events[1]["sender"], sender_a_hex);
-    assert_eq!(events[1]["trust_decision"], "Accept");
+    assert_eq!(events[1]["trust_decision"], "accept");
     assert_eq!(
         BASE64
             .decode(events[1]["payload"].as_str().unwrap())
