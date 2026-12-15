@@ -11223,7 +11223,8 @@ impl Agent {
     ///    NAT, the outcome is `Coordinated` if any address was reachable via
     ///    the network layer's NAT traversal.
     /// 3. **Unreachable** — no address succeeded.
-    /// 4. **NotFound** — the agent is not in the discovery cache.
+    /// 4. **NotFound** — the agent is not in the discovery cache, and no
+    ///    signed capability advert names its machine.
     ///
     /// # Errors
     ///
