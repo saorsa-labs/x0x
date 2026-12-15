@@ -172,11 +172,11 @@ fn row_id_u64(id: i64) -> u64 {
 const MAX_VETOES_PER_CALLER_PER_HOUR: usize = 10;
 const MAX_SCAN_PAGES_PER_SCOPE: usize = 20;
 
-async fn visible_rows_for_rider(
+async fn collect_candidate_rows_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
     after_id: u64,
-    limit: usize,
+    limit: Option<usize>,
     scope_filter: Option<&str>,
 ) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
     let Some(history) = state.agent.history() else {
@@ -207,110 +207,125 @@ async fn visible_rows_for_rider(
     let dm_allowed = scopes_allow_dm_read(&record.scopes) && scope_filter.is_none();
     let sub_agent_id = record.sub_agent_id.clone();
     let store = Arc::clone(history.store());
-    let per_scope_limit = limit.clamp(1, RIDER_HISTORY_MAX_LIMIT);
+    let per_scope_limit = limit.map(|l| l.clamp(1, RIDER_HISTORY_MAX_LIMIT));
 
-    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
-        tokio::task::spawn_blocking(move || {
-            let mut collected: Vec<StoredRecord> = Vec::new();
-            let mut oldest: Option<u64> = None;
+    tokio::task::spawn_blocking(move || {
+        let mut collected: Vec<StoredRecord> = Vec::new();
+        let mut oldest: Option<u64> = None;
 
-            for scope in scopes {
-                let is_dm_scope = matches!(scope, Scope::Dm(_));
-                let mut before_id: Option<i64> = None;
-                for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
-                    let q = HistoryQuery {
-                        scope: Some(scope.clone()),
-                        scope_kind: None,
-                        since_ms: Some(floor_ms),
-                        until_ms: None,
-                        limit: RIDER_HISTORY_MAX_LIMIT,
-                        before_id,
-                    };
-                    let rows = store.query(&q).map_err(|e| format!("history query: {e}"))?;
-                    if rows.is_empty() {
-                        break;
-                    }
-                    let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
-                    let page_last_id = rows.last().map(|r| r.id);
-                    if let Some(last_raw) = page_last_id {
-                        let last_u64 = row_id_u64(last_raw);
-                        if reached_end {
-                            oldest = Some(oldest.map_or(last_u64, |cur| cur.min(last_u64)));
-                        }
-                    }
-                    let mut hit_after = false;
-                    for row in rows {
-                        if row_id_u64(row.id) <= after_id {
-                            hit_after = true;
-                            continue;
-                        }
-                        if is_dm_scope {
-                            if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
-                                collected.push(row);
-                            }
-                        } else {
-                            collected.push(row);
-                        }
-                    }
-                    if reached_end || hit_after {
-                        break;
-                    }
-                    before_id = page_last_id;
+        for scope in scopes {
+            let is_dm_scope = matches!(scope, Scope::Dm(_));
+            let mut before_id: Option<i64> = None;
+            for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
+                let q = HistoryQuery {
+                    scope: Some(scope.clone()),
+                    scope_kind: None,
+                    since_ms: Some(floor_ms),
+                    until_ms: None,
+                    limit: RIDER_HISTORY_MAX_LIMIT,
+                    before_id,
+                };
+                let rows = store.query(&q).map_err(|e| format!("history query: {e}"))?;
+                if rows.is_empty() {
+                    break;
                 }
-            }
-
-            if dm_allowed {
-                let mut before_id: Option<i64> = None;
-                for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
-                    let q = HistoryQuery {
-                        scope: None,
-                        scope_kind: Some(Scope::Dm(String::new()).kind()),
-                        since_ms: Some(floor_ms),
-                        until_ms: None,
-                        limit: RIDER_HISTORY_MAX_LIMIT,
-                        before_id,
-                    };
-                    let rows = store
-                        .query(&q)
-                        .map_err(|e| format!("dm history query: {e}"))?;
-                    if rows.is_empty() {
-                        break;
+                let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+                let page_last_id = rows.last().map(|r| r.id);
+                if let Some(last_raw) = page_last_id {
+                    let last_u64 = row_id_u64(last_raw);
+                    if reached_end {
+                        oldest = Some(oldest.map_or(last_u64, |cur| cur.min(last_u64)));
                     }
-                    let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
-                    let page_last_id = rows.last().map(|r| r.id);
-                    let mut hit_after = false;
-                    for row in rows {
-                        if row_id_u64(row.id) <= after_id {
-                            hit_after = true;
-                            continue;
-                        }
+                }
+                let mut hit_after = false;
+                for row in rows {
+                    if row_id_u64(row.id) <= after_id {
+                        hit_after = true;
+                        continue;
+                    }
+                    if is_dm_scope {
                         if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
                             collected.push(row);
                         }
+                    } else {
+                        collected.push(row);
                     }
-                    if reached_end || hit_after {
-                        break;
-                    }
-                    before_id = page_last_id;
                 }
+                if reached_end || hit_after {
+                    break;
+                }
+                before_id = page_last_id;
             }
+        }
 
-            collected.sort_by_key(|r| r.id);
-            collected.dedup_by_key(|r| r.id);
-            let all_visible_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
-            if collected.len() > per_scope_limit {
-                collected.truncate(per_scope_limit);
+        if dm_allowed {
+            let mut before_id: Option<i64> = None;
+            for _ in 0..MAX_SCAN_PAGES_PER_SCOPE {
+                let q = HistoryQuery {
+                    scope: None,
+                    scope_kind: Some(Scope::Dm(String::new()).kind()),
+                    since_ms: Some(floor_ms),
+                    until_ms: None,
+                    limit: RIDER_HISTORY_MAX_LIMIT,
+                    before_id,
+                };
+                let rows = store
+                    .query(&q)
+                    .map_err(|e| format!("dm history query: {e}"))?;
+                if rows.is_empty() {
+                    break;
+                }
+                let reached_end = rows.len() < RIDER_HISTORY_MAX_LIMIT;
+                let page_last_id = rows.last().map(|r| r.id);
+                let mut hit_after = false;
+                for row in rows {
+                    if row_id_u64(row.id) <= after_id {
+                        hit_after = true;
+                        continue;
+                    }
+                    if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
+                        collected.push(row);
+                    }
+                }
+                if reached_end || hit_after {
+                    break;
+                }
+                before_id = page_last_id;
             }
-            let batch_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
-            Ok::<_, String>((collected, oldest, batch_max_id, all_visible_max_id))
-        })
-        .await
-        .map_err(|e| format!("join history query: {e}"))??;
+        }
 
+        collected.sort_by_key(|r| r.id);
+        collected.dedup_by_key(|r| r.id);
+        let all_visible_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+        if let Some(cap) = per_scope_limit {
+            if collected.len() > cap {
+                collected.truncate(cap);
+            }
+        }
+        let batch_max_id = collected.last().map(|r| row_id_u64(r.id)).unwrap_or(0);
+        Ok::<_, String>((collected, oldest, batch_max_id, all_visible_max_id))
+    })
+    .await
+    .map_err(|e| format!("join history query: {e}"))?
+}
+
+async fn filter_visible_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    raw_rows: Vec<StoredRecord>,
+    mut batch_max_id: u64,
+) -> (Vec<StoredRecord>, u64) {
     let revocations = state.agent.revocation_records().await;
+    let revocation_set = state.agent.revocation_set();
     let mut filtered = Vec::with_capacity(raw_rows.len());
-    let mut batch_max_id = batch_max_id;
     for row in raw_rows {
+        // A revocation resync hold is temporary and not a verdict (same as
+        // `SenderOwner::Busy`): hold back `batch_max_id` before the row so an
+        // open `/rider/events` stream does not skip past rows it could not judge.
+        if revocation_set.read().await.revocation_resync_required() {
+            batch_max_id = row_id_u64(row.id).saturating_sub(1);
+            break;
+        }
         if matches!(row.record.scope, Scope::Dm(_)) {
             let Some((env, rider_owner)) = verified_rider_dm(&row, &record.sub_agent_id) else {
                 continue;
@@ -341,11 +356,30 @@ async fn visible_rows_for_rider(
                 }
             }
         }
+        if revocation_set.read().await.revocation_resync_required() {
+            batch_max_id = row_id_u64(row.id).saturating_sub(1);
+            break;
+        }
         if !crate::server::delivery_gate::history_record_delivery_refused(state, &row.record).await
         {
             filtered.push(row);
         }
     }
+    (filtered, batch_max_id)
+}
+
+async fn visible_rows_for_rider(
+    state: &AppState,
+    record: &RiderTokenRecord,
+    after_id: u64,
+    limit: usize,
+    scope_filter: Option<&str>,
+) -> Result<(Vec<StoredRecord>, Option<u64>, u64, u64), String> {
+    let (raw_rows, oldest_seen, batch_max_id, all_visible_max_id) =
+        collect_candidate_rows_for_rider(state, record, after_id, Some(limit), scope_filter)
+            .await?;
+    let (filtered, batch_max_id) =
+        filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
     Ok((filtered, oldest_seen, batch_max_id, all_visible_max_id))
 }
 
@@ -402,6 +436,124 @@ async fn sending_daemon_owner(
     }
 }
 
+/// Verified owner (`UserId`) of the daemon `author_hex` for group ingest
+/// rider-provenance owner-binding (#2534).
+///
+/// A gossip message carries no transport-authenticated machine on the wire,
+/// so owner resolution checks:
+/// 1. revocation resync hold and agent revocation (fail closed),
+/// 2. the local daemon's `user_id()` (after checking local machine/binding revocations),
+/// 3. `OwnerTrust::try_authority_machine` -> `try_verified_sender_owner`
+///    (covering authenticated bindings, `discovery_cache`, and `PeerEvidenceStore`),
+/// 4. `discovery_cache` certificate (when no authority machine is recorded yet),
+/// 5. committed roster `member_cert` (`GroupMember::certificate`).
+pub(in crate::server) async fn verified_group_daemon_owner(
+    state: &AppState,
+    author_hex: &str,
+    member_cert: Option<&x0x::identity::AgentCertificate>,
+) -> Option<x0x::identity::UserId> {
+    let author = parse_agent_id_hex(author_hex).ok()?;
+    let revoked_set = state.agent.revocation_set();
+    {
+        let revoked = revoked_set.read().await;
+        if revoked.revocation_resync_required() || revoked.is_agent_revoked(&author) {
+            return None;
+        }
+    }
+    if author == state.agent.agent_id() {
+        let local_machine = state.agent.machine_id();
+        {
+            let revoked = revoked_set.read().await;
+            if revoked.is_machine_revoked(&local_machine)
+                || revoked.is_binding_revoked(&author, &local_machine)
+            {
+                return None;
+            }
+        }
+        if let Some(uid) = state.agent.identity().user_id() {
+            return Some(uid);
+        }
+    }
+    let cache = state.agent.identity_discovery_cache();
+    let owner_trust = state.agent.owner_trust();
+    match owner_trust.try_authority_machine(&author).await {
+        crate::owner_trust::NonblockingEval::Busy => {
+            tracing::warn!(
+                author = %author_hex,
+                "group ingest dropped rider message: peer evidence store is busy while resolving sending daemon machine"
+            );
+            return None;
+        }
+        crate::owner_trust::NonblockingEval::Done(Some(machine)) => {
+            match owner_trust
+                .try_verified_sender_owner(cache.as_ref(), revoked_set.as_ref(), &author, &machine)
+                .await
+            {
+                crate::owner_trust::NonblockingEval::Done(Some(uid)) => return Some(uid),
+                crate::owner_trust::NonblockingEval::Busy => {
+                    tracing::warn!(
+                        author = %author_hex,
+                        "group ingest dropped rider message: peer evidence store is busy while verifying sending daemon owner"
+                    );
+                    return None;
+                }
+                crate::owner_trust::NonblockingEval::Done(None) => {
+                    let revoked = {
+                        let r = revoked_set.read().await;
+                        r.revocation_resync_required()
+                            || r.is_agent_revoked(&author)
+                            || r.is_machine_revoked(&machine)
+                            || r.is_binding_revoked(&author, &machine)
+                    };
+                    if revoked {
+                        return None;
+                    }
+                }
+            }
+        }
+        crate::owner_trust::NonblockingEval::Done(None) => {}
+    }
+    let now_secs = unix_now_secs();
+    if let Some((cert, machine)) = {
+        let guard = cache.read().await;
+        guard.get(&author).and_then(|entry| {
+            entry
+                .agent_certificate
+                .clone()
+                .map(|c| (c, entry.machine_id))
+        })
+    } {
+        let revoked = {
+            let r = revoked_set.read().await;
+            r.revocation_resync_required()
+                || r.is_agent_revoked(&author)
+                || r.is_machine_revoked(&machine)
+                || r.is_binding_revoked(&author, &machine)
+        };
+        if let Ok(cert_user) = cert.user_id() {
+            if x0x::owner_trust::certificate_chains_to_owner(
+                &cert_user, &author, &cert, revoked, now_secs,
+            ) {
+                return Some(cert_user);
+            }
+        }
+    }
+    if let Some(cert) = member_cert {
+        let revoked = {
+            let r = revoked_set.read().await;
+            r.revocation_resync_required() || r.is_agent_revoked(&author)
+        };
+        if let Ok(cert_user) = cert.user_id() {
+            if x0x::owner_trust::certificate_chains_to_owner(
+                &cert_user, &author, cert, revoked, now_secs,
+            ) {
+                return Some(cert_user);
+            }
+        }
+    }
+    None
+}
+
 fn parse_and_verify_rider_dm_envelope(
     row: &StoredRecord,
     target_sub_agent_id: &str,
@@ -447,60 +599,15 @@ fn verified_rider_dm(
 async fn latest_visible_id_for_rider(
     state: &AppState,
     record: &RiderTokenRecord,
+    after_id: u64,
 ) -> Result<u64, String> {
-    let Some(history) = state.agent.history() else {
-        return Err("history store disabled".to_string());
-    };
-    let floor_ms =
-        i64::try_from(record.effective_granted_at().saturating_mul(1_000)).unwrap_or(i64::MAX);
-    let scopes: Vec<Scope> = record
-        .groups
-        .iter()
-        .map(|g| Scope::Group(g.clone()))
-        .collect();
-    let dm_allowed = scopes_allow_dm_read(&record.scopes);
-    let sub_agent_id = record.sub_agent_id.clone();
-    let store = Arc::clone(history.store());
-
-    tokio::task::spawn_blocking(move || {
-        let mut max_id = 0u64;
-        for scope in scopes {
-            let q = HistoryQuery {
-                scope: Some(scope),
-                scope_kind: None,
-                since_ms: Some(floor_ms),
-                until_ms: None,
-                limit: 1,
-                before_id: None,
-            };
-            if let Ok(rows) = store.query(&q) {
-                if let Some(first) = rows.first() {
-                    max_id = max_id.max(row_id_u64(first.id));
-                }
-            }
-        }
-        if dm_allowed {
-            let q = HistoryQuery {
-                scope: None,
-                scope_kind: Some(Scope::Dm(String::new()).kind()),
-                since_ms: Some(floor_ms),
-                until_ms: None,
-                limit: RIDER_HISTORY_MAX_LIMIT,
-                before_id: None,
-            };
-            if let Ok(rows) = store.query(&q) {
-                for row in rows {
-                    if parse_and_verify_rider_dm_envelope(&row, &sub_agent_id).is_some() {
-                        max_id = max_id.max(row_id_u64(row.id));
-                        break;
-                    }
-                }
-            }
-        }
-        Ok::<_, String>(max_id)
-    })
-    .await
-    .map_err(|e| format!("join latest id query: {e}"))?
+    let (raw_rows, _, batch_max_id, _) =
+        collect_candidate_rows_for_rider(state, record, after_id, None, None).await?;
+    let (filtered, _) = filter_visible_rows_for_rider(state, record, raw_rows, batch_max_id).await;
+    Ok(filtered
+        .last()
+        .map(|r| row_id_u64(r.id))
+        .unwrap_or(after_id))
 }
 
 async fn match_visible_msg_ids_for_rider(
@@ -927,7 +1034,7 @@ pub(in crate::server) async fn rider_inbox_ack(
             }
         };
     if let Some(requested_up_to) = req.up_to_id {
-        let all_visible_max_id = match latest_visible_id_for_rider(&state, &record).await {
+        let all_visible_max_id = match latest_visible_id_for_rider(&state, &record, cursor).await {
             Ok(id) => id,
             Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
         };
@@ -1003,6 +1110,15 @@ impl Drop for RiderSseSlotGuard {
 
 /// `GET /rider/events` — scoped SSE stream for one rider token with bounded
 /// replay, live revocation termination, and mid-stream grant pruning.
+///
+/// Note on `high_water`: `high_water` advances past `Unverified` rows (rider
+/// DMs whose sending daemon has no verified owner certificate yet), holding back
+/// on `Busy` evidence reads or an active `revocation_resync_required()` hold.
+/// Consequently, when a missing daemon certificate arrives later, the row
+/// becomes visible on `GET /rider/inbox` (cursor-based) and newly opened
+/// `/rider/events` streams, but is not replayed onto an already-open live
+/// stream; rows held back by `Busy` evidence or a resync hold are delivered on
+/// the open live stream once the store or resync clears.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,
@@ -1683,12 +1799,13 @@ fn verify_refresh_v2_pop(
 /// only to a daemon whose DMs this daemon delivers: this daemon, a same-owner
 /// agent (owner trust), a `Trusted` or pinned contact, or a holder of a
 /// current `Dm` ShareGrant. Every other target is refused with `403` and a
-/// reason.
+/// reason. Returns the admitted target machine when an authority store names
+/// one, so `rider_dm_send` binds delivery to that machine.
 #[allow(clippy::result_large_err)]
 async fn require_owner_allows_dm(
     state: &AppState,
     target: &x0x::identity::AgentId,
-) -> Result<(), Response> {
+) -> Result<Option<x0x::identity::MachineId>, Response> {
     {
         let revoked = state.agent.revocation_set();
         let revoked = revoked.read().await;
@@ -1710,7 +1827,7 @@ async fn require_owner_allows_dm(
         }
     }
     if *target == state.agent.agent_id() {
-        return Ok(());
+        return Ok(None);
     }
     if state.contacts.read().await.is_revoked(target) {
         return Err(api_error_with_reason(
@@ -1720,7 +1837,7 @@ async fn require_owner_allows_dm(
         )
         .into_response());
     }
-    let (decision, evidence_busy) = match state
+    let (admitted_machine, (decision, evidence_busy)) = match state
         .agent
         .owner_trust()
         .try_authority_machine(target)
@@ -1750,10 +1867,13 @@ async fn require_owner_allows_dm(
                     .into_response());
                 }
             }
-            state
-                .agent
-                .dm_allow_decision_nonblocking(target, &machine)
-                .await
+            (
+                Some(machine),
+                state
+                    .agent
+                    .dm_allow_decision_nonblocking(target, &machine)
+                    .await,
+            )
         }
         crate::owner_trust::NonblockingEval::Done(None) => {
             let contacts = state.contacts.read().await;
@@ -1773,7 +1893,7 @@ async fn require_owner_allows_dm(
                 }
                 Some(_) => x0x::trust::TrustDecision::Unknown,
             };
-            (decision, false)
+            (None, (decision, false))
         }
         crate::owner_trust::NonblockingEval::Busy => {
             let contacts = state.contacts.read().await;
@@ -1789,11 +1909,11 @@ async fn require_owner_allows_dm(
                 }
                 _ => x0x::trust::TrustDecision::Unknown,
             };
-            (decision, true)
+            (None, (decision, true))
         }
     };
     let (reason, detail) = match decision {
-        x0x::trust::TrustDecision::Accept => return Ok(()),
+        x0x::trust::TrustDecision::Accept => return Ok(admitted_machine),
         x0x::trust::TrustDecision::RejectBlocked => (
             "target_blocked",
             "the owner has blocked the target daemon",
@@ -1877,15 +1997,18 @@ pub(in crate::server) async fn rider_dm_send(
         )
         .into_response();
     }
-    if let Err(refusal) = require_owner_allows_dm(&state, &target_daemon).await {
-        tracing::info!(
-            sub_agent = %sub_agent_id,
-            target_daemon = %req.daemon_agent_id,
-            status = %refusal.status(),
-            "rider DM not sent: the owner's allow policy did not admit the target daemon"
-        );
-        return refusal;
-    }
+    let admitted_machine = match require_owner_allows_dm(&state, &target_daemon).await {
+        Ok(machine) => machine,
+        Err(refusal) => {
+            tracing::info!(
+                sub_agent = %sub_agent_id,
+                target_daemon = %req.daemon_agent_id,
+                status = %refusal.status(),
+                "rider DM not sent: the owner's allow policy did not admit the target daemon"
+            );
+            return refusal;
+        }
+    };
     let envelope = RiderDmEnvelope {
         version: RIDER_DM_ENVELOPE_VERSION,
         content_type: RIDER_DM_CONTENT_TYPE.to_string(),
@@ -1905,11 +2028,21 @@ pub(in crate::server) async fn rider_dm_send(
     };
 
     let config = direct_message_send_config();
-    match state
-        .agent
-        .send_direct_with_config(&target_daemon, payload, config)
-        .await
-    {
+    let send_res = match admitted_machine {
+        Some(machine) => {
+            state
+                .agent
+                .send_direct_bound_to_machine(&target_daemon, machine, payload, config)
+                .await
+        }
+        None => {
+            state
+                .agent
+                .send_direct_with_config(&target_daemon, payload, config)
+                .await
+        }
+    };
+    match send_res {
         Ok(_) => (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -1935,6 +2068,7 @@ mod tests {
     use super::*;
 
     mod issue2471_owner_policy;
+    mod issue2534_followups;
 
     #[test]
     fn verify_refresh_v2_pop_enforces_sequence_binding_and_signature() {

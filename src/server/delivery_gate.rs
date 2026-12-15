@@ -10,15 +10,34 @@ use super::{parse_agent_id_hex, parse_machine_id_hex};
 use crate::contacts::TrustLevel;
 use crate::history::{HistoryRecord, Scope};
 
+/// True when the revocation state is incomplete and requires a resync.
+async fn revocation_resync_required(state: &AppState) -> bool {
+    if state
+        .agent
+        .revocation_set()
+        .read()
+        .await
+        .revocation_resync_required()
+    {
+        tracing::debug!("stored delivery skipped: revocation state requires resync");
+        return true;
+    }
+    false
+}
+
 /// True when live pubsub delivery would drop this sender.
 ///
-/// The check matches `decode_for_delivery`: the revocation set, then the
-/// contact store's revoked keys, then `Blocked`. An author hex that does
-/// not decode to an agent id returns false.
+/// The check matches `decode_for_delivery`: a revocation resync hold, the
+/// revocation set, then the contact store's revoked keys, then `Blocked`. An
+/// author hex that does not decode to an agent id returns false (unless
+/// revocation resync is required).
 pub(in crate::server) async fn stored_sender_delivery_refused(
     state: &AppState,
     author_hex: &str,
 ) -> bool {
+    if revocation_resync_required(state).await {
+        return true;
+    }
     let Ok(agent) = parse_agent_id_hex(author_hex) else {
         return false;
     };
@@ -58,6 +77,9 @@ pub(in crate::server) async fn stored_dm_delivery_refused(
     author_hex: Option<&str>,
     machine_hex: Option<&str>,
 ) -> bool {
+    if revocation_resync_required(state).await {
+        return true;
+    }
     if let Some(author) = author_hex {
         if stored_sender_delivery_refused(state, author).await {
             return true;
@@ -102,6 +124,9 @@ pub(in crate::server) async fn history_record_delivery_refused(
     state: &AppState,
     record: &HistoryRecord,
 ) -> bool {
+    if revocation_resync_required(state).await {
+        return true;
+    }
     if matches!(record.scope, Scope::Dm(_)) {
         stored_dm_delivery_refused(
             state,

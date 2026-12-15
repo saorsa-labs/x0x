@@ -461,3 +461,264 @@ fn root_help_and_group_space_mls_doctor_aliases_work() {
         "mls list and group list help must be distinct"
     );
 }
+
+#[test]
+fn agent_card_cli_flags_reveal_note_and_json_mode() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let seen_queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen_clone = std::sync::Arc::clone(&seen_queries);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop);
+
+    let server = std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(false);
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&head);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_string();
+            let body = if path == "/health" {
+                serde_json::json!({ "ok": true }).to_string()
+            } else {
+                seen_clone.lock().unwrap().push(path.clone());
+                let no_addr = path.contains("no_addresses=true");
+                let with_stores = path.contains("include_stores=true");
+                serde_json::json!({
+                    "ok": true,
+                    "link": "x0x://agent/eyJhZ2VudF9pZCI6ImFiMTIifQ",
+                    "card": {
+                        "display_name": "Alice",
+                        "agent_id": "a0",
+                        "machine_id": "m0",
+                        "addresses": if no_addr { vec![] } else { vec!["198.51.100.1:5483"] },
+                        "stores": if with_stores { serde_json::json!([{"name": "s", "topic": "t"}]) } else { serde_json::json!([]) },
+                    }
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let run_card = |extra: &[&str]| {
+        let mut cmd = Command::new(bin_path());
+        cmd.arg("--api")
+            .arg(format!("127.0.0.1:{port}"))
+            .arg("agent")
+            .arg("card")
+            .args(extra)
+            .env("HOME", scratch.path())
+            .env("X0X_HOME", scratch.path())
+            .env("XDG_DATA_HOME", scratch.path())
+            .env("X0X_API_TOKEN", "dummy-not-a-secret")
+            .stdin(std::process::Stdio::null());
+        cmd.output().expect("run x0x agent card")
+    };
+
+    // Text mode with --include-stores --no-addresses
+    let text_out = run_card(&["--include-stores", "--no-addresses"]);
+    assert!(
+        text_out.status.success(),
+        "x0x agent card --include-stores --no-addresses failed: {}",
+        String::from_utf8_lossy(&text_out.stderr)
+    );
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    let text_stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert_eq!(text_stdout.trim(), "x0x://agent/eyJhZ2VudF9pZCI6ImFiMTIifQ");
+    assert!(
+        text_stderr.lines().any(|l| l.starts_with("Reveals:")),
+        "expected one-line Reveals note on stderr, got:\n{text_stderr}"
+    );
+
+    // JSON mode keeps stdout valid JSON
+    let json_out = run_card(&["--json"]);
+    assert!(
+        json_out.status.success(),
+        "x0x agent card --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("stdout must be valid JSON");
+    assert_eq!(parsed["ok"], true);
+    assert!(
+        String::from_utf8_lossy(&json_out.stderr).trim().is_empty(),
+        "JSON mode should not emit human prose to stderr, got: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+
+    let queries = seen_queries.lock().unwrap().clone();
+    assert!(
+        queries
+            .iter()
+            .any(|q| q.contains("include_stores=true") && q.contains("no_addresses=true")),
+        "expected include_stores=true and no_addresses=true in queries: {queries:?}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = server.join();
+}
+
+#[test]
+fn onboard_cli_writes_invite_card_to_data_dir_by_default() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let agent_id = "ab".repeat(32);
+    let kp = x0x::identity::AgentKeypair::generate().expect("kp");
+    let mut card =
+        x0x::groups::card::AgentCard::new("Inviter".to_string(), &kp.agent_id(), &"cc".repeat(32));
+    card.addresses.push("198.51.100.2:5483".to_string());
+    card.sign(&kp).expect("sign");
+    let card_link = card.to_link();
+    let card_link_clone = card_link.clone();
+    let agent_id_clone = agent_id.clone();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop);
+
+    let server = std::thread::spawn(move || {
+        while !stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            if stop_clone.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&buf[..n]),
+                }
+            }
+            let req = String::from_utf8_lossy(&head);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("");
+            let body = if path == "/health" {
+                serde_json::json!({ "ok": true }).to_string()
+            } else {
+                serde_json::json!({
+                    "ok": true,
+                    "inviter_agent_id": agent_id_clone,
+                    "card_delivery": "file",
+                    "card_link": card_link_clone,
+                    "recipe": format!("# Join x0x\nx0x direct send {agent_id_clone} hi\n"),
+                    "steps": [],
+                })
+                .to_string()
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    });
+
+    let cwd = tempfile::tempdir().expect("cwd tempdir");
+    let home = tempfile::tempdir().expect("home tempdir");
+    let out = Command::new(bin_path())
+        .current_dir(cwd.path())
+        .arg("--api")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("onboard")
+        .env("HOME", home.path())
+        .env("X0X_HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("X0X_API_TOKEN", "dummy-not-a-secret")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run x0x onboard");
+
+    assert!(
+        out.status.success(),
+        "x0x onboard failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !cwd.path().join("x0x-invite-card.txt").exists(),
+        "x0x onboard must NOT write x0x-invite-card.txt into cwd"
+    );
+
+    let json_out = Command::new(bin_path())
+        .current_dir(cwd.path())
+        .arg("--api")
+        .arg(format!("127.0.0.1:{port}"))
+        .arg("onboard")
+        .arg("--json")
+        .env("HOME", home.path())
+        .env("X0X_HOME", home.path())
+        .env("XDG_DATA_HOME", home.path())
+        .env("X0X_API_TOKEN", "dummy-not-a-secret")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .expect("run x0x onboard --json");
+    assert!(
+        json_out.status.success(),
+        "x0x onboard --json failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(
+        !cwd.path().join("x0x-invite-card.txt").exists(),
+        "x0x onboard --json must NOT write x0x-invite-card.txt into cwd"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("onboard --json stdout must be valid JSON");
+    let card_file = parsed["card_file"].as_str().expect("card_file in json");
+    let card_path = std::path::Path::new(card_file);
+    assert!(card_path.is_file(), "card_file should exist at {card_file}");
+    assert_eq!(
+        card_path.file_name().and_then(|n| n.to_str()),
+        Some("x0x-invite-card.txt")
+    );
+    assert_eq!(
+        std::fs::read_to_string(card_path).unwrap().trim(),
+        card_link
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.lines().any(|l| l.starts_with("Reveals:")),
+        "expected one-line Reveals note on onboard stderr, got:\n{stderr}"
+    );
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    let _ = server.join();
+}
