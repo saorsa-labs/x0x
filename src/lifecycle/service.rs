@@ -6,6 +6,21 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(target_os = "macos")]
+use crate::cli::commands::purge::read_plist_as_json;
+#[cfg(any(test, target_os = "macos"))]
+use crate::cli::commands::purge::{
+    daemon_name_argument, launchd_job_arguments, launchd_job_argv, program_basename,
+    wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL,
+};
+#[cfg(test)]
+use crate::cli::commands::purge::{
+    launchd_job_targets_instance, systemd_unit_targets_instance, windows_wrapper_targets_instance,
+};
+#[cfg(any(test, target_os = "linux"))]
+use crate::cli::commands::purge::{
+    systemd_directive, systemd_environment_words, systemd_service_lines, systemd_unquote,
+};
 use crate::cli::{DaemonClient, OutputFormat};
 
 /// Bounded timeout for doctor's first `/health` probe (matches `ensure_running`).
@@ -1172,31 +1187,19 @@ fn write_doctor_bundle(
     write_doctor_bundle_value(doctor_bundle_value(health, report)?, target)
 }
 
+pub use crate::cli::commands::lifecycle::{collect_instances, DiscoveredInstance};
+
 /// `x0x instances` — list running daemon instances.
 pub async fn instances() -> Result<()> {
     let data_dir = dirs::data_dir().context("cannot determine data directory")?;
 
-    let mut found = Vec::new();
-
-    // Check default instance.
-    let default_port = data_dir.join("x0x").join("api.port");
-    if default_port.exists() {
-        found.push(("(default)".to_string(), default_port));
-    }
-
-    // Check named instances.
-    if let Ok(entries) = std::fs::read_dir(&data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(instance) = name_str.strip_prefix("x0x-") {
-                let port_file = entry.path().join("api.port");
-                if port_file.exists() {
-                    found.push((instance.to_string(), port_file));
-                }
-            }
-        }
-    }
+    let found: Vec<(String, std::path::PathBuf)> = collect_instances(&data_dir)
+        .into_iter()
+        .map(|inst| {
+            let label = inst.name.unwrap_or_else(|| "(default)".to_string());
+            (label, inst.port_file)
+        })
+        .collect();
 
     if found.is_empty() {
         println!("No running instances found.");
@@ -1353,98 +1356,6 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
         env_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
     ))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_logical_lines(unit: &str) -> Vec<String> {
-    let mut logical = Vec::new();
-    let mut pending: Option<String> = None;
-    for raw in unit.lines() {
-        let stripped = raw.trim_start();
-        if stripped.starts_with('#') || stripped.starts_with(';') {
-            continue;
-        }
-        let mut line = pending.take().unwrap_or_default();
-        let backslashes = raw.len() - raw.trim_end_matches('\\').len();
-        if !backslashes.is_multiple_of(2) {
-            line.push_str(&raw[..raw.len() - 1]);
-            line.push(' ');
-            pending = Some(line);
-        } else {
-            line.push_str(raw);
-            logical.push(line.trim().to_string());
-        }
-    }
-    logical.extend(pending.map(|line| line.trim().to_string()));
-    logical
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_service_lines(unit: &str) -> Vec<String> {
-    let mut in_service = false;
-    systemd_logical_lines(unit)
-        .into_iter()
-        .filter(|line| {
-            if line.starts_with('[') {
-                in_service = line == "[Service]";
-                false
-            } else {
-                in_service && !line.is_empty()
-            }
-        })
-        .collect()
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_directive(line: &str) -> Option<(&str, &str)> {
-    line.split_once('=')
-        .map(|(key, value)| (key.trim(), value.trim()))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_environment_words(value: &str) -> Vec<&str> {
-    let mut words = Vec::new();
-    let mut chars = value.char_indices().peekable();
-    while let Some(&(start, c)) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        let mut end = value.len();
-        let mut quote = None;
-        while let Some((index, c)) = chars.next() {
-            match (c, quote) {
-                ('\\', _) => {
-                    chars.next();
-                }
-                ('"' | '\'', None) => quote = Some(c),
-                (c, Some(q)) if c == q => quote = None,
-                (c, None) if c.is_whitespace() => {
-                    end = index;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        words.push(&value[start..end]);
-    }
-    words
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_unquote(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    let mut quote = None;
-    let mut chars = word.chars();
-    while let Some(c) = chars.next() {
-        match (c, quote) {
-            ('\\', _) => out.extend(chars.next()),
-            ('"' | '\'', None) => quote = Some(c),
-            (c, Some(q)) if c == q => quote = None,
-            (c, _) => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1665,11 +1576,10 @@ fn render_launchd_plist_with(
 #[cfg(any(test, target_os = "windows"))]
 const WINDOWS_WRAPPER_TEMPLATE: &str = include_str!("windows-wrapper.ps1");
 
-/// File name of the generated wrapper inside the config directory. Only the
-/// Windows autostart/remove drivers use it; tests render the template
-/// directly.
-#[cfg(any(test, target_os = "windows"))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// File name of the generated wrapper inside the config directory.
+/// Duplicated in `src/cli/commands/purge.rs` so CLI code stays free of core
+/// paths; `scripts/ci/test_windows_flush_acceptance.py` checks this literal.
+#[cfg(target_os = "windows")]
 const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";
 
 /// Scheduled-task name the Windows autostart registers.
@@ -1914,12 +1824,6 @@ fn replace_launchd_job(domain: &str, label: &str, plist: &Path, bytes: &[u8]) ->
     }
     Ok(())
 }
-
-/// Label of the launchd job `x0x autostart` installs. One label serves
-/// every `--name`: a second instance's autostart is refused rather than
-/// replacing the first instance's job (`existing_job_conflict`).
-#[cfg(any(test, target_os = "macos"))]
-const AUTOSTART_LAUNCHD_LABEL: &str = "com.saorsalabs.x0xd";
 
 /// The config file x0xd started with `HOME=home` and no `--config` reads
 /// for instance `name`.
@@ -2276,14 +2180,6 @@ pub(crate) enum RepairVerdict {
     NotAnX0xdJob,
 }
 
-/// Basename of a launchd `ProgramArguments[0]`, ignoring any path.
-// Only the macOS `--repair` driver calls these; on other platforms they exist
-// for the unit tests, which is where the decision table is pinned.
-#[cfg(any(test, target_os = "macos"))]
-fn program_basename(program: &str) -> &str {
-    program.rsplit('/').next().unwrap_or(program)
-}
-
 /// Classify one launchd job (a plist converted to JSON) for `--repair`.
 ///
 /// Kept free of `launchctl`/`plutil` so the decision table is testable on any
@@ -2381,42 +2277,6 @@ pub(crate) fn classify_launchd_job(plist: &serde_json::Value) -> RepairVerdict {
             has_env_dict: env.is_some_and(|e| e.is_object()),
         }
     }
-}
-
-/// The first `--name value` or `--name=value` in a daemon's arguments, as
-/// x0xd reads it (`cli_name_argument`).
-#[cfg(any(test, target_os = "macos"))]
-fn daemon_name_argument(args: &[String]) -> Option<String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--name" {
-            return args.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--name=") {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
-/// The arguments launchd passes: `ProgramArguments`, or none for a job
-/// that sets only `Program` (#2108 review). `None` when they are not text.
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_job_argv(job: &serde_json::Value) -> Option<Vec<String>> {
-    match job.get("ProgramArguments") {
-        None => Some(Vec::new()),
-        Some(_) => launchd_job_arguments(job),
-    }
-}
-
-/// The arguments of a launchd job (`ProgramArguments`), if they are text.
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_job_arguments(job: &serde_json::Value) -> Option<Vec<String>> {
-    job.get("ProgramArguments")?
-        .as_array()?
-        .iter()
-        .map(|value| value.as_str().map(str::to_owned))
-        .collect()
 }
 
 /// The instance an x0xd launchd job starts: `Some(None)` for the default
@@ -2524,32 +2384,6 @@ fn label_matches_x0xd_instance(label: &str, name: Option<&str>) -> bool {
                 || label.ends_with(&format!(".x0xd-{n}"))
         }
     }
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn wrapper_x0xd_instance(job: &serde_json::Value) -> Option<Option<String>> {
-    let mut tokens: Vec<String> = Vec::new();
-    if let Some(program) = job.get("Program").and_then(|v| v.as_str()) {
-        tokens.push(program.to_owned());
-    }
-    if let Some(args) = launchd_job_arguments(job) {
-        for arg in args {
-            if arg.chars().any(char::is_whitespace) {
-                for sub in arg.split_whitespace() {
-                    let cleaned = sub.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
-                    if !cleaned.is_empty() {
-                        tokens.push(cleaned.to_owned());
-                    }
-                }
-            } else {
-                tokens.push(arg);
-            }
-        }
-    }
-    let idx = tokens
-        .iter()
-        .position(|tok| program_basename(tok) == "x0xd")?;
-    Some(daemon_name_argument(&tokens[idx + 1..]))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -3450,22 +3284,6 @@ fn plist_to_json(bytes: &[u8]) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&plutil_convert("json", bytes)?)?)
 }
 
-/// Convert a plist to JSON via `plutil`. `Ok(None)` when the file is not a
-/// parseable plist (deliberately not an error — the directory holds other
-/// people's agents).
-#[cfg(target_os = "macos")]
-fn read_plist_as_json(path: &Path) -> Result<Option<serde_json::Value>> {
-    let out = std::process::Command::new("plutil")
-        .args(["-convert", "json", "-o", "-", "--"])
-        .arg(path)
-        .output()
-        .context("failed to run plutil")?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&out.stdout).ok())
-}
-
 /// Add `EnvironmentVariables.X0X_SUPERVISED = "1"` in place, creating the
 /// dictionary only if the job has none. Every other key is untouched.
 #[cfg(target_os = "macos")]
@@ -3546,6 +3364,17 @@ impl AutostartHost for RealAutostartHost {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+}
+
+pub use crate::cli::commands::purge::autostart_targets_instance;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> bool {
+    crate::cli::commands::purge::autostart_targets_instance_in(
+        host.home_dir().ok().as_deref(),
+        host.config_dir().ok().as_deref(),
+        instance,
+    )
 }
 
 /// `x0x autostart --remove` — remove autostart configuration.
@@ -3639,6 +3468,8 @@ fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
 
     Ok(())
 }
+
+pub use crate::cli::commands::lifecycle::find_running_x0xd_pids;
 
 fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
     let port_file = crate::cli::commands::user_id::port_file_path(name)?;
@@ -6117,6 +5948,68 @@ mod tests {
     }
 
     #[test]
+    fn autostart_instance_matchers_detect_named_target() -> Result<()> {
+        let plist_alice = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/usr/local/bin/x0xd", "--name", "alice"],
+        });
+        let plist_default = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/usr/local/bin/x0xd"],
+        });
+        assert!(launchd_job_targets_instance(&plist_alice, "alice"));
+        assert!(!launchd_job_targets_instance(&plist_alice, "bob"));
+        assert!(!launchd_job_targets_instance(&plist_default, "alice"));
+
+        let unit_alice = "[Service]\nExecStart=\"/usr/local/bin/x0xd\" \"--name\" \"alice\"\n";
+        let unit_default = "[Service]\nExecStart=\"/usr/local/bin/x0xd\"\n";
+        assert!(systemd_unit_targets_instance(unit_alice, "alice"));
+        assert!(!systemd_unit_targets_instance(unit_alice, "bob"));
+        assert!(!systemd_unit_targets_instance(unit_default, "alice"));
+
+        let wrapper_alice = render_windows_wrapper(
+            "C:\\Program Files\\x0x\\x0xd.exe",
+            &["--name".to_string(), "alice".to_string()],
+        )?;
+        let wrapper_default = render_windows_wrapper("C:\\Program Files\\x0x\\x0xd.exe", &[])?;
+        assert!(windows_wrapper_targets_instance(&wrapper_alice, "alice"));
+        assert!(!windows_wrapper_targets_instance(&wrapper_alice, "bob"));
+        assert!(!windows_wrapper_targets_instance(&wrapper_default, "alice"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tempfile::tempdir()?;
+            let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+                success: true,
+                stderr: String::new(),
+            });
+            assert!(!autostart_targets_instance_with(&host, "alice"));
+            let unit_path = host.config.join("systemd/user/x0xd.service");
+            std::fs::create_dir_all(unit_path.parent().unwrap())?;
+            std::fs::write(&unit_path, unit_alice)?;
+            assert!(autostart_targets_instance_with(&host, "alice"));
+            assert!(!autostart_targets_instance_with(&host, "bob"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let dir = tempfile::tempdir()?;
+            let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+                success: true,
+                stderr: String::new(),
+            });
+            assert!(!autostart_targets_instance_with(&host, "alice"));
+            let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+            std::fs::create_dir_all(wrapper_path.parent().unwrap())?;
+            std::fs::write(&wrapper_path, wrapper_alice)?;
+            assert!(autostart_targets_instance_with(&host, "alice"));
+            assert!(!autostart_targets_instance_with(&host, "bob"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
     #[should_panic(expected = "test tripwire")]
     fn system_command_tripwire_blocks_launchctl() {
         let _ = system_command("launchctl");
@@ -6725,6 +6618,39 @@ mod tests {
                 .expect("run sh");
             assert_eq!(foreground_exit_code(status), code);
         }
+    }
+
+    #[test]
+    fn collect_instances_finds_default_and_named_sorted_deterministically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data_dir = dir.path();
+
+        std::fs::create_dir_all(data_dir.join("x0x"))?;
+        std::fs::write(data_dir.join("x0x").join("api.port"), "127.0.0.1:12700\n")?;
+
+        std::fs::create_dir_all(data_dir.join("x0x-bob"))?;
+        std::fs::write(
+            data_dir.join("x0x-bob").join("api.port"),
+            "127.0.0.1:12702\n",
+        )?;
+
+        std::fs::create_dir_all(data_dir.join("x0x-alice"))?;
+        std::fs::write(
+            data_dir.join("x0x-alice").join("api.port"),
+            "127.0.0.1:12701\n",
+        )?;
+
+        // Named dir without api.port, empty suffix, and unrelated dir are ignored.
+        std::fs::create_dir_all(data_dir.join("x0x-no-port"))?;
+        std::fs::create_dir_all(data_dir.join("x0x-"))?;
+        std::fs::write(data_dir.join("x0x-").join("api.port"), "127.0.0.1:12703\n")?;
+        std::fs::create_dir_all(data_dir.join("other"))?;
+        std::fs::write(data_dir.join("other").join("api.port"), "127.0.0.1:12704\n")?;
+
+        let found = collect_instances(data_dir);
+        let names: Vec<Option<&str>> = found.iter().map(|inst| inst.name.as_deref()).collect();
+        assert_eq!(names, vec![None, Some("alice"), Some("bob")]);
+        Ok(())
     }
 }
 
