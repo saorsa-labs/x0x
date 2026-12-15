@@ -52841,10 +52841,15 @@ mod tests {
         alice
             .record_authenticated_binding_for_testing(leaf.agent_id(), leaf.machine_id(), now_secs)
             .await;
+        let mut leaf_caps = dm::DmCapabilities::pending();
+        leaf_caps.application_registry = dm::CapabilityRegistry::advertised([
+            leaf_protocol::LEAF_FILTER_PREFIX,
+            leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+        ]);
         alice.capability_store.insert(
             leaf.agent_id(),
             leaf.machine_id(),
-            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            leaf_caps,
             dm::now_unix_ms(),
         );
         alice
