@@ -75,6 +75,15 @@ pub(crate) const BLOB_FETCH_TIMEOUT_SECS: u64 = 5;
 /// fetcher's 5 s deadline.
 const MIN_RESPONSE_INTERVAL_SECS: u64 = 1;
 
+/// When a fetch sends its request a second time, if no response arrived.
+///
+/// An owner does not answer a request that arrives while it is not serving
+/// the digest yet. That happens on its first consented announce: the
+/// announce is published before the consent is recorded, and the record is
+/// a durable write. The delay is longer than [`MIN_RESPONSE_INTERVAL_SECS`],
+/// so the owner's coalescing window from an earlier answer has ended.
+const SECOND_REQUEST_AFTER_MS: u64 = MIN_RESPONSE_INTERVAL_SECS * 1000 + 500;
+
 /// How long a response from the topic is kept for a fetch that has not
 /// started yet. The owner answers a digest once per
 /// [`MIN_RESPONSE_INTERVAL_SECS`] and every subscriber receives that answer.
@@ -1152,16 +1161,10 @@ async fn fetch_and_verify(
     // `encode_blob_request` returns domain-prefixed bytes; both carriers
     // publish the same prefixed payload and the responder's decoder strips
     // the domain from whichever carrier delivered it.
-    let request = encode_blob_request(digest, expected_agent_id);
+    let request = Bytes::from(encode_blob_request(digest, expected_agent_id));
     let (targeted, warm) = tokio::join!(
-        pubsub.publish(
-            ANNOUNCE_BLOB_TOPIC.to_string(),
-            Bytes::from(request.clone())
-        ),
-        pubsub.publish(
-            crate::IDENTITY_ANNOUNCE_TOPIC.to_string(),
-            Bytes::from(request),
-        ),
+        pubsub.publish(ANNOUNCE_BLOB_TOPIC.to_string(), request.clone()),
+        pubsub.publish(crate::IDENTITY_ANNOUNCE_TOPIC.to_string(), request.clone()),
     );
     if let (Err(t), Err(w)) = (&targeted, &warm) {
         #[cfg(test)]
@@ -1180,10 +1183,13 @@ async fn fetch_and_verify(
         tracing::warn!(target: "announce.blob", %e, "warm blob request carrier failed");
     }
 
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(BLOB_FETCH_TIMEOUT_SECS);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(BLOB_FETCH_TIMEOUT_SECS);
+    let mut second_request_at =
+        Some(started + std::time::Duration::from_millis(SECOND_REQUEST_AFTER_MS));
     loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
         if remaining.is_zero() {
             #[cfg(test)]
             cache
@@ -1192,8 +1198,21 @@ async fn fetch_and_verify(
                 .fetch_add(1, Ordering::Relaxed);
             return Err("announce blob fetch timed out".to_string());
         }
+        if second_request_at.is_some_and(|at| now >= at) {
+            second_request_at = None;
+            if let Err(e) = pubsub
+                .publish(ANNOUNCE_BLOB_TOPIC.to_string(), request.clone())
+                .await
+            {
+                tracing::debug!(target: "announce.blob", %e, "second blob request failed");
+            }
+            continue;
+        }
+        let wait = second_request_at.map_or(remaining, |at| {
+            remaining.min(at.saturating_duration_since(now))
+        });
         let received = tokio::select! {
-            received = tokio::time::timeout(remaining, responses.recv()) => received,
+            received = tokio::time::timeout(wait, responses.recv()) => received,
             // A response that reached the node before `responses` existed is
             // kept by the responder task, possibly after the look above.
             Ok(()) = early.changed() => {
@@ -1213,14 +1232,9 @@ async fn fetch_and_verify(
                     .fetch_add(1, Ordering::Relaxed);
                 return Err("blob response subscription closed".to_string());
             }
-            Err(_) => {
-                #[cfg(test)]
-                cache
-                    .diagnostics
-                    .terminal_deadline_elapsed
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err("announce blob fetch timed out".to_string());
-            }
+            // The wait ended. The next turn sends the second request or
+            // reports the deadline.
+            Err(_) => continue,
         };
         let Some(payload) = message.payload.strip_prefix(ANNOUNCE_BLOB_RESPONSE_DOMAIN) else {
             // A request or foreign message on the topic — not ours.
@@ -2800,6 +2814,102 @@ mod tests {
             owner.abort();
             late.abort();
             counter_task.abort();
+        }
+
+        /// On its first consented announce an owner publishes before it
+        /// records the consent, and it serves only once the consent is
+        /// recorded. A request that arrives in between gets no answer. The
+        /// fetch must ask once more, or the certificate arrives with the
+        /// owner's next heartbeat (v0.64.0 shakedown, finding D1).
+        #[tokio::test]
+        async fn fetch_asks_once_more_when_the_owner_did_not_serve_the_first_request() {
+            let (cert, user_kp, agent_kp) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let agent_id = agent_kp.agent_id();
+            let machine_id = crate::identity::MachineId([0x77; 32]);
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+
+            let pubsub = make_pubsub().await;
+            let (counts, counter_task) = spawn_response_counter(&pubsub).await;
+            let owner_cache = Arc::new(AnnounceBlobCache::new(None));
+            let consented = Arc::new(AtomicBool::new(false));
+            let owner = spawn_blob_responder_with_consent(
+                Arc::clone(&pubsub),
+                Arc::clone(&owner_cache),
+                shared_cert_pair(user_id, Some(cert.clone())),
+                Arc::clone(&consented),
+            )
+            .await
+            .expect("owner responder spawns");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let cache = Arc::new(AnnounceBlobCache::new(None));
+            cache
+                .ensure_blob(&pubsub, &digest, 7, &agent_id, &machine_id)
+                .await;
+            // Both carriers of the first request arrive before the consent.
+            wait_for_decoded(&owner_cache, 2).await;
+            assert_eq!(response_count(&counts, &digest), 0);
+            consented.store(true, Ordering::Release);
+
+            let filled = wait_for_blob(&cache, &digest, 4)
+                .await
+                .expect("the second request must be answered");
+            assert_eq!(filled.user_id, user_id);
+            // One second request, on the blob topic only, and one answer.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                owner_cache.snapshot().diagnostics.verified_requests_decoded,
+                3
+            );
+            assert_eq!(response_count(&counts, &digest), 1);
+
+            owner.abort();
+            counter_task.abort();
+        }
+
+        /// A fetch that gets no answer sends two requests in all, not more.
+        #[tokio::test]
+        async fn fetch_without_an_answer_sends_one_second_request_and_times_out() {
+            let (cert, user_kp, agent_kp) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+
+            let pubsub = make_pubsub().await;
+            let owner_cache = Arc::new(AnnounceBlobCache::new(None));
+            let owner = spawn_blob_responder_with_consent(
+                Arc::clone(&pubsub),
+                Arc::clone(&owner_cache),
+                shared_cert_pair(user_id, Some(cert)),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("owner responder spawns");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            let cache = AnnounceBlobCache::new(None);
+            let started = std::time::Instant::now();
+            let result = fetch_and_verify(
+                &pubsub,
+                &cache,
+                &digest,
+                &agent_kp.agent_id(),
+                &crate::identity::MachineId([0x77; 32]),
+            )
+            .await;
+            assert_eq!(
+                result.err().as_deref(),
+                Some("announce blob fetch timed out")
+            );
+            assert!(started.elapsed() >= Duration::from_secs(BLOB_FETCH_TIMEOUT_SECS));
+            assert_eq!(
+                owner_cache.snapshot().diagnostics.verified_requests_decoded,
+                3,
+                "two carriers of the first request and one second request"
+            );
+            assert_eq!(cache.snapshot().diagnostics.terminal_deadline_elapsed, 1);
+
+            owner.abort();
         }
 
         /// A response can reach the node before the fetch subscribes and be
