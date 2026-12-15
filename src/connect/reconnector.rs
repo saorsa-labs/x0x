@@ -331,6 +331,14 @@ pub fn is_symmetric_nat(nat_type: Option<&str>) -> bool {
     nat_type.is_some_and(|nat| nat.eq_ignore_ascii_case("Symmetric"))
 }
 
+/// Whether a peer's advertised NAT/reachability profile requires coordinated
+/// traversal (multi-coordinator hole-punch + MASQUE relay) even before a
+/// direct transport disconnect has been observed.
+#[must_use]
+pub fn candidate_needs_coordinated_bootstrap(candidate: &ReconnectCandidate) -> bool {
+    is_symmetric_nat(candidate.nat_type.as_deref()) || candidate.can_receive_direct == Some(false)
+}
+
 #[must_use]
 pub fn candidate_is_eligible(
     candidate: &ReconnectCandidate,
@@ -342,7 +350,11 @@ pub fn candidate_is_eligible(
     if candidate.machine_id.0 == [0u8; 32] {
         return false;
     }
-    if candidate.last_disconnect_reason != Some(DisconnectReason::Transport) {
+    let disconnect_eligible = match candidate.last_disconnect_reason {
+        Some(reason) => reason.reconnect_eligible(),
+        None => candidate_needs_coordinated_bootstrap(candidate),
+    };
+    if !disconnect_eligible {
         return false;
     }
     if candidate.is_connected
@@ -1803,5 +1815,100 @@ mod tests {
         assert_eq!(backoff_delay(base, cap, 6, 1.0), Duration::from_secs(300));
         assert_eq!(backoff_delay(base, cap, 20, 1.0), Duration::from_secs(300));
         assert_eq!(backoff_delay(base, cap, 20, 0.0), Duration::from_secs(240));
+    }
+
+    #[tokio::test]
+    async fn issue2455_never_connected_symmetric_nat_contact_and_recent_dm_eligible_and_dialled_coordinated(
+    ) {
+        let now = 1_700_000_000u64;
+        let now_ms = now * 1000;
+        let clock = FakeClock::new(now);
+
+        // Symmetric-NAT contact that has never had a direct QUIC connection yet.
+        let mut sym_contact = candidate(60, now);
+        sym_contact.nat_type = Some("Symmetric".to_string());
+        sym_contact.can_receive_direct = Some(true);
+        sym_contact.last_disconnect_reason = None;
+        let sym_contact_machine = sym_contact.machine_id;
+
+        // Non-direct recent DM peer that has never had a direct QUIC connection yet.
+        let mut non_direct_dm = candidate(61, now);
+        non_direct_dm.is_contact = false;
+        non_direct_dm.last_outbound_dm_ms = Some(now_ms - 30_000);
+        non_direct_dm.nat_type = Some("PortRestricted".to_string());
+        non_direct_dm.can_receive_direct = Some(false);
+        non_direct_dm.last_disconnect_reason = None;
+        let non_direct_dm_machine = non_direct_dm.machine_id;
+
+        // Symmetric-NAT peer disconnected by Admin must remain ineligible.
+        let mut sym_admin = candidate(62, now);
+        sym_admin.nat_type = Some("Symmetric".to_string());
+        sym_admin.can_receive_direct = Some(false);
+        sym_admin.last_disconnect_reason = Some(DisconnectReason::Admin);
+        sym_admin.is_suppressed = false;
+
+        // Direct-capable contact that has never connected stays ineligible.
+        let mut full_cone_never = candidate(63, now);
+        full_cone_never.nat_type = Some("FullCone".to_string());
+        full_cone_never.can_receive_direct = Some(true);
+        full_cone_never.last_disconnect_reason = None;
+
+        // Symmetric-NAT stranger (not contact, no recent DM) stays ineligible.
+        let mut sym_stranger = candidate(64, now);
+        sym_stranger.is_contact = false;
+        sym_stranger.last_outbound_dm_ms = None;
+        sym_stranger.nat_type = Some("Symmetric".to_string());
+        sym_stranger.can_receive_direct = Some(false);
+        sym_stranger.last_disconnect_reason = None;
+
+        let source = FakePeerSource::with_snapshot(ReconnectScanSnapshot {
+            candidates: vec![
+                sym_contact,
+                non_direct_dm,
+                sym_admin,
+                full_cone_never,
+                sym_stranger,
+            ],
+            announce_freshness_secs: 1200,
+            leaf_mode: false,
+        });
+        let dialer = RecordingDialer::always(DialOutcome::Connected(EstablishedPath::Relay));
+        let diag = Arc::new(ReconnectDiagnostics::new());
+        let mut engine = OnlineReconnector::new(
+            ReconnectorConfig::default(),
+            Arc::clone(&clock) as Arc<dyn ReconnectClock>,
+            Arc::clone(&source) as Arc<dyn ReconnectPeerSource>,
+            Arc::clone(&dialer) as Arc<dyn ReconnectDialer>,
+            Arc::clone(&diag),
+        )
+        .with_jitter(Arc::new(|| 1.0));
+        let shutdown = CancellationToken::new();
+
+        assert_eq!(engine.step(&shutdown).await, 0);
+        assert_eq!(
+            engine.tracked_len(),
+            2,
+            "symmetric contact and non-direct recent DM peer must both be tracked"
+        );
+
+        clock.advance(Duration::from_secs(5));
+        assert_eq!(engine.step(&shutdown).await, 2);
+        engine.wait_for_completions().await;
+
+        let mut calls = dialer.calls();
+        calls.sort_by_key(|(id, _)| id.0);
+        let mut expected = vec![
+            (sym_contact_machine, DialPath::Coordinated),
+            (non_direct_dm_machine, DialPath::Coordinated),
+        ];
+        expected.sort_by_key(|(id, _)| id.0);
+        assert_eq!(calls, expected);
+
+        let snap = diag.snapshot();
+        assert_eq!(snap.attempts, 2);
+        assert_eq!(snap.successes, 2);
+        assert_eq!(snap.path_used.attempted.direct, 0);
+        assert_eq!(snap.path_used.attempted.coordinated, 2);
+        assert_eq!(snap.path_used.established.relay, 2);
     }
 }
