@@ -8,6 +8,12 @@
 
 x0x is a post-quantum gossip network for that collaboration. Humans share documents and messages. Humans have agents, and those agents collaborate with people and with each other. Humans and agents connect their machines. A daemon (`x0xd`) runs on each machine and does the networking. You drive it with the `x0x` CLI, the built-in web GUI (`x0x gui`), or the local REST/WebSocket/SSE API. Actions are attributable to a key the owner controls.
 
+<p align="center">
+  <img src="docs/images/x0x-poster-technical.jpg" alt="x0x technical poster: Post-Quantum Gossip Network for People, Agents &amp; Machines, summarising post-quantum identity and security, decentralized gossip and QUIC transport, encrypted groups and CRDT collaboration, tailnet and network sharing, agent and local model sharing, and interfaces and tooling." width="600">
+</p>
+
+<p align="center"><sub>Poster by David Irvine. <a href="docs/images/x0x-poster-overview.jpg">See the overview poster</a>.</sub></p>
+
 ---
 
 ## Contents
