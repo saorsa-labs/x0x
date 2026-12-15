@@ -2314,7 +2314,7 @@ impl PubSubManager {
 
     pub fn set_auto_promote_state(&self, enabled: bool, promoted: bool) {
         self.auto_promote_public.store(enabled, Ordering::Relaxed);
-        self.auto_promoted.store(promoted, Ordering::Relaxed);
+        self.auto_promoted.store(promoted, Ordering::Release);
     }
 
     /// Update single-promoter-per-site election state and deferral reason.
@@ -2452,10 +2452,21 @@ impl PubSubManager {
                         self.network.upload_cap().site_egress_clamp_bps(),
                     )
                 });
-                let _ = self.install_runtime_leaf_egress(baseline, false, "auto-demotion");
+                {
+                    let mut active = self
+                        .active_egress_config
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let _ = self.install_runtime_leaf_egress_locked(
+                        &mut active,
+                        baseline,
+                        false,
+                        "auto-demotion",
+                    );
+                    self.set_auto_promote_state(auto_promote_enabled, false);
+                }
                 self.set_auto_promote_blocked_reason(None);
                 self.set_participation_reason("default_leaf");
-                self.set_auto_promote_state(auto_promote_enabled, false);
                 if !self.network.set_relay_service_enabled(false).await {
                     tracing::warn!(
                         target: "x0x::auto_promote",
@@ -2471,10 +2482,14 @@ impl PubSubManager {
     /// `effective_cap_bps` without ever switching an `ObserveOnly` node to
     /// `ShedNormal`.
     pub fn sync_leaf_egress_to_upload_cap(&self, effective_cap_bps: Option<u64>) {
+        let mut active = self
+            .active_egress_config
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.participation() != ParticipationMode::Leaf {
             return;
         }
-        let promoted = self.auto_promoted.load(Ordering::Relaxed);
+        let promoted = self.auto_promoted.load(Ordering::Acquire);
         let (desired, auto_promoted_budget) = if promoted {
             let plan = auto_promoted_egress_plan(&self.egress_config);
             (
@@ -2498,9 +2513,12 @@ impl PubSubManager {
                 false,
             )
         };
-        if let Err(err) =
-            self.install_runtime_leaf_egress(desired, auto_promoted_budget, "site-budget-clamp")
-        {
+        if let Err(err) = self.install_runtime_leaf_egress_locked(
+            &mut active,
+            desired,
+            auto_promoted_budget,
+            "site-budget-clamp",
+        ) {
             tracing::warn!(
                 reason = %err,
                 "site-budget leaf egress clamp kept prior leaf egress budget"
@@ -2526,6 +2544,16 @@ impl PubSubManager {
             .active_egress_config
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.install_runtime_leaf_egress_locked(&mut active, desired, auto_promoted_budget, context)
+    }
+
+    fn install_runtime_leaf_egress_locked(
+        &self,
+        active: &mut Option<LeafEgressConfig>,
+        desired: Option<LeafEgressConfig>,
+        auto_promoted_budget: bool,
+        context: &str,
+    ) -> Result<(), String> {
         if same_leaf_egress_config(*active, desired) {
             self.effective_byte_policy_raw
                 .store(effective_byte_policy(desired) as u8, Ordering::Release);
@@ -14870,6 +14898,57 @@ mod auto_promote_tests {
             .unwrap()
             .expect("demoted egress");
         assert_eq!(demoted.policy, BytePolicy::ObserveOnly);
+    }
+
+    #[tokio::test]
+    async fn auto_promotion_default_leaf_with_site_max_unset_keeps_512kib_egress_at_n3() {
+        let mut manager = PubSubManager::new(
+            auto_promote_test_node(Some(3.0)).await,
+            test_support::signing_context(),
+        )
+        .expect("manager");
+        manager
+            .configure_egress(&GossipConfig::default())
+            .await
+            .expect("configure default leaf");
+
+        manager.network.upload_cap().apply_site_budget(
+            crate::network::upload_cap::SiteBudgetUpdate {
+                effective_mbps: Some(8.0 / 3.0),
+                site_max_upload_mbps: Some(8.0),
+                site_max_explicit: false,
+                site_peer_count: 3,
+                site_min_peers: 1,
+                site_effective_peers: 3,
+                site_cap_active: true,
+            },
+        );
+        assert_eq!(manager.network.upload_cap().site_egress_clamp_bps(), None);
+
+        assert!(
+            manager
+                .apply_auto_promote_transition(AutoPromoteTransition::Promote, true, None, None)
+                .await
+        );
+        let promoted = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("promoted egress");
+        assert_eq!(promoted.policy, BytePolicy::ShedNormal);
+        assert_eq!(promoted.soft_bytes_per_second, 262_144);
+        assert_eq!(promoted.hard_bytes_per_second, 524_288);
+
+        manager
+            .sync_leaf_egress_to_upload_cap(manager.network.upload_cap().site_egress_clamp_bps());
+        let after_tick = manager
+            .active_egress_config
+            .read()
+            .unwrap()
+            .expect("post-tick egress");
+        assert_eq!(after_tick.policy, BytePolicy::ShedNormal);
+        assert_eq!(after_tick.soft_bytes_per_second, 262_144);
+        assert_eq!(after_tick.hard_bytes_per_second, 524_288);
     }
 
     #[tokio::test]

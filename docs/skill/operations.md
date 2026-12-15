@@ -133,7 +133,8 @@ enabled = true                        # db at <data_dir>/history.db
 [network]                             # transport limits and NAT/relay tuning
 auto_promote_public = true            # 1 promoter/site after 15 min reachability, gossip stays Leaf
 # max_upload_mbps = 3.0               # unset: 3.0 Leaf / off Full; 0.0 off; 0.01..=100000.0
-# site_max_upload_mbps = 8.0          # shared Leaf site cap (1.0 floor; 0.0 off)
+# site_max_upload_mbps = 8.0          # unset: 8.0 Leaf (1.0 floor, keeps explicit max_upload_mbps); explicit: no 1.0 floor, overrides explicit max_upload_mbps & clamps active shed_normal egress; 0.0 off
+# site_min_peers = 1                  # min site peer divisor 1..=64 (N_eff = max(census, site_min_peers))
 # relay_forward_mode = "hybrid"       # "hybrid" (default) or "stream"
 # auto_migrate = true                 # relay-to-direct migration
 # standby_relay_failover = true       # standby relay failover

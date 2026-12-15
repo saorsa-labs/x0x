@@ -753,17 +753,16 @@ impl UploadCap {
             .store(bucket.cap_bytes_per_sec.unwrap_or(0), Ordering::Release);
     }
 
-    /// Effective upload cap in bytes per second when a site budget is active or
-    /// explicitly configured, used to clamp an already-active `ShedNormal` Leaf
-    /// egress hard limit without altering solo default Leafs.
+    /// Effective upload cap in bytes per second when `[network] site_max_upload_mbps`
+    /// is explicitly configured to a positive value, used to clamp an already-active
+    /// `ShedNormal` Leaf egress hard limit without altering default-path daemons.
     #[must_use]
     pub fn site_egress_clamp_bps(&self) -> Option<u64> {
         let bucket = self
             .bucket
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let clamp_active = bucket.site_cap_active
-            || (bucket.site_max_explicit && bucket.site_max_upload_mbps.is_some());
+        let clamp_active = bucket.site_max_explicit && bucket.site_max_upload_mbps.is_some();
         clamp_active.then_some(bucket.cap_bytes_per_sec).flatten()
     }
 
@@ -1582,10 +1581,19 @@ mod tests {
         assert_eq!(st.site_min_peers, 1);
         assert_eq!(st.site_effective_peers, 3);
         assert!(st.site_cap_active);
-        assert_eq!(
-            cap.site_egress_clamp_bps(),
-            Some(mbps_to_bytes_per_sec(8.0 / 3.0))
-        );
+        assert_eq!(cap.site_egress_clamp_bps(), None);
+
+        // Explicitly disabling site_max (0.0 -> None) never activates the egress clamp.
+        cap.apply_site_budget(SiteBudgetUpdate {
+            effective_mbps: Some(3.0),
+            site_max_upload_mbps: None,
+            site_max_explicit: true,
+            site_peer_count: 3,
+            site_min_peers: 1,
+            site_effective_peers: 3,
+            site_cap_active: false,
+        });
+        assert_eq!(cap.site_egress_clamp_bps(), None);
 
         // Explicit site_max keeps site_peer_count as raw census while site_effective_peers
         // reflects max(census, site_min_peers), and clamps egress even at N=1.
