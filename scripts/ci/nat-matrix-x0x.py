@@ -402,9 +402,15 @@ def assert_connect_ok(resp: dict[str, Any], label: str) -> None:
 
 
 def assert_peer_mtu_healthy(
-    diag: dict[str, Any], peer_machine_id: str, max_mtu: int, label: str
+    diag: dict[str, Any],
+    peer_machine_id: str,
+    max_mtu: int,
+    label: str,
+    *,
+    min_mtu: int = 1,
+    allow_black_holes: bool = False,
 ) -> dict[str, Any]:
-    """Verify per_peer_transport has stats for peer_machine_id with MTU <= max_mtu and 0 black holes."""
+    """Verify per_peer_transport has connected stats for peer_machine_id within min_mtu..=max_mtu."""
     row = next(
         (p for p in diag.get("per_peer_transport", []) if p.get("peer_id") == peer_machine_id),
         None,
@@ -413,9 +419,11 @@ def assert_peer_mtu_healthy(
         raise AssertionFailure(f"{label}: missing connected per_peer_transport row for {peer_machine_id}: {diag}")
     mtu = row.get("current_mtu")
     black_holes = row.get("black_holes_detected")
-    if mtu is None or int(mtu) <= 0 or int(mtu) > max_mtu:
-        raise AssertionFailure(f"{label}: invalid current_mtu={mtu} (expected 1..={max_mtu}): {row}")
-    if black_holes is None or int(black_holes) != 0:
+    if mtu is None or int(mtu) < min_mtu or int(mtu) > max_mtu:
+        raise AssertionFailure(f"{label}: invalid current_mtu={mtu} (expected {min_mtu}..={max_mtu}): {row}")
+    if black_holes is None or int(black_holes) < 0:
+        raise AssertionFailure(f"{label}: missing or invalid black_holes_detected={black_holes}: {row}")
+    if not allow_black_holes and int(black_holes) != 0:
         raise AssertionFailure(f"{label}: MTU black hole detected (black_holes_detected={black_holes}): {row}")
     return row
 
@@ -1549,7 +1557,16 @@ def run_x2_auto_promote_and_hard_to_hard(binary: Path, artifacts: Path) -> dict[
                 f"sessions={sessions_after}, bytes_delta={bytes_delta}, relay={comm_relay_after}"
             )
 
-        peer_row = assert_peer_mtu_healthy(da.diag(), db.machine_id, max_mtu=1280, label="X2")
+        # 1190 B is the clamped MASQUE virtual-path MTU; 1252 B is the max UDP payload on a 1,280 B IPv4 link.
+        # Relay byte-cap drops can trigger QUIC black-hole fallback on an otherwise healthy path, so record only.
+        peer_row = assert_peer_mtu_healthy(
+            da.diag(),
+            db.machine_id,
+            min_mtu=1190,
+            max_mtu=1252,
+            label="X2",
+            allow_black_holes=True,
+        )
 
         return {
             "promoted_to_relay": True,

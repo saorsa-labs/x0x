@@ -430,6 +430,84 @@ class TestNatMatrixX0x(unittest.TestCase):
                 label="blackhole",
             )
 
+    def test_assert_peer_mtu_healthy_allow_black_holes_and_min_mtu(self) -> None:
+        clamped_zero = {
+            "per_peer_transport": [
+                {"peer_id": "abc", "connected": True, "current_mtu": 1190, "black_holes_detected": 0}
+            ]
+        }
+        row_zero = MOD.assert_peer_mtu_healthy(
+            clamped_zero, "abc", min_mtu=1190, max_mtu=1252, label="x2-zero", allow_black_holes=True
+        )
+        self.assertEqual(row_zero["current_mtu"], 1190)
+        self.assertEqual(row_zero["black_holes_detected"], 0)
+
+        fallback_bh = {
+            "per_peer_transport": [
+                {"peer_id": "abc", "connected": True, "current_mtu": 1200, "black_holes_detected": 1}
+            ]
+        }
+        row_bh = MOD.assert_peer_mtu_healthy(
+            fallback_bh, "abc", min_mtu=1190, max_mtu=1252, label="x2-bh", allow_black_holes=True
+        )
+        self.assertEqual(row_bh["current_mtu"], 1200)
+        self.assertEqual(row_bh["black_holes_detected"], 1)
+
+        upper_bh = {
+            "per_peer_transport": [
+                {"peer_id": "abc", "connected": True, "current_mtu": 1252, "black_holes_detected": 3}
+            ]
+        }
+        row_upper = MOD.assert_peer_mtu_healthy(
+            upper_bh, "abc", min_mtu=1190, max_mtu=1252, label="x2-upper", allow_black_holes=True
+        )
+        self.assertEqual(row_upper["current_mtu"], 1252)
+        self.assertEqual(row_upper["black_holes_detected"], 3)
+
+        for bad_row in (
+            {"peer_id": "abc", "connected": True, "current_mtu": 1189, "black_holes_detected": 0},
+            {"peer_id": "abc", "connected": True, "current_mtu": 1253, "black_holes_detected": 0},
+            {"peer_id": "abc", "connected": True, "current_mtu": None, "black_holes_detected": 0},
+            {"peer_id": "abc", "connected": False, "current_mtu": 1200, "black_holes_detected": 0},
+            {"peer_id": "abc", "connected": True, "current_mtu": 1200, "black_holes_detected": None},
+            {"peer_id": "abc", "connected": True, "current_mtu": 1200, "black_holes_detected": -1},
+        ):
+            with self.assertRaises(MOD.AssertionFailure, msg=f"expected rejection for {bad_row}"):
+                MOD.assert_peer_mtu_healthy(
+                    {"per_peer_transport": [bad_row]},
+                    "abc",
+                    min_mtu=1190,
+                    max_mtu=1252,
+                    label="x2-bad",
+                    allow_black_holes=True,
+                )
+
+        with self.assertRaises(MOD.AssertionFailure):
+            MOD.assert_peer_mtu_healthy(
+                {"per_peer_transport": []},
+                "abc",
+                min_mtu=1190,
+                max_mtu=1252,
+                label="x2-missing",
+                allow_black_holes=True,
+            )
+
+        strict_ok = {
+            "per_peer_transport": [
+                {"peer_id": "abc", "connected": True, "current_mtu": 1230, "black_holes_detected": 0}
+            ]
+        }
+        self.assertEqual(
+            MOD.assert_peer_mtu_healthy(strict_ok, "abc", min_mtu=1190, max_mtu=1252, label="strict-ok")[
+                "current_mtu"
+            ],
+            1230,
+        )
+        with self.assertRaises(MOD.AssertionFailure):
+            MOD.assert_peer_mtu_healthy(
+                fallback_bh, "abc", min_mtu=1190, max_mtu=1252, label="strict-rejects-bh"
+            )
+
     def test_assert_generation_preserved_rejects_none_and_mismatch(self) -> None:
         MOD.assert_generation_preserved(2, 2, "same")
         with self.assertRaises(MOD.AssertionFailure):
