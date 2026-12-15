@@ -53957,6 +53957,61 @@ mod tests {
         let _ = alice.shutdown().await;
     }
 
+    /// A refresh wait cut off by the advert path's budget drops only the
+    /// wait: the flight's worker owns the registry guard. A late advert is
+    /// used by the next call, and the flight's registry entry goes away.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_after_timed_out_capability_refresh_is_not_stuck() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = identity::AgentId([0x68; 32]);
+        let bob_machine = identity::MachineId([0x78; 32]);
+        let bob_in_flight = |refreshes: &CapabilityRefreshRegistry| {
+            refreshes.state.lock().is_ok_and(|state| {
+                state
+                    .inflight
+                    .keys()
+                    .any(|(recipient, _)| *recipient == *bob.as_bytes())
+            })
+        };
+        assert!(alice.capability_store.lookup_binding(&bob).is_none());
+
+        let start = std::time::Instant::now();
+        assert!(alice
+            .connect_from_capability_advert(&bob, std::time::Duration::from_millis(150))
+            .await
+            .is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+
+        // The advert arrives after the wait was dropped. The cooldown may
+        // refuse a second request for 10 s; that is intended, so what
+        // matters is that a binding which is present is used.
+        assert!(alice.capability_store.insert(
+            bob,
+            bob_machine,
+            dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+            dm::now_unix_ms(),
+        ));
+        assert_eq!(
+            alice
+                .connect_to_agent(&bob)
+                .await
+                .expect("connect_to_agent"),
+            connectivity::ConnectOutcome::Unreachable
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while bob_in_flight(&alice.capability_refreshes) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the timed-out capability refresh left its registry entry behind"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let _ = alice.shutdown().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn connect_from_capability_advert_stays_within_remaining_budget() {
         let dir = tempfile::tempdir().expect("tmpdir");
