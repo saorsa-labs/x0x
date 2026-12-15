@@ -106,7 +106,7 @@ x0x purge                 # DESTRUCTIVE: remove all keys, data, and config
 
 Identity keys live in `~/.x0x/` (`machine.key`, `agent.key`, and optional `user.key`).
 
-Note: a new contact's first DM is held until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
+Note: a new contact's first DM is held for approval only if the sender presents a verified owner certificate; otherwise it is refused. Either way it is not delivered until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
 
 ### Connect the AI agents on this computer
 

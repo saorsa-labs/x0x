@@ -249,7 +249,7 @@ and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
-A new contact's first DM is held until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
+A new contact's first DM is held for approval only if the sender presents a verified owner certificate; otherwise it is refused. Either way it is not delivered until the recipient trusts the sender (for example, the recipient runs `x0x trust set <agent-id> trusted`).
 
 After installation, run:
 
