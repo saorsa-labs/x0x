@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- **Faster identity convergence for late-started daemons and immediate owner-cert serving after consented announce:** Re-announces agent identity when the first gossip neighbour or a newly connected direct peer appears (rate-limited to at most once every 30 s, preserving existing consent and announcement semantics); enables the in-memory announce-blob serve flag immediately before publishing a consented V3 announcement (with RAII rollback on failure or cancellation, keeping durable consent persistence post-publish per `#1643`), adds bounded deduplicated `1 s` / `3 s` / `7 s` retries to `AnnounceBlobCache::ensure_blob`, and schedules consented repeat publishes at `5 s` / `30 s` / `120 s`. No wire or API change.
+- **Faster identity convergence for late-started daemons and immediate owner-cert serving after consented announce:** Re-announces agent identity when a new gossip neighbour (PlumTree topic-mesh or HyParView active-view peer, ignoring transport-only peers and reconnects of known neighbours within a `600 s` suppression window) appears, with exponential back-off from `30 s` doubling up to a `600 s` cap that resets on a genuinely new gossip neighbour (with a `1200 s` reset cooldown, preserving existing consent and announcement semantics); enables the in-memory announce-blob serve flag immediately before publishing a consented V3 announcement (with RAII rollback on failure or cancellation, keeping durable consent persistence post-publish per `#1643`), adds bounded deduplicated `1 s` / `3 s` / `7 s` retries to `AnnounceBlobCache::ensure_blob`, and schedules consented repeat publishes at `5 s` / `30 s` / `120 s`. No wire or API change.
 
 ## [0.64.0] - 2026-12-14
 
