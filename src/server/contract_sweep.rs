@@ -1,3 +1,4 @@
+#![cfg(test)]
 //! In-process API contract sweep with an independent per-route auth table.
 //!
 //! Covers all 253 routes in `x0x_api::api::ENDPOINTS` plus the 6 non-registry
