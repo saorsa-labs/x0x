@@ -21,6 +21,7 @@ use crate::kv::treekem::{SharedTreeKemKvProtector, TreeKemKvStoreRecordV1};
 use crate::kv::{KvError, KvStore, KvStoreDelta, KvStoreId, Result};
 use saorsa_gossip_types::PeerId;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -1762,6 +1763,13 @@ pub struct KvStoreSync {
     /// [`KvSyncMessage::OwnerAnnounce`]) and to ignore its own announces.
     local_agent_id: Option<AgentId>,
 
+    /// Peers (`AgentId`) known to have joined this plain KV store (#2436).
+    ///
+    /// Populated from the anchored owner (when this replica joined an
+    /// owner-anchored store) and from verified senders of valid messages on
+    /// the store's main/state-sync topics or direct-delta DMs.
+    joined_peers: Arc<std::sync::Mutex<HashSet<AgentId>>>,
+
     /// Optional persistence context. When armed (see
     /// [`set_persist_path`](Self::set_persist_path)), the full store state is
     /// snapshotted atomically after every local mutation and every merged
@@ -2034,6 +2042,20 @@ struct PersistCtx {
     degraded: std::sync::atomic::AtomicBool,
 }
 
+fn record_joined_peer(
+    joined_peers: &std::sync::Mutex<HashSet<AgentId>>,
+    local_agent_id: Option<AgentId>,
+    peer: AgentId,
+) {
+    if local_agent_id.is_some_and(|me| me == peer) {
+        return;
+    }
+    joined_peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(peer);
+}
+
 impl KvStoreSync {
     /// Create a new KvStore synchronization manager.
     ///
@@ -2053,6 +2075,14 @@ impl KvStoreSync {
         local_peer_id: PeerId,
         local_agent_id: Option<AgentId>,
     ) -> Result<Self> {
+        let mut initial_joined = HashSet::new();
+        if !store.is_encrypted() && !store.is_group_signed() {
+            if let Some(owner) = store.owner().copied() {
+                if local_agent_id.is_some_and(|me| me != owner) {
+                    initial_joined.insert(owner);
+                }
+            }
+        }
         let store = Arc::new(RwLock::new(store));
 
         Ok(Self {
@@ -2062,6 +2092,7 @@ impl KvStoreSync {
             topic,
             local_peer_id,
             local_agent_id,
+            joined_peers: Arc::new(std::sync::Mutex::new(initial_joined)),
             persist: std::sync::Mutex::new(None),
             open_lease: std::sync::Mutex::new(None),
             stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -2106,6 +2137,19 @@ impl KvStoreSync {
     /// Local counters reset when this open store is released or the process restarts.
     pub fn state_sync_snapshot(&self) -> StateSyncSnapshot {
         self.state_sync_counters.snapshot()
+    }
+
+    /// Record a remote agent known to have joined this plain KV store (#2436).
+    pub(crate) fn note_joined_peer(&self, peer: AgentId) {
+        record_joined_peer(&self.joined_peers, self.local_agent_id, peer);
+    }
+
+    /// Snapshot the remote agents known to have joined this store (#2436).
+    pub(crate) fn joined_peers(&self) -> HashSet<AgentId> {
+        self.joined_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Send this store's change notices (#1094 `kv:changed`) to `tx`. Set
@@ -3800,6 +3844,8 @@ impl KvStoreSync {
         let listener_state_topic = self.state_sync_topic();
         let listener_repair = Arc::clone(&self.retained_image_repair);
         let listener_parked_converged = Arc::clone(&self.parked_converged);
+        let listener_joined_peers = Arc::clone(&self.joined_peers);
+        let listener_local_agent_id = self.local_agent_id;
         #[cfg(test)]
         let listener_prune_wait_override = Arc::clone(&self.retained_prune_wait_override);
         #[cfg(test)]
@@ -3991,10 +4037,29 @@ impl KvStoreSync {
                             // The gossip V2 wire format includes a verified AgentId.
                             let writer = msg.sender.as_ref();
                             match s.merge_delta_with_outcome(&delta, peer_id, writer) {
-                                Ok(
-                                    MergeOutcome::Rejected(_) | MergeOutcome::SubsumedCheckpoint,
-                                ) => false,
+                                Ok(MergeOutcome::Rejected(_)) => false,
+                                Ok(MergeOutcome::SubsumedCheckpoint) => {
+                                    if msg.verified {
+                                        if let Some(sender) = msg.sender {
+                                            record_joined_peer(
+                                                &listener_joined_peers,
+                                                listener_local_agent_id,
+                                                sender,
+                                            );
+                                        }
+                                    }
+                                    false
+                                }
                                 Ok(MergeOutcome::Applied) => {
+                                    if msg.verified {
+                                        if let Some(sender) = msg.sender {
+                                            record_joined_peer(
+                                                &listener_joined_peers,
+                                                listener_local_agent_id,
+                                                sender,
+                                            );
+                                        }
+                                    }
                                     // Digest-verified full-replace adopt
                                     // (issue #240, checkpoint-less deletion
                                     // cold-sync): while bootstrapping, when
@@ -4148,6 +4213,7 @@ impl KvStoreSync {
         let responder_topic = self.topic.clone();
         let sync_topic = self.state_sync_topic();
         let local_peer_id = self.local_peer_id;
+        let responder_joined_peers = Arc::clone(&self.joined_peers);
         let local_agent_id = self.local_agent_id;
         let responder_served = Arc::clone(&served_evidence);
         let responder_cancel = self.cancel.clone();
@@ -4501,7 +4567,18 @@ impl KvStoreSync {
                         "KvSyncMessage",
                         &msg.payload,
                     ) {
-                        Ok(m) => (m, msg.sender, None),
+                        Ok(m) => {
+                            if msg.verified {
+                                if let Some(sender) = msg.sender {
+                                    record_joined_peer(
+                                        &responder_joined_peers,
+                                        local_agent_id,
+                                        sender,
+                                    );
+                                }
+                            }
+                            (m, msg.sender, None)
+                        }
                         Err(_) => {
                             responder_counters
                                 .rejected_verify
@@ -18778,5 +18855,158 @@ mod tests {
             topic.len()
         );
         assert!(signed_v3_envelope_len > sealed_delta.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plain_store_tracks_joined_peers_without_unjoined_or_unauthorized_2436() {
+        let kp_owner = AgentKeypair::generate().expect("owner kp");
+        let kp_joiner = AgentKeypair::generate().expect("joiner kp");
+        let kp_rogue = AgentKeypair::generate().expect("rogue kp");
+        let id_owner = kp_owner.agent_id();
+        let id_joiner = kp_joiner.agent_id();
+        let id_rogue = kp_rogue.agent_id();
+
+        let pubsub_owner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_owner)),
+            )
+            .expect("pubsub_owner"),
+        );
+        let pubsub_joiner = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_joiner)),
+            )
+            .expect("pubsub_joiner"),
+        );
+        let pubsub_rogue = Arc::new(
+            PubSubManager::new(
+                make_node().await,
+                Arc::new(crate::gossip::SigningContext::from_keypair(&kp_rogue)),
+            )
+            .expect("pubsub_rogue"),
+        );
+
+        let topic = "kv-2436-joined-peers".to_string();
+        let side = format!("{topic}{STATE_SYNC_TOPIC_SUFFIX}");
+        let topics = vec![topic.clone(), side];
+        let partitioned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let bridge_cancel = tokio_util::sync::CancellationToken::new();
+        let mut handles = spawn_partition_bridge(
+            Arc::clone(&pubsub_owner),
+            Arc::clone(&pubsub_joiner),
+            &topics,
+            Arc::clone(&partitioned),
+            bridge_cancel.clone(),
+        )
+        .await;
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_joiner),
+                Arc::clone(&pubsub_owner),
+                &topics,
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+        handles.extend(
+            spawn_partition_bridge(
+                Arc::clone(&pubsub_rogue),
+                Arc::clone(&pubsub_owner),
+                std::slice::from_ref(&topic),
+                Arc::clone(&partitioned),
+                bridge_cancel.clone(),
+            )
+            .await,
+        );
+
+        let owner_store = KvStore::new(
+            store_id(246),
+            "plain".to_string(),
+            id_owner,
+            AccessPolicy::Signed,
+        )
+        .expect("owner store");
+        let owner = KvStoreSync::new(
+            owner_store,
+            Arc::clone(&pubsub_owner),
+            topic.clone(),
+            peer(1),
+            Some(id_owner),
+        )
+        .expect("owner sync");
+        let joiner = KvStoreSync::new(
+            KvStore::new_replica(
+                store_id(246),
+                String::new(),
+                Some(id_owner),
+                crate::kv::store::AnchorChannel::RestParam,
+            ),
+            Arc::clone(&pubsub_joiner),
+            topic.clone(),
+            peer(2),
+            Some(id_joiner),
+        )
+        .expect("joiner sync");
+
+        // Replica starts with its anchored owner already known; owner starts
+        // with zero joined peers.
+        assert_eq!(joiner.joined_peers(), HashSet::from([id_owner]));
+        assert!(owner.joined_peers().is_empty());
+
+        owner.start().await.expect("start owner");
+        joiner.start().await.expect("start joiner");
+
+        // Wait for joiner's StateRequest to reach owner.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if owner.joined_peers().contains(&id_joiner) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            owner.joined_peers(),
+            HashSet::from([id_joiner]),
+            "owner must record only the joined peer"
+        );
+
+        // An unauthorized delta on the main topic from a third party must be
+        // rejected and must NOT add that agent to joined_peers.
+        let mut rogue_store = KvStore::new(
+            store_id(246),
+            "rogue".to_string(),
+            id_rogue,
+            AccessPolicy::Signed,
+        )
+        .expect("rogue store");
+        rogue_store
+            .put(
+                "forged".to_string(),
+                b"bad".to_vec(),
+                "text/plain".to_string(),
+                peer(9),
+            )
+            .expect("rogue put");
+        let rogue_delta = rogue_store.full_delta().expect("rogue delta");
+        let rogue_wire = encode_delta(peer(9), &rogue_delta).expect("encode rogue delta");
+        pubsub_rogue
+            .publish(topic, bytes::Bytes::from(rogue_wire))
+            .await
+            .expect("publish rogue delta");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            !owner.joined_peers().contains(&id_rogue),
+            "rejected main-topic delta must not record sender as a joined peer"
+        );
+
+        bridge_cancel.cancel();
+        for handle in handles {
+            handle.abort();
+        }
+        let _ = owner.stop().await;
+        let _ = joiner.stop().await;
     }
 }
