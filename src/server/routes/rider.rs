@@ -316,8 +316,16 @@ async fn filter_visible_rows_for_rider(
     mut batch_max_id: u64,
 ) -> (Vec<StoredRecord>, u64) {
     let revocations = state.agent.revocation_records().await;
+    let revocation_set = state.agent.revocation_set();
     let mut filtered = Vec::with_capacity(raw_rows.len());
     for row in raw_rows {
+        // A revocation resync hold is temporary and not a verdict (same as
+        // `SenderOwner::Busy`): hold back `batch_max_id` before the row so an
+        // open `/rider/events` stream does not skip past rows it could not judge.
+        if revocation_set.read().await.revocation_resync_required() {
+            batch_max_id = row_id_u64(row.id).saturating_sub(1);
+            break;
+        }
         if matches!(row.record.scope, Scope::Dm(_)) {
             let Some((env, rider_owner)) = verified_rider_dm(&row, &record.sub_agent_id) else {
                 continue;
@@ -347,6 +355,10 @@ async fn filter_visible_rows_for_rider(
                     break;
                 }
             }
+        }
+        if revocation_set.read().await.revocation_resync_required() {
+            batch_max_id = row_id_u64(row.id).saturating_sub(1);
+            break;
         }
         if !crate::server::delivery_gate::history_record_delivery_refused(state, &row.record).await
         {
@@ -465,14 +477,26 @@ pub(in crate::server) async fn verified_group_daemon_owner(
     let cache = state.agent.identity_discovery_cache();
     let owner_trust = state.agent.owner_trust();
     match owner_trust.try_authority_machine(&author).await {
-        crate::owner_trust::NonblockingEval::Busy => return None,
+        crate::owner_trust::NonblockingEval::Busy => {
+            tracing::warn!(
+                author = %author_hex,
+                "group ingest dropped rider message: peer evidence store is busy while resolving sending daemon machine"
+            );
+            return None;
+        }
         crate::owner_trust::NonblockingEval::Done(Some(machine)) => {
             match owner_trust
                 .try_verified_sender_owner(cache.as_ref(), revoked_set.as_ref(), &author, &machine)
                 .await
             {
                 crate::owner_trust::NonblockingEval::Done(Some(uid)) => return Some(uid),
-                crate::owner_trust::NonblockingEval::Busy => return None,
+                crate::owner_trust::NonblockingEval::Busy => {
+                    tracing::warn!(
+                        author = %author_hex,
+                        "group ingest dropped rider message: peer evidence store is busy while verifying sending daemon owner"
+                    );
+                    return None;
+                }
                 crate::owner_trust::NonblockingEval::Done(None) => {
                     let revoked = {
                         let r = revoked_set.read().await;
@@ -1085,10 +1109,12 @@ impl Drop for RiderSseSlotGuard {
 ///
 /// Note on `high_water`: `high_water` advances past `Unverified` rows (rider
 /// DMs whose sending daemon has no verified owner certificate yet), holding back
-/// only on `Busy` evidence reads. Consequently, when the sending daemon's
-/// certificate arrives later, the row becomes visible on `GET /rider/inbox`
-/// (cursor-based) and newly opened `/rider/events` streams, but is not
-/// replayed onto an already-open live stream.
+/// on `Busy` evidence reads or an active `revocation_resync_required()` hold.
+/// Consequently, when a missing daemon certificate arrives later, the row
+/// becomes visible on `GET /rider/inbox` (cursor-based) and newly opened
+/// `/rider/events` streams, but is not replayed onto an already-open live
+/// stream; rows held back by `Busy` evidence or a resync hold are delivered on
+/// the open live stream once the store or resync clears.
 pub(in crate::server) async fn rider_events_sse(
     State(state): State<Arc<AppState>>,
     axum::extract::Extension(actor): axum::extract::Extension<ActorContext>,

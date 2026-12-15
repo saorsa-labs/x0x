@@ -13,7 +13,8 @@ fn clone_user(user: &UserKeypair) -> UserKeypair {
 
 struct Local {
     state: Arc<AppState>,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
+    data_dir: std::path::PathBuf,
     owner: UserKeypair,
     devices: Arc<x0x::owner_sync::OwnerSyncStore>,
 }
@@ -52,20 +53,30 @@ impl Remote {
 impl Local {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let data_dir = dir.path();
+        let data_dir = dir.path().to_path_buf();
         let owner = UserKeypair::generate().unwrap();
+        let mut local = Self::at_dir(&data_dir, owner).await;
+        local._dir = Some(dir);
+        local
+    }
+
+    async fn at_dir_with_history(
+        data_dir: &std::path::Path,
+        owner: UserKeypair,
+        history_enabled: bool,
+    ) -> Self {
         let agent = Arc::new(
             x0x::Agent::builder()
                 .with_identity_dir(data_dir)
                 .with_machine_key(data_dir.join("machine.key"))
-                .with_agent_key(AgentKeypair::generate().unwrap())
+                .with_agent_key_path(data_dir.join("agent.key"))
                 .with_agent_cert_path(data_dir.join("agent.cert"))
                 .with_user_key(clone_user(&owner))
                 .with_peer_cache_disabled()
                 .with_contact_store_path(data_dir.join("contacts.json"))
                 .with_history(x0x::history::HistoryConfig {
-                    enabled: true,
-                    db_path: Some(data_dir.join("history.db")),
+                    enabled: history_enabled,
+                    db_path: history_enabled.then(|| data_dir.join("history.db")),
                     ..x0x::history::HistoryConfig::default()
                 })
                 .build()
@@ -85,10 +96,15 @@ impl Local {
         state.agent.install_owner_device_store(Arc::clone(&devices));
         Self {
             state,
-            _dir: dir,
+            _dir: None,
+            data_dir: data_dir.to_path_buf(),
             owner,
             devices,
         }
+    }
+
+    async fn at_dir(data_dir: &std::path::Path, owner: UserKeypair) -> Self {
+        Self::at_dir_with_history(data_dir, owner, true).await
     }
 
     fn hex(&self) -> String {
@@ -214,7 +230,7 @@ impl Local {
         self.state
             .agent
             .start_peer_evidence(
-                self._dir.path().join("evidence"),
+                self.data_dir.join("evidence"),
                 x0x::peer_evidence::EvidenceConfig::default(),
                 Arc::new(|_| Some(true)),
             )
@@ -1030,6 +1046,71 @@ async fn sse_high_water_advances_past_unverified_rows() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sse_high_water_holds_back_during_resync_hold() {
+    let local = Local::new().await;
+    let rider = local.rider().await;
+    let own = local.same_owner_daemon().await;
+    // Mark `own` Trusted so `local.deliver` still writes the inbound row to
+    // `history.db` while the resync hold is active (simulating a row stored
+    // before or during a resync hold).
+    local
+        .set_trust(&own, x0x::contacts::TrustLevel::Trusted)
+        .await;
+
+    let (seed, _) = rider_dm_from(&own, &local.owner, &rider.sub_hex, "before-hold");
+    local.deliver(&own, seed).await;
+
+    let resp = rider_events_sse(
+        State(Arc::clone(&local.state)),
+        axum::extract::Extension(rider.actor.clone()),
+        Query(RiderEventsParams { after_id: None }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let mut stream = resp.into_body().into_data_stream();
+
+    use futures::StreamExt as _;
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&first).contains(&BASE64.encode(b"before-hold")));
+
+    // Activate a revocation resync hold, store a new verified row, and wake SSE.
+    let saved_set = local.state.agent.revocation_set().read().await.clone();
+    *local.state.agent.revocation_set().write().await =
+        x0x::revocation::RevocationSet::quarantined_carrier(
+            crate::revocation::REVOCATION_CARRIER_V1,
+        );
+    let (during_hold, _) = rider_dm_from(&own, &local.owner, &rider.sub_hex, "during-hold");
+    local.deliver(&own, during_hold).await;
+    let _ = local.state.rider_wake_tx.send(());
+
+    // Stream must withhold the row and keep `high_water` behind it while held.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), stream.next())
+            .await
+            .is_err(),
+        "SSE must not emit rows during a resync hold"
+    );
+
+    // Clear the resync hold and wake SSE; the held row must arrive on the open stream.
+    *local.state.agent.revocation_set().write().await = saved_set;
+    let _ = local.state.rider_wake_tx.send(());
+    let resumed = tokio::time::timeout(Duration::from_secs(3), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let resumed_text = String::from_utf8_lossy(&resumed);
+    assert!(
+        resumed_text.contains(&BASE64.encode(b"during-hold")),
+        "clearing resync hold must deliver held row on open live SSE stream: {resumed_text}"
+    );
+}
+
 #[tokio::test]
 async fn rider_dm_send_is_bound_to_admitted_machine() {
     let local = Local::new().await;
@@ -1201,38 +1282,84 @@ async fn inbound_revoked_target_and_sender_are_refused() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pinned_contact_after_restart_uses_evidence_store() {
-    let local = Local::new().await;
-    let store = local.start_evidence().await;
+    let dir = tempfile::tempdir().unwrap();
+    let owner = UserKeypair::generate().unwrap();
     let other_user = UserKeypair::generate().unwrap();
-
-    // Pinned contact with matching evidence machine -> admitted outbound & inbound.
     let pinned_match = Remote::new();
-    Local::retain(&store, &pinned_match, Some(&other_user));
+    let pinned_mismatch = Remote::new();
+    let pinned_missing = Remote::new();
+
     {
-        let mut contacts = local.state.contacts.write().await;
-        contacts.add(x0x::contacts::Contact {
-            agent_id: pinned_match.id(),
-            trust_level: x0x::contacts::TrustLevel::Trusted,
-            label: None,
-            added_at: unix_now_secs(),
-            last_seen: None,
-            identity_type: x0x::contacts::IdentityType::Pinned,
-            machines: vec![x0x::contacts::MachineRecord {
-                machine_id: pinned_match.machine,
+        let before_restart =
+            Local::at_dir_with_history(dir.path(), clone_user(&owner), false).await;
+        let store = before_restart.start_evidence().await;
+        Local::retain(&store, &pinned_match, Some(&other_user));
+        Local::retain(&store, &pinned_mismatch, Some(&other_user));
+        {
+            let mut contacts = before_restart.state.contacts.write().await;
+            contacts.add(x0x::contacts::Contact {
+                agent_id: pinned_match.id(),
+                trust_level: x0x::contacts::TrustLevel::Trusted,
                 label: None,
-                first_seen: 0,
-                last_seen: 0,
-                pinned: true,
-            }],
-            dm_capabilities: None,
-        });
+                added_at: unix_now_secs(),
+                last_seen: None,
+                identity_type: x0x::contacts::IdentityType::Pinned,
+                machines: vec![x0x::contacts::MachineRecord {
+                    machine_id: pinned_match.machine,
+                    label: None,
+                    first_seen: 0,
+                    last_seen: 0,
+                    pinned: true,
+                }],
+                dm_capabilities: None,
+            });
+            contacts.add(x0x::contacts::Contact {
+                agent_id: pinned_mismatch.id(),
+                trust_level: x0x::contacts::TrustLevel::Trusted,
+                label: None,
+                added_at: unix_now_secs(),
+                last_seen: None,
+                identity_type: x0x::contacts::IdentityType::Pinned,
+                machines: vec![x0x::contacts::MachineRecord {
+                    machine_id: MachineId([0x77; 32]),
+                    label: None,
+                    first_seen: 0,
+                    last_seen: 0,
+                    pinned: true,
+                }],
+                dm_capabilities: None,
+            });
+            contacts.add(x0x::contacts::Contact {
+                agent_id: pinned_missing.id(),
+                trust_level: x0x::contacts::TrustLevel::Trusted,
+                label: None,
+                added_at: unix_now_secs(),
+                last_seen: None,
+                identity_type: x0x::contacts::IdentityType::Pinned,
+                machines: vec![x0x::contacts::MachineRecord {
+                    machine_id: pinned_missing.machine,
+                    label: None,
+                    first_seen: 0,
+                    last_seen: 0,
+                    pinned: true,
+                }],
+                dm_capabilities: None,
+            });
+        }
+        assert!(dir.path().join("contacts.json").exists());
+        let _ = before_restart.state.shutdown_notify.send(true);
+        before_restart.state.agent.shutdown().await;
     }
-    assert!(
-        require_owner_allows_dm(&local.state, &pinned_match.id())
-            .await
-            .is_ok(),
-        "pinned contact matching retained evidence machine must be admitted"
-    );
+
+    // Fresh instance after restart: empty bindings & discovery_cache; contacts
+    // and PeerEvidenceStore reloaded from `dir.path()`.
+    let local = Local::at_dir_with_history(dir.path(), owner, false).await;
+    let store = local.start_evidence().await;
+
+    let admitted = require_owner_allows_dm(&local.state, &pinned_match.id())
+        .await
+        .expect("pinned contact matching retained evidence machine must be admitted after restart");
+    assert_eq!(admitted, Some(pinned_match.machine));
     let (inbound_decision, busy) = local
         .state
         .agent
@@ -1241,28 +1368,6 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     assert!(!busy);
     assert_eq!(inbound_decision, x0x::trust::TrustDecision::Accept);
 
-    // Pinned contact whose retained evidence has a DIFFERENT machine -> target_machine_mismatch.
-    let pinned_mismatch = Remote::new();
-    Local::retain(&store, &pinned_mismatch, Some(&other_user));
-    {
-        let mut contacts = local.state.contacts.write().await;
-        contacts.add(x0x::contacts::Contact {
-            agent_id: pinned_mismatch.id(),
-            trust_level: x0x::contacts::TrustLevel::Trusted,
-            label: None,
-            added_at: unix_now_secs(),
-            last_seen: None,
-            identity_type: x0x::contacts::IdentityType::Pinned,
-            machines: vec![x0x::contacts::MachineRecord {
-                machine_id: MachineId([0x77; 32]),
-                label: None,
-                first_seen: 0,
-                last_seen: 0,
-                pinned: true,
-            }],
-            dm_capabilities: None,
-        });
-    }
     let err = require_owner_allows_dm(&local.state, &pinned_mismatch.id())
         .await
         .expect_err("pinned contact with mismatched evidence machine must refuse");
@@ -1273,27 +1378,6 @@ async fn pinned_contact_after_restart_uses_evidence_store() {
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(body["reason"], "target_machine_mismatch");
 
-    // Pinned contact with NO evidence record after restart -> target_machine_mismatch.
-    let pinned_missing = Remote::new();
-    {
-        let mut contacts = local.state.contacts.write().await;
-        contacts.add(x0x::contacts::Contact {
-            agent_id: pinned_missing.id(),
-            trust_level: x0x::contacts::TrustLevel::Trusted,
-            label: None,
-            added_at: unix_now_secs(),
-            last_seen: None,
-            identity_type: x0x::contacts::IdentityType::Pinned,
-            machines: vec![x0x::contacts::MachineRecord {
-                machine_id: pinned_missing.machine,
-                label: None,
-                first_seen: 0,
-                last_seen: 0,
-                pinned: true,
-            }],
-            dm_capabilities: None,
-        });
-    }
     let err = require_owner_allows_dm(&local.state, &pinned_missing.id())
         .await
         .expect_err("pinned contact with no evidence after restart must refuse");
