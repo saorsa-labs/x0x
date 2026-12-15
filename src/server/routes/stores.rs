@@ -157,24 +157,42 @@ where
     }
 }
 
-async fn kv_store_delta_direct_recipients(state: &AppState) -> Vec<String> {
-    let local_agent_hex = hex::encode(state.agent.agent_id().as_bytes());
+async fn kv_store_delta_direct_recipients(
+    state: &AppState,
+    handle: &x0x::KvStoreHandle,
+) -> Vec<String> {
+    let joined_peers = handle.joined_peers();
+    if joined_peers.is_empty() {
+        return Vec::new();
+    }
+    let local_agent_id = state.agent.agent_id();
     let contacts = state.contacts.read().await;
-    contacts
-        .list()
+    let mut recipients: Vec<String> = joined_peers
         .into_iter()
-        .filter_map(|contact| {
-            let recipient = hex::encode(contact.agent_id.as_bytes());
-            if recipient == local_agent_hex || contact.trust_level == TrustLevel::Blocked {
+        .filter(|peer| *peer != local_agent_id)
+        .filter_map(|peer| {
+            let contact = contacts.get(&peer);
+            if contact.is_some_and(|c| c.trust_level == TrustLevel::Blocked) {
                 return None;
             }
-            let caps = contact.dm_capabilities.as_ref()?;
-            if !caps.gossip_inbox || caps.kem_public_key.is_empty() {
+            let has_inbox_in_caps = state
+                .agent
+                .capability_store()
+                .lookup_binding(&peer)
+                .is_some_and(|b| {
+                    b.capabilities.gossip_inbox && !b.capabilities.kem_public_key.is_empty()
+                });
+            let has_inbox_in_contact = contact
+                .and_then(|c| c.dm_capabilities.as_ref())
+                .is_some_and(|caps| caps.gossip_inbox && !caps.kem_public_key.is_empty());
+            if !has_inbox_in_caps && !has_inbox_in_contact {
                 return None;
             }
-            Some(recipient)
+            Some(hex::encode(peer.as_bytes()))
         })
-        .collect()
+        .collect();
+    recipients.sort();
+    recipients
 }
 
 fn spawn_kv_store_delta_delivery_one(
@@ -733,8 +751,11 @@ pub(in crate::server) async fn put_kv_value(
             // runs on the UNPUBLISHED path too — congested gossip is
             // exactly what it exists for.
             let mut direct_attempted = 0usize;
-            if !handle.is_encrypted().await && !handle.is_group_signed().await {
-                let recipients = kv_store_delta_direct_recipients(&state).await;
+            if !x0x::gossip::pubsub::is_local_topic(&id)
+                && !handle.is_encrypted().await
+                && !handle.is_group_signed().await
+            {
+                let recipients = kv_store_delta_direct_recipients(&state, &handle).await;
                 direct_attempted = recipients.len();
                 spawn_kv_store_delta_delivery(&state, recipients, &id, handle.peer_id(), &delta);
             }
@@ -909,8 +930,11 @@ pub(in crate::server) async fn delete_kv_value(
             // path too, and direct_attempted is reported (attempts, not
             // confirmations).
             let mut direct_attempted = 0usize;
-            if !handle.is_encrypted().await && !handle.is_group_signed().await {
-                let recipients = kv_store_delta_direct_recipients(&state).await;
+            if !x0x::gossip::pubsub::is_local_topic(&id)
+                && !handle.is_encrypted().await
+                && !handle.is_group_signed().await
+            {
+                let recipients = kv_store_delta_direct_recipients(&state, &handle).await;
                 direct_attempted = recipients.len();
                 spawn_kv_store_delta_delivery(&state, recipients, &id, handle.peer_id(), &delta);
             }
@@ -8305,12 +8329,13 @@ mod tests {
         assert_eq!(kept.value, b"v");
     }
 
-    /// #976 r4 (T1b): on the unpublished path the REST handler ATTEMPTS
-    /// the DM side-channel fallback — direct_attempted counts the
-    /// gossip-inbox-capable contacts (the sends are fire-and-forget).
-    /// Encrypted stores never ship the plaintext delta over it, so an
-    /// ENCRYPTED store reports direct_attempted == 0; a PLAINTEXT store
-    /// with one capable contact reports 1.
+    /// #976 r4 (T1b) + #2436: on the unpublished path the REST handler
+    /// ATTEMPTS the DM side-channel fallback — direct_attempted counts the
+    /// gossip-inbox-capable peers that have JOINED this store (not unrelated
+    /// contacts). Encrypted stores never ship the plaintext delta over it, so
+    /// an ENCRYPTED store reports direct_attempted == 0; a PLAINTEXT store
+    /// with one joined, capable peer reports 1 (while an unrelated capable
+    /// contact is excluded).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn put_kv_value_attempts_direct_fallback_on_publish_failure() {
         let (state, _dir) = encrypted_store_test_state().await;
@@ -8332,18 +8357,29 @@ mod tests {
             .insert(topic.clone(), handle.clone());
         let me = state.agent.agent_id();
         let key = format!("{}/k", hex::encode(me.as_bytes()));
-        // Seed one gossip-inbox-capable contact (not us, not blocked).
-        let other = x0x::identity::AgentKeypair::generate().expect("kp");
-        state.contacts.write().await.add(x0x::contacts::Contact {
-            agent_id: other.agent_id(),
-            trust_level: x0x::contacts::TrustLevel::Trusted,
-            label: None,
-            added_at: 0,
-            last_seen: None,
-            identity_type: x0x::contacts::IdentityType::Known,
-            machines: Vec::new(),
-            dm_capabilities: Some(crate::dm::DmCapabilities::v1_gossip_ready(vec![0xAAu8; 32])),
-        });
+        // Seed one gossip-inbox-capable contact that joined this store, and one
+        // unrelated contact that never joined.
+        let joined = x0x::identity::AgentKeypair::generate().expect("kp");
+        let unrelated = x0x::identity::AgentKeypair::generate().expect("kp2");
+        {
+            let mut contacts = state.contacts.write().await;
+            for peer in [&joined, &unrelated] {
+                contacts.add(x0x::contacts::Contact {
+                    agent_id: peer.agent_id(),
+                    trust_level: x0x::contacts::TrustLevel::Trusted,
+                    label: None,
+                    added_at: 0,
+                    last_seen: None,
+                    identity_type: x0x::contacts::IdentityType::Known,
+                    machines: Vec::new(),
+                    dm_capabilities: Some(crate::dm::DmCapabilities::v1_gossip_ready(vec![
+                        0xAAu8;
+                        32
+                    ])),
+                });
+            }
+        }
+        handle.note_joined_peer_for_test(joined.agent_id());
         handle.sync_fail_next_publish_for_test().await;
         let response = put_kv_value(
             None,
@@ -8362,10 +8398,200 @@ mod tests {
             .expect("body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        // This store is NOT encrypted and one capable contact exists: the
-        // fallback ran for exactly that recipient.
+        // Only the joined peer is targeted; the unrelated contact is excluded.
         assert_eq!(body["direct_attempted"], serde_json::json!(1), "{body}");
         assert_eq!(body["published"], serde_json::json!(false), "{body}");
+        assert_eq!(
+            kv_store_delta_direct_recipients(&state, &handle).await,
+            vec![hex::encode(joined.agent_id().as_bytes())]
+        );
+    }
+
+    /// #2436: plain store direct delta DMs must NOT be sent to unrelated
+    /// contacts that have not joined the store, even when those contacts are
+    /// non-blocked and advertise gossip_inbox + kem_public_key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plain_store_direct_delta_skips_unjoined_contacts_2436() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let topic = "issue-2436-unjoined-contact".to_string();
+        let handle = state
+            .agent
+            .create_kv_store_persistent(
+                "plain",
+                &topic,
+                x0x::kv::AccessPolicy::Signed,
+                &state.kv_store_state_dir,
+            )
+            .await
+            .expect("create store");
+        state
+            .kv_stores
+            .write()
+            .await
+            .insert(topic.clone(), handle.clone());
+        let me = state.agent.agent_id();
+        let key = format!("{}/k", hex::encode(me.as_bytes()));
+
+        // Seed an unrelated contact (non-blocked, gossip_inbox + KEM key)
+        // that never joined this store.
+        let unrelated = x0x::identity::AgentKeypair::generate().expect("kp");
+        state.contacts.write().await.add(x0x::contacts::Contact {
+            agent_id: unrelated.agent_id(),
+            trust_level: x0x::contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: 0,
+            last_seen: None,
+            identity_type: x0x::contacts::IdentityType::Known,
+            machines: Vec::new(),
+            dm_capabilities: Some(crate::dm::DmCapabilities::v1_gossip_ready(vec![0xAAu8; 32])),
+        });
+
+        handle.sync_fail_next_publish_for_test().await;
+        let put_response = put_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path((topic.clone(), key.clone())),
+            Json(PutValueRequest {
+                value: BASE64.encode(b"v"),
+                content_type: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(put_response.status(), StatusCode::ACCEPTED);
+        let put_bytes = axum::body::to_bytes(put_response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let put_body: serde_json::Value = serde_json::from_slice(&put_bytes).expect("json");
+        assert_eq!(
+            put_body["direct_attempted"],
+            serde_json::json!(0),
+            "unjoined contact must not receive plain store put direct delta: {put_body}"
+        );
+
+        handle.sync_fail_next_publish_for_test().await;
+        let (del_status, Json(del_body)) = delete_kv_value(
+            State(Arc::clone(&state)),
+            Path((topic, key)),
+            Query(DeleteValueQuery { absent: None }),
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::ACCEPTED);
+        assert_eq!(
+            del_body["direct_attempted"],
+            serde_json::json!(0),
+            "unjoined contact must not receive plain store delete direct delta: {del_body}"
+        );
+    }
+
+    /// #2436: blocked contacts, local: stores, and unrelated contacts must
+    /// never receive plain-store direct delta DMs, even if a peer joined before
+    /// being blocked or a joined peer exists on another store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn plain_store_direct_delta_respects_block_local_and_store_isolation_2436() {
+        let (state, _dir) = encrypted_store_test_state().await;
+        let store_a = state
+            .agent
+            .create_kv_store_persistent(
+                "store-a",
+                "issue-2436-store-a",
+                x0x::kv::AccessPolicy::Signed,
+                &state.kv_store_state_dir,
+            )
+            .await
+            .expect("create store a");
+        let store_b = state
+            .agent
+            .create_kv_store_persistent(
+                "store-b",
+                "issue-2436-store-b",
+                x0x::kv::AccessPolicy::Signed,
+                &state.kv_store_state_dir,
+            )
+            .await
+            .expect("create store b");
+        let local_store = state
+            .agent
+            .create_kv_store_persistent(
+                "local-only",
+                "local:issue-2436-local",
+                x0x::kv::AccessPolicy::Signed,
+                &state.kv_store_state_dir,
+            )
+            .await
+            .expect("create local store");
+        {
+            let mut stores = state.kv_stores.write().await;
+            stores.insert("issue-2436-store-a".to_string(), store_a.clone());
+            stores.insert("issue-2436-store-b".to_string(), store_b.clone());
+            stores.insert("local:issue-2436-local".to_string(), local_store.clone());
+        }
+
+        let peer_a = x0x::identity::AgentKeypair::generate().expect("kp a");
+        let peer_b = x0x::identity::AgentKeypair::generate().expect("kp b");
+        let blocked = x0x::identity::AgentKeypair::generate().expect("kp blocked");
+        {
+            let mut contacts = state.contacts.write().await;
+            for (kp, trust) in [
+                (&peer_a, x0x::contacts::TrustLevel::Trusted),
+                (&peer_b, x0x::contacts::TrustLevel::Trusted),
+                (&blocked, x0x::contacts::TrustLevel::Blocked),
+            ] {
+                contacts.add(x0x::contacts::Contact {
+                    agent_id: kp.agent_id(),
+                    trust_level: trust,
+                    label: None,
+                    added_at: 0,
+                    last_seen: None,
+                    identity_type: x0x::contacts::IdentityType::Known,
+                    machines: Vec::new(),
+                    dm_capabilities: Some(crate::dm::DmCapabilities::v1_gossip_ready(vec![
+                        0xBBu8;
+                        32
+                    ])),
+                });
+            }
+        }
+
+        store_a.note_joined_peer_for_test(peer_a.agent_id());
+        store_a.note_joined_peer_for_test(blocked.agent_id());
+        store_b.note_joined_peer_for_test(peer_b.agent_id());
+        local_store.note_joined_peer_for_test(peer_a.agent_id());
+
+        assert_eq!(
+            kv_store_delta_direct_recipients(&state, &store_a).await,
+            vec![hex::encode(peer_a.agent_id().as_bytes())],
+            "only unblocked peers that joined store_a may be targeted"
+        );
+        assert_eq!(
+            kv_store_delta_direct_recipients(&state, &store_b).await,
+            vec![hex::encode(peer_b.agent_id().as_bytes())],
+            "store_b must not inherit peers from store_a"
+        );
+
+        let me = hex::encode(state.agent.agent_id().as_bytes());
+        local_store.sync_fail_next_publish_for_test().await;
+        let local_resp = put_kv_value(
+            None,
+            State(Arc::clone(&state)),
+            Path(("local:issue-2436-local".to_string(), format!("{me}/k"))),
+            Json(PutValueRequest {
+                value: BASE64.encode(b"v"),
+                content_type: None,
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(local_resp.status(), StatusCode::ACCEPTED);
+        let local_bytes = axum::body::to_bytes(local_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let local_body: serde_json::Value = serde_json::from_slice(&local_bytes).expect("json");
+        assert_eq!(
+            local_body["direct_attempted"],
+            serde_json::json!(0),
+            "local: stores must never attempt direct delivery: {local_body}"
+        );
     }
 
     // ─── #1508 Codex P1 #1: ADR 0110 §4 at the KV seal boundary ────────
