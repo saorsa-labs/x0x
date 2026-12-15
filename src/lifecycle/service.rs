@@ -2276,10 +2276,9 @@ pub(crate) enum RepairVerdict {
     NotAnX0xdJob,
 }
 
-/// Basename of a launchd `ProgramArguments[0]`, ignoring any path.
-// Only the macOS `--repair` driver calls these; on other platforms they exist
-// for the unit tests, which is where the decision table is pinned.
-#[cfg(any(test, target_os = "macos"))]
+/// Basename of an executable path (`ProgramArguments[0]` / `ExecStart`),
+/// ignoring any directory prefix.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
 fn program_basename(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
 }
@@ -2385,7 +2384,7 @@ pub(crate) fn classify_launchd_job(plist: &serde_json::Value) -> RepairVerdict {
 
 /// The first `--name value` or `--name=value` in a daemon's arguments, as
 /// x0xd reads it (`cli_name_argument`).
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
 fn daemon_name_argument(args: &[String]) -> Option<String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -3546,6 +3545,133 @@ impl AutostartHost for RealAutostartHost {
             stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         })
     }
+}
+
+/// `true` when the single host autostart job is configured to launch
+/// `--name <instance>`.
+///
+/// Used by `x0x --name <n> purge` so it removes autostart before stopping
+/// `<n>`; otherwise `KeepAlive` / `Restart=always` would respawn `<n>` and
+/// recreate its identity directories while purge deletes them.
+pub fn autostart_targets_instance(instance: &str) -> bool {
+    autostart_targets_instance_with(&RealAutostartHost, instance)
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn launchd_job_targets_instance(job: &serde_json::Value, instance: &str) -> bool {
+    launchd_job_instance(job)
+        .or_else(|| wrapper_x0xd_instance(job))
+        .flatten()
+        .as_deref()
+        == Some(instance)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn systemd_unit_targets_instance(unit: &str, instance: &str) -> bool {
+    systemd_service_lines(unit).into_iter().any(|line| {
+        let Some(("ExecStart", value)) = systemd_directive(&line) else {
+            return false;
+        };
+        let tokens: Vec<String> = systemd_environment_words(value)
+            .into_iter()
+            .map(systemd_unquote)
+            .collect();
+        let Some(idx) = tokens
+            .iter()
+            .position(|tok| program_basename(tok) == "x0xd")
+        else {
+            return false;
+        };
+        daemon_name_argument(&tokens[idx + 1..]).as_deref() == Some(instance)
+    })
+}
+
+#[cfg(any(test, target_os = "windows"))]
+fn windows_wrapper_targets_instance(script: &str, instance: &str) -> bool {
+    let Some(line) = script
+        .lines()
+        .find(|line| line.trim_start().starts_with("$x0xArguments"))
+    else {
+        return false;
+    };
+    let Some(start) = line.find("@(") else {
+        return false;
+    };
+    let rest = &line[start + 2..];
+    let Some(end) = rest.rfind(')') else {
+        return false;
+    };
+    let inner = &rest[..end];
+    let mut args = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\'' {
+            continue;
+        }
+        let mut item = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    item.push('\'');
+                } else {
+                    break;
+                }
+            } else {
+                item.push(ch);
+            }
+        }
+        args.push(item);
+    }
+    daemon_name_argument(&args).as_deref() == Some(instance)
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
+    allow(unused_variables)
+)]
+fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(home) = host.home_dir() else {
+            return false;
+        };
+        let plist_path = home
+            .join("Library/LaunchAgents")
+            .join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
+        if !plist_path.is_file() {
+            return false;
+        }
+        read_plist_as_json(&plist_path)
+            .ok()
+            .flatten()
+            .is_some_and(|job| launchd_job_targets_instance(&job, instance))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(config) = host.config_dir() else {
+            return false;
+        };
+        let unit_path = config.join("systemd/user/x0xd.service");
+        std::fs::read_to_string(unit_path)
+            .ok()
+            .is_some_and(|unit| systemd_unit_targets_instance(&unit, instance))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let Ok(config) = host.config_dir() else {
+            return false;
+        };
+        let wrapper_path = config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+        std::fs::read_to_string(wrapper_path)
+            .ok()
+            .is_some_and(|script| windows_wrapper_targets_instance(&script, instance))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    false
 }
 
 /// `x0x autostart --remove` — remove autostart configuration.
@@ -6113,6 +6239,68 @@ mod tests {
             vec![format!("schtasks /Query /TN {WINDOWS_AUTOSTART_TASK}")]
         );
         assert!(!wrapper_path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn autostart_instance_matchers_detect_named_target() -> Result<()> {
+        let plist_alice = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/usr/local/bin/x0xd", "--name", "alice"],
+        });
+        let plist_default = serde_json::json!({
+            "Label": AUTOSTART_LAUNCHD_LABEL,
+            "ProgramArguments": ["/usr/local/bin/x0xd"],
+        });
+        assert!(launchd_job_targets_instance(&plist_alice, "alice"));
+        assert!(!launchd_job_targets_instance(&plist_alice, "bob"));
+        assert!(!launchd_job_targets_instance(&plist_default, "alice"));
+
+        let unit_alice = "[Service]\nExecStart=\"/usr/local/bin/x0xd\" \"--name\" \"alice\"\n";
+        let unit_default = "[Service]\nExecStart=\"/usr/local/bin/x0xd\"\n";
+        assert!(systemd_unit_targets_instance(unit_alice, "alice"));
+        assert!(!systemd_unit_targets_instance(unit_alice, "bob"));
+        assert!(!systemd_unit_targets_instance(unit_default, "alice"));
+
+        let wrapper_alice = render_windows_wrapper(
+            "C:\\Program Files\\x0x\\x0xd.exe",
+            &["--name".to_string(), "alice".to_string()],
+        )?;
+        let wrapper_default = render_windows_wrapper("C:\\Program Files\\x0x\\x0xd.exe", &[])?;
+        assert!(windows_wrapper_targets_instance(&wrapper_alice, "alice"));
+        assert!(!windows_wrapper_targets_instance(&wrapper_alice, "bob"));
+        assert!(!windows_wrapper_targets_instance(&wrapper_default, "alice"));
+
+        #[cfg(target_os = "linux")]
+        {
+            let dir = tempfile::tempdir()?;
+            let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+                success: true,
+                stderr: String::new(),
+            });
+            assert!(!autostart_targets_instance_with(&host, "alice"));
+            let unit_path = host.config.join("systemd/user/x0xd.service");
+            std::fs::create_dir_all(unit_path.parent().unwrap())?;
+            std::fs::write(&unit_path, unit_alice)?;
+            assert!(autostart_targets_instance_with(&host, "alice"));
+            assert!(!autostart_targets_instance_with(&host, "bob"));
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let dir = tempfile::tempdir()?;
+            let host = FakeAutostartHost::new(dir.path(), |_, _| CommandOutcome {
+                success: true,
+                stderr: String::new(),
+            });
+            assert!(!autostart_targets_instance_with(&host, "alice"));
+            let wrapper_path = host.config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
+            std::fs::create_dir_all(wrapper_path.parent().unwrap())?;
+            std::fs::write(&wrapper_path, wrapper_alice)?;
+            assert!(autostart_targets_instance_with(&host, "alice"));
+            assert!(!autostart_targets_instance_with(&host, "bob"));
+        }
+
         Ok(())
     }
 

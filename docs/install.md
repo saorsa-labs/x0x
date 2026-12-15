@@ -234,10 +234,18 @@ If you delete only the data directory, the keys stay. The next
 `x0x start --name alice` starts with the **same** agent ID and empty data.
 To get a new agent ID, also delete the keys directory.
 
-`x0x purge` removes **all** instances on the machine: the default instance and
-every named instance, keys and data. It does not use `--name`, so
-`x0x --name alice purge` also removes `bob` and the default instance. To remove
-one instance, use the steps above.
+To purge **one** named instance (stops `alice` and removes only `alice`'s two
+directories, keeping the default instance, other named instances, and binaries;
+if the single autostart job is configured for `alice`, it is also removed
+before stopping `alice` so the service manager does not restart it):
+
+```bash
+x0x --name alice purge
+```
+
+`x0x purge` without `--name` stops the default daemon and every named instance,
+removes autostart and harness hooks, deletes **all** instances' keys and data,
+and removes the `x0x` and `x0xd` binaries.
 
 ## Next step
 
