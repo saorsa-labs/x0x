@@ -67864,7 +67864,7 @@ pub(in crate::server) mod tests {
             "trust_level": "known"
         }))
         .context("deserialize UpdateContactRequest")?;
-        let response = update_contact(State(Arc::clone(&state)), Path(target_hex), Json(req))
+        let response = update_contact(State(Arc::clone(&state)), None, Path(target_hex), Json(req))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);
@@ -67944,7 +67944,7 @@ pub(in crate::server) mod tests {
             "trust_level": "known"
         }))
         .context("deserialize UpdateContactRequest")?;
-        let response = update_contact(State(Arc::clone(&state)), Path(target_hex), Json(req))
+        let response = update_contact(State(Arc::clone(&state)), None, Path(target_hex), Json(req))
             .await
             .into_response();
         assert_eq!(response.status(), StatusCode::OK);

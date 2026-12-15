@@ -1547,6 +1547,132 @@ struct GroupIdentityContext {
     moves: Arc<RwLock<crate::key_move::MoveState>>,
 }
 
+/// Window (seconds) during which an already-known gossip neighbour
+/// reconnecting does not trigger a fresh re-announce.
+pub(crate) const KNOWN_NEIGHBOUR_WINDOW_SECS: u64 = 600;
+const MAX_KNOWN_NEIGHBOUR_HISTORY: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NeighbourChange {
+    None,
+    ReturningNeighbour,
+    NewNeighbour,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct GossipNeighbourSignal {
+    notify: tokio::sync::Notify,
+    has_new_neighbour: AtomicBool,
+}
+
+impl GossipNeighbourSignal {
+    pub(crate) fn notify(&self, change: NeighbourChange) {
+        if change == NeighbourChange::None {
+            return;
+        }
+        if change == NeighbourChange::NewNeighbour {
+            self.has_new_neighbour.store(true, Ordering::Release);
+        }
+        self.notify.notify_one();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn notify_one(&self) {
+        self.notify(NeighbourChange::ReturningNeighbour);
+    }
+
+    pub(crate) async fn notified(&self) -> NeighbourChange {
+        self.notify.notified().await;
+        if self.has_new_neighbour.swap(false, Ordering::AcqRel) {
+            NeighbourChange::NewNeighbour
+        } else {
+            NeighbourChange::ReturningNeighbour
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct GossipNeighbourTracker {
+    known_window: Duration,
+    active: HashSet<PeerId>,
+    recently_seen: HashMap<PeerId, Instant>,
+    known_history: HashSet<PeerId>,
+    known_history_order: VecDeque<PeerId>,
+}
+
+impl Default for GossipNeighbourTracker {
+    fn default() -> Self {
+        Self::new(Duration::from_secs(KNOWN_NEIGHBOUR_WINDOW_SECS))
+    }
+}
+
+impl GossipNeighbourTracker {
+    pub(crate) fn new(known_window: Duration) -> Self {
+        Self {
+            known_window,
+            active: HashSet::new(),
+            recently_seen: HashMap::new(),
+            known_history: HashSet::new(),
+            known_history_order: VecDeque::new(),
+        }
+    }
+
+    fn record_history(&mut self, peer: PeerId) {
+        if self.known_history.insert(peer) {
+            self.known_history_order.push_back(peer);
+            while self.known_history.len() > MAX_KNOWN_NEIGHBOUR_HISTORY {
+                if let Some(oldest) = self.known_history_order.pop_front() {
+                    self.known_history.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn classify_peer(&self, peer: &PeerId, now: Instant) -> NeighbourChange {
+        if self.active.contains(peer) {
+            return NeighbourChange::None;
+        }
+        if self
+            .recently_seen
+            .get(peer)
+            .is_some_and(|&seen| now.saturating_duration_since(seen) < self.known_window)
+        {
+            return NeighbourChange::None;
+        }
+        if self.known_history.contains(peer) {
+            NeighbourChange::ReturningNeighbour
+        } else {
+            NeighbourChange::NewNeighbour
+        }
+    }
+
+    pub(crate) fn update(&mut self, current: &[PeerId], now: Instant) -> NeighbourChange {
+        let mut change = NeighbourChange::None;
+        for peer in current {
+            change = change.max(self.classify_peer(peer, now));
+        }
+        self.active = current.iter().copied().collect();
+        for &peer in current {
+            self.recently_seen.insert(peer, now);
+            self.record_history(peer);
+        }
+        self.recently_seen.retain(|peer, seen| {
+            self.active.contains(peer) || now.saturating_duration_since(*seen) < self.known_window
+        });
+        change
+    }
+
+    pub(crate) fn note_neighbour(&mut self, peer: PeerId, now: Instant) -> NeighbourChange {
+        let change = self.classify_peer(&peer, now);
+        self.active.insert(peer);
+        self.recently_seen.insert(peer, now);
+        self.record_history(peer);
+        change
+    }
+}
+
 pub struct PubSubManager {
     network: Arc<NetworkNode>,
     plumtree: Arc<PlumtreePubSub<PubSubTransport>>,
@@ -1623,6 +1749,9 @@ pub struct PubSubManager {
     publisher_topics: Arc<super::participation::PublisherTopics>,
     local_publish_topics: super::participation::BoundedTopicSet,
     zero_fanout_warns: Mutex<HashMap<String, Instant>>,
+    plumtree_mesh_peers: std::sync::Mutex<HashSet<PeerId>>,
+    gossip_neighbour_tracker: std::sync::Mutex<GossipNeighbourTracker>,
+    gossip_neighbour_signal: Arc<GossipNeighbourSignal>,
     #[cfg(test)]
     refreshed_topic_ids: std::sync::Mutex<Vec<TopicId>>,
     #[cfg(test)]
@@ -2817,6 +2946,9 @@ impl PubSubManager {
             unsubscribed_refused_graft_equiv: AtomicU64::new(0),
             publisher_topics: Arc::default(),
             local_publish_topics: super::participation::BoundedTopicSet::default(),
+            plumtree_mesh_peers: std::sync::Mutex::new(HashSet::new()),
+            gossip_neighbour_tracker: std::sync::Mutex::new(GossipNeighbourTracker::default()),
+            gossip_neighbour_signal: Arc::new(GossipNeighbourSignal::default()),
             #[cfg(test)]
             refreshed_topic_ids: std::sync::Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -4296,6 +4428,21 @@ impl PubSubManager {
                 "Failed to handle PlumTree pubsub message from {}: {e}",
                 crate::logging::LogPeerId::from(peer)
             );
+        } else {
+            let is_mesh_peer = {
+                let sub = self
+                    .subscribed_topic_ids
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if hop_local {
+                    !sub.is_empty()
+                } else {
+                    ordinary_frame.is_some_and(|header| sub.contains(&header.topic))
+                }
+            };
+            if is_mesh_peer {
+                self.record_plumtree_mesh_peer(peer);
+            }
         }
     }
 
@@ -4548,12 +4695,35 @@ impl PubSubManager {
         }
     }
 
+    pub(crate) fn gossip_neighbour_notifier(&self) -> Arc<GossipNeighbourSignal> {
+        Arc::clone(&self.gossip_neighbour_signal)
+    }
+
+    fn record_plumtree_mesh_peer(&self, peer: PeerId) {
+        self.plumtree_mesh_peers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(peer);
+        let change = {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.note_neighbour(peer, Instant::now())
+        };
+        self.gossip_neighbour_signal.notify(change);
+    }
+
     /// Re-initialize PlumTree peers for all locally subscribed topics.
     ///
     /// This ensures that newly connected peers are added to the eager set
     /// for existing topics. Without this, a peer that connects after a topic
     /// is subscribed would never receive messages on that topic from this node.
     pub async fn refresh_topic_peers(&self) {
+        self.refresh_topic_peers_with_active_view(&[]).await;
+    }
+
+    pub(crate) async fn refresh_topic_peers_with_active_view(&self, active_view: &[PeerId]) {
         let peers: Vec<PeerId> = self.transport.connected_peer_ids().await;
 
         let subscribed: Vec<String> = self.topic_ref_counts.read().await.keys().cloned().collect();
@@ -4576,6 +4746,40 @@ impl PubSubManager {
             self.apply_topic_peers_from_snapshot(*topic_id, &peers, &mut ordered_peers)
                 .await;
         }
+
+        // Notify after subscribed topics (including IDENTITY_ANNOUNCE_TOPIC) have
+        // updated PlumTree membership, and before the passthrough early return
+        // so Leaf nodes also trigger re-announce on new gossip neighbours.
+        // Only confirmed PlumTree topic-mesh peers and connected HyParView
+        // active-view peers count as gossip neighbours (not transport-only peers).
+        let connected_set: HashSet<PeerId> = peers.iter().copied().collect();
+        let gossip_neighbours = {
+            let mut mesh = self
+                .plumtree_mesh_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            mesh.retain(|peer| connected_set.contains(peer));
+            if subscribed_ids.is_empty() {
+                Vec::new()
+            } else {
+                let mut neighbours: Vec<PeerId> = mesh.iter().copied().collect();
+                let mut seen: HashSet<PeerId> = neighbours.iter().copied().collect();
+                for &peer in active_view {
+                    if connected_set.contains(&peer) && seen.insert(peer) {
+                        neighbours.push(peer);
+                    }
+                }
+                neighbours
+            }
+        };
+        let change = {
+            let mut tracker = self
+                .gossip_neighbour_tracker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tracker.update(&gossip_neighbours, Instant::now())
+        };
+        self.gossip_neighbour_signal.notify(change);
 
         if !self.participation().forwards_passthrough() {
             return;
@@ -12433,6 +12637,48 @@ mod tests {
             "fresh manager must expose `eager_duplicate_dropped_pre_verify` as a zero u64 counter"
         );
     }
+
+    #[tokio::test]
+    async fn gossip_neighbour_notifier_ignores_transport_only_peers_and_fires_for_mesh_peers() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let manager = membership_manager(2, None, vec![p1, p2]).await;
+        let _sub = manager
+            .subscribe(crate::IDENTITY_ANNOUNCE_TOPIC.to_string())
+            .await;
+        let notifier = manager.gossip_neighbour_notifier();
+
+        manager.refresh_topic_peers().await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .is_err(),
+            "transport-only peers must not trigger gossip neighbour notification"
+        );
+
+        manager.refresh_topic_peers_with_active_view(&[p1]).await;
+        let first = tokio::time::timeout(Duration::from_secs(1), notifier.notified())
+            .await
+            .expect("HyParView active_view neighbour must notify");
+        assert_eq!(first, NeighbourChange::NewNeighbour);
+
+        // Churning p1 out and back into active_view within the 600s window is ignored.
+        manager.refresh_topic_peers_with_active_view(&[]).await;
+        manager.refresh_topic_peers_with_active_view(&[p1]).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), notifier.notified())
+                .await
+                .is_err(),
+            "reconnecting known neighbour within window must not notify"
+        );
+
+        // A confirmed PlumTree mesh peer notifies immediately as NewNeighbour.
+        manager.record_plumtree_mesh_peer(p2);
+        let second = tokio::time::timeout(Duration::from_secs(1), notifier.notified())
+            .await
+            .expect("PlumTree mesh neighbour must notify");
+        assert_eq!(second, NeighbourChange::NewNeighbour);
+    }
 }
 
 #[cfg(test)]
@@ -15533,5 +15779,73 @@ mod publish_with_target_tests {
             3072
         );
         assert_eq!(estimate_local_publish_wire_bytes(1024, 20, 0), 12 * 1024);
+    }
+
+    #[test]
+    fn gossip_neighbour_tracker_fires_on_first_and_new_neighbour_only() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let t0 = Instant::now();
+        let mut tracker = GossipNeighbourTracker::default();
+
+        assert_eq!(tracker.update(&[], t0), NeighbourChange::None);
+        assert_eq!(tracker.update(&[p1], t0), NeighbourChange::NewNeighbour);
+        assert_eq!(
+            tracker.update(&[p1], t0 + Duration::from_secs(1)),
+            NeighbourChange::None
+        );
+        assert_eq!(
+            tracker.update(&[p1, p2], t0 + Duration::from_secs(2)),
+            NeighbourChange::NewNeighbour
+        );
+        assert_eq!(
+            tracker.update(&[p1], t0 + Duration::from_secs(3)),
+            NeighbourChange::None
+        );
+        // Reconnecting p2 within the 600s window must not fire.
+        assert_eq!(
+            tracker.update(&[p1, p2], t0 + Duration::from_secs(4)),
+            NeighbourChange::None
+        );
+    }
+
+    #[test]
+    fn gossip_neighbour_tracker_ignores_steady_churn_of_known_neighbours_within_window() {
+        let p1 = PeerId::new([1u8; 32]);
+        let p2 = PeerId::new([2u8; 32]);
+        let p3 = PeerId::new([3u8; 32]);
+        let t0 = Instant::now();
+        let mut tracker = GossipNeighbourTracker::new(Duration::from_secs(600));
+
+        assert_eq!(tracker.update(&[p1, p2], t0), NeighbourChange::NewNeighbour);
+
+        // Steady churn of p1 and p2 every 20s inside the 600s window is ignored.
+        for step in 1..=20 {
+            let t = t0 + Duration::from_secs(step * 20);
+            assert_eq!(tracker.update(&[p1], t), NeighbourChange::None);
+            assert_eq!(
+                tracker.update(&[p1, p2], t + Duration::from_secs(1)),
+                NeighbourChange::None
+            );
+            assert_eq!(
+                tracker.note_neighbour(p2, t + Duration::from_secs(2)),
+                NeighbourChange::None
+            );
+        }
+
+        // After p1 stays gone for >= 600s, returning is classified as ReturningNeighbour.
+        let t_gone = t0 + Duration::from_secs(410);
+        assert_eq!(tracker.update(&[p2], t_gone), NeighbourChange::None);
+        let t_return = t_gone + Duration::from_secs(600);
+        assert_eq!(
+            tracker.update(&[p1, p2], t_return),
+            NeighbourChange::ReturningNeighbour
+        );
+
+        // A genuinely new neighbour returns NewNeighbour.
+        assert_eq!(
+            tracker.update(&[p1, p2, p3], t_return + Duration::from_secs(1)),
+            NeighbourChange::NewNeighbour
+        );
     }
 }

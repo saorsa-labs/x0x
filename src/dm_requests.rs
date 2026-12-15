@@ -866,6 +866,60 @@ impl DmRequestsStore {
         Ok(Some((target, entries)))
     }
 
+    /// Atomically sweep expired rows, claim, and delete every non-expired
+    /// request from `sender_agent_id` in oldest-first order.
+    ///
+    /// # Errors
+    /// Returns an error if the SQLite transaction fails.
+    pub fn take_for_sender(
+        &self,
+        sender_agent_id: &str,
+        now_ms: u64,
+    ) -> Result<Vec<DmRequestEntry>, String> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| "dm_requests mutex poisoned".to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| format!("begin take_for_sender tx: {e}"))?;
+        tx.execute(
+            "DELETE FROM dm_requests WHERE expires_at_ms <= ?1",
+            params![u64_to_i64(now_ms)],
+        )
+        .map_err(|e| format!("sweep expired dm_requests: {e}"))?;
+        let entries = {
+            let mut stmt = tx
+                .prepare_cached(
+                    "SELECT id, request_id, sender_agent_id, sender_machine_id, sender_user_id,
+                            origin_authenticated, sender_pubkey, payload, content_type,
+                            received_at_ms, expires_at_ms, protocol_version
+                     FROM dm_requests
+                     WHERE sender_agent_id = ?1
+                     ORDER BY received_at_ms ASC, rowid ASC",
+                )
+                .map_err(|e| format!("prepare take_for_sender: {e}"))?;
+            let rows = stmt
+                .query_map(params![sender_agent_id], row_to_entry)
+                .map_err(|e| format!("query take_for_sender: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| format!("decode dm_request row: {e}"))?);
+            }
+            out
+        };
+        if !entries.is_empty() {
+            tx.execute(
+                "DELETE FROM dm_requests WHERE sender_agent_id = ?1",
+                params![sender_agent_id],
+            )
+            .map_err(|e| format!("delete take_for_sender: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("commit take_for_sender tx: {e}"))?;
+        Ok(entries)
+    }
+
     /// Re-insert a previously claimed row verbatim (preserving `id`, timestamps,
     /// and `request_id`) when downstream commit fails so the owner can retry.
     ///
@@ -1320,5 +1374,59 @@ mod tests {
             !limiter.check_and_consume_at(AgentId([0xFE; 32]), now),
             "distinct stranger past global plumbing burst must be dropped"
         );
+    }
+
+    #[test]
+    fn take_for_sender_claims_oldest_first_and_leaves_other_senders() {
+        let store = DmRequestsStore::open_in_memory().expect("open");
+        let base = 1_700_000_000_000;
+        let sender_a = hex::encode([1u8; 32]);
+        let sender_b = hex::encode([2u8; 32]);
+
+        // Enqueue an expired row for sender A, two live rows for sender A, and one for sender B.
+        assert!(matches!(
+            store
+                .enqueue(sample_req(1, 10, 1, base), base)
+                .expect("enqueue expired"),
+            EnqueueOutcome::Inserted(_)
+        ));
+        let live_now = base + REQUEST_TTL_MS;
+        assert!(matches!(
+            store
+                .enqueue(sample_req(1, 10, 2, live_now + 10), live_now + 10)
+                .expect("enqueue a1"),
+            EnqueueOutcome::Inserted(_)
+        ));
+        assert!(matches!(
+            store
+                .enqueue(sample_req(1, 10, 3, live_now + 20), live_now + 20)
+                .expect("enqueue a2"),
+            EnqueueOutcome::Inserted(_)
+        ));
+        assert!(matches!(
+            store
+                .enqueue(sample_req(2, 10, 4, live_now + 15), live_now + 15)
+                .expect("enqueue b1"),
+            EnqueueOutcome::Inserted(_)
+        ));
+
+        let claimed = store
+            .take_for_sender(&sender_a, live_now + 30)
+            .expect("take_for_sender");
+        let payloads: Vec<&[u8]> = claimed.iter().map(|e| e.payload.as_slice()).collect();
+        assert_eq!(payloads, vec![b"hello-1-2", b"hello-1-3"]);
+
+        // Second claim is empty, preventing double delivery.
+        assert!(store
+            .take_for_sender(&sender_a, live_now + 31)
+            .expect("second take")
+            .is_empty());
+
+        // Sender B's row remains intact.
+        let remaining_b = store
+            .list_for_sender_oldest_first(&sender_b, live_now + 31)
+            .expect("list b");
+        assert_eq!(remaining_b.len(), 1);
+        assert_eq!(remaining_b[0].payload, b"hello-2-4");
     }
 }

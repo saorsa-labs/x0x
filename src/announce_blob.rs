@@ -23,9 +23,7 @@
 //! Disk persistence: bincode file under the daemon data dir, loaded at
 //! startup, saved on insert. Bounded at `BLOB_CACHE_MAX_ENTRIES` (LRU).
 
-#[cfg(test)]
-use std::collections::HashSet;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
@@ -66,6 +64,12 @@ pub(crate) const ANNOUNCE_BLOB_RESPONSE_DOMAIN: &[u8] = b"x0x/announce/v3/blob-r
 /// heartbeat retries). Generous for a mesh round-trip, short enough that a
 /// silent responder does not pin tasks.
 pub(crate) const BLOB_FETCH_TIMEOUT_SECS: u64 = 5;
+
+/// Bounded per-digest retry delays (seconds) for [`AnnounceBlobCache::ensure_blob`].
+pub(crate) const BLOB_FETCH_RETRY_DELAYS_SECS: &[u64] = &[1, 3, 7];
+
+/// Total wall-clock window for an `ensure_blob` fetch including its bounded retries.
+pub(crate) const BLOB_FETCH_TOTAL_WINDOW_SECS: u64 = 1 + 3 + 7 + BLOB_FETCH_TIMEOUT_SECS;
 
 /// A verified requester can make peers serve blobs, but must not be able to
 /// amplify traffic without bound. Mirrors the caps responder's coalescing
@@ -291,6 +295,9 @@ pub struct AnnounceBlobCache {
     /// only while a carrier is waiting for resync. Overlapping batches
     /// share one eight-fetch allowance (#1116).
     cert_recovery_attempts: std::sync::Mutex<CertRecoveryAttempts>,
+    /// Digests currently being fetched by [`Self::ensure_blob`] so concurrent
+    /// announcements for the same digest deduplicate to one background task.
+    ensure_in_flight: std::sync::Mutex<HashSet<[u8; 32]>>,
     /// Wakes a batch waiting for a shared fetch slot.
     budget_notify: std::sync::Arc<tokio::sync::Notify>,
     #[cfg(test)]
@@ -372,6 +379,7 @@ impl AnnounceBlobCache {
             stats_fetches_ok: AtomicU64::new(0),
             stats_fetches_failed: AtomicU64::new(0),
             cert_recovery_attempts: std::sync::Mutex::new(CertRecoveryAttempts::default()),
+            ensure_in_flight: std::sync::Mutex::new(HashSet::new()),
             budget_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             bounded_fetch_fails: AtomicBool::new(false),
@@ -499,10 +507,17 @@ impl AnnounceBlobCache {
             return Some(hit);
         }
 
-        // Miss — spawn the fetch, return None immediately. `agent_id` is
-        // the expected agent threaded into `verify_fetched_blob`'s cert
-        // binding check. Non-blocking by contract: the next heartbeat's
-        // ensure_blob sees the fetched entry (or retries the fetch).
+        // Miss — spawn at most one in-flight fetch per digest, returning None
+        // immediately. `agent_id` is the expected agent threaded into
+        // `verify_fetched_blob`'s cert binding check.
+        let inserted = self
+            .ensure_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(*digest);
+        if !inserted {
+            return None;
+        }
         let cache = Arc::clone(self);
         let pubsub = Arc::clone(pubsub);
         let digest = *digest;
@@ -514,7 +529,20 @@ impl AnnounceBlobCache {
             .fetches_spawned
             .fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
-            match fetch_and_verify(&pubsub, &cache, &digest, &agent_id, &machine_id).await {
+            let _in_flight_guard = InFlightEnsureGuard {
+                cache: Arc::clone(&cache),
+                digest,
+            };
+            match fetch_and_verify_with_retries(
+                &pubsub,
+                &cache,
+                &digest,
+                &agent_id,
+                &machine_id,
+                BLOB_FETCH_RETRY_DELAYS_SECS,
+            )
+            .await
+            {
                 Ok(blob) => {
                     cache.stats_fetches_ok.fetch_add(1, Ordering::Relaxed);
                     cache
@@ -1052,6 +1080,21 @@ impl AnnounceBlobCache {
 /// The response is matched by digest: every well-formed response carries
 /// the pair whose blake3 is the requested digest, so concurrent fetchers
 /// can share the topic and each picks out its own blob.
+struct InFlightEnsureGuard {
+    cache: Arc<AnnounceBlobCache>,
+    digest: [u8; 32],
+}
+
+impl Drop for InFlightEnsureGuard {
+    fn drop(&mut self) {
+        self.cache
+            .ensure_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.digest);
+    }
+}
+
 async fn fetch_and_verify(
     pubsub: &Arc<PubSubManager>,
     cache: &AnnounceBlobCache,
@@ -1059,116 +1102,140 @@ async fn fetch_and_verify(
     expected_agent_id: &identity::AgentId,
     machine_id: &identity::MachineId,
 ) -> Result<CachedBlob, String> {
+    fetch_and_verify_with_retries(pubsub, cache, digest, expected_agent_id, machine_id, &[]).await
+}
+
+async fn fetch_and_verify_with_retries(
+    pubsub: &Arc<PubSubManager>,
+    cache: &AnnounceBlobCache,
+    digest: &[u8; 32],
+    expected_agent_id: &identity::AgentId,
+    machine_id: &identity::MachineId,
+    retry_delays_secs: &[u64],
+) -> Result<CachedBlob, String> {
     let mut responses = pubsub.subscribe(ANNOUNCE_BLOB_TOPIC.to_string()).await;
 
     // `encode_blob_request` returns domain-prefixed bytes; both carriers
     // publish the same prefixed payload and the responder's decoder strips
     // the domain from whichever carrier delivered it.
     let request = encode_blob_request(digest, expected_agent_id);
-    let (targeted, warm) = tokio::join!(
-        pubsub.publish(
-            ANNOUNCE_BLOB_TOPIC.to_string(),
-            Bytes::from(request.clone())
-        ),
-        pubsub.publish(
-            crate::IDENTITY_ANNOUNCE_TOPIC.to_string(),
-            Bytes::from(request),
-        ),
-    );
-    if let (Err(t), Err(w)) = (&targeted, &warm) {
-        #[cfg(test)]
-        cache
-            .diagnostics
-            .terminal_both_carriers_failed
-            .fetch_add(1, Ordering::Relaxed);
-        return Err(format!(
-            "both blob request carriers failed: targeted={t}; warm={w}"
-        ));
-    }
-    if let Err(e) = &targeted {
-        tracing::warn!(target: "announce.blob", %e, "targeted blob request carrier failed");
-    }
-    if let Err(e) = &warm {
-        tracing::warn!(target: "announce.blob", %e, "warm blob request carrier failed");
-    }
 
-    let deadline =
-        std::time::Instant::now() + std::time::Duration::from_secs(BLOB_FETCH_TIMEOUT_SECS);
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            #[cfg(test)]
-            cache
-                .diagnostics
-                .terminal_deadline_elapsed
-                .fetch_add(1, Ordering::Relaxed);
-            return Err("announce blob fetch timed out".to_string());
-        }
-        let message = match tokio::time::timeout(remaining, responses.recv()).await {
-            Ok(Some(message)) => message,
-            Ok(None) => {
+    for (attempt_idx, &wait_secs) in retry_delays_secs
+        .iter()
+        .chain(std::iter::once(&BLOB_FETCH_TIMEOUT_SECS))
+        .enumerate()
+    {
+        let (targeted, warm) = tokio::join!(
+            pubsub.publish(
+                ANNOUNCE_BLOB_TOPIC.to_string(),
+                Bytes::from(request.clone())
+            ),
+            pubsub.publish(
+                crate::IDENTITY_ANNOUNCE_TOPIC.to_string(),
+                Bytes::from(request.clone()),
+            ),
+        );
+        if let (Err(t), Err(w)) = (&targeted, &warm) {
+            if attempt_idx == 0 {
                 #[cfg(test)]
                 cache
                     .diagnostics
-                    .terminal_subscription_closed
+                    .terminal_both_carriers_failed
                     .fetch_add(1, Ordering::Relaxed);
-                return Err("blob response subscription closed".to_string());
+                return Err(format!(
+                    "both blob request carriers failed: targeted={t}; warm={w}"
+                ));
             }
-            Err(_) => {
-                #[cfg(test)]
-                cache
-                    .diagnostics
-                    .terminal_deadline_elapsed
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err("announce blob fetch timed out".to_string());
-            }
-        };
-        let Some(payload) = message.payload.strip_prefix(ANNOUNCE_BLOB_RESPONSE_DOMAIN) else {
-            // A request or foreign message on the topic — not ours.
-            continue;
-        };
-        #[cfg(test)]
-        cache
-            .diagnostics
-            .responses_seen
-            .fetch_add(1, Ordering::Relaxed);
-        let Some(response) = decode_blob_response(payload) else {
-            #[cfg(test)]
-            cache
-                .diagnostics
-                .responses_skipped_malformed
-                .fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
-        // Responses for concurrent requests share this topic. Ignore other
-        // digests; a matching candidate still passes the complete verifier.
-        let Some(result) = select_and_verify_fetched_blob(
-            &response.announcement_bytes,
-            digest,
-            expected_agent_id,
-            0,
-        ) else {
-            #[cfg(test)]
-            cache
-                .diagnostics
-                .responses_skipped_mismatched_digest
-                .fetch_add(1, Ordering::Relaxed);
-            continue;
-        };
-        return result.map_err(|e| {
-            #[cfg(test)]
-            cache.diagnostics.terminal_verifier_error.fetch_add(1, Ordering::Relaxed);
-
             tracing::warn!(
                 target: "announce.blob",
-                agent = %hex::encode(expected_agent_id.as_bytes()),
-                machine = %machine_id.as_bytes().iter().map(|b| format!("{b:02x}")).take(8).collect::<String>(),
-                cached_hits = cache.snapshot().blob_cache_hits,
-                "fetched blob REJECTED by the verify gate: {e}"
+                attempt = attempt_idx,
+                targeted = %t,
+                warm = %w,
+                "retry blob request carriers failed"
             );
-            e
-        });
+        } else {
+            if let Err(e) = &targeted {
+                tracing::warn!(target: "announce.blob", %e, "targeted blob request carrier failed");
+            }
+            if let Err(e) = &warm {
+                tracing::warn!(target: "announce.blob", %e, "warm blob request carrier failed");
+            }
+        }
+
+        let window_deadline =
+            tokio::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+        loop {
+            match tokio::time::timeout_at(window_deadline, responses.recv()).await {
+                Ok(Some(message)) => {
+                    let Some(payload) = message.payload.strip_prefix(ANNOUNCE_BLOB_RESPONSE_DOMAIN)
+                    else {
+                        // A request or foreign message on the topic — not ours.
+                        continue;
+                    };
+                    #[cfg(test)]
+                    cache
+                        .diagnostics
+                        .responses_seen
+                        .fetch_add(1, Ordering::Relaxed);
+                    let Some(response) = decode_blob_response(payload) else {
+                        #[cfg(test)]
+                        cache
+                            .diagnostics
+                            .responses_skipped_malformed
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    // Responses for concurrent requests share this topic. Ignore other
+                    // digests; a matching candidate still passes the complete verifier.
+                    let Some(result) = select_and_verify_fetched_blob(
+                        &response.announcement_bytes,
+                        digest,
+                        expected_agent_id,
+                        0,
+                    ) else {
+                        #[cfg(test)]
+                        cache
+                            .diagnostics
+                            .responses_skipped_mismatched_digest
+                            .fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    return result.map_err(|e| {
+                        #[cfg(test)]
+                        cache
+                            .diagnostics
+                            .terminal_verifier_error
+                            .fetch_add(1, Ordering::Relaxed);
+
+                        tracing::warn!(
+                            target: "announce.blob",
+                            agent = %hex::encode(expected_agent_id.as_bytes()),
+                            machine = %machine_id.as_bytes().iter().map(|b| format!("{b:02x}")).take(8).collect::<String>(),
+                            cached_hits = cache.snapshot().blob_cache_hits,
+                            "fetched blob REJECTED by the verify gate: {e}"
+                        );
+                        e
+                    });
+                }
+                Ok(None) => {
+                    #[cfg(test)]
+                    cache
+                        .diagnostics
+                        .terminal_subscription_closed
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err("blob response subscription closed".to_string());
+                }
+                Err(_) => break,
+            }
+        }
     }
+
+    #[cfg(test)]
+    cache
+        .diagnostics
+        .terminal_deadline_elapsed
+        .fetch_add(1, Ordering::Relaxed);
+    Err("announce blob fetch timed out".to_string())
 }
 
 /// `None` means this shared-topic response belongs to another digest: keep
@@ -2606,6 +2673,72 @@ mod tests {
 
             responder.abort();
             counter_task.abort();
+        }
+
+        #[tokio::test]
+        async fn ensure_blob_deduplicates_in_flight_fetches_and_retries_bounded() {
+            let (cert, user_kp, agent_kp) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let agent_id = agent_kp.agent_id();
+            let machine_id = crate::identity::MachineId([0x7a; 32]);
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+            let pair_bytes =
+                bincode::serialize(&(user_id, Some(cert.clone()))).expect("pair bytes");
+
+            let pubsub = make_pubsub().await;
+            let mut req_sub = pubsub.subscribe(ANNOUNCE_BLOB_TOPIC.to_string()).await;
+            let responder_pubsub = Arc::clone(&pubsub);
+            let responder = tokio::spawn(async move {
+                let mut seen_for_digest = 0usize;
+                while let Some(msg) = req_sub.recv().await {
+                    let Some(encoded) = msg.payload.strip_prefix(ANNOUNCE_BLOB_REQUEST_DOMAIN)
+                    else {
+                        continue;
+                    };
+                    let Some(req) = decode_blob_request_from(encoded) else {
+                        continue;
+                    };
+                    if req.digest != digest {
+                        continue;
+                    }
+                    seen_for_digest += 1;
+                    // Drop the first attempt; answer the automatic 1 s retry.
+                    if seen_for_digest >= 2 {
+                        let mut wire = encode_blob_response(pair_bytes);
+                        let mut prefixed =
+                            Vec::with_capacity(ANNOUNCE_BLOB_RESPONSE_DOMAIN.len() + wire.len());
+                        prefixed.extend_from_slice(ANNOUNCE_BLOB_RESPONSE_DOMAIN);
+                        prefixed.append(&mut wire);
+                        let _ = responder_pubsub
+                            .publish(ANNOUNCE_BLOB_TOPIC.to_string(), Bytes::from(prefixed))
+                            .await;
+                        break;
+                    }
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let fetching_cache = Arc::new(AnnounceBlobCache::new(None));
+            assert!(fetching_cache
+                .ensure_blob(&pubsub, &digest, 3, &agent_id, &machine_id)
+                .await
+                .is_none());
+            assert!(fetching_cache
+                .ensure_blob(&pubsub, &digest, 3, &agent_id, &machine_id)
+                .await
+                .is_none());
+            assert_eq!(
+                fetching_cache.snapshot().diagnostics.fetches_spawned,
+                1,
+                "concurrent ensure_blob calls for the same digest must deduplicate"
+            );
+
+            let filled = wait_for_blob(&fetching_cache, &digest, 5)
+                .await
+                .expect("1 s bounded retry must fill the cache without a second ensure_blob");
+            assert_eq!(filled.user_id, user_id);
+            assert_eq!(filled.payload_version, 3);
+            responder.abort();
         }
     }
 }
