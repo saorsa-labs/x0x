@@ -11240,6 +11240,9 @@ impl Agent {
         if outcome != connectivity::ConnectOutcome::NotFound {
             return Ok(outcome);
         }
+        // A refused advert (revoked agent or machine, denied pairing,
+        // blocked contact) also answers `None`, so it reads as `NotFound`
+        // and the outcome does not reveal the refusal.
         Ok(self
             .connect_from_capability_advert(agent_id)
             .await
@@ -52797,6 +52800,189 @@ mod tests {
             connect(alice.agent_id()).await,
             connectivity::ConnectOutcome::NotFound
         );
+
+        let _ = alice.shutdown().await;
+    }
+
+    /// The advert route refuses an advert whose agent is revoked in the
+    /// revocation set, whose machine is revoked, or whose (agent, machine)
+    /// pairing is denied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_to_agent_refuses_the_capability_advert_of_a_revoked_machine_or_denied_pairing()
+    {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let now = dm::now_unix_ms();
+        let caps = || dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        let connect = |agent: identity::AgentId| {
+            let alice = &alice;
+            async move {
+                alice
+                    .connect_to_agent(&agent)
+                    .await
+                    .expect("connect_to_agent")
+            }
+        };
+
+        // Baseline: an advert for an agent on a clean machine is a route
+        // (here to a machine with no known address).
+        let plain = identity::AgentKeypair::generate().expect("agent keygen");
+        let plain_machine = identity::MachineKeypair::generate().expect("machine keygen");
+        alice
+            .capability_store
+            .insert(plain.agent_id(), plain_machine.machine_id(), caps(), now);
+        assert_eq!(
+            connect(plain.agent_id()).await,
+            connectivity::ConnectOutcome::Unreachable
+        );
+
+        // The agent itself is revoked in the revocation set (self-revocation).
+        let revoked_agent = identity::AgentKeypair::generate().expect("agent keygen");
+        let revoked_agent_machine = identity::MachineKeypair::generate().expect("machine keygen");
+        alice.capability_store.insert(
+            revoked_agent.agent_id(),
+            revoked_agent_machine.machine_id(),
+            caps(),
+            now,
+        );
+        assert_eq!(
+            connect(revoked_agent.agent_id()).await,
+            connectivity::ConnectOutcome::Unreachable
+        );
+        let record = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Agent(revoked_agent.agent_id()),
+            revoked_agent.public_key(),
+            revoked_agent.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("sign");
+        alice
+            .apply_and_publish_revocation(record, None)
+            .await
+            .expect("the agent revocation applies");
+        assert!(alice
+            .revocation_set
+            .read()
+            .await
+            .is_agent_revoked(&revoked_agent.agent_id()));
+        assert_eq!(
+            connect(revoked_agent.agent_id()).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        // The advert's machine is revoked. The agent itself is not.
+        let on_revoked_machine = identity::AgentKeypair::generate().expect("agent keygen");
+        let revoked_machine = identity::MachineKeypair::generate().expect("machine keygen");
+        alice.capability_store.insert(
+            on_revoked_machine.agent_id(),
+            revoked_machine.machine_id(),
+            caps(),
+            now,
+        );
+        let record = revocation::RevocationRecord::sign(
+            revocation::RevokedSubject::Machine(revoked_machine.machine_id()),
+            revoked_machine.public_key(),
+            revoked_machine.secret_key(),
+            1_000,
+            None,
+        )
+        .expect("sign");
+        alice
+            .apply_and_publish_revocation(record, None)
+            .await
+            .expect("the machine revocation applies");
+        assert!(
+            alice
+                .recipient_machine_revoked(&revoked_machine.machine_id())
+                .await
+        );
+        assert_eq!(
+            connect(on_revoked_machine.agent_id()).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        // The (agent, machine) pairing is retired (ADR-0043 check B).
+        let denied = identity::AgentKeypair::generate().expect("agent keygen");
+        let denied_machine = identity::MachineKeypair::generate().expect("machine keygen");
+        alice
+            .capability_store
+            .insert(denied.agent_id(), denied_machine.machine_id(), caps(), now);
+        assert_eq!(
+            connect(denied.agent_id()).await,
+            connectivity::ConnectOutcome::Unreachable
+        );
+        assert!(alice.revocation_set.write().await.union_bundle_retired(&[
+            (revocation::AgentMachineBinding {
+                agent: denied.agent_id(),
+                machine: denied_machine.machine_id(),
+                move_epoch: 1,
+            })
+        ]));
+        assert!(alice
+            .recipient_pairing_denied(&denied.agent_id(), &denied_machine.machine_id())
+            .await
+            .is_some());
+        assert_eq!(
+            connect(denied.agent_id()).await,
+            connectivity::ConnectOutcome::NotFound
+        );
+
+        let _ = alice.shutdown().await;
+    }
+
+    /// The advert route asks for a missing advert (the #1776 addressability
+    /// refresh) and uses the binding that the refresh brings in. The store
+    /// starts empty, so the route can only answer through that refresh.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn connect_to_agent_fetches_a_missing_capability_advert_before_using_it() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = identity::AgentId([0x65; 32]);
+        let bob_machine = identity::MachineId([0x75; 32]);
+        assert!(alice.capability_store.lookup_binding(&bob).is_none());
+
+        // Stands in for bob's answer: once alice's refresh flight for bob is
+        // running, the advert lands in her store.
+        let store_ref = std::sync::Arc::clone(&alice.capability_store);
+        let refreshes_ref = std::sync::Arc::clone(&alice.capability_refreshes);
+        let injector = tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while tokio::time::Instant::now() < deadline {
+                let active = refreshes_ref.state.lock().is_ok_and(|state| {
+                    state
+                        .inflight
+                        .keys()
+                        .any(|(recipient, _)| *recipient == *bob.as_bytes())
+                });
+                if active {
+                    assert!(store_ref.insert(
+                        bob,
+                        bob_machine,
+                        dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]),
+                        dm::now_unix_ms(),
+                    ));
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("connect_to_agent never started a capability refresh for the missing advert");
+        });
+
+        // The fetched advert names bob's machine, for which alice holds no
+        // address, so the route answers `Unreachable` rather than `NotFound`.
+        let outcome = alice
+            .connect_to_agent(&bob)
+            .await
+            .expect("connect_to_agent");
+        injector.await.expect("injector task");
+        assert_eq!(outcome, connectivity::ConnectOutcome::Unreachable);
+        assert!(alice
+            .identity_discovery_cache
+            .read()
+            .await
+            .get(&bob)
+            .is_none());
 
         let _ = alice.shutdown().await;
     }
