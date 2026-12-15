@@ -53981,7 +53981,16 @@ mod tests {
             .connect_from_capability_advert(&bob, std::time::Duration::from_millis(150))
             .await
             .is_none());
-        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= std::time::Duration::from_millis(140),
+            "the call returned after {elapsed:?}, before the 150 ms budget ran out"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(2));
+        assert!(
+            bob_in_flight(&alice.capability_refreshes),
+            "the refresh flight must still run after its wait was cut off"
+        );
 
         // The advert arrives after the wait was dropped. The cooldown may
         // refuse a second request for 10 s; that is intended, so what
