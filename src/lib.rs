@@ -930,6 +930,15 @@ pub struct Agent {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Test hook: a consented announce stops here after it turned the
+    /// consent flag on and before it writes the durable record.
+    #[cfg(test)]
+    consent_record_write_test_gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// Capability store populated by the advert service and consulted by
     /// `send_direct` to choose between gossip and raw-QUIC paths.
     capability_store: std::sync::Arc<dm_capability::CapabilityStore>,
@@ -17595,8 +17604,13 @@ impl Agent {
         result
     }
 
-    /// Record consent after a consented disclosure published: write the
-    /// durable record (#1107), then turn the in-memory flag on.
+    /// Record consent after a consented disclosure published: turn the
+    /// in-memory flag on, then write the durable record (#1107).
+    ///
+    /// The flag goes first because peers ask for the certificate as soon as
+    /// the announce reaches them, and the blob responder serves it only
+    /// while the flag is on. The durable write can take tens of
+    /// milliseconds; a request that arrived during it got no answer.
     ///
     /// `generation_at_start` is the withdrawal count that the announce read
     /// before it published. If a withdrawal completed since then, this
@@ -17616,6 +17630,19 @@ impl Agent {
                 "consent was withdrawn while a consented announce was in flight; consent is not recorded"
             );
             return;
+        }
+        self.user_identity_consented.store(true, Ordering::Release);
+        #[cfg(test)]
+        {
+            let gate = self
+                .consent_record_write_test_gate
+                .lock()
+                .ok()
+                .and_then(|mut gate| gate.take());
+            if let Some((reached, resume)) = gate {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
         }
         if !self.user_consent_record_saved.load(Ordering::Acquire) {
             if let (Some(path), Some(user_id)) =
@@ -17637,7 +17664,6 @@ impl Agent {
                 }
             }
         }
-        self.user_identity_consented.store(true, Ordering::Release);
     }
 
     /// Whether the user has consented to user-identity disclosure, so the
@@ -30170,6 +30196,8 @@ impl AgentBuilder {
             user_consent_record_saved: std::sync::atomic::AtomicBool::new(user_consent_loaded),
             #[cfg(test)]
             consented_publish_test_gate: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            consent_record_write_test_gate: std::sync::Mutex::new(None),
             capability_store: std::sync::Arc::new(dm_capability::CapabilityStore::new()),
             kv_changes: tokio::sync::broadcast::channel(CHANGE_CHANNEL_CAPACITY).0,
             task_changes: tokio::sync::broadcast::channel(CHANGE_CHANNEL_CAPACITY).0,

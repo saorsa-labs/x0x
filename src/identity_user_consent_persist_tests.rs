@@ -367,6 +367,51 @@ async fn withdrawal_wins_over_an_announce_in_flight() {
     );
 }
 
+/// Peers ask for the certificate as soon as the consented announce reaches
+/// them, and the blob responder serves it only while the consent flag is
+/// on. The flag must be on while the durable record is still being written:
+/// with the flag set after the write, a request that arrived during the
+/// write got no answer and the peer waited for the next heartbeat (v0.64.0
+/// shakedown, finding D1). The gate stops the announce before the write.
+#[tokio::test]
+async fn consent_flag_is_on_before_the_durable_record_is_written() {
+    let dir = tempfile::tempdir().expect("tmpdir");
+    write_user_key(dir.path()).await;
+    let record_path = dir.path().join(CONSENT_FILE);
+    let agent = std::sync::Arc::new(agent_on(dir.path()).await);
+
+    let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    *agent
+        .consent_record_write_test_gate
+        .lock()
+        .expect("gate lock") = Some((reached_tx, resume_rx));
+    let in_flight = tokio::spawn({
+        let agent = std::sync::Arc::clone(&agent);
+        async move { agent.announce_identity(true, true).await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), reached_rx)
+        .await
+        .expect("the announce reaches the gate after its publish within 30 s")
+        .expect("the announce published");
+
+    assert!(!record_path.exists(), "the record is not written yet");
+    assert!(
+        agent.user_identity_consented(),
+        "the blob responder must serve while the record is being written"
+    );
+
+    resume_tx.send(()).expect("the announce is waiting");
+    tokio::time::timeout(Duration::from_secs(30), in_flight)
+        .await
+        .expect("the announce finishes within 30 s after the gate opens")
+        .expect("announce task")
+        .expect("the announce itself succeeded");
+    assert!(record_path.exists(), "the record is written");
+    assert!(agent.user_identity_consented());
+    agent.shutdown().await;
+}
+
 /// A directory with one file in it at the record path: the record can be
 /// neither written, removed nor emptied.
 fn block_record_path(record_path: &Path) {
