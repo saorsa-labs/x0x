@@ -4211,8 +4211,8 @@ mod tests {
             let mut set = RevocationSet::new();
             set.verify_and_insert(record, None).expect("insert");
             // Unrevoked machine is never accepted by note_revoked_machine_links.
-            assert!(!set.note_revoked_machine_links(clean_machine, [agent]));
-            assert!(set.note_revoked_machine_links(machine.machine_id(), [agent]));
+            assert!(!set.note_revoked_machine_links(clean_machine, [(agent, false)]));
+            assert!(set.note_revoked_machine_links(machine.machine_id(), [(agent, false)]));
             save_revocation_set(&set, Some(dir.path()))
                 .await
                 .expect("save");

@@ -4423,26 +4423,24 @@ async fn recover_subject_certs(
     finish_subject_cert_recovery(plan, blob_cache, pubsub, allow_network).await
 }
 
-/// Apply one v1 revocation batch after subject certificates are known.
 /// #2535: when machine revocations arrive and the in-memory binding cache
 /// holds `(agent, machine)` pairs for those machines, record those links in
-/// the revocation set and persist them so non-contact attribution survives
-/// restarts.
-async fn persist_revoked_machine_links_from_cache(
+/// the in-memory revocation set (bounded by per-agent and share caps) so
+/// the subsequent durable v1 write persists them after `revocations.bin`.
+async fn record_revoked_machine_links_from_cache(
     machines: &[identity::MachineId],
     authenticated_bindings: &dm_inbox::AuthenticatedMachineBindings,
     revocation_set: &tokio::sync::RwLock<revocation::RevocationSet>,
-    identity_dir: Option<&std::path::Path>,
 ) {
     if machines.is_empty() {
         return;
     }
-    let pairs: Vec<(identity::MachineId, Vec<identity::AgentId>)> = {
+    let pairs: Vec<(identity::MachineId, Vec<(identity::AgentId, bool)>)> = {
         let bindings = authenticated_bindings.read().await;
         machines
             .iter()
             .filter_map(|&machine| {
-                let agents = bindings.agents_with_accepted_machine(&machine);
+                let agents = bindings.agents_with_accepted_machine_for_revocation(&machine);
                 (!agents.is_empty()).then_some((machine, agents))
             })
             .collect()
@@ -4450,23 +4448,13 @@ async fn persist_revoked_machine_links_from_cache(
     if pairs.is_empty() {
         return;
     }
-    let added = {
-        let mut set = revocation_set.write().await;
-        let mut any_added = false;
-        for (machine, agents) in pairs {
-            any_added |= set.note_revoked_machine_links(machine, agents);
-        }
-        any_added
-    };
-    if added {
-        if let Err(e) = storage::save_revoked_machine_links(revocation_set, identity_dir).await {
-            if !storage::revocation_persistence_is_blocked(&e) {
-                tracing::warn!("failed to persist revoked machine attribution links: {e}");
-            }
-        }
+    let mut set = revocation_set.write().await;
+    for (machine, agents) in pairs {
+        set.note_revoked_machine_links(machine, agents);
     }
 }
 
+/// Apply one v1 revocation batch after subject certificates are known.
 #[allow(clippy::too_many_arguments)]
 async fn apply_legacy_revocation_records(
     records: Vec<revocation::RevocationRecord>,
@@ -4533,11 +4521,10 @@ async fn apply_legacy_revocation_records(
             })
             .collect();
         if let Some(bindings) = authenticated_bindings {
-            persist_revoked_machine_links_from_cache(
+            record_revoked_machine_links_from_cache(
                 &newly_revoked_machines,
                 bindings,
                 revocation_set,
-                identity_dir.as_deref(),
             )
             .await;
         }
@@ -4655,13 +4642,8 @@ async fn apply_v2_revocation_records(
         }
     }
     if let Some(bindings) = authenticated_bindings {
-        persist_revoked_machine_links_from_cache(
-            &newly_revoked_machines,
-            bindings,
-            revocation_set,
-            identity_dir.as_deref(),
-        )
-        .await;
+        record_revoked_machine_links_from_cache(&newly_revoked_machines, bindings, revocation_set)
+            .await;
     }
     if share_grant_inserted {
         persist_share_grant_revocations(revocation_set, identity_dir.as_deref()).await;
@@ -8776,6 +8758,11 @@ async fn persist_s4_revocations(
     };
     storage::save_revocation_set_bytes(bytes, identity_dir).await?;
     s4_intake.note_durable(&written);
+    if let Err(e) = storage::save_revoked_machine_links(revocation_set, identity_dir).await {
+        if !storage::revocation_persistence_is_blocked(&e) {
+            tracing::warn!("failed to persist revoked machine attribution links: {e}");
+        }
+    }
     Ok(())
 }
 
@@ -8937,7 +8924,22 @@ async fn persist_completed_revocation_rebuild_for_s4(
                 let mut set = revocation_set.write().await;
                 set.hold_carrier_until_reconciled(carrier);
                 match storage::install_preserved_revocations(&mut set, store, &preserved.bytes) {
-                    Ok(()) => set.release_reconciled_carrier(carrier),
+                    Ok(()) => {
+                        set.release_reconciled_carrier(carrier);
+                        drop(set);
+                        if carrier == revocation::REVOCATION_CARRIER_V1 {
+                            if let Err(e) =
+                                storage::save_revoked_machine_links(revocation_set, Some(&dir))
+                                    .await
+                            {
+                                if !storage::revocation_persistence_is_blocked(&e) {
+                                    tracing::warn!(
+                                        "failed to persist revoked machine attribution links after rebuild: {e}"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     Err(error) => {
                         tracing::warn!("{name} rebuild was not reconciled: {error}");
                         retry |= carrier;
@@ -21814,15 +21816,6 @@ impl Agent {
         if let Some(path) = self.move_file_path("revocations-v2.bin") {
             storage::save_private_bytes_to(&path, bindings).await?;
         }
-        if !self
-            .revocation_set
-            .read()
-            .await
-            .revoked_machine_links_is_empty()
-        {
-            storage::save_revoked_machine_links(&self.revocation_set, self.identity_dir.as_deref())
-                .await?;
-        }
         Ok(())
     }
 
@@ -21901,11 +21894,10 @@ impl Agent {
             }
         };
         if let Some(machine_id) = newly_revoked_machine {
-            persist_revoked_machine_links_from_cache(
+            record_revoked_machine_links_from_cache(
                 &[machine_id],
                 &self.authenticated_machine_bindings,
                 &self.revocation_set,
-                self.identity_dir.as_deref(),
             )
             .await;
         }
@@ -33817,8 +33809,8 @@ mod tests {
                 1,
                 "only the revoked machine link is persisted, never clean machine B"
             );
-            assert_eq!(
-                dm_inbox::sender_unattested_attribution(
+            assert!(
+                dm_inbox::sender_unattested_attribution_refuses_for_testing(
                     &revoked,
                     &agent_id,
                     None,
@@ -33827,7 +33819,6 @@ mod tests {
                     &[],
                     false,
                 ),
-                dm_inbox::UnattestedAttribution::Revoked,
                 "unattested DM claiming clean machine B must still be refused after restart"
             );
         }
@@ -33868,8 +33859,8 @@ mod tests {
             let revocation_set = restarted.revocation_set();
             let revoked = revocation_set.read().await;
             assert!(revoked.is_machine_revoked(&machine_a.machine_id()));
-            assert_eq!(
-                dm_inbox::sender_unattested_attribution(
+            assert!(
+                dm_inbox::sender_unattested_attribution_refuses_for_testing(
                     &revoked,
                     &agent_id,
                     None,
@@ -33878,7 +33869,6 @@ mod tests {
                     &[],
                     false,
                 ),
-                dm_inbox::UnattestedAttribution::Revoked,
                 "non-contact with revoked machine must remain attributed across restart"
             );
         }
@@ -33924,6 +33914,172 @@ mod tests {
                 !dir.path().join("revoked-machine-links.bin").exists(),
                 "non-contacts without a revoked machine must not grow revocation link storage"
             );
+        }
+
+        #[tokio::test]
+        async fn issue2535_crash_before_v1_durable_does_not_write_links_ahead_of_v1() {
+            let dir = tempfile::tempdir().unwrap();
+            let non_contact = identity::AgentKeypair::generate().expect("agent");
+            let machine_a = identity::MachineKeypair::generate().expect("machine A");
+            let machine_b = identity::MachineKeypair::generate().expect("machine B");
+            let agent_id = non_contact.agent_id();
+            let v1_path = dir.path().join("revocations.bin");
+            let links_path = dir.path().join("revoked-machine-links.bin");
+
+            let agent = load_agent(dir.path()).await;
+            agent
+                .record_authenticated_binding_for_testing(agent_id, machine_a.machine_id(), 100)
+                .await;
+            agent
+                .record_authenticated_binding_for_testing(agent_id, machine_b.machine_id(), 200)
+                .await;
+
+            let revoke_a = revocation::RevocationRecord::sign(
+                revocation::RevokedSubject::Machine(machine_a.machine_id()),
+                machine_a.public_key(),
+                machine_a.secret_key(),
+                Agent::unix_timestamp_secs(),
+                Some("fault-injected crash".to_string()),
+            )
+            .expect("sign");
+
+            let fault = storage::arm_fail_durable_before_rename_for_testing(&v1_path);
+            let err = agent
+                .apply_and_publish_revocation(revoke_a, None)
+                .await
+                .expect_err("revocations.bin write is fault-injected");
+            assert!(matches!(err, error::IdentityError::Storage(_)));
+            assert!(
+                !links_path.exists(),
+                "revoked-machine-links.bin must not be written before revocations.bin is durable"
+            );
+            drop(fault);
+
+            // Retry succeeds (as spawn_persist_s4_revocations / persist_identity_revocation_stores does).
+            agent
+                .persist_identity_revocation_stores()
+                .await
+                .expect("retry write succeeds");
+            assert!(v1_path.exists());
+            assert!(links_path.exists());
+
+            let restarted = load_agent(dir.path()).await;
+            let revocation_set = restarted.revocation_set();
+            let revoked = revocation_set.read().await;
+            assert!(dm_inbox::sender_unattested_attribution_refuses_for_testing(
+                &revoked,
+                &agent_id,
+                None,
+                machine_b.machine_id(),
+                &[],
+                &[],
+                false,
+            ));
+        }
+
+        #[tokio::test]
+        async fn issue2535_stranger_flood_caps_revoked_machine_links_and_preserves_protected() {
+            let dir = tempfile::tempdir().unwrap();
+            let machine_m = identity::MachineKeypair::generate().expect("flood machine");
+            let machine_m2 = identity::MachineKeypair::generate().expect("second machine");
+            let protected_agent = identity::AgentKeypair::generate().expect("protected");
+            let per_agent_extra_a = identity::MachineKeypair::generate().expect("extra A");
+            let per_agent_extra_b = identity::MachineKeypair::generate().expect("extra B");
+            let per_agent_extra_c = identity::MachineKeypair::generate().expect("extra C");
+            let clean_claim = identity::MachineId([0x66; 32]);
+
+            // Flood > MAX_STRANGER_REVOKED_LINKS (2048) stranger agents across
+            // revoked machines and verify:
+            // 1. Total stranger links stay <= MAX_STRANGER_REVOKED_LINKS (2048).
+            // 2. Per-agent links stay <= MAX_REVOKED_LINKS_PER_AGENT (2).
+            // 3. Protected non-contacts are never crowded out by stranger floods.
+            let mut set = revocation::RevocationSet::new();
+            for m in [
+                &machine_m,
+                &machine_m2,
+                &per_agent_extra_a,
+                &per_agent_extra_b,
+                &per_agent_extra_c,
+            ] {
+                let rec = revocation::RevocationRecord::sign(
+                    revocation::RevokedSubject::Machine(m.machine_id()),
+                    m.public_key(),
+                    m.secret_key(),
+                    Agent::unix_timestamp_secs(),
+                    None,
+                )
+                .expect("sign");
+                set.verify_and_insert(rec, None).expect("insert");
+            }
+
+            let strangers_m1: Vec<(identity::AgentId, bool)> = (0..2_500u16)
+                .map(|i| {
+                    let mut bytes = [0xA1u8; 32];
+                    bytes[..2].copy_from_slice(&i.to_le_bytes());
+                    (identity::AgentId(bytes), false)
+                })
+                .collect();
+            set.note_revoked_machine_links(machine_m.machine_id(), strangers_m1);
+            assert_eq!(
+                set.stranger_revoked_machine_links_len(),
+                revocation::MAX_STRANGER_REVOKED_LINKS,
+                "stranger flood must cap at MAX_STRANGER_REVOKED_LINKS"
+            );
+
+            // Second machine with more strangers cannot exceed the stranger cap.
+            let strangers_m2: Vec<(identity::AgentId, bool)> = (0..100u16)
+                .map(|i| {
+                    let mut bytes = [0xB2u8; 32];
+                    bytes[..2].copy_from_slice(&i.to_le_bytes());
+                    (identity::AgentId(bytes), false)
+                })
+                .collect();
+            assert!(!set.note_revoked_machine_links(machine_m2.machine_id(), strangers_m2));
+            assert_eq!(
+                set.stranger_revoked_machine_links_len(),
+                revocation::MAX_STRANGER_REVOKED_LINKS
+            );
+
+            // Protected non-contact still fits in the protected budget even while
+            // the stranger budget is completely full, and respects per-agent cap 2.
+            for m in [
+                &machine_m,
+                &per_agent_extra_a,
+                &per_agent_extra_b,
+                &per_agent_extra_c,
+            ] {
+                set.note_revoked_machine_links(
+                    m.machine_id(),
+                    [(protected_agent.agent_id(), true)],
+                );
+            }
+            assert_eq!(
+                set.revoked_machine_links_len(),
+                revocation::MAX_STRANGER_REVOKED_LINKS + revocation::MAX_REVOKED_LINKS_PER_AGENT,
+                "protected peer fits in protected budget and caps at MAX_REVOKED_LINKS_PER_AGENT"
+            );
+
+            storage::save_revocation_set(&set, Some(dir.path()))
+                .await
+                .expect("persist bounded links");
+            let reloaded = storage::load_revocation_set(Some(dir.path())).await;
+            assert_eq!(
+                reloaded.stranger_revoked_machine_links_len(),
+                revocation::MAX_STRANGER_REVOKED_LINKS
+            );
+            assert_eq!(
+                reloaded.revoked_machine_links_len(),
+                revocation::MAX_STRANGER_REVOKED_LINKS + revocation::MAX_REVOKED_LINKS_PER_AGENT
+            );
+            assert!(dm_inbox::sender_unattested_attribution_refuses_for_testing(
+                &reloaded,
+                &protected_agent.agent_id(),
+                None,
+                clean_claim,
+                &[],
+                &[],
+                false,
+            ));
         }
 
         /// A local durability refusal must still enforce, evict and hand
@@ -49194,20 +49350,22 @@ mod tests {
             Some(&bindings),
         )
         .await;
-        // Wait for the spawned v1 revocations.bin write so load_revocation_set sees it.
+        // Wait for the spawned v1 revocations.bin + links write so load_revocation_set sees both.
         let v1_path = dir.path().join("revocations.bin");
+        let links_path = dir.path().join("revoked-machine-links.bin");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            let durable = std::fs::read(&v1_path).ok().is_some_and(|bytes| {
-                revocation::RevocationSet::from_bytes(&bytes)
-                    .is_ok_and(|set| set.is_machine_revoked(&machine_a.machine_id()))
-            });
+            let durable = links_path.exists()
+                && std::fs::read(&v1_path).ok().is_some_and(|bytes| {
+                    revocation::RevocationSet::from_bytes(&bytes)
+                        .is_ok_and(|set| set.is_machine_revoked(&machine_a.machine_id()))
+                });
             if durable {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "revocations.bin did not become durable"
+                "revocations.bin and revoked-machine-links.bin did not become durable"
             );
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
@@ -49221,8 +49379,8 @@ mod tests {
         let reloaded = storage::load_revocation_set(Some(dir.path())).await;
         assert!(reloaded.is_machine_revoked(&machine_a.machine_id()));
         assert_eq!(reloaded.revoked_machine_links_len(), 1);
-        assert_eq!(
-            dm_inbox::sender_unattested_attribution(
+        assert!(
+            dm_inbox::sender_unattested_attribution_refuses_for_testing(
                 &reloaded,
                 &non_contact.agent_id(),
                 None,
@@ -49231,7 +49389,6 @@ mod tests {
                 &[],
                 false,
             ),
-            dm_inbox::UnattestedAttribution::Revoked,
             "reloaded revocation set refuses unattested claim of clean machine B"
         );
     }
