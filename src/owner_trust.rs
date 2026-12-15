@@ -182,6 +182,12 @@ impl OwnerTrust {
         (self.clock)()
     }
 
+    /// The shared authenticated-binding cache backing this owner-trust view.
+    #[must_use]
+    pub(crate) fn authenticated_bindings(&self) -> &AuthenticatedMachineBindings {
+        &self.bindings
+    }
+
     /// Keep #1659 contact attribution aligned with a trust change.
     ///
     /// `relationship` is true for Trusted and Known. A downgrade moves that
