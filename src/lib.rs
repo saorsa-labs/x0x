@@ -9883,7 +9883,7 @@ async fn dispatch_raw_direct_after_gates_with_policy(
                 }
             }
             dm.record_incoming_trust_rejected(sender);
-            tracing::debug!(
+            tracing::info!(
                 target: "x0x::direct",
                 stage = "recv_rejected_unverified_sender",
                 sender = %network::hex_prefix(&sender.0, 4),
@@ -9938,13 +9938,16 @@ async fn dispatch_raw_direct_after_gates_with_policy(
         digest = %digest,
     );
 
-    tracing::debug!(
+    tracing::info!(
         target: "x0x::direct",
         stage = "recv",
         sender_prefix = %network::hex_prefix(&sender.0, 4),
         payload_bytes,
+        delivered,
+        verified,
+        trust_decision = ?trust_decision,
         subscriber_count = dm.subscriber_count(),
-        "direct message dispatched"
+        "direct message received; dispatched to subscribers"
     );
     route_outcome
 }
@@ -13472,8 +13475,16 @@ impl Agent {
             .send_direct_pinned_admitted_machine_inner(requester, machine_id, payload, &admission);
         match tokio::time::timeout(direct::MACHINE_ADDRESSED_EXCHANGE_TIMEOUT, exchange).await {
             Ok(Ok(receipt)) => {
+                let transport_relayed = match self.network.as_ref() {
+                    Some(net) => net.is_peer_relayed(&ant_quic::PeerId(machine_id.0)).await,
+                    None => false,
+                };
                 self.direct_messaging
-                    .record_outgoing_succeeded(*requester, receipt.path);
+                    .record_outgoing_succeeded_with_transport(
+                        *requester,
+                        receipt.path,
+                        transport_relayed,
+                    );
                 Ok(receipt)
             }
             Ok(Err(error)) => {
@@ -13545,9 +13556,18 @@ impl Agent {
             .send_direct_pinned_admitted_machine_inner(to, machine_id, payload, admission)
             .await;
         match &result {
-            Ok(_) => self
-                .direct_messaging
-                .record_outgoing_succeeded(*to, dm::DmPath::RawQuic),
+            Ok(_) => {
+                let transport_relayed = match self.network.as_ref() {
+                    Some(net) => net.is_peer_relayed(&ant_quic::PeerId(machine_id.0)).await,
+                    None => false,
+                };
+                self.direct_messaging
+                    .record_outgoing_succeeded_with_transport(
+                        *to,
+                        dm::DmPath::RawQuic,
+                        transport_relayed,
+                    );
+            }
             Err(_) => self.direct_messaging.record_outgoing_failed(*to),
         }
         result
@@ -14471,6 +14491,7 @@ impl Agent {
         // (`stop_fallback_on_raw_error`) still dials, and a recipient with no
         // gossip inbox still reaches the raw fallback below, which dials.
         let mut observed_live_direct: Option<bool> = None;
+        let mut transport_relayed = false;
         let preferred_raw_receipt = if Self::preferred_raw_attempt_allowed(&config, || {
             let observed = &mut observed_live_direct;
             async move {
@@ -14494,7 +14515,10 @@ impl Agent {
                 )
                 .await
             {
-                Ok(path) => Some(dm_send::raw_quic_receipt_for_path(path)),
+                Ok((path, relayed)) => {
+                    transport_relayed = relayed;
+                    Some(dm_send::raw_quic_receipt_for_path(path))
+                }
                 Err(e) => {
                     tracing::debug!(
                         target: "x0x::direct",
@@ -14583,7 +14607,7 @@ impl Agent {
         } else {
             match preferred_raw_err {
                 Some(e) => Err(Self::map_raw_quic_dm_error(e)),
-                None => self
+                None => match self
                     .send_direct_raw_quic(
                         to,
                         &payload,
@@ -14594,9 +14618,13 @@ impl Agent {
                         bound_machine,
                     )
                     .await
-                    .map(dm_send::raw_quic_receipt_for_path)
-                    .map_err(Self::map_raw_quic_dm_error)
-                    .map(|receipt| (receipt, None)),
+                {
+                    Ok((path, relayed)) => {
+                        transport_relayed = relayed;
+                        Ok((dm_send::raw_quic_receipt_for_path(path), None))
+                    }
+                    Err(e) => Err(Self::map_raw_quic_dm_error(e)),
+                },
             }
         };
 
@@ -14659,7 +14687,11 @@ impl Agent {
         match result {
             Ok(receipt) => {
                 self.direct_messaging
-                    .record_outgoing_succeeded(*to, receipt.0.path);
+                    .record_outgoing_succeeded_with_transport(
+                        *to,
+                        receipt.0.path,
+                        transport_relayed,
+                    );
                 // X0X-0070b: every direct-DM success clears the relay engine's
                 // per-peer failure history. A peer that had crossed
                 // `needs_relay` and now recovers a direct path increments
@@ -15164,12 +15196,16 @@ impl Agent {
             .send_direct_pinned_admitted_inner(to, payload, admission, resolve_within)
             .await;
         match &result {
-            Ok(_) => self
+            Ok((_, transport_relayed)) => self
                 .direct_messaging
-                .record_outgoing_succeeded(*to, dm::DmPath::RawQuic),
+                .record_outgoing_succeeded_with_transport(
+                    *to,
+                    dm::DmPath::RawQuic,
+                    *transport_relayed,
+                ),
             Err(_) => self.direct_messaging.record_outgoing_failed(*to),
         }
-        result
+        result.map(|(receipt, _)| receipt)
     }
 
     async fn send_direct_pinned_admitted_inner(
@@ -15178,12 +15214,13 @@ impl Agent {
         payload: &[u8],
         admission: &dm::ArtifactAdmission,
         resolve_within: std::time::Duration,
-    ) -> Result<dm::DmReceipt, dm::DmError> {
+    ) -> Result<(dm::DmReceipt, bool), dm::DmError> {
         #[cfg(test)]
         if self.network.is_none() {
             return self
                 .pinned_admission_standin(to, admission, resolve_within)
-                .await;
+                .await
+                .map(|receipt| (receipt, false));
         }
         let send_start = std::time::Instant::now();
         let network = self
@@ -15245,7 +15282,11 @@ impl Agent {
             bytes = payload.len(),
             dur_ms = send_start.elapsed().as_millis() as u64,
         );
-        Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic))
+        let transport_relayed = network.is_peer_relayed(&target.ant_peer_id).await;
+        Ok((
+            dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic),
+            transport_relayed,
+        ))
     }
 
     /// A08 (amendment of 10 Dec 2026): the single gossip-inbox leg a join
@@ -16718,7 +16759,7 @@ impl Agent {
         cold_wait: Option<ColdWait>,
         upload_class: network::upload_cap::UploadClass,
         bound_machine: Option<identity::MachineId>,
-    ) -> error::NetworkResult<dm::DmPath> {
+    ) -> error::NetworkResult<(dm::DmPath, bool)> {
         let send_start = std::time::Instant::now();
         // x0x #1207 (P2): ONE absolute deadline, from the start of this raw
         // attempt, for every resolution read of an opted-in send. The
@@ -16739,7 +16780,8 @@ impl Agent {
         if self.network.is_none() && pinned_standin_is_strict(&self.identity.agent_id()) {
             return self
                 .general_raw_standin(agent_id, payload, &agent_prefix, send_start, cold)
-                .await;
+                .await
+                .map(|path| (path, false));
         }
         let network = self.network.as_ref().ok_or_else(|| {
             tracing::warn!(
@@ -16870,7 +16912,8 @@ impl Agent {
                     path = ?path,
                     "direct message sent"
                 );
-                Ok(path)
+                let transport_relayed = network.is_peer_relayed(&ant_peer_id).await;
+                Ok((path, transport_relayed))
             }
             Err(e) => {
                 tracing::warn!(
@@ -25135,7 +25178,7 @@ impl Agent {
                     digest = %digest,
                 );
 
-                tracing::info!(
+                tracing::debug!(
                     target: "x0x::direct",
                     stage = "recv",
                     sender_prefix = %network::hex_prefix(&sender.0, 4),
@@ -25144,7 +25187,7 @@ impl Agent {
                     payload_bytes,
                     verified,
                     trust_decision = ?trust_decision,
-                    "direct message received; dispatching to subscribers"
+                    "direct message received; evaluating dispatch gates"
                 );
 
                 // Register and mark the sender as connected for future reverse
@@ -36101,6 +36144,173 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn issue2455_incoming_trust_rejected_matches_actual_refusals_only() {
+        let local_owner = identity::UserKeypair::generate().expect("local owner");
+        let foreign_owner = identity::UserKeypair::generate().expect("foreign owner");
+        let trusted_peer = identity::AgentKeypair::generate().expect("trusted peer");
+        let verified_stranger = identity::AgentKeypair::generate().expect("verified stranger");
+        let ownerless_stranger = identity::AgentKeypair::generate().expect("ownerless stranger");
+        let machine_t = identity::MachineId([0xC1; 32]);
+        let machine_v = identity::MachineId([0xC2; 32]);
+        let machine_o = identity::MachineId([0xC3; 32]);
+
+        let dm = direct::DirectMessaging::new();
+        let mut generic = dm.subscribe();
+        let bindings = std::sync::Arc::new(tokio::sync::RwLock::new(
+            dm_inbox::AuthenticatedMachineBindingCache::default(),
+        ));
+        let owner_trust = owner_trust::OwnerTrust::new(
+            Some(local_owner.user_id()),
+            std::sync::Arc::clone(&bindings),
+        );
+        let discovery_cache =
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let revocations =
+            std::sync::Arc::new(tokio::sync::RwLock::new(revocation::RevocationSet::new()));
+        let dm_requests = std::sync::Arc::new(
+            dm_requests::DmRequestsStore::open_in_memory().expect("dm_requests"),
+        );
+        let foreign_cert =
+            identity::AgentCertificate::issue(&foreign_owner, &verified_stranger).expect("cert");
+        discovery_cache.write().await.insert(
+            verified_stranger.agent_id(),
+            DiscoveredAgent {
+                agent_id: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                user_id: Some(foreign_owner.user_id()),
+                addresses: Vec::new(),
+                announced_at: dm::now_unix_ms() / 1000,
+                last_seen: dm::now_unix_ms() / 1000,
+                machine_public_key: Vec::new(),
+                agent_public_key: verified_stranger.public_key().0.to_vec(),
+                nat_type: None,
+                can_receive_direct: None,
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: foreign_cert.not_after(),
+                cert_digest: None,
+                agent_certificate: Some(foreign_cert),
+                self_name: None,
+            },
+        );
+        let policy = RawDirectPolicyGate {
+            local_agent_id: identity::AgentId([0xbb; 32]),
+            owner_trust: &owner_trust,
+            discovery_cache: &discovery_cache,
+            revocation_set: &revocations,
+            dm_requests: Some(&dm_requests),
+            plumbing_validator: None,
+            evidence_busy: false,
+        };
+
+        // 1. Trusted sender -> delivered, not trust-rejected.
+        let ok_msg = b"trusted dm".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &[],
+            RawDirectDelivery {
+                sender: trusted_peer.agent_id(),
+                machine_id: machine_t,
+                digest: direct::dm_payload_digest_hex(&ok_msg),
+                data: ok_msg,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Accept),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_some());
+
+        // 2. Unknown-trust internal plumbing -> delivered, not trust-rejected.
+        let handoff = groups::eviction::EvictionHandoffV1 {
+            stable_group_id: "g-2455".to_string(),
+            target: [2; 32],
+            observed_parent_head: "h2".to_string(),
+            revocation_records: Vec::new(),
+            self_leave_commit: Some("h2".to_string()),
+            expired_certificate: None,
+            renewed_certificate: None,
+        };
+        let plumbing = groups::eviction::encode_handoff(&handoff).expect("encode handoff");
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &[],
+            RawDirectDelivery {
+                sender: ownerless_stranger.agent_id(),
+                machine_id: machine_o,
+                digest: direct::dm_payload_digest_hex(&plumbing),
+                data: plumbing,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_some());
+
+        let after_delivered = dm.diagnostics_snapshot().stats;
+        assert_eq!(after_delivered.incoming_delivered_to_subscribe, 2);
+        assert_eq!(after_delivered.incoming_envelopes_total, 2);
+        assert_eq!(after_delivered.incoming_trust_rejected, 0);
+
+        // 3. Unknown-trust ordinary DM from ownerless stranger -> actually refused & dropped.
+        let refused_msg = b"ownerless stranger dm".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &[],
+            RawDirectDelivery {
+                sender: ownerless_stranger.agent_id(),
+                machine_id: machine_o,
+                digest: direct::dm_payload_digest_hex(&refused_msg),
+                data: refused_msg,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+
+        let after_refused = dm.diagnostics_snapshot().stats;
+        assert_eq!(after_refused.incoming_delivered_to_subscribe, 2);
+        assert_eq!(after_refused.incoming_envelopes_total, 2);
+        assert_eq!(after_refused.incoming_trust_rejected, 1);
+
+        // 4. Unknown-trust ordinary DM from owner-certified stranger -> queued, not trust-rejected.
+        let queued_msg = b"certified stranger dm".to_vec();
+        dispatch_raw_direct_after_gates_with_policy(
+            &dm,
+            None,
+            &[],
+            RawDirectDelivery {
+                sender: verified_stranger.agent_id(),
+                machine_id: machine_v,
+                digest: direct::dm_payload_digest_hex(&queued_msg),
+                data: queued_msg,
+                verified: true,
+                trust_decision: Some(trust::TrustDecision::Unknown),
+                observed_origin: None,
+            },
+            Some(&policy),
+        )
+        .await;
+        assert!(generic.try_recv().is_none());
+
+        let after_queued = dm.diagnostics_snapshot().stats;
+        assert_eq!(after_queued.incoming_delivered_to_subscribe, 2);
+        assert_eq!(after_queued.incoming_queued_requests, 1);
+        assert_eq!(after_queued.incoming_trust_rejected, 1);
+    }
+
+    #[tokio::test]
     async fn issue2470_raw_quic_busy_evidence_dispatches_revocation_push_and_plumbing_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dm = direct::DirectMessaging::new();
@@ -45116,6 +45326,209 @@ mod tests {
             .expect("sub open");
         assert_eq!(msg.sender, alice.agent_id());
         assert_eq!(msg.payload, b"live-cap-machine-link");
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn issue2455_masque_relayed_raw_quic_dm_counts_as_outgoing_path_relayed() {
+        let plane = "issue2455-masque-relayed-dm-stats";
+        let fabric = network::sim::SimFabric::new(2455);
+        network::sim::register(plane, &fabric);
+
+        let sim_net = |host: u8| network::NetworkConfig {
+            bind_addr: Some(std::net::SocketAddr::from(([198, 18, 24, host], 5483))),
+            network_id: Some(plane.to_string()),
+            bootstrap_nodes: Vec::new(),
+            mdns_enabled: false,
+            port_mapping_enabled: false,
+            ..network::NetworkConfig::default()
+        };
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice_dir = dir.path().join("alice");
+        let bob_dir = dir.path().join("bob");
+        let alice = Agent::builder()
+            .with_identity_dir(&alice_dir)
+            .with_machine_key(alice_dir.join("machine.key"))
+            .with_agent_key_path(alice_dir.join("agent.key"))
+            .with_user_key_path(alice_dir.join("user.key"))
+            .with_agent_cert_path(alice_dir.join("agent.cert"))
+            .with_contact_store_path(alice_dir.join("contacts.json"))
+            .with_peer_cache_dir(alice_dir.join("peers"))
+            .with_peer_cache_disabled()
+            .with_network_config(sim_net(1))
+            .build()
+            .await
+            .expect("build alice");
+        let bob = Agent::builder()
+            .with_identity_dir(&bob_dir)
+            .with_machine_key(bob_dir.join("machine.key"))
+            .with_agent_key_path(bob_dir.join("agent.key"))
+            .with_user_key_path(bob_dir.join("user.key"))
+            .with_agent_cert_path(bob_dir.join("agent.cert"))
+            .with_contact_store_path(bob_dir.join("contacts.json"))
+            .with_peer_cache_dir(bob_dir.join("peers"))
+            .with_peer_cache_disabled()
+            .with_network_config(sim_net(2))
+            .build()
+            .await
+            .expect("build bob");
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let alice_net = alice.network().expect("alice net");
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 24, 2], 5483));
+        alice_net.connect_addr(bob_addr).await.expect("sim connect");
+
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let now_secs = Agent::unix_timestamp_secs();
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 24, 1], 5483));
+
+        alice.contact_store.write().await.add(contacts::Contact {
+            agent_id: bob.agent_id(),
+            trust_level: contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: now_secs,
+            last_seen: None,
+            identity_type: contacts::IdentityType::Anonymous,
+            machines: Vec::new(),
+            dm_capabilities: None,
+        });
+        bob.contact_store.write().await.add(contacts::Contact {
+            agent_id: alice.agent_id(),
+            trust_level: contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: now_secs,
+            last_seen: None,
+            identity_type: contacts::IdentityType::Anonymous,
+            machines: Vec::new(),
+            dm_capabilities: None,
+        });
+        alice
+            .insert_discovered_agent_for_testing(DiscoveredAgent {
+                self_name: None,
+                cert_digest: None,
+                agent_id: bob.agent_id(),
+                machine_id: bob.machine_id(),
+                user_id: None,
+                addresses: vec![bob_addr],
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: Some("Symmetric".to_string()),
+                can_receive_direct: Some(false),
+                is_relay: None,
+                is_coordinator: None,
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                cert_not_after: None,
+                agent_certificate: None,
+                agent_public_key: Vec::new(),
+            })
+            .await;
+        bob.insert_discovered_agent_for_testing(DiscoveredAgent {
+            self_name: None,
+            cert_digest: None,
+            agent_id: alice.agent_id(),
+            machine_id: alice.machine_id(),
+            user_id: None,
+            addresses: vec![alice_addr],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            machine_public_key: Vec::new(),
+            nat_type: Some("Symmetric".to_string()),
+            can_receive_direct: Some(false),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        })
+        .await;
+
+        let mut bob_sub = bob.subscribe_direct();
+        let acked_cfg = dm::DmSendConfig {
+            require_durable_app_ack: false,
+            prefer_raw_quic_if_connected: true,
+            stop_fallback_on_raw_error: true,
+            raw_quic_receive_ack_timeout: Some(std::time::Duration::from_secs(2)),
+            ..dm::DmSendConfig::default()
+        };
+        let unacked_cfg = dm::DmSendConfig {
+            raw_quic_receive_ack_timeout: None,
+            ..acked_cfg.clone()
+        };
+
+        // 1. Direct link -> outgoing_path_raw_quic increments, outgoing_path_relayed stays 0.
+        let r1 = alice
+            .send_direct_with_config(&bob.agent_id(), b"direct-acked".to_vec(), acked_cfg.clone())
+            .await
+            .expect("direct acked send");
+        assert_eq!(r1.path, dm::DmPath::RawQuicAcked);
+        let r2 = alice
+            .send_direct_with_config(
+                &bob.agent_id(),
+                b"direct-unacked".to_vec(),
+                unacked_cfg.clone(),
+            )
+            .await
+            .expect("direct unacked send");
+        assert_eq!(r2.path, dm::DmPath::RawQuic);
+
+        let snap_direct = alice.direct_messaging().diagnostics_snapshot();
+        assert_eq!(snap_direct.stats.outgoing_path_raw_quic, 2);
+        assert_eq!(snap_direct.stats.outgoing_path_relayed, 0);
+        let bob_hex = hex::encode(bob.agent_id().as_bytes());
+        assert_eq!(snap_direct.per_peer[&bob_hex].preferred_path, "raw_quic");
+
+        // 2. Switch link to MASQUE relay -> outgoing_path_relayed increments, raw_quic does not.
+        assert!(fabric.set_link_traversal_method(
+            alice_peer,
+            bob_peer,
+            ant_quic::TraversalMethod::Relay,
+        ));
+        let r3 = alice
+            .send_direct_with_config(&bob.agent_id(), b"relayed-acked".to_vec(), acked_cfg)
+            .await
+            .expect("relayed acked send");
+        assert_eq!(r3.path, dm::DmPath::RawQuicAcked);
+        let r4 = alice
+            .send_direct_with_config(&bob.agent_id(), b"relayed-unacked".to_vec(), unacked_cfg)
+            .await
+            .expect("relayed unacked send");
+        assert_eq!(r4.path, dm::DmPath::RawQuic);
+
+        let snap_relayed = alice.direct_messaging().diagnostics_snapshot();
+        assert_eq!(snap_relayed.stats.outgoing_path_raw_quic, 2);
+        assert_eq!(snap_relayed.stats.outgoing_path_relayed, 2);
+        assert_eq!(snap_relayed.per_peer[&bob_hex].preferred_path, "relayed");
+
+        for expected in [
+            b"direct-acked".as_slice(),
+            b"direct-unacked".as_slice(),
+            b"relayed-acked".as_slice(),
+            b"relayed-unacked".as_slice(),
+        ] {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), bob_sub.recv())
+                .await
+                .expect("bob receives DM")
+                .expect("sub open");
+            assert_eq!(msg.sender, alice.agent_id());
+            assert_eq!(msg.payload.as_slice(), expected);
+        }
+        assert_eq!(
+            bob.direct_messaging()
+                .diagnostics_snapshot()
+                .stats
+                .incoming_trust_rejected,
+            0
+        );
 
         alice.shutdown().await;
         bob.shutdown().await;
