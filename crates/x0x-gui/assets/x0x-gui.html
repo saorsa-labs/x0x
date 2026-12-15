@@ -2726,7 +2726,7 @@ function upgradeApplyControls(){
   const wait=applying?`<div id="upg-apply-wait" style="flex:1 0 100%;font-size:12px;color:var(--tx2)">${esc(UPGRADE_APPLY_WAIT_TEXT)}</div>`:'';
   return `<div style="display:flex;gap:var(--sp2);align-items:center">
         <button class="pri" id="upg-apply-btn"${applying?' disabled':''} onclick="applyUpgrade()">${applying?'Applying…':'Apply update'}</button>
-        <span style="font-size:11px;color:var(--tx2)">or <code style="color:var(--cy)">curl -sfL https://x0x.md | sh</code></span>
+        <span style="font-size:11px;color:var(--tx2)">or <code style="color:var(--cy)">curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh</code></span>
       </div>${wait}`;
 }
 

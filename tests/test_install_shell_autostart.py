@@ -1143,5 +1143,224 @@ exit 0
             self.assertFalse((install_bin / "x0xd").exists())
 
 
+class InstallShellPinnedReleaseTests(unittest.TestCase):
+    """#2427: release-attached install.sh pins its own tag and drops x0x.md / main raw URLs."""
+
+    def _build_fake_release(
+        self, tmp: Path, *, manifest_version: str
+    ) -> tuple[Path, Path, Path, Path]:
+        fake_bin = tmp / "fake-bin"
+        archive_dir = tmp / "archive" / f"x0x-{PLATFORM}"
+        home = tmp / "home"
+        files_dir = tmp / "files"
+        archive = tmp / f"x0x-{PLATFORM}.tar.gz"
+        urls_log = tmp / "urls.log"
+
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        archive_dir.mkdir(parents=True, exist_ok=True)
+        home.mkdir(parents=True, exist_ok=True)
+        files_dir.mkdir(parents=True, exist_ok=True)
+
+        fake_uname(fake_bin)
+        write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+        fake_x0x(archive_dir / "x0x")
+        write_executable(archive_dir / "x0xd", "#!/usr/bin/env sh\nexit 0\n")
+
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(archive_dir / "x0xd", arcname=f"x0x-{PLATFORM}/x0xd")
+            tar.add(archive_dir / "x0x", arcname=f"x0x-{PLATFORM}/x0x")
+
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        manifest = json.dumps(
+            {
+                "schema_version": 1,
+                "version": manifest_version,
+                "channel": "stable",
+                "timestamp": 0,
+                "assets": [
+                    {
+                        "target": TARGET_TRIPLE,
+                        "archive_url": f"http://fixtures/{archive.name}",
+                        "archive_sha256": digest,
+                        "signature_url": f"http://fixtures/{archive.name}.sig",
+                    }
+                ],
+                "skill_url": "",
+                "skill_sha256": "0" * 64,
+            },
+            indent=2,
+        ).encode()
+        (files_dir / archive.name).write_bytes(archive.read_bytes())
+        (files_dir / f"{archive.name}.sha256").write_bytes(
+            f"{digest}  {archive.name}\n".encode()
+        )
+        (files_dir / "release-manifest.json").write_bytes(manifest)
+        (files_dir / "release-manifest.json.sig").write_bytes(b"inert")
+
+        write_executable(
+            fake_bin / "curl",
+            f"""#!/usr/bin/env sh
+OUT=""
+URL=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -o) shift; OUT="$1" ;;
+        http*) URL="$1" ;;
+    esac
+    shift
+done
+printf '%s\\n' "$URL" >> "{urls_log}"
+case "$URL" in
+    *api.github.com*)
+        echo "unexpected releases/latest API call: $URL" >&2
+        exit 99
+        ;;
+esac
+if [ -n "$OUT" ]; then
+    case "$URL" in
+        *release-manifest.json.sig) cat "{files_dir / 'release-manifest.json.sig'}" > "$OUT"; exit 0 ;;
+        *release-manifest.json) cat "{files_dir / 'release-manifest.json'}" > "$OUT"; exit 0 ;;
+        *.sha256) cat "{files_dir / (archive.name + '.sha256')}" > "$OUT"; exit 0 ;;
+        *) cat "{archive}" > "$OUT"; exit 0 ;;
+    esac
+fi
+exit 1
+""",
+        )
+        return fake_bin, home, urls_log, archive
+
+    def test_source_install_sh_has_no_legacy_urls_and_single_placeholder(self) -> None:
+        text = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertNotIn("x0x.md", text)
+        self.assertNotIn(
+            "raw.githubusercontent.com/saorsa-labs/x0x/main/scripts/install.sh", text
+        )
+        self.assertEqual(text.count("@X0X_INSTALL_TAG@"), 1)
+
+    def test_stamped_installer_uses_pinned_tag_without_latest_api(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, urls_log, _archive = self._build_fake_release(
+                tmp, manifest_version="0.64.0"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0", 1
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_DATA_HOME": str(tmp / "data"),
+                    "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                    "TMPDIR": str(tmp),
+                    "XOX_CALLS": str(tmp / "x0x-calls.log"),
+                }
+            )
+            result = subprocess.run(
+                ["sh", str(stamped), "--no-start"],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("Using release-pinned tag v0.64.0", output)
+            self.assertIn("Manifest version 0.64.0 (stable) matches v0.64.0", output)
+            urls = urls_log.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(urls)
+            for url in urls:
+                self.assertTrue(
+                    url.startswith(
+                        "https://github.com/saorsa-labs/x0x/releases/download/v0.64.0/"
+                    ),
+                    f"expected pinned v0.64.0 download URL, got {url}",
+                )
+
+    def test_stamped_installer_rejects_mismatched_manifest_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_bin, home, _urls_log, _archive = self._build_fake_release(
+                tmp, manifest_version="0.65.0"
+            )
+            stamped = tmp / "install.sh"
+            stamped.write_text(
+                INSTALL_SH.read_text(encoding="utf-8").replace(
+                    "@X0X_INSTALL_TAG@", "v0.64.0", 1
+                ),
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.update(
+                {
+                    "HOME": str(home),
+                    "XDG_DATA_HOME": str(tmp / "data"),
+                    "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                    "TMPDIR": str(tmp),
+                }
+            )
+            result = subprocess.run(
+                ["sh", str(stamped), "--no-start"],
+                cwd=ROOT,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("does not match the resolved release tag v0.64.0", output)
+            self.assertFalse((home / ".local" / "bin" / "x0x").exists())
+
+    def test_stamped_installer_rejects_invalid_pinned_tag_before_download(self) -> None:
+        for bad_tag in ("v0.64.0-rc.1", "main"):
+            with self.subTest(bad_tag=bad_tag), tempfile.TemporaryDirectory() as tmpdir:
+                tmp = Path(tmpdir)
+                fake_bin = tmp / "fake-bin"
+                home = tmp / "home"
+                fetched = tmp / "fetched.log"
+                fake_bin.mkdir()
+                home.mkdir()
+                fake_uname(fake_bin)
+                write_executable(fake_bin / "sleep", "#!/usr/bin/env sh\nexit 0\n")
+                write_executable(
+                    fake_bin / "curl",
+                    f"#!/usr/bin/env sh\nprintf '%s\\n' \"$*\" >> \"{fetched}\"\nexit 1\n",
+                )
+                stamped = tmp / "install.sh"
+                stamped.write_text(
+                    INSTALL_SH.read_text(encoding="utf-8").replace(
+                        "@X0X_INSTALL_TAG@", bad_tag, 1
+                    ),
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "HOME": str(home),
+                        "XDG_DATA_HOME": str(tmp / "data"),
+                        "PATH": f"{fake_bin}{os.pathsep}{installer_tools(tmp)}",
+                        "TMPDIR": str(tmp),
+                    }
+                )
+                result = subprocess.run(
+                    ["sh", str(stamped), "--no-start"],
+                    cwd=ROOT,
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    timeout=20,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(f"invalid pinned release tag '{bad_tag}'", output)
+                self.assertFalse(fetched.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

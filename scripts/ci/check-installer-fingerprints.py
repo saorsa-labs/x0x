@@ -32,7 +32,7 @@ INSTALLERS = [
     "docs/GPG_SIGNING.md",
 ]
 # Files that must carry the pin: every installer that downloads a release
-# (install.sh is the `curl x0x.md | sh` path, #955; install.ps1 is Windows, #937;
+# (install.sh is the GitHub Releases `install.sh` path, #2427; install.ps1 is Windows, #937;
 # .deployment/install.sh fetches the signed x0x-launcher asset, #2012) and the
 # doc that prints it.
 REQUIRED = {

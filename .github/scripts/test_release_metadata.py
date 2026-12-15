@@ -778,6 +778,72 @@ class ReleaseEnvironmentAndLockTests(unittest.TestCase):
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn('Cargo.lock is not committed', missing.stdout)
 
+    def test_prepare_release_pinned_install_sh_stamps_tag_and_checksum(self):
+        import hashlib
+
+        spec = importlib.util.spec_from_file_location('validator_install', ROOT / VALIDATOR)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+        block = validator.extract_step_run_block(
+            str(ROOT / WORKFLOW), 'Prepare release-pinned install.sh')
+        source_install = (ROOT / 'scripts/install.sh').read_text(encoding='utf-8')
+        self.assertEqual(source_install.count('@X0X_INSTALL_TAG@'), 1)
+
+        with tempfile.TemporaryDirectory() as temp:
+            case = Path(temp)
+            (case / 'scripts').mkdir()
+            (case / 'scripts/install.sh').write_text(source_install, encoding='utf-8')
+
+            env = dict(os.environ, RELEASE_TAG='v0.64.0')
+            if not shutil.which('sha256sum'):
+                shim_dir = case / 'bin'
+                shim_dir.mkdir()
+                shim = shim_dir / 'sha256sum'
+                shim.write_text(
+                    '#!/usr/bin/env python3\n'
+                    'import hashlib, sys\n'
+                    'from pathlib import Path\n'
+                    'if sys.argv[1:] and sys.argv[1] == "-c":\n'
+                    '    for line in Path(sys.argv[2]).read_text().splitlines():\n'
+                    '        expected, name = line.split(None, 1)\n'
+                    '        name = name.lstrip("*")\n'
+                    '        actual = hashlib.sha256(Path(name).read_bytes()).hexdigest()\n'
+                    '        assert actual == expected, f"{name}: {actual} != {expected}"\n'
+                    'else:\n'
+                    '    for p in sys.argv[1:]:\n'
+                    '        print(f"{hashlib.sha256(Path(p).read_bytes()).hexdigest()}  {p}")\n',
+                    encoding='utf-8',
+                )
+                shim.chmod(0o755)
+                env['PATH'] = f"{shim_dir}{os.pathsep}{env.get('PATH', '')}"
+
+            res = subprocess.run(['bash', '-c', block], cwd=case, capture_output=True,
+                                 text=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            stamped = case / 'release-files/install.sh'
+            checksum = case / 'release-files/install.sh.sha256'
+            self.assertTrue(stamped.is_file())
+            self.assertTrue(checksum.is_file())
+            self.assertTrue(os.access(stamped, os.X_OK))
+            stamped_text = stamped.read_text(encoding='utf-8')
+            self.assertNotIn('@X0X_INSTALL_TAG@', stamped_text)
+            self.assertIn('PINNED_TAG="v0.64.0"', stamped_text)
+            expected_digest = hashlib.sha256(stamped.read_bytes()).hexdigest()
+            self.assertEqual(checksum.read_text(encoding='utf-8').strip(),
+                             f'{expected_digest}  install.sh')
+
+            bad_tag = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True,
+                env=dict(env, RELEASE_TAG='v0.64.0-rc.1'))
+            self.assertNotEqual(bad_tag.returncode, 0)
+
+            (case / 'scripts/install.sh').write_text('#!/usr/bin/env sh\necho hi\n',
+                                                    encoding='utf-8')
+            missing_placeholder = subprocess.run(
+                ['bash', '-c', block], cwd=case, capture_output=True, text=True, env=env)
+            self.assertNotEqual(missing_placeholder.returncode, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

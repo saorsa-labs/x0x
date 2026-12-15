@@ -2,8 +2,9 @@
 # x0x installer — installs the x0x agent network.
 #
 # Usage:
-#   curl -sfL https://x0x.md | sh                    # install + start
-#   curl -sfL https://x0x.md | sh -s -- --autostart   # install + start + autostart on boot
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh                    # install + start
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh -s -- --autostart   # install + start + autostart on boot
+#   curl -sfL https://github.com/saorsa-labs/x0x/releases/download/vX.Y.Z/install.sh | sh                   # pinned release tag
 #   bash install.sh --name alice                      # named instance
 #   sh install.sh --verify-only                       # download + verify, install nothing
 #   sh install.sh --no-start                          # install; do not start the daemon
@@ -35,6 +36,8 @@
 set -e
 
 REPO="saorsa-labs/x0x"
+# Stamped to vX.Y.Z by .github/workflows/release.yml; unstamped checkouts resolve latest.
+PINNED_TAG="@X0X_INSTALL_TAG@"
 BIN="$HOME/.local/bin"
 NAME=""
 NAME_SET=false
@@ -54,8 +57,9 @@ usage() {
     cat <<'USAGE'
 Usage: install.sh [OPTIONS]
 
-Downloads the latest x0x release, verifies it, installs x0xd and x0x to
-~/.local/bin, and starts the daemon.
+Downloads the x0x release (its pinned tag when fetched from a release, or the
+latest release), verifies it, installs x0xd and x0x to ~/.local/bin, and
+starts the daemon.
 
 Options:
   --name NAME     Install and start a named instance (1-64 letters, digits
@@ -253,25 +257,39 @@ verify_macos_codesign() {
     fi
 }
 
-# Resolve the latest release tag first, through the same API the updater
-# uses, and download every file from that tag. This keeps the tag and the
-# assets from disagreeing when a release is published mid-install, and the
-# manifest's version and channel must match the tag below, so a manifest
-# from one release cannot be served for another. The tag comes from an
+# Resolve the release tag first (stamped into release-attached copies, or
+# resolved through the same API the updater uses for unstamped checkouts), and
+# download every file from that tag. This keeps the tag and the assets from
+# disagreeing when a release is published mid-install, and the manifest's
+# version and channel must match the tag below, so a manifest from one release
+# cannot be served for another. The tag for unstamped runs comes from an
 # unauthenticated API, so this is not downgrade protection: the updater's
 # newer-version and manifest-age checks (src/upgrade/monitor.rs) are what
 # refuse an older release, and this installer does not replicate them.
-echo "Resolving the latest release..."
-fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
-TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
-    if (match($0, /"tag_name": *"[^"]*"/)) {
-        tag = substr($0, RSTART, RLENGTH)
-        sub(/"tag_name": *"/, "", tag)
-        sub(/"$/, "", tag)
-        print tag
-        exit
-    }
-}')
+TAG=""
+case "$PINNED_TAG" in
+    @*@|"")
+        echo "Resolving the latest release..."
+        fetch "https://api.github.com/repos/$REPO/releases/latest" "$TMP/latest.json"
+        TAG=$(tr -d '\n\r' < "$TMP/latest.json" | awk '{
+            if (match($0, /"tag_name": *"[^"]*"/)) {
+                tag = substr($0, RSTART, RLENGTH)
+                sub(/"tag_name": *"/, "", tag)
+                sub(/"$/, "", tag)
+                print tag
+                exit
+            }
+        }')
+        ;;
+    *)
+        if printf '%s' "$PINNED_TAG" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+            TAG="$PINNED_TAG"
+            echo "Using release-pinned tag $TAG..."
+        else
+            verify_failed "invalid pinned release tag '$PINNED_TAG'"
+        fi
+        ;;
+esac
 case "$TAG" in
     v?*) ;;
     *) verify_failed "could not resolve the latest release tag" ;;

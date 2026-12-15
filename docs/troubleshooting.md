@@ -30,7 +30,7 @@ Fix:
 
 ```bash
 # If x0xd is missing, reinstall
-curl -sfL https://x0x.md | sh
+curl -sfL https://github.com/saorsa-labs/x0x/releases/latest/download/install.sh | sh
 ```
 
 ```bash
