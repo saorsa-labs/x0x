@@ -2029,6 +2029,23 @@ Query params:
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
 
+#### Release queued DMs on trust
+
+When a sender is set to `Trusted` through `POST /contacts/trust`,
+`POST /contacts`, `PATCH /contacts/:agent_id`, or `POST /agent/card/import`,
+and the caller holds the **durable owner token**, that sender's queued direct
+messages are released through the same path as
+`POST /direct/requests/:id/accept`: revocation check, durable history commit,
+and delivery to `/direct/events`, `/ws/direct` and webhooks. A session token
+still changes the trust level but does not release the queue. Nothing is
+released when the stored trust stays `Blocked`, for example for a revoked key,
+or for a card import whose trust change is ignored.
+
+When at least one queued message is released, the success response
+(`200`, or `201` for `POST /contacts`) carries an additive optional integer
+field `released_queued_dms` with the number released. The field is omitted
+when nothing is released.
+
 ### Who is a contact
 
 An identity announcement does not make an agent a contact. An agent that this
