@@ -462,11 +462,12 @@ impl RawQuicTransport<'_> {
         agent: &Agent,
         agent_id: &identity::AgentId,
         cold: ColdResolution,
+        selection_skew_recorded: &mut bool,
     ) -> Option<identity::MachineId> {
         // Scripted too: the production redial over the script's connection
         // state (r7c).
         agent
-            .redial_direct_machine_from_discovery(agent_id, self, cold)
+            .redial_direct_machine_from_discovery(agent_id, self, cold, selection_skew_recorded)
             .await
     }
 }
@@ -11241,7 +11242,20 @@ impl Agent {
         agent_id: &identity::AgentId,
         cold: ColdResolution,
     ) -> error::Result<connectivity::ConnectOutcome> {
-        let outcome = self.connect_to_agent_inner(agent_id, cold).await?;
+        let mut selection_skew_recorded = false;
+        self.connect_to_agent_with_skew(agent_id, cold, &mut selection_skew_recorded)
+            .await
+    }
+
+    async fn connect_to_agent_with_skew(
+        &self,
+        agent_id: &identity::AgentId,
+        cold: ColdResolution,
+        selection_skew_recorded: &mut bool,
+    ) -> error::Result<connectivity::ConnectOutcome> {
+        let outcome = self
+            .connect_to_agent_inner(agent_id, cold, selection_skew_recorded)
+            .await?;
         if outcome.is_live_path() {
             self.maybe_warm_reverse_ack_topics(agent_id).await;
         }
@@ -11375,6 +11389,7 @@ impl Agent {
         &self,
         agent_id: &identity::AgentId,
         cold: ColdResolution,
+        selection_skew_recorded: &mut bool,
     ) -> error::Result<connectivity::ConnectOutcome> {
         // x0x #1207: an opted-in send never takes a blocking evidence check.
         let nonblocking_evidence = cold.opted_in();
@@ -11770,10 +11785,11 @@ impl Agent {
         // 3. If we know the peer's machine ID, prefer a peer-authenticated dial
         //    with explicit address hints first. This is more reliable for agent
         //    cards and other out-of-band discoveries than a raw address dial.
-        let mut selection_skew_recorded = false;
         let step3_timeout = connect_stage_budget(remaining(), dial_timeout);
         if let (true, Some(step3_timeout)) = (agent.machine_id.0 != [0u8; 32], step3_timeout) {
-            if info.needs_coordination() || !info.should_attempt_direct() {
+            if !*selection_skew_recorded
+                && (info.needs_coordination() || !info.should_attempt_direct())
+            {
                 record_coordinator_selection_skew(
                     &self.machine_discovery_cache,
                     &self.selection_skew,
@@ -11781,7 +11797,7 @@ impl Agent {
                     coord_resolved_any,
                 )
                 .await;
-                selection_skew_recorded = true;
+                *selection_skew_recorded = true;
             }
             let peer_id_hint = ant_quic::PeerId(agent.machine_id.0);
             self.seed_transport_peer_hints_for_target(network, &agent)
@@ -11963,7 +11979,7 @@ impl Agent {
             // about to rely on — the consumption-side selection skew. A
             // target that needs coordination but names no live coordinator
             // counts as none_available.
-            if !selection_skew_recorded {
+            if !*selection_skew_recorded {
                 record_coordinator_selection_skew(
                     &self.machine_discovery_cache,
                     &self.selection_skew,
@@ -11971,6 +11987,7 @@ impl Agent {
                     coord_resolved_any,
                 )
                 .await;
+                *selection_skew_recorded = true;
             }
 
             // Use the machine_id from discovery cache as the peer_id hint.
@@ -14414,7 +14431,7 @@ impl Agent {
         // A strict send never seeds the relay: a relayed envelope is resealed
         // by a third party and cannot carry the machine-bound v2 receipt the
         // caller demanded.
-        let mut relay_seed: Option<(Vec<u8>, Vec<u8>)> =
+        let relay_seed: Option<(Vec<u8>, Vec<u8>)> =
             if self.peer_relay.policy().enabled && !config.require_durable_app_ack {
                 cap.as_ref()
                     .filter(|c| !c.kem_public_key.is_empty())
@@ -14501,28 +14518,6 @@ impl Agent {
                 )),
             }
         } else if gossip_ok {
-            if !config.require_gossip
-                && !config.require_durable_app_ack
-                && self.peer_relay.needs_relay(to)
-            {
-                if let Some((saved_payload, kem_pub)) = relay_seed.take() {
-                    match self.try_relay_fallback(to, saved_payload, &kem_pub).await {
-                        Ok(relay_receipt) => {
-                            self.direct_messaging
-                                .record_outgoing_succeeded(*to, relay_receipt.path);
-                            return Ok((relay_receipt, None));
-                        }
-                        Err(relay_err) => {
-                            tracing::debug!(
-                                target: "x0x::relay",
-                                recipient = %hex::encode(to.as_bytes()),
-                                relay_err = %relay_err,
-                                "pre-gossip relay attempt failed; falling back to gossip_inbox"
-                            );
-                        }
-                    }
-                }
-            }
             match self.gossip_runtime.as_ref() {
                 Some(runtime) => {
                     let signing =
@@ -14973,8 +14968,12 @@ impl Agent {
         agent_id: &identity::AgentId,
         transport: &RawQuicTransport<'_>,
         cold: ColdResolution,
+        selection_skew_recorded: &mut bool,
     ) -> Option<identity::MachineId> {
-        if let Err(error) = self.connect_to_agent_with(agent_id, cold).await {
+        if let Err(error) = self
+            .connect_to_agent_with_skew(agent_id, cold, selection_skew_recorded)
+            .await
+        {
             tracing::debug!(
                 target: "x0x::direct",
                 stage = "send",
@@ -16145,6 +16144,7 @@ impl Agent {
         // x0x #1207: whether the machine came from a cold-recipient binding
         // (re-validated against the final machine after repair).
         let mut awaited = false;
+        let mut selection_skew_recorded = false;
         let (mut machine_id, mut resolution) = match (cached_machine_id, registry_machine_id) {
             (Some(id), _) if transport.is_connected(&ant_quic::PeerId(id.0)).await => {
                 (id, "cached_connected")
@@ -16231,7 +16231,11 @@ impl Agent {
                     ColdResolution::Until(deadline) => {
                         let _ = tokio::time::timeout_at(
                             deadline,
-                            self.connect_to_agent_with(agent_id, cold),
+                            self.connect_to_agent_with_skew(
+                                agent_id,
+                                cold,
+                                &mut selection_skew_recorded,
+                            ),
                         )
                         .await;
                         match self
@@ -16309,11 +16313,18 @@ impl Agent {
         // discovery machine. Its repair shares the resolution deadline.
         if !connected && resolution != "post_connect" {
             if let Some(network) = transport.network() {
-                let discovered = {
-                    let cache = self.identity_discovery_cache.read().await;
-                    cache.get(agent_id).cloned()
-                };
-                if let Some(entry) = discovered {
+                let already_recorded = selection_skew_recorded;
+                let seed_recorded = Self::cold_bounded(cold, agent_id, "repair_seed", async {
+                    let discovered = {
+                        let cache = self.identity_discovery_cache.read().await;
+                        cache.get(agent_id).cloned()
+                    };
+                    let Some(entry) = discovered else {
+                        return false;
+                    };
+                    if awaited && entry.machine_id != machine_id {
+                        return false;
+                    }
                     let info = connectivity::ReachabilityInfo::from_discovered(&entry);
                     if info.needs_coordination() || info.is_symmetric_nat() {
                         let coord_resolved_any = self
@@ -16323,18 +16334,26 @@ impl Agent {
                                 agent_prefix,
                             )
                             .await;
-                        record_coordinator_selection_skew(
-                            &self.machine_discovery_cache,
-                            &self.selection_skew,
-                            &entry.reachable_via,
-                            coord_resolved_any,
-                        )
-                        .await;
+                        let mut recorded = false;
+                        if !already_recorded {
+                            record_coordinator_selection_skew(
+                                &self.machine_discovery_cache,
+                                &self.selection_skew,
+                                &entry.reachable_via,
+                                coord_resolved_any,
+                            )
+                            .await;
+                            recorded = true;
+                        }
                         let _ = self
                             .seed_transport_peer_hints_for_target(network, &entry)
                             .await;
+                        return recorded;
                     }
-                }
+                    false
+                })
+                .await?;
+                selection_skew_recorded |= seed_recorded;
             }
             const REPAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
             // x0x #1207 (Codex r5): the repair of a cold binding is newly
@@ -16371,7 +16390,10 @@ impl Agent {
             // known machine, use the discovery card's current addresses in
             // the same logical send instead of returning AgentNotConnected.
             if !connected && !awaited {
-                if let Some(redialed_machine_id) = transport.redial(self, agent_id, cold).await {
+                if let Some(redialed_machine_id) = transport
+                    .redial(self, agent_id, cold, &mut selection_skew_recorded)
+                    .await
+                {
                     machine_id = redialed_machine_id;
                     ant_peer_id = ant_quic::PeerId(machine_id.0);
                     machine_prefix = network::hex_prefix(&machine_id.0, 4);
@@ -44687,7 +44709,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn issue2455_send_direct_all_stages_prefers_relay_before_gossip_inbox_when_gossip_enabled_and_needs_relay(
+    async fn issue2455_send_direct_all_stages_uses_gossip_inbox_when_needs_relay_armed_and_delivers_attributed_payload(
     ) {
         let dir = tempfile::tempdir().expect("tmpdir");
         let charlie = Agent::builder()
@@ -44762,6 +44784,52 @@ mod tests {
             .await
             .expect("build alice");
 
+        alice
+            .network()
+            .expect("alice net")
+            .suppress_admin_reconnect_for_testing(bob.machine_id().0)
+            .expect("suppress alice->bob direct link");
+        bob.network()
+            .expect("bob net")
+            .suppress_admin_reconnect_for_testing(alice.machine_id().0)
+            .expect("suppress bob->alice direct link");
+
+        let alice_kem = std::sync::Arc::new(
+            groups::kem_envelope::AgentKemKeypair::generate().expect("alice kem"),
+        );
+        let charlie_kem = std::sync::Arc::new(
+            groups::kem_envelope::AgentKemKeypair::generate().expect("charlie kem"),
+        );
+        let bob_kem = std::sync::Arc::new(
+            groups::kem_envelope::AgentKemKeypair::generate().expect("bob kem"),
+        );
+
+        alice.set_contact_trusted_for_testing(bob.agent_id()).await;
+        alice.contact_store().write().await.add_machine(
+            &bob.agent_id(),
+            contacts::MachineRecord::new(bob.machine_id(), None),
+        );
+        bob.set_contact_trusted_for_testing(alice.agent_id()).await;
+        bob.contact_store().write().await.add_machine(
+            &alice.agent_id(),
+            contacts::MachineRecord::new(alice.machine_id(), None),
+        );
+
+        alice
+            .start_dm_inbox(alice_kem, dm_inbox::DmInboxConfig::default())
+            .await
+            .expect("alice dm inbox");
+        charlie
+            .start_dm_inbox(charlie_kem, dm_inbox::DmInboxConfig::default())
+            .await
+            .expect("charlie dm inbox");
+        bob.start_dm_inbox(
+            std::sync::Arc::clone(&bob_kem),
+            dm_inbox::DmInboxConfig::default(),
+        )
+        .await
+        .expect("bob dm inbox");
+
         bob.join_network().await.expect("bob join");
         charlie.join_network().await.expect("charlie join");
         alice.join_network().await.expect("alice join");
@@ -44822,59 +44890,85 @@ mod tests {
             .connect_addr(bob_addr)
             .await
             .expect("charlie->bob");
+        let bob_net = bob.network().expect("bob net");
 
-        let bob_kem = groups::kem_envelope::AgentKemKeypair::generate().expect("bob kem");
-        // Key point: gossip_inbox is TRUE (as in every production node), so
-        // pre-fix `send_direct_all_stages` would fall straight into `gossip_inbox`
-        // instead of using the peer relay even after N failed traversals.
+        assert!(
+            !alice_net
+                .is_connected(&ant_quic::PeerId(bob.machine_id().0))
+                .await,
+            "alice and bob must not share a direct QUIC link"
+        );
+
+        let alice_peer = ant_quic::PeerId(alice.machine_id().0);
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let charlie_peer = ant_quic::PeerId(charlie.machine_id().0);
+        let mesh_deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        while tokio::time::Instant::now() < mesh_deadline {
+            let charlie_peers = charlie_net.gossip_plane_peers().await;
+            let alice_peers = alice_net.gossip_plane_peers().await;
+            let bob_peers = bob_net.gossip_plane_peers().await;
+            if charlie_peers.contains(&alice_peer)
+                && charlie_peers.contains(&bob_peer)
+                && alice_peers.contains(&charlie_peer)
+                && bob_peers.contains(&charlie_peer)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        for agent in [&alice, &charlie, &bob] {
+            agent
+                .gossip_runtime
+                .as_ref()
+                .expect("gossip runtime")
+                .pubsub()
+                .refresh_topic_peers()
+                .await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
         alice.insert_capability_for_testing(
             bob.agent_id(),
             bob.machine_id(),
-            dm::DmCapabilities::v2_durable_gossip_ready(bob_kem.public_bytes),
+            dm::DmCapabilities::v2_durable_gossip_ready(bob_kem.public_bytes.clone()),
         );
         for _ in 0..alice.peer_relay().policy().fail_threshold {
             alice.peer_relay().record_direct_failure(&bob.agent_id());
         }
         assert!(alice.peer_relay().needs_relay(&bob.agent_id()));
 
+        assert!(
+            !alice_net.is_connected(&bob_peer).await,
+            "alice and bob must not share a direct QUIC link before send"
+        );
         let mut bob_sub = bob.subscribe_direct();
         let cfg = dm::DmSendConfig {
-            timeout_per_attempt: std::time::Duration::from_secs(3),
-            max_retries: 0,
+            timeout_per_attempt: std::time::Duration::from_secs(5),
+            max_retries: 1,
             ..dm::DmSendConfig::default()
         };
-        let started = std::time::Instant::now();
         let receipt = alice
-            .send_direct_with_config(&bob.agent_id(), b"sym-nat-relay-first".to_vec(), cfg)
+            .send_direct_with_config(&bob.agent_id(), b"sym-nat-gossip-first".to_vec(), cfg)
             .await
-            .expect("relay path must deliver before gossip_inbox");
-        let elapsed = started.elapsed();
-        assert_eq!(
-            receipt.path,
-            dm::DmPath::Relayed {
-                via: charlie.agent_id()
-            },
-            "DM path must prefer relay before gossip_inbox when needs_relay is armed"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "relay-preferred send must not burn gossip timeout first (elapsed {elapsed:?})"
-        );
-        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), bob_sub.recv())
+            .expect("gossip_inbox must deliver before peer relay");
+        assert_eq!(receipt.path, dm::DmPath::GossipInbox);
+
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), bob_sub.recv())
             .await
-            .expect("bob receives relayed message")
+            .expect("bob receives gossip_inbox message")
             .expect("sub open");
-        assert_eq!(msg.sender, charlie.agent_id());
+        assert_eq!(msg.sender, alice.agent_id());
+        assert_eq!(msg.payload, b"sym-nat-gossip-first");
+        assert!(
+            !alice_net.is_connected(&bob_peer).await,
+            "alice and bob must still not share a direct QUIC link after send"
+        );
+
         let stats = alice.direct_messaging().diagnostics_snapshot().stats;
-        assert_eq!(stats.outgoing_path_relayed, 1);
-        assert_eq!(
-            stats.outgoing_path_gossip_inbox, 0,
-            "gossip_inbox must not be used when relay succeeds first"
-        );
-        assert_eq!(
-            stats.outgoing_send_failed, 0,
-            "pre-gossip relay must succeed without first failing gossip_inbox"
-        );
+        assert_eq!(stats.outgoing_path_gossip_inbox, 1);
+        assert_eq!(stats.outgoing_path_relayed, 0);
+        assert_eq!(alice.peer_relay().stats().snapshot().relay_sent, 0);
 
         for agent in [alice, charlie, bob] {
             agent.shutdown().await;
@@ -44990,10 +45084,103 @@ mod tests {
             .await
             .expect("bob receives raw_quic_acked")
             .expect("sub open");
+        assert_eq!(msg.sender, alice.agent_id());
         assert_eq!(msg.payload, b"live-cap-machine-link");
 
         alice.shutdown().await;
         bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue2455_raw_send_repair_to_redial_records_selection_skew_once_per_send() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let coord = build_isolated_loopback_agent(dir.path(), "coord").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let coord_addr = normalize_loopback_addr(
+            coord
+                .network()
+                .expect("coord net")
+                .bound_addr()
+                .await
+                .expect("coord bound"),
+        );
+
+        let bob_agent_id = identity::AgentId([0xb4; 32]);
+        let bob_machine_id = identity::MachineId([0xc4; 32]);
+        let now_secs = Agent::unix_timestamp_secs();
+
+        alice.machine_discovery_cache.write().await.insert(
+            coord.machine_id(),
+            DiscoveredMachine {
+                machine_id: coord.machine_id(),
+                addresses: vec![coord_addr],
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: Some("None".to_string()),
+                can_receive_direct: Some(true),
+                is_relay: Some(true),
+                is_coordinator: Some(true),
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        );
+        let mut bob_disc =
+            test_discovered_agent(bob_agent_id, bob_machine_id, Vec::new(), now_secs);
+        bob_disc.nat_type = Some("Symmetric".to_string());
+        bob_disc.can_receive_direct = Some(false);
+        bob_disc.reachable_via = vec![coord.machine_id()];
+        alice.insert_discovered_agent_for_testing(bob_disc).await;
+        alice
+            .record_authenticated_binding_for_testing(bob_agent_id, bob_machine_id, 1)
+            .await;
+
+        let initial = alice.selection_skew_snapshot();
+        assert_eq!(initial.chosen_non_bootstrap, 0);
+        assert_eq!(initial.chosen_bootstrap, 0);
+        assert_eq!(initial.none_available, 0);
+
+        let cfg = dm::DmSendConfig {
+            dial_for_raw_quic: true,
+            stop_fallback_on_raw_error: true,
+            ..dm::DmSendConfig::default()
+        };
+        let first = alice
+            .send_direct_with_config(&bob_agent_id, b"skew-check-1".to_vec(), cfg.clone())
+            .await;
+        assert!(first.is_err());
+        assert!(
+            !alice_net
+                .is_connected(&ant_quic::PeerId(bob_machine_id.0))
+                .await
+        );
+        let after_first = alice.selection_skew_snapshot();
+        assert_eq!(after_first.chosen_non_bootstrap, 1);
+        assert_eq!(after_first.chosen_bootstrap, 0);
+        assert_eq!(after_first.none_available, 0);
+
+        let second = alice
+            .send_direct_with_config(&bob_agent_id, b"skew-check-2".to_vec(), cfg)
+            .await;
+        assert!(second.is_err());
+        let after_second = alice.selection_skew_snapshot();
+        assert_eq!(after_second.chosen_non_bootstrap, 2);
+        assert_eq!(after_second.chosen_bootstrap, 0);
+        assert_eq!(after_second.none_available, 0);
+
+        let _ = alice.connect_to_agent(&bob_agent_id).await;
+        let after_connect = alice.selection_skew_snapshot();
+        assert_eq!(after_connect.chosen_non_bootstrap, 3);
+
+        for agent in [alice, coord] {
+            let _ = agent.shutdown().await;
+        }
     }
 
     #[tokio::test]
