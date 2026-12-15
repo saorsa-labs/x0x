@@ -380,7 +380,13 @@ pub const ENDPOINTS: &[EndpointDef] = &[
         cli_name: "agent card",
         description: "Generate shareable identity card",
         category: "identity",
-        request: RequestSpec::Fields(&[RequestField::query_as("display_name", false, "DISPLAY_NAME"), RequestField::query("include_groups", false), RequestField::query("include_local_addresses", false)]),
+        request: RequestSpec::Fields(&[
+            RequestField::query_as("display_name", false, "DISPLAY_NAME"),
+            RequestField::query("include_groups", false),
+            RequestField::query("include_local_addresses", false),
+            RequestField::query("include_stores", false),
+            RequestField::query("no_addresses", false),
+        ]),
     },
     EndpointDef {
         method: Method::Get,

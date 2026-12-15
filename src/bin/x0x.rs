@@ -694,7 +694,7 @@ enum Commands {
         /// writing it to a file.
         #[arg(long, conflicts_with = "card_file")]
         inline_card: bool,
-        /// Where to write the signed card link (default: ./x0x-invite-card.txt).
+        /// Where to write the signed card link (default: <data_dir>/x0x-invite-card.txt).
         #[arg(long, value_name = "PATH")]
         card_file: Option<PathBuf>,
     },
@@ -1160,6 +1160,13 @@ enum AgentSub {
         /// RFC1918/loopback addresses).
         #[arg(long)]
         include_local_addresses: bool,
+        /// Include plain (non-group) KV store topics in the card
+        /// (group-store topics are never included).
+        #[arg(long)]
+        include_stores: bool,
+        /// Omit dial addresses from the card.
+        #[arg(long, conflicts_with = "include_local_addresses")]
+        no_addresses: bool,
         /// Print the whole card, not just a summary and the link
         /// (`--json` always prints the whole response).
         #[arg(long, short)]
@@ -3569,6 +3576,8 @@ async fn run(
                 display_name,
                 include_groups,
                 include_local_addresses,
+                include_stores,
+                no_addresses,
                 verbose,
             }) => {
                 commands::identity::card(
@@ -3576,6 +3585,8 @@ async fn run(
                     display_name.as_deref(),
                     include_groups,
                     include_local_addresses,
+                    include_stores,
+                    no_addresses,
                     verbose,
                 )
                 .await
@@ -4668,9 +4679,7 @@ async fn run(
             } else if inline_card {
                 commands::onboard::CardDelivery::Inline
             } else {
-                commands::onboard::CardDelivery::File(
-                    card_file.unwrap_or_else(|| PathBuf::from("x0x-invite-card.txt")),
-                )
+                commands::onboard::CardDelivery::File(card_file)
             };
             commands::onboard::run(&client, json, card).await
         }

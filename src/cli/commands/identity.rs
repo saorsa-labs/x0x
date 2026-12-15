@@ -1,6 +1,6 @@
 //! Identity CLI commands.
 
-use crate::cli::{print_value, DaemonClient};
+use crate::cli::{print_value, DaemonClient, OutputFormat};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use four_word_networking::IdentityEncoder;
@@ -128,6 +128,8 @@ pub async fn card(
     display_name: Option<&str>,
     include_groups: bool,
     include_local_addresses: bool,
+    include_stores: bool,
+    no_addresses: bool,
     verbose: bool,
 ) -> Result<()> {
     client.ensure_running().await?;
@@ -143,14 +145,24 @@ pub async fn card(
     if include_local_addresses {
         query.push(("include_local_addresses", "true"));
     }
+    if include_stores {
+        query.push(("include_stores", "true"));
+    }
+    if no_addresses {
+        query.push(("no_addresses", "true"));
+    }
     let resp = client.get_query("/agent/card", &query).await?;
 
     if super::direct::full_output(client, verbose) {
-        if let Some(link) = resp.get("link").and_then(|v| v.as_str()) {
-            eprintln!("\nYour shareable identity card:\n");
-            eprintln!("  {link}\n");
-            eprintln!("Share this link with anyone — they can import it with:");
-            eprintln!("  x0x agent import <link>\n");
+        if !matches!(client.format(), OutputFormat::Json) {
+            if let Some(link) = resp.get("link").and_then(|v| v.as_str()) {
+                let card_val = resp.get("card").unwrap_or(&serde_json::Value::Null);
+                eprintln!("\nYour shareable identity card:\n");
+                eprintln!("  {link}\n");
+                eprintln!("{}\n", card_reveal_note(card_val));
+                eprintln!("Share this link with anyone — they can import it with:");
+                eprintln!("  x0x agent import <link>\n");
+            }
         }
         print_value(client.format(), &resp);
         return Ok(());
@@ -164,6 +176,57 @@ pub async fn card(
         None => print_value(client.format(), &resp),
     }
     Ok(())
+}
+
+/// One-line summary of what a shared `AgentCard` JSON payload reveals.
+pub(super) fn card_reveal_note(card: &serde_json::Value) -> String {
+    let mut parts = vec!["agent_id", "machine_id", "public keys"];
+    if card
+        .get("user_id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        parts.push("user_id");
+    }
+    let has_addresses = card
+        .get("addresses")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if has_addresses {
+        parts.push("dial addresses");
+    }
+    if card
+        .get("groups")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        parts.push("group invites");
+    }
+    if card
+        .get("stores")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        parts.push("store topics");
+    }
+    if has_addresses {
+        format!(
+            "Reveals: {} (pass --no-addresses to omit dial addresses).",
+            parts.join(", ")
+        )
+    } else {
+        format!("Reveals: {} (dial addresses omitted).", parts.join(", "))
+    }
+}
+
+/// One-line reveal note decoded from an `x0x://agent/...` card link.
+pub(super) fn card_link_reveal_note(link: &str) -> String {
+    if let Ok(card) = crate::groups::card::AgentCard::from_link(link) {
+        if let Ok(val) = serde_json::to_value(&card) {
+            return card_reveal_note(&val);
+        }
+    }
+    "Reveals: agent_id, machine_id, public keys, and any dial addresses on the card (pass --no-addresses with `x0x agent card` to omit dial addresses).".to_string()
 }
 
 /// The human summary of a `GET /agent/card` response and its share link.
@@ -190,10 +253,11 @@ fn card_summary(resp: &serde_json::Value) -> (String, Option<&str>) {
     }
     let link = resp.get("link").and_then(|v| v.as_str());
     if link.is_some() {
-        out.push_str(
-            "\nShare the link below. Others import it with: x0x agent import <link>\n\
+        out.push_str(&format!(
+            "\n{}\nShare the link below. Others import it with: x0x agent import <link>\n\
              Full card: x0x agent card --verbose\n",
-        );
+            card_reveal_note(card),
+        ));
     }
     (out, link)
 }
@@ -991,6 +1055,7 @@ mod tests {
              name:    x0x Fresh Test\n  \
              agent:   a0cea267\n  \
              machine: 7a9ae856\n\n\
+             Reveals: agent_id, machine_id, public keys, store topics (dial addresses omitted).\n\
              Share the link below. Others import it with: x0x agent import <link>\n\
              Full card: x0x agent card --verbose\n"
         );
@@ -1018,7 +1083,7 @@ mod tests {
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Text).unwrap();
         for verbose in [false, true] {
-            card(&client, None, false, false, verbose)
+            card(&client, None, false, false, false, false, verbose)
                 .await
                 .expect("text-mode card");
         }
@@ -1029,8 +1094,48 @@ mod tests {
         let mock_resp = serde_json::json!({"link": "x0x-card:abc", "ok": true});
         let (url, _shutdown) = start_mock_server(mock_resp).await;
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = card(&client, Some("Alice"), true, false, false).await;
+        let result = card(&client, Some("Alice"), true, false, false, false, false).await;
         assert!(result.is_ok(), "card should succeed: {:?}", result);
+    }
+
+    #[tokio::test]
+    async fn card_serializes_include_stores_and_no_addresses_query_params() {
+        let captured = std::sync::Arc::new(tokio::sync::Mutex::new(None::<String>));
+        let cap = std::sync::Arc::clone(&captured);
+        let app =
+            axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+                let cap = std::sync::Arc::clone(&cap);
+                async move {
+                    if req.uri().path() != "/health" {
+                        *cap.lock().await = Some(req.uri().to_string());
+                    }
+                    axum::http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("{\"ok\":true}"))
+                        .unwrap()
+                }
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service())
+                .with_graceful_shutdown(async {
+                    rx.await.ok();
+                })
+                .await
+                .ok();
+        });
+        let url = format!("http://{addr}");
+        let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
+        card(&client, None, false, false, true, true, false)
+            .await
+            .unwrap();
+        let uri = captured.lock().await.clone().expect("request captured");
+        assert!(uri.contains("include_stores=true"), "uri: {uri}");
+        assert!(uri.contains("no_addresses=true"), "uri: {uri}");
+        drop(tx);
     }
 
     #[tokio::test]
@@ -1127,7 +1232,16 @@ mod tests {
 
         let url = format!("http://{addr}");
         let client = DaemonClient::new(None, Some(&url), OutputFormat::Json).unwrap();
-        let result = card(&client, Some("Alice & Bob"), false, false, false).await;
+        let result = card(
+            &client,
+            Some("Alice & Bob"),
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
+        .await;
         assert!(result.is_ok(), "card should succeed: {result:?}");
 
         let uri = captured.lock().await.clone().expect("request captured");
@@ -1277,5 +1391,56 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("pass either --file <PATH>"));
+    }
+
+    #[test]
+    fn card_summary_includes_one_line_reveal_note() {
+        let with_addrs = serde_json::json!({
+            "ok": true,
+            "link": "x0x://agent/AAAA",
+            "card": {
+                "display_name": "Alice",
+                "agent_id": "a0",
+                "machine_id": "m0",
+                "addresses": ["198.51.100.1:5483"],
+                "stores": [{"name": "s", "topic": "t"}],
+                "groups": [{"name": "g", "invite_link": "x0x://invite/1"}],
+            },
+        });
+        let (summary, _) = card_summary(&with_addrs);
+        let reveal_lines: Vec<&str> = summary
+            .lines()
+            .filter(|l| l.starts_with("Reveals:"))
+            .collect();
+        assert_eq!(
+            reveal_lines.len(),
+            1,
+            "expected one Reveals line:\n{summary}"
+        );
+        let line = reveal_lines[0];
+        assert!(line.contains("dial addresses"), "{line}");
+        assert!(line.contains("--no-addresses"), "{line}");
+        assert!(line.contains("store topics"), "{line}");
+        assert!(line.contains("group invites"), "{line}");
+
+        let no_addrs = serde_json::json!({
+            "ok": true,
+            "link": "x0x://agent/AAAA",
+            "card": {
+                "display_name": "Alice",
+                "agent_id": "a0",
+                "machine_id": "m0",
+                "addresses": [],
+            },
+        });
+        let (summary_no_addr, _) = card_summary(&no_addrs);
+        let reveal_line = summary_no_addr
+            .lines()
+            .find(|l| l.starts_with("Reveals:"))
+            .expect("Reveals line when addresses omitted");
+        assert!(
+            reveal_line.contains("dial addresses omitted"),
+            "{reveal_line}"
+        );
     }
 }
