@@ -2634,6 +2634,24 @@ impl DmEnvelope {
         })
     }
 
+    /// Speculatively decode a wire `DmEnvelope` without logging or counting
+    /// unknown variants in `wire_compat`.
+    ///
+    /// Use when probing raw-QUIC or unframed payloads that may legitimately be
+    /// non-envelope traffic (e.g. group/Leaf/exec/plain frames) so ordinary
+    /// traffic never emits spurious `wire_compat` upgrade warnings.
+    pub fn from_wire_bytes_quiet(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_ENVELOPE_BYTES {
+            return Err(IdentityError::Serialization(format!(
+                "DM envelope exceeds MAX_ENVELOPE_BYTES ({} > {})",
+                bytes.len(),
+                MAX_ENVELOPE_BYTES
+            )));
+        }
+        postcard::from_bytes(bytes)
+            .map_err(|e| IdentityError::Serialization(format!("DM envelope decode: {e}")))
+    }
+
     /// Dedupe key for this envelope.
     #[must_use]
     pub fn dedupe_key(&self) -> DedupeKey {

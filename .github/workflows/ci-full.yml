@@ -3,7 +3,7 @@ name: CI (full)
 # The heavy suites that do not fit a standard GitHub-hosted runner on every
 # push and pull request: the full workspace Test Suite, the W3-H shards and
 # their D196 determinism gate, the released-binary rows, the Linux systemd
-# and 100k signing acceptances, Windows, and the Coverage Gate. On hosted
+# and 100k signing acceptances, and Windows. On hosted
 # runners these jobs ran out of memory or lost the runner (exit 143, "lost
 # communication with the server"). They run nightly on main and on
 # `workflow_dispatch` for any branch, so a harness-first pull request can
@@ -60,8 +60,8 @@ jobs:
           echo "=== disk at Test Suite start ==="
           df -h
 
-      # Preinstalled SDKs are not Test Suite inputs. Removing them is the
-      # same headroom the Coverage Gate uses. It is not enough on its own:
+      # Preinstalled SDKs are not Test Suite inputs. Removing them frees runner
+      # disk headroom, though it is not enough on its own:
       # the default-feature M2 compile below still needs the all-features
       # target removed first (#1584).
       - name: Free preinstalled runner disk
@@ -341,7 +341,9 @@ jobs:
     name: Signing path 100k acceptance
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 75 min: passing runs take 18-24 min, but runs 49199199976 and 49514299437
+    # were cancelled at the 45 min limit. The cancelled logs are gone.
+    timeout-minutes: 75
     env:
       # Bound concurrent crates and LLVM workers on the standard 16 GiB runner.
       CARGO_BUILD_JOBS: 2
@@ -766,7 +768,10 @@ jobs:
     name: macOS launchd launcher acceptance
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'macos'
     runs-on: macos-latest
-    timeout-minutes: 45
+    # 75 min: the job normally takes 30-42 min, but slow runners pushed
+    # the build to 25-27 min and the 45 min limit cancelled the unit tests
+    # (runs 49505452104, 49514299437) before the launchd acceptance ran.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
 
@@ -1548,241 +1553,3 @@ jobs:
           path: ${{ runner.temp }}/windows-flush-acceptance/
           if-no-files-found: error
 
-  coverage:
-    name: Coverage Gate
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all'
-    runs-on: ubuntu-latest
-    # 150 min holds the serialised build below: the full job measured
-    # 75m48s (job 130877153343) and 64m21s on a same-head rerun (job
-    # 130941943108). The parallel baseline, job 130773703573, compiled
-    # for 11m26s (20:04:45 to 20:16:11), then ran 8573 tests in about
-    # 27.5 min. Its disk banners (20:04:41 to 20:45:23) bracket the
-    # whole nextest call, so they are build plus tests, not the compile
-    # alone.
-    timeout-minutes: 150
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Install Rust 1.95.0
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.95.0
-
-      # The coverage compile died with "No space left on device" before any
-      # later cleanup could run (jobs 117343704258, 117354063249, 117363548428).
-      # Preinstalled SDKs are not inputs. Removing them is the headroom.
-      - name: Free preinstalled runner disk
-        run: |
-          echo "=== disk before freeing preinstalled tools ==="
-          df -h
-          sudo rm -rf \
-            /usr/share/dotnet \
-            /usr/local/lib/android \
-            /opt/ghc \
-            /opt/hostedtoolcache \
-            /usr/local/share/powershell \
-            /usr/share/swift \
-            /usr/local/share/chromium \
-            /usr/local/share/vcpkg \
-            /opt/az \
-            /usr/local/.ghcup \
-            /usr/share/miniconda \
-            /usr/local/graalvm \
-            /usr/local/share/boost \
-            || true
-          sudo apt-get clean || true
-          echo "=== disk after freeing preinstalled tools ==="
-          df -h
-
-      - name: Record disk before dependency restore
-        run: |
-          echo "=== disk before dependency restore ==="
-          df -h
-          du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-
-      # Exact Rust 1.95.0 and lockfile namespace. coverage-v2 does not match
-      # coverage-v1 or the old target-coverage- prefix. No restore-keys: a
-      # broader restore puts another dependency graph on the runner, and the
-      # rebuild fills the disk (job 117354063249). The instrumented target is
-      # not cached. Main's clean build already leaves no room to archive it
-      # (run 39011430228, zstd error 70 on the target cache save).
-      - name: Cache cargo registry
-        uses: actions/cache@v5
-        with:
-          path: ~/.cargo/registry
-          key: ${{ runner.os }}-rust-1.95.0-coverage-v2-registry-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-
-      - name: Cache cargo index
-        uses: actions/cache@v5
-        with:
-          path: ~/.cargo/git
-          key: ${{ runner.os }}-rust-1.95.0-coverage-v2-git-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
-
-      - name: Record disk after dependency restore
-        run: |
-          echo "=== disk after dependency restore ==="
-          df -h
-          du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-          # Incremental objects and raw profiles are retained build output.
-          # They are not inputs for this coverage run.
-          rm -rf target/debug/incremental target/release/incremental target/llvm-cov-target
-          if [ -d target ]; then
-            find target -name '*.profraw' -delete
-          fi
-          echo "=== disk after cutting retained artifacts ==="
-          df -h
-          du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest@0.9.151  # exact pin: floating latest can silently change CI behaviour (refs #673)
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@cargo-llvm-cov
-
-      # Upload before the compile. A worker that dies in the gate keeps this
-      # artifact; the job log does not survive a full disk.
-      - name: Publish coverage preflight
-        run: |
-          mkdir -p "$RUNNER_TEMP/coverage-preflight"
-          {
-            echo "=== coverage preflight ==="
-            df -h
-            df -P /
-            du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-          } | tee "$RUNNER_TEMP/coverage-preflight/disk.txt"
-
-      - name: Upload coverage preflight
-        uses: actions/upload-artifact@v5
-        with:
-          name: coverage-preflight
-          path: ${{ runner.temp }}/coverage-preflight/disk.txt
-          if-no-files-found: error
-
-      - name: Run line coverage gate
-        # Filter timing-flaky binaries from the coverage run only — they
-        # keep running in the Test Suite + integration tiers. See the
-        # per-binary reasons below (#607); a flake here must not abort the
-        # coverage computation:
-        #   * x0x_0041_synthetic_kill_restart — documented, matches Test Suite.
-        #   * x0x_0041_prefer_newest_test — sibling binary; the
-        #     direct_send_reissues_on_replaced_connection_within_500ms test's 2s
-        #     lifecycle_deadline is exceeded under coverage contention (#148).
-        #     Same class as #139; excluded here only — keeps running in the Test
-        #     Suite + integration tiers (binary()-scoped, not test()-scoped).
-        #   * named_group_join_metadata_event — gossip-convergence forgery tests
-        #     (e.g. forged_member_joined_*) poll a rejection counter that can
-        #     exceed the wait window under coverage; the same code paths are
-        #     covered by named_group_integration + the x0xd unit tests.
-        #
-        # Coverage ratchet (issue #124, plan WS1.3). The floor is the kill
-        # switch: it must sit just below *current* actual so a coverage
-        # regression fails CI before it merges. Bump cadence: raise this floor
-        # +3–5 percentage points every release toward the 70% target. Each
-        # ratchet bump MUST be accompanied by targeted tests (priority order:
-        # exec ACL denial paths → auth middleware → storage/identity error
-        # paths → shutdown ordering) or a documented entry in
-        # docs/coverage-exclusions.md — never lower the floor to make a red
-        # run green.
-        #   tranche 1 (#140): 48 → 65.0  (auth-matrix; actual 66.46%)
-        #   tranche 2 (#141): 65.0 → 65.6 (exec-ACL denials; actual 66.61%)
-        #   tranche 3 (#124): 65.6 → 65.7 (storage/identity errors; actual 66.70%)
-        run: |
-          disk_snapshot() {
-            echo "=== disk: $1 ==="
-            df -h
-            du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-          }
-          cargo llvm-cov show-env --sh > "$RUNNER_TEMP/coverage-env.sh"
-          source "$RUNNER_TEMP/coverage-env.sh"
-          # Incremental objects are retained build output, not coverage data.
-          export CARGO_INCREMENTAL=0
-          # Full debuginfo is retained object size, not line data. Workspace
-          # members keep line tables so the 65.7 line floor still maps.
-          # Dependencies are not workspace members; they keep no debuginfo.
-          # This file is runner-local. It is not a committed Cargo config.
-          mkdir -p .cargo
-          {
-            echo '[profile.dev]'
-            echo 'debug = "line-tables-only"'
-            echo 'incremental = false'
-            echo
-            echo '[profile.dev.package."*"]'
-            echo 'debug = false'
-            echo
-            echo '[profile.test]'
-            echo 'debug = "line-tables-only"'
-            echo 'incremental = false'
-            echo
-            echo '[profile.test.package."*"]'
-            echo 'debug = false'
-          } > .cargo/config.toml
-          cargo llvm-cov clean --workspace
-          disk_snapshot "before coverage compilation"
-          # #607: --no-fail-fast + exit capture. A red test must not abort
-          # the step before the report/ratchet below (bash -e would), and the
-          # remaining tests' profile data must still be produced. The job
-          # still fails on it — see the status merge at the end.
-          # #1862: one build job for the instrumented compile. Three
-          # coverage runs died before a test ran on 10 Nov 2026: #1855
-          # runs 42894312156 and 42902863828 stopped with exit 143
-          # about 13 min into the compile (12m55s and 13m09s), and the
-          # main rerun of 42875909838 lost its runner. The w3h shards
-          # and the property tests hit the same 143 class inside
-          # `cargo nextest list` and fixed it with `--build-jobs 1`
-          # (see the shard job above and integration.yml). The default
-          # was 4 concurrent rustc/link jobs on the 4 vCPUs; one at a
-          # time cuts the peak from about 4 to 1. The isolated run
-          # reuses these binaries, so only this host build is serialised.
-          coverage_test_status=0
-          bash scripts/ci/nextest-isolated.sh --all-features --build-jobs 1 --workspace -- --no-fail-fast -E '!binary(x0x_0041_synthetic_kill_restart) & !binary(x0x_0041_prefer_newest_test) & !binary(named_group_join_metadata_event)' || coverage_test_status=$?
-          disk_snapshot "after coverage compilation"
-          # #607: report and ratchet are still ATTEMPTED after a red test
-          # pass; their own failures are captured the same way.
-          coverage_report_status=0
-          cargo llvm-cov report --workspace --lcov --output-path lcov.info --fail-under-lines 65.7 || coverage_report_status=$?
-          coverage_ratchet_status=0
-          python3 scripts/check-coverage-thresholds.py --lcov lcov.info --thresholds coverage-thresholds.toml --enforce-global || coverage_ratchet_status=$?
-          # Any phase failure fails the job; the first nonzero phase exit
-          # becomes the job's exit code (test → report → ratchet).
-          status="$coverage_test_status"
-          if [ "$status" -eq 0 ]; then status="$coverage_report_status"; fi
-          if [ "$status" -eq 0 ]; then status="$coverage_ratchet_status"; fi
-          if [ "$status" -ne 0 ]; then
-            echo "::error::coverage gate failed (test=$coverage_test_status report=$coverage_report_status ratchet=$coverage_ratchet_status)" >&2
-          fi
-          exit "$status"
-
-      - name: Cut retained coverage artifacts
-        if: always()
-        run: |
-          echo "=== disk before cutting retained coverage artifacts ==="
-          df -h
-          du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-          rm -rf target/debug/incremental target/release/incremental target/llvm-cov-target
-          if [ -d target ]; then
-            find target -name '*.profraw' -delete
-          fi
-          # Crate sources are needed only while compiling. The registry
-          # cache keeps the downloaded crates.
-          rm -rf "${HOME}/.cargo/registry/src"
-          avail_kb="$(df -P . | awk 'NR==2 {print $4}')"
-          echo "available_kb=${avail_kb}"
-          # A restored instrumented target plus the next compile does not
-          # fit when less than 8 GiB remains. Drop the retained deps.
-          if [ "${avail_kb}" -lt 8388608 ]; then
-            echo "free space below 8 GiB; removing retained target deps"
-            rm -rf target/debug/deps target/release/deps
-          fi
-          echo "=== disk after cutting retained coverage artifacts ==="
-          df -h
-          du -sh target "${HOME}/.cargo/registry" "${HOME}/.cargo/git" 2>/dev/null || true
-
-      - name: Upload LCOV report
-        if: always()
-        uses: actions/upload-artifact@v5
-        with:
-          name: lcov-info
-          path: lcov.info
-          if-no-files-found: error

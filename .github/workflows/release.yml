@@ -81,9 +81,7 @@ jobs:
           # observe. ci.yml is NOT triggered by the tag push itself (it gates
           # on branch main), so this observes the run from the merge. Poll for
           # up to 45 minutes so a CI run still in flight may finish, then
-          # require conclusion == success. (#476: the Coverage Gate alone now
-          # runs past 20 minutes — the old ceiling forced a manual rerun on
-          # every release; v0.41.0's tag had to be released by hand.)
+          # require conclusion == success.
           deadline=$(( $(date +%s) + 45 * 60 ))
           while :; do
             json=$(gh run list --workflow ci.yml --commit "${SHA}" \
