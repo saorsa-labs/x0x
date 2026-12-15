@@ -728,6 +728,7 @@ fn directory_card_with_unknown_policy_is_refused() {
 /// counted, logged decode error, not a silent drop.
 #[test]
 fn dm_envelope_with_unknown_body_or_outcome_is_counted() {
+    let _guard = crate::wire_compat::unknown_variant_test_guard();
     let envelope = crate::dm::DmEnvelope {
         protocol_version: 1,
         request_id: [1; 16],

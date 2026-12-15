@@ -747,12 +747,13 @@ async fn relay_round_trip_alice_to_bob_via_charlie() {
 // and the wire-layer spoofing backstop.
 // ---------------------------------------------------------------------------
 
-/// Minimal opaque inner envelope. The relay never inspects `inner`, and the
-/// recipient's raw direct path treats it as an opaque payload, so a
-/// placeholder body is sufficient for these tests.
+/// Minimal opaque inner envelope addressed to `recipient_agent_id`.
+/// The raw direct listener requires `recipient_agent_id` to match the local
+/// agent for the relayed-envelope exemption from the stranger gate.
 fn opaque_inner(
     sender_agent_id: [u8; 32],
     sender_machine_id: [u8; 32],
+    recipient_agent_id: [u8; 32],
     signature: Vec<u8>,
 ) -> DmEnvelope {
     let created = now_unix_ms();
@@ -761,7 +762,7 @@ fn opaque_inner(
         request_id: [0x9A; 16],
         sender_agent_id,
         sender_machine_id,
-        recipient_agent_id: [0x00; 32],
+        recipient_agent_id,
         created_at_unix_ms: created,
         expires_at_unix_ms: created.saturating_add(60_000),
         body: DmBody::Payload(DmPayload {
@@ -827,7 +828,7 @@ fn disabled_relay_refuses_before_verifying_signature() {
     let mut relayed = signed_relayed(
         &origin,
         dst,
-        opaque_inner(origin.agent_id().0, [0x22; 32], vec![0u8; 8]),
+        opaque_inner(origin.agent_id().0, [0x22; 32], dst.0, vec![0u8; 8]),
     );
     // Corrupt the header signature so verify() would fail IF it ran.
     relayed.header.signature = vec![0u8; relayed.header.signature.len()];
@@ -928,7 +929,7 @@ async fn revoked_origin_relayed_dm_is_dropped_before_local_delivery() {
     let relayed = signed_relayed(
         &alice,
         charlie.agent_id(),
-        opaque_inner(alice_id.0, [0x22; 32], vec![0u8; 8]),
+        opaque_inner(alice_id.0, [0x22; 32], charlie.agent_id().0, vec![0u8; 8]),
     );
     let pre_drop = charlie
         .peer_relay()
@@ -1015,7 +1016,12 @@ async fn forged_inner_relayed_dm_is_never_a_verified_delivery() {
     // attacker (no discovery-cache binding) and has not revoked it.
     let attacker = AgentKeypair::generate().expect("attacker keypair");
     let forged_machine = [0xEE_u8; 32];
-    let inner = opaque_inner(attacker.agent_id().0, forged_machine, vec![0xAB_u8; 32]);
+    let inner = opaque_inner(
+        attacker.agent_id().0,
+        forged_machine,
+        charlie.agent_id().0,
+        vec![0xAB_u8; 32],
+    );
     let relayed = signed_relayed(&attacker, charlie.agent_id(), inner);
 
     let mut charlie_sub = charlie.subscribe_direct();
@@ -1101,7 +1107,7 @@ async fn relay_hop_substituted_inner_is_refused_before_forward_accounting() {
 
     // Alice signs a bound header for inner A, addressed to Bob.
     let alice = AgentKeypair::generate().expect("alice keypair");
-    let inner_a = opaque_inner(alice.agent_id().0, [0x22; 32], vec![0u8; 8]);
+    let inner_a = opaque_inner(alice.agent_id().0, [0x22; 32], bob.0, vec![0u8; 8]);
     let digest = RelayedDm::inner_digest_of(&inner_a).expect("canonical encode inner A");
     let (pub_bytes, _sec_bytes) = alice.to_bytes();
     let originated = now_unix_ms();
@@ -1123,7 +1129,7 @@ async fn relay_hop_substituted_inner_is_refused_before_forward_accounting() {
     // from a different origin, the exact relay-hop substitution. Pre-fix
     // this classifies Forward (spending Charlie's uplink/quota on
     // Mallory's bytes, attributed to Alice).
-    let inner_b = opaque_inner([0x99; 32], [0x88; 32], vec![0xCD; 32]);
+    let inner_b = opaque_inner([0x99; 32], [0x88; 32], bob.0, vec![0xCD; 32]);
     let relayed = RelayedDm {
         header: RelayHeader {
             version: RelayHeader::VERSION,
@@ -1305,7 +1311,12 @@ async fn v2_then_v1_downgrade_is_rejected_but_converging_v1_is_not() {
         signed_relayed(
             &mallory,
             bob.agent_id(),
-            opaque_inner(mallory.agent_id().0, [nonce; 32], vec![0u8; 8]),
+            opaque_inner(
+                mallory.agent_id().0,
+                [nonce; 32],
+                bob.agent_id().0,
+                vec![0u8; 8],
+            ),
         )
     };
 
@@ -1347,7 +1358,12 @@ async fn v2_then_v1_downgrade_is_rejected_but_converging_v1_is_not() {
     // Leg 2 — the valid fresh v2 frame: POSITIVE acceptance — Bob
     // receives it — and it sets the post-gate baseline.
     let (pub_bytes, _sec) = mallory.to_bytes();
-    let inner = opaque_inner(mallory.agent_id().0, [0x31; 32], vec![0u8; 8]);
+    let inner = opaque_inner(
+        mallory.agent_id().0,
+        [0x31; 32],
+        bob.agent_id().0,
+        vec![0u8; 8],
+    );
     let digest = RelayedDm::inner_digest_of(&inner).expect("canonical encode");
     let originated = now_unix_ms();
     let signing_bytes = RelayHeader::signing_bytes(

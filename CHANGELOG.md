@@ -7,6 +7,12 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - **Reconnector redials sooner after a re-drop, and only user DMs make a peer reconnect-eligible (shakedown items 2 and 3):** after a successful dial the online reconnector stored the previous failure count plus one in its 600 s success cooldown, so a peer that dropped again inside that window waited up to 160–300 s for its first redial instead of the 5 s base backoff; a successful dial now stores a failure count of 0 and keeps the record of a failed Direct path. Reconnect eligibility for "recent DM" peers used the last outbound send time, which every protocol send stamps (Leaf filter pushes, KV deltas, share grants, group frames and internal machine replies), so non-contact peers that only exchanged protocol traffic were redialled; eligibility now uses a separate timestamp stamped only for user DM payloads, while per-peer send diagnostics are unchanged. The older `schedule_reconnect` path is unchanged and can still hold back the online reconnector while it runs. No wire or API change.
+### Changed
+
+- **`x0x direct send` says what to do when the recipient's DM gate does not deliver (#2496):** for `403 recipient_rejected` with `reason: "reject_unverified_sender"`, the CLI prints the cause and the two fixes: the recipient runs `x0x trust set <sender> trusted`, or the sender announces an owner identity. For `reason: "queued_pending_approval"`, it says that the recipient holds the message, where the recipient approves it, and not to send it again. The first line of the error and the exit code are the same. The gate runs on the recipient: before relying on DMs, on each daemon mark the agents it must accept DMs from as Trusted (`x0x trust set <agent> trusted`); a trust level the sender sets does not change the result.
+### Fixed
+
+- **Leaf relay frames are not DM history:** the sending daemon stored each Leaf Filter (`X0XFLT`) and LightPush (`X0XLTP`) frame in `history.db` as an outbound row in the peer's `dm:` scope. A Full relay stored one row, with the forwarded topic message inside it, for each message it pushed to each subscribed Leaf, and `GET /history/scopes` listed a `dm:` scope for peers that no one had messaged. These frames now classify as `protocol/leaf` and write no row. Rows already stored stay until retention removes them.
 
 ## [0.64.0] - 2026-12-14
 
