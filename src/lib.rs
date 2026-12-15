@@ -13992,7 +13992,9 @@ impl Agent {
             .capability_store
             .lookup_binding(to)
             .map(|binding| binding.machine_id);
-        if resolved != Some(bound) || cap_machine.is_some_and(|current| current != bound) {
+        let binding_matches =
+            resolved == Some(bound) || (resolved.is_none() && *cap_machine == Some(bound));
+        if !binding_matches || cap_machine.is_some_and(|current| current != bound) {
             self.direct_messaging.record_outgoing_failed(*to);
             return Err(dm::DmError::RecipientUndiscovered(
                 "selected machine changed before the show send".to_string(),
@@ -14420,6 +14422,7 @@ impl Agent {
                     prefer_newest_grace,
                     if gossip_ok { None } else { cold_wait },
                     config.upload_class,
+                    bound_machine,
                 )
                 .await
             {
@@ -14517,6 +14520,7 @@ impl Agent {
                         prefer_newest_grace,
                         cold_wait,
                         config.upload_class,
+                        bound_machine,
                     )
                     .await
                     .map(dm_send::raw_quic_receipt_for_path)
@@ -16547,6 +16551,7 @@ impl Agent {
         network.is_connected(&ant_quic::PeerId(machine.0)).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_direct_raw_quic(
         &self,
         agent_id: &identity::AgentId,
@@ -16555,6 +16560,7 @@ impl Agent {
         prefer_newest_grace: std::time::Duration,
         cold_wait: Option<ColdWait>,
         upload_class: network::upload_cap::UploadClass,
+        bound_machine: Option<identity::MachineId>,
     ) -> error::NetworkResult<dm::DmPath> {
         let send_start = std::time::Instant::now();
         // x0x #1207 (P2): ONE absolute deadline, from the start of this raw
@@ -16604,6 +16610,9 @@ impl Agent {
                 cold,
             )
             .await?;
+        if bound_machine.is_some_and(|bound| bound != machine_id) {
+            return Err(error::NetworkError::AgentNotFound(*agent_id.as_bytes()));
+        }
 
         tracing::debug!(
             target: "dm.trace",
@@ -32515,6 +32524,16 @@ impl KvStoreHandle {
     /// marked and its image is bounded (#1094 P1).
     fn is_group_store_topic(&self) -> bool {
         self.sync.topic().starts_with("x0x/group/")
+    }
+
+    /// Whether this store is group-scoped (either its topic is under
+    /// `x0x/group/` or its access policy is group-bound).
+    pub async fn is_group_store(&self) -> bool {
+        if self.is_group_store_topic() {
+            return true;
+        }
+        let s = self.sync.read().await;
+        s.is_encrypted() || s.is_group_signed()
     }
 
     /// #1094 P1: sign `key`'s just-written entry as this agent's write, with

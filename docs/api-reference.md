@@ -787,9 +787,9 @@ contains the same sentence as the startup error log. See
 | GET | `/agent` | `x0x agent` | Local agent identity, with the agent public key (`agent_public_key`) |
 | POST | `/announce` | `x0x announce` | Re-announce identity to the network |
 | GET | `/agent/user-id` | `x0x agent user-id` | Current user ID if configured |
-| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; off by default so shared cards don't leak unroutable addresses) |
-| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017) |
-| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file`; `?card_file=` names the handed-over file in the recipe) |
+| GET | `/agent/card` | `x0x agent card [DISPLAY_NAME] [--include-groups] [--include-local-addresses] [--include-stores] [--no-addresses]` | Generate a shareable, signed identity card (`--include-local-addresses` adds loopback/RFC1918 addresses for local testnet cards; `--no-addresses` omits dial addresses; `--include-stores` includes plain-store topics; group-store topics are never included) |
+| GET | `/.well-known/agent-card.json` | — | A2A-compatible discovery card (ADR-0017; store topics omitted by default, group-store topics never included) |
+| GET | `/onboard` | `x0x onboard [--inline-card] [--no-card] [--card-file <PATH>]` | Install-and-join recipe (#894): Markdown + structured steps that teach another agent to install x0x and DM this agent, with the signed card link (`?card=file\|inline\|lookup`, default `file` written to `<data_dir>/x0x-invite-card.txt`; `?card_file=` names the handed-over file in the recipe) |
 | POST | `/agent/card/import` | `x0x agent import` | Import a card into contacts (verifies signature; never changes existing trust: floor at existing level, Blocked is sticky) |
 | POST | `/agent/sign` | `x0x agent sign` | Detached ML-DSA-65 signature over caller-supplied bytes |
 | POST | `/agent/verify` | `x0x agent verify` | Verify a detached ML-DSA-65 signature against a caller-supplied public key |
@@ -1087,7 +1087,13 @@ it receives a later announce without the identity.
 
 ### Agent card query params
 
-`GET /agent/card?display_name=Alice&include_groups=true`
+`GET /agent/card?display_name=Alice&include_groups=true&include_local_addresses=false&include_stores=false&no_addresses=false`
+
+- `display_name` — fallback display name when no profile is stored (deprecated; `PUT /profile` takes precedence).
+- `include_groups` — include invite links for active groups where this agent is admin (`false` by default).
+- `include_local_addresses` — include loopback/RFC1918 addresses for local testnets (`false` by default).
+- `include_stores` — include plain (non-group) KV store topics (`false` by default; group-store topics are **never** included).
+- `no_addresses` — omit all dial addresses (`false` by default).
 
 ### Agent card signing (ADR-0017)
 
@@ -1135,11 +1141,11 @@ unambiguous user intent and always apply the requested level.
 [Agent2Agent (A2A)](https://a2a-protocol.org)-compatible Agent Card
 (`application/json`) derived from the local agent's signed card. x0x-native data
 is carried under `x0x`-prefixed extension members (`x0xAgentId`,
-`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); KV stores and public
-groups become A2A `skills`; the `exec` skill is advertised only when remote-exec
-is enabled. This is the discovery half of A2A interop — see
-`docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message binding
-(`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
+`x0xAgentPublicKey`, `x0xSignature`, `x0xCertificate`, …); store topics are
+omitted by default (group-store topics are never included); the `exec` skill is
+advertised only when remote-exec is enabled. This is the discovery half of A2A
+interop — see `docs/design/a2a-agent-card-adapter.md`. The A2A-over-x0x message
+binding (`docs/design/a2a-over-x0x-binding.md`) is a tracked follow-up.
 
 ### Sign request body
 
@@ -1343,6 +1349,30 @@ A token minted with no `scopes` lists `"scopes": []`.
 - The delegation capability must not outlive
   `min(cert expiry, token expiry)` — a longer `not_after` answers
   `400` with the bound named.
+
+#### Scoped rider inbox, SSE, and direct messages (`/rider/*`)
+
+| Method | Endpoint | Scope | Purpose |
+|---|---|---|---|
+| GET | `/rider/inbox` | `inbox:read` (plus `dm:read` for rider DM rows) | Read durable per-rider inbox rows within granted groups and rider DMs |
+| POST | `/rider/inbox/ack` | `inbox:read` (plus `dm:read` for rider DM rows) | Monotonically advance `cursor` (`up_to_id`) or ack specific `msg_ids` |
+| GET | `/rider/events` | `inbox:read` (plus `dm:read` for rider DM rows) | Scoped SSE stream of inbox rows (`high_water` advances past `Unverified` rows; holds back on `Busy` or a `revocation_resync_required()` hold) |
+| GET | `/rider/directory` | `inbox:read` | List local and same-owner harnesses |
+| POST | `/rider/status` | `inbox:read` | Self-report rider state (`idle \| busy \| error`) |
+| POST | `/rider/refresh` | `inbox:read` | Rotate bearer token with fresh `x0x.rider-delegation.v2` PoP |
+| POST | `/rider/veto` | `inbox:read` | File an advisory anomaly veto pausing auto-refresh for a rider family |
+| POST | `/rider/dm/send` | `dm:send` | Send an attributed rider DM carrying verified `RiderProvenance` |
+
+All `/rider/*` routes require a rider bearer token in the `Authorization` header (never `?token=`) and refuse owner/session tokens with `403`.
+
+- **`GET /rider/inbox` and `POST /rider/inbox/ack`:** Rider DMs require `dm:read` in addition to `inbox:read` and are visible only when the sending rider's certificate `UserId` matches the sending daemon's verified owner and the row passes revocation/delivery-gate checks. `POST /rider/inbox/ack` clamps `up_to_id` (`latest_visible_id_for_rider`) using the same owner, revocation, and delivery-gate filters and stops before any `Busy` or resync-held row so `up_to_id: u64::MAX` cannot probe hidden row ids.
+- **`GET /rider/events`:** Advances `high_water` past `Unverified` rows (rows whose sending daemon lacks a verified owner certificate yet), while holding back on `Busy` evidence or an active `revocation_resync_required()` hold. If a daemon's missing certificate arrives later, the row appears on `GET /rider/inbox` (cursor-based, unless acked past) and on newly opened `/rider/events` streams, not on an already-open live stream; rows withheld during `Busy` evidence or a resync hold are delivered on the open live stream once the hold clears.
+- **`POST /rider/dm/send`:** Verifies `dm:send` scope and the rider's delegation capability, then enforces the owner's DM allow policy (`require_owner_allows_dm`) and binds delivery to the admitted target machine when one is named (`send_direct_bound_to_machine`). Typed refusal responses:
+  - `403` `"reason": "delegation_dm_denied"` — rider delegation does not authorize `dm:send` (or is expired/invalid)
+  - `403` `"reason": "target_blocked"` — target daemon is `Blocked` or revoked (agent, contact, machine, or agent-machine binding)
+  - `403` `"reason": "target_machine_mismatch"` — target daemon is pinned to a machine that no authority store names for it
+  - `403` `"reason": "target_not_allowed"` — target daemon is not this daemon, a `Trusted` contact, a same-owner agent, or a current `Dm` ShareGrant holder
+  - `503` `"reason": "trust_evidence_busy"` — owner trust evidence is contended or revocation state requires resync (`revocation_resync_required`); retry the send
 
 #### Local harness wake supervisor (`/owner/harnesses`)
 

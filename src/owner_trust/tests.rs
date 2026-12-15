@@ -1896,3 +1896,58 @@ async fn is_owner_trusted_returns_busy_when_evidence_not_ready_now() {
         })
     );
 }
+
+#[tokio::test]
+async fn resync_hold_fails_closed_in_is_owner_trusted_and_try_verified_sender_owner() {
+    let owner = UserKeypair::generate().expect("owner");
+    let fix = Fixture::new(&owner, Some(&owner), None, Enrollment::Current).await;
+
+    assert!(
+        fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+    assert_eq!(
+        fix.trust
+            .try_verified_sender_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(Some(owner.user_id()))
+    );
+
+    *fix.revocations.write().await =
+        RevocationSet::quarantined_carrier(crate::revocation::REVOCATION_CARRIER_V1);
+
+    assert!(
+        !fix.trust
+            .is_owner_trusted(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await
+    );
+    assert_eq!(
+        fix.trust
+            .is_owner_trusted_nonblocking(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+            )
+            .await,
+        NonblockingEval::Done(false)
+    );
+    assert!(
+        !fix.trust
+            .is_cached_same_owner(
+                &fix.cache,
+                &fix.revocations,
+                &fix.agent_id,
+                &fix.machine_id,
+                true,
+            )
+            .await
+    );
+    assert_eq!(
+        fix.trust
+            .try_verified_sender_owner(&fix.cache, &fix.revocations, &fix.agent_id, &fix.machine_id)
+            .await,
+        NonblockingEval::Done(None)
+    );
+}
