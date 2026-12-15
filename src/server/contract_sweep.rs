@@ -659,6 +659,9 @@ struct SweepFixture {
     state: Arc<AppState>,
     router: Router,
     _dir: tempfile::TempDir,
+    // `shutdown_handler` signals `shutdown_notify` rather than cancelling `shutdown_started`,
+    // and `tokio::sync::watch::Sender::send` drops updates when `receiver_count() == 0`.
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
     session_token: String,
     rider_scopeless: String,
     rider_all_scopes: String,
@@ -824,10 +827,12 @@ impl SweepFixture {
         };
 
         let router = build_api_router(&state);
+        let shutdown_rx = state.shutdown_notify.subscribe();
         Self {
             state,
             router,
             _dir: dir,
+            shutdown_rx,
             session_token,
             rider_scopeless,
             rider_all_scopes,
@@ -836,6 +841,21 @@ impl SweepFixture {
             without_scope_tokens,
             canaries,
         }
+    }
+
+    fn shutdown_triggered(&self) -> bool {
+        *self.shutdown_rx.borrow() || self.state.shutdown_started.is_cancelled()
+    }
+
+    async fn assert_no_denylisted_side_effects(&self, ctx: &str) {
+        assert!(
+            !self.shutdown_triggered(),
+            "{ctx}: shutdown must never be triggered by contract sweep"
+        );
+        assert!(
+            self.state.agent.all_revocation_records().await.is_empty(),
+            "{ctx}: identity/revoke must never be triggered by contract sweep"
+        );
     }
 }
 
@@ -951,6 +971,32 @@ async fn send_and_inspect(
         .to_vec();
     assert_no_canaries(&headers, &body, canaries, ctx);
     (status, headers, body)
+}
+
+fn lookup_contract(method: ApiMethod, path: &str) -> &'static RouteContract {
+    AUTH_TABLE
+        .iter()
+        .find(|entry| entry.method == method && entry.path == path)
+        .unwrap_or_else(|| panic!("route missing from AUTH_TABLE: {method:?} {path}"))
+}
+
+async fn send_durable_if_safe(
+    fx: &SweepFixture,
+    entry: &RouteContract,
+    path: &str,
+    body: Option<String>,
+    ctx: &str,
+) -> Option<(StatusCode, HeaderMap, Vec<u8>)> {
+    if entry.side_effect == SideEffect::Denylisted {
+        return None;
+    }
+    let req = build_request(
+        entry.http_method(),
+        path,
+        AuthHeader::Bearer(CANARY_DURABLE),
+        body,
+    );
+    Some(send_and_inspect(&fx.router, req, entry.kind, &fx.canaries, ctx).await)
 }
 
 #[test]
@@ -1377,6 +1423,11 @@ async fn sweep_unauthenticated_malformed_wrong_and_revoked_bearers_all_routes() 
             }
         }
     }
+
+    fx.assert_no_denylisted_side_effects(
+        "sweep_unauthenticated_malformed_wrong_and_revoked_bearers_all_routes",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1500,6 +1551,9 @@ async fn sweep_query_token_rules_all_routes() {
             }
         }
     }
+
+    fx.assert_no_denylisted_side_effects("sweep_query_token_rules_all_routes")
+        .await;
 }
 
 #[tokio::test]
@@ -1576,34 +1630,34 @@ async fn sweep_durable_owner_and_session_scope_all_routes() {
         }
 
         if entry.owner == OwnerAuth::SessionOnly {
-            for (label, tok) in [
-                ("durable-on-session-only", CANARY_DURABLE),
-                ("rider-on-session-only", fx.rider_all_scopes.as_str()),
-            ] {
-                let req = build_request(method.clone(), &path, AuthHeader::Bearer(tok), None);
-                let (status, _hdrs, resp_body) = send_and_inspect(
-                    &fx.router,
-                    req,
-                    entry.kind,
-                    &fx.canaries,
-                    &format!("{label} {} {}", method, entry.path),
-                )
-                .await;
-                assert_eq!(
-                    status,
-                    StatusCode::FORBIDDEN,
-                    "{label} {} {} must return 403",
-                    method,
-                    entry.path
-                );
-                assert_json_error(
-                    status,
-                    &resp_body,
-                    &format!("{label} {} {}", method, entry.path),
-                );
-            }
+            let durable_ctx = format!("durable-on-session-only {} {}", method, entry.path);
+            let (status, _hdrs, resp_body) =
+                send_durable_if_safe(&fx, entry, &path, None, &durable_ctx)
+                    .await
+                    .expect("SessionOnly route must not be SideEffect::Denylisted");
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{durable_ctx} must return 403"
+            );
+            assert_json_error(status, &resp_body, &durable_ctx);
+
+            let rider_ctx = format!("rider-on-session-only {} {}", method, entry.path);
+            let req = build_request(
+                method.clone(),
+                &path,
+                AuthHeader::Bearer(fx.rider_all_scopes.as_str()),
+                None,
+            );
+            let (status, _hdrs, resp_body) =
+                send_and_inspect(&fx.router, req, entry.kind, &fx.canaries, &rider_ctx).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{rider_ctx} must return 403");
+            assert_json_error(status, &resp_body, &rider_ctx);
         }
     }
+
+    fx.assert_no_denylisted_side_effects("sweep_durable_owner_and_session_scope_all_routes")
+        .await;
 }
 
 #[tokio::test]
@@ -2004,13 +2058,16 @@ async fn sweep_rider_deny_by_default_and_scope_matrix_all_routes() {
             }
         }
     }
+
+    fx.assert_no_denylisted_side_effects("sweep_rider_deny_by_default_and_scope_matrix_all_routes")
+        .await;
 }
 
 #[tokio::test]
 async fn sweep_side_effect_denylist_redaction_and_cors() {
     let fx = SweepFixture::new().await;
 
-    // 1. Verify exact side-effect denylist and confirm no side effect was triggered.
+    // 1. Verify exact side-effect denylist, active skip guard, and refused probes.
     let denylisted: Vec<(&str, &str)> = AUTH_TABLE
         .iter()
         .filter(|e| e.side_effect == SideEffect::Denylisted)
@@ -2027,14 +2084,121 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
             ("POST", "/upgrade/apply"),
         ]
     );
-    assert!(
-        !fx.state.shutdown_started.is_cancelled(),
-        "shutdown must never be triggered by contract sweep"
-    );
-    assert!(
-        fx.state.agent.revocation_records().await.is_empty(),
-        "identity/revoke must never be triggered by contract sweep"
-    );
+    for entry in AUTH_TABLE
+        .iter()
+        .filter(|e| e.side_effect == SideEffect::Denylisted)
+    {
+        let method = entry.http_method();
+        let path = materialize_path(entry.path);
+
+        assert!(
+            send_durable_if_safe(
+                &fx,
+                entry,
+                &path,
+                None,
+                &format!("denylisted-skip {} {}", method, entry.path),
+            )
+            .await
+            .is_none(),
+            "SideEffect::Denylisted must skip durable dispatch for {} {}",
+            method,
+            entry.path
+        );
+
+        let no_auth_req = build_request(method.clone(), &path, AuthHeader::None, None);
+        let (status, _hdrs, body) = send_and_inspect(
+            &fx.router,
+            no_auth_req,
+            entry.kind,
+            &fx.canaries,
+            &format!("denylist-no-auth {} {}", method, entry.path),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_json_error(
+            status,
+            &body,
+            &format!("denylist-no-auth {} {}", method, entry.path),
+        );
+
+        let rider_req = build_request(
+            method.clone(),
+            &path,
+            AuthHeader::Bearer(&fx.rider_all_scopes),
+            None,
+        );
+        let (status, _hdrs, body) = send_and_inspect(
+            &fx.router,
+            rider_req,
+            entry.kind,
+            &fx.canaries,
+            &format!("denylist-rider {} {}", method, entry.path),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_json_error(
+            status,
+            &body,
+            &format!("denylist-rider {} {}", method, entry.path),
+        );
+
+        if entry.is_durable_only() {
+            let session_req = build_request(
+                method.clone(),
+                &path,
+                AuthHeader::Bearer(&fx.session_token),
+                None,
+            );
+            let (status, _hdrs, body) = send_and_inspect(
+                &fx.router,
+                session_req,
+                entry.kind,
+                &fx.canaries,
+                &format!("denylist-session {} {}", method, entry.path),
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_json_error(
+                status,
+                &body,
+                &format!("denylist-session {} {}", method, entry.path),
+            );
+        }
+    }
+
+    // Exercise POST /identity/revoke with session bearer (accepted by auth middleware)
+    // on handler paths that must refuse without recording a revocation.
+    let fx_agent_hex = hex::encode(fx.state.agent.agent_id().as_bytes());
+    let fx_machine_hex = hex::encode(fx.state.agent.machine_id().as_bytes());
+    let foreign_agent_hex = "11".repeat(32);
+    for (label, payload) in [
+        (
+            "revoke-own-machine-session",
+            format!(r#"{{"machine_id":"{fx_machine_hex}"}}"#),
+        ),
+        (
+            "revoke-binding-session",
+            format!(
+                r#"{{"agent_id":"{fx_agent_hex}","machine_id":"{fx_machine_hex}","move_epoch":1}}"#
+            ),
+        ),
+        (
+            "revoke-foreign-agent-session",
+            format!(r#"{{"agent_id":"{foreign_agent_hex}"}}"#),
+        ),
+    ] {
+        let req = build_request(
+            HttpMethod::POST,
+            "/identity/revoke",
+            AuthHeader::Bearer(&fx.session_token),
+            Some(payload),
+        );
+        let (status, _hdrs, body) =
+            send_and_inspect(&fx.router, req, ResponseKind::Json, &fx.canaries, label).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label} must return 403");
+        assert_json_error(status, &body, label);
+    }
 
     // 2. Read-only endpoints with valid durable canary must never leak any canary token.
     for path in [
@@ -2078,20 +2242,11 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
         "/forwards",
         "/.well-known/agent-card.json",
     ] {
-        let req = build_request(
-            HttpMethod::GET,
-            path,
-            AuthHeader::Bearer(CANARY_DURABLE),
-            None,
-        );
-        let (status, _hdrs, _body) = send_and_inspect(
-            &fx.router,
-            req,
-            ResponseKind::Json,
-            &fx.canaries,
-            &format!("durable-read GET {path}"),
-        )
-        .await;
+        let entry = lookup_contract(ApiMethod::Get, path);
+        let (status, _hdrs, _body) =
+            send_durable_if_safe(&fx, entry, path, None, &format!("durable-read GET {path}"))
+                .await
+                .expect("durable-read route must not be SideEffect::Denylisted");
         assert_ne!(
             status,
             StatusCode::UNAUTHORIZED,
@@ -2111,20 +2266,16 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
 
     // Network-dependent reads return 500 offline; verify auth passes and errors stay redacted.
     for path in ["/peers", "/presence", "/presence/online"] {
-        let req = build_request(
-            HttpMethod::GET,
+        let entry = lookup_contract(ApiMethod::Get, path);
+        let (status, _hdrs, _body) = send_durable_if_safe(
+            &fx,
+            entry,
             path,
-            AuthHeader::Bearer(CANARY_DURABLE),
             None,
-        );
-        let (status, _hdrs, _body) = send_and_inspect(
-            &fx.router,
-            req,
-            ResponseKind::Json,
-            &fx.canaries,
             &format!("durable-offline-network-read GET {path}"),
         )
-        .await;
+        .await
+        .expect("durable-offline-network-read route must not be SideEffect::Denylisted");
         assert_ne!(status, StatusCode::UNAUTHORIZED);
         assert_ne!(status, StatusCode::FORBIDDEN);
     }
@@ -2165,4 +2316,67 @@ async fn sweep_side_effect_denylist_redaction_and_cors() {
             assert_eq!(acao, None, "non-loopback origin {origin} must be rejected");
         }
     }
+
+    // 4. Confirm after all sweep requests that neither denylisted state was triggered on `fx`.
+    fx.assert_no_denylisted_side_effects("sweep_side_effect_denylist_redaction_and_cors")
+        .await;
+
+    // 5. Control fixture: prove both detectors flip when the denylisted side effects actually happen.
+    let control = SweepFixture::new().await;
+    control
+        .assert_no_denylisted_side_effects("control baseline")
+        .await;
+
+    let shutdown_req = build_request(
+        HttpMethod::POST,
+        "/shutdown",
+        AuthHeader::Bearer(CANARY_DURABLE),
+        None,
+    );
+    let (status, _hdrs, _body) = send_and_inspect(
+        &control.router,
+        shutdown_req,
+        ResponseKind::Json,
+        &control.canaries,
+        "control POST /shutdown",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        control.shutdown_triggered(),
+        "control shutdown detector must flip when POST /shutdown succeeds"
+    );
+
+    let control_agent_hex = hex::encode(control.state.agent.agent_id().as_bytes());
+    let revoke_req = build_request(
+        HttpMethod::POST,
+        "/identity/revoke",
+        AuthHeader::Bearer(CANARY_DURABLE),
+        Some(format!(r#"{{"agent_id":"{control_agent_hex}"}}"#)),
+    );
+    let (status, _hdrs, _body) = send_and_inspect(
+        &control.router,
+        revoke_req,
+        ResponseKind::Json,
+        &control.canaries,
+        "control POST /identity/revoke",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !control.state.agent.revocation_records().await.is_empty(),
+        "control revocation_records() detector must flip when POST /identity/revoke succeeds"
+    );
+    assert!(
+        !control
+            .state
+            .agent
+            .all_revocation_records()
+            .await
+            .is_empty(),
+        "control all_revocation_records() detector must flip when POST /identity/revoke succeeds"
+    );
+
+    fx.assert_no_denylisted_side_effects("sweep fixture isolated from control")
+        .await;
 }
