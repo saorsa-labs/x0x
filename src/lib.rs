@@ -395,6 +395,14 @@ enum RawQuicTransport<'a> {
 }
 
 impl RawQuicTransport<'_> {
+    fn network(&self) -> Option<&std::sync::Arc<network::NetworkNode>> {
+        match self {
+            Self::Network(network) => Some(network),
+            #[cfg(test)]
+            Self::Scripted(_) => None,
+        }
+    }
+
     async fn is_connected(&self, peer: &ant_quic::PeerId) -> bool {
         match self {
             Self::Network(network) => network.is_connected(peer).await,
@@ -2250,6 +2258,25 @@ pub(crate) async fn classify_relay_choice(
         SelectionChoice::Bootstrap
     } else {
         SelectionChoice::NonBootstrap
+    }
+}
+
+async fn record_coordinator_selection_skew(
+    machine_cache: &tokio::sync::RwLock<
+        std::collections::HashMap<identity::MachineId, DiscoveredMachine>,
+    >,
+    selection_skew: &SelectionSkew,
+    reachable_via: &[identity::MachineId],
+    coord_resolved_any: bool,
+) {
+    let bootstrap_ips = bootstrap_ip_set();
+    for coord in reachable_via {
+        selection_skew.record(classify_relay_choice(machine_cache, &bootstrap_ips, coord).await);
+    }
+    if !coord_resolved_any {
+        // Needs coordination but no live coordinator resolved
+        // (empty list, or every named coordinator is unknown).
+        selection_skew.record(SelectionChoice::NoneAvailable);
     }
 }
 
@@ -11743,8 +11770,19 @@ impl Agent {
         // 3. If we know the peer's machine ID, prefer a peer-authenticated dial
         //    with explicit address hints first. This is more reliable for agent
         //    cards and other out-of-band discoveries than a raw address dial.
+        let mut selection_skew_recorded = false;
         let step3_timeout = connect_stage_budget(remaining(), dial_timeout);
         if let (true, Some(step3_timeout)) = (agent.machine_id.0 != [0u8; 32], step3_timeout) {
+            if info.needs_coordination() || !info.should_attempt_direct() {
+                record_coordinator_selection_skew(
+                    &self.machine_discovery_cache,
+                    &self.selection_skew,
+                    &info.reachable_via,
+                    coord_resolved_any,
+                )
+                .await;
+                selection_skew_recorded = true;
+            }
             let peer_id_hint = ant_quic::PeerId(agent.machine_id.0);
             self.seed_transport_peer_hints_for_target(network, &agent)
                 .await
@@ -11811,7 +11849,11 @@ impl Agent {
         // 4. Try direct connection whenever the peer is not explicitly known
         //    to require coordination. Unknown reachability still deserves a
         //    direct probe, especially for the first nodes in a new network.
-        if info.should_attempt_direct() {
+        //    When Step 3 already ran a peer-authenticated coordinated/MASQUE
+        //    dial for a symmetric-NAT peer, skip raw per-address probes.
+        if info.should_attempt_direct()
+            && !(info.is_symmetric_nat() && agent.machine_id.0 != [0u8; 32])
+        {
             for addr in &info.addresses {
                 if direct_probe_addrs.contains(addr) {
                     continue;
@@ -11921,17 +11963,14 @@ impl Agent {
             // about to rely on — the consumption-side selection skew. A
             // target that needs coordination but names no live coordinator
             // counts as none_available.
-            let bootstrap_ips = bootstrap_ip_set();
-            for coord in &info.reachable_via {
-                self.selection_skew.record(
-                    classify_relay_choice(&self.machine_discovery_cache, &bootstrap_ips, coord)
-                        .await,
-                );
-            }
-            if !coord_resolved_any {
-                // Needs coordination but no live coordinator resolved
-                // (empty list, or every named coordinator is unknown).
-                self.selection_skew.record(SelectionChoice::NoneAvailable);
+            if !selection_skew_recorded {
+                record_coordinator_selection_skew(
+                    &self.machine_discovery_cache,
+                    &self.selection_skew,
+                    &info.reachable_via,
+                    coord_resolved_any,
+                )
+                .await;
             }
 
             // Use the machine_id from discovery cache as the peer_id hint.
@@ -14375,7 +14414,7 @@ impl Agent {
         // A strict send never seeds the relay: a relayed envelope is resealed
         // by a third party and cannot carry the machine-bound v2 receipt the
         // caller demanded.
-        let relay_seed: Option<(Vec<u8>, Vec<u8>)> =
+        let mut relay_seed: Option<(Vec<u8>, Vec<u8>)> =
             if self.peer_relay.policy().enabled && !config.require_durable_app_ack {
                 cap.as_ref()
                     .filter(|c| !c.kem_public_key.is_empty())
@@ -14405,7 +14444,8 @@ impl Agent {
         let preferred_raw_receipt = if Self::preferred_raw_attempt_allowed(&config, || {
             let observed = &mut observed_live_direct;
             async move {
-                let live = self.has_live_direct_connection(to).await;
+                let live = self.has_live_direct_connection(to).await
+                    || self.has_live_direct_machine(cap_machine).await;
                 *observed = Some(live);
                 live
             }
@@ -14442,6 +14482,9 @@ impl Agent {
         // The preferred raw-QUIC attempt is one later await. A show that
         // still has to choose a destination reads the binding again.
         if preferred_raw_receipt.is_none() {
+            if observed_live_direct == Some(false) {
+                self.online_reconnector_wake.notify_one();
+            }
             self.pin_show_machine(to, bound_machine, &mut cap_machine)?;
         }
 
@@ -14458,6 +14501,28 @@ impl Agent {
                 )),
             }
         } else if gossip_ok {
+            if !config.require_gossip
+                && !config.require_durable_app_ack
+                && self.peer_relay.needs_relay(to)
+            {
+                if let Some((saved_payload, kem_pub)) = relay_seed.take() {
+                    match self.try_relay_fallback(to, saved_payload, &kem_pub).await {
+                        Ok(relay_receipt) => {
+                            self.direct_messaging
+                                .record_outgoing_succeeded(*to, relay_receipt.path);
+                            return Ok((relay_receipt, None));
+                        }
+                        Err(relay_err) => {
+                            tracing::debug!(
+                                target: "x0x::relay",
+                                recipient = %hex::encode(to.as_bytes()),
+                                relay_err = %relay_err,
+                                "pre-gossip relay attempt failed; falling back to gossip_inbox"
+                            );
+                        }
+                    }
+                }
+            }
             match self.gossip_runtime.as_ref() {
                 Some(runtime) => {
                     let signing =
@@ -16051,6 +16116,32 @@ impl Agent {
         } else {
             None
         };
+        let connected_capability_machine = if cached_machine_id.is_none()
+            && registry_machine_id.is_none()
+            && evidence_machine.is_none()
+        {
+            if let Some(binding) = self.capability_store.lookup_binding(agent_id) {
+                let authorized = Self::cold_bounded(
+                    cold,
+                    agent_id,
+                    "capability_binding",
+                    self.authorized_routing_machine_with(
+                        agent_id,
+                        Some(binding.machine_id),
+                        cold.opted_in(),
+                    ),
+                )
+                .await?;
+                match authorized {
+                    Some(id) if transport.is_connected(&ant_quic::PeerId(id.0)).await => Some(id),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // x0x #1207: whether the machine came from a cold-recipient binding
         // (re-validated against the final machine after repair).
         let mut awaited = false;
@@ -16080,6 +16171,11 @@ impl Agent {
             (Some(id), None) => (id, "cached_not_connected"),
             (Some(id), Some(_)) => (id, "cached_both_disconnected"),
             (None, Some(id)) => (id, "registry_not_connected"),
+            (None, None) if connected_capability_machine.is_some() => {
+                let id = connected_capability_machine
+                    .ok_or(error::NetworkError::AgentNotFound(agent_id.0))?;
+                (id, "capability_connected")
+            }
             (None, None) if evidence_machine.is_some() => {
                 let id = evidence_machine.ok_or(error::NetworkError::AgentNotFound(agent_id.0))?;
                 let dial = self.connect_from_evidence_with(*agent_id, cold);
@@ -16212,6 +16308,34 @@ impl Agent {
         // A cold binding may be repaired, but never redialled to another
         // discovery machine. Its repair shares the resolution deadline.
         if !connected && resolution != "post_connect" {
+            if let Some(network) = transport.network() {
+                let discovered = {
+                    let cache = self.identity_discovery_cache.read().await;
+                    cache.get(agent_id).cloned()
+                };
+                if let Some(entry) = discovered {
+                    let info = connectivity::ReachabilityInfo::from_discovered(&entry);
+                    if info.needs_coordination() || info.is_symmetric_nat() {
+                        let coord_resolved_any = self
+                            .seed_reachable_via_coordinators(
+                                network,
+                                &entry.reachable_via,
+                                agent_prefix,
+                            )
+                            .await;
+                        record_coordinator_selection_skew(
+                            &self.machine_discovery_cache,
+                            &self.selection_skew,
+                            &entry.reachable_via,
+                            coord_resolved_any,
+                        )
+                        .await;
+                        let _ = self
+                            .seed_transport_peer_hints_for_target(network, &entry)
+                            .await;
+                    }
+                }
+            }
             const REPAIR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
             // x0x #1207 (Codex r5): the repair of a cold binding is newly
             // reachable, so it ends at the send's absolute deadline too.
@@ -28616,6 +28740,7 @@ struct AgentReconnectDialer {
     revocation_set: std::sync::Arc<tokio::sync::RwLock<revocation::RevocationSet>>,
     move_state: std::sync::Arc<tokio::sync::RwLock<key_move::MoveState>>,
     active_reconnects: ReconnectTracker,
+    selection_skew: std::sync::Arc<SelectionSkew>,
     estimated_dial_bytes: u64,
 }
 
@@ -28652,9 +28777,12 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
         if proactive_active {
             return false;
         }
-        if self.network.last_disconnect_reason(candidate.machine_id.0)
-            != Some(network::DisconnectReason::Transport)
+        let disconnect_eligible = match self.network.last_disconnect_reason(candidate.machine_id.0)
         {
+            Some(reason) => reason.reconnect_eligible(),
+            None => connect::reconnector::candidate_needs_coordinated_bootstrap(candidate),
+        };
+        if !disconnect_eligible {
             return false;
         }
         let peer_id = ant_quic::PeerId(candidate.machine_id.0);
@@ -28721,11 +28849,18 @@ impl connect::reconnector::ReconnectDialer for AgentReconnectDialer {
         let (direct_only, timeout) = match path {
             connect::reconnector::DialPath::Direct => (true, ONLINE_RECONNECT_DIRECT_TIMEOUT),
             connect::reconnector::DialPath::Coordinated => {
-                let _ = seed_reachable_via_coordinators_from(
+                let coord_resolved_any = seed_reachable_via_coordinators_from(
                     &self.machine_cache,
                     &self.network,
                     &candidate.reachable_via,
                     &agent_prefix,
+                )
+                .await;
+                record_coordinator_selection_skew(
+                    &self.machine_cache,
+                    &self.selection_skew,
+                    &candidate.reachable_via,
+                    coord_resolved_any,
                 )
                 .await;
                 let _ = seed_transport_peer_hints_from(
@@ -28802,6 +28937,7 @@ impl Agent {
             revocation_set: std::sync::Arc::clone(&self.revocation_set),
             move_state: std::sync::Arc::clone(&self.move_state),
             active_reconnects: std::sync::Arc::clone(&self.active_reconnects),
+            selection_skew: std::sync::Arc::clone(&self.selection_skew),
             estimated_dial_bytes,
         }
     }
@@ -44550,6 +44686,316 @@ mod tests {
         assert_eq!(snap.relay_forwarded, 0, "bad-sig path must not forward");
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue2455_send_direct_all_stages_prefers_relay_before_gossip_inbox_when_gossip_enabled_and_needs_relay(
+    ) {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let charlie = Agent::builder()
+            .with_machine_key(dir.path().join("charlie_machine.key"))
+            .with_agent_key_path(dir.path().join("charlie_agent.key"))
+            .with_contact_store_path(dir.path().join("charlie_contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                port_mapping_enabled: false,
+                mdns_enabled: false,
+                peer_relay: network::PeerRelayConfig {
+                    enabled: true,
+                    require_contact_to_relay: false,
+                    fail_threshold: 3,
+                    fail_window_ms: 60_000,
+                    candidates: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("build charlie");
+
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob_machine.key"))
+            .with_agent_key_path(dir.path().join("bob_agent.key"))
+            .with_contact_store_path(dir.path().join("bob_contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                port_mapping_enabled: false,
+                mdns_enabled: false,
+                peer_relay: network::PeerRelayConfig {
+                    enabled: true,
+                    require_contact_to_relay: false,
+                    fail_threshold: 3,
+                    fail_window_ms: 60_000,
+                    candidates: Vec::new(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("build bob");
+
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice_machine.key"))
+            .with_agent_key_path(dir.path().join("alice_agent.key"))
+            .with_contact_store_path(dir.path().join("alice_contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(network::NetworkConfig {
+                bind_addr: Some("127.0.0.1:0".parse().expect("loopback")),
+                bootstrap_nodes: Vec::new(),
+                port_mapping_enabled: false,
+                mdns_enabled: false,
+                peer_relay: network::PeerRelayConfig {
+                    enabled: true,
+                    require_contact_to_relay: false,
+                    fail_threshold: 3,
+                    fail_window_ms: 60_000,
+                    candidates: vec![hex::encode(charlie.agent_id().0)],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("build alice");
+
+        bob.join_network().await.expect("bob join");
+        charlie.join_network().await.expect("charlie join");
+        alice.join_network().await.expect("alice join");
+
+        let charlie_addr = normalize_loopback_addr(
+            charlie
+                .network()
+                .expect("charlie net")
+                .bound_addr()
+                .await
+                .expect("charlie addr"),
+        );
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob addr"),
+        );
+        let now_secs = Agent::unix_timestamp_secs();
+        let mk_disc = |agent: &Agent, addr: std::net::SocketAddr| DiscoveredAgent {
+            self_name: None,
+            cert_digest: None,
+            agent_id: agent.agent_id(),
+            machine_id: agent.machine_id(),
+            user_id: None,
+            addresses: vec![addr],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            machine_public_key: Vec::new(),
+            nat_type: Some("Symmetric".to_string()),
+            can_receive_direct: Some(false),
+            is_relay: Some(true),
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        };
+
+        alice
+            .insert_discovered_agent_for_testing(mk_disc(&charlie, charlie_addr))
+            .await;
+        charlie
+            .insert_discovered_agent_for_testing(mk_disc(&bob, bob_addr))
+            .await;
+        bob.insert_discovered_agent_for_testing(mk_disc(&charlie, charlie_addr))
+            .await;
+
+        let alice_net = alice.network().expect("alice net");
+        alice_net
+            .connect_addr(charlie_addr)
+            .await
+            .expect("alice->charlie");
+        let charlie_net = charlie.network().expect("charlie net");
+        charlie_net
+            .connect_addr(bob_addr)
+            .await
+            .expect("charlie->bob");
+
+        let bob_kem = groups::kem_envelope::AgentKemKeypair::generate().expect("bob kem");
+        // Key point: gossip_inbox is TRUE (as in every production node), so
+        // pre-fix `send_direct_all_stages` would fall straight into `gossip_inbox`
+        // instead of using the peer relay even after N failed traversals.
+        alice.insert_capability_for_testing(
+            bob.agent_id(),
+            bob.machine_id(),
+            dm::DmCapabilities::v2_durable_gossip_ready(bob_kem.public_bytes),
+        );
+        for _ in 0..alice.peer_relay().policy().fail_threshold {
+            alice.peer_relay().record_direct_failure(&bob.agent_id());
+        }
+        assert!(alice.peer_relay().needs_relay(&bob.agent_id()));
+
+        let mut bob_sub = bob.subscribe_direct();
+        let cfg = dm::DmSendConfig {
+            timeout_per_attempt: std::time::Duration::from_secs(3),
+            max_retries: 0,
+            ..dm::DmSendConfig::default()
+        };
+        let started = std::time::Instant::now();
+        let receipt = alice
+            .send_direct_with_config(&bob.agent_id(), b"sym-nat-relay-first".to_vec(), cfg)
+            .await
+            .expect("relay path must deliver before gossip_inbox");
+        let elapsed = started.elapsed();
+        assert_eq!(
+            receipt.path,
+            dm::DmPath::Relayed {
+                via: charlie.agent_id()
+            },
+            "DM path must prefer relay before gossip_inbox when needs_relay is armed"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "relay-preferred send must not burn gossip timeout first (elapsed {elapsed:?})"
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), bob_sub.recv())
+            .await
+            .expect("bob receives relayed message")
+            .expect("sub open");
+        assert_eq!(msg.sender, charlie.agent_id());
+        let stats = alice.direct_messaging().diagnostics_snapshot().stats;
+        assert_eq!(stats.outgoing_path_relayed, 1);
+        assert_eq!(
+            stats.outgoing_path_gossip_inbox, 0,
+            "gossip_inbox must not be used when relay succeeds first"
+        );
+        assert_eq!(
+            stats.outgoing_send_failed, 0,
+            "pre-gossip relay must succeed without first failing gossip_inbox"
+        );
+
+        for agent in [alice, charlie, bob] {
+            agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue2455_send_direct_all_stages_prefers_live_cap_machine_link_before_gossip_inbox() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = Agent::builder()
+            .with_machine_key(dir.path().join("alice_machine.key"))
+            .with_agent_key_path(dir.path().join("alice_agent.key"))
+            .with_contact_store_path(dir.path().join("alice_contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build alice");
+        let bob = Agent::builder()
+            .with_machine_key(dir.path().join("bob_machine.key"))
+            .with_agent_key_path(dir.path().join("bob_agent.key"))
+            .with_contact_store_path(dir.path().join("bob_contacts.json"))
+            .with_peer_cache_disabled()
+            .with_network_config(loopback_network_config())
+            .build()
+            .await
+            .expect("build bob");
+
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob addr"),
+        );
+        let alice_net = alice.network().expect("alice net");
+        alice_net.connect_addr(bob_addr).await.expect("connect");
+
+        // Deliberately populate ONLY capability_store + authenticated binding +
+        // live QUIC connection (no identity_discovery_cache, no direct_messaging
+        // registry entry yet). `send_direct_all_stages` must still see the live
+        // QUIC link on `cap_machine` and deliver over `raw_quic_acked` rather
+        // than falling straight into `gossip_inbox`.
+        let bob_kem = groups::kem_envelope::AgentKemKeypair::generate().expect("bob kem");
+        alice.insert_capability_for_testing(
+            bob.agent_id(),
+            bob.machine_id(),
+            dm::DmCapabilities::v2_durable_gossip_ready(bob_kem.public_bytes),
+        );
+        alice
+            .record_authenticated_binding_for_testing(bob.agent_id(), bob.machine_id(), 1)
+            .await;
+        // Bob must accept the inbound raw-QUIC message without dropping it on
+        // missing discovery binding: seed Alice in Bob's discovery cache.
+        let alice_addr = normalize_loopback_addr(
+            alice
+                .network()
+                .expect("alice net")
+                .bound_addr()
+                .await
+                .expect("alice addr"),
+        );
+        bob.contact_store.write().await.add(contacts::Contact {
+            agent_id: alice.agent_id(),
+            trust_level: contacts::TrustLevel::Trusted,
+            label: None,
+            added_at: Agent::unix_timestamp_secs(),
+            last_seen: None,
+            identity_type: contacts::IdentityType::Anonymous,
+            machines: Vec::new(),
+            dm_capabilities: None,
+        });
+        bob.insert_discovered_agent_for_testing(DiscoveredAgent {
+            self_name: None,
+            cert_digest: None,
+            agent_id: alice.agent_id(),
+            machine_id: alice.machine_id(),
+            user_id: None,
+            addresses: vec![alice_addr],
+            announced_at: Agent::unix_timestamp_secs(),
+            last_seen: Agent::unix_timestamp_secs(),
+            machine_public_key: Vec::new(),
+            nat_type: Some("Symmetric".to_string()),
+            can_receive_direct: Some(false),
+            is_relay: None,
+            is_coordinator: None,
+            reachable_via: Vec::new(),
+            relay_candidates: Vec::new(),
+            cert_not_after: None,
+            agent_certificate: None,
+            agent_public_key: Vec::new(),
+        })
+        .await;
+
+        let mut bob_sub = bob.subscribe_direct();
+        let receipt = alice
+            .send_direct_with_config(
+                &bob.agent_id(),
+                b"live-cap-machine-link".to_vec(),
+                dm::DmSendConfig::default(),
+            )
+            .await
+            .expect("live QUIC link on cap_machine must succeed");
+        assert_eq!(
+            receipt.path,
+            dm::DmPath::RawQuicAcked,
+            "live QUIC connection on cap_machine must be preferred over gossip_inbox"
+        );
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(3), bob_sub.recv())
+            .await
+            .expect("bob receives raw_quic_acked")
+            .expect("sub open");
+        assert_eq!(msg.payload, b"live-cap-machine-link");
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
     #[tokio::test]
     async fn agent_creates() {
         let agent = Agent::new().await;
@@ -52411,6 +52857,143 @@ mod tests {
         );
 
         for agent in [alice, bob, carol, dave, eve, frank] {
+            let _ = agent.shutdown().await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue2455_agent_reconnect_dialer_and_reconnector_admit_never_connected_symmetric_peer()
+    {
+        use connect::reconnector::{DialPath, ReconnectCandidate, ReconnectDialer};
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let alice = build_isolated_loopback_agent(dir.path(), "alice").await;
+        let bob = build_isolated_loopback_agent(dir.path(), "bob").await;
+        let coord = build_isolated_loopback_agent(dir.path(), "coord").await;
+
+        let alice_net = alice.network().expect("alice net").clone();
+        let bob_addr = normalize_loopback_addr(
+            bob.network()
+                .expect("bob net")
+                .bound_addr()
+                .await
+                .expect("bob bound"),
+        );
+        let coord_addr = normalize_loopback_addr(
+            coord
+                .network()
+                .expect("coord net")
+                .bound_addr()
+                .await
+                .expect("coord bound"),
+        );
+        let bob_peer = ant_quic::PeerId(bob.machine_id().0);
+        let now_secs = Agent::unix_timestamp_secs();
+
+        alice
+            .contact_store
+            .write()
+            .await
+            .add(test_contact(bob.agent_id(), contacts::TrustLevel::Known));
+        alice.machine_discovery_cache.write().await.insert(
+            coord.machine_id(),
+            DiscoveredMachine {
+                machine_id: coord.machine_id(),
+                addresses: vec![coord_addr],
+                announced_at: now_secs,
+                last_seen: now_secs,
+                machine_public_key: Vec::new(),
+                nat_type: Some("None".to_string()),
+                can_receive_direct: Some(true),
+                is_relay: Some(true),
+                is_coordinator: Some(true),
+                reachable_via: Vec::new(),
+                relay_candidates: Vec::new(),
+                machine_kem_public_key: None,
+                placement_digests: Vec::new(),
+                agent_ids: Vec::new(),
+                user_ids: Vec::new(),
+            },
+        );
+        let mut bob_disc =
+            test_discovered_agent(bob.agent_id(), bob.machine_id(), vec![bob_addr], now_secs);
+        bob_disc.nat_type = Some("Symmetric".to_string());
+        bob_disc.can_receive_direct = Some(false);
+        bob_disc.reachable_via = vec![coord.machine_id()];
+        alice
+            .identity_discovery_cache
+            .write()
+            .await
+            .insert(bob.agent_id(), bob_disc);
+
+        // Bob has never been connected directly -> last_disconnect_reason == None.
+        assert_eq!(alice_net.last_disconnect_reason(bob.machine_id().0), None);
+
+        let cand = ReconnectCandidate {
+            agent_id: bob.agent_id(),
+            machine_id: bob.machine_id(),
+            addresses: vec![bob_addr],
+            announced_at: now_secs,
+            last_seen: now_secs,
+            has_live_presence: false,
+            nat_type: Some("Symmetric".to_string()),
+            can_receive_direct: Some(false),
+            reachable_via: vec![coord.machine_id()],
+            is_contact: true,
+            last_outbound_dm_ms: None,
+            last_disconnect_reason: None,
+            is_connected: false,
+            is_revoked: false,
+            is_denied: false,
+            is_suppressed: false,
+        };
+        let dialer = alice.build_reconnect_dialer(
+            std::sync::Arc::clone(&alice_net),
+            connect::reconnector::DEFAULT_ESTIMATED_DIAL_BYTES,
+        );
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        assert!(
+            dialer
+                .pre_dial(&cand, DialPath::Coordinated, &shutdown)
+                .await,
+            "pre_dial must admit never-connected symmetric-NAT contact for coordinated dial"
+        );
+
+        let fast_cfg = connect::ReconnectorConfig {
+            scan_interval: std::time::Duration::from_millis(100),
+            base_backoff: std::time::Duration::from_millis(100),
+            max_backoff: std::time::Duration::from_secs(2),
+            wake_min_interval: std::time::Duration::from_millis(50),
+            ..connect::ReconnectorConfig::default()
+        };
+        alice.start_online_reconnector_with_config(fast_cfg);
+        alice.online_reconnector_wake.notify_one();
+
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(10) * test_time_multiplier();
+        while tokio::time::Instant::now() < deadline {
+            if alice_net.is_connected(&bob_peer).await
+                && alice.reconnect_diagnostics().snapshot().successes >= 1
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        assert!(
+            alice_net.is_connected(&bob_peer).await,
+            "online reconnector must establish a coordinated link to never-connected symmetric-NAT contact"
+        );
+        let diag = alice.reconnect_diagnostics().snapshot();
+        assert!(diag.path_used.attempted.coordinated >= 1);
+        assert!(diag.successes >= 1);
+        let skew = alice.selection_skew_snapshot();
+        assert!(
+            skew.chosen_non_bootstrap >= 1 || skew.chosen_bootstrap >= 1,
+            "coordinated reconnect must record selection_skew instead of leaving 0/0/0: {skew:?}"
+        );
+
+        for agent in [alice, bob, coord] {
             let _ = agent.shutdown().await;
         }
     }
