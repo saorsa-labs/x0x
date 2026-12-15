@@ -33,4 +33,6 @@ ignore = [
     # ant-quic >=0.37.
     # Review by: 2027-03-09
     "RUSTSEC-2026-0620",
+    # 2026-12-15: fips204 0.4.6 via saorsa-pqc 0.5.2 (RUSTSEC-2026-0682, possible 32-bit overflow in ML-DSA verification). Temporary, approved by David 2026-12-15 17:22 GMT: no known trigger, not a forgery; fix pending saorsa-pqc 0.5.3. Remove when x0x bumps to saorsa-pqc 0.5.3 and fips204 0.5.1.
+    "RUSTSEC-2026-0682",
 ]
