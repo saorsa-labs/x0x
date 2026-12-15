@@ -13482,8 +13482,16 @@ impl Agent {
             .send_direct_pinned_admitted_machine_inner(requester, machine_id, payload, &admission);
         match tokio::time::timeout(direct::MACHINE_ADDRESSED_EXCHANGE_TIMEOUT, exchange).await {
             Ok(Ok(receipt)) => {
+                let transport_relayed = match self.network.as_ref() {
+                    Some(net) => net.is_peer_relayed(&ant_quic::PeerId(machine_id.0)).await,
+                    None => false,
+                };
                 self.direct_messaging
-                    .record_outgoing_succeeded(*requester, receipt.path);
+                    .record_outgoing_succeeded_with_transport(
+                        *requester,
+                        receipt.path,
+                        transport_relayed,
+                    );
                 Ok(receipt)
             }
             Ok(Err(error)) => {
@@ -13555,9 +13563,18 @@ impl Agent {
             .send_direct_pinned_admitted_machine_inner(to, machine_id, payload, admission)
             .await;
         match &result {
-            Ok(_) => self
-                .direct_messaging
-                .record_outgoing_succeeded(*to, dm::DmPath::RawQuic),
+            Ok(_) => {
+                let transport_relayed = match self.network.as_ref() {
+                    Some(net) => net.is_peer_relayed(&ant_quic::PeerId(machine_id.0)).await,
+                    None => false,
+                };
+                self.direct_messaging
+                    .record_outgoing_succeeded_with_transport(
+                        *to,
+                        dm::DmPath::RawQuic,
+                        transport_relayed,
+                    );
+            }
             Err(_) => self.direct_messaging.record_outgoing_failed(*to),
         }
         result
@@ -14481,6 +14498,7 @@ impl Agent {
         // (`stop_fallback_on_raw_error`) still dials, and a recipient with no
         // gossip inbox still reaches the raw fallback below, which dials.
         let mut observed_live_direct: Option<bool> = None;
+        let mut transport_relayed = false;
         let preferred_raw_receipt = if Self::preferred_raw_attempt_allowed(&config, || {
             let observed = &mut observed_live_direct;
             async move {
@@ -14504,7 +14522,10 @@ impl Agent {
                 )
                 .await
             {
-                Ok(path) => Some(dm_send::raw_quic_receipt_for_path(path)),
+                Ok((path, relayed)) => {
+                    transport_relayed = relayed;
+                    Some(dm_send::raw_quic_receipt_for_path(path))
+                }
                 Err(e) => {
                     tracing::debug!(
                         target: "x0x::direct",
@@ -14593,7 +14614,7 @@ impl Agent {
         } else {
             match preferred_raw_err {
                 Some(e) => Err(Self::map_raw_quic_dm_error(e)),
-                None => self
+                None => match self
                     .send_direct_raw_quic(
                         to,
                         &payload,
@@ -14604,9 +14625,13 @@ impl Agent {
                         bound_machine,
                     )
                     .await
-                    .map(dm_send::raw_quic_receipt_for_path)
-                    .map_err(Self::map_raw_quic_dm_error)
-                    .map(|receipt| (receipt, None)),
+                {
+                    Ok((path, relayed)) => {
+                        transport_relayed = relayed;
+                        Ok((dm_send::raw_quic_receipt_for_path(path), None))
+                    }
+                    Err(e) => Err(Self::map_raw_quic_dm_error(e)),
+                },
             }
         };
 
@@ -14669,7 +14694,11 @@ impl Agent {
         match result {
             Ok(receipt) => {
                 self.direct_messaging
-                    .record_outgoing_succeeded(*to, receipt.0.path);
+                    .record_outgoing_succeeded_with_transport(
+                        *to,
+                        receipt.0.path,
+                        transport_relayed,
+                    );
                 // X0X-0070b: every direct-DM success clears the relay engine's
                 // per-peer failure history. A peer that had crossed
                 // `needs_relay` and now recovers a direct path increments
@@ -15174,12 +15203,16 @@ impl Agent {
             .send_direct_pinned_admitted_inner(to, payload, admission, resolve_within)
             .await;
         match &result {
-            Ok(_) => self
+            Ok((_, transport_relayed)) => self
                 .direct_messaging
-                .record_outgoing_succeeded(*to, dm::DmPath::RawQuic),
+                .record_outgoing_succeeded_with_transport(
+                    *to,
+                    dm::DmPath::RawQuic,
+                    *transport_relayed,
+                ),
             Err(_) => self.direct_messaging.record_outgoing_failed(*to),
         }
-        result
+        result.map(|(receipt, _)| receipt)
     }
 
     async fn send_direct_pinned_admitted_inner(
@@ -15188,12 +15221,13 @@ impl Agent {
         payload: &[u8],
         admission: &dm::ArtifactAdmission,
         resolve_within: std::time::Duration,
-    ) -> Result<dm::DmReceipt, dm::DmError> {
+    ) -> Result<(dm::DmReceipt, bool), dm::DmError> {
         #[cfg(test)]
         if self.network.is_none() {
             return self
                 .pinned_admission_standin(to, admission, resolve_within)
-                .await;
+                .await
+                .map(|receipt| (receipt, false));
         }
         let send_start = std::time::Instant::now();
         let network = self
@@ -15255,7 +15289,11 @@ impl Agent {
             bytes = payload.len(),
             dur_ms = send_start.elapsed().as_millis() as u64,
         );
-        Ok(dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic))
+        let transport_relayed = network.is_peer_relayed(&target.ant_peer_id).await;
+        Ok((
+            dm_send::raw_quic_receipt_for_path(dm::DmPath::RawQuic),
+            transport_relayed,
+        ))
     }
 
     /// A08 (amendment of 10 Dec 2026): the single gossip-inbox leg a join
@@ -16728,7 +16766,7 @@ impl Agent {
         cold_wait: Option<ColdWait>,
         upload_class: network::upload_cap::UploadClass,
         bound_machine: Option<identity::MachineId>,
-    ) -> error::NetworkResult<dm::DmPath> {
+    ) -> error::NetworkResult<(dm::DmPath, bool)> {
         let send_start = std::time::Instant::now();
         // x0x #1207 (P2): ONE absolute deadline, from the start of this raw
         // attempt, for every resolution read of an opted-in send. The
@@ -16749,7 +16787,8 @@ impl Agent {
         if self.network.is_none() && pinned_standin_is_strict(&self.identity.agent_id()) {
             return self
                 .general_raw_standin(agent_id, payload, &agent_prefix, send_start, cold)
-                .await;
+                .await
+                .map(|path| (path, false));
         }
         let network = self.network.as_ref().ok_or_else(|| {
             tracing::warn!(
@@ -16880,7 +16919,8 @@ impl Agent {
                     path = ?path,
                     "direct message sent"
                 );
-                Ok(path)
+                let transport_relayed = network.is_peer_relayed(&ant_peer_id).await;
+                Ok((path, transport_relayed))
             }
             Err(e) => {
                 tracing::warn!(
@@ -45252,6 +45292,133 @@ mod tests {
             .expect("sub open");
         assert_eq!(msg.sender, alice.agent_id());
         assert_eq!(msg.payload, b"live-cap-machine-link");
+
+        alice.shutdown().await;
+        bob.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn issue2455_masque_relayed_raw_quic_dm_counts_as_outgoing_path_relayed() {
+        let plane = "issue2455-masque-relayed-dm-stats";
+        let fabric = network::sim::SimFabric::new(2455);
+        network::sim::register(plane, &fabric);
+
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let build_agent = |name: &str, host: u8| {
+            let adir = dir.path().join(name);
+            let net = network::NetworkConfig {
+                bind_addr: Some(std::net::SocketAddr::from(([198, 18, 24, host], 5483))),
+                network_id: Some(plane.to_string()),
+                bootstrap_nodes: Vec::new(),
+                mdns_enabled: false,
+                port_mapping_enabled: false,
+                ..network::NetworkConfig::default()
+            };
+            async move {
+                Agent::builder()
+                    .with_identity_dir(&adir)
+                    .with_machine_key(adir.join("machine.key"))
+                    .with_agent_key_path(adir.join("agent.key"))
+                    .with_user_key_path(adir.join("user.key"))
+                    .with_agent_cert_path(adir.join("agent.cert"))
+                    .with_contact_store_path(adir.join("contacts.json"))
+                    .with_peer_cache_dir(adir.join("peers"))
+                    .with_peer_cache_disabled()
+                    .with_network_config(net)
+                    .build()
+                    .await
+                    .expect("build sim agent")
+            }
+        };
+
+        let alice = build_agent("alice", 1).await;
+        let bob = build_agent("bob", 2).await;
+        alice.join_network().await.expect("alice join");
+        bob.join_network().await.expect("bob join");
+
+        let alice_addr = std::net::SocketAddr::from(([198, 18, 24, 1], 5483));
+        let bob_addr = std::net::SocketAddr::from(([198, 18, 24, 2], 5483));
+        alice
+            .network()
+            .expect("alice net")
+            .connect_addr(bob_addr)
+            .await
+            .expect("sim connect");
+
+        let now_secs = Agent::unix_timestamp_secs();
+        alice.set_contact_trusted_for_testing(bob.agent_id()).await;
+        bob.set_contact_trusted_for_testing(alice.agent_id()).await;
+        alice
+            .insert_discovered_agent_for_testing(test_discovered_agent(
+                bob.agent_id(),
+                bob.machine_id(),
+                vec![bob_addr],
+                now_secs,
+            ))
+            .await;
+        bob.insert_discovered_agent_for_testing(test_discovered_agent(
+            alice.agent_id(),
+            alice.machine_id(),
+            vec![alice_addr],
+            now_secs,
+        ))
+        .await;
+
+        let mut bob_sub = bob.subscribe_direct();
+        let acked_cfg = dm::DmSendConfig {
+            require_durable_app_ack: false,
+            prefer_raw_quic_if_connected: true,
+            stop_fallback_on_raw_error: true,
+            raw_quic_receive_ack_timeout: Some(std::time::Duration::from_secs(2)),
+            ..dm::DmSendConfig::default()
+        };
+
+        let r1 = alice
+            .send_direct_with_config(&bob.agent_id(), b"direct-acked".to_vec(), acked_cfg.clone())
+            .await
+            .expect("direct acked send");
+        assert_eq!(r1.path, dm::DmPath::RawQuicAcked);
+
+        let snap_direct = alice.direct_messaging().diagnostics_snapshot();
+        assert_eq!(snap_direct.stats.outgoing_path_raw_quic, 1);
+        assert_eq!(snap_direct.stats.outgoing_path_relayed, 0);
+        let bob_hex = hex::encode(bob.agent_id().as_bytes());
+        assert_eq!(
+            snap_direct.per_peer[&bob_hex].preferred_path,
+            "raw_quic_acked"
+        );
+
+        assert!(fabric.set_link_traversal_method(
+            ant_quic::PeerId(alice.machine_id().0),
+            ant_quic::PeerId(bob.machine_id().0),
+            ant_quic::TraversalMethod::Relay,
+        ));
+        let r2 = alice
+            .send_direct_with_config(&bob.agent_id(), b"relayed-acked".to_vec(), acked_cfg)
+            .await
+            .expect("relayed acked send");
+        assert_eq!(r2.path, dm::DmPath::RawQuicAcked);
+
+        let snap_relayed = alice.direct_messaging().diagnostics_snapshot();
+        assert_eq!(snap_relayed.stats.outgoing_path_raw_quic, 1);
+        assert_eq!(snap_relayed.stats.outgoing_path_relayed, 1);
+        assert_eq!(snap_relayed.per_peer[&bob_hex].preferred_path, "relayed");
+
+        for expected in [b"direct-acked".as_slice(), b"relayed-acked".as_slice()] {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), bob_sub.recv())
+                .await
+                .expect("bob receives DM")
+                .expect("sub open");
+            assert_eq!(msg.sender, alice.agent_id());
+            assert_eq!(msg.payload.as_slice(), expected);
+        }
+        assert_eq!(
+            bob.direct_messaging()
+                .diagnostics_snapshot()
+                .stats
+                .incoming_trust_rejected,
+            0
+        );
 
         alice.shutdown().await;
         bob.shutdown().await;
