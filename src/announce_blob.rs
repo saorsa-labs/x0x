@@ -75,6 +75,27 @@ pub(crate) const BLOB_FETCH_TIMEOUT_SECS: u64 = 5;
 /// fetcher's 5 s deadline.
 const MIN_RESPONSE_INTERVAL_SECS: u64 = 1;
 
+/// How long a response from the topic is kept for a fetch that has not
+/// started yet. The owner answers a digest once per
+/// [`MIN_RESPONSE_INTERVAL_SECS`] and every subscriber receives that answer.
+/// A peer whose fetch starts after the answer arrived gets no second one:
+/// the owner drops its request. That peer must find the first answer here.
+const EARLY_RESPONSE_TTL_SECS: u64 = BLOB_FETCH_TIMEOUT_SECS;
+
+/// Most responses kept at one time.
+const EARLY_RESPONSE_MAX_ENTRIES: usize = 64;
+
+/// Largest pair kept. A certificate pair is about 7 KiB.
+const EARLY_RESPONSE_MAX_BYTES: usize = 16 * 1024;
+
+/// One response from the topic. The bytes are not verified.
+struct EarlyResponse {
+    /// BLAKE3 of `pair_bytes`: the digest a fetch for these bytes asks for.
+    digest: [u8; 32],
+    pair_bytes: Vec<u8>,
+    received_at: std::time::Instant,
+}
+
 /// The serving daemon's current `(user_id, agent_certificate)` pair, shared
 /// with the responder task so pair rotations are read live per request.
 ///
@@ -293,6 +314,11 @@ pub struct AnnounceBlobCache {
     cert_recovery_attempts: std::sync::Mutex<CertRecoveryAttempts>,
     /// Wakes a batch waiting for a shared fetch slot.
     budget_notify: std::sync::Arc<tokio::sync::Notify>,
+    /// Responses that arrived in the last [`EARLY_RESPONSE_TTL_SECS`],
+    /// oldest first.
+    early_responses: std::sync::Mutex<VecDeque<EarlyResponse>>,
+    /// Changes each time a response is kept, so a waiting fetch looks again.
+    early_response_kept: tokio::sync::watch::Sender<u64>,
     #[cfg(test)]
     bounded_fetch_fails: AtomicBool,
     /// When set, a recovery fetch records its two topics and does not
@@ -373,6 +399,8 @@ impl AnnounceBlobCache {
             stats_fetches_failed: AtomicU64::new(0),
             cert_recovery_attempts: std::sync::Mutex::new(CertRecoveryAttempts::default()),
             budget_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            early_responses: std::sync::Mutex::new(VecDeque::new()),
+            early_response_kept: tokio::sync::watch::Sender::new(0),
             #[cfg(test)]
             bounded_fetch_fails: AtomicBool::new(false),
             #[cfg(test)]
@@ -537,6 +565,58 @@ impl AnnounceBlobCache {
             }
         });
         None
+    }
+
+    /// Keep one response from the topic for a fetch that can start later.
+    fn keep_early_response(&self, pair_bytes: Vec<u8>) {
+        if pair_bytes.len() > EARLY_RESPONSE_MAX_BYTES {
+            return;
+        }
+        let digest = *blake3::hash(&pair_bytes).as_bytes();
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(EARLY_RESPONSE_TTL_SECS);
+        {
+            let mut kept = self
+                .early_responses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            kept.retain(|response| {
+                response.digest != digest && now.duration_since(response.received_at) < ttl
+            });
+            if kept.len() >= EARLY_RESPONSE_MAX_ENTRIES {
+                kept.pop_front();
+            }
+            kept.push_back(EarlyResponse {
+                digest,
+                pair_bytes,
+                received_at: now,
+            });
+        }
+        self.early_response_kept
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// A kept response for `digest` that passes the complete verifier.
+    ///
+    /// A kept response that fails the verifier is not an error here: the
+    /// fetch continues, and a response to its own request decides.
+    fn verified_early_response(
+        &self,
+        digest: &[u8; 32],
+        expected_agent_id: &identity::AgentId,
+    ) -> Option<CachedBlob> {
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(EARLY_RESPONSE_TTL_SECS);
+        let pair_bytes = self
+            .early_responses
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .find(|response| {
+                response.digest == *digest && now.duration_since(response.received_at) < ttl
+            })
+            .map(|response| response.pair_bytes.clone())?;
+        select_and_verify_fetched_blob(&pair_bytes, digest, expected_agent_id, 0)?.ok()
     }
 
     /// Wakes batches waiting for a shared fetch slot.
@@ -1060,6 +1140,14 @@ async fn fetch_and_verify(
     machine_id: &identity::MachineId,
 ) -> Result<CachedBlob, String> {
     let mut responses = pubsub.subscribe(ANNOUNCE_BLOB_TOPIC.to_string()).await;
+    let mut early = cache.early_response_kept.subscribe();
+
+    // The owner's answer to another peer's request can arrive before this
+    // fetch starts. The owner then drops this fetch's request, so use the
+    // answer that is already here and send no request.
+    if let Some(blob) = cache.verified_early_response(digest, expected_agent_id) {
+        return Ok(blob);
+    }
 
     // `encode_blob_request` returns domain-prefixed bytes; both carriers
     // publish the same prefixed payload and the responder's decoder strips
@@ -1104,7 +1192,18 @@ async fn fetch_and_verify(
                 .fetch_add(1, Ordering::Relaxed);
             return Err("announce blob fetch timed out".to_string());
         }
-        let message = match tokio::time::timeout(remaining, responses.recv()).await {
+        let received = tokio::select! {
+            received = tokio::time::timeout(remaining, responses.recv()) => received,
+            // A response that reached the node before `responses` existed is
+            // kept by the responder task, possibly after the look above.
+            Ok(()) = early.changed() => {
+                if let Some(blob) = cache.verified_early_response(digest, expected_agent_id) {
+                    return Ok(blob);
+                }
+                continue;
+            }
+        };
+        let message = match received {
             Ok(Some(message)) => message,
             Ok(None) => {
                 #[cfg(test)]
@@ -1370,6 +1469,13 @@ pub(crate) async fn spawn_blob_responder_with_consent(
                 break;
             };
             if !message.verified || message.sender.is_none() {
+                continue;
+            }
+            if let Some(encoded) = message.payload.strip_prefix(ANNOUNCE_BLOB_RESPONSE_DOMAIN) {
+                // Another node's answer. A local fetch for it can start later.
+                if let Some(response) = decode_blob_response(encoded) {
+                    cache.keep_early_response(response.announcement_bytes);
+                }
                 continue;
             }
             let Some(encoded) = message.payload.strip_prefix(ANNOUNCE_BLOB_REQUEST_DOMAIN) else {
@@ -2607,5 +2713,159 @@ mod tests {
             responder.abort();
             counter_task.abort();
         }
+
+        /// The owner answers a digest once per second, and every peer on the
+        /// topic receives that answer. A peer whose fetch starts after the
+        /// answer arrived must use it. Without it the owner drops the peer's
+        /// request, the fetch times out, and the certificate arrives with the
+        /// owner's next heartbeat (v0.64.0 shakedown, finding D1).
+        #[tokio::test]
+        async fn fetch_started_after_the_owners_answer_uses_that_answer() {
+            let (cert, user_kp, agent_kp) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let agent_id = agent_kp.agent_id();
+            let machine_id = crate::identity::MachineId([0x77; 32]);
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+
+            let pubsub = make_pubsub().await;
+            let (counts, counter_task) = spawn_response_counter(&pubsub).await;
+            let owner_cache = Arc::new(AnnounceBlobCache::new(None));
+            let owner = spawn_blob_responder(
+                Arc::clone(&pubsub),
+                Arc::clone(&owner_cache),
+                shared_cert_pair(user_id, Some(cert.clone())),
+            )
+            .await
+            .expect("owner responder spawns");
+            // The late peer runs a responder for its own (absent) pair, as
+            // every daemon does. That task keeps the answers it sees.
+            let late_cache = Arc::new(AnnounceBlobCache::new(None));
+            let late = spawn_blob_responder(
+                Arc::clone(&pubsub),
+                Arc::clone(&late_cache),
+                shared_cert_pair(None, None),
+            )
+            .await
+            .expect("late peer responder spawns");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // Another peer asks first. The owner answers once.
+            let first_requester = crate::identity::AgentKeypair::generate()
+                .expect("requester keypair")
+                .agent_id();
+            pubsub
+                .publish(
+                    ANNOUNCE_BLOB_TOPIC.to_string(),
+                    Bytes::from(encode_blob_request(&digest, &first_requester)),
+                )
+                .await
+                .expect("publish the first request");
+            wait_for_response_count(&counts, &digest, 1).await;
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while *late_cache.early_response_kept.borrow() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the late peer did not keep the owner's answer"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            // The late peer's fetch starts now, after the answer arrived.
+            let immediate = late_cache
+                .ensure_blob(&pubsub, &digest, 7, &agent_id, &machine_id)
+                .await;
+            assert!(immediate.is_none(), "a miss returns None and fetches");
+            let filled = wait_for_blob(&late_cache, &digest, 3)
+                .await
+                .expect("the late fetch must use the answer that already arrived");
+            assert_eq!(filled.user_id, user_id);
+            assert_eq!(
+                filled
+                    .agent_certificate
+                    .as_ref()
+                    .and_then(|c| c.agent_id().ok()),
+                Some(agent_id)
+            );
+
+            // The late fetch sent no request, so the owner saw one request
+            // and published one answer.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(
+                owner_cache.snapshot().diagnostics.verified_requests_decoded,
+                1,
+                "the late fetch must not send a request"
+            );
+            assert_eq!(response_count(&counts, &digest), 1);
+
+            owner.abort();
+            late.abort();
+            counter_task.abort();
+        }
+
+        /// A response can reach the node before the fetch subscribes and be
+        /// kept only after the fetch looked. The waiting fetch must take it.
+        #[tokio::test]
+        async fn waiting_fetch_takes_a_response_kept_after_it_started() {
+            let (cert, user_kp, agent_kp) = issued_cert();
+            let user_id = Some(user_kp.user_id());
+            let agent_id = agent_kp.agent_id();
+            let machine_id = crate::identity::MachineId([0x77; 32]);
+            let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert.clone()));
+
+            // No owner answers on this pubsub.
+            let pubsub = make_pubsub().await;
+            let cache = Arc::new(AnnounceBlobCache::new(None));
+            cache
+                .ensure_blob(&pubsub, &digest, 7, &agent_id, &machine_id)
+                .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(cache.get(&digest).await.is_none());
+
+            cache.keep_early_response(pair_bytes(&user_id, &Some(cert)));
+            let filled = wait_for_blob(&cache, &digest, 3)
+                .await
+                .expect("the waiting fetch must take the kept response");
+            assert_eq!(filled.user_id, user_id);
+        }
+    }
+
+    #[test]
+    fn early_response_is_bound_by_age_size_count_and_agent() {
+        let (cert, user_kp, agent_kp) = issued_cert();
+        let user_id = Some(user_kp.user_id());
+        let bytes = pair_bytes(&user_id, &Some(cert.clone()));
+        let digest = crate::announce_v3::cert_digest(&user_id, &Some(cert));
+        let cache = AnnounceBlobCache::new(None);
+
+        cache.keep_early_response(bytes.clone());
+        assert!(cache
+            .verified_early_response(&digest, &agent_kp.agent_id())
+            .is_some());
+        // The certificate binds one agent. Another agent that announces the
+        // same digest gets nothing.
+        let other = AgentKeypair::generate().expect("agent keypair").agent_id();
+        assert!(cache.verified_early_response(&digest, &other).is_none());
+
+        // A response older than the window is not used.
+        {
+            let mut kept = cache.early_responses.lock().expect("lock");
+            kept[0].received_at = kept[0]
+                .received_at
+                .checked_sub(std::time::Duration::from_secs(EARLY_RESPONSE_TTL_SECS + 1))
+                .expect("the host has been up for longer than the window");
+        }
+        assert!(cache
+            .verified_early_response(&digest, &agent_kp.agent_id())
+            .is_none());
+
+        // Oversized bytes are not kept, and the count has a limit.
+        cache.keep_early_response(vec![0u8; EARLY_RESPONSE_MAX_BYTES + 1]);
+        for n in 0..=EARLY_RESPONSE_MAX_ENTRIES {
+            cache.keep_early_response(n.to_le_bytes().to_vec());
+        }
+        let kept = cache.early_responses.lock().expect("lock");
+        assert_eq!(kept.len(), EARLY_RESPONSE_MAX_ENTRIES);
+        assert!(kept.iter().all(|r| r.pair_bytes.len() <= 8));
+        assert_eq!(kept[0].pair_bytes, 1usize.to_le_bytes().to_vec());
     }
 }
