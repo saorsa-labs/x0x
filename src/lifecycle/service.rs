@@ -6,6 +6,26 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
+#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
+use crate::cli::commands::purge::daemon_name_argument;
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+use crate::cli::commands::purge::program_basename;
+#[cfg(target_os = "macos")]
+use crate::cli::commands::purge::read_plist_as_json;
+#[cfg(target_os = "windows")]
+use crate::cli::commands::purge::WINDOWS_WRAPPER_FILE_NAME;
+#[cfg(any(test, target_os = "macos"))]
+use crate::cli::commands::purge::{
+    launchd_job_arguments, launchd_job_argv, wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL,
+};
+#[cfg(test)]
+use crate::cli::commands::purge::{
+    launchd_job_targets_instance, systemd_unit_targets_instance, windows_wrapper_targets_instance,
+};
+#[cfg(any(test, target_os = "linux"))]
+use crate::cli::commands::purge::{
+    systemd_directive, systemd_environment_words, systemd_service_lines, systemd_unquote,
+};
 use crate::cli::{DaemonClient, OutputFormat};
 
 /// Bounded timeout for doctor's first `/health` probe (matches `ensure_running`).
@@ -1172,51 +1192,7 @@ fn write_doctor_bundle(
     write_doctor_bundle_value(doctor_bundle_value(health, report)?, target)
 }
 
-/// Discovered daemon instance entry from `<data_dir>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredInstance {
-    /// `None` for the default instance (`<data_dir>/x0x`), `Some(name)` for `<data_dir>/x0x-<name>`.
-    pub name: Option<String>,
-    /// Path to the instance's `api.port` file.
-    pub port_file: std::path::PathBuf,
-}
-
-/// Enumerate default and named instances that have an `api.port` file in `data_dir`.
-///
-/// Default comes first (if present), followed by named instances sorted by name.
-pub fn collect_instances(data_dir: &Path) -> Vec<DiscoveredInstance> {
-    let mut found = Vec::new();
-
-    let default_port = data_dir.join("x0x").join("api.port");
-    if default_port.exists() {
-        found.push(DiscoveredInstance {
-            name: None,
-            port_file: default_port,
-        });
-    }
-
-    let mut named = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(instance) = name_str.strip_prefix("x0x-") {
-                if !instance.is_empty() {
-                    let port_file = entry.path().join("api.port");
-                    if port_file.exists() {
-                        named.push(DiscoveredInstance {
-                            name: Some(instance.to_string()),
-                            port_file,
-                        });
-                    }
-                }
-            }
-        }
-    }
-    named.sort_by(|a, b| a.name.cmp(&b.name));
-    found.extend(named);
-    found
-}
+pub use crate::cli::commands::lifecycle::{collect_instances, DiscoveredInstance};
 
 /// `x0x instances` — list running daemon instances.
 pub async fn instances() -> Result<()> {
@@ -1385,98 +1361,6 @@ fn render_systemd_unit(executable: &str, args: &[String]) -> Result<String> {
         env_key = crate::upgrade::restart::SYSTEMD_TEMPLATE_ENV_KEY,
         template_version = AUTOSTART_TEMPLATE_VERSION,
     ))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_logical_lines(unit: &str) -> Vec<String> {
-    let mut logical = Vec::new();
-    let mut pending: Option<String> = None;
-    for raw in unit.lines() {
-        let stripped = raw.trim_start();
-        if stripped.starts_with('#') || stripped.starts_with(';') {
-            continue;
-        }
-        let mut line = pending.take().unwrap_or_default();
-        let backslashes = raw.len() - raw.trim_end_matches('\\').len();
-        if !backslashes.is_multiple_of(2) {
-            line.push_str(&raw[..raw.len() - 1]);
-            line.push(' ');
-            pending = Some(line);
-        } else {
-            line.push_str(raw);
-            logical.push(line.trim().to_string());
-        }
-    }
-    logical.extend(pending.map(|line| line.trim().to_string()));
-    logical
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_service_lines(unit: &str) -> Vec<String> {
-    let mut in_service = false;
-    systemd_logical_lines(unit)
-        .into_iter()
-        .filter(|line| {
-            if line.starts_with('[') {
-                in_service = line == "[Service]";
-                false
-            } else {
-                in_service && !line.is_empty()
-            }
-        })
-        .collect()
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_directive(line: &str) -> Option<(&str, &str)> {
-    line.split_once('=')
-        .map(|(key, value)| (key.trim(), value.trim()))
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_environment_words(value: &str) -> Vec<&str> {
-    let mut words = Vec::new();
-    let mut chars = value.char_indices().peekable();
-    while let Some(&(start, c)) = chars.peek() {
-        if c.is_whitespace() {
-            chars.next();
-            continue;
-        }
-        let mut end = value.len();
-        let mut quote = None;
-        while let Some((index, c)) = chars.next() {
-            match (c, quote) {
-                ('\\', _) => {
-                    chars.next();
-                }
-                ('"' | '\'', None) => quote = Some(c),
-                (c, Some(q)) if c == q => quote = None,
-                (c, None) if c.is_whitespace() => {
-                    end = index;
-                    break;
-                }
-                _ => {}
-            }
-        }
-        words.push(&value[start..end]);
-    }
-    words
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_unquote(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    let mut quote = None;
-    let mut chars = word.chars();
-    while let Some(c) = chars.next() {
-        match (c, quote) {
-            ('\\', _) => out.extend(chars.next()),
-            ('"' | '\'', None) => quote = Some(c),
-            (c, Some(q)) if c == q => quote = None,
-            (c, _) => out.push(c),
-        }
-    }
-    out
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -1696,13 +1580,6 @@ fn render_launchd_plist_with(
 /// template's marker lines must stay exactly what that readback parses.
 #[cfg(any(test, target_os = "windows"))]
 const WINDOWS_WRAPPER_TEMPLATE: &str = include_str!("windows-wrapper.ps1");
-
-/// File name of the generated wrapper inside the config directory. Only the
-/// Windows autostart/remove drivers use it; tests render the template
-/// directly.
-#[cfg(any(test, target_os = "windows"))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-const WINDOWS_WRAPPER_FILE_NAME: &str = "x0xd-wrapper.ps1";
 
 /// Scheduled-task name the Windows autostart registers.
 #[cfg(target_os = "windows")]
@@ -1946,12 +1823,6 @@ fn replace_launchd_job(domain: &str, label: &str, plist: &Path, bytes: &[u8]) ->
     }
     Ok(())
 }
-
-/// Label of the launchd job `x0x autostart` installs. One label serves
-/// every `--name`: a second instance's autostart is refused rather than
-/// replacing the first instance's job (`existing_job_conflict`).
-#[cfg(any(test, target_os = "macos"))]
-const AUTOSTART_LAUNCHD_LABEL: &str = "com.saorsalabs.x0xd";
 
 /// The config file x0xd started with `HOME=home` and no `--config` reads
 /// for instance `name`.
@@ -2308,13 +2179,6 @@ pub(crate) enum RepairVerdict {
     NotAnX0xdJob,
 }
 
-/// Basename of an executable path (`ProgramArguments[0]` / `ExecStart`),
-/// ignoring any directory prefix.
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
-fn program_basename(program: &str) -> &str {
-    program.rsplit('/').next().unwrap_or(program)
-}
-
 /// Classify one launchd job (a plist converted to JSON) for `--repair`.
 ///
 /// Kept free of `launchctl`/`plutil` so the decision table is testable on any
@@ -2412,42 +2276,6 @@ pub(crate) fn classify_launchd_job(plist: &serde_json::Value) -> RepairVerdict {
             has_env_dict: env.is_some_and(|e| e.is_object()),
         }
     }
-}
-
-/// The first `--name value` or `--name=value` in a daemon's arguments, as
-/// x0xd reads it (`cli_name_argument`).
-#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn daemon_name_argument(args: &[String]) -> Option<String> {
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--name" {
-            return args.next().cloned();
-        }
-        if let Some(value) = arg.strip_prefix("--name=") {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
-/// The arguments launchd passes: `ProgramArguments`, or none for a job
-/// that sets only `Program` (#2108 review). `None` when they are not text.
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_job_argv(job: &serde_json::Value) -> Option<Vec<String>> {
-    match job.get("ProgramArguments") {
-        None => Some(Vec::new()),
-        Some(_) => launchd_job_arguments(job),
-    }
-}
-
-/// The arguments of a launchd job (`ProgramArguments`), if they are text.
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_job_arguments(job: &serde_json::Value) -> Option<Vec<String>> {
-    job.get("ProgramArguments")?
-        .as_array()?
-        .iter()
-        .map(|value| value.as_str().map(str::to_owned))
-        .collect()
 }
 
 /// The instance an x0xd launchd job starts: `Some(None)` for the default
@@ -2555,32 +2383,6 @@ fn label_matches_x0xd_instance(label: &str, name: Option<&str>) -> bool {
                 || label.ends_with(&format!(".x0xd-{n}"))
         }
     }
-}
-
-#[cfg(any(test, target_os = "macos"))]
-fn wrapper_x0xd_instance(job: &serde_json::Value) -> Option<Option<String>> {
-    let mut tokens: Vec<String> = Vec::new();
-    if let Some(program) = job.get("Program").and_then(|v| v.as_str()) {
-        tokens.push(program.to_owned());
-    }
-    if let Some(args) = launchd_job_arguments(job) {
-        for arg in args {
-            if arg.chars().any(char::is_whitespace) {
-                for sub in arg.split_whitespace() {
-                    let cleaned = sub.trim_matches(|c| matches!(c, '"' | '\'' | ';' | '&' | '|'));
-                    if !cleaned.is_empty() {
-                        tokens.push(cleaned.to_owned());
-                    }
-                }
-            } else {
-                tokens.push(arg);
-            }
-        }
-    }
-    let idx = tokens
-        .iter()
-        .position(|tok| program_basename(tok) == "x0xd")?;
-    Some(daemon_name_argument(&tokens[idx + 1..]))
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -3481,22 +3283,6 @@ fn plist_to_json(bytes: &[u8]) -> Result<serde_json::Value> {
     Ok(serde_json::from_slice(&plutil_convert("json", bytes)?)?)
 }
 
-/// Convert a plist to JSON via `plutil`. `Ok(None)` when the file is not a
-/// parseable plist (deliberately not an error — the directory holds other
-/// people's agents).
-#[cfg(target_os = "macos")]
-fn read_plist_as_json(path: &Path) -> Result<Option<serde_json::Value>> {
-    let out = std::process::Command::new("plutil")
-        .args(["-convert", "json", "-o", "-", "--"])
-        .arg(path)
-        .output()
-        .context("failed to run plutil")?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    Ok(serde_json::from_slice(&out.stdout).ok())
-}
-
 /// Add `EnvironmentVariables.X0X_SUPERVISED = "1"` in place, creating the
 /// dictionary only if the job has none. Every other key is untouched.
 #[cfg(target_os = "macos")]
@@ -3579,131 +3365,15 @@ impl AutostartHost for RealAutostartHost {
     }
 }
 
-/// `true` when the single host autostart job is configured to launch
-/// `--name <instance>`.
-///
-/// Used by `x0x --name <n> purge` so it removes autostart before stopping
-/// `<n>`; otherwise `KeepAlive` / `Restart=always` would respawn `<n>` and
-/// recreate its identity directories while purge deletes them.
-pub fn autostart_targets_instance(instance: &str) -> bool {
-    autostart_targets_instance_with(&RealAutostartHost, instance)
-}
+pub use crate::cli::commands::purge::autostart_targets_instance;
 
-#[cfg(any(test, target_os = "macos"))]
-fn launchd_job_targets_instance(job: &serde_json::Value, instance: &str) -> bool {
-    launchd_job_instance(job)
-        .or_else(|| wrapper_x0xd_instance(job))
-        .flatten()
-        .as_deref()
-        == Some(instance)
-}
-
-#[cfg(any(test, target_os = "linux"))]
-fn systemd_unit_targets_instance(unit: &str, instance: &str) -> bool {
-    systemd_service_lines(unit).into_iter().any(|line| {
-        let Some(("ExecStart", value)) = systemd_directive(&line) else {
-            return false;
-        };
-        let tokens: Vec<String> = systemd_environment_words(value)
-            .into_iter()
-            .map(systemd_unquote)
-            .collect();
-        let Some(idx) = tokens
-            .iter()
-            .position(|tok| program_basename(tok) == "x0xd")
-        else {
-            return false;
-        };
-        daemon_name_argument(&tokens[idx + 1..]).as_deref() == Some(instance)
-    })
-}
-
-#[cfg(any(test, target_os = "windows"))]
-fn windows_wrapper_targets_instance(script: &str, instance: &str) -> bool {
-    let Some(line) = script
-        .lines()
-        .find(|line| line.trim_start().starts_with("$x0xArguments"))
-    else {
-        return false;
-    };
-    let Some(start) = line.find("@(") else {
-        return false;
-    };
-    let rest = &line[start + 2..];
-    let Some(end) = rest.rfind(')') else {
-        return false;
-    };
-    let inner = &rest[..end];
-    let mut args = Vec::new();
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\'' {
-            continue;
-        }
-        let mut item = String::new();
-        while let Some(ch) = chars.next() {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    item.push('\'');
-                } else {
-                    break;
-                }
-            } else {
-                item.push(ch);
-            }
-        }
-        args.push(item);
-    }
-    daemon_name_argument(&args).as_deref() == Some(instance)
-}
-
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
-    allow(unused_variables)
-)]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
 fn autostart_targets_instance_with(host: &dyn AutostartHost, instance: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let Ok(home) = host.home_dir() else {
-            return false;
-        };
-        let plist_path = home
-            .join("Library/LaunchAgents")
-            .join(format!("{AUTOSTART_LAUNCHD_LABEL}.plist"));
-        if !plist_path.is_file() {
-            return false;
-        }
-        read_plist_as_json(&plist_path)
-            .ok()
-            .flatten()
-            .is_some_and(|job| launchd_job_targets_instance(&job, instance))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let Ok(config) = host.config_dir() else {
-            return false;
-        };
-        let unit_path = config.join("systemd/user/x0xd.service");
-        std::fs::read_to_string(unit_path)
-            .ok()
-            .is_some_and(|unit| systemd_unit_targets_instance(&unit, instance))
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let Ok(config) = host.config_dir() else {
-            return false;
-        };
-        let wrapper_path = config.join("x0x").join(WINDOWS_WRAPPER_FILE_NAME);
-        std::fs::read_to_string(wrapper_path)
-            .ok()
-            .is_some_and(|script| windows_wrapper_targets_instance(&script, instance))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    false
+    crate::cli::commands::purge::autostart_targets_instance_in(
+        host.home_dir().ok().as_deref(),
+        host.config_dir().ok().as_deref(),
+        instance,
+    )
 }
 
 /// `x0x autostart --remove` — remove autostart configuration.
@@ -3798,198 +3468,7 @@ fn autostart_remove_with(host: &dyn AutostartHost) -> Result<()> {
     Ok(())
 }
 
-/// Parse the state field in `/proc/<pid>/stat` and return `true` when it is `Z` (zombie).
-#[cfg(any(test, target_os = "linux"))]
-fn proc_stat_is_zombie(stat: &str) -> bool {
-    let Some(after_comm) = stat.rfind(')').and_then(|idx| stat.get(idx + 1..)) else {
-        return false;
-    };
-    after_comm.trim_start().starts_with('Z')
-}
-
-/// Return `true` when `/proc/<pid>` is a non-zombie `x0xd` process.
-#[cfg(any(test, target_os = "linux"))]
-fn proc_pid_is_x0xd(pid_dir: &Path) -> bool {
-    if let Ok(stat) = std::fs::read_to_string(pid_dir.join("stat")) {
-        if proc_stat_is_zombie(&stat) {
-            return false;
-        }
-    }
-    if let Ok(exe) = std::fs::read_link(pid_dir.join("exe")) {
-        let text = exe.to_string_lossy();
-        let clean = text.strip_suffix(" (deleted)").unwrap_or(&text);
-        return Path::new(clean).file_name() == Some(std::ffi::OsStr::new("x0xd"));
-    }
-    if let Ok(comm) = std::fs::read_to_string(pid_dir.join("comm")) {
-        return comm.trim() == "x0xd";
-    }
-    false
-}
-
-/// Enumerate non-zombie `x0xd` PIDs in a procfs root, excluding `self_pid`.
-#[cfg(any(test, target_os = "linux"))]
-fn find_x0xd_pids_in_proc(proc_root: &Path, self_pid: u32) -> Vec<u32> {
-    let mut pids = Vec::new();
-    let Ok(entries) = std::fs::read_dir(proc_root) else {
-        return pids;
-    };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        let Ok(pid) = name.parse::<u32>() else {
-            continue;
-        };
-        if pid == 0 || pid == self_pid {
-            continue;
-        }
-        if proc_pid_is_x0xd(&entry.path()) {
-            pids.push(pid);
-        }
-    }
-    pids.sort_unstable();
-    pids
-}
-
-#[cfg(target_os = "macos")]
-fn macos_pid_is_zombie(raw_pid: libc::pid_t) -> bool {
-    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::zeroed();
-    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
-        return false;
-    };
-    // SAFETY: `info` is valid for `expected` bytes; `proc_pidinfo` writes only within `info`.
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            raw_pid,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            info.as_mut_ptr().cast(),
-            expected,
-        )
-    };
-    if rc == expected {
-        // SAFETY: `proc_pidinfo` returned `size_of::<proc_bsdinfo>()`, initializing `info`.
-        let info = unsafe { info.assume_init() };
-        return info.pbi_status == libc::SZOMB;
-    }
-    false
-}
-
-/// Parse PIDs from `tasklist /FI "IMAGENAME eq x0xd.exe" /FO CSV /NH` output.
-#[cfg(any(test, target_os = "windows"))]
-fn parse_windows_tasklist_csv(stdout: &str, self_pid: u32) -> Vec<u32> {
-    let mut pids = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('"') {
-            continue;
-        }
-        let mut fields = trimmed.split("\",\"");
-        let Some(image) = fields.next().map(|s| s.trim_start_matches('"')) else {
-            continue;
-        };
-        if !image.eq_ignore_ascii_case("x0xd.exe") && !image.eq_ignore_ascii_case("x0xd") {
-            continue;
-        }
-        let Some(pid_field) = fields.next().map(|s| s.trim_matches('"')) else {
-            continue;
-        };
-        if let Ok(pid) = pid_field.parse::<u32>() {
-            if pid > 0 && pid != self_pid {
-                pids.push(pid);
-            }
-        }
-    }
-    pids.sort_unstable();
-    pids.dedup();
-    pids
-}
-
-#[cfg(target_os = "macos")]
-fn macos_pid_path(pid: u32) -> Option<std::path::PathBuf> {
-    let pid = libc::c_int::try_from(pid).ok()?;
-    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    let cap = u32::try_from(buf.len()).ok()?;
-    // SAFETY: `proc_pidpath` writes at most `cap` bytes into `buf` and reads only `pid`.
-    let wrote = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), cap) };
-    if wrote <= 0 {
-        return None;
-    }
-    let bytes = std::ffi::CStr::from_bytes_until_nul(&buf).ok()?.to_bytes();
-    Some(std::path::PathBuf::from(std::str::from_utf8(bytes).ok()?))
-}
-
-/// Return PIDs of any currently running `x0xd` daemon processes.
-pub fn find_running_x0xd_pids() -> Result<Vec<u32>> {
-    #[cfg(target_os = "linux")]
-    {
-        Ok(find_x0xd_pids_in_proc(
-            Path::new("/proc"),
-            std::process::id(),
-        ))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        const PROC_ALL_PIDS: u32 = 1;
-        let self_pid = std::process::id();
-        // SAFETY: passing null buffer with size 0 queries the byte capacity needed.
-        let needed = unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
-        if needed <= 0 {
-            return Ok(Vec::new());
-        }
-        let elem_size = std::mem::size_of::<libc::pid_t>();
-        let count = (needed as usize) / elem_size + 64;
-        let mut buf = vec![0 as libc::pid_t; count];
-        let buf_bytes =
-            libc::c_int::try_from(buf.len().saturating_mul(elem_size)).unwrap_or(libc::c_int::MAX);
-        // SAFETY: `buf` has `buf_bytes` bytes available for `proc_listpids`.
-        let actual =
-            unsafe { libc::proc_listpids(PROC_ALL_PIDS, 0, buf.as_mut_ptr().cast(), buf_bytes) };
-        if actual <= 0 {
-            return Ok(Vec::new());
-        }
-        let written = (actual as usize) / elem_size;
-        let mut result = Vec::new();
-        for &raw_pid in &buf[..written.min(buf.len())] {
-            let Ok(pid) = u32::try_from(raw_pid) else {
-                continue;
-            };
-            if pid == 0 || pid == self_pid {
-                continue;
-            }
-            if macos_pid_is_zombie(raw_pid) {
-                continue;
-            }
-            if let Some(exe) = macos_pid_path(pid) {
-                if exe.file_name() == Some(std::ffi::OsStr::new("x0xd")) {
-                    result.push(pid);
-                }
-            }
-        }
-        result.sort_unstable();
-        result.dedup();
-        Ok(result)
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let out = system_command("tasklist")
-            .args(["/FI", "IMAGENAME eq x0xd.exe", "/FO", "CSV", "/NH"])
-            .output()
-            .context("failed to run tasklist")?;
-        if !out.status.success() {
-            return Ok(Vec::new());
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_windows_tasklist_csv(&stdout, std::process::id()))
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    {
-        Ok(Vec::new())
-    }
-}
+pub use crate::cli::commands::lifecycle::find_running_x0xd_pids;
 
 fn discovered_base_url(name: Option<&str>) -> Result<Option<String>> {
     let port_file = crate::cli::commands::user_id::port_file_path(name)?;
@@ -7171,62 +6650,6 @@ mod tests {
         let names: Vec<Option<&str>> = found.iter().map(|inst| inst.name.as_deref()).collect();
         assert_eq!(names, vec![None, Some("alice"), Some("bob")]);
         Ok(())
-    }
-
-    #[test]
-    fn find_x0xd_pids_in_proc_filters_zombies_non_x0xd_and_self() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let proc_root = dir.path();
-
-        // Live x0xd via comm
-        let p101 = proc_root.join("101");
-        std::fs::create_dir_all(&p101)?;
-        std::fs::write(p101.join("stat"), "101 (x0xd) S 1 101 101 0 -1 0\n")?;
-        std::fs::write(p101.join("comm"), "x0xd\n")?;
-
-        // Live x0xd via deleted binary symlink (on Unix) or comm fallback
-        let p102 = proc_root.join("102");
-        std::fs::create_dir_all(&p102)?;
-        std::fs::write(p102.join("stat"), "102 (x0xd) S 1 102 102 0 -1 0\n")?;
-        #[cfg(unix)]
-        std::os::unix::fs::symlink("/usr/local/bin/x0xd (deleted)", p102.join("exe"))?;
-        #[cfg(not(unix))]
-        std::fs::write(p102.join("comm"), "x0xd\n")?;
-
-        // Zombie x0xd (must be excluded)
-        let p103 = proc_root.join("103");
-        std::fs::create_dir_all(&p103)?;
-        std::fs::write(p103.join("stat"), "103 (x0xd) Z 1 103 103 0 -1 0\n")?;
-        std::fs::write(p103.join("comm"), "x0xd\n")?;
-
-        // Different binary
-        let p104 = proc_root.join("104");
-        std::fs::create_dir_all(&p104)?;
-        std::fs::write(p104.join("stat"), "104 (bash) S 1 104 104 0 -1 0\n")?;
-        std::fs::write(p104.join("comm"), "bash\n")?;
-
-        // Self PID (must be excluded)
-        let p200 = proc_root.join("200");
-        std::fs::create_dir_all(&p200)?;
-        std::fs::write(p200.join("stat"), "200 (x0xd) S 1 200 200 0 -1 0\n")?;
-        std::fs::write(p200.join("comm"), "x0xd\n")?;
-
-        // Non-numeric proc entry
-        std::fs::create_dir_all(proc_root.join("self"))?;
-
-        assert_eq!(find_x0xd_pids_in_proc(proc_root, 200), vec![101, 102]);
-        Ok(())
-    }
-
-    #[test]
-    fn parse_windows_tasklist_csv_parses_matching_pids_only() {
-        let csv = "\
-\"x0xd.exe\",\"4120\",\"Console\",\"1\",\"12,340 K\"\r\n\
-\"x0x.exe\",\"4121\",\"Console\",\"1\",\"8,000 K\"\r\n\
-\"x0xd.exe\",\"4122\",\"Console\",\"1\",\"14,000 K\"\r\n\
-INFO: No tasks are running which match the specified criteria.\r\n";
-        assert_eq!(parse_windows_tasklist_csv(csv, 4121), vec![4120, 4122]);
-        assert_eq!(parse_windows_tasklist_csv(csv, 4120), vec![4122]);
     }
 }
 

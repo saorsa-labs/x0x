@@ -5016,7 +5016,7 @@ impl UninstallHost for RealUninstallHost {
     }
 
     fn running_x0xd_pids(&self) -> anyhow::Result<Vec<u32>> {
-        x0x::lifecycle::service::find_running_x0xd_pids()
+        commands::lifecycle::find_running_x0xd_pids()
     }
 
     async fn sleep(&self, duration: std::time::Duration) {
@@ -5066,7 +5066,7 @@ async fn execute_uninstall(
 ) -> anyhow::Result<()> {
     let discovered = host
         .data_dir()
-        .map(|dir| x0x::lifecycle::service::collect_instances(&dir))
+        .map(|dir| commands::lifecycle::collect_instances(&dir))
         .unwrap_or_default();
 
     // Remove autostart before stopping daemons so launchd KeepAlive / systemd
@@ -5182,7 +5182,7 @@ async fn uninstall() -> anyhow::Result<()> {
 
 async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
     if let Some(name) = instance {
-        x0x::server::validate_instance_name(name)?;
+        x0x::cli::validate_instance_name(name)?;
     }
 
     eprintln!("\x1b[31;1m");
@@ -5230,7 +5230,7 @@ async fn purge(instance: Option<&str>) -> anyhow::Result<()> {
     let x0xd_path = x0x_path.parent().map(|p| p.join("x0xd"));
     let remove_autostart = commands::purge::should_remove_autostart(
         instance,
-        instance.is_some_and(x0x::lifecycle::service::autostart_targets_instance),
+        instance.is_some_and(commands::purge::autostart_targets_instance),
     );
     if instance.is_none() {
         eprintln!("  Binary:  {}", x0x_path.display());
