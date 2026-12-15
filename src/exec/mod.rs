@@ -25,7 +25,7 @@ pub use acl::{
 };
 pub use diagnostics::{ExecDiagnostics, ExecDiagnosticsSnapshot};
 pub use protocol::{
-    decode_frame_payload, encode_frame_payload, DenialReason, ExecFrame, ExecRequestId,
-    ExecRunResult, StreamKind, WarningKind, EXEC_DM_PREFIX,
+    decode_frame_payload, decode_frame_payload_quiet, encode_frame_payload, DenialReason,
+    ExecFrame, ExecRequestId, ExecRunResult, StreamKind, WarningKind, EXEC_DM_PREFIX,
 };
 pub use service::{ExecRunOptions, ExecService};

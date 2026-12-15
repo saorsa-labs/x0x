@@ -562,6 +562,25 @@ impl ShareGrant {
     /// # Errors
     /// [`ShareGrantError::Malformed`].
     pub fn from_dm_payload(payload: &[u8]) -> Result<Self, ShareGrantError> {
+        Self::from_dm_payload_inner(payload, true)
+    }
+
+    /// Decode a typed DM payload without logging or incrementing
+    /// `wire_compat` unknown-variant counters.
+    ///
+    /// Use in local/speculative classifiers where user text starting with
+    /// `x0x-sharegrant-v1\0` may be probed alongside real grant frames.
+    ///
+    /// # Errors
+    /// [`ShareGrantError::Malformed`].
+    pub fn from_dm_payload_quiet(payload: &[u8]) -> Result<Self, ShareGrantError> {
+        Self::from_dm_payload_inner(payload, false)
+    }
+
+    fn from_dm_payload_inner(
+        payload: &[u8],
+        report_unknown: bool,
+    ) -> Result<Self, ShareGrantError> {
         let body = payload
             .strip_prefix(SHARE_GRANT_DM_PREFIX)
             .ok_or_else(|| ShareGrantError::Malformed("missing prefix".into()))?;
@@ -569,12 +588,17 @@ impl ShareGrant {
             return Err(ShareGrantError::Malformed("oversized".into()));
         }
         // #1604: an unknown `Grantee` or `ShareCap` variant is counted and
-        // logged by `wire_compat`; the grant is refused.
+        // logged by `wire_compat` on live decode; speculative classifiers
+        // pass `report_unknown = false`.
         let grant: Self = strict_decode(body, MAX_SHARE_GRANT_BYTES as u64).map_err(|e| {
-            ShareGrantError::Malformed(format!(
-                "decode: {}",
-                crate::wire_compat::classify_bincode("ShareGrant", &e)
-            ))
+            if report_unknown {
+                ShareGrantError::Malformed(format!(
+                    "decode: {}",
+                    crate::wire_compat::classify_bincode("ShareGrant", &e)
+                ))
+            } else {
+                ShareGrantError::Malformed(format!("decode: {e}"))
+            }
         })?;
         let canonical = bincode::serialize(&grant)
             .map_err(|e| ShareGrantError::Malformed(format!("re-encode: {e}")))?;

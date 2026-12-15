@@ -1254,20 +1254,30 @@ pub(in crate::server) async fn import_agent_card(
     } else {
         serde_json::Value::Null
     };
-
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "ok": true,
-            "agent_id": card.agent_id,
-            "display_name": card.display_name,
-            "owner_label": owner_label,
-            "trust_level": format!("{effective_trust:?}"),
-            "trust_change_ignored": change_ignored,
-            "groups": card.groups.len(),
-            "stores": card.stores.len(),
-        })),
+    let released_queued_dms = super::contacts::maybe_release_queued_dms(
+        &state,
+        actor.as_ref(),
+        agent_id,
+        trust == x0x::contacts::TrustLevel::Trusted
+            && effective_trust == x0x::contacts::TrustLevel::Trusted,
     )
+    .await;
+
+    let mut body = serde_json::json!({
+        "ok": true,
+        "agent_id": card.agent_id,
+        "display_name": card.display_name,
+        "owner_label": owner_label,
+        "trust_level": format!("{effective_trust:?}"),
+        "trust_change_ignored": change_ignored,
+        "groups": card.groups.len(),
+        "stores": card.stores.len(),
+    });
+    if released_queued_dms > 0 {
+        body["released_queued_dms"] = serde_json::json!(released_queued_dms);
+    }
+
+    (StatusCode::OK, Json(body))
 }
 
 /// Maximum payload size accepted by `POST /agent/sign` / `/agent/verify`,
