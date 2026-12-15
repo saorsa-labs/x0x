@@ -29966,7 +29966,8 @@ impl AgentBuilder {
         } else {
             // #1860: a device without the user key runs on an owner-issued
             // certificate when one binds this agent. Only an explicit
-            // certificate path is read (x0xd always sets one): a library
+            // certificate path is read (x0xd always sets one, to the
+            // default home's `agent.cert` on a default install): a library
             // agent on default paths never picks up a host-wide file.
             let cert_path = self.agent_cert_path.clone();
             let certificate_only = match cert_path.as_deref() {
