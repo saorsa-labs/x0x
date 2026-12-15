@@ -918,7 +918,12 @@ jobs:
             ### Verify SHA-256 Checksums
 
             ```bash
+            # Download and verify the installer before running it
+            curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh
+            curl -sfLO https://github.com/saorsa-labs/x0x/releases/download/${{ github.ref_name }}/install.sh.sha256
             sha256sum -c install.sh.sha256
+
+            # Verify a downloaded release archive (with its .sha256 file alongside)
             sha256sum -c x0x-linux-x64-gnu.tar.gz.sha256
             ```
 
