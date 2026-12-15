@@ -196,7 +196,7 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
             DmPayloadClass::Ephemeral,
         );
     }
-    if crate::exec::protocol::decode_frame_payload(payload).is_ok() {
+    if crate::exec::protocol::decode_frame_payload_quiet(payload).is_ok() {
         return (
             DmContentClassification::protocol("protocol/exec"),
             DmPayloadClass::Ephemeral,
@@ -234,6 +234,73 @@ fn classify_dm_detailed(payload: &[u8]) -> (DmContentClassification, DmPayloadCl
     {
         return (
             DmContentClassification::protocol("protocol/group_recovery"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // A Full relay sends one Leaf Filter push for each topic message it
+    // forwards to each subscribed Leaf, and the push carries that message.
+    if crate::leaf_protocol::LeafFilterMessage::decode_quiet(payload).is_ok()
+        || crate::leaf_protocol::LeafLightPushMessage::decode_quiet(payload).is_ok()
+    {
+        return (
+            DmContentClassification::protocol("protocol/leaf"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Predecessor relay carries a signed V2 join_request_created pubsub
+    // envelope; text starting with the prefix stays Durable.
+    if crate::dm_inbox::is_valid_predecessor_relay_dm(payload) {
+        return (
+            DmContentClassification::protocol("protocol/predecessor_relay"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Share-grant v1/v2 frames have their own durable grant store.
+    if crate::share_grant::ShareGrant::from_dm_payload_quiet(payload).is_ok()
+        || crate::share_grant::names::ShareGrantV2::from_dm_payload_quiet(payload).is_ok()
+    {
+        return (
+            DmContentClassification::protocol("protocol/share_grant"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Direct share-grant revocation push feeds the revocation store.
+    if crate::revocation_push::decode_grant_revocation_push(payload).is_ok() {
+        return (
+            DmContentClassification::protocol("protocol/grant_revocation"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Authority join-request outcome replies are group join control traffic.
+    if crate::groups::join_outcome::JoinRequestOutcome::decode(payload).is_some() {
+        return (
+            DmContentClassification::protocol("protocol/join_outcome"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Share-grant data read/reply/write RPC frames belong to KV/data access.
+    if crate::share_grant::data_read::DataReadRequest::decode(payload).is_some()
+        || crate::share_grant::data_read::DataReadReply::decode(payload).is_some()
+        || crate::share_grant::data_read::DataWriteRequest::decode(payload).is_some()
+    {
+        return (
+            DmContentClassification::protocol("protocol/data_access"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Pure-PQC V4 single-origin and terminal Merkle-batched envelopes.
+    if crate::wire_v4::V4Envelope::decode(payload).is_ok()
+        || crate::wire_v4::V4BatchEnvelope::decode(payload).is_ok()
+    {
+        return (
+            DmContentClassification::protocol("protocol/wire_v4"),
+            DmPayloadClass::Ephemeral,
+        );
+    }
+    // Negentropy range reconciliation carrier frames.
+    if crate::negentropy_carrier::NegentropySyncPacket::decode_quiet(payload).is_ok() {
+        return (
+            DmContentClassification::protocol("protocol/negentropy_sync"),
             DmPayloadClass::Ephemeral,
         );
     }
@@ -575,6 +642,131 @@ mod tests {
     }
 
     #[test]
+    fn leaf_frames_are_ephemeral_and_prefix_text_is_durable() {
+        use crate::leaf_protocol::{
+            LeafFilterMessage, LeafFilterOp, LeafFilterStatus, LeafLightPushMessage,
+            LeafLightPushStatus,
+        };
+
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        let filter = [
+            LeafFilterMessage::Request {
+                request_id: 1,
+                op: LeafFilterOp::Subscribe {
+                    topics: vec![[7; 32]],
+                    lease_secs: 300,
+                },
+            },
+            LeafFilterMessage::Request {
+                request_id: 2,
+                op: LeafFilterOp::Ping,
+            },
+            LeafFilterMessage::Response {
+                request_id: 1,
+                status: LeafFilterStatus::Accepted,
+                active_topic_count: 1,
+                lease_secs: 300,
+            },
+            LeafFilterMessage::Push {
+                topic_id: [7; 32],
+                payload: b"a topic message a relay forwards".to_vec(),
+            },
+        ];
+        let lightpush = [
+            LeafLightPushMessage::Request {
+                request_id: 3,
+                topic: "t".to_string(),
+                payload: b"a topic message a leaf publishes".to_vec(),
+            },
+            LeafLightPushMessage::Response {
+                request_id: 3,
+                status: LeafLightPushStatus::Accepted,
+            },
+        ];
+        let frames = filter
+            .iter()
+            .map(|message| message.encode().expect("encode filter frame"))
+            .chain(
+                lightpush
+                    .iter()
+                    .map(|message| message.encode().expect("encode lightpush frame")),
+            );
+        for frame in frames {
+            assert_eq!(classify_dm_payload(&frame), DmPayloadClass::Ephemeral);
+            assert_eq!(
+                classify_dm_content(&frame),
+                DmContentClassification::protocol("protocol/leaf")
+            );
+        }
+
+        for text in [&b"X0XFLT is how my message starts"[..], b"X0XLTP hello"] {
+            assert_eq!(
+                classify_dm_payload(text),
+                DmPayloadClass::Durable("text/plain")
+            );
+            assert_eq!(
+                classify_dm_content(text),
+                DmContentClassification::user("chat")
+            );
+        }
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
+    }
+
+    #[test]
+    fn leaf_prefix_text_classification_is_quiet() {
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_flt = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        let before_ltp = crate::wire_compat::unknown_variant_count("LeafLightPushMessage");
+
+        for text in [
+            &b"X0XFLT is how my message starts"[..],
+            b"X0XLTP hello",
+            b"X0XFLT\x01\x63",
+            b"X0XLTP\x01\x63",
+        ] {
+            let _ = classify_dm_payload(text);
+            let _ = classify_dm_content(text);
+        }
+
+        assert_eq!(
+            classify_dm_payload(b"X0XFLT is how my message starts"),
+            DmPayloadClass::Durable("text/plain")
+        );
+        assert_eq!(
+            classify_dm_content(b"X0XFLT is how my message starts"),
+            DmContentClassification::user("chat")
+        );
+        assert_eq!(
+            classify_dm_payload(b"X0XLTP hello"),
+            DmPayloadClass::Durable("text/plain")
+        );
+        assert_eq!(
+            classify_dm_content(b"X0XLTP hello"),
+            DmContentClassification::user("chat")
+        );
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            before_flt
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            before_ltp
+        );
+    }
+
+    #[test]
     fn gui_show_typed_dms_are_not_history() {
         for prefix in [
             crate::gui::remote::SHOW_REQUEST_PREFIX,
@@ -809,6 +1001,555 @@ mod tests {
         assert_eq!(
             classify_dm_content(&rec_bytes),
             DmContentClassification::protocol("protocol/group_recovery")
+        );
+    }
+
+    fn build_signed_v2_predecessor_relay_payload(inner_json: &[u8]) -> Vec<u8> {
+        let kp = crate::identity::AgentKeypair::generate().expect("kp");
+        let ctx = crate::gossip::SigningContext::from_keypair(&kp);
+        let topic = "x0x.test.predecessor";
+        let mut signable = Vec::new();
+        signable.extend_from_slice(b"x0x-msg-v2");
+        signable.extend_from_slice(ctx.agent_id.as_bytes());
+        signable.extend_from_slice(topic.as_bytes());
+        signable.extend_from_slice(inner_json);
+        let sig = ctx.sign(&signable).expect("sign v2 pubsub envelope");
+
+        let mut env = Vec::new();
+        env.push(0x02);
+        env.extend_from_slice(ctx.agent_id.as_bytes());
+        env.extend_from_slice(
+            &u16::try_from(ctx.public_key_bytes.len())
+                .expect("pk len")
+                .to_be_bytes(),
+        );
+        env.extend_from_slice(&ctx.public_key_bytes);
+        env.extend_from_slice(&u16::try_from(sig.len()).expect("sig len").to_be_bytes());
+        env.extend_from_slice(&sig);
+        env.extend_from_slice(&u16::try_from(topic.len()).expect("topic len").to_be_bytes());
+        env.extend_from_slice(topic.as_bytes());
+        env.extend_from_slice(inner_json);
+
+        let mut out = crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX.to_vec();
+        out.extend_from_slice(&env);
+        out
+    }
+
+    #[test]
+    fn every_production_typed_dm_prefix_has_history_rule() {
+        use crate::dm_inbox::PRODUCTION_TYPED_DM_PREFIXES;
+        use crate::groups::join_outcome::{JoinRequestOutcome, JoinRequestRefusalReason};
+        use crate::identity::{AgentId, AgentKeypair, MachineId, UserKeypair};
+        use crate::leaf_protocol::{
+            LeafFilterMessage, LeafFilterOp, LeafLightPushMessage, LEAF_FILTER_PREFIX,
+            LEAF_LIGHTPUSH_PREFIX,
+        };
+        use crate::negentropy::{NegentropySession, NegentropyStorage};
+        use crate::negentropy_carrier::{
+            NegentropyNamespace, NegentropyPacketKind, NegentropySyncPacket, NEGENTROPY_SYNC_PREFIX,
+        };
+        use crate::revocation::{RevocationRecord, RevokedSubject, ShareGrantRevocation};
+        use crate::revocation_push::{encode_grant_revocation_push, GRANT_REVOCATION_PUSH_PREFIX};
+        use crate::share_grant::data_read::{
+            DataReadOp, DataReadReply, DataReadRequest, DataReadStatus, DataWriteOp,
+            DataWriteRequest, DATA_READ_REPLY_DM_PREFIX, DATA_READ_REQUEST_DM_PREFIX,
+            DATA_WRITE_REQUEST_DM_PREFIX,
+        };
+        use crate::share_grant::names::{
+            GrantMachineName, GrantNames, ShareGrantV2, SHARE_GRANT_V2_DM_PREFIX,
+        };
+        use crate::share_grant::{Grantee, ShareCap, ShareGrant, SHARE_GRANT_DM_PREFIX};
+        use crate::wire_v4::{
+            V4BatchEnvelope, V4BatchInputItem, V4Envelope, WIRE_V4_BATCH_PREFIX,
+            WIRE_V4_ENVELOPE_PREFIX,
+        };
+
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_counts = [
+            (
+                "ExecFrame",
+                crate::wire_compat::unknown_variant_count("ExecFrame"),
+            ),
+            (
+                "ShareGrant",
+                crate::wire_compat::unknown_variant_count("ShareGrant"),
+            ),
+            (
+                "ShareGrantV2",
+                crate::wire_compat::unknown_variant_count("ShareGrantV2"),
+            ),
+            (
+                "NegentropySyncPacket",
+                crate::wire_compat::unknown_variant_count("NegentropySyncPacket"),
+            ),
+            (
+                "LeafFilterMessage",
+                crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            ),
+            (
+                "LeafLightPushMessage",
+                crate::wire_compat::unknown_variant_count("LeafLightPushMessage"),
+            ),
+            (
+                "RevocationRecord",
+                crate::wire_compat::unknown_variant_count("RevocationRecord"),
+            ),
+            (
+                "GroupPublicMessage",
+                crate::wire_compat::unknown_variant_count("GroupPublicMessage"),
+            ),
+        ];
+
+        let kp = AgentKeypair::generate().expect("agent kp");
+        let owner = UserKeypair::generate().expect("owner kp");
+        let grant = ShareGrant::sign(
+            &owner,
+            [0x11; 32],
+            Grantee::Agent(kp.agent_id()),
+            vec![AgentId([0x22; 32])],
+            vec![ShareCap::Dm],
+            1_000,
+            2_000,
+        )
+        .expect("sign grant");
+        let grant_v1 = grant.to_dm_payload().expect("encode v1 grant");
+        let grant_v2 = ShareGrantV2::sign(
+            &owner,
+            grant.clone(),
+            GrantNames {
+                owner_name: Some("Alice".to_string()),
+                machines: vec![GrantMachineName {
+                    machine_id: MachineId([0x22; 32]),
+                    machine_name: "Laptop".to_string(),
+                }],
+            },
+        )
+        .expect("sign v2 grant")
+        .to_dm_payload()
+        .expect("encode v2 grant");
+
+        let rev_record = RevocationRecord::sign(
+            RevokedSubject::ShareGrant(ShareGrantRevocation {
+                grant_id: [0x33; 32],
+                owner: owner.user_id(),
+                grant_expiry: 2_000,
+            }),
+            owner.public_key(),
+            owner.secret_key(),
+            1_500,
+            None,
+        )
+        .expect("sign revocation");
+        let rev_push = encode_grant_revocation_push(&rev_record).expect("encode rev push");
+
+        let exec_bytes = crate::exec::encode_frame_payload(&crate::exec::ExecFrame::LeaseRenew {
+            request_id: crate::exec::ExecRequestId([7; 16]),
+        })
+        .expect("encode exec");
+        let predecessor_bytes = build_signed_v2_predecessor_relay_payload(
+            br#"{"event":"join_request_created","group_id":"g","revision":1}"#,
+        );
+        let pub_msg = crate::groups::GroupPublicMessage::sign(
+            "g".into(),
+            "h".into(),
+            1,
+            &kp,
+            None,
+            crate::groups::GroupPublicMessageKind::Chat,
+            "hi".into(),
+            1,
+            None,
+            None,
+            None,
+        )
+        .expect("sign group public");
+        let mut group_public = GROUP_PUBLIC_MESSAGE_DM_PREFIX.to_vec();
+        group_public.extend_from_slice(&serde_json::to_vec(&pub_msg).expect("json"));
+
+        let mut kv_delta = KV_STORE_DELTA_DM_PREFIX.to_vec();
+        kv_delta.extend_from_slice(
+            &serde_json::to_vec(&serde_json::json!({
+                "store_id": "s",
+                "peer_id": saorsa_gossip_types::PeerId::new([1; 32]),
+                "delta": crate::kv::KvStoreDelta::new(1),
+            }))
+            .expect("kv delta"),
+        );
+        let mut bootstrap = PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
+        bootstrap.extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
+
+        let join_outcome = JoinRequestOutcome {
+            group_id: "g".to_string(),
+            request_id: "req-1".to_string(),
+            envelope_digest: "aa".repeat(32),
+            reason: JoinRequestRefusalReason::Stale,
+            head: None,
+        }
+        .encode()
+        .expect("encode join outcome");
+
+        let data_read_req = DataReadRequest {
+            request_id: "req-1".to_string(),
+            group: "g".to_string(),
+            store: "s".to_string(),
+            op: DataReadOp::Keys,
+        }
+        .encode()
+        .expect("encode data read request");
+        let data_read_reply = DataReadReply::status("req-1", DataReadStatus::Ok)
+            .encode()
+            .expect("encode data read reply");
+        let data_write_req = DataWriteRequest {
+            request_id: "req-2".to_string(),
+            group: "g".to_string(),
+            store: "s".to_string(),
+            op: DataWriteOp::Delete {
+                key: "k".to_string(),
+            },
+        }
+        .encode()
+        .expect("encode data write request");
+
+        let v4_env = V4Envelope::seal(&kp, [0x44; 32], 1_700_000_000, b"v4 payload")
+            .expect("seal v4")
+            .encode()
+            .expect("encode v4");
+        let v4_batch = V4BatchEnvelope::seal(
+            &kp,
+            1_700_000_000,
+            &[V4BatchInputItem {
+                topic_id: [0x55; 32],
+                item_created_at_secs: 1_700_000_000,
+                payload: b"batch item",
+            }],
+        )
+        .expect("seal v4 batch")
+        .encode()
+        .expect("encode v4 batch");
+
+        let mut neg_session =
+            NegentropySession::new_initiator(NegentropyStorage::from_items(Vec::new()), 4096)
+                .expect("negentropy session");
+        let neg_sync = NegentropySyncPacket {
+            session_id: [0x66; 16],
+            namespace: NegentropyNamespace::DirectoryCards,
+            kind: NegentropyPacketKind::Request,
+            frame: neg_session.initiate().expect("negentropy initiate"),
+        }
+        .encode()
+        .expect("encode negentropy sync");
+
+        let leaf_filter = LeafFilterMessage::Request {
+            request_id: 1,
+            op: LeafFilterOp::Ping,
+        }
+        .encode()
+        .expect("encode leaf filter");
+        let leaf_lightpush = LeafLightPushMessage::Request {
+            request_id: 2,
+            topic: "t".to_string(),
+            payload: b"leaf publish".to_vec(),
+        }
+        .encode()
+        .expect("encode leaf lightpush");
+
+        let mut gui_req = crate::gui::remote::SHOW_REQUEST_PREFIX.to_vec();
+        gui_req.extend_from_slice(&[1, 2, 3]);
+        let mut gui_res = crate::gui::remote::SHOW_RESULT_PREFIX.to_vec();
+        gui_res.extend_from_slice(&[1, 2, 3]);
+        let mut gui_act = crate::gui::remote::ACTIVITY_PREFIX.to_vec();
+        gui_act.extend_from_slice(&[1, 2, 3]);
+
+        // Table covering every entry in PRODUCTION_TYPED_DM_PREFIXES:
+        // (prefix, valid_wire_payload, expected_content_type, is_decode_gated)
+        let cases: Vec<(&[u8], Vec<u8>, &str, bool)> = vec![
+            (
+                crate::exec::EXEC_DM_PREFIX,
+                exec_bytes,
+                "protocol/exec",
+                true,
+            ),
+            (
+                crate::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX,
+                predecessor_bytes,
+                "protocol/predecessor_relay",
+                true,
+            ),
+            (
+                SHARE_GRANT_DM_PREFIX,
+                grant_v1,
+                "protocol/share_grant",
+                true,
+            ),
+            (
+                SHARE_GRANT_V2_DM_PREFIX,
+                grant_v2,
+                "protocol/share_grant",
+                true,
+            ),
+            (
+                GROUP_PUBLIC_MESSAGE_DM_PREFIX,
+                group_public,
+                "protocol/group_public",
+                true,
+            ),
+            (
+                KV_STORE_DELTA_DM_PREFIX,
+                kv_delta,
+                "protocol/kv_delta",
+                true,
+            ),
+            (
+                PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
+                bootstrap,
+                "protocol/group_meta",
+                true,
+            ),
+            (
+                crate::gui::remote::SHOW_REQUEST_PREFIX,
+                gui_req,
+                "protocol/gui_remote",
+                false,
+            ),
+            (
+                crate::gui::remote::SHOW_RESULT_PREFIX,
+                gui_res,
+                "protocol/gui_remote",
+                false,
+            ),
+            (
+                crate::gui::remote::ACTIVITY_PREFIX,
+                gui_act,
+                "protocol/gui_remote",
+                false,
+            ),
+            (
+                GRANT_REVOCATION_PUSH_PREFIX,
+                rev_push,
+                "protocol/grant_revocation",
+                true,
+            ),
+            (
+                crate::groups::join_outcome::JOIN_REQUEST_OUTCOME_DM_PREFIX,
+                join_outcome,
+                "protocol/join_outcome",
+                true,
+            ),
+            (
+                DATA_READ_REQUEST_DM_PREFIX,
+                data_read_req,
+                "protocol/data_access",
+                true,
+            ),
+            (
+                DATA_READ_REPLY_DM_PREFIX,
+                data_read_reply,
+                "protocol/data_access",
+                true,
+            ),
+            (
+                DATA_WRITE_REQUEST_DM_PREFIX,
+                data_write_req,
+                "protocol/data_access",
+                true,
+            ),
+            (WIRE_V4_ENVELOPE_PREFIX, v4_env, "protocol/wire_v4", true),
+            (WIRE_V4_BATCH_PREFIX, v4_batch, "protocol/wire_v4", true),
+            (
+                NEGENTROPY_SYNC_PREFIX,
+                neg_sync,
+                "protocol/negentropy_sync",
+                true,
+            ),
+            (LEAF_FILTER_PREFIX, leaf_filter, "protocol/leaf", true),
+            (LEAF_LIGHTPUSH_PREFIX, leaf_lightpush, "protocol/leaf", true),
+        ];
+
+        for prefix in PRODUCTION_TYPED_DM_PREFIXES {
+            assert!(
+                cases.iter().any(|(p, _, _, _)| *p == prefix),
+                "PRODUCTION_TYPED_DM_PREFIXES entry {:?} has no history rule test case",
+                String::from_utf8_lossy(prefix)
+            );
+        }
+        assert_eq!(cases.len(), PRODUCTION_TYPED_DM_PREFIXES.len());
+        for (i, (p, _, _, _)) in cases.iter().enumerate() {
+            assert!(
+                !cases[i + 1..].iter().any(|(q, _, _, _)| q == p),
+                "duplicate prefix in cases: {:?}",
+                String::from_utf8_lossy(p)
+            );
+        }
+
+        for (prefix, valid_payload, expected_ct, is_decode_gated) in &cases {
+            assert!(
+                valid_payload.starts_with(prefix),
+                "fixture for {expected_ct} does not start with expected prefix"
+            );
+            assert_eq!(
+                classify_dm_payload(valid_payload),
+                DmPayloadClass::Ephemeral,
+                "valid frame for {:?} must be Ephemeral",
+                String::from_utf8_lossy(prefix)
+            );
+            assert_eq!(
+                classify_dm_content(valid_payload),
+                DmContentClassification::protocol(expected_ct),
+                "valid frame for {:?} must be {expected_ct}",
+                String::from_utf8_lossy(prefix)
+            );
+            if *is_decode_gated {
+                let mut collision = prefix.to_vec();
+                collision.extend_from_slice(b" ordinary message");
+                assert_eq!(
+                    classify_dm_payload(&collision),
+                    DmPayloadClass::Durable("text/plain"),
+                    "prefix collision for {:?} must remain Durable",
+                    String::from_utf8_lossy(prefix)
+                );
+                assert_eq!(
+                    classify_dm_content(&collision),
+                    DmContentClassification::user("chat"),
+                    "prefix collision for {:?} must remain user chat",
+                    String::from_utf8_lossy(prefix)
+                );
+            }
+        }
+
+        // A signed predecessor relay carrying a non-join_request_created event
+        // is not claimed as protocol/predecessor_relay; the signed V2 pubsub
+        // envelope is raw binary, so it stays Durable("application/octet-stream").
+        let wrong_predecessor = build_signed_v2_predecessor_relay_payload(
+            br#"{"event":"member_added","group_id":"g","revision":1}"#,
+        );
+        assert!(
+            std::str::from_utf8(&wrong_predecessor).is_err(),
+            "signed V2 pubsub envelope carries binary key/signature bytes"
+        );
+        assert_eq!(
+            classify_dm_payload(&wrong_predecessor),
+            DmPayloadClass::Durable("application/octet-stream")
+        );
+        assert_eq!(
+            classify_dm_content(&wrong_predecessor),
+            DmContentClassification::user("binary")
+        );
+
+        // A grant-revocation-prefixed record whose subject is not ShareGrant
+        // is refused by decode_grant_revocation_push and stays Durable.
+        let non_grant_rev = RevocationRecord::sign(
+            RevokedSubject::Agent(AgentId([0x77; 32])),
+            owner.public_key(),
+            owner.secret_key(),
+            1_500,
+            None,
+        )
+        .expect("sign agent revocation");
+        let mut wrong_rev_push = GRANT_REVOCATION_PUSH_PREFIX.to_vec();
+        wrong_rev_push.extend_from_slice(&bincode::serialize(&non_grant_rev).expect("bincode"));
+        assert_eq!(
+            classify_dm_payload(&wrong_rev_push),
+            DmPayloadClass::Durable("application/octet-stream")
+        );
+
+        for (wire_type, before) in before_counts {
+            assert_eq!(
+                crate::wire_compat::unknown_variant_count(wire_type),
+                before,
+                "history classification must not increment wire_compat counter for {wire_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_dm_unknown_variant_probes_are_quiet() {
+        use crate::identity::{AgentId, MachineId, UserId, UserKeypair};
+        use crate::share_grant::names::{
+            GrantMachineName, GrantNames, ShareGrantV2, SHARE_GRANT_V2_DM_PREFIX,
+        };
+        use crate::share_grant::{Grantee, ShareCap, ShareGrant, SHARE_GRANT_DM_PREFIX};
+
+        let _guard = crate::wire_compat::unknown_variant_test_guard();
+        let before_exec = crate::wire_compat::unknown_variant_count("ExecFrame");
+        let before_grant = crate::wire_compat::unknown_variant_count("ShareGrant");
+        let before_grant_v2 = crate::wire_compat::unknown_variant_count("ShareGrantV2");
+        let before_neg = crate::wire_compat::unknown_variant_count("NegentropySyncPacket");
+
+        let mut exec_unknown = crate::exec::protocol::EXEC_DM_PREFIX.to_vec();
+        exec_unknown.extend_from_slice(&0xfeed_u32.to_le_bytes());
+        for probe in [
+            &b"x0x-exec-v1\0 ordinary message"[..],
+            exec_unknown.as_slice(),
+        ] {
+            assert_ne!(classify_dm_payload(probe), DmPayloadClass::Ephemeral);
+            assert!(!classify_dm_content(probe).is_protocol);
+        }
+
+        let grant = ShareGrant {
+            grant_id: [1; 32],
+            owner: UserId([2; 32]),
+            owner_public_key: Vec::new(),
+            grantee: Grantee::User(UserId([3; 32])),
+            agents: vec![AgentId([4; 32])],
+            caps: [ShareCap::Dm].into_iter().collect(),
+            not_before: 1,
+            expiry: 2,
+            signature: Vec::new(),
+        };
+        let mut v1_unknown = grant.to_dm_payload().expect("encode v1 grant");
+        let v1_grantee_tag = SHARE_GRANT_DM_PREFIX.len() + 32 + 32 + 8;
+        v1_unknown[v1_grantee_tag..v1_grantee_tag + 4].copy_from_slice(&0xfeed_u32.to_le_bytes());
+        assert_ne!(classify_dm_payload(&v1_unknown), DmPayloadClass::Ephemeral);
+        assert!(!classify_dm_content(&v1_unknown).is_protocol);
+
+        let owner = UserKeypair::generate().expect("owner");
+        let v2_wrap = ShareGrantV2 {
+            grant: ShareGrant {
+                owner: owner.user_id(),
+                ..grant
+            },
+            names: GrantNames {
+                owner_name: Some("Alice".to_string()),
+                machines: vec![GrantMachineName {
+                    machine_id: MachineId([5; 32]),
+                    machine_name: "Box".to_string(),
+                }],
+            },
+            names_signature: Vec::new(),
+        };
+        let mut v2_unknown = v2_wrap.to_dm_payload().expect("encode v2 grant");
+        let v2_grantee_tag = SHARE_GRANT_V2_DM_PREFIX.len() + 32 + 32 + 8;
+        v2_unknown[v2_grantee_tag..v2_grantee_tag + 4].copy_from_slice(&0xfeed_u32.to_le_bytes());
+        assert_ne!(classify_dm_payload(&v2_unknown), DmPayloadClass::Ephemeral);
+        assert!(!classify_dm_content(&v2_unknown).is_protocol);
+
+        let mut neg_unknown_ns = b"X0XNS1\x01".to_vec();
+        neg_unknown_ns.extend_from_slice(&[0u8; 16]);
+        neg_unknown_ns.push(0x63);
+        for probe in [
+            &b"X0XNS1 hello"[..],
+            &b"X0XNS1\x02\x00"[..],
+            neg_unknown_ns.as_slice(),
+        ] {
+            assert_ne!(classify_dm_payload(probe), DmPayloadClass::Ephemeral);
+            assert!(!classify_dm_content(probe).is_protocol);
+        }
+
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("ExecFrame"),
+            before_exec
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("ShareGrant"),
+            before_grant
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("ShareGrantV2"),
+            before_grant_v2
+        );
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("NegentropySyncPacket"),
+            before_neg
         );
     }
 }

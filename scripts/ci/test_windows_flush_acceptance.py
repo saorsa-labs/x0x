@@ -21,6 +21,14 @@ def read(relative):
     return (ROOT / relative).read_text(encoding='utf-8')
 
 
+def workflow_job(workflow, name):
+    jobs = re.split(r'\n  (?=[a-z0-9_-]+:\n)', workflow[workflow.index('\njobs:\n'):])[1:]
+    for job in jobs:
+        if job.startswith(f'{name}:\n'):
+            return job
+    raise AssertionError(f'job {name} not found')
+
+
 def rust_struct_fields(source, name):
     match = re.search(r'struct ' + name + r' \{(.*?)\n\}', source, re.S)
     if match is None:
@@ -132,7 +140,7 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
 
     def test_workflow_runs_the_script_and_uploads_evidence(self):
         workflow = WORKFLOW.read_text(encoding='utf-8')
-        job = workflow[workflow.index('  test-windows:'):workflow.index('  coverage:')]
+        job = workflow_job(workflow, 'test-windows')
         self.assertIn('runs-on: windows-latest', job)
         self.assertIn('./scripts/ci/windows-flush-acceptance.ps1', job)
         self.assertIn('run: cargo build --bin x0xd --bin x0x', job)
@@ -170,7 +178,7 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
         self.assertNotIn('#[tokio::main]', cli)
         self.assertIn('x0x::server::run_cli_runtime(run_cli)', cli)
         workflow = WORKFLOW.read_text(encoding='utf-8')
-        job = workflow[workflow.index('  test-windows:'):workflow.index('  coverage:')]
+        job = workflow_job(workflow, 'test-windows')
         debug = job.index('run: ./scripts/ci/windows-cli-stack-check.ps1 -X0x target/debug/x0x.exe')
         release = job.index('run: ./scripts/ci/windows-cli-stack-check.ps1 -X0x target/release/x0x.exe')
         self.assertLess(debug, job.index('./scripts/ci/windows-flush-acceptance.ps1'))
@@ -188,7 +196,7 @@ class WindowsFlushAcceptanceControls(unittest.TestCase):
         apply_rs = read('src/upgrade/apply.rs')
         flush_rs = read('src/server/upgrade_flush.rs')
         workflow = WORKFLOW.read_text(encoding='utf-8')
-        job = workflow[workflow.index('  test-windows:'):workflow.index('  coverage:')]
+        job = workflow_job(workflow, 'test-windows')
 
         self.assertIn('.x0x-upgrade-', upgrade_mod)
         self.assertIn("'.x0x-upgrade-*'", real_script)

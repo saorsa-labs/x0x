@@ -55,6 +55,8 @@ pub use webhook::{NotifyConfig, WebhookBodyMode, WebhookConfig};
 mod ws;
 
 #[cfg(test)]
+mod contract_sweep;
+#[cfg(test)]
 mod issue1102;
 #[cfg(test)]
 mod issue1229_delivery;

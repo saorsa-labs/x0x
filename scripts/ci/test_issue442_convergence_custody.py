@@ -5,6 +5,7 @@ import importlib.util
 import json
 import io
 import os
+import re
 from contextlib import redirect_stdout
 from pathlib import Path
 import tempfile
@@ -249,7 +250,8 @@ class Custody(unittest.TestCase):
 
     def test_workflow_keeps_command_and_closed_upload(self):
         workflow = Path(__file__).resolve().parents[2].joinpath('.github/workflows/ci-full.yml').read_text()
-        job = workflow[workflow.index('  test:'):workflow.index('  coverage:')]
+        jobs = re.split(r'\n  (?=[a-z0-9_-]+:\n)', workflow[workflow.index('\njobs:\n'):])[1:]
+        job = next(j for j in jobs if j.startswith('test:\n'))
         self.assertIn("run: bash scripts/ci/nextest-isolated.sh --all-features --workspace -- -E '!binary(x0x_0041_synthetic_kill_restart)'", job)
         self.assertIn('X0X_ISOLATION_ROLE: acceptance', job)
         self.assertIn('X0X_CUSTODY_EXPECT: ${{ steps.tests.outcome }}', job)

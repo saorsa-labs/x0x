@@ -2029,6 +2029,23 @@ Query params:
 | POST | `/contacts/:agent_id/revoke` | `x0x contacts revoke ...` | Revoke a contact |
 | GET | `/contacts/:agent_id/revocations` | `x0x contacts revocations <agent_id>` | List revocations |
 
+#### Release queued DMs on trust
+
+When a sender is set to `Trusted` through `POST /contacts/trust`,
+`POST /contacts`, `PATCH /contacts/:agent_id`, or `POST /agent/card/import`,
+and the caller holds the **durable owner token**, that sender's queued direct
+messages are released through the same path as
+`POST /direct/requests/:id/accept`: revocation check, durable history commit,
+and delivery to `/direct/events`, `/ws/direct` and webhooks. A session token
+still changes the trust level but does not release the queue. Nothing is
+released when the stored trust stays `Blocked`, for example for a revoked key,
+or for a card import whose trust change is ignored.
+
+When at least one queued message is released, the success response
+(`200`, or `201` for `POST /contacts`) carries an additive optional integer
+field `released_queued_dms` with the number released. The field is omitted
+when nothing is released.
+
 ### Who is a contact
 
 An identity announcement does not make an agent a contact. An agent that this
@@ -2313,7 +2330,7 @@ Notable codes:
 | 400 | `logical_id_requires_durable_ack` | `logical_id` was sent with `require_durable_app_ack: false`. Only the durable path honours the id; drop one or the other. |
 | 403 | `recipient_pairing_denied` | The local ADR-0043 B/P gate denied the `(agent, machine)` pairing that the send resolved: a tombstone retired the binding (B), or a current placement record pins the agent to another machine (P). Nothing was sent. A retry fails the same way until the binding or placement changes. Rust callers get `DmError::RecipientPairingDenied { denial }`. Before this code, this denial answered 500 `envelope_construction` (gossip path) or 500 `publish_failed` (pinned path). A denial on the raw-QUIC path still answers `publish_failed`. |
 | 403 | `recipient_machine_revoked` | The machine the send resolved for the recipient is revoked (ADR 0110 §3, D70). That device is denied and nothing was sent; the recipient agent keeps its group seats until the agent itself is revoked. A retry fails the same way until the recipient announces from another machine. Rust callers get `DmError::RecipientMachineRevoked { machine }`. A revoked binding answers `recipient_pairing_denied`. |
-| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). |
+| 403 | `recipient_rejected` | The recipient's inbound trust policy rejected the DM. The JSON body includes an additive `reason` string from the recipient's `RejectedByPolicy` ACK: `queued_pending_approval` when the sender carries a verified owner certificate and the DM was held in the recipient's local requests queue (`dm_requests.db`) pending owner approval via `/direct/requests/:id/accept`; `reject_unverified_sender` when the sender is not trusted/same-owner/granted and has no verified owner certificate (or exceeded the 64 KiB request-queue payload cap); or the recipient's contact-policy denial string (`reject_blocked`, `reject_machine_mismatch`). The gate runs on the recipient, so a trust level that the sender sets in its own contacts does not change the result. For `reject_unverified_sender`, the recipient marks the sender `trusted` (`x0x trust set <sender> trusted`) or its owner issues the sender a `dm` share grant. A contact at `known`, the default of `x0x contacts add` and `x0x agent import`, is not enough. For `queued_pending_approval`, the recipient holds the message; a second send queues a second copy. |
 | 404 | `recipient_key_unavailable` | The recipient has published no KEM key, or is entirely unknown to this daemon — **no capability advert and no contact card at all**. A durable send to a stranger answers this, not the 409 below. |
 | 409 | `recipient_key_invalid` | Our view of the recipient's key material has not converged. Transient — retry. |
 | 409 | `recipient_ack_semantics_unavailable` | The send required ADR 0030 durable application-ACK semantics and the recipient advertises no current v2 capability. A peer you hold **any** contact card for lands here rather than on the 404 — including one whose advert has not converged yet, since that peer is known and may simply need upgrading. Returned after one forced targeted capability refresh, so it is fast and deterministic rather than a timeout. The caller retries, surfaces "peer needs upgrade", or resends with `require_durable_app_ack: false` — the daemon never downgrades silently. |

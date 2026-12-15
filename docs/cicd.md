@@ -6,7 +6,7 @@ The main workflows in `.github/workflows/`:
   (`Test Suite`), inert CI script controls, doc, API/GUI parity, deployment authority, skill token budget
 - **ci-full.yml** (`CI (full)`): the heavy suites, nightly on `main` and on `workflow_dispatch`: the full
   workspace Test Suite, the W3-H shards and determinism gate, the released-binary rows, the Linux systemd and
-  100k signing acceptances, Windows, and the Coverage Gate
+  100k signing acceptances, and Windows
 - **security.yml**: `cargo audit` (daily schedule + PRs), the panic scanner, and the crate-direction check (`scripts/check-crate-direction.py`, the dependency direction for the planned crate split; A15, 9 Dec 2026)
 - **release.yml**: Multi-platform builds (7 targets), macOS code signing, publishes to crates.io. Also generates `release-manifest.json` and signature for the self-update system (see [`upgrade-system.md`](upgrade-system.md)).
 - **build.yml**: release-metadata checks and release-mode builds. PRs build `linux-x64-gnu` only; pushes to `main`
@@ -62,12 +62,12 @@ compiler or test error.
   18 min without the skipped slow tests. The test deadline is 2400 s and the job limit is 75 min, at least
   2x the projection.
 - The `Inert CI script controls` job runs the script self-tests behind the `ci-full.yml` jobs (W3-H shard
-  plan and trace gate, systemd acceptance, M2 signing gate, the #703 proof validator, the Coverage Gate
-  step controls, the Windows flush-owner acceptance controls) on every PR. They take seconds.
+  plan and trace gate, systemd acceptance, M2 signing gate, the #703 proof validator,
+  the Windows flush-owner acceptance controls) on every PR. They take seconds.
 - The studio1 trains run the full suite and are the merge gate.
 - `ci-full.yml` runs the heavy jobs nightly on `main` and on `workflow_dispatch` for any branch. They gate
-  neither merges nor releases. That includes `Test Suite (Windows)` and the `Coverage Gate`, which no
-  longer run on PRs at all.
+  neither merges nor releases. That includes `Test Suite (Windows)`, which no
+  longer runs on PRs.
 - `Test Suite (Windows)` ends with the Windows flush-owner acceptance (#1764),
   `scripts/ci/windows-flush-acceptance.ps1`. Before it, `scripts/ci/windows-cli-stack-check.ps1` runs
   `x0x --version`, `x0x --help` and `x0x autostart --help` on the debug and the release `x0x.exe` and
@@ -90,7 +90,7 @@ compiler or test error.
   `scripts/ci/test_windows_flush_acceptance.py`.
 - A `workflow_dispatch` of `ci-full.yml` takes an `only` input: `all` (the default) or `windows`. With
   `windows`, every job except `Test Suite (Windows)` is skipped, so one Windows run does not start the
-  W3-H matrix, the Coverage Gate and the full suite. The nightly schedule always runs every job. Example:
+  W3-H matrix and the full suite. The nightly schedule always runs every job. Example:
   `gh workflow run ci-full.yml -R saorsa-labs/x0x --ref <branch> -f only=windows`.
 - The 20 W3-H reruns that D196 (A08) requires for a harness case are not automatic on a PR. Someone must
   dispatch `CI (full)` on the PR branch by hand.
@@ -135,8 +135,6 @@ commit.
   `build-release`, so a red/unknown gate blocks every downstream job.
 - The gate polls for up to 45 minutes so a CI run still in flight may finish
   before the release proceeds; after that it fails with a clear message.
-  (#476: raised from 20 minutes — the Coverage Gate alone now runs longer
-  than the old ceiling, which forced a manual rerun on the v0.41.0 tag.)
 - `ci.yml` is not triggered by the tag push itself (it gates on branch
   `main`), so the observed run is the one from when the commit was merged.
 - The gate reads `ci.yml` runs only. A `ci-full.yml` (`CI (full)`) run does
@@ -195,24 +193,6 @@ for any release touching the KV/store, CRDT, or gossip planes.
 ```bash
 X0XD_LEGACY_BINARY=/path/to/authentic/x0xd-0.30.1 just convergence-release
 ```
-
-## Coverage Gate
-
-The coverage job (`ci-full.yml`, nightly and on dispatch) runs on Linux with
-`cargo-llvm-cov` and `cargo-nextest`.
-It emits `lcov.info`, uploads it as a workflow artifact, and enforces the
-active global floor from `coverage-thresholds.toml`.
-
-Local equivalents:
-
-```bash
-just coverage-summary
-just coverage-check
-```
-
-`coverage-thresholds.toml` also defines advisory per-module targets for the
-90% ratchet workstreams. Advisory misses warn in CI; required thresholds fail.
-Coverage exclusions must be listed in `docs/coverage-exclusions.md`.
 
 ## Local full-suite runs
 

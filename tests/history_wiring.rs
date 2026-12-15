@@ -13,6 +13,39 @@ use x0x::history::{Direction, Scope};
 #[path = "harness/src/cluster.rs"]
 mod cluster;
 
+/// Helper to build a real signed V2 pubsub predecessor-relay DM payload.
+fn build_predecessor_relay_payload() -> Vec<u8> {
+    let kp = x0x::identity::AgentKeypair::generate().expect("generate predecessor author");
+    let ctx = x0x::gossip::SigningContext::from_keypair(&kp);
+    let topic = "x0x.test.predecessor";
+    let inner = br#"{"event":"join_request_created","group_id":"g","revision":1}"#;
+    let mut signable = Vec::new();
+    signable.extend_from_slice(b"x0x-msg-v2");
+    signable.extend_from_slice(ctx.agent_id.as_bytes());
+    signable.extend_from_slice(topic.as_bytes());
+    signable.extend_from_slice(inner);
+    let sig = ctx.sign(&signable).expect("sign v2 pubsub envelope");
+
+    let mut env = Vec::new();
+    env.push(0x02);
+    env.extend_from_slice(ctx.agent_id.as_bytes());
+    env.extend_from_slice(
+        &u16::try_from(ctx.public_key_bytes.len())
+            .expect("pk len")
+            .to_be_bytes(),
+    );
+    env.extend_from_slice(&ctx.public_key_bytes);
+    env.extend_from_slice(&u16::try_from(sig.len()).expect("sig len").to_be_bytes());
+    env.extend_from_slice(&sig);
+    env.extend_from_slice(&u16::try_from(topic.len()).expect("topic len").to_be_bytes());
+    env.extend_from_slice(topic.as_bytes());
+    env.extend_from_slice(inner);
+
+    let mut out = x0x::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX.to_vec();
+    out.extend_from_slice(&env);
+    out
+}
+
 /// The Ephemeral DM payload families from the §4 table, constructed with
 /// their real wire shapes. None of these may ever produce a history row.
 fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
@@ -76,6 +109,165 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         x0x::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX.to_vec();
     public_group_bootstrap_v2
         .extend_from_slice(br#"{"message_type":"public_group_bootstrap","group":{}}"#);
+    let leaf_filter_request = x0x::leaf_protocol::LeafFilterMessage::Request {
+        request_id: 1,
+        op: x0x::leaf_protocol::LeafFilterOp::Subscribe {
+            topics: vec![[7; 32]],
+            lease_secs: 300,
+        },
+    }
+    .encode()
+    .expect("encode leaf filter request");
+    let leaf_filter_response = x0x::leaf_protocol::LeafFilterMessage::Response {
+        request_id: 1,
+        status: x0x::leaf_protocol::LeafFilterStatus::Accepted,
+        active_topic_count: 1,
+        lease_secs: 300,
+    }
+    .encode()
+    .expect("encode leaf filter response");
+    let leaf_filter_push = x0x::leaf_protocol::LeafFilterMessage::Push {
+        topic_id: [7; 32],
+        payload: b"a topic message a relay forwards".to_vec(),
+    }
+    .encode()
+    .expect("encode leaf filter push");
+    let leaf_lightpush_request = x0x::leaf_protocol::LeafLightPushMessage::Request {
+        request_id: 2,
+        topic: "t".into(),
+        payload: b"a topic message a leaf publishes".to_vec(),
+    }
+    .encode()
+    .expect("encode leaf lightpush request");
+    let leaf_lightpush_response = x0x::leaf_protocol::LeafLightPushMessage::Response {
+        request_id: 2,
+        status: x0x::leaf_protocol::LeafLightPushStatus::Accepted,
+    }
+    .encode()
+    .expect("encode leaf lightpush response");
+
+    let predecessor_relay = build_predecessor_relay_payload();
+    let owner = x0x::identity::UserKeypair::generate().expect("generate grant owner");
+    let share_grant = x0x::share_grant::ShareGrant::sign(
+        &owner,
+        [0x11; 32],
+        x0x::share_grant::Grantee::Agent(keypair.agent_id()),
+        vec![x0x::identity::AgentId([0x22; 32])],
+        vec![x0x::share_grant::ShareCap::Dm],
+        1_000,
+        2_000,
+    )
+    .expect("sign share grant v1");
+    let share_grant_v1 = share_grant.to_dm_payload().expect("encode share grant v1");
+    let share_grant_v2 = x0x::share_grant::names::ShareGrantV2::sign(
+        &owner,
+        share_grant,
+        x0x::share_grant::names::GrantNames {
+            owner_name: Some("Alice".into()),
+            machines: vec![x0x::share_grant::names::GrantMachineName {
+                machine_id: x0x::identity::MachineId([0x22; 32]),
+                machine_name: "Workstation".into(),
+            }],
+        },
+    )
+    .expect("sign share grant v2")
+    .to_dm_payload()
+    .expect("encode share grant v2");
+
+    let rev_record = x0x::revocation::RevocationRecord::sign(
+        x0x::revocation::RevokedSubject::ShareGrant(x0x::revocation::ShareGrantRevocation {
+            grant_id: [0x33; 32],
+            owner: owner.user_id(),
+            grant_expiry: 2_000,
+        }),
+        owner.public_key(),
+        owner.secret_key(),
+        1_500,
+        None,
+    )
+    .expect("sign grant revocation");
+    let grant_revocation_push = x0x::revocation_push::encode_grant_revocation_push(&rev_record)
+        .expect("encode grant revocation push");
+
+    let join_request_outcome = x0x::groups::join_outcome::JoinRequestOutcome {
+        group_id: "g".into(),
+        request_id: "req-1".into(),
+        envelope_digest: "aa".repeat(32),
+        reason: x0x::groups::join_outcome::JoinRequestRefusalReason::Stale,
+        head: None,
+    }
+    .encode()
+    .expect("encode join request outcome");
+
+    let data_read_request = x0x::share_grant::data_read::DataReadRequest {
+        request_id: "req-1".into(),
+        group: "g".into(),
+        store: "s".into(),
+        op: x0x::share_grant::data_read::DataReadOp::Keys,
+    }
+    .encode()
+    .expect("encode data read request");
+    let data_read_reply = x0x::share_grant::data_read::DataReadReply::status(
+        "req-1",
+        x0x::share_grant::data_read::DataReadStatus::Ok,
+    )
+    .encode()
+    .expect("encode data read reply");
+    let data_write_request = x0x::share_grant::data_read::DataWriteRequest {
+        request_id: "req-2".into(),
+        group: "g".into(),
+        store: "s".into(),
+        op: x0x::share_grant::data_read::DataWriteOp::Delete { key: "k".into() },
+    }
+    .encode()
+    .expect("encode data write request");
+
+    let wire_v4_envelope =
+        x0x::wire_v4::V4Envelope::seal(&keypair, [0x44; 32], 1_700_000_000, b"v4 payload")
+            .expect("seal v4 envelope")
+            .encode()
+            .expect("encode v4 envelope");
+    let wire_v4_batch = x0x::wire_v4::V4BatchEnvelope::seal(
+        &keypair,
+        1_700_000_000,
+        &[x0x::wire_v4::V4BatchInputItem {
+            topic_id: [0x55; 32],
+            item_created_at_secs: 1_700_000_000,
+            payload: b"batch item",
+        }],
+    )
+    .expect("seal v4 batch")
+    .encode()
+    .expect("encode v4 batch");
+
+    let mut neg_session = x0x::negentropy::NegentropySession::new_initiator(
+        x0x::negentropy::NegentropyStorage::from_items(Vec::new()),
+        4096,
+    )
+    .expect("negentropy session");
+    let negentropy_sync_request = x0x::negentropy_carrier::NegentropySyncPacket {
+        session_id: [0x66; 16],
+        namespace: x0x::negentropy_carrier::NegentropyNamespace::DirectoryCards,
+        kind: x0x::negentropy_carrier::NegentropyPacketKind::Request,
+        frame: neg_session.initiate().expect("negentropy initiate"),
+    }
+    .encode()
+    .expect("encode negentropy request");
+    let negentropy_sync_close = x0x::negentropy_carrier::NegentropySyncPacket {
+        session_id: [0x66; 16],
+        namespace: x0x::negentropy_carrier::NegentropyNamespace::DirectoryCards,
+        kind: x0x::negentropy_carrier::NegentropyPacketKind::Close,
+        frame: Vec::new(),
+    }
+    .encode()
+    .expect("encode negentropy close");
+
+    let mut gui_show_request = x0x::gui::remote::SHOW_REQUEST_PREFIX.to_vec();
+    gui_show_request.extend_from_slice(&[1, 2, 3]);
+    let mut gui_show_result = x0x::gui::remote::SHOW_RESULT_PREFIX.to_vec();
+    gui_show_result.extend_from_slice(&[1, 2, 3]);
+    let mut gui_activity = x0x::gui::remote::ACTIVITY_PREFIX.to_vec();
+    gui_activity.extend_from_slice(&[1, 2, 3]);
 
     vec![
         ("file-chunk", chunk),
@@ -179,6 +371,26 @@ fn ephemeral_family_payloads() -> Vec<(&'static str, Vec<u8>)> {
         ("ltc-card-frame", ltc_card),
         ("exec-frame", exec),
         ("voice-signaling-frame", voice_sig),
+        ("leaf-filter-request", leaf_filter_request),
+        ("leaf-filter-response", leaf_filter_response),
+        ("leaf-filter-push", leaf_filter_push),
+        ("leaf-lightpush-request", leaf_lightpush_request),
+        ("leaf-lightpush-response", leaf_lightpush_response),
+        ("predecessor-relay", predecessor_relay),
+        ("share-grant-v1", share_grant_v1),
+        ("share-grant-v2", share_grant_v2),
+        ("grant-revocation-push", grant_revocation_push),
+        ("join-request-outcome", join_request_outcome),
+        ("data-read-request", data_read_request),
+        ("data-read-reply", data_read_reply),
+        ("data-write-request", data_write_request),
+        ("wire-v4-envelope", wire_v4_envelope),
+        ("wire-v4-batch", wire_v4_batch),
+        ("negentropy-sync-request", negentropy_sync_request),
+        ("negentropy-sync-close", negentropy_sync_close),
+        ("gui-remote-show-request", gui_show_request),
+        ("gui-remote-show-result", gui_show_result),
+        ("gui-remote-activity", gui_activity),
     ]
 }
 
@@ -243,6 +455,69 @@ fn durable_dm_families_are_recorded() {
             classify_dm_payload(&payload),
             DmPayloadClass::Durable(want_ct),
             "family `{name}` must classify Durable({want_ct})"
+        );
+    }
+}
+
+/// Text that merely starts with a decode-gated typed-DM prefix must remain
+/// Durable user communication (`text/plain`).
+#[test]
+fn typed_dm_prefix_collision_text_is_durable() {
+    for (name, prefix) in [
+        ("exec", x0x::exec::protocol::EXEC_DM_PREFIX),
+        (
+            "predecessor-relay",
+            x0x::dm_inbox::GROUP_PREDECESSOR_RELAY_DM_PREFIX,
+        ),
+        ("share-grant-v1", x0x::share_grant::SHARE_GRANT_DM_PREFIX),
+        (
+            "share-grant-v2",
+            x0x::share_grant::names::SHARE_GRANT_V2_DM_PREFIX,
+        ),
+        (
+            "group-public",
+            x0x::history::classify::GROUP_PUBLIC_MESSAGE_DM_PREFIX,
+        ),
+        ("kv-delta", x0x::history::classify::KV_STORE_DELTA_DM_PREFIX),
+        (
+            "public-group-bootstrap-v2",
+            x0x::history::classify::PUBLIC_GROUP_BOOTSTRAP_DM_PREFIX,
+        ),
+        (
+            "grant-revocation-push",
+            x0x::revocation_push::GRANT_REVOCATION_PUSH_PREFIX,
+        ),
+        (
+            "join-request-outcome",
+            x0x::groups::join_outcome::JOIN_REQUEST_OUTCOME_DM_PREFIX,
+        ),
+        (
+            "data-read-request",
+            x0x::share_grant::data_read::DATA_READ_REQUEST_DM_PREFIX,
+        ),
+        (
+            "data-read-reply",
+            x0x::share_grant::data_read::DATA_READ_REPLY_DM_PREFIX,
+        ),
+        (
+            "data-write-request",
+            x0x::share_grant::data_read::DATA_WRITE_REQUEST_DM_PREFIX,
+        ),
+        ("wire-v4-envelope", x0x::wire_v4::WIRE_V4_ENVELOPE_PREFIX),
+        ("wire-v4-batch", x0x::wire_v4::WIRE_V4_BATCH_PREFIX),
+        (
+            "negentropy-sync",
+            x0x::negentropy_carrier::NEGENTROPY_SYNC_PREFIX,
+        ),
+        ("leaf-filter", x0x::leaf_protocol::LEAF_FILTER_PREFIX),
+        ("leaf-lightpush", x0x::leaf_protocol::LEAF_LIGHTPUSH_PREFIX),
+    ] {
+        let mut payload = prefix.to_vec();
+        payload.extend_from_slice(b" ordinary message");
+        assert_eq!(
+            classify_dm_payload(&payload),
+            DmPayloadClass::Durable("text/plain"),
+            "prefix collision for `{name}` must stay Durable"
         );
     }
 }
