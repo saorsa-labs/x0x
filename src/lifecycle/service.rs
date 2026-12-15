@@ -6,15 +6,12 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
 
-#[cfg(any(test, target_os = "macos", target_os = "linux", target_os = "windows"))]
-use crate::cli::commands::purge::daemon_name_argument;
-#[cfg(any(test, target_os = "macos", target_os = "linux"))]
-use crate::cli::commands::purge::program_basename;
 #[cfg(target_os = "macos")]
 use crate::cli::commands::purge::read_plist_as_json;
 #[cfg(any(test, target_os = "macos"))]
 use crate::cli::commands::purge::{
-    launchd_job_arguments, launchd_job_argv, wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL,
+    daemon_name_argument, launchd_job_arguments, launchd_job_argv, program_basename,
+    wrapper_x0xd_instance, AUTOSTART_LAUNCHD_LABEL,
 };
 #[cfg(test)]
 use crate::cli::commands::purge::{
