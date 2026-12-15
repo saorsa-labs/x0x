@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **`x0x direct send` says what to do when the recipient's DM gate does not deliver (#2496):** for `403 recipient_rejected` with `reason: "reject_unverified_sender"`, the CLI prints the cause and the two fixes: the recipient runs `x0x trust set <sender> trusted`, or the sender announces an owner identity. For `reason: "queued_pending_approval"`, it says that the recipient holds the message, where the recipient approves it, and not to send it again. The first line of the error and the exit code are the same. The gate runs on the recipient: before relying on DMs, on each daemon mark the agents it must accept DMs from as Trusted (`x0x trust set <agent> trusted`); a trust level the sender sets does not change the result.
+
 ## [0.64.0] - 2026-12-14
 
 ### Breaking and behaviour changes
