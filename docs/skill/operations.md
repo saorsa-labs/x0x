@@ -32,9 +32,9 @@ and local `/health` (`--api` or `--name`); precedes `--apply`; read-only.
 than this CLI. `--force` cannot bypass daemon apply checks.
 `x0xd --check-updates` only reports; it installs neither binaries nor SKILL.md.
 
-The daemon REST surface owns installation and restart (governed by daemon config). `[update] enabled = false` disables the daemon side (`GET /upgrade` → `{"update_available":false,"reason":"updates disabled"}`). `--skip-update-check` disables the process's self-update install/restart paths, including `POST /upgrade/apply` (`"self-update disabled for this process"`); both `[update] enabled` and `--skip-update-check` must allow an apply. Verified-release manifests only. See [docs/upgrade-system.md](https://github.com/saorsa-labs/x0x/blob/main/docs/upgrade-system.md).
+Daemon REST owns install/restart. `[update] enabled = false` disables daemon updates (`GET /upgrade` → `{"update_available":false,"reason":"updates disabled"}`). `--skip-update-check` disables self-update install/restart including `POST /upgrade/apply` (`"self-update disabled for this process"`); both must allow an apply. Verified-release manifests only. See [upgrade-system.md](https://github.com/saorsa-labs/x0x/blob/main/docs/upgrade-system.md).
 
-> ℹ️ **Downgrade safety (#451, fixed in v0.41.0):** Home state now lives in a sidecar; a v0.40.x binary reads the legacy store and starts cleanly, so a failed upgrade that respawns the previous binary no longer crash-loops. Still back up the data dir before upgrading an owned install, and expect Home features to be absent while downgraded.
+> ℹ️ **Downgrade safety (#451, v0.41.0):** Home state lives in a sidecar; v0.40.x reads the legacy store without crash-looping (Home features wait until re-upgrade). Back up the data dir before upgrading an owned install.
 
 ### 7.3 Diagnostics
 
@@ -133,8 +133,8 @@ enabled = true                        # db at <data_dir>/history.db
 [network]                             # transport limits and NAT/relay tuning
 auto_promote_public = true            # 1 promoter/site after 15 min reachability, gossip stays Leaf
 # max_upload_mbps = 3.0               # unset: 3.0 Leaf / off Full; 0.0 off; 0.01..=100000.0
-# site_max_upload_mbps = 8.0          # unset: 8.0 Leaf (1.0 floor, keeps explicit max_upload_mbps); explicit: no 1.0 floor, overrides explicit max_upload_mbps & clamps active shed_normal egress; 0.0 off
-# site_min_peers = 1                  # min site peer divisor 1..=64 (N_eff = max(census, site_min_peers))
+# site_max_upload_mbps = 8.0          # 0.0 off; explicit overrides explicit max_upload_mbps, no 1.0 floor, clamps shed_normal
+# site_min_peers = 1                  # min site peer divisor 1..=64
 # relay_forward_mode = "hybrid"       # "hybrid" (default) or "stream"
 # auto_migrate = true                 # relay-to-direct migration
 # standby_relay_failover = true       # standby relay failover
