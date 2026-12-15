@@ -47,20 +47,7 @@ pub(super) type GossipRosterHints =
     BTreeMap<String, Option<(String, String, Vec<x0x::identity::AgentId>)>>;
 
 fn validate_instance_name_grammar(name: &str) -> anyhow::Result<()> {
-    if name.is_empty() || name.len() > 64 {
-        anyhow::bail!("instance name must be 1-64 characters");
-    }
-    let valid = name
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_ascii_alphanumeric())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-    if !valid {
-        anyhow::bail!(
-            "instance name must start with alphanumeric and contain only alphanumeric or hyphens"
-        );
-    }
-    Ok(())
+    crate::cli::validate_instance_name(name)
 }
 
 /// Validate a daemon instance name without taking ownership or allocating on
