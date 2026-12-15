@@ -753,15 +753,101 @@ fn pubsub_header(bytes: &[u8]) -> Option<([u8; 32], [u8; 32])> {
     Some((header.topic.to_bytes(), header.msg_id))
 }
 
+/// Decodes a PubSub `Eager` frame's inner `DmEnvelope::created_at_unix_ms`.
+/// Both legacy `GossipMessage` and key-cache v3 `WireMessage` start with
+/// `(MessageHeader, Option<Bytes>)`.
+fn pubsub_dm_created_at_ms(bytes: &[u8]) -> Option<u64> {
+    let frame = bytes.get(1..)?;
+    let without_hint = crate::network::upload_cap::strip_pubsub_priority_hint(frame)?;
+    if without_hint.starts_with(crate::network::upload_cap::SG_CONTROL_BATCH_MARKER) {
+        return None;
+    }
+    let body = without_hint
+        .strip_prefix(crate::network::upload_cap::SG_KEY_CACHE_V3_MARKER)
+        .unwrap_or(without_hint);
+    let (header, rest) =
+        postcard::take_from_bytes::<saorsa_gossip_types::MessageHeader>(body).ok()?;
+    if header.kind != saorsa_gossip_types::MessageKind::Eager {
+        return None;
+    }
+    let (inner, _) = postcard::take_from_bytes::<Option<bytes::Bytes>>(rest).ok()?;
+    let pubsub_msg = crate::gossip::pubsub::decode_auto(inner?).ok()?;
+    let envelope = crate::dm::DmEnvelope::from_wire_bytes(&pubsub_msg.payload).ok()?;
+    Some(envelope.created_at_unix_ms)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldDecision {
+    Pass,
+    DropHeld,
+    DropReplay,
+    DropPubsub,
+    PassDm,
+}
+
+struct OutboundHoldFilter {
+    dm_topics: Vec<[u8; 32]>,
+    held: bool,
+    released_at_ms: u64,
+    held_ids: std::collections::HashSet<[u8; 32]>,
+}
+
+impl OutboundHoldFilter {
+    fn new(dm_topics: Vec<[u8; 32]>) -> Self {
+        Self {
+            dm_topics,
+            held: true,
+            released_at_ms: 0,
+            held_ids: std::collections::HashSet::new(),
+        }
+    }
+
+    fn release_at(&mut self, released_at_ms: u64) {
+        self.held = false;
+        self.released_at_ms = released_at_ms;
+    }
+
+    fn decide(&mut self, class: crate::network::sim::LaneClass, bytes: &[u8]) -> HoldDecision {
+        use crate::network::sim::LaneClass;
+
+        let pubsub = (class == LaneClass::PubSub)
+            .then(|| pubsub_header(bytes))
+            .flatten();
+        if self.held {
+            if let Some((_, msg_id)) = pubsub {
+                self.held_ids.insert(msg_id);
+            }
+            return HoldDecision::DropHeld;
+        }
+        if class != LaneClass::PubSub {
+            return HoldDecision::Pass;
+        }
+        match pubsub {
+            Some((_, msg_id)) if self.held_ids.contains(&msg_id) => HoldDecision::DropReplay,
+            Some((topic, _)) if self.dm_topics.contains(&topic) => {
+                match pubsub_dm_created_at_ms(bytes) {
+                    Some(created_at_ms) if created_at_ms < self.released_at_ms => {
+                        HoldDecision::DropReplay
+                    }
+                    Some(_) => HoldDecision::PassDm,
+                    None => HoldDecision::DropPubsub,
+                }
+            }
+            _ => HoldDecision::DropPubsub,
+        }
+    }
+}
+
 /// Drops writes from one node, and counts them. The node still receives.
 /// Installed holding every write; [`Self::release`] then passes all but
 /// its pubsub writes. A pubsub write passes only when it is on a DM
-/// carrier topic and carries a message that the node did not send during
-/// the hold, so its fork commit never reaches the main chain (not by
-/// gossip, and not by a replay of a held DM), while its new direct
-/// messages pass by either DM transport.
+/// carrier topic and carries a post-release `DmEnvelope` whose message ID
+/// was not sent during the hold, so its fork commit never reaches the main
+/// chain (not by gossip, and not by a replay of a held DM regardless of
+/// what frame shape carried it while held), while its new direct messages
+/// pass by either DM transport.
 struct OutboundHold {
-    held: Arc<std::sync::atomic::AtomicBool>,
+    filter: Arc<Mutex<OutboundHoldFilter>>,
     dropped: Arc<std::sync::atomic::AtomicUsize>,
     pubsub_dropped: Arc<std::sync::atomic::AtomicUsize>,
     replay_dropped: Arc<std::sync::atomic::AtomicUsize>,
@@ -771,17 +857,15 @@ struct OutboundHold {
 impl OutboundHold {
     fn install(sim: &Sim, node: &str, dm_topics: Vec<[u8; 32]>) -> Result<Self> {
         use crate::network::sim::{Fault, LaneClass};
-        use std::collections::HashSet;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let machine = sim.peer(node)?.0;
-        let held = Arc::new(AtomicBool::new(true));
+        let filter = Arc::new(Mutex::new(OutboundHoldFilter::new(dm_topics)));
         let dropped = Arc::new(AtomicUsize::new(0));
         let pubsub_dropped = Arc::new(AtomicUsize::new(0));
         let replay_dropped = Arc::new(AtomicUsize::new(0));
         let dm_passed = Arc::new(AtomicUsize::new(0));
-        let held_messages: Mutex<HashSet<[u8; 32]>> = Mutex::new(HashSet::new());
-        let (rule_held, rule_dropped, rule_pubsub, rule_replay, rule_dm) = (
-            Arc::clone(&held),
+        let (rule_filter, rule_dropped, rule_pubsub, rule_replay, rule_dm) = (
+            Arc::clone(&filter),
             Arc::clone(&dropped),
             Arc::clone(&pubsub_dropped),
             Arc::clone(&replay_dropped),
@@ -796,32 +880,24 @@ impl OutboundHold {
             {
                 return Fault::Pass;
             }
-            let pubsub = (write.lane.class == LaneClass::PubSub)
-                .then(|| pubsub_header(&write.bytes))
-                .flatten();
-            let Ok(mut held_ids) = held_messages.lock() else {
+            let Ok(mut guard) = rule_filter.lock() else {
                 return Fault::Drop;
             };
-            if rule_held.load(Ordering::SeqCst) {
-                if let Some((_, msg_id)) = pubsub {
-                    held_ids.insert(msg_id);
+            match guard.decide(write.lane.class, &write.bytes) {
+                HoldDecision::Pass => Fault::Pass,
+                HoldDecision::DropHeld => {
+                    rule_dropped.fetch_add(1, Ordering::SeqCst);
+                    Fault::Drop
                 }
-                rule_dropped.fetch_add(1, Ordering::SeqCst);
-                return Fault::Drop;
-            }
-            if write.lane.class != LaneClass::PubSub {
-                return Fault::Pass;
-            }
-            match pubsub {
-                Some((_, msg_id)) if held_ids.contains(&msg_id) => {
+                HoldDecision::DropReplay => {
                     rule_replay.fetch_add(1, Ordering::SeqCst);
                     Fault::Drop
                 }
-                Some((topic, _)) if dm_topics.contains(&topic) => {
+                HoldDecision::PassDm => {
                     rule_dm.fetch_add(1, Ordering::SeqCst);
                     Fault::Pass
                 }
-                _ => {
+                HoldDecision::DropPubsub => {
                     rule_pubsub.fetch_add(1, Ordering::SeqCst);
                     Fault::Drop
                 }
@@ -830,7 +906,7 @@ impl OutboundHold {
         sim.fabric()
             .mark(format!("fault: every write from {node} withheld"));
         Ok(Self {
-            held,
+            filter,
             dropped,
             pubsub_dropped,
             replay_dropped,
@@ -839,10 +915,13 @@ impl OutboundHold {
     }
 
     fn release(&self, sim: &Sim, node: &str) {
-        self.held.store(false, std::sync::atomic::Ordering::SeqCst);
+        let released_at_ms = crate::dm::now_unix_ms();
+        if let Ok(mut filter) = self.filter.lock() {
+            filter.release_at(released_at_ms);
+        }
         sim.fabric().mark(format!(
             "fault: writes from {node} released, except pubsub off the DM carrier \
-             and replays of held messages"
+             and pre-release or held-ID DM replays"
         ));
     }
 
@@ -1371,5 +1450,207 @@ fn pubsub_header_decodes_priority_hinted_v3_and_legacy_frames() -> Result<()> {
     ]
     .concat();
     assert_eq!(pubsub_header(&bad_tag), None);
+    Ok(())
+}
+
+#[test]
+fn outbound_hold_drops_pre_release_dms_and_passes_post_release_dms() -> Result<()> {
+    use crate::dm::{DmBody, DmEnvelope, DmPayload};
+    use crate::gossip::pubsub::test_support::{signed_inner_v2, signing_context};
+    use crate::network::sim::LaneClass;
+    use crate::network::upload_cap::{
+        SG_CONTROL_BATCH_MARKER, SG_KEY_CACHE_V3_MARKER, SG_PRIORITY_HINT_MARKER,
+    };
+    use saorsa_gossip_pubsub::GossipMessage;
+    use saorsa_gossip_types::{MessageHeader, MessageKind, PeerId, TopicId};
+
+    #[derive(serde::Serialize)]
+    enum KeyMaterial {
+        Ref { key_id: PeerId },
+    }
+    #[derive(serde::Serialize)]
+    struct WireV3 {
+        header: MessageHeader,
+        payload: Option<bytes::Bytes>,
+        signature: Vec<u8>,
+        key: KeyMaterial,
+    }
+
+    let dm_topic_str = crate::dm_inbox::DM_BUS_TOPIC;
+    let dm_topic = TopicId::from_entity(dm_topic_str.as_bytes());
+    let group_topic_str = "x0x/groups/test/metadata";
+    let group_topic = TopicId::from_entity(group_topic_str.as_bytes());
+    let stream_byte = saorsa_gossip_transport::GossipStreamType::PubSub.to_byte();
+    let ctx = signing_context();
+
+    let dm_inner = |topic_str: &str, created_at_unix_ms: u64| -> Result<bytes::Bytes> {
+        let env = DmEnvelope {
+            protocol_version: 2,
+            request_id: [0x11; 16],
+            sender_agent_id: [0x22; 32],
+            sender_machine_id: [0x33; 32],
+            recipient_agent_id: [0x44; 32],
+            created_at_unix_ms,
+            expires_at_unix_ms: created_at_unix_ms + 60_000,
+            body: DmBody::Payload(DmPayload {
+                kem_ciphertext: vec![1, 2, 3],
+                body_nonce: [4; 12],
+                body_ciphertext: vec![5, 6, 7],
+            }),
+            signature: vec![0; 8],
+            origin_attestation: None,
+        };
+        let wire = env.to_wire_bytes()?;
+        Ok(signed_inner_v2(&ctx, topic_str, &bytes::Bytes::from(wire)))
+    };
+
+    let legacy_frame =
+        |topic: TopicId, msg_id: [u8; 32], payload: Option<bytes::Bytes>| -> Result<Vec<u8>> {
+            let mut header = MessageHeader::new(topic, MessageKind::Eager, 10);
+            header.msg_id = msg_id;
+            let msg = GossipMessage {
+                header,
+                payload,
+                signature: vec![0; 8],
+                public_key: vec![0; 8],
+            };
+            Ok([&[stream_byte][..], &postcard::to_stdvec(&msg)?].concat())
+        };
+
+    let v3_hinted_frame =
+        |topic: TopicId, msg_id: [u8; 32], payload: Option<bytes::Bytes>| -> Result<Vec<u8>> {
+            let mut header = MessageHeader::new(topic, MessageKind::Eager, 10);
+            header.msg_id = msg_id;
+            let wire = WireV3 {
+                header,
+                payload,
+                signature: vec![0; 8],
+                key: KeyMaterial::Ref {
+                    key_id: PeerId::new([0x55; 32]),
+                },
+            };
+            Ok([
+                &[stream_byte][..],
+                SG_PRIORITY_HINT_MARKER,
+                &[2u8],
+                SG_KEY_CACHE_V3_MARKER,
+                &postcard::to_stdvec(&wire)?,
+            ]
+            .concat())
+        };
+
+    let release_ms = 1_700_000_120_000_u64;
+    let held_msg_id = [0xAA; 32];
+    let mut filter = OutboundHoldFilter::new(vec![dm_topic.to_bytes()]);
+
+    let held_dm = legacy_frame(
+        dm_topic,
+        held_msg_id,
+        Some(dm_inner(dm_topic_str, release_ms - 10_000)?),
+    )?;
+    let held_batch = [&[stream_byte][..], SG_CONTROL_BATCH_MARKER, &[1, 2, 3]].concat();
+    assert_eq!(
+        filter.decide(LaneClass::Direct, b"direct"),
+        HoldDecision::DropHeld
+    );
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &held_batch),
+        HoldDecision::DropHeld
+    );
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &held_dm),
+        HoldDecision::DropHeld
+    );
+
+    filter.release_at(release_ms);
+
+    // Pre-release DM with an unseen msg_id (simulating a DM only batched in
+    // SG_CONTROL_BATCH_MARKER during the hold) is dropped in both frame shapes.
+    let pre_inner = dm_inner(dm_topic_str, release_ms - 1)?;
+    let pre_legacy = legacy_frame(dm_topic, [0xB1; 32], Some(pre_inner.clone()))?;
+    let pre_v3 = v3_hinted_frame(dm_topic, [0xB2; 32], Some(pre_inner))?;
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &pre_legacy),
+        HoldDecision::DropReplay
+    );
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &pre_v3),
+        HoldDecision::DropReplay
+    );
+
+    // Existing msg_id replay drop still fires even with a post-release timestamp.
+    let same_id_post = legacy_frame(
+        dm_topic,
+        held_msg_id,
+        Some(dm_inner(dm_topic_str, release_ms + 5_000)?),
+    )?;
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &same_id_post),
+        HoldDecision::DropReplay
+    );
+
+    // Post-release DMs at and after release_ms pass in both frame shapes.
+    let at_release = legacy_frame(
+        dm_topic,
+        [0xC1; 32],
+        Some(dm_inner(dm_topic_str, release_ms)?),
+    )?;
+    let after_release_v3 = v3_hinted_frame(
+        dm_topic,
+        [0xC2; 32],
+        Some(dm_inner(dm_topic_str, release_ms + 1_000)?),
+    )?;
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &at_release),
+        HoldDecision::PassDm
+    );
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &after_release_v3),
+        HoldDecision::PassDm
+    );
+
+    // Off-carrier PubSub topic stays dropped even with a fresh DmEnvelope.
+    let off_topic = legacy_frame(
+        group_topic,
+        [0xD1; 32],
+        Some(dm_inner(group_topic_str, release_ms + 1_000)?),
+    )?;
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &off_topic),
+        HoldDecision::DropPubsub
+    );
+
+    // Non-Eager and undecodable DM-carrier frames fail closed.
+    let mut ihave_header = MessageHeader::new(dm_topic, MessageKind::IHave, 1);
+    ihave_header.msg_id = [0xE1; 32];
+    let ihave = GossipMessage {
+        header: ihave_header,
+        payload: None,
+        signature: vec![0; 8],
+        public_key: vec![0; 8],
+    };
+    let ihave_frame = [&[stream_byte][..], &postcard::to_stdvec(&ihave)?].concat();
+    let bad_dm = legacy_frame(
+        dm_topic,
+        [0xE2; 32],
+        Some(signed_inner_v2(
+            &ctx,
+            dm_topic_str,
+            &bytes::Bytes::from_static(b"not a DmEnvelope"),
+        )),
+    )?;
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &ihave_frame),
+        HoldDecision::DropPubsub
+    );
+    assert_eq!(
+        filter.decide(LaneClass::PubSub, &bad_dm),
+        HoldDecision::DropPubsub
+    );
+
+    assert_eq!(
+        filter.decide(LaneClass::Direct, b"direct"),
+        HoldDecision::Pass
+    );
     Ok(())
 }
