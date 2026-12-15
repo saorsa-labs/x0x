@@ -946,10 +946,24 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
     }
 }
 
+/// Whether an outbound DM payload represents user-facing communication rather
+/// than internal protocol plumbing (Leaf push/filter, KV deltas, group control,
+/// file chunks, share grants, etc.).
+///
+/// Uses [`crate::dm_inbox::recognized_production_typed_prefix`] first so all
+/// registered typed-DM families are excluded without invoking decoders that
+/// record `wire_compat::note_unknown` on malformed prefixes.
+#[must_use]
+pub(crate) fn is_user_dm_payload(payload: &[u8]) -> bool {
+    !crate::dm_inbox::recognized_production_typed_prefix(payload)
+        && !crate::history::classify::classify_dm_content(payload).is_protocol
+}
+
 #[derive(Debug, Clone, Default)]
 struct DirectPeerDiagnosticsState {
     avg_rtt_ms: Option<u32>,
     last_send_at_ms: Option<u64>,
+    last_user_dm_ms: Option<u64>,
     last_recv_at_ms: Option<u64>,
     send_succeeded: u64,
     send_failed: u64,
@@ -1615,7 +1629,7 @@ impl DirectMessaging {
         guard
             .iter()
             .filter_map(|(&agent_id, peer)| {
-                peer.last_send_at_ms
+                peer.last_user_dm_ms
                     .filter(|&ts| ts >= min_ts_ms)
                     .map(|ts| (agent_id, ts))
             })
@@ -1623,13 +1637,21 @@ impl DirectMessaging {
     }
 
     /// Record that a logical outgoing DM was accepted for sending.
-    pub(crate) fn record_outgoing_started(&self, agent_id: AgentId, avg_rtt_ms: Option<u32>) {
+    pub(crate) fn record_outgoing_started(
+        &self,
+        agent_id: AgentId,
+        avg_rtt_ms: Option<u32>,
+        is_user_dm: bool,
+    ) {
         self.diagnostics
             .outgoing_send_total
             .fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms_lossy();
         self.with_peer_diagnostics(agent_id, |peer| {
             peer.last_send_at_ms = Some(now_ms);
+            if is_user_dm {
+                peer.last_user_dm_ms = Some(now_ms);
+            }
             if let Some(rtt) = avg_rtt_ms.filter(|rtt| *rtt > 0) {
                 peer.avg_rtt_ms = Some(rtt);
             }
@@ -2601,7 +2623,7 @@ mod tests {
         let dm = DirectMessaging::new();
         let peer = AgentId([0x46; 32]);
         let peer_hex = hex::encode(peer.as_bytes());
-        dm.record_outgoing_started(peer, None);
+        dm.record_outgoing_started(peer, None, true);
         let cold = dm.diagnostics_snapshot();
         let cold_peer = cold.per_peer.get(&peer_hex).expect("peer entry");
         assert!(cold_peer.gossip_ack_ms_recent.is_empty());
@@ -3603,6 +3625,78 @@ mod tests {
                 msgs: 1,
                 bytes: 17_500
             }
+        );
+    }
+
+    #[test]
+    fn protocol_outbound_sends_do_not_mark_recent_user_dm_peer() {
+        let leaf_push = crate::leaf_protocol::LeafFilterMessage::Push {
+            topic_id: [0xAB; 32],
+            payload: b"gossip-frame".to_vec(),
+        }
+        .encode()
+        .expect("encode leaf push");
+        assert!(!is_user_dm_payload(&leaf_push));
+        assert!(!is_user_dm_payload(b"X0XLTP\x01payload"));
+        assert!(!is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"));
+        assert!(!is_user_dm_payload(b"X0X-GROUP-PUBLIC-V1\nbody"));
+        let mut share_grant_v1 = crate::share_grant::SHARE_GRANT_DM_PREFIX.to_vec();
+        share_grant_v1.extend_from_slice(b"body");
+        assert!(!is_user_dm_payload(&share_grant_v1));
+        assert!(!is_user_dm_payload(
+            br#"{"type":"offer","group_id":"g","welcome_id":"w"}"#
+        ));
+        assert!(!is_user_dm_payload(
+            br#"{"message_type":"treekem_catchup_request","group_id":"g"}"#
+        ));
+        assert!(!is_user_dm_payload(
+            br#"{"type":"file-chunk","transfer_id":"t","sequence":0,"data":"AA=="}"#
+        ));
+
+        let unknown_before = crate::wire_compat::unknown_variant_count("LeafFilterMessage");
+        assert!(!is_user_dm_payload(b"X0XFLT bad version"));
+        assert_eq!(
+            crate::wire_compat::unknown_variant_count("LeafFilterMessage"),
+            unknown_before,
+            "is_user_dm_payload must not increment unknown_variant_count"
+        );
+
+        assert!(is_user_dm_payload(b"hello peer"));
+        assert!(is_user_dm_payload(br#"{"text":"hi"}"#));
+        assert!(is_user_dm_payload(
+            br#"{"type":"file-offer","transfer_id":"t"}"#
+        ));
+        assert!(is_user_dm_payload(&[0x01, 0x02, 0xff]));
+
+        let dm = DirectMessaging::new();
+        let protocol_peer = AgentId([0x71; 32]);
+        let user_peer = AgentId([0x72; 32]);
+
+        dm.record_outgoing_started(protocol_peer, None, is_user_dm_payload(&leaf_push));
+        dm.record_outgoing_started(
+            protocol_peer,
+            None,
+            is_user_dm_payload(b"X0X-KV-DELTA-V1\nbody"),
+        );
+        dm.record_outgoing_started(user_peer, None, is_user_dm_payload(b"hello peer"));
+
+        let snap = dm.diagnostics_snapshot();
+        assert!(
+            snap.per_peer
+                .get(&hex::encode(protocol_peer.as_bytes()))
+                .and_then(|p| p.last_send_ms_ago)
+                .is_some(),
+            "diagnostics should still record last_send_at_ms for protocol sends"
+        );
+
+        let recent = dm.recent_outbound_dm_agents(0);
+        assert!(
+            !recent.contains_key(&protocol_peer),
+            "protocol-only outbound sends must not make peer eligible as recent DM"
+        );
+        assert!(
+            recent.contains_key(&user_peer),
+            "user outbound DM must make peer eligible as recent DM"
         );
     }
 
