@@ -27,6 +27,12 @@ pub const LEAF_FILTER_PREFIX: &[u8] = b"X0XFLT";
 /// Wire prefix for Leaf LightPush request and response frames.
 pub const LEAF_LIGHTPUSH_PREFIX: &[u8] = b"X0XLTP";
 
+/// Whether `payload` starts with a Leaf Filter or LightPush prefix.
+#[must_use]
+pub(crate) fn has_leaf_prefix(payload: &[u8]) -> bool {
+    payload.starts_with(LEAF_FILTER_PREFIX) || payload.starts_with(LEAF_LIGHTPUSH_PREFIX)
+}
+
 /// Current wire version for `X0XFLT` and `X0XLTP` frames.
 pub const LEAF_PROTOCOL_VERSION: u8 = 1;
 

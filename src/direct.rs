@@ -950,6 +950,8 @@ pub(crate) fn classify_dm_bus_payload_kind(payload: &[u8]) -> DmBusPayloadKind {
 struct DirectPeerDiagnosticsState {
     avg_rtt_ms: Option<u32>,
     last_send_at_ms: Option<u64>,
+    /// Last send that was not a Leaf relay frame.
+    last_dm_send_at_ms: Option<u64>,
     last_recv_at_ms: Option<u64>,
     send_succeeded: u64,
     send_failed: u64,
@@ -1609,7 +1611,7 @@ impl DirectMessaging {
         guard
             .iter()
             .filter_map(|(&agent_id, peer)| {
-                peer.last_send_at_ms
+                peer.last_dm_send_at_ms
                     .filter(|&ts| ts >= min_ts_ms)
                     .map(|ts| (agent_id, ts))
             })
@@ -1618,12 +1620,33 @@ impl DirectMessaging {
 
     /// Record that a logical outgoing DM was accepted for sending.
     pub(crate) fn record_outgoing_started(&self, agent_id: AgentId, avg_rtt_ms: Option<u32>) {
+        self.record_send_started(agent_id, avg_rtt_ms, true);
+    }
+
+    /// Record that a Leaf relay frame was accepted for sending.
+    ///
+    /// The daemon sends these frames by itself to any attached peer. The
+    /// frame counts as a send, but it does not make the peer a recent
+    /// outbound DM peer ([`Self::recent_outbound_dm_agents`]), which the
+    /// online reconnector redials.
+    pub(crate) fn record_outgoing_relay_frame_started(
+        &self,
+        agent_id: AgentId,
+        avg_rtt_ms: Option<u32>,
+    ) {
+        self.record_send_started(agent_id, avg_rtt_ms, false);
+    }
+
+    fn record_send_started(&self, agent_id: AgentId, avg_rtt_ms: Option<u32>, is_dm: bool) {
         self.diagnostics
             .outgoing_send_total
             .fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms_lossy();
         self.with_peer_diagnostics(agent_id, |peer| {
             peer.last_send_at_ms = Some(now_ms);
+            if is_dm {
+                peer.last_dm_send_at_ms = Some(now_ms);
+            }
             if let Some(rtt) = avg_rtt_ms.filter(|rtt| *rtt > 0) {
                 peer.avg_rtt_ms = Some(rtt);
             }
@@ -3491,6 +3514,30 @@ mod tests {
             classify_dm_bus_payload_kind(&[0xff, 0xfe, 0x00]),
             DmBusPayloadKind::Other
         );
+    }
+
+    #[test]
+    fn leaf_relay_frame_send_is_not_a_recent_outbound_dm() {
+        let dm = DirectMessaging::new();
+        let relay_peer = AgentId([0x31; 32]);
+        let dm_peer = AgentId([0x32; 32]);
+        dm.record_outgoing_relay_frame_started(relay_peer, None);
+        dm.record_outgoing_started(dm_peer, None);
+
+        let recent = dm.recent_outbound_dm_agents(0);
+        assert!(recent.contains_key(&dm_peer));
+        assert!(!recent.contains_key(&relay_peer));
+
+        // The frame is still a send in the diagnostics.
+        let snap = dm.diagnostics_snapshot();
+        assert_eq!(snap.stats.outgoing_send_total, 2);
+        assert!(snap.per_peer[&hex::encode(relay_peer.as_bytes())]
+            .last_send_ms_ago
+            .is_some());
+
+        // A DM to the same peer makes it a recent outbound DM peer.
+        dm.record_outgoing_started(relay_peer, None);
+        assert!(dm.recent_outbound_dm_agents(0).contains_key(&relay_peer));
     }
 
     #[test]

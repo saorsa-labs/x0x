@@ -14397,8 +14397,13 @@ impl Agent {
         if !gossip_ok && config.timeout_per_attempt == dm::dm_attempt_timeout(None) {
             config.timeout_per_attempt = dm::dm_attempt_timeout(rtt_hint_ms);
         }
-        self.direct_messaging
-            .record_outgoing_started(*to, rtt_hint_ms);
+        if leaf_protocol::has_leaf_prefix(&payload) {
+            self.direct_messaging
+                .record_outgoing_relay_frame_started(*to, rtt_hint_ms);
+        } else {
+            self.direct_messaging
+                .record_outgoing_started(*to, rtt_hint_ms);
+        }
         if let Some((phi, last_seen_ms_ago)) = self.dm_peer_likely_offline(to).await {
             self.direct_messaging.record_outgoing_failed(*to);
             return Err(dm::DmError::PeerLikelyOffline {
@@ -44302,6 +44307,79 @@ mod tests {
         );
         assert_eq!(deliveries[0].0, recipient);
         assert_eq!(deliveries[0].2, b"dialled".to_vec());
+    }
+
+    /// The daemon sends Leaf relay frames by itself to any attached peer.
+    /// Such a frame must not make its peer a recent outbound DM peer, or the
+    /// online reconnector redials strangers (v0.64.0 shakedown, finding R3).
+    #[tokio::test]
+    async fn leaf_relay_frame_does_not_make_its_peer_a_recent_outbound_dm_peer() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let agent = Agent::builder()
+            .with_identity_dir(dir.path())
+            .with_machine_key(dir.path().join("machine.key"))
+            .with_agent_key_path(dir.path().join("agent.key"))
+            .with_contact_store_path(dir.path().join("contacts.json"))
+            .build()
+            .await
+            .expect("agent");
+        agent.set_pinned_standin_strict_resolution_for_testing(true);
+        agent.set_inbox_standin_for_testing(true);
+        let peer = identity::AgentId([0x6e; 32]);
+        let machine = identity::MachineId([0x6f; 32]);
+        let mut capabilities = dm::DmCapabilities::v2_durable_gossip_ready(vec![1; 1184]);
+        capabilities.application_registry = dm::CapabilityRegistry::advertised([
+            leaf_protocol::LEAF_FILTER_PREFIX,
+            leaf_protocol::LEAF_LIGHTPUSH_PREFIX,
+        ]);
+        agent
+            .capability_store
+            .insert(peer, machine, capabilities, dm::now_unix_ms());
+        agent
+            .record_authenticated_binding_for_testing(peer, machine, 1)
+            .await;
+        agent.direct_messaging().mark_connected(peer, machine).await;
+        agent.script_pinned_standin_transport_for_testing(PinnedTransportScript::connected_only(
+            &[machine],
+            false,
+        ));
+
+        let frame = leaf_protocol::LeafFilterMessage::Request {
+            request_id: 1,
+            op: leaf_protocol::LeafFilterOp::UnsubscribeAll,
+        }
+        .encode()
+        .expect("encode leaf filter request");
+        assert_eq!(
+            agent.send_leaf_filter_push(&peer, frame.clone()).await,
+            leaf_protocol::LeafPushSendOutcome::Sent
+        );
+        assert_eq!(
+            agent.general_raw_standin_deliveries_for_testing()[0].2,
+            frame
+        );
+        assert!(
+            agent
+                .direct_messaging
+                .recent_outbound_dm_agents(0)
+                .is_empty(),
+            "a Leaf relay frame is not a DM the user sent"
+        );
+
+        let raw_only = dm::DmSendConfig {
+            max_retries: 0,
+            stop_fallback_on_raw_error: true,
+            require_gossip_ack: false,
+            ..dm::DmSendConfig::default()
+        };
+        agent
+            .send_direct_with_config(&peer, b"hello".to_vec(), raw_only)
+            .await
+            .expect("user DM");
+        assert!(agent
+            .direct_messaging
+            .recent_outbound_dm_agents(0)
+            .contains_key(&peer));
     }
 
     /// #2487: a leaf-filter push reaches a Leaf over raw QUIC or not at
