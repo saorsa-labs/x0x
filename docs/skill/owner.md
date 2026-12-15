@@ -1,12 +1,12 @@
 # Owner, Home, and riders
 
-Home seating, sub-agents, rider limits, and session tokens. Install, the first direct message, a group join, and a KV store write stay in [SKILL.md](../../SKILL.md).
+Home seating, sub-agents, rider limits, and session tokens. Install and first actions stay in [SKILL.md](../../SKILL.md).
 
 ## 3. Acting on Behalf of Your Owner
 
 ### 3.1 Home — the owner's space (ADR-0038)
 
-An owned install provisions one **Home** at first daemon start, but only when it can and should: it needs both a live owner key and a builder-issued agent certificate, and it yields without creating one if another of the owner's devices has already advertised a Home (that device then reports `state:"elsewhere"`). An un-synced or first device still provisions, so an offline install is never left without a Home. When it does provision:
+An owned install provisions one **Home** at first daemon start only if it has both a live owner key and a builder-issued agent certificate, and it yields without creating one if another of the owner's devices has already advertised a Home (that device then reports `state:"elsewhere"`). An un-synced or first device still provisions. When it does provision:
 
 - Policy: `Hidden + OwnerCertified(owner) + MlsEncrypted + MembersOnly/MembersOnly`.
 - **`GroupAdmission::OwnerCertified(UserId)`**: a joiner is admitted ONLY with a valid, unexpired `AgentCertificate` chaining to the Home's owner — verified at invite-accept **and re-verified at every state-commit seal**, so a leaked invite or compromised admin cannot admit another human. Admin role is inert here; enforcement is cryptographic.
@@ -18,9 +18,9 @@ curl "http://$API/home" -H "Authorization: Bearer $TOKEN"
 x0x home rename "David's Home"                 # renamable (sealed state update)
 ```
 
-Home always keeps ≥1 agent placed `Roaming` so it is *designed* to follow the user across machines — nominal in v1 while the move ceremony is gated off ([SKILL.md](../../SKILL.md) §5.2).
+Home always keeps ≥1 agent placed `Roaming` — nominal in v1 while the move ceremony is gated off ([SKILL.md](../../SKILL.md) §5.2).
 
-**Second owner device joining the Home (#447, fixed in v0.41.0).** On the new device, run `POST /announce` **with body** `{"include_user_identity":true,"human_consent":true}` before joining. The consent is durable (#1107): the daemon records it in `user-consent.bin` in the identity directory and announces with the owner identity again after every restart, including a self-update restart, with no new announce. To withdraw it, run `x0x announce --withdraw-consent` (`POST /announce` with `{"withdraw_consent":true}`). A bodyless announce publishes the ANONYMOUS cert digest, which the owner can never resolve. Then join with `x0x group join --home --owner <owner-user-id> <invite>` (the owner id is shown by `x0x home`); the certified join is admitted from that single announce, and a join that arrives before the certificate is visible stays in a typed `pending` state instead of wedging. Uncertified joiners holding a stolen invite are always rejected — the gate fails closed.
+**Second owner device joining the Home (#447, fixed in v0.41.0).** On the new device, run `POST /announce` **with body** `{"include_user_identity":true,"human_consent":true}` before joining. The consent is durable (#1107): the daemon records it in `user-consent.bin` in the identity directory and announces with the owner identity again after every restart with no new announce. To withdraw it, run `x0x announce --withdraw-consent` (`POST /announce` with `{"withdraw_consent":true}`). A bodyless announce publishes the ANONYMOUS cert digest, which the owner can never resolve. Then join with `x0x group join --home --owner <owner-user-id> <invite>` (the owner id is shown by `x0x home`); the certified join is admitted from that single announce, and a join that arrives before the certificate is visible stays in a typed `pending` state. Uncertified joiners holding a stolen invite are always rejected — the gate fails closed.
 
 **A pending join lives in memory only.** Until the joiner observes its own
 `MemberAdded` commit from the Home authority, the join is a stub that is
@@ -31,8 +31,7 @@ one-time secret is consumed when the **authority validates the first
 `MemberJoined`** — after that, a replay fails `invite_secret_consumed`; if
 the authority has NOT validated it yet (event still in flight, or the
 authority itself restarted first) the secret is not yet burned, and a replay
-by an already-active member is refused earlier as an idempotent no-op
-rather than with a consumed-secret error. In every case the replay proves
+by an already-active member is refused earlier as an idempotent no-op. In every case the replay proves
 nothing about YOUR join — mint a **fresh** invite on the owner
 (`POST /groups/<home-gid>/invite`) and join again.
 
@@ -46,15 +45,15 @@ nothing about YOUR join — mint a **fresh** invite on the owner
 | `404 no Home provisioned (un-owned install)` | no user key is loaded on this device at all |
 | `404 no Home provisioned` | owned, but no Home this device can see |
 
-`"elsewhere"` is deliberately a `200`, not a `404` — answering `404` there is what let a second device look Home-less and quietly provision a duplicate. `next_step` is carried on **both** `adoption_pending` and `elsewhere`, never on `local`.
+`"elsewhere"` is a `200`, not a `404` — `next_step` is carried on **both** `adoption_pending` and `elsewhere`, never on `local`.
 
 Seating is **owner-driven and never inferred**. Run it on the device that holds the canonical Home:
 
 Before seating works, the joining device must already be **owned by the same owner**. Home admission is `GroupAdmission::OwnerCertified(UserId)`, so the joiner needs a current certificate chaining to this Home's owner; an install with a different owner id can never be admitted.
 
-That setup is human-managed and documented in the README's [*Add a second device*](https://github.com/saorsa-labs/x0x/blob/main/README.md#quickstart) step: put the **same** user key on the new machine, either by re-deriving it from the 32-byte seed (`x0x user-id create <path> --from-seed <HEX>` — same seed, same `UserId` on any machine) or by copying the `user.key` file yourself. A plain `x0x user-id create` with no seed generates a **random** key and therefore a different owner. The seed and the key file are yours to hold and move; the daemon never fetches either, and no agent can retrieve them for you. If your existing key was generated randomly, there is no seed to recover — copy the file.
+That setup is human-managed and documented in the README's [*Add a second device*](https://github.com/saorsa-labs/x0x/blob/main/README.md#quickstart) step: put the **same** user key on the new machine, either by re-deriving it from the 32-byte seed (`x0x user-id create <path> --from-seed <HEX>` — same seed, same `UserId` on any machine) or by copying the `user.key` file yourself. A plain `x0x user-id create` with no seed generates a **random** key and therefore a different owner. The seed and the key file are yours to hold and move. If your existing key was generated randomly, there is no seed to recover — copy the file.
 
-**A device without the owner key (#1860).** You can keep `user.key` on one device and run the others on an owner-issued certificate. This limits the harm of a lost ordinary device: it does not hold your owner identity. On the new device, read its agent public key (`GET /agent`, field `agent_public_key`). On the device with `user.key`, issue a certificate for it (`POST /owner/agents/issue` with `{"agent_public_key":"<HEX>","mode":"acp"}`, or `x0x owner agents issue <HEX>`). Base64-decode `certificate.storage_b64` from the answer into the new device's `agent.cert` (beside its `agent.key`; the default is `~/.x0x/agent.cert`) and restart its daemon. The daemon loads the certificate only when it binds that device's agent and its owner signature verifies; otherwise it runs with no owner identity. Limits:
+**A device without the owner key (#1860).** You can keep `user.key` on one device and run the others on an owner-issued certificate. This limits the harm of a lost ordinary device: it does not hold your owner identity. On the new device, read its agent public key (`GET /agent`, field `agent_public_key`). On the device with `user.key`, issue a certificate for it (`POST /owner/agents/issue` with `{"agent_public_key":"<HEX>","mode":"acp"}`, or `x0x owner agents issue <HEX>`). Base64-decode `certificate.storage_b64` from the answer into the new device's `agent.cert` (beside its `agent.key`; the default is `~/.x0x/agent.cert`) and restart its daemon. The daemon loads the certificate only when it binds that device's agent and its owner signature verifies; otherwise it runs with no owner identity. Then, on the certificate-only device, run `x0x announce --include-user --consent` once (`POST /announce` with `{"include_user_identity":true,"human_consent":true}`): loading the certificate does not by itself put the owner in the device's announcements, and without that consent it announces anonymously. As for a second owner device, the consent is durable and survives restarts. Limits:
 
 - The device cannot issue or renew certificates, sign grants or enroll devices. A renewal comes from the device with `user.key`. An expired certificate leaves the agent unreachable for pinned messages until it is renewed.
 - Home seating, enrollment and sync of the device follow the usual steps, run on the device with `user.key`.
@@ -82,7 +81,7 @@ Adoption is only complete once that join is accepted and the joiner observes its
 
 Duplicate Homes are listed read-only under `duplicates` in `GET /home`, with `retirement: "manual_only"` and `evidence_against_deletion`. **Automatic retirement is not implemented, and an empty blocker list is not permission to delete** — nothing infers that a duplicate is safe to remove.
 
-Not yet runtime-accepted: #449 stays open until the seating command is shipped, reviewed and proven at runtime. No multi-device convergence claim is made here.
+Not yet runtime-accepted: #449 stays open until the seating command is shipped, reviewed and proven at runtime.
 
 ### 3.2 Sub-agents via the harness (ADR-0039)
 
